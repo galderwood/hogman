@@ -625,19 +625,98 @@ impl PenClientRecord {
 
     /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
     /// strictly matches this record's `group_id`, pinned `(genesis_hash, genesis_pk_owner)`,
-    /// AND monotonic `min_owner_epoch` (`#4324 #2c, #3`), rejecting both fake-pen Genesis swaps
-    /// and retired-owner epoch downgrades fail-closed.
+    /// monotonic `min_owner_epoch` (`#4324 #2c, #3`), AND monotonic intra-epoch `(head_seq,
+    /// head_hash)` prefix pin (`R8-82-1`), rejecting fake-pen Genesis swaps, retired-owner
+    /// epoch downgrades, intra-epoch log truncation/rollback, and intra-epoch forks fail-closed.
     pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
         if state.group_id() != self.group_id {
             return Err(CliError::Config(
                 "authority state group_id does not match pinned pen record".to_string(),
             ));
         }
+        let pinned_min_epoch = self.min_owner_epoch.max(1);
         state.verify_genesis_and_epoch_pin(
             &self.genesis_hash,
             &self.genesis_pk_owner,
-            self.min_owner_epoch.max(1),
+            pinned_min_epoch,
         )?;
+        // Monotonic intra-epoch prefix pin: within the same owner_epoch, the authority log
+        // MUST NEVER regress in head_seq or diverge at the pinned (head_seq, head_hash).
+        // A verified RotateOwner advances `state.owner_epoch() > pinned_min_epoch` and is
+        // legitimately permitted to roll back head_seq to rollback_to_seq.
+        if self.head_seq > 0 && state.owner_epoch() == pinned_min_epoch {
+            if state.head_seq() < self.head_seq {
+                return Err(CliError::Config(format!(
+                    "authority log rollback detected: incoming head_seq {} < pinned head_seq {} within owner_epoch {}",
+                    state.head_seq(),
+                    self.head_seq,
+                    pinned_min_epoch
+                )));
+            }
+            if let Some(entry) = state.entry(self.head_seq) {
+                let entry_hash = entry.entry_hash()?;
+                if entry_hash != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at seq {} within owner_epoch {}: incoming entry_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        entry_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else if let Some(entry_hash) = state.entry_hash(self.head_seq) {
+                if entry_hash != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at seq {} within owner_epoch {}: incoming entry_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        entry_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else if self.head_seq == state.head_seq() {
+                if state.head_hash() != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at head seq {} within owner_epoch {}: incoming head_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        state.head_hash().to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else {
+                // Entry at `self.head_seq` was pruned by compaction: require a verified newer
+                // checkpoint strictly past `self.head_seq` AND `state.head_seq() > self.head_seq`.
+                let Some(cp) = state.checkpoint() else {
+                    return Err(CliError::Config(format!(
+                        "authority log missing pinned entry at seq {} without a verified checkpoint (head_seq={}, owner_epoch={})",
+                        self.head_seq,
+                        state.head_seq(),
+                        pinned_min_epoch
+                    )));
+                };
+                if cp.blob.seq <= self.head_seq || state.head_seq() <= self.head_seq {
+                    return Err(CliError::Config(format!(
+                        "authority log missing pinned entry at seq {} without a newer verified checkpoint (checkpoint_seq={}, head_seq={}, owner_epoch={})",
+                        self.head_seq,
+                        cp.blob.seq,
+                        state.head_seq(),
+                        pinned_min_epoch
+                    )));
+                }
+                if cp.blob.seq == self.head_seq.saturating_add(1)
+                    && cp.blob.prev_hash != self.head_hash
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected before checkpoint at seq {} within owner_epoch {}: checkpoint prev_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        cp.blob.prev_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -771,6 +850,7 @@ impl ClientStore {
                 "PenClientRecord min_owner_epoch must be >= 1".to_string(),
             ));
         }
+        record.min_owner_epoch = record.min_owner_epoch.max(record.owner_epoch).max(1);
         if let Some(existing) = self.pens.get(&record.group_id) {
             if existing.genesis_hash != record.genesis_hash
                 || existing.genesis_pk_owner != record.genesis_pk_owner
@@ -780,27 +860,74 @@ impl ClientStore {
                         .to_string(),
                 ));
             }
+            if record.head_seq > 0 && record.owner_epoch < existing.min_owner_epoch {
+                return Err(CliError::Config(format!(
+                    "refusing to regress pinned pen owner_epoch {} below min_owner_epoch {}",
+                    record.owner_epoch, existing.min_owner_epoch
+                )));
+            }
             record.min_owner_epoch = record.min_owner_epoch.max(existing.min_owner_epoch);
+            if existing.head_seq > 0 && record.min_owner_epoch == existing.min_owner_epoch {
+                if record.head_seq == 0 && record.head_hash == EntryHash::ZERO {
+                    record.head_seq = existing.head_seq;
+                    record.head_hash = existing.head_hash;
+                } else if record.head_seq < existing.head_seq {
+                    return Err(CliError::Config(format!(
+                        "authority log rollback detected: refusing to regress pinned head_seq {} -> {} within owner_epoch {}",
+                        existing.head_seq, record.head_seq, existing.min_owner_epoch
+                    )));
+                } else if record.head_seq == existing.head_seq
+                    && existing.head_hash != EntryHash::ZERO
+                    && record.head_hash != existing.head_hash
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected: refusing to overwrite pinned head_hash at seq {} within owner_epoch {}",
+                        existing.head_seq, existing.min_owner_epoch
+                    )));
+                }
+            }
         }
-        record.min_owner_epoch = record.min_owner_epoch.max(record.owner_epoch).max(1);
         self.pens.insert(record.group_id, record);
         self.save()
     }
 
-    /// Monotonically advances a pinned pen record's `min_owner_epoch` (and synced active
-    /// authority metadata) whenever a higher verified `owner_epoch` is observed.
+    /// Monotonically advances a pinned pen record's `min_owner_epoch` and intra-epoch
+    /// `(head_seq, head_hash)` prefix pin whenever verified authority state progresses
+    /// (or transitions to a higher verified `owner_epoch` via `RotateOwner`).
     fn record_verified_state_progress(&mut self, state: &AuthorityState) -> Result<()> {
         let mut dirty = false;
         if let Some(rec) = self.pens.get_mut(&state.group_id()) {
             let observed_epoch = state.owner_epoch();
+            let observed_seq = state.head_seq();
+            let observed_hash = state.head_hash();
             if observed_epoch > rec.min_owner_epoch {
                 rec.min_owner_epoch = observed_epoch;
-                dirty = true;
-            }
-            if observed_epoch > rec.owner_epoch {
                 rec.owner_epoch = observed_epoch;
                 rec.pk_owner = state.pk_owner();
+                rec.recovery_epoch = state.recovery_epoch();
+                rec.pk_recovery = state.pk_recovery();
+                rec.gmk_epoch = state.gmk_epoch();
+                rec.head_seq = observed_seq;
+                rec.head_hash = observed_hash;
                 dirty = true;
+            } else if observed_epoch == rec.min_owner_epoch {
+                if observed_epoch > rec.owner_epoch {
+                    rec.owner_epoch = observed_epoch;
+                    rec.pk_owner = state.pk_owner();
+                    dirty = true;
+                }
+                if observed_seq > rec.head_seq
+                    || (observed_seq == rec.head_seq
+                        && observed_seq > 0
+                        && rec.head_hash == EntryHash::ZERO)
+                {
+                    rec.head_seq = observed_seq;
+                    rec.head_hash = observed_hash;
+                    rec.recovery_epoch = state.recovery_epoch();
+                    rec.pk_recovery = state.pk_recovery();
+                    rec.gmk_epoch = state.gmk_epoch();
+                    dirty = true;
+                }
             }
             if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
                 rec.pk_recovery = state.pk_recovery();
@@ -1143,27 +1270,62 @@ impl ClientStore {
         )
     }
 
-    /// Loads a persisted one-time invite `bind_key`, verifying exact 32-byte length.
+    /// Loads a persisted one-time invite `bind_key` using a TOCTOU-free `O_NOFOLLOW | O_NONBLOCK`
+    /// open on Unix, verifying regular file type, `0600`-strict permissions (`mode & 0o077 == 0`),
+    /// and a bounded read requiring exact 32-byte length.
     pub fn load_pending_invite_bind_key(
         &self,
         group_id: &GroupId,
         invite_id: &InviteId,
     ) -> Result<Option<BindKey>> {
+        use std::io::Read;
+
         let path = self.pending_invite_bind_key_path(group_id, invite_id);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let bytes = Zeroizing::new(bytes);
-                let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                    CliError::Config(format!(
-                        "corrupt pending invite bind_key length (expected 32, got {})",
-                        bytes.len()
-                    ))
-                })?;
-                Ok(Some(BindKey::from_bytes(arr)))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(CliError::Io(err)),
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
         }
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Config(format!(
+                    "failed opening pending invite bind_key {} (O_NOFOLLOW|O_NONBLOCK): {err}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(CliError::Config(format!(
+                "refusing non-regular pending invite bind_key file {}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(CliError::Config(format!(
+                    "refusing pending invite bind_key {} with overly permissive mode {:04o} (must have no group/other bits)",
+                    path.display(),
+                    mode
+                )));
+            }
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(33));
+        file.take(33).read_to_end(&mut bytes)?;
+        let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+            CliError::Config(format!(
+                "corrupt pending invite bind_key length (expected 32, got {})",
+                bytes.len()
+            ))
+        })?;
+        Ok(Some(BindKey::from_bytes(arr)))
     }
 
     /// Overwrites and deletes a one-time invite `bind_key` immediately after Owner approval.
@@ -1199,6 +1361,88 @@ impl ClientStore {
     }
 }
 
+/// Platform-exact `O_NONBLOCK` flag value for Unix `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+const fn unix_o_nonblock() -> i32 {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+}
+
+/// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -1210,15 +1454,35 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 }
 
 fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let len = meta.len() as usize;
-        if len > 0
-            && len <= 1024 * 1024
-            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path)
-        {
-            let zeros = vec![0u8; len];
-            let _ = file.write_all(&zeros);
-            let _ = file.sync_all();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(CliError::Config(format!(
+                    "refusing to wipe/remove non-regular private file {}",
+                    path.display()
+                )));
+            }
+            let len = meta.len();
+            if len > 0 && len <= 1024 * 1024 {
+                let zeros = vec![0u8; len as usize];
+                let _ = file.write_all(&zeros);
+                let _ = file.sync_all();
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CliError::Config(format!(
+                "refusing to wipe private file {} (O_NOFOLLOW|O_NONBLOCK open failed): {err}",
+                path.display()
+            )));
         }
     }
     match std::fs::remove_file(path) {
@@ -1333,22 +1597,7 @@ pub fn load_authority_state_from_file_with_pin(
         .iter()
         .enumerate()
         .all(|(i, e)| e.body.seq == (i as u64) + 1);
-    if contiguous {
-        let mut iter = entries.into_iter();
-        let genesis = iter.next().expect("checked non-empty");
-        let mut state = AuthorityState::from_genesis(genesis)?;
-        state.verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, 1)?;
-        for entry in iter {
-            let blob = checkpoints.get(&entry.body.seq).cloned();
-            state.apply_entry(entry, blob)?;
-        }
-        state.verify_genesis_and_epoch_pin(
-            expected_genesis_hash,
-            expected_genesis_pk_owner,
-            effective_min_owner_epoch,
-        )?;
-        Ok(state)
-    } else {
+    let reconstruct_from_checkpoint = || -> Result<AuthorityState> {
         let cp_idx = entries
             .iter()
             .enumerate()
@@ -1361,7 +1610,14 @@ pub fn load_authority_state_from_file_with_pin(
             .ok_or_else(|| {
                 CliError::Config("compacted authority log missing checkpoint entry/blob".to_string())
             })?;
-        let spine = &entries[..cp_idx];
+        let mut spine = Vec::with_capacity(cp_idx);
+        spine.push(entries[0].clone());
+        spine.extend(
+            entries[1..cp_idx]
+                .iter()
+                .filter(|e| e.body.op.is_spine_op())
+                .cloned(),
+        );
         let cp_entry = &entries[cp_idx];
         let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
             CliError::Config("missing checkpoint blob for compacted log".to_string())
@@ -1375,7 +1631,7 @@ pub fn load_authority_state_from_file_with_pin(
             })
             .collect();
         Ok(AuthorityState::from_spine_and_checkpoint_with_pin(
-            spine,
+            &spine,
             Some(cp_entry),
             Some(cp_blob),
             expected_genesis_hash,
@@ -1383,6 +1639,41 @@ pub fn load_authority_state_from_file_with_pin(
             effective_min_owner_epoch,
             &tail,
         )?)
+    };
+    if contiguous {
+        let replay_contiguous = || -> Result<AuthorityState> {
+            let mut iter = entries.iter().cloned();
+            let genesis = iter.next().expect("checked non-empty");
+            let mut state = AuthorityState::from_genesis(genesis)?;
+            state.verify_genesis_and_epoch_pin(
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                1,
+            )?;
+            for entry in iter {
+                let blob = checkpoints.get(&entry.body.seq).cloned();
+                state.apply_entry(entry, blob)?;
+            }
+            state.verify_genesis_and_epoch_pin(
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                effective_min_owner_epoch,
+            )?;
+            Ok(state)
+        };
+        match replay_contiguous() {
+            Ok(state) => Ok(state),
+            Err(CliError::Dag(hogman_dag::DagError::RollbackRejected(_)))
+                if !checkpoints.is_empty() =>
+            {
+                // Active chain after a RotateOwner rollback past a GMK-rotating op may jump
+                // over rolled-back gmk_epochs; reconstruct cleanly via verified spine + checkpoint.
+                reconstruct_from_checkpoint()
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        reconstruct_from_checkpoint()
     }
 }
 
@@ -1748,10 +2039,24 @@ mod tests {
         );
         store.upsert_pen(rec).unwrap();
 
-        // Legitimate sync and cold-start spine pass pin verification.
+        // Legitimate full sync and cold-start spine pass pin verification.
         store
+            .verify_and_sync_entries(
+                &group_id,
+                vec![
+                    (real_genesis.clone(), None),
+                    (real_cp_entry.clone(), Some(real_cp_blob.clone())),
+                ],
+            )
+            .expect("genuine full sync passes");
+        // Truncating below pinned head_seq=2 within owner_epoch=1 MUST fail closed!
+        let trunc_err = store
             .verify_and_sync_entries(&group_id, vec![(real_genesis.clone(), None)])
-            .expect("genuine genesis sync passes");
+            .expect_err("truncated intra-epoch log below pinned head_seq MUST fail closed");
+        assert!(
+            trunc_err.to_string().contains("rollback"),
+            "expected rollback error, got: {trunc_err}"
+        );
         store
             .verify_and_load_cold_start_spine(
                 &group_id,
@@ -2346,6 +2651,450 @@ mod tests {
                 .expect("after delete")
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_owner() {
+        use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
+
+        let dir = temp_dir("prefix-pin");
+        let mut store = ClientStore::open(dir.clone()).expect("open store");
+
+        let owner1 = Ed25519SecretKey::generate().unwrap();
+        let owner2 = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner1.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev = derive_pen_transport_key(&[0x41; 32], &group_id);
+        let owner_kem = HybridKemKeyPair::generate().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        let genesis =
+            make_genesis_for_test(group_id, &owner1, &rec_bundle, &owner_dev, &owner_kem, &gmk1);
+        let state_seq1 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+        // seq 2: AddDevice(bob)
+        let bob_sk = Ed25519SecretKey::generate().unwrap();
+        let bob_kem = HybridKemKeyPair::generate().unwrap();
+        let bob_ek = bob_kem.public_key().unwrap();
+        let add_bob = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state_seq1.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: bob_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: bob_ek.clone(),
+                device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk1, &bob_ek, &group_id, 1, 1, &bob_sk.public_key())
+                    .unwrap(),
+            })),
+        }
+        .sign(&owner1)
+        .unwrap();
+        let mut state_seq2 = state_seq1.clone();
+        state_seq2.apply_entry(add_bob.clone(), None).unwrap();
+
+        // seq 3: RevokeDevice(bob)
+        let gmk2 = Gmk::generate().unwrap();
+        let revoke_bob = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 3,
+            prev_hash: state_seq2.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: bob_sk.public_key(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    1,
+                    2,
+                    3,
+                    &owner1.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&owner1)
+        .unwrap();
+        let mut state_seq3 = state_seq2.clone();
+        state_seq3.apply_entry(revoke_bob.clone(), None).unwrap();
+        let seq3_hash = state_seq3.head_hash();
+
+        // Pin pen initially at seq 1, then advance monotonically to seq 3.
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state_seq1.genesis_hash(),
+            "pinpen".to_string(),
+            "pens.example".to_string(),
+            owner_dev.public_key(),
+            owner1.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            state_seq1.head_seq(),
+            state_seq1.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state_seq3).unwrap();
+        let pinned = store.get_pen(&group_id).unwrap();
+        assert_eq!(pinned.head_seq, 3);
+        assert_eq!(pinned.head_hash, seq3_hash);
+        assert_eq!(pinned.min_owner_epoch, 1);
+
+        // 1. Intra-epoch truncation rollback (dropping RevokeDevice at seq 3) MUST fail closed
+        //    on BOTH verify_and_sync_entries AND save_pen_authority_log without touching local log!
+        let err_sync = store
+            .verify_and_sync_entries(&group_id, vec![(genesis.clone(), None), (add_bob.clone(), None)])
+            .expect_err("truncated intra-epoch log MUST fail closed");
+        assert!(err_sync.to_string().contains("rollback"), "got: {err_sync}");
+        let err_save = store
+            .save_pen_authority_log(&state_seq2)
+            .expect_err("save_pen_authority_log MUST refuse intra-epoch rollback");
+        assert!(err_save.to_string().contains("rollback"), "got: {err_save}");
+
+        // Verify local record and persisted log remain intact at seq 3 with Bob revoked.
+        let after_trunc = store.get_pen(&group_id).unwrap();
+        assert_eq!(after_trunc.head_seq, 3);
+        assert_eq!(after_trunc.head_hash, seq3_hash);
+        let reloaded = store.load_pen_authority_log(&group_id).unwrap().unwrap();
+        assert_eq!(reloaded.head_seq(), 3);
+        assert!(reloaded.revoked_pubkeys().contains(&bob_sk.public_key()));
+
+        // 2. Intra-epoch fork/equivocation (same head_seq=3 AND longer head_seq=4 on forked seq 3)
+        //    MUST fail closed without overwriting local log!
+        let charlie_sk = Ed25519SecretKey::generate().unwrap();
+        let charlie_kem = HybridKemKeyPair::generate().unwrap();
+        let charlie_ek = charlie_kem.public_key().unwrap();
+        let fork_seq3 = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 3,
+            prev_hash: state_seq2.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: charlie_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: charlie_ek.clone(),
+                device_pop: sign_device_pop(&charlie_sk, &group_id, &charlie_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(
+                    &gmk1,
+                    &charlie_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &charlie_sk.public_key(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&owner1)
+        .unwrap();
+        let mut forked_state = state_seq2.clone();
+        forked_state.apply_entry(fork_seq3.clone(), None).unwrap();
+        let err_fork_same_seq = store
+            .verify_and_sync_entries(
+                &group_id,
+                vec![
+                    (genesis.clone(), None),
+                    (add_bob.clone(), None),
+                    (fork_seq3.clone(), None),
+                ],
+            )
+            .expect_err("intra-epoch fork at pinned head_seq MUST fail closed");
+        assert!(
+            err_fork_same_seq.to_string().contains("fork/equivocation"),
+            "got: {err_fork_same_seq}"
+        );
+        assert!(
+            store.save_pen_authority_log(&forked_state).is_err(),
+            "save_pen_authority_log MUST reject intra-epoch fork"
+        );
+
+        // Extend the fork to seq 4 (longer chain, still diverging at seq 3) -> MUST ALSO fail closed!
+        let fork_cp_blob = forked_state.build_checkpoint_blob().unwrap();
+        let fork_seq4_cp = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 4,
+            prev_hash: forked_state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: fork_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&owner1)
+        .unwrap();
+        let err_fork_longer = store
+            .verify_and_sync_entries(
+                &group_id,
+                vec![
+                    (genesis.clone(), None),
+                    (add_bob.clone(), None),
+                    (fork_seq3.clone(), None),
+                    (fork_seq4_cp.clone(), Some(fork_cp_blob.clone())),
+                ],
+            )
+            .expect_err("longer intra-epoch fork diverging at seq 3 MUST fail closed");
+        assert!(
+            err_fork_longer.to_string().contains("fork/equivocation"),
+            "got: {err_fork_longer}"
+        );
+        // Even compacted at seq 4 right after the forked seq 3, prev_hash != seq3_hash fails closed!
+        let err_fork_compacted = store
+            .verify_and_load_cold_start_spine(
+                &group_id,
+                &genesis,
+                &[],
+                &fork_seq4_cp,
+                &fork_cp_blob,
+                &[],
+            )
+            .expect_err("compacted checkpoint immediately after forked seq 3 MUST fail closed");
+        assert!(
+            err_fork_compacted.to_string().contains("fork/equivocation"),
+            "got: {err_fork_compacted}"
+        );
+
+        // 3. Honest compacted checkpoint at seq 4 chained onto seq 3 passes cleanly!
+        let honest_cp_blob = state_seq3.build_checkpoint_blob().unwrap();
+        let honest_cp_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 4,
+            prev_hash: state_seq3.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: honest_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&owner1)
+        .unwrap();
+        let compacted_ok = store
+            .verify_and_load_cold_start_spine(
+                &group_id,
+                &genesis,
+                &[],
+                &honest_cp_entry,
+                &honest_cp_blob,
+                &[],
+            )
+            .expect("honest compacted checkpoint past pinned head_seq must succeed");
+        assert_eq!(compacted_ok.head_seq(), 4);
+        assert_eq!(store.get_pen(&group_id).unwrap().head_seq, 4);
+
+        // 4. Genuine RotateOwner advancing owner_epoch 1 -> 2 and rolling back to seq 1
+        //    (new head_seq = 2 < pinned head_seq = 4) MUST be accepted cleanly!
+        let rec_secrets = rec_bundle.phrase.derive_secrets();
+        let rec_sk = rec_secrets.sk_recovery();
+        let gmk_rot = Gmk::generate().unwrap();
+        let rotate_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state_seq1.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: owner2.public_key(),
+                pk_owner_new_alg: SigAlg::Ed25519,
+                rollback_to_seq: 1,
+                revoked_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 2, 2, &gmk_rot),
+                recovery_wrap: wrap_gmk(
+                    &gmk_rot,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    2,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk_rot,
+                    &group_id,
+                    2,
+                    2,
+                    2,
+                    &owner2.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    rec_sk,
+                    &group_id,
+                    2,
+                    &owner2.public_key(),
+                ),
+            })),
+        }
+        .sign(rec_sk)
+        .unwrap();
+
+        let rotated = store
+            .verify_and_sync_entries(&group_id, vec![(genesis.clone(), None), (rotate_entry, None)])
+            .expect("genuine RotateOwner with higher owner_epoch must be accepted even when head_seq rolls back");
+        assert_eq!(rotated.owner_epoch(), 2);
+        assert_eq!(rotated.head_seq(), 2);
+        store.save_pen_authority_log(&rotated).unwrap();
+
+        let after_rotate = store.get_pen(&group_id).unwrap();
+        assert_eq!(after_rotate.min_owner_epoch, 2);
+        assert_eq!(after_rotate.owner_epoch, 2);
+        assert_eq!(after_rotate.head_seq, 2);
+        assert_eq!(after_rotate.head_hash, rotated.head_hash());
+
+        // Subsequent downgrade back to epoch 1 (even with higher seq=3) MUST fail closed!
+        assert!(
+            store
+                .verify_and_sync_entries(
+                    &group_id,
+                    vec![(genesis, None), (add_bob, None), (revoke_bob, None)],
+                )
+                .is_err(),
+            "replaying retired epoch-1 chain after RotateOwner MUST fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_invite_bind_key_and_wipe_enforce_nofollow_mode_and_size_bounds() {
+        let dir = temp_dir("l5-nofollow");
+        let store = ClientStore::open(dir.clone()).expect("open store");
+        let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
+        let gid = GroupId::generate().expect("gid");
+        let inv_id = InviteId::generate().expect("inv");
+        let bind_path = store.pending_invite_bind_key_path(&gid, &inv_id);
+
+        // 1. Oversized bind_key file (> 32 bytes) fails closed via bounded .take(33).
+        atomic_write_private(&bind_path, &[0xAAu8; 64]).unwrap();
+        let err_big = store
+            .load_pending_invite_bind_key(&gid, &inv_id)
+            .expect_err("oversized bind_key must fail closed");
+        assert!(err_big.to_string().contains("expected 32, got 33"), "got: {err_big}");
+
+        // 2. Undersized bind_key file (< 32 bytes) fails closed.
+        atomic_write_private(&bind_path, &[0xBBu8; 16]).unwrap();
+        assert!(store.load_pending_invite_bind_key(&gid, &inv_id).is_err());
+
+        // Clean up normal file via hardened wipe.
+        store.delete_pending_invite_bind_key(&gid, &inv_id).unwrap();
+        assert!(!bind_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // 3. Overly permissive mode (0644) fails closed.
+            atomic_write_private(&bind_path, &[0xCCu8; 32]).unwrap();
+            std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err_mode = store
+                .load_pending_invite_bind_key(&gid, &inv_id)
+                .expect_err("0644 bind_key must fail closed");
+            assert!(err_mode.to_string().contains("permissive mode"), "got: {err_mode}");
+            std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            store.delete_pending_invite_bind_key(&gid, &inv_id).unwrap();
+
+            // 4. Symlink pointing to a valid 0600 32-byte victim file fails closed on BOTH
+            //    load_pending_invite_bind_key AND delete_pending_invite_bind_key without
+            //    overwriting or removing the victim!
+            let victim = dir.join("victim.dat");
+            let victim_bytes = [0x42u8; 32];
+            atomic_write_private(&victim, &victim_bytes).unwrap();
+            symlink(&victim, &bind_path).unwrap();
+
+            assert!(
+                store.load_pending_invite_bind_key(&gid, &inv_id).is_err(),
+                "symlink bind_key must fail closed via O_NOFOLLOW"
+            );
+            assert!(
+                store.delete_pending_invite_bind_key(&gid, &inv_id).is_err(),
+                "wipe_and_remove_private_file must refuse symlink via O_NOFOLLOW"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                victim_bytes,
+                "victim file behind symlink MUST NOT be wiped or modified"
+            );
+            std::fs::remove_file(&bind_path).unwrap();
+
+            // 5. Same O_NOFOLLOW guarantee for LocalFileKeychain::delete_secret.
+            let slot = KeychainSlot::pen_gmk(gid);
+            let slot_path = kc.slot_path(&slot);
+            symlink(&victim, &slot_path).unwrap();
+            assert!(
+                kc.delete_secret(&slot).is_err(),
+                "LocalFileKeychain::delete_secret must refuse symlink via O_NOFOLLOW"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                victim_bytes,
+                "victim behind keychain symlink MUST NOT be wiped"
+            );
+            std::fs::remove_file(&slot_path).unwrap();
+
+            // 6. Directory placed at bind_key path fails closed on both load and delete.
+            std::fs::create_dir(&bind_path).unwrap();
+            assert!(store.load_pending_invite_bind_key(&gid, &inv_id).is_err());
+            assert!(store.delete_pending_invite_bind_key(&gid, &inv_id).is_err());
+            std::fs::remove_dir(&bind_path).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

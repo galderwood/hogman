@@ -351,10 +351,20 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(inv_bob["ttl_secs"], 3600);
     assert_eq!(inv_bob["registry_synced"], true);
     let bob_invite_id = inv_bob["invite_id"].as_str().unwrap().to_owned();
-    let bob_invite_secret = inv_bob["invite_secret"].as_str().unwrap().to_owned();
-    assert_eq!(inv_bob["invite_secret_oob"], bob_invite_secret);
-    assert_eq!(inv_bob["submit_token"].as_str().unwrap().len(), 64);
-    assert_eq!(inv_bob["bind_key"].as_str().unwrap().len(), 64);
+    let bob_invite_secret = inv_bob["invite_secret_oob"].as_str().unwrap().to_owned();
+    assert_eq!(bob_invite_secret.len(), 64);
+    assert!(
+        inv_bob.get("submit_token").is_none(),
+        "invite --json MUST NOT emit submit_token"
+    );
+    assert!(
+        inv_bob.get("bind_key").is_none(),
+        "invite --json MUST NOT emit bind_key"
+    );
+    assert!(
+        inv_bob.get("invite_secret").is_none(),
+        "invite --json MUST NOT emit duplicate invite_secret"
+    );
     assert_eq!(
         inv_bob["submit_token_hash_for_registry"]
             .as_str()
@@ -394,7 +404,14 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(join_bob["min_owner_epoch"], 1);
     assert_eq!(join_bob["is_host"], true);
     assert_eq!(join_bob["registry_synced"], true);
-    assert_eq!(join_bob["bind_mac"].as_str().unwrap().len(), 64);
+    assert!(
+        join_bob.get("bind_mac").is_none(),
+        "join stdout MUST NOT emit bind_mac"
+    );
+    assert!(
+        join_bob.get("submit_token").is_none(),
+        "online join stdout MUST NOT emit submit_token"
+    );
 
     // Bob syncing BEFORE Owner approval MUST fail closed (403 Forbidden from registry).
     let (pre_sync_ok, _, _) = run_hogman(
@@ -513,7 +530,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     )
     .await;
     let charlie_invite_id = inv_charlie["invite_id"].as_str().unwrap().to_owned();
-    let charlie_secret = inv_charlie["invite_secret"].as_str().unwrap().to_owned();
+    let charlie_secret = inv_charlie["invite_secret_oob"].as_str().unwrap().to_owned();
+    assert!(inv_charlie.get("submit_token").is_none());
+    assert!(inv_charlie.get("bind_key").is_none());
+    assert!(inv_charlie.get("invite_secret").is_none());
     let join_charlie = run_hogman_json(
         &charlie_dir,
         &[
@@ -535,6 +555,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         Some(&format!("{charlie_secret}\n")),
     )
     .await;
+    assert!(join_charlie.get("submit_token").is_none());
+    assert!(join_charlie.get("bind_mac").is_none());
     let charlie_dev_pk_hex = join_charlie["device_pubkey"].as_str().unwrap().to_owned();
     let approve_charlie = run_hogman_json(
         &owner_dir,
@@ -1005,7 +1027,64 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
     )
     .await;
     let iid_hex = inv["invite_id"].as_str().unwrap().to_owned();
-    let stolen_submit_token_hex = inv["submit_token"].as_str().unwrap().to_owned();
+    let inv_secret_oob_hex = inv["invite_secret_oob"].as_str().unwrap().to_owned();
+    assert!(inv.get("submit_token").is_none());
+    assert!(inv.get("bind_key").is_none());
+    assert!(inv.get("invite_secret").is_none());
+
+    // Offline `hogman join --offline --json` DOES emit `submit_token` (for manual Step-2
+    // submission) and NEVER emits `bind_mac`.
+    let offline_join_dir = tmp.join("offline-joiner");
+    let offline_join = run_hogman_json(
+        &offline_join_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &gid_hex,
+            "--genesis-hash",
+            &gh_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &iid_hex,
+            "--registry",
+            reg_url,
+            "--invite-secret-stdin",
+            "--offline",
+        ],
+        Some(&format!("{inv_secret_oob_hex}\n")),
+    )
+    .await;
+    assert_eq!(offline_join["registry_synced"], false);
+    assert_eq!(offline_join["submit_token"].as_str().unwrap().len(), 64);
+    assert!(
+        offline_join.get("bind_mac").is_none(),
+        "offline join MUST NOT emit bind_mac"
+    );
+
+    // `hogman kick --offline` MUST fail closed (preventing orphaned local GMK state).
+    let (kick_offline_ok, _, _) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "secpen",
+            "--device",
+            &pk_owner_hex,
+            "--confirm",
+            "--offline",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !kick_offline_ok,
+        "hogman kick --offline MUST fail closed"
+    );
 
     let rogue_sk = Ed25519SecretKey::generate().unwrap();
     let rogue_kem = HybridKemKeyPair::generate().unwrap();
@@ -1027,11 +1106,11 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
         rogue_kem.public_key().unwrap(),
     )
     .unwrap();
-    let submit_token_arr: [u8; 32] = hex::decode(&stolen_submit_token_hex)
+    let inv_secret_arr: [u8; 32] = hex::decode(&inv_secret_oob_hex)
         .unwrap()
         .try_into()
         .unwrap();
-    let stolen_token = hogman_dag::SubmitToken::from_bytes(submit_token_arr);
+    let stolen_token = InviteSecret::from_bytes(inv_secret_arr).submit_token();
 
     let client =
         hogman_cli::registry_client::RegistryClient::new(registry.public_url.clone(), true)
@@ -1190,6 +1269,675 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
 
     mock_cancel.cancel();
     let _ = mock_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url_and_accepts_rotate_owner() {
+    use std::collections::BTreeSet;
+
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use hogman_cli::registry_client::{RegistryClient, WrapUpload};
+    use hogman_dag::{
+        DirectorySnapshot, EmitCheckpointOp, Gmk, LogOp, PROTOCOL_VERSION, RecoveryPhrase,
+        RotateOwnerOp, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_owner_rotate, wrap_gmk,
+    };
+
+    let tmp = make_temp_dir("rollback-pin");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let charlie_dir = tmp.join("charlie");
+    let dave_dir = tmp.join("dave");
+    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
+    let reg_url = registry.public_url.as_str().trim_end_matches('/').to_owned();
+
+    // 1. Owner initializes pen (seq=1), onboards Bob (seq=2) and Charlie (seq=3), creates a
+    //    subpen (seq=4), and kicks Bob (seq=5, RevokeDevice(Bob), gmk_epoch=2).
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "rbpen",
+            "--name",
+            "Rollback Pin Pen",
+            "--registry",
+            &reg_url,
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let gh_hex = init_json["genesis_hash"].as_str().unwrap().to_owned();
+    let pk_owner_hex = init_json["pk_owner"].as_str().unwrap().to_owned();
+    let recovery_phrase_str = init_json["recovery_phrase"].as_str().unwrap().to_owned();
+    let gid = GroupId::from_hex(&gid_hex).unwrap();
+
+    // Onboard Bob (seq=2)
+    let inv_bob = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "rbpen"],
+        None,
+    )
+    .await;
+    let bob_iid = inv_bob["invite_id"].as_str().unwrap().to_owned();
+    let bob_secret = inv_bob["invite_secret_oob"].as_str().unwrap().to_owned();
+    let join_bob = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &gid_hex,
+            "--genesis-hash",
+            &gh_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &bob_iid,
+            "--registry",
+            &reg_url,
+            "--invite-secret-stdin",
+        ],
+        Some(&format!("{bob_secret}\n")),
+    )
+    .await;
+    let bob_pk_hex = join_bob["device_pubkey"].as_str().unwrap().to_owned();
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "rbpen",
+            "--invite-id",
+            &bob_iid,
+        ],
+        None,
+    )
+    .await;
+    let _ = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "sync", "--group-id", &gid_hex],
+        None,
+    )
+    .await;
+
+    // Onboard Charlie (seq=3)
+    let inv_charlie = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "rbpen"],
+        None,
+    )
+    .await;
+    let charlie_iid = inv_charlie["invite_id"].as_str().unwrap().to_owned();
+    let charlie_secret = inv_charlie["invite_secret_oob"].as_str().unwrap().to_owned();
+    let join_charlie = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &gid_hex,
+            "--genesis-hash",
+            &gh_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &charlie_iid,
+            "--registry",
+            &reg_url,
+            "--invite-secret-stdin",
+        ],
+        Some(&format!("{charlie_secret}\n")),
+    )
+    .await;
+    let charlie_pk_hex = join_charlie["device_pubkey"].as_str().unwrap().to_owned();
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "rbpen",
+            "--invite-id",
+            &charlie_iid,
+        ],
+        None,
+    )
+    .await;
+
+    // Create subpens `ops` (seq=4) and `ops2` (seq=5), then kick Bob (seq=6, RevokeDevice(Bob)).
+    for sp in ["ops", "ops2"] {
+        let _ = run_hogman_json(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "subpen",
+                "create",
+                "--pen",
+                "rbpen",
+                "--subpen",
+                sp,
+            ],
+            None,
+        )
+        .await;
+    }
+    let kick_bob = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "rbpen",
+            "--device",
+            &bob_pk_hex,
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(kick_bob["entry_seq"], 6);
+    assert_eq!(kick_bob["gmk_epoch"], 2);
+
+    // Charlie syncs cleanly to seq=6 (persisting RevokeDevice(Bob) + head_seq=6 pin).
+    let charlie_sync_6 = run_hogman_json(
+        &charlie_dir,
+        &["--allow-insecure-http", "--json", "sync", "--group-id", &gid_hex],
+        None,
+    )
+    .await;
+    assert_eq!(charlie_sync_6["head_seq"], 6);
+    assert_eq!(charlie_sync_6["gmk_epoch"], 2);
+    assert_eq!(charlie_sync_6["gmk_unwrap_ok"], true);
+
+    // Prepare a real Step-2 InviteSubmission from Dave so Owner's `hogman approve` passes
+    // Step-2 verification and reaches `sync_authority_state_from_registry` against the rogue registry.
+    let inv_dave = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "rbpen"],
+        None,
+    )
+    .await;
+    let dave_iid_hex = inv_dave["invite_id"].as_str().unwrap().to_owned();
+    let dave_secret = inv_dave["invite_secret_oob"].as_str().unwrap().to_owned();
+    let _ = run_hogman_json(
+        &dave_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &gid_hex,
+            "--genesis-hash",
+            &gh_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &dave_iid_hex,
+            "--registry",
+            &reg_url,
+            "--invite-secret-stdin",
+        ],
+        Some(&format!("{dave_secret}\n")),
+    )
+    .await;
+
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_sk_bytes: [u8; 32] = owner_kc
+        .load_secret(&KeychainSlot::owner_key(gid))
+        .unwrap()
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let owner_sk = Ed25519SecretKey::from_bytes(owner_sk_bytes);
+    let honest_client = RegistryClient::new(registry.public_url.clone(), true).unwrap();
+    let dave_iid_arr: [u8; 16] = hex::decode(&dave_iid_hex).unwrap().try_into().unwrap();
+    let dave_iid = InviteId(dave_iid_arr);
+    let dave_sub = honest_client
+        .get_invite_submission(&owner_sk, &gid, &dave_iid)
+        .await
+        .expect("fetch Dave Step-2 submission");
+    let dave_sub_hex = hex::encode(dave_sub.to_canonical_cbor().unwrap());
+
+    // 2. Build a rogue/compromised mock registry serving a TRUNCATED log (seqs 1..=5 ONLY,
+    //    cutting off RevokeDevice(Bob) at seq 6!).
+    let mut owner_store_snap = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_state_6 = owner_store_snap
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("owner authority log at seq 6");
+    assert_eq!(owner_state_6.head_seq(), 6);
+    let seq6_hash = owner_state_6.head_hash();
+    let seq5_hash = owner_state_6.entry_hash(5).unwrap();
+    let truncated_entries_json: Vec<Value> = (1..=5u64)
+        .map(|seq| {
+            let e = owner_state_6.entry(seq).unwrap();
+            serde_json::json!({
+                "seq": seq,
+                "owner_epoch": e.body.owner_epoch,
+                "entry_hash": e.entry_hash().unwrap().to_hex(),
+                "is_spine": seq == 1,
+                "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+            })
+        })
+        .collect();
+    let rogue_entries_body = serde_json::to_vec(&serde_json::json!({
+        "group_id": gid_hex,
+        "head_seq": 5,
+        "head_hash": seq5_hash.to_hex(),
+        "owner_epoch": 1,
+        "recovery_epoch": 1,
+        "gmk_epoch": 1,
+        "frozen": false,
+        "plan_tier": "free",
+        "pinned_relay_url": "https://relay1.hogman.example",
+        "allowed_relay_urls": ["https://relay1.hogman.example"],
+        "entries": truncated_entries_json,
+        "has_more": false,
+        "next_since_seq": 5,
+    }))
+    .unwrap();
+    let rogue_invite_body = serde_json::to_vec(&serde_json::json!({
+        "invite_id": dave_iid_hex,
+        "expires_at": 4_000_000_000i64,
+        "submitted": true,
+        "submission_cbor_hex": dave_sub_hex,
+    }))
+    .unwrap();
+
+    let rogue_entries_arc = Arc::new(rogue_entries_body);
+    let rogue_invite_arc = Arc::new(rogue_invite_body);
+    let rogue_app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/entries",
+            get({
+                let body = rogue_entries_arc.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/invites/{invite_id}",
+            get({
+                let body = rogue_invite_arc.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+    let rogue_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_url = format!("http://{rogue_addr}");
+    let rogue_cancel = CancellationToken::new();
+    let rogue_cancel_srv = rogue_cancel.clone();
+    let rogue_task = tokio::spawn(async move {
+        let _ = axum::serve(rogue_listener, rogue_app)
+            .with_graceful_shutdown(async move { rogue_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 3. Member `hogman sync` against rogue truncated registry MUST fail closed AND preserve
+    //    local authority log (RevokeDevice evidence), pinned (head_seq, head_hash), and registry_url!
+    let charlie_log_path = charlie_dir.join("logs").join(format!("{gid_hex}.json"));
+    let charlie_log_before = std::fs::read(&charlie_log_path).unwrap();
+    let (charlie_trunc_ok, _, charlie_trunc_err) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_trunc_ok,
+        "member `hogman sync` MUST fail closed on truncated intra-epoch log!"
+    );
+    assert!(
+        charlie_trunc_err.contains("rollback"),
+        "expected rollback diagnostic on member sync, got: {charlie_trunc_err}"
+    );
+    assert_eq!(
+        std::fs::read(&charlie_log_path).unwrap(),
+        charlie_log_before,
+        "local authority log on disk (with RevokeDevice) MUST NOT be overwritten on rejected sync"
+    );
+    let charlie_store_after = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_after = charlie_store_after.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_after.head_seq, 6);
+    assert_eq!(charlie_rec_after.head_hash, seq6_hash);
+    assert_eq!(
+        charlie_rec_after.registry_url, registry.public_url,
+        "one-off --registry must not mutate stored registry_url"
+    );
+
+    // 4. L3 check: one-off `--registry` on an honest alternate URL (`localhost` alias) does NOT
+    //    mutate stored `rec.registry_url`, whereas `--registry <url> --save-registry` DOES persist it.
+    let alt_honest_url = Url::parse(&format!(
+        "http://localhost:{}",
+        registry.public_url.port().unwrap()
+    ))
+    .unwrap();
+    let sync_one_off = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            alt_honest_url.as_str().trim_end_matches('/'),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_one_off["gmk_unwrap_ok"], true);
+    let charlie_after_one_off = ClientStore::open(charlie_dir.clone()).unwrap();
+    assert_eq!(
+        charlie_after_one_off.get_pen(&gid).unwrap().registry_url,
+        registry.public_url,
+        "one-off --registry without --save-registry MUST NOT overwrite persisted registry_url"
+    );
+    let sync_saved_reg = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            alt_honest_url.as_str().trim_end_matches('/'),
+            "--save-registry",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_saved_reg["gmk_unwrap_ok"], true);
+    let charlie_after_save_reg = ClientStore::open(charlie_dir.clone()).unwrap();
+    assert_eq!(
+        charlie_after_save_reg.get_pen(&gid).unwrap().registry_url,
+        alt_honest_url,
+        "--registry with --save-registry MUST persist updated registry_url"
+    );
+
+    // 5. Owner `hogman approve` AND `hogman kick` against rogue truncated registry MUST fail
+    //    closed without erasing local authority log (RevokeDevice evidence) or pending bind_key!
+    let owner_log_path = owner_dir.join("logs").join(format!("{gid_hex}.json"));
+    let owner_log_before = std::fs::read(&owner_log_path).unwrap();
+    {
+        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+        let mut rec = owner_store.get_pen(&gid).unwrap().clone();
+        rec.registry_url = Url::parse(&rogue_url).unwrap();
+        owner_store.upsert_pen(rec).unwrap();
+    }
+
+    let (owner_approve_ok, _, owner_approve_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "rbpen",
+            "--invite-id",
+            &dave_iid_hex,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !owner_approve_ok,
+        "owner `hogman approve` MUST fail closed on truncated intra-epoch log!"
+    );
+    assert!(
+        owner_approve_err.contains("rollback"),
+        "expected rollback diagnostic on owner approve, got: {owner_approve_err}"
+    );
+    assert_eq!(
+        std::fs::read(&owner_log_path).unwrap(),
+        owner_log_before,
+        "owner authority log on disk MUST remain intact after rejected approve"
+    );
+
+    let (owner_kick_ok, _, owner_kick_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "rbpen",
+            "--device",
+            &charlie_pk_hex,
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !owner_kick_ok,
+        "owner `hogman kick` MUST fail closed on truncated intra-epoch log!"
+    );
+    assert!(
+        owner_kick_err.contains("rollback"),
+        "expected rollback diagnostic on owner kick, got: {owner_kick_err}"
+    );
+    assert_eq!(
+        std::fs::read(&owner_log_path).unwrap(),
+        owner_log_before,
+        "owner authority log on disk MUST remain intact after rejected kick"
+    );
+    let owner_store_after_rogue = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_rec_after_rogue = owner_store_after_rogue.get_pen(&gid).unwrap();
+    assert_eq!(owner_rec_after_rogue.head_seq, 6);
+    assert_eq!(owner_rec_after_rogue.head_hash, seq6_hash);
+    assert!(
+        owner_store_after_rogue
+            .load_pending_invite_bind_key(&gid, &dave_iid)
+            .unwrap()
+            .is_some(),
+        "rejected approve must not delete pending invite bind_key"
+    );
+
+    // 6. Genuine `RotateOwner` (owner_epoch 1 -> 2, rolling back to seq=3 so RotateOwner is
+    //    seq=4 and post-recovery EmitCheckpoint is seq=5 < pinned head_seq=6!) committed to the
+    //    live registry MUST be accepted cleanly by Charlie's `hogman sync`!
+    let rec_phrase = RecoveryPhrase::parse(&recovery_phrase_str).unwrap();
+    let rec_secrets = rec_phrase.derive_secrets();
+    let sk_recovery = rec_secrets.sk_recovery();
+    let pk_recovery = rec_secrets.pk_recovery();
+    let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let new_gmk = Gmk::generate().unwrap();
+    let seq3_hash = owner_state_6.entry_hash(3).unwrap();
+    let dir_epoch2 = DirectorySnapshot {
+        pen_name: "Rollback Pin Pen".to_owned(),
+        pen_slug: "rbpen".to_owned(),
+        ..Default::default()
+    };
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 4,
+        prev_hash: seq3_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: new_owner_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 3,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 3,
+            key_commit: compute_key_commit(&gid, 2, 3, &new_gmk),
+            recovery_wrap: wrap_gmk(
+                &new_gmk,
+                owner_state_6.ek_recovery(),
+                &gid,
+                2,
+                3,
+                &pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &new_gmk,
+                &gid,
+                2,
+                3,
+                4,
+                &new_owner_sk.public_key(),
+                &dir_epoch2,
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                sk_recovery,
+                &gid,
+                2,
+                &new_owner_sk.public_key(),
+            ),
+        })),
+    }
+    .sign(sk_recovery)
+    .unwrap();
+
+    // Build rotated GMK wraps for all 3 devices active at rollback_to_seq=3 (owner, bob, charlie).
+    let mut rotate_wraps = Vec::new();
+    for seq in 1..=3u64 {
+        let e = owner_state_6.entry(seq).unwrap();
+        let (dev_pk, dev_ek) = match &e.body.op {
+            LogOp::Genesis(g) => (g.initial_device_pubkey, &g.initial_device_ek),
+            LogOp::AddDevice(a) => (a.device_pubkey, &a.device_ek),
+            other => panic!("unexpected op at seq {seq}: {other:?}"),
+        };
+        let w = wrap_gmk(&new_gmk, dev_ek, &gid, 2, 3, &dev_pk).unwrap();
+        rotate_wraps.push(WrapUpload::from_wrapped_gmk(2, 3, &dev_pk, &w).unwrap());
+    }
+    let rot_commit = honest_client
+        .append_entry(sk_recovery, &gid, &rotate_entry, None, &rotate_wraps)
+        .await
+        .expect("commit genuine RotateOwner to live registry");
+    assert_eq!(rot_commit.seq, 4);
+    assert_eq!(rot_commit.owner_epoch, 2);
+    assert_eq!(rot_commit.gmk_epoch, 3);
+
+    // New owner emits post-recovery EmitCheckpoint at seq=5 (still < Charlie's old head_seq=6!).
+    let mut post_rot_state = owner_state_6.clone();
+    post_rot_state.apply_entry(rotate_entry.clone(), None).unwrap();
+    let cp_blob = post_rot_state.build_checkpoint_blob().unwrap();
+    let cp_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 5,
+        prev_hash: post_rot_state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&new_owner_sk)
+    .unwrap();
+    let cp_commit = honest_client
+        .append_entry(&new_owner_sk, &gid, &cp_entry, Some(&cp_blob), &[])
+        .await
+        .expect("commit post-RotateOwner EmitCheckpoint");
+    assert_eq!(cp_commit.seq, 5);
+    assert_eq!(cp_commit.owner_epoch, 2);
+
+    // Charlie (previously pinned at owner_epoch=1, head_seq=6) syncs cleanly into
+    // owner_epoch=2, head_seq=5 (< 6) and unwraps the new epoch-2 GMK!
+    let charlie_sync_rot = run_hogman_json(
+        &charlie_dir,
+        &["--allow-insecure-http", "--json", "sync", "--group-id", &gid_hex],
+        None,
+    )
+    .await;
+    assert_eq!(charlie_sync_rot["owner_epoch"], 2);
+    assert_eq!(charlie_sync_rot["head_seq"], 5);
+    assert_eq!(charlie_sync_rot["gmk_epoch"], 3);
+    assert_eq!(charlie_sync_rot["gmk_unwrap_ok"], true);
+    let mut charlie_store_rot = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_rot = charlie_store_rot.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_rot.owner_epoch, 2);
+    assert_eq!(charlie_rec_rot.min_owner_epoch, 2);
+    assert_eq!(charlie_rec_rot.head_seq, 5);
+    assert_eq!(charlie_rec_rot.head_hash, cp_entry.entry_hash().unwrap());
+    // Persisted post-RotateOwner authority log reloads cleanly from disk!
+    let charlie_reloaded = charlie_store_rot
+        .load_pen_authority_log(&gid)
+        .expect("reload post-RotateOwner log from disk")
+        .expect("log file present");
+    assert_eq!(charlie_reloaded.owner_epoch(), 2);
+    assert_eq!(charlie_reloaded.head_seq(), 5);
+
+    // After advancing to owner_epoch=2, the rogue epoch-1 registry MUST still be rejected!
+    let (charlie_downgrade_ok, _, _) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_downgrade_ok,
+        "replaying epoch-1 log after advancing to owner_epoch=2 MUST fail closed"
+    );
+
+    rogue_cancel.cancel();
+    let _ = rogue_task.await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

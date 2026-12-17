@@ -209,9 +209,13 @@ pub enum Commands {
         #[arg(long)]
         pen: Option<String>,
 
-        /// Optional registry base URL override (defaults to pinned `PenClientRecord.registry_url`).
+        /// Optional one-off registry base URL override (does not overwrite pinned `registry_url` unless `--save-registry` is also passed).
         #[arg(long)]
         registry: Option<Url>,
+
+        /// Permanently save the `--registry` override into this pen's stored `registry_url`.
+        #[arg(long, requires = "registry")]
+        save_registry: bool,
     },
 
     /// Issue a Layer-0 ACME `CertGrant` (Root-Pen or Sub-Pen scope) with zero-CBOR `ns1` attestation.
@@ -241,7 +245,8 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Revoke a device from a pen (high-privilege Owner operation rotating `GMK`).
+    /// Revoke a device from a pen (high-privilege Owner operation rotating `GMK` and
+    /// posting `RevokeDevice` + rotated wraps atomically to `hogman-registry`).
     Kick {
         /// Pen slug.
         #[arg(long)]
@@ -254,10 +259,6 @@ pub enum Commands {
         /// Confirm high-privilege Owner revocation interactively.
         #[arg(long)]
         confirm: bool,
-
-        /// Rotate GMK and record `RevokeDevice` locally without POSTing to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
     },
 
     /// Manage Sub-Pens and Sub-Pen scope commitments.
@@ -743,7 +744,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
             store.save_pending_invite_bind_key(&rec.group_id, &invite_id, &bind_key)?;
 
-            let invite_secret_hex = hex::encode(invite_secret.as_bytes());
+            let invite_secret_hex = zeroize::Zeroizing::new(hex::encode(invite_secret.as_bytes()));
             if cli.json {
                 println!(
                     "{}",
@@ -752,10 +753,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         "genesis_hash": rec.genesis_hash.to_hex(),
                         "pk_owner": rec.genesis_pk_owner.to_hex(),
                         "invite_id": hex::encode(invite_id.as_bytes()),
-                        "submit_token": hex::encode(submit_token.as_bytes()),
-                        "bind_key": hex::encode(bind_key.as_bytes()),
-                        "invite_secret": invite_secret_hex,
-                        "invite_secret_oob": invite_secret_hex,
+                        "invite_secret_oob": &*invite_secret_hex,
                         "submit_token_hash_for_registry": hex::encode(submit_hash.as_bytes()),
                         "ttl_secs": ttl_secs,
                         "registry_synced": registry_synced,
@@ -778,7 +776,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 );
                 println!(
                     "  InviteSecret OOB:  {} (share out-of-band; bind_key never sent to registry)",
-                    invite_secret_hex
+                    &*invite_secret_hex
                 );
             }
             Ok(())
@@ -851,18 +849,17 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 registry_synced = true;
             }
 
-            let out = serde_json::json!({
-                "group_id": prepared.group_id.to_hex(),
-                "genesis_hash": prepared.genesis_hash.to_hex(),
-                "pk_owner": prepared.pk_owner.to_hex(),
-                "invite_id": hex::encode(prepared.invite_id.as_bytes()),
-                "device_pubkey": prepared.device_pubkey.to_hex(),
-                "bind_mac": hex::encode(prepared.submission.bind_mac.as_bytes()),
-                "submit_token": hex::encode(prepared.submit_token.as_bytes()),
-                "min_owner_epoch": prepared.min_owner_epoch,
-                "is_host": host,
-                "registry_synced": registry_synced,
-            });
+            let out = JoinOutput {
+                group_id: prepared.group_id.to_hex(),
+                genesis_hash: prepared.genesis_hash.to_hex(),
+                pk_owner: prepared.pk_owner.to_hex(),
+                invite_id: hex::encode(prepared.invite_id.as_bytes()),
+                device_pubkey: prepared.device_pubkey.to_hex(),
+                min_owner_epoch: prepared.min_owner_epoch,
+                is_host: host,
+                registry_synced,
+                submit_token: offline.then(|| hex::encode(prepared.submit_token.as_bytes())),
+            };
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
@@ -997,6 +994,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             group_id,
             pen,
             registry,
+            save_registry,
         } => {
             let mut store = ClientStore::open(state_dir.clone())?;
             let rec = resolve_pinned_pen(&store, group_id.as_deref(), pen.as_deref())?.clone();
@@ -1301,7 +1299,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 .get_pen(&rec.group_id)
                 .cloned()
                 .unwrap_or_else(|| rec.clone());
-            updated_rec.registry_url = target_registry;
+            if save_registry {
+                updated_rec.registry_url = target_registry;
+            }
             updated_rec.head_seq = state.head_seq();
             updated_rec.head_hash = state.head_hash();
             updated_rec.owner_epoch = state.owner_epoch();
@@ -1548,7 +1548,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             pen,
             device,
             confirm,
-            offline,
         } => {
             if !confirm {
                 bail!(
@@ -1563,14 +1562,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
             let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
 
-            let (mut state, client_opt) = sync_owner_log_or_local(
-                &mut store,
-                &rec,
-                &sk_owner,
-                cli.allow_insecure_http,
-                offline,
-            )
-            .await?;
+            let client = RegistryClient::new(rec.registry_url.clone(), cli.allow_insecure_http)?;
+            let (mut state, _meta) =
+                sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id)
+                    .await?;
 
             if !state.active_devices().contains_key(&target_pk) {
                 bail!(
@@ -1654,14 +1649,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
 
             store.persist_pending_op(&revoke_entry)?;
-            let mut registry_synced = false;
-            if let Some(client) = client_opt {
-                client
-                    .append_entry(&sk_owner, &rec.group_id, &revoke_entry, None, &wraps)
-                    .await?;
-                store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
-                registry_synced = true;
-            }
+            client
+                .append_entry(&sk_owner, &rec.group_id, &revoke_entry, None, &wraps)
+                .await?;
+            store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
+            let registry_synced = true;
 
             store_pen_gmk(&keychain, rec.group_id, &new_gmk)?;
             let mut updated_rec = store
@@ -2173,6 +2165,20 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct JoinOutput {
+    group_id: String,
+    genesis_hash: String,
+    pk_owner: String,
+    invite_id: String,
+    device_pubkey: String,
+    min_owner_epoch: u64,
+    is_host: bool,
+    registry_synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submit_token: Option<String>,
+}
+
 struct PreparedJoin {
     group_id: GroupId,
     genesis_hash: EntryHash,
@@ -2284,18 +2290,17 @@ pub fn execute_join_with_secret(
         DEFAULT_PEN_APEX.to_string(),
     )?;
 
-    Ok(serde_json::json!({
-        "group_id": prepared.group_id.to_hex(),
-        "genesis_hash": prepared.genesis_hash.to_hex(),
-        "pk_owner": prepared.pk_owner.to_hex(),
-        "min_owner_epoch": prepared.min_owner_epoch,
-        "invite_id": hex::encode(prepared.invite_id.as_bytes()),
-        "submit_token": hex::encode(prepared.submit_token.as_bytes()),
-        "device_pubkey": prepared.device_pubkey.to_hex(),
-        "is_host": host,
-        "bind_mac": hex::encode(prepared.submission.bind_mac.as_bytes()),
-        "registry_synced": false,
-    }))
+    Ok(serde_json::to_value(JoinOutput {
+        group_id: prepared.group_id.to_hex(),
+        genesis_hash: prepared.genesis_hash.to_hex(),
+        pk_owner: prepared.pk_owner.to_hex(),
+        invite_id: hex::encode(prepared.invite_id.as_bytes()),
+        device_pubkey: prepared.device_pubkey.to_hex(),
+        min_owner_epoch: prepared.min_owner_epoch,
+        is_host: host,
+        registry_synced: false,
+        submit_token: Some(hex::encode(prepared.submit_token.as_bytes())),
+    })?)
 }
 
 fn unix_now_secs() -> i64 {
@@ -2526,26 +2531,46 @@ async fn reconstruct_and_verify_entries(
         .iter()
         .enumerate()
         .all(|(idx, (e, _))| e.body.seq == (idx as u64) + 1);
+    let latest_cp_idx = pairs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
+        .map(|(i, _)| i);
+    let reconstruct_from_cp =
+        |store: &mut ClientStore, cp_idx: usize| -> anyhow::Result<AuthorityState> {
+            let genesis = &pairs[0].0;
+            let spine: Vec<_> = pairs[1..cp_idx]
+                .iter()
+                .filter(|(e, _)| e.body.op.is_spine_op())
+                .map(|(e, _)| e.clone())
+                .collect();
+            let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
+            let cp_blob = cp_blob_opt
+                .as_ref()
+                .expect("checkpoint blob checked present");
+            let tail = &pairs[cp_idx + 1..];
+            Ok(store.verify_and_load_cold_start_spine(
+                group_id, genesis, &spine, cp_entry, cp_blob, tail,
+            )?)
+        };
     let state = if contiguous {
-        store.verify_and_sync_entries(group_id, pairs)?
+        match store.verify_and_sync_entries(group_id, pairs.clone()) {
+            Ok(st) => st,
+            Err(crate::CliError::Dag(hogman_dag::DagError::RollbackRejected(_)))
+                if latest_cp_idx.is_some() =>
+            {
+                // Active chain after RotateOwner rollback past a GMK-rotating op may jump over
+                // rolled-back gmk_epochs; verify cleanly via spine + checkpoint.
+                reconstruct_from_cp(store, latest_cp_idx.expect("checked Some"))?
+            }
+            Err(err) => return Err(err.into()),
+        }
     } else {
-        let cp_idx = pairs
-            .iter()
-            .enumerate()
-            .skip(1)
-            .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
-            .map(|(i, _)| i)
-            .ok_or_else(|| {
-                anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
-            })?;
-        let genesis = &pairs[0].0;
-        let spine: Vec<_> = pairs[1..cp_idx].iter().map(|(e, _)| e.clone()).collect();
-        let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
-        let cp_blob = cp_blob_opt
-            .as_ref()
-            .expect("checkpoint blob checked present");
-        let tail = &pairs[cp_idx + 1..];
-        store.verify_and_load_cold_start_spine(group_id, genesis, &spine, cp_entry, cp_blob, tail)?
+        let cp_idx = latest_cp_idx.ok_or_else(|| {
+            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
+        })?;
+        reconstruct_from_cp(store, cp_idx)?
     };
     Ok(state)
 }
@@ -2727,6 +2752,23 @@ mod tests {
             vec!["hogman", "sync", "--pen", "myfarm"],
             vec![
                 "hogman",
+                "sync",
+                "--pen",
+                "myfarm",
+                "--registry",
+                "https://alt-registry.example.net",
+            ],
+            vec![
+                "hogman",
+                "sync",
+                "--pen",
+                "myfarm",
+                "--registry",
+                "https://alt-registry.example.net",
+                "--save-registry",
+            ],
+            vec![
+                "hogman",
                 "issue-grant",
                 "--pen",
                 "myfarm",
@@ -2755,7 +2797,6 @@ mod tests {
                 "--device",
                 "0000000000000000000000000000000000000000000000000000000000000000",
                 "--confirm",
-                "--offline",
             ],
             vec!["hogman", "subpen", "commit", "--pen", "myfarm", "--subpen", "dev"],
             vec!["hogman", "subpen", "create", "--pen", "myfarm", "--subpen", "dev"],
@@ -2781,6 +2822,25 @@ mod tests {
             assert!(
                 Cli::try_parse_from(argv.clone()).is_ok(),
                 "failed parsing {argv:?}"
+            );
+        }
+
+        for argv in [
+            vec![
+                "hogman",
+                "kick",
+                "--pen",
+                "myfarm",
+                "--device",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--confirm",
+                "--offline",
+            ],
+            vec!["hogman", "sync", "--pen", "myfarm", "--save-registry"],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_err(),
+                "expected invalid CLI invocation to fail closed: {argv:?}"
             );
         }
     }
@@ -3043,6 +3103,16 @@ mod tests {
         )
         .expect("hogman join must succeed and persist Genesis pin");
         assert_eq!(join_out["min_owner_epoch"], 1);
+        assert_eq!(join_out["registry_synced"], false);
+        assert!(
+            join_out.get("bind_mac").is_none(),
+            "join stdout MUST NOT emit bind_mac"
+        );
+        assert_eq!(
+            join_out["submit_token"].as_str().unwrap().len(),
+            64,
+            "offline join output must include submit_token for manual Step-2 submission"
+        );
 
         // Verify ClientStore immediately holds the pinned PenClientRecord!
         let mut store = ClientStore::open(dir.clone()).unwrap();

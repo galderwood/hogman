@@ -16,8 +16,8 @@ See [docs/v2-architecture.md](docs/v2-architecture.md) for the locked V2 archite
 | `crates/hogman-cli` | Lib + `hogman` | Desktop client daemon, blind `CONNECT` PQ SNI-pinning proxy, local `127.0.0.1` Admin UI, read-only Native Messaging host, `hogman doctor`, game client |
 | `crates/hogman-hostd` | Lib + `hogman-hostd` | Host daemon, RFC 9113 triple-lock + `Set-Cookie` guard, `cap-std` confined static folders, Direct-Only game barrier, sealed `FROM scratch` sidecar |
 | `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library for iOS 17.0+ (`libhogman.a`) and Android (`libhogman.so`) VPN-free WebView isolation |
-| `crates/hogman-registry` | Lib + `hogman-registry` | Payload-blind `GroupID`-partitioned SQLite authority log, wrap store, ACL push stream, role-scoped pinned mTLS internal API |
-| `crates/hogman-relay` | Lib + `hogman-relay` | Zero-fork per-`GroupID` relay on `iroh-relay` `RelayedStream` + V3 URL-bound handshake + standalone `noq` QAD `:7842` listener |
+
+All client and host code that runs on users' machines is open source in this repository. The hosted payload-blind registry and relay services are maintained separately in private operations infrastructure.
 
 ## Building & Checking
 

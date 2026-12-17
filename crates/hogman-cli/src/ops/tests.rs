@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,10 +16,8 @@ use hogman_dag::{
     UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key, encrypt_directory,
     sign_device_pop, wrap_gmk,
 };
-use hogman_registry::api::{PublicApiState, build_public_router};
-use hogman_registry::relay_sync::RelaySyncService;
-use hogman_registry::store::{RegistryStore, StoreConfig};
 
+use crate::mock_registry::MockRegistry;
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, InMemoryKeychain, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
@@ -520,29 +518,8 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
 #[tokio::test]
 async fn kick_device_preserves_published_directory_shares_when_local_directory_cleared() {
     let work = TempDirGuard::new("kick-preserve");
-    hogman_registry::ensure_crypto_provider();
-    let reg_store = Arc::new(
-        RegistryStore::open(
-            &work.path().join("registry.sqlite"),
-            StoreConfig::new(vec!["https://relay.example.net".to_owned()]).unwrap(),
-        )
-        .unwrap(),
-    );
-    let relay_sync = Arc::new(RelaySyncService::new(reg_store.clone(), Vec::new(), None));
-    let app = build_public_router(PublicApiState::new(reg_store, relay_sync));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let registry_url = Url::parse(&format!("http://{addr}")).unwrap();
-    let cancel = CancellationToken::new();
-    let cancel_srv = cancel.clone();
-    let reg_task = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { cancel_srv.cancelled().await })
-        .await;
-    });
+    let registry = MockRegistry::start().await;
+    let registry_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
     let keychain = InMemoryKeychain::new();
@@ -644,8 +621,7 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     );
     assert!(!inline_dir.members.contains_key(&member_pk));
 
-    cancel.cancel();
-    let _ = reg_task.await;
+    registry.shutdown().await;
 }
 
 #[test]

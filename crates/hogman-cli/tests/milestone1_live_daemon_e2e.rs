@@ -1,7 +1,8 @@
 //! Milestone 1 Live Runtime End-to-End Integration Tests:
 //!
 //! 1. `milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_revocation`:
-//!    - Boots real `hogman-registry`, real `hogman-relay`, local mock HTTPS ACME v2 CA +
+//!    - Boots the loopback in-memory mock HTTP registry (`MockRegistry`), direct loopback
+//!      `iroh` transport (`allow_relay_disabled = true`), local mock HTTPS ACME v2 CA +
 //!      mock `ns1`, and a real loopback HTTP app server (`GET /hello -> 200 "hello-from-hostd-v2"`).
 //!    - Owner runs `init`, Host runs `join --host`, Owner runs `approve --is-host`,
 //!      Owner runs `issue-grant`, Owner runs `share add` (`app--<pen>.p.hogman-test.jp.net`),
@@ -33,6 +34,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -59,6 +62,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Message};
 use url::Url;
 
+use common::mock_registry::MockRegistry;
 use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
 use hogman_acme::{HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
 use hogman_cli::admin_ui::{
@@ -79,12 +83,6 @@ use hogman_hostd::config::{
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::ssrf::IdentityHeaderConfig;
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
-use hogman_registry::api::{PublicApiState, build_public_router};
-use hogman_registry::relay_sync::{RelaySyncService, RelayTargetConfig};
-use hogman_registry::store::{RegistryStore, StoreConfig};
-use hogman_relay::acl::{AclPushAuth, AclStore};
-use hogman_relay::metrics::RelayMetrics;
-use hogman_relay::router::{AdminHttpServer, RelayHttpConfig, RelayHttpServer, RelayRouter, RouterConfig};
 
 const TEST_PEN_SLUG: &str = "m1farm";
 const TEST_PEN_APEX: &str = "p.hogman-test.jp.net";
@@ -147,111 +145,6 @@ async fn run_hogman_json(state_dir: &Path, args: &[&str], stdin_data: Option<&st
     );
     serde_json::from_str(&stdout)
         .unwrap_or_else(|err| panic!("invalid JSON from hogman {args:?}: {err}\nstdout:\n{stdout}"))
-}
-
-// ---------------------------------------------------------------------------
-// Live hogman-relay + hogman-registry harnesses
-// ---------------------------------------------------------------------------
-
-struct LiveRelay {
-    relay_url: Url,
-    admin_url: String,
-    bearer: String,
-    acl_store: Arc<AclStore>,
-    relay_server: RelayHttpServer,
-    admin_server: AdminHttpServer,
-}
-
-impl LiveRelay {
-    async fn start() -> Self {
-        hogman_relay::ensure_crypto_provider();
-        let metrics = Arc::new(RelayMetrics::new());
-        let acl_store = Arc::new(AclStore::new(metrics.clone()));
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let url_str = format!("http://{addr}");
-        let relay_url = Url::parse(&url_str).unwrap();
-
-        let router_cfg = RouterConfig::new([url_str]).unwrap();
-        let router = RelayRouter::new(router_cfg, acl_store.clone(), metrics.clone());
-
-        let http_cfg = RelayHttpConfig::new(addr);
-        let relay_server =
-            RelayHttpServer::spawn_with_listener(listener, http_cfg, router, metrics.clone())
-                .unwrap();
-
-        let bearer = "m1-e2e-relay-sync-secret".to_owned();
-        let admin_server = AdminHttpServer::spawn(
-            (Ipv4Addr::LOCALHOST, 0).into(),
-            None,
-            acl_store.clone(),
-            Arc::new(AclPushAuth::bearer(bearer.clone())),
-            metrics,
-        )
-        .await
-        .unwrap();
-        let admin_url = format!("http://{}", admin_server.local_addr());
-
-        Self {
-            relay_url,
-            admin_url,
-            bearer,
-            acl_store,
-            relay_server,
-            admin_server,
-        }
-    }
-
-    async fn shutdown(self) {
-        self.relay_server.shutdown().await;
-        self.admin_server.shutdown().await;
-    }
-}
-
-struct LiveRegistry {
-    base_url: Url,
-    cancel: CancellationToken,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl LiveRegistry {
-    async fn start(db_path: PathBuf, relays: Vec<RelayTargetConfig>) -> Self {
-        hogman_registry::ensure_crypto_provider();
-        let relay_urls: Vec<String> = relays.iter().map(|r| r.relay_url.clone()).collect();
-        let store = Arc::new(
-            RegistryStore::open(&db_path, StoreConfig::new(relay_urls).unwrap()).unwrap(),
-        );
-        let relay_sync = Arc::new(RelaySyncService::new(store.clone(), relays, None));
-        let state = PublicApiState::new(store, relay_sync);
-        let app = build_public_router(state);
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = Url::parse(&format!("http://{addr}")).unwrap();
-
-        let cancel = CancellationToken::new();
-        let cancel_srv = cancel.clone();
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move { cancel_srv.cancelled().await })
-            .await;
-        });
-
-        Self {
-            base_url,
-            cancel,
-            handle,
-        }
-    }
-
-    async fn shutdown(self) {
-        self.cancel.cancel();
-        let _ = self.handle.await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -987,27 +880,16 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     let hostd_run_dir = work.path().join("hostd-run");
     fs::create_dir_all(&hostd_run_dir).unwrap();
 
-    // 1. Boot real hogman-relay, real hogman-registry, loopback app server, and mock ACME PKI.
+    // 1. Boot in-memory loopback mock HTTP registry (direct-only loopback iroh, zero relay),
+    //    loopback app server, and mock ACME PKI.
     let infra_cancel = CancellationToken::new();
-    let relay = LiveRelay::start().await;
-    let registry = LiveRegistry::start(
-        work.path().join("registry.sqlite"),
-        vec![RelayTargetConfig {
-            relay_url: relay.relay_url.to_string(),
-            admin_base_url: relay.admin_url.clone(),
-            bearer_token: Some(relay.bearer.clone()),
-            tls_config: None,
-            allow_insecure_http: true,
-        }],
-    )
-    .await;
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let (app_addr, app_task) = spawn_hello_app(infra_cancel.clone()).await;
     let pki = Arc::new(MockAcmePki::new(work.path()));
 
-    // 2. Owner runs `init`, Host runs `join --server`, Owner runs `approve <code > --yes --confirm-server`,
+    // 2. Owner runs `init`, Host runs `join --server`, Owner runs `approve <code> --yes --confirm-server`,
     //    Owner runs `issue-grant`, Owner runs `share add`, Host runs `sync` + `ops::init_hostd_config`.
-    let reg_url_str = registry.base_url.to_string();
-    let relay_url_str = relay.relay_url.to_string();
+    let reg_url_str = registry.public_url().to_string();
     let init_out = run_hogman_json(
         &owner_dir,
         &[
@@ -1026,8 +908,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "owner-laptop",
             "--registry",
             &reg_url_str,
-            "--relay",
-            &relay_url_str,
         ],
         None,
     )
@@ -1214,12 +1094,13 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         let _ = hostd_srv_clone.run(hostd_cancel_clone).await;
     });
 
-    // Wait for hostd to register with relay AND auto-mint + hot-load the single-SAN TLS cert!
-    hostd
-        .endpoint()
-        .wait_online(Duration::from_secs(10))
-        .await
-        .expect("hostd relay online");
+    let hostd_direct_addrs = hostd.local_addr().direct_addrs;
+    assert!(
+        !hostd_direct_addrs.is_empty(),
+        "hostd must bind at least one direct loopback UDP address"
+    );
+
+    // Wait for hostd to auto-mint + hot-load the single-SAN TLS cert!
     tokio::time::timeout(Duration::from_secs(15), async {
         while !hostd.http_proxy().cert_resolver().has_cert(&share_fqdn) {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1289,14 +1170,18 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     .await
     .expect("hostd must see approved member via live SSE watch");
 
-    // Start Member DaemonRuntime (performs initial sync, starts iroh endpoint + BlindConnectProxy
-    // + 0600 UnixDaemonSnapshotServer + SSE watcher).
+    // Start Member DaemonRuntime (performs initial sync, starts direct-loopback iroh endpoint
+    // + BlindConnectProxy + 0600 UnixDaemonSnapshotServer + SSE watcher).
     let member_sock = work.path().join("ms").join("d.sock");
     let mut member_cfg = DaemonConfig::new(member_dir.clone());
     member_cfg.socket_path = Some(member_sock.clone());
     member_cfg.allow_insecure_http = true;
+    member_cfg.allow_relay_disabled = true;
     member_cfg.sync_interval = Duration::from_millis(500);
     member_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    member_cfg
+        .direct_addrs
+        .insert(group_id, HashMap::from([(host_pk, hostd_direct_addrs)]));
 
     let member_daemon = Arc::new(DaemonRuntime::start(member_cfg).await.expect("start member daemon"));
     let member_admin = Arc::new(
@@ -1456,15 +1341,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     .await
     .expect("hostd must receive live RevokeDevice via registry SSE watch");
 
-    // Verify hogman-relay evicted Member from active ACL.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.acl_store.lookup_active(member_pk.as_bytes()).is_some() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("hogman-relay must remove kicked member from ACL");
-
     // Deliver the verified owner-signed Layer-0 entries (including RevokeDevice(member))
     // to Member's DaemonRuntime (simulating Layer-0 peer/owner gossip).
     let owner_entries = {
@@ -1559,7 +1435,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     let _ = ns1_task.await;
     let _ = acme_task.await;
     registry.shutdown().await;
-    relay.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

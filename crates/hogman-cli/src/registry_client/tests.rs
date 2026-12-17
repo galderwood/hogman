@@ -522,3 +522,196 @@ fn client_fetch_invite_bundle_request_debug_redacts_fetch_token() {
         "Debug output MUST NOT leak fetch_token_hex: {dbg}"
     );
 }
+
+#[tokio::test]
+async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_directory_sync() {
+    use hogman_dag::{
+        AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash, FetchToken,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, InviteId,
+        InviteSecret, InviteSubmission, InviteSubmissionMeta, LogOp, PROTOCOL_VERSION, SigAlg,
+        SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        compute_submit_token_hash, decrypt_invite_bundle, encrypt_directory,
+        encrypt_invite_bundle, hash_fetch_token, sign_device_pop, wrap_gmk,
+    };
+
+    let registry = crate::mock_registry::MockRegistry::start().await;
+    let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
+
+    // 1. Create pen on mock registry.
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_sk.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let created = client.create_pen(&sk_owner, &genesis, &[]).await.unwrap();
+    assert_eq!(created.seq, 1);
+
+    // 2. Register 1-key invite with encrypted bundle.
+    let secret = InviteSecret::generate().unwrap();
+    let invite_id = secret.invite_id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let bundle = InviteBundle {
+        group_id,
+        genesis_hash: state.genesis_hash(),
+        pk_owner: sk_owner.public_key(),
+        pen_slug: "testpen".to_owned(),
+        pen_apex: "p.hogpen.network".to_owned(),
+        registry_url: None,
+        relay_urls: vec!["https://relay1.hogman.example".to_owned()],
+        pinned_handle: None,
+        expires_at_unix: now + 3600,
+    };
+    let enc_bundle = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
+    let fth = hash_fetch_token(&secret.fetch_token());
+    let sth = compute_submit_token_hash(&secret.submit_token());
+    client
+        .register_invite(
+            &sk_owner,
+            &group_id,
+            &invite_id,
+            &sth,
+            3600,
+            Some((&fth, &enc_bundle)),
+        )
+        .await
+        .unwrap();
+
+    // Wrong fetch_token AND unknown invite_id MUST return identical uniform 404.
+    let wrong_tok_err = client
+        .fetch_invite_bundle(&invite_id, &FetchToken::from_bytes([0x55; 32]))
+        .await
+        .unwrap_err();
+    let unknown_id_err = client
+        .fetch_invite_bundle(&InviteId([0x99; 16]), &secret.fetch_token())
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_tok_err.http_status(), Some(404));
+    assert_eq!(unknown_id_err.http_status(), Some(404));
+    assert_eq!(wrong_tok_err.to_string(), unknown_id_err.to_string());
+
+    // Valid fetch_token succeeds repeatedly (strictly read-only).
+    for _ in 0..2 {
+        let fetched = client
+            .fetch_invite_bundle(&invite_id, &secret.fetch_token())
+            .await
+            .unwrap();
+        let dec = decrypt_invite_bundle(&secret, &invite_id, &fetched, now).unwrap();
+        assert_eq!(dec.pen_slug, "testpen");
+    }
+
+    // 3. Submit Step-2 once -> succeeds; second submit -> 409 Conflict.
+    let joiner_sk = Ed25519SecretKey::generate().unwrap();
+    let joiner_kem = HybridKemKeyPair::generate().unwrap();
+    let meta = InviteSubmissionMeta::new("bob", "bob-box", false).unwrap();
+    let sub = InviteSubmission::create(
+        &secret,
+        group_id,
+        state.genesis_hash(),
+        sk_owner.public_key(),
+        invite_id,
+        &joiner_sk,
+        SigAlg::Ed25519,
+        joiner_kem.public_key().unwrap(),
+        &meta,
+    )
+    .unwrap();
+    let sub_cbor = sub.to_canonical_cbor().unwrap();
+    client
+        .submit_invite(&group_id, &invite_id, &secret.submit_token(), &sub_cbor)
+        .await
+        .unwrap();
+    let dup_err = client
+        .submit_invite(&group_id, &invite_id, &secret.submit_token(), &sub_cbor)
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.http_status(), Some(409));
+
+    let fetched_sub = client
+        .get_invite_submission(&sk_owner, &group_id, &invite_id)
+        .await
+        .unwrap();
+    assert_eq!(fetched_sub.device_pubkey, joiner_sk.public_key());
+
+    // 4. Signed directory PUT/GET roundtrip + monotonic dir_seq enforcement.
+    let dir_cbor = SignedDirectorySnapshot::sign(
+        &sk_owner,
+        group_id,
+        1,
+        1,
+        1,
+        &gmk,
+        &DirectorySnapshot::default(),
+    )
+    .unwrap()
+    .to_canonical_cbor()
+    .unwrap();
+    let put_ok = client.put_directory(&group_id, &sk_owner, &dir_cbor).await.unwrap();
+    assert_eq!(put_ok.dir_seq, 1);
+    let got_dir = client.get_directory(&group_id, &dev_sk).await.unwrap().unwrap();
+    assert_eq!(got_dir, dir_cbor);
+    let replay_dir_err = client
+        .put_directory(&group_id, &sk_owner, &dir_cbor)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_dir_err.http_status(), Some(409));
+
+    registry.shutdown().await;
+}

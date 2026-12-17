@@ -1,11 +1,11 @@
-//! Live End-to-End Integration Tests for the `hogman` V2 CLI wired to a real
-//! loopback `hogman-registry` (public HTTP API + pinned TLS 1.3 mTLS internal API).
+//! Live End-to-End Integration Tests for the `hogman` V2 CLI wired to a loopback
+//! in-memory mock HTTP registry (`common::mock_registry::MockRegistry`).
 //!
 //! Executes the actual compiled `hogman` CLI binary across independent device state
 //! directories (`owner`, `bob` host, `charlie` member):
 //!   `init` -> `invite` -> `join` -> `approve` -> `sync` (1.15 KB PQ GMK unwrap)
 //!   -> `subpen create` -> `issue-grant` (Root + Sub-Pen)
-//!   -> live `POST /internal/v2/verify-acme-grant` (mTLS `ns1` role)
+//!   -> live `hogman-dag` `AuthorityState` ACME grant + proof-bundle verification
 //!   -> `kick` (GMK rotation + remaining device wraps)
 //!   -> revoked `bob` `sync`: bare HTTP 403 preserves local GMK & Active state (zero cloud kill-switch);
 //!      verified owner-signed Layer-0 `RevokeDevice` confirms revocation, wipes 0600 GMK, & Quarantines
@@ -14,45 +14,29 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+mod common;
+
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use common::mock_registry::MockRegistry;
 use hogman_cli::state::{
     ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
 };
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp, GroupId,
-    HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, SigAlg,
+    AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
+    GrantId, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, ScopeSalt,
+    SigAlg,
 };
-use hogman_registry::api::{PublicApiState, build_public_router};
-use hogman_registry::billing::BillingProofVerifier;
-use hogman_registry::internal_api::{
-    InternalApiState, InternalMtlsServer, RolePinRegistry, build_internal_mtls_server_config,
-};
-use hogman_registry::relay_sync::RelaySyncService;
-use hogman_registry::sha256_bytes;
-use hogman_registry::store::{
-    RegistryStore, StoreConfig, VerifyAcmeGrantRequest, VerifyAcmeGrantResponse,
-};
-use http::{Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1 as client_http1;
-use hyper_util::rt::TokioIo;
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
-};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use http::{StatusCode, header};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -68,166 +52,6 @@ fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hogman-cli-live-reg-{label}-{pid}-{n}"));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
-}
-
-struct LiveTestRegistry {
-    public_url: Url,
-    internal_addr: SocketAddr,
-    ns1_tls_config: Arc<ClientConfig>,
-    store: Arc<RegistryStore>,
-    cancel: CancellationToken,
-    public_task: tokio::task::JoinHandle<()>,
-    internal_srv: InternalMtlsServer,
-}
-
-impl LiveTestRegistry {
-    async fn start(db_path: PathBuf) -> Self {
-        hogman_registry::ensure_crypto_provider();
-        let store = Arc::new(
-            RegistryStore::open(
-                &db_path,
-                StoreConfig::new(vec!["https://relay1.hogman.example".to_owned()]).unwrap(),
-            )
-            .unwrap(),
-        );
-        let relay_sync = Arc::new(RelaySyncService::new(store.clone(), Vec::new(), None));
-        let public_state = PublicApiState::new(store.clone(), relay_sync.clone());
-        let app = build_public_router(public_state);
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let pub_addr = listener.local_addr().unwrap();
-        let public_url = Url::parse(&format!("http://{pub_addr}")).unwrap();
-
-        let cancel = CancellationToken::new();
-        let cancel_pub = cancel.clone();
-        let public_task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move { cancel_pub.cancelled().await })
-            .await;
-        });
-
-        // Build internal CA + server cert + pinned ns1 client cert for real TLS 1.3 mTLS
-        // `POST /internal/v2/verify-acme-grant` verification.
-        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let mut ca_dn = DistinguishedName::new();
-        ca_dn.push(DnType::CommonName, "Hogman Test Internal CA");
-        ca_params.distinguished_name = ca_dn;
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::from_params(&ca_params, &ca_key);
-
-        let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut srv_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-        srv_params
-            .subject_alt_names
-            .push(SanType::IpAddress(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
-
-        let ns1_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut ns1_params = CertificateParams::new(vec!["ns1.internal.example".to_owned()]).unwrap();
-        ns1_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let ns1_cert = ns1_params.signed_by(&ns1_key, &issuer).unwrap();
-        let ns1_pin = sha256_bytes(ns1_cert.der().as_ref());
-
-        let billing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut billing_params =
-            CertificateParams::new(vec!["billing.internal.example".to_owned()]).unwrap();
-        billing_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let billing_cert = billing_params.signed_by(&billing_key, &issuer).unwrap();
-        let billing_pin = sha256_bytes(billing_cert.der().as_ref());
-
-        let pins = Arc::new(RolePinRegistry::new(vec![ns1_pin], vec![billing_pin]).unwrap());
-        let srv_tls = build_internal_mtls_server_config(
-            vec![srv_cert.der().clone()],
-            PrivateKeyDer::Pkcs8(srv_key.serialize_der().into()),
-            vec![ca_cert.der().clone()],
-            pins.clone(),
-        )
-        .unwrap();
-
-        let billing_pk = Ed25519SecretKey::generate()
-            .unwrap()
-            .public_key()
-            .validate()
-            .unwrap();
-        let billing_verifier = Arc::new(BillingProofVerifier::new(vec![billing_pk]).unwrap());
-        let internal_state =
-            InternalApiState::new(store.clone(), billing_verifier, relay_sync, pins);
-        let internal_srv = InternalMtlsServer::spawn(
-            (Ipv4Addr::LOCALHOST, 0).into(),
-            srv_tls,
-            internal_state,
-        )
-        .await
-        .unwrap();
-        let internal_addr = internal_srv.local_addr();
-
-        // Build TLS 1.3 client config presenting the pinned ns1 client certificate.
-        let mut roots = RootCertStore::empty();
-        roots.add(ca_cert.der().clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut ns1_tls = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![CertificateDer::from(ns1_cert.der().as_ref().to_vec())],
-                PrivateKeyDer::Pkcs8(ns1_key.serialize_der().into()),
-            )
-            .unwrap();
-        ns1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-        Self {
-            public_url,
-            internal_addr,
-            ns1_tls_config: Arc::new(ns1_tls),
-            store,
-            cancel,
-            public_task,
-            internal_srv,
-        }
-    }
-
-    async fn verify_acme_grant_via_mtls(
-        &self,
-        req_body: &VerifyAcmeGrantRequest,
-    ) -> VerifyAcmeGrantResponse {
-        let tcp = TcpStream::connect(self.internal_addr).await.unwrap();
-        let connector = TlsConnector::from(self.ns1_tls_config.clone());
-        let server_name = ServerName::try_from("localhost").unwrap();
-        let tls = connector.connect(server_name, tcp).await.unwrap();
-
-        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let payload = serde_json::to_vec(req_body).unwrap();
-        let req = Request::builder()
-            .method("POST")
-            .uri("/internal/v2/verify-acme-grant")
-            .header(header::HOST, "localhost")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)))
-            .unwrap();
-
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&body).unwrap()
-    }
-
-    async fn shutdown(self) {
-        self.cancel.cancel();
-        let _ = self.public_task.await;
-        self.internal_srv.shutdown().await;
-    }
 }
 
 async fn run_hogman(
@@ -277,8 +101,9 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
-    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
 
     // 1. Owner: `hogman init` against live registry (POST /v2/pens)
     let init_json = run_hogman_json(
@@ -671,43 +496,58 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(subpen_grant["dns_scope_commit"], dns_scope_commit_hex);
     assert_eq!(subpen_grant["entry_seq"], 6);
 
-    // 10. Verify BOTH CLI-issued ACME grants over LIVE TLS 1.3 mTLS `POST /internal/v2/verify-acme-grant`!
-    let root_verify = registry
-        .verify_acme_grant_via_mtls(&VerifyAcmeGrantRequest {
-            group_id: group_id_hex.clone(),
-            host_pubkey: bob_dev_pk_hex.clone(),
-            signer_pubkey: pk_owner_hex.clone(),
-            grant_id: root_grant_id.clone(),
-            scope: "root".to_owned(),
-            expected_dns_scope_commit: None,
-        })
-        .await;
-    assert!(
-        root_verify.allowed,
-        "Root ACME grant issued by CLI must be accepted by /internal/v2/verify-acme-grant: {root_verify:?}"
-    );
-    assert_eq!(
-        root_verify.genesis_pk_owner.as_deref(),
-        Some(pk_owner_hex.as_str())
-    );
-    assert!(root_verify.grant_sig.is_some());
+    // 10. Verify BOTH CLI-issued ACME grants directly against Layer-0 AuthorityState + proof bundle!
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let bob_pk = Ed25519PublicKey::from_hex(&bob_dev_pk_hex).unwrap();
+    let root_gid = GrantId(hex::decode(&root_grant_id).unwrap().try_into().unwrap());
+    let subpen_gid = GrantId(hex::decode(&subpen_grant_id).unwrap().try_into().unwrap());
+    let scope_salt = ScopeSalt(hex::decode(&scope_salt_hex).unwrap().try_into().unwrap());
 
-    let subpen_verify = registry
-        .verify_acme_grant_via_mtls(&VerifyAcmeGrantRequest {
-            group_id: group_id_hex.clone(),
-            host_pubkey: bob_dev_pk_hex.clone(),
-            signer_pubkey: pk_owner_hex.clone(),
-            grant_id: subpen_grant_id.clone(),
-            scope: "subpen".to_owned(),
-            expected_dns_scope_commit: Some(dns_scope_commit_hex.clone()),
-        })
-        .await;
-    assert!(
-        subpen_verify.allowed,
-        "Sub-Pen ACME grant issued by CLI must be accepted by /internal/v2/verify-acme-grant: {subpen_verify:?}"
-    );
+    let reg_state = registry
+        .authority_state(gid)
+        .expect("registry must hold verified AuthorityState");
+    reg_state
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: gid,
+                bound_pen_slug: "myfarm",
+                share_label: "photos--myfarm",
+                grant_id: root_gid,
+                host_pubkey: bob_pk,
+                scope_salt: None,
+            },
+            now_unix,
+        )
+        .expect("Root ACME grant issued by CLI must verify against Layer-0 state");
+    let root_proof = reg_state
+        .acme_grant_proof_bundle(&root_gid)
+        .expect("Root ACME proof bundle");
+    assert_eq!(root_proof.genesis_pk_owner.to_hex(), pk_owner_hex);
+
+    reg_state
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: gid,
+                bound_pen_slug: "myfarm",
+                share_label: "photos--dev--myfarm",
+                grant_id: subpen_gid,
+                host_pubkey: bob_pk,
+                scope_salt: Some(scope_salt),
+            },
+            now_unix,
+        )
+        .expect("Sub-Pen ACME grant issued by CLI must verify against Layer-0 state");
+    let subpen_proof = reg_state
+        .acme_grant_proof_bundle(&subpen_gid)
+        .expect("Sub-Pen ACME proof bundle");
     assert_eq!(
-        subpen_verify.subpen_id.as_deref(),
+        subpen_proof
+            .subpen_id
+            .map(|id| hex::encode(id.as_bytes()))
+            .as_deref(),
         Some(subpen_id_hex.as_str())
     );
 
@@ -765,19 +605,24 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(kick_bob["entry_seq"], 7);
     assert_eq!(kick_bob["registry_synced"], true);
 
-    // Immediately after kick, Bob's ACME grants MUST be denied by /internal/v2/verify-acme-grant!
-    let post_kick_verify = registry
-        .verify_acme_grant_via_mtls(&VerifyAcmeGrantRequest {
-            group_id: group_id_hex.clone(),
-            host_pubkey: bob_dev_pk_hex.clone(),
-            signer_pubkey: pk_owner_hex.clone(),
-            grant_id: root_grant_id,
-            scope: "root".to_owned(),
-            expected_dns_scope_commit: None,
-        })
-        .await;
+    // Immediately after kick, Bob's ACME grants MUST be denied by Layer-0 AuthorityState!
+    let post_kick_state = registry
+        .authority_state(gid)
+        .expect("post-kick AuthorityState");
     assert!(
-        !post_kick_verify.allowed,
+        post_kick_state
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: gid,
+                    bound_pen_slug: "myfarm",
+                    share_label: "photos--myfarm",
+                    grant_id: root_gid,
+                    host_pubkey: bob_pk,
+                    scope_salt: None,
+                },
+                now_unix,
+            )
+            .is_err(),
         "revoked host's ACME grant MUST be denied immediately after hogman kick"
     );
 
@@ -944,7 +789,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     );
 
     // Also confirm store state has 2 active devices (owner + charlie) and 1 revoked (bob).
-    assert_eq!(registry.store.count_log_rows(gid).unwrap(), 7);
+    assert_eq!(registry.count_active_entries(gid), 7);
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -955,8 +800,9 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
     let tmp = make_temp_dir("security");
     let owner_dir = tmp.join("owner");
     let stranger_dir = tmp.join("stranger");
-    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
 
     // 1. Plaintext http:// loopback MUST be refused without --allow-insecure-http.
     let (http_denied_ok, _, _) = run_hogman(
@@ -1122,7 +968,7 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
         .submit_token();
 
     let client =
-        hogman_cli::registry_client::RegistryClient::new(registry.public_url.clone(), true)
+        hogman_cli::registry_client::RegistryClient::new(registry.public_url().clone(), true)
             .unwrap();
     client
         .submit_invite(&gid, &iid, &stolen_token, &rogue_sub.to_canonical_cbor().unwrap())
@@ -1156,7 +1002,7 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
         "expected bind_mac mismatch diagnostic, got: {mitm_stderr}"
     );
     // Confirm the registry log stayed strictly at seq = 1 (rogue device NEVER admitted).
-    assert_eq!(registry.store.count_log_rows(gid).unwrap(), 1);
+    assert_eq!(registry.count_active_entries(gid), 1);
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1171,8 +1017,9 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
 
     let tmp = make_temp_dir("client-hardening");
     let owner_dir = tmp.join("owner");
-    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
 
     // 1. Seed 5 entries (Genesis + 4 subpen creates) and verify multi-page pagination with limit=2.
     let init_json = run_hogman_json(
@@ -1222,7 +1069,7 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
         .unwrap();
     let owner_sk = Ed25519SecretKey::from_bytes(owner_sk_bytes);
 
-    let client = RegistryClient::new(registry.public_url.clone(), true).unwrap();
+    let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
     let (entries, meta) = client
         .fetch_entries_paginated_with_limit(&owner_sk, &gid, 0, 2)
         .await
@@ -1307,8 +1154,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
     let dave_dir = tmp.join("dave");
-    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/').to_owned();
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
 
     // 1. Owner initializes pen (seq=1), onboards Bob (seq=2) and Charlie (seq=3), creates a
     //    subpen (seq=4), and kicks Bob (seq=5, RevokeDevice(Bob), gmk_epoch=2).
@@ -1502,7 +1349,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .try_into()
         .unwrap();
     let owner_sk = Ed25519SecretKey::from_bytes(owner_sk_bytes);
-    let honest_client = RegistryClient::new(registry.public_url.clone(), true).unwrap();
+    let honest_client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
     let dave_iid_arr: [u8; 16] = hex::decode(&dave_iid_hex).unwrap().try_into().unwrap();
     let dave_iid = InviteId(dave_iid_arr);
     let dave_sub = honest_client
@@ -1641,7 +1488,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     assert_eq!(charlie_rec_after.head_seq, 6);
     assert_eq!(charlie_rec_after.head_hash, seq6_hash);
     assert_eq!(
-        charlie_rec_after.registry_url, registry.public_url,
+        charlie_rec_after.registry_url,
+        *registry.public_url(),
         "one-off --registry must not mutate stored registry_url"
     );
 
@@ -1649,7 +1497,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     //    mutate stored `rec.registry_url`, whereas `--registry <url> --save-registry` DOES persist it.
     let alt_honest_url = Url::parse(&format!(
         "http://localhost:{}",
-        registry.public_url.port().unwrap()
+        registry.public_url().port().unwrap()
     ))
     .unwrap();
     let sync_one_off = run_hogman_json(
@@ -1670,7 +1518,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let charlie_after_one_off = ClientStore::open(charlie_dir.clone()).unwrap();
     assert_eq!(
         charlie_after_one_off.get_pen(&gid).unwrap().registry_url,
-        registry.public_url,
+        *registry.public_url(),
         "one-off --registry without --save-registry MUST NOT overwrite persisted registry_url"
     );
     let sync_saved_reg = run_hogman_json(
@@ -1953,8 +1801,9 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
-    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
 
     // 1. Owner: `hogman init`
     let init_json = run_hogman_json(
@@ -2180,9 +2029,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
 
     // Capture the signed dir_seq=5 CBOR from registry for the rollback-rejection test below.
     let captured_dir_seq5_cbor = registry
-        .store
         .get_directory_snapshot(&gid)
-        .unwrap()
         .expect("dir_seq=5 stored on registry");
 
     // 8. Member Charlie runs `hogman sync` and discovers shares, FQDN, host_pubkey, member handle & Sub-Pen!
@@ -2392,12 +2239,11 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     // 11. Directory Rollback Refusal (fail-closed):
     //     Stand up a rogue registry serving the real current /entries + real /wraps +
     //     the STALE captured dir_seq=5 CBOR (which still contained removed `photos--myfarm`).
-    let real_entries_snap = registry.store.get_active_entries(gid, 0).unwrap();
+    let real_entries_snap = registry.entries_snapshot_json(gid, 0).unwrap();
     let real_entries_bytes = Arc::new(serde_json::to_vec(&real_entries_snap).unwrap());
     let charlie_pk = Ed25519PublicKey::from_hex(&charlie_pk_hex).unwrap();
     let charlie_wrap_bytes = Arc::new(
         registry
-            .store
             .get_wrap_blob(hogman_dag::WrapBlobKey::new(gid, 1, 1, charlie_pk))
             .unwrap(),
     );

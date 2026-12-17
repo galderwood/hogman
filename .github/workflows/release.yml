@@ -144,12 +144,12 @@ jobs:
             os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             kind: linux-musl
-            bins: "hogman hogman-hostd hogman-registry hogman-relay"
+            bins: "hogman hogman-hostd"
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             kind: linux-musl
-            bins: "hogman hogman-hostd hogman-registry hogman-relay"
+            bins: "hogman hogman-hostd"
           - label: windows-amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -218,9 +218,7 @@ jobs:
               rustup target add "$RUST_TARGET"
               RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" \
                 -p hogman-cli --bin hogman \
-                -p hogman-hostd --bin hogman-hostd \
-                -p hogman-registry --bin hogman-registry \
-                -p hogman-relay --bin hogman-relay
+                -p hogman-hostd --bin hogman-hostd
               for bin in $BINS; do
                 cp "target/${RUST_TARGET}/release/${bin}" "/out/${bin}-${LABEL}"
                 chmod 0755 "/out/${bin}-${LABEL}"
@@ -386,10 +384,6 @@ jobs:
             hogman-hostd-windows-amd64.exe
             hogman-linux-amd64
             hogman-linux-arm64
-            hogman-registry-linux-amd64
-            hogman-registry-linux-arm64
-            hogman-relay-linux-amd64
-            hogman-relay-linux-arm64
             hogman-windows-amd64.exe
           )
           actual_bins="$(LC_ALL=C ls -1)"

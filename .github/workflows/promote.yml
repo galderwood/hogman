@@ -3,7 +3,7 @@
 # Runs only from main inside the protected `release` environment (requiring
 # maintainer approval). Requires an explicit semver tag (never "newest") plus
 # `#52` format-validated governance references (`decision_ref`,
-# `staging_signoff_ref`), re-verifies all 14 release binaries + SHA256SUMS +
+# `staging_signoff_ref`), re-verifies all 10 release binaries + SHA256SUMS +
 # dual Ed25519 and FIPS 204 ML-DSA-87 detached signatures + monotonic release
 # serial + GitHub SLSA build provenance (`release.yml`) + attested GHCR sidecar
 # digest, asserts `publishedAt` stays invariant across promotion, then flips
@@ -154,10 +154,6 @@ jobs:
               "hogman-hostd-windows-amd64.exe",
               "hogman-linux-amd64",
               "hogman-linux-arm64",
-              "hogman-registry-linux-amd64",
-              "hogman-registry-linux-arm64",
-              "hogman-relay-linux-amd64",
-              "hogman-relay-linux-arm64",
               "hogman-windows-amd64.exe",
           }
           got_assets = {a.get("name") for a in d.get("assets", []) if isinstance(a, dict)}
@@ -242,10 +238,6 @@ jobs:
             hogman-hostd-windows-amd64.exe
             hogman-linux-amd64
             hogman-linux-arm64
-            hogman-registry-linux-amd64
-            hogman-registry-linux-arm64
-            hogman-relay-linux-amd64
-            hogman-relay-linux-arm64
             hogman-windows-amd64.exe
           )
 
@@ -547,7 +539,7 @@ jobs:
           rm -rf "$vtool"
 
           # Verify embedded --version on downloaded Linux binaries matches $ver.
-          for linux_bin in hogman-linux-amd64 hogman-hostd-linux-amd64 hogman-registry-linux-amd64 hogman-relay-linux-amd64; do
+          for linux_bin in hogman-linux-amd64 hogman-hostd-linux-amd64; do
             chmod 0755 "$work/$linux_bin"
             got_bin_ver="$("$work/$linux_bin" --version)"
             grep -qF "$ver" <<<"$got_bin_ver" \

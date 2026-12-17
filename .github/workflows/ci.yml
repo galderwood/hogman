@@ -104,7 +104,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                rust-toolchain.toml|deploy/sidecar/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
                   run_sidecar=true
                   ;;
               esac

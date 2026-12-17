@@ -41,12 +41,14 @@ pub fn unit_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result<PathBuf>
 }
 
 /// Escapes one `ExecStart` argument according to `systemd.syntax(7)`, rejecting control chars
-/// (`\r`, `\n`, `\0`, `< 0x20`, `0x7f`) and escaping `%` specifiers (`%%`).
+/// (`\r`, `\n`, `\0`, `< 0x20`, `0x7f`) and escaping `%` specifiers (`%%`) and `$` env expansion (`$$`).
 pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
     validate_no_control_chars(label, arg)?;
-    let needs_quotes = arg.bytes().any(|b| {
-        !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'@' | b'+' | b'-'))
-    });
+    let needs_quotes = arg.is_empty()
+        || arg.bytes().any(|b| {
+            !(b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'/' | b':' | b'@' | b'+' | b'-'))
+        });
     if !needs_quotes {
         return Ok(arg.to_owned());
     }
@@ -57,6 +59,7 @@ pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             other => out.push(other),
         }
     }

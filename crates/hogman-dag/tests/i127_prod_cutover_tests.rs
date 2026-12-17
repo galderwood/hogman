@@ -1078,3 +1078,102 @@ fn l4_owner_signed_directory_allowed_relay_urls_validation() {
         );
     }
 }
+
+#[test]
+fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_past_att_seq() {
+    let mut pen = TestPen::new();
+    let (_d2, e2) = pen.add_device(false); // seq 2
+    let att_seq2 = sign_freshness_attestation(
+        &pen.rec_bundle.sk_recovery,
+        pen.group_id,
+        1,
+        1,
+        e2.body.seq,
+        e2.entry_hash().unwrap().0,
+        NOW_UNIX - 60,
+        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+    )
+    .unwrap();
+
+    // Advance seq 3, 4 and emit checkpoint at seq 5 (compacts past seq 2 with NO direct link to seq 2).
+    let (_d3, _e3) = pen.add_device(false); // seq 3
+    let (_d4, _e4) = pen.add_device(false); // seq 4
+    let (cp5_entry, cp5_blob) = pen.emit_checkpoint(); // seq 5
+    let cold_unlinked = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&pen.genesis),
+        Some(&cp5_entry),
+        Some(&cp5_blob),
+        &pen.genesis_hash,
+        &pen.genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(cold_unlinked.entry_hash(att_seq2.head_seq).is_none());
+
+    // Unlinked same-epoch compaction past att.head_seq MUST fail closed with RollbackRejected!
+    let err = cold_unlinked
+        .verify_freshness_attestation(&att_seq2, NOW_UNIX)
+        .expect_err("unlinked same-epoch compaction past att.head_seq must fail closed");
+    assert!(
+        matches!(err, DagError::RollbackRejected(_)),
+        "expected RollbackRejected, got {err:?}"
+    );
+
+    // Control 1: Directly linked checkpoint (cp.blob.seq == att.head_seq + 1 && prev_hash == att.head_hash) MUST succeed.
+    let mut pen_direct = TestPen::new();
+    let (_dd2, de2) = pen_direct.add_device(false); // seq 2
+    let att_direct = sign_freshness_attestation(
+        &pen_direct.rec_bundle.sk_recovery,
+        pen_direct.group_id,
+        1,
+        1,
+        de2.body.seq,
+        de2.entry_hash().unwrap().0,
+        NOW_UNIX - 60,
+        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+    )
+    .unwrap();
+    let (cp3_entry, cp3_blob) = pen_direct.emit_checkpoint(); // seq 3
+    let cold_direct = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&pen_direct.genesis),
+        Some(&cp3_entry),
+        Some(&cp3_blob),
+        &pen_direct.genesis_hash,
+        &pen_direct.genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    cold_direct
+        .verify_freshness_attestation(&att_direct, NOW_UNIX)
+        .expect("directly linked +1 checkpoint matching prev_hash must succeed");
+
+    // Control 2: Chained checkpoint (prev_checkpoint_seq == Some(att.head_seq) && matching hash) MUST succeed.
+    let att_cp3 = sign_freshness_attestation(
+        &pen_direct.rec_bundle.sk_recovery,
+        pen_direct.group_id,
+        1,
+        1,
+        cp3_entry.body.seq,
+        cp3_entry.entry_hash().unwrap().0,
+        NOW_UNIX - 60,
+        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+    )
+    .unwrap();
+    let (_dd4, _de4) = pen_direct.add_device(false); // seq 4
+    let (cp5_linked_entry, cp5_linked_blob) = pen_direct.emit_checkpoint(); // seq 5 chained to cp3
+    let cold_chained = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&pen_direct.genesis),
+        Some(&cp5_linked_entry),
+        Some(&cp5_linked_blob),
+        &pen_direct.genesis_hash,
+        &pen_direct.genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    cold_chained
+        .verify_freshness_attestation(&att_cp3, NOW_UNIX)
+        .expect("chained checkpoint matching prev_checkpoint_seq/hash must succeed");
+}

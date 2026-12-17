@@ -286,6 +286,13 @@ impl AuthorityState {
         att: &FreshnessAttestation,
         now_unix: i64,
     ) -> Result<()> {
+        if att.group_id != self.group_id {
+            return Err(DagError::Unauthorized(format!(
+                "freshness attestation group_id {} does not match authority state group_id {}",
+                att.group_id.to_hex(),
+                self.group_id.to_hex()
+            )));
+        }
         verify_freshness_attestation(
             &self.genesis_pk_owner,
             &self.genesis_pk_recovery,
@@ -315,22 +322,40 @@ impl AuthorityState {
                         att.head_seq
                     )));
                 }
-            } else if let Some(cp) = self.checkpoint()
-                && cp.blob.seq > att.head_seq
-            {
-                if cp.blob.seq == att.head_seq.saturating_add(1) && cp.blob.prev_hash != att_hash {
-                    return Err(DagError::RollbackRejected(
-                        "checkpoint prev_hash diverges from recovery-signed freshness attestation"
-                            .to_owned(),
-                    ));
-                }
-                if cp.blob.prev_checkpoint_seq == Some(att.head_seq)
-                    && cp.blob.prev_checkpoint_hash != Some(att_hash)
-                {
-                    return Err(DagError::RollbackRejected(
-                        "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
-                            .to_owned(),
-                    ));
+            } else {
+                let Some(cp) = self.checkpoint() else {
+                    return Err(DagError::RollbackRejected(format!(
+                        "authority state is missing recovery-attested seq {} at owner_epoch {} without a covering checkpoint",
+                        att.head_seq, self.owner_epoch
+                    )));
+                };
+                if cp.blob.seq == att.head_seq.saturating_add(1) {
+                    if cp.blob.prev_hash != att_hash {
+                        return Err(DagError::RollbackRejected(
+                            "checkpoint prev_hash diverges from recovery-signed freshness attestation"
+                                .to_owned(),
+                        ));
+                    }
+                    if cp.blob.prev_checkpoint_seq == Some(att.head_seq)
+                        && cp.blob.prev_checkpoint_hash != Some(att_hash)
+                    {
+                        return Err(DagError::RollbackRejected(
+                            "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
+                                .to_owned(),
+                        ));
+                    }
+                } else if cp.blob.prev_checkpoint_seq == Some(att.head_seq) {
+                    if cp.blob.prev_checkpoint_hash != Some(att_hash) {
+                        return Err(DagError::RollbackRejected(
+                            "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    return Err(DagError::RollbackRejected(format!(
+                        "authority state compacted past recovery-attested seq {} behind unlinked checkpoint seq {} at owner_epoch {}",
+                        att.head_seq, cp.blob.seq, self.owner_epoch
+                    )));
                 }
             }
         }

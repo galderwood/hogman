@@ -264,7 +264,9 @@ impl PenClientRecord {
                             hex::encode(pin_pch)
                         )));
                     }
-                } else if cp.blob.prev_checkpoint_seq == Some(self.head_seq) {
+                } else if self.head_is_checkpoint
+                    && cp.blob.prev_checkpoint_seq == Some(self.head_seq)
+                {
                     if cp.blob.prev_checkpoint_hash != Some(self.head_hash) {
                         return Err(CliError::Config(format!(
                             "authority log intra-epoch fork/equivocation detected: checkpoint at seq {} prev_checkpoint_hash diverges from pinned checkpoint hash at seq {}",
@@ -273,6 +275,13 @@ impl PenClientRecord {
                     }
                 } else if let Some((att, now_unix)) = freshness {
                     state.verify_freshness_attestation(att, now_unix)?;
+                    if att.owner_epoch != state.owner_epoch() {
+                        return Err(CliError::Config(format!(
+                            "recovery freshness attestation owner_epoch {} does not match compacted checkpoint owner_epoch {}",
+                            att.owner_epoch,
+                            state.owner_epoch()
+                        )));
+                    }
                     if att.head_seq < cp.blob.seq {
                         return Err(CliError::Config(format!(
                             "recovery freshness attestation head_seq {} does not cover compacted checkpoint seq {}",

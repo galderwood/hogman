@@ -83,6 +83,34 @@ fn verify_monotonic_replacement(
         ))));
     }
     if candidate.owner_epoch() == existing.owner_epoch() {
+        if !existing.revoked_pubkeys().is_subset(candidate.revoked_pubkeys()) {
+            return Err(MobileError::Dag(DagError::RollbackRejected(
+                "candidate authority state dropped previously revoked device(s) within the same owner_epoch"
+                    .to_owned(),
+            )));
+        }
+        if !existing.revoked_grants().is_subset(candidate.revoked_grants()) {
+            return Err(MobileError::Dag(DagError::RollbackRejected(
+                "candidate authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
+                    .to_owned(),
+            )));
+        }
+        if candidate.min_sig_alg() < existing.min_sig_alg() {
+            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                "candidate authority state lowered min_sig_alg from {:?} to {:?} within owner_epoch {}",
+                existing.min_sig_alg(),
+                candidate.min_sig_alg(),
+                existing.owner_epoch()
+            ))));
+        }
+        if candidate.min_wrap_alg() < existing.min_wrap_alg() {
+            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                "candidate authority state lowered min_wrap_alg from {:?} to {:?} within owner_epoch {}",
+                existing.min_wrap_alg(),
+                candidate.min_wrap_alg(),
+                existing.owner_epoch()
+            ))));
+        }
         if candidate.head_seq() < existing.head_seq() {
             return Err(MobileError::Dag(DagError::RollbackRejected(format!(
                 "cannot roll back head_seq from {} to {} within owner_epoch {}",
@@ -150,7 +178,16 @@ fn verify_monotonic_replacement(
                             .to_owned(),
                     )));
                 }
-            } else if cp.blob.prev_checkpoint_seq == Some(existing.head_seq()) {
+                let expected_blob = existing.build_checkpoint_blob()?;
+                if cp.blob != expected_blob {
+                    return Err(MobileError::Dag(DagError::InvalidLog(
+                        "candidate checkpoint blob at existing.head_seq + 1 diverges from existing authority state"
+                            .to_owned(),
+                    )));
+                }
+            } else if existing.last_checkpoint_seq() == Some(existing.head_seq())
+                && cp.blob.prev_checkpoint_seq == Some(existing.head_seq())
+            {
                 if cp.blob.prev_checkpoint_hash != Some(existing.head_hash()) {
                     return Err(MobileError::Dag(DagError::InvalidLog(
                         "candidate checkpoint prev_checkpoint_hash diverges from existing checkpoint head_hash"

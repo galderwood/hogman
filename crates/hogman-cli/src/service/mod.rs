@@ -455,36 +455,72 @@ pub(crate) fn verify_executable_binary_for_uid(
             )
         })?;
         let dmode = dmeta.permissions().mode() & 0o7777;
-        if is_immediate_parent {
-            if (dmode & 0o002) != 0 {
-                bail!(
-                    "refusing binary '{}': parent directory '{}' is world-writable (mode {:04o})",
-                    canon.display(),
-                    dir.display(),
-                    dmode
-                );
-            }
-            if dmeta.uid() != expected_uid && dmeta.uid() != 0 {
-                bail!(
-                    "refusing binary '{}': parent directory '{}' is owned by UID {} (expected {expected_uid} or root)",
-                    canon.display(),
-                    dir.display(),
-                    dmeta.uid()
-                );
-            }
-            is_immediate_parent = false;
-        } else if (dmode & 0o002) != 0 && (dmode & 0o1000) == 0 {
+        verify_ancestor_dir_policy(
+            &canon,
+            dir,
+            is_immediate_parent,
+            dmeta.file_type().is_dir(),
+            dmeta.file_type().is_symlink(),
+            dmeta.uid(),
+            dmode,
+            expected_uid,
+        )?;
+        is_immediate_parent = false;
+        cur = dir.parent();
+    }
+
+    Ok(canon)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ancestor_dir_policy(
+    canon: &Path,
+    dir: &Path,
+    is_immediate_parent: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    duid: u32,
+    dmode: u32,
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    let label = if is_immediate_parent {
+        "parent"
+    } else {
+        "ancestor"
+    };
+    if is_symlink || !is_dir {
+        bail!(
+            "refusing binary '{}': {label} directory '{}' must be a real directory (not a symlink)",
+            canon.display(),
+            dir.display()
+        );
+    }
+    if duid != expected_uid && duid != 0 {
+        bail!(
+            "refusing binary '{}': {label} directory '{}' is owned by UID {duid} (expected {expected_uid} or root)",
+            canon.display(),
+            dir.display()
+        );
+    }
+    if is_immediate_parent {
+        if (dmode & 0o002) != 0 {
             bail!(
-                "refusing binary '{}': ancestor directory '{}' is world-writable without sticky bit (mode {:04o})",
+                "refusing binary '{}': parent directory '{}' is world-writable (mode {:04o})",
                 canon.display(),
                 dir.display(),
                 dmode
             );
         }
-        cur = dir.parent();
+    } else if (dmode & 0o002) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
+        bail!(
+            "refusing binary '{}': ancestor directory '{}' is world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
+            canon.display(),
+            dir.display(),
+            dmode
+        );
     }
-
-    Ok(canon)
+    Ok(())
 }
 
 #[cfg(not(unix))]

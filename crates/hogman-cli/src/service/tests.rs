@@ -161,6 +161,83 @@ fn verify_executable_binary_enforces_4401_permissions_ownership_and_symlinks() {
     // 9. Refuse control characters in path.
     assert!(verify_executable_binary(Path::new("/tmp/bad\nbin")).is_err());
 
+    // 10. Refuse non-root-owned 1777 sticky ancestor directory (and foreign-UID ancestor dir!).
+    if my_uid != 0 {
+        let user_sticky = tmp.join("user-sticky");
+        std::fs::create_dir_all(&user_sticky).unwrap();
+        std::fs::set_permissions(&user_sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky_sub = user_sticky.join("sub");
+        std::fs::create_dir_all(&sticky_sub).unwrap();
+        std::fs::set_permissions(&sticky_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sticky_bin = create_test_binary(&sticky_sub, "hogman", 0o755);
+        let sticky_err = verify_executable_binary(&sticky_bin)
+            .expect_err("must refuse binary beneath non-root-owned 1777 sticky ancestor dir");
+        assert!(
+            sticky_err.to_string().contains("root-owned sticky"),
+            "unexpected error: {sticky_err}"
+        );
+        let _ = std::fs::set_permissions(&user_sticky, std::fs::Permissions::from_mode(0o700));
+    }
+    // Policy check: foreign-UID non-parent ancestor directory MUST be refused even with 0755 or 1777;
+    // symlink ancestor MUST be refused; root-owned 1777 sticky ancestor is allowed.
+    let sample_bin = Path::new("/opt/other/sub/hogman");
+    let foreign_err = verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/opt/other"),
+        false,
+        true,
+        false,
+        other_uid,
+        0o755,
+        my_uid,
+    )
+    .expect_err("must refuse non-parent ancestor owned by foreign UID");
+    assert!(
+        foreign_err.to_string().contains("ancestor directory")
+            && foreign_err.to_string().contains("owned by UID"),
+        "unexpected error: {foreign_err}"
+    );
+    let foreign_sticky_err = verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/opt/other"),
+        false,
+        true,
+        false,
+        other_uid,
+        0o1777,
+        my_uid,
+    )
+    .expect_err("must refuse 1777 ancestor owned by foreign UID");
+    assert!(
+        foreign_sticky_err.to_string().contains("owned by UID"),
+        "unexpected error: {foreign_sticky_err}"
+    );
+    assert!(
+        verify_ancestor_dir_policy(
+            sample_bin,
+            Path::new("/opt/sym"),
+            false,
+            false,
+            true,
+            0,
+            0o755,
+            my_uid,
+        )
+        .is_err(),
+        "must refuse symlink ancestor directory"
+    );
+    verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/tmp"),
+        false,
+        true,
+        false,
+        0,
+        0o1777,
+        my_uid,
+    )
+    .expect("root-owned 1777 sticky ancestor (/tmp) must be allowed");
+
     // Cleanup (restore permissions first so remove_dir_all succeeds cleanly).
     let _ = std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o700));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -331,6 +408,10 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         escape_systemd_arg("a", "/opt/my app/100%/hog\"man").unwrap(),
         "\"/opt/my app/100%%/hog\\\"man\""
     );
+    assert_eq!(
+        escape_systemd_arg("a", "/opt/$HOME/bin/${USER}/hogman").unwrap(),
+        "\"/opt/$$HOME/bin/$${USER}/hogman\""
+    );
     assert!(escape_systemd_arg("a", "bad\narg").is_err());
     assert!(escape_systemd_arg("a", "bad\rarg").is_err());
     assert!(escape_systemd_arg("a", "bad\0arg").is_err());
@@ -450,6 +531,24 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
 
     assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
     assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
+    assert_eq!(
+        format_schtasks_command(&[
+            r"C:\Program Files\hogman\hogman.exe".to_owned(),
+            "--state-dir".to_owned(),
+            r"C:\Users\alice\state\".to_owned(),
+            "daemon".to_owned(),
+        ])
+        .unwrap(),
+        r#""C:\Program Files\hogman\hogman.exe" --state-dir "C:\Users\alice\state\\" daemon"#
+    );
+    assert_eq!(
+        format_schtasks_command(&[
+            r"C:\hogman\hogman.exe".to_owned(),
+            r"C:\trailing\\".to_owned(),
+        ])
+        .unwrap(),
+        r#""C:\hogman\hogman.exe" "C:\trailing\\\\""#
+    );
     assert!(format_schtasks_command(&["C:\\bad\"quote\\hogman.exe".to_owned()]).is_err());
     assert!(format_schtasks_command(&["C:\\bad\nline\\hogman.exe".to_owned()]).is_err());
 

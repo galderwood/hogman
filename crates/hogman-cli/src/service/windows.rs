@@ -20,7 +20,8 @@ pub const fn windows_task_name(kind: ServiceKind) -> &'static str {
 }
 
 /// Formats the `/TR` command string passed as a direct argv element to `schtasks.exe`
-/// (rejecting NUL, control chars, and embedded double quotes; never invokes `cmd /c`).
+/// (rejecting NUL, control chars, and embedded double quotes, and escaping trailing
+/// backslashes per Windows `CommandLineToArgvW` rules; never invokes `cmd /c`).
 pub fn format_schtasks_command(program_args: &[String]) -> anyhow::Result<String> {
     if program_args.is_empty() {
         bail!("Scheduled Task command arguments must not be empty");
@@ -33,8 +34,41 @@ pub fn format_schtasks_command(program_args: &[String]) -> anyhow::Result<String
                 "refusing double-quote character in Scheduled Task argument[{idx}] ({arg:?})"
             );
         }
-        if idx == 0 || arg.chars().any(|c| c.is_whitespace() || c == '\\' || c == '/') {
-            parts.push(format!("\"{arg}\""));
+        if idx == 0
+            || arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\\' || c == '/')
+        {
+            let mut quoted = String::with_capacity(arg.len() + 4);
+            quoted.push('"');
+            let mut pending_backslashes = 0usize;
+            for ch in arg.chars() {
+                match ch {
+                    '\\' => pending_backslashes += 1,
+                    '"' => {
+                        for _ in 0..(pending_backslashes * 2 + 1) {
+                            quoted.push('\\');
+                        }
+                        pending_backslashes = 0;
+                        quoted.push('"');
+                    }
+                    other => {
+                        for _ in 0..pending_backslashes {
+                            quoted.push('\\');
+                        }
+                        pending_backslashes = 0;
+                        quoted.push(other);
+                    }
+                }
+            }
+            // Per Windows CommandLineToArgvW rules, double trailing backslashes before
+            // the closing quote so they cannot escape it.
+            for _ in 0..(pending_backslashes * 2) {
+                quoted.push('\\');
+            }
+            quoted.push('"');
+            parts.push(quoted);
         } else {
             parts.push(arg.clone());
         }

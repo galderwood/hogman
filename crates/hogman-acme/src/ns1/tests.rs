@@ -655,3 +655,139 @@ async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
     assert_eq!(recorded[2].1, "/v1/txt");
     assert!(recorded[2].2.get("pen_slug_binding").is_none());
 }
+
+#[tokio::test]
+async fn eab_request_forwards_pen_slug_binding_only_when_fqdn_is_present() {
+    use std::sync::Mutex;
+
+    use hogman_dag::{Ed25519SecretKey, GroupId, PenSlugBinding, sign_pen_slug_binding};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let group_id = GroupId([0x44; 32]);
+    let binding = sign_pen_slug_binding(&owner_sk, group_id, 2, "myfarm").unwrap();
+    let signer = Arc::new(Ed25519HostSigner::from_seed(&[0x55; 32]).unwrap());
+
+    let captured: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let first_line = header_str.lines().next().unwrap();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap().to_owned();
+            let path = parts.next().unwrap().to_owned();
+            let content_len = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_len);
+            let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            captured_srv
+                .lock()
+                .unwrap()
+                .push((method, path, json_body));
+
+            let resp_body =
+                r#"{"kid":"gts-kid-1","hmac_b64url":"AQIDBAUGBwg","contact":"mailto:ops@hogman.example"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = Ns1HttpClient::new_with_insecure_http(
+        Ns1ClientConfig {
+            base_url: format!("http://{addr}"),
+            pen_apex: "hogmanpens.example".to_owned(),
+            group_id: group_id.to_hex(),
+            signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
+            grant_id: "33".repeat(16),
+            scope_salt: None,
+            pen_slug_binding: Some(binding.clone()),
+            host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+            custom_root_pem: None,
+            request_timeout: Duration::from_secs(5),
+            clock: Some(Arc::new(|| 1_750_000_000)),
+        },
+        true,
+    )
+    .unwrap();
+
+    // Mismatched pen slug in FQDN must fail closed locally before hitting ns1.
+    assert!(
+        client
+            .request_gts_eab_for(Some("_acme-challenge.app--otherfarm.hogmanpens.example"))
+            .await
+            .is_err()
+    );
+    assert!(captured.lock().unwrap().is_empty());
+
+    // 1. With FQDN present -> forwards pen_slug_binding.
+    let creds_with = client
+        .request_gts_eab_for(Some("_acme-challenge.app--myfarm.hogmanpens.example"))
+        .await
+        .expect("EAB with fqdn must succeed");
+    assert_eq!(creds_with.key_id, "gts-kid-1");
+
+    // 2. Without FQDN -> omits pen_slug_binding (matches challenge-dns/store.go).
+    let creds_without = client
+        .request_gts_eab_for(None)
+        .await
+        .expect("EAB without fqdn must succeed");
+    assert_eq!(creds_without.key_id, "gts-kid-1");
+
+    server.await.unwrap();
+
+    let recorded = captured.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[0].1, "/v1/eab");
+    assert_eq!(
+        recorded[0].2["fqdn"],
+        "_acme-challenge.app--myfarm.hogmanpens.example"
+    );
+    assert_eq!(
+        serde_json::from_value::<PenSlugBinding>(recorded[0].2["pen_slug_binding"].clone())
+            .unwrap(),
+        binding
+    );
+    assert_eq!(recorded[1].0, "POST");
+    assert_eq!(recorded[1].1, "/v1/eab");
+    assert!(recorded[1].2.get("fqdn").is_none());
+    assert!(
+        recorded[1].2.get("pen_slug_binding").is_none(),
+        "pen_slug_binding must be omitted when fqdn is absent"
+    );
+}

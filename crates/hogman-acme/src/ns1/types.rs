@@ -117,6 +117,8 @@ pub struct EabRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
     pub auth: HostPoP,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }
 
 /// Wire response body from `POST /v1/eab` (exact field parity with Go `challenge-dns`).

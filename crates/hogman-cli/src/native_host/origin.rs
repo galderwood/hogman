@@ -272,18 +272,17 @@ fn validate_firefox_manifest_arg(manifest_path: &str) -> Result<(), NativeHostEr
             "Firefox manifest path must be an absolute local path (got {manifest_path:?})"
         )));
     }
-    if manifest_path
-        .split(['/', '\\'])
-        .any(|seg| seg == "..")
-    {
+    #[cfg(windows)]
+    let is_sep = |c: char| matches!(c, '/' | '\\');
+    #[cfg(not(windows))]
+    let is_sep = |c: char| c == '/';
+
+    if manifest_path.split(is_sep).any(|seg| seg == "..") {
         return Err(NativeHostError::UnauthorizedCallerOrigin(
             "Firefox manifest path must not contain '..' traversal segments".to_owned(),
         ));
     }
-    let basename = manifest_path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("");
+    let basename = manifest_path.rsplit(is_sep).next().unwrap_or("");
     if basename != NATIVE_HOST_MANIFEST_FILENAME {
         return Err(NativeHostError::UnauthorizedCallerOrigin(format!(
             "Firefox manifest path must end with '{NATIVE_HOST_MANIFEST_FILENAME}' (got {basename:?})"

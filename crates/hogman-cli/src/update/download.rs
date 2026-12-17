@@ -18,7 +18,197 @@ use super::verifier::{
     MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_SIG_BYTES, ReleaseKeyring, VerifiedReleaseManifest,
     validate_release_version,
 };
-use super::{read_update_serial, write_update_serial};
+use super::{
+    ensure_update_serial_not_symlink, read_update_serial, read_update_serial_unlocked,
+    write_update_serial_unlocked,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseIdent {
+    Numeric(String),
+    AlphaNum(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strict SemVer 2.0.0 representation (optional leading `v`, `MAJOR.MINOR.PATCH`, optional
+/// `-pre` precedence identifiers; `+build` metadata validated and ignored for precedence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreReleaseIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = a.cmp(b);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_core_num(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Parses a strict SemVer 2.0.0 string (accepting an optional leading `v`).
+pub(super) fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let core_and_pre = if let Some((head, build)) = without_v.split_once('+') {
+        if build.is_empty() {
+            return None;
+        }
+        for ident in build.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+        head
+    } else {
+        without_v
+    };
+    let (core, pre_opt) = match core_and_pre.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (core_and_pre, None),
+    };
+    let mut core_parts = core.split('.');
+    let major = parse_semver_core_num(core_parts.next()?)?;
+    let minor = parse_semver_core_num(core_parts.next()?)?;
+    let patch = parse_semver_core_num(core_parts.next()?)?;
+    if core_parts.next().is_some() {
+        return None;
+    }
+    let mut pre = Vec::new();
+    if let Some(pre_str) = pre_opt {
+        if pre_str.is_empty() {
+            return None;
+        }
+        for ident in pre_str.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                if ident.len() > 1 && ident.starts_with('0') {
+                    return None;
+                }
+                pre.push(PreReleaseIdent::Numeric(ident.to_owned()));
+            } else {
+                pre.push(PreReleaseIdent::AlphaNum(ident.to_owned()));
+            }
+        }
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+/// Evaluates anti-rollback serial watermark + SemVer 2.0 anti-downgrade rules, returning
+/// `Ok(true)` when already up to date, `Ok(false)` when an upgrade should proceed, or `Err`
+/// on serial rollback/replay or SemVer downgrade (including cold-start `last_seen_serial == 0`).
+fn evaluate_update_eligibility(
+    verified_version: &str,
+    verified_serial: u64,
+    current_version: &str,
+    last_seen_serial: u64,
+) -> anyhow::Result<bool> {
+    if verified_serial < last_seen_serial {
+        bail!(
+            "release rollback detected: manifest serial {verified_serial} < persisted serial watermark {last_seen_serial}"
+        );
+    }
+    let parsed_pair = parse_semver(verified_version).zip(parse_semver(current_version));
+    if let Some((ref verified_sv, ref current_sv)) = parsed_pair
+        && verified_sv < current_sv
+    {
+        bail!(
+            "release rollback/downgrade detected: manifest version '{verified_version}' < installed version '{current_version}'"
+        );
+    }
+    let versions_equal = match parsed_pair {
+        Some((verified_sv, current_sv)) => verified_sv == current_sv,
+        None => {
+            let v_norm = verified_version
+                .trim()
+                .strip_prefix('v')
+                .unwrap_or(verified_version.trim());
+            let c_norm = current_version
+                .trim()
+                .strip_prefix('v')
+                .unwrap_or(current_version.trim());
+            v_norm == c_norm
+        }
+    };
+    if verified_serial == last_seen_serial {
+        if versions_equal {
+            return Ok(true);
+        }
+        bail!(
+            "release rollback/replay detected: manifest serial {verified_serial} <= persisted serial watermark {last_seen_serial}"
+        );
+    }
+    if last_seen_serial == 0 && versions_equal {
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 /// Default immutable GitHub Releases base URL for `hogman` V2 client updates.
 pub const DEFAULT_RELEASES_BASE_URL: &str = "https://github.com/galderwood/hogman/releases";
@@ -276,24 +466,12 @@ pub async fn check_for_update(
         )
     })?;
 
-    if verified.serial < last_seen_serial {
-        bail!(
-            "release rollback detected: manifest serial {} < persisted serial watermark {last_seen_serial}",
-            verified.serial
-        );
-    }
-    let up_to_date = if verified.serial == last_seen_serial {
-        if verified.version == current_version {
-            true
-        } else {
-            bail!(
-                "release rollback/replay detected: manifest serial {} <= persisted serial watermark {last_seen_serial}",
-                verified.serial
-            );
-        }
-    } else {
-        false
-    };
+    let up_to_date = evaluate_update_eligibility(
+        &verified.version,
+        verified.serial,
+        current_version,
+        last_seen_serial,
+    )?;
 
     Ok(UpdateOutcome {
         current_version: current_version.to_owned(),
@@ -337,39 +515,42 @@ pub async fn apply_update(
         )
     })?;
 
-    if verified.serial <= last_seen_serial {
-        if verified.serial == last_seen_serial && verified.version == current_version {
-            return Ok(UpdateOutcome {
-                current_version: current_version.to_owned(),
-                available_version: verified.version,
-                release_serial: verified.serial,
-                last_seen_serial,
-                asset_name: asset_name.to_owned(),
-                sha256: hex::encode(expected_sha),
-                check_only: false,
-                up_to_date: true,
-                updated: false,
-                target_path: Some(verified_target),
-            });
-        }
-        bail!(
-            "release rollback detected: manifest serial {} <= persisted serial watermark {last_seen_serial}",
-            verified.serial
-        );
+    if evaluate_update_eligibility(
+        &verified.version,
+        verified.serial,
+        current_version,
+        last_seen_serial,
+    )? {
+        return Ok(UpdateOutcome {
+            current_version: current_version.to_owned(),
+            available_version: verified.version,
+            release_serial: verified.serial,
+            last_seen_serial,
+            asset_name: asset_name.to_owned(),
+            sha256: hex::encode(expected_sha),
+            check_only: false,
+            up_to_date: true,
+            updated: false,
+            target_path: Some(verified_target),
+        });
     }
 
     let asset_url = join_release_url(&base_url, &format!("download/{tag}/{asset_name}"))?;
-    download_verify_and_replace_binary(&client, &asset_url, &expected_sha, &verified_target)
-        .await?;
-
-    // Persist anti-rollback serial watermark strictly AFTER atomic binary installation succeeds.
-    write_update_serial(state_dir, verified.serial)?;
+    let committed_prev_serial = download_verify_and_commit_binary(
+        &client,
+        &asset_url,
+        &expected_sha,
+        &verified_target,
+        state_dir,
+        verified.serial,
+    )
+    .await?;
 
     Ok(UpdateOutcome {
         current_version: current_version.to_owned(),
         available_version: verified.version,
         release_serial: verified.serial,
-        last_seen_serial,
+        last_seen_serial: committed_prev_serial,
         asset_name: asset_name.to_owned(),
         sha256: hex::encode(expected_sha),
         check_only: false,
@@ -379,12 +560,14 @@ pub async fn apply_update(
     })
 }
 
-async fn download_verify_and_replace_binary(
+async fn download_verify_and_commit_binary(
     client: &reqwest::Client,
     asset_url: &Url,
     expected_sha256: &[u8; 32],
     verified_target: &Path,
-) -> anyhow::Result<()> {
+    state_dir: &Path,
+    new_serial: u64,
+) -> anyhow::Result<u64> {
     let parent = verified_target.parent().ok_or_else(|| {
         anyhow::anyhow!(
             "target binary '{}' has no parent directory",
@@ -413,7 +596,7 @@ async fn download_verify_and_replace_binary(
         .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating update temp filename"))?;
     let tmp_path = parent.join(format!(".hogman-update-{}.tmp", hex::encode(rand_suffix)));
 
-    let stage_res: anyhow::Result<()> = async {
+    let stage_res: anyhow::Result<u64> = async {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -465,6 +648,19 @@ async fn download_verify_and_replace_binary(
         file.sync_all()?;
         drop(file);
 
+        // Hold ONE exclusive `.state.lock` across the final serial re-check, atomic binary
+        // replacement, and serial watermark persistence so concurrent `hogman update` runs
+        // can never race a lower serial over a higher serial.
+        crate::state::ensure_private_dir(state_dir)?;
+        let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+        ensure_update_serial_not_symlink(state_dir)?;
+        let latest_serial = read_update_serial_unlocked(state_dir)?;
+        if new_serial <= latest_serial {
+            bail!(
+                "release rollback detected: manifest serial {new_serial} <= persisted serial watermark {latest_serial}"
+            );
+        }
+
         // Re-verify target is still not a symlink before atomic rename.
         let target_lmeta = std::fs::symlink_metadata(verified_target)?;
         if target_lmeta.file_type().is_symlink() || !target_lmeta.file_type().is_file() {
@@ -475,15 +671,18 @@ async fn download_verify_and_replace_binary(
         }
 
         replace_binary_atomic(&tmp_path, verified_target, parent)?;
-        Ok(())
+        write_update_serial_unlocked(state_dir, new_serial)?;
+        Ok(latest_serial)
     }
     .await;
 
-    if let Err(err) = stage_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+    match stage_res {
+        Ok(latest_serial) => Ok(latest_serial),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 #[cfg(unix)]

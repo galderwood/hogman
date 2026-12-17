@@ -455,6 +455,24 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
         );
     }
 
+    // On Unix, backslash is a literal filename char (NOT a path separator), so a crafted path
+    // like `/tmp/foo\network.hogman.browser.json` MUST be rejected!
+    #[cfg(unix)]
+    {
+        let err = verify_browser_caller_origin(
+            &[
+                r"/tmp/foo\network.hogman.browser.json".to_owned(),
+                "hogman-browser@hogman.network".to_owned(),
+            ],
+            &allowed,
+        )
+        .expect_err("Unix must not split Firefox manifest path on backslash");
+        assert!(
+            matches!(err, NativeHostError::UnauthorizedCallerOrigin(_)),
+            "expected UnauthorizedCallerOrigin, got {err:?}"
+        );
+    }
+
     // argv[0] multi-call launcher detection.
     assert!(is_native_host_argv0(OsStr::new("hogman-native-host")));
     assert!(is_native_host_argv0(OsStr::new("/var/lib/hogman/bin/hogman-native-host")));

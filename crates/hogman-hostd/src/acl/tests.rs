@@ -2870,3 +2870,212 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
     verify_state_against_pin(&cold_rot, &pin_seq2)
         .expect("compacted checkpoint after recovery-anchored RotateOwner (owner_epoch 2 > 1) must verify");
 }
+
+#[test]
+fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_checkpoint_on_non_checkpoint_pin()
+{
+    use hogman_dag::{
+        CheckpointBlob, DirectorySnapshot, EmitCheckpointOp, FRESHNESS_MAX_TTL_SECS, Gmk,
+        PROTOCOL_VERSION, RotateOwnerOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_directory, sign_acme_owner_rotate, sign_freshness_attestation, wrap_gmk,
+    };
+
+    let owner1_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec, gmk1, genesis) = make_unit_test_genesis(&owner1_sk, &host_sk);
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let genesis_pk_owner = owner1_sk.public_key();
+
+    let emit_cp = |st: &AuthorityState,
+                   signer: &Ed25519SecretKey,
+                   blob: &CheckpointBlob|
+     -> SignedLogEntry {
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: blob.seq,
+            prev_hash: blob.prev_hash,
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: signer.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(signer)
+        .unwrap()
+    };
+
+    // Build epoch-1 log up to seq 10 and mint a valid owner_epoch=1 attestation at head_seq=10.
+    let mut ep1_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let peer2 = Ed25519SecretKey::generate().unwrap();
+    let e2 = make_unit_test_add_device(&ep1_state, &owner1_sk, &gmk1, &peer2);
+    ep1_state.apply_entry(e2, None).unwrap();
+    let ep1_at_2 = ep1_state.clone();
+    for _ in 0..8 {
+        let peer = Ed25519SecretKey::generate().unwrap();
+        let e = make_unit_test_add_device(&ep1_state, &owner1_sk, &gmk1, &peer);
+        ep1_state.apply_entry(e, None).unwrap();
+    }
+    assert_eq!(ep1_state.head_seq(), 10);
+
+    let now_unix = 1_780_000_000i64;
+    let att_ep1_seq10 = sign_freshness_attestation(
+        &rec.sk_recovery,
+        group_id,
+        1,
+        1,
+        ep1_state.head_seq(),
+        *ep1_state.head_hash().as_bytes(),
+        now_unix - 10,
+        now_unix + FRESHNESS_MAX_TTL_SECS - 10,
+    )
+    .unwrap();
+
+    // --- HIGH #2: Forged CheckpointBlob claiming prev_checkpoint_seq == Some(pin.head_seq)
+    //     against a NON-checkpoint pin (head_is_checkpoint == false) MUST BE REJECTED! ---
+    let pin_non_cp_seq2 = AuthorityPinRecord {
+        version: AUTHORITY_PIN_VERSION,
+        group_id,
+        pinned_genesis_hash: genesis_hash,
+        pinned_pk_owner: genesis_pk_owner,
+        min_owner_epoch: 1,
+        head_seq: ep1_at_2.head_seq(),
+        head_hash: ep1_at_2.head_hash(),
+        head_is_checkpoint: false,
+        prefix_chain_hash: Some(ep1_at_2.prefix_chain_hash()),
+    };
+    let mut ep1_at_4 = ep1_at_2.clone();
+    for _ in 0..2 {
+        let peer = Ed25519SecretKey::generate().unwrap();
+        let e = make_unit_test_add_device(&ep1_at_4, &owner1_sk, &gmk1, &peer);
+        ep1_at_4.apply_entry(e, None).unwrap();
+    }
+    let mut forged_prev_cp_blob = ep1_at_4.build_checkpoint_blob().unwrap();
+    assert_eq!(forged_prev_cp_blob.seq, 5);
+    forged_prev_cp_blob.prev_checkpoint_seq = Some(ep1_at_2.head_seq());
+    forged_prev_cp_blob.prev_checkpoint_hash = Some(ep1_at_2.head_hash());
+    let forged_prev_cp_entry = emit_cp(&ep1_at_4, &owner1_sk, &forged_prev_cp_blob);
+    let cold_forged_prev_cp = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&forged_prev_cp_entry),
+        Some(&forged_prev_cp_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        verify_state_against_pin(&cold_forged_prev_cp, &pin_non_cp_seq2).is_err(),
+        "forged prev_checkpoint_seq against non-checkpoint pin MUST be rejected"
+    );
+
+    // --- HIGH #1: Valid owner_epoch=1 attestation with head_seq=10 CANNOT bypass
+    //     a forged owner_epoch=2 compacted checkpoint at seq=6! ---
+    let owner2_sk = Ed25519SecretKey::generate().unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let next_gmk_epoch = ep1_state.max_seen_gmk_epoch() + 1;
+    let rot_op = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: genesis_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rec.ek_recovery,
+                &group_id,
+                2,
+                next_gmk_epoch,
+                &rec.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                2,
+                2,
+                next_gmk_epoch,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec.sk_recovery,
+                &group_id,
+                2,
+                &owner2_sk.public_key(),
+            ),
+        })),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+
+    let mut ep2_base = ep1_state.clone();
+    ep2_base.apply_entry(rot_op.clone(), None).unwrap();
+
+    let mut ep2_honest = ep2_base.clone();
+    let peer_ep2_honest = Ed25519SecretKey::generate().unwrap();
+    let e3_honest = make_unit_test_add_device(&ep2_honest, &owner2_sk, &gmk2, &peer_ep2_honest);
+    ep2_honest.apply_entry(e3_honest, None).unwrap();
+    let pin_ep2_seq3 = AuthorityPinRecord {
+        version: AUTHORITY_PIN_VERSION,
+        group_id,
+        pinned_genesis_hash: genesis_hash,
+        pinned_pk_owner: genesis_pk_owner,
+        min_owner_epoch: 2,
+        head_seq: ep2_honest.head_seq(),
+        head_hash: ep2_honest.head_hash(),
+        head_is_checkpoint: false,
+        prefix_chain_hash: Some(ep2_honest.prefix_chain_hash()),
+    };
+
+    // Diverged owner_epoch=2 fork compacted at seq=6.
+    let mut ep2_forged = ep2_base.clone();
+    for _ in 0..3 {
+        let peer = Ed25519SecretKey::generate().unwrap();
+        let e = make_unit_test_add_device(&ep2_forged, &owner2_sk, &gmk2, &peer);
+        ep2_forged.apply_entry(e, None).unwrap();
+    }
+    let forged_cp6_blob = ep2_forged.build_checkpoint_blob().unwrap();
+    assert_eq!(forged_cp6_blob.seq, 6);
+    let forged_cp6_entry = emit_cp(&ep2_forged, &owner2_sk, &forged_cp6_blob);
+    let cold_forged_cp6 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[genesis, rot_op],
+        Some(&forged_cp6_entry),
+        Some(&forged_cp6_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        2,
+        &[],
+    )
+    .unwrap();
+
+    let err_h1 = verify_state_against_pin_with_freshness(
+        &cold_forged_cp6,
+        &pin_ep2_seq3,
+        Some((&att_ep1_seq10, now_unix)),
+    )
+    .expect_err("owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=6");
+    assert!(
+        err_h1.to_string().contains("owner_epoch"),
+        "expected owner_epoch mismatch error, got: {err_h1}"
+    );
+}

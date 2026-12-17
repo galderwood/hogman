@@ -622,3 +622,284 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_serial_race() {
+    use super::download::parse_semver;
+
+    // 1. Strict SemVer 2.0 precedence & parser edge cases.
+    let ordered = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "v2.0.0-rc.1",
+        "v2.0.0",
+        "2.0.1",
+        "2.1.0",
+    ];
+    for pair in ordered.windows(2) {
+        let a = parse_semver(pair[0]).unwrap_or_else(|| panic!("parse {}", pair[0]));
+        let b = parse_semver(pair[1]).unwrap_or_else(|| panic!("parse {}", pair[1]));
+        assert!(a < b, "expected {} < {}", pair[0], pair[1]);
+    }
+    assert_eq!(
+        parse_semver("v2.0.0+build.1").unwrap(),
+        parse_semver("2.0.0+other.99").unwrap(),
+        "+build metadata must be ignored for SemVer 2.0 precedence"
+    );
+    assert!(parse_semver("02.0.0").is_none());
+    assert!(parse_semver("2.0.0-01").is_none());
+    assert!(parse_semver("2.0.0+").is_none());
+
+    // 2. Cold-start (no update_serial file!) SemVer downgrade & same-version tests.
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+
+    let dir = temp_dir("cold-start-semver");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    let installed_bytes = b"#!/bin/sh\necho installed-v2.1.0\n";
+    std::fs::write(&target_bin, installed_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin_v200 = b"#!/bin/sh\necho signed-v2.0.0\n".to_vec();
+    let manifest_v200 = build_manifest("2.0.0", 400, &[(asset, &bin_v200)]);
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"2.0.0\n".to_vec());
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS".to_owned(),
+        manifest_v200.clone(),
+    );
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v200),
+    );
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v200, RELEASE_SIG_CONTEXT),
+    );
+    files.insert(format!("download/v2.0.0/{asset}"), bin_v200);
+
+    let bin_v220 = b"#!/bin/sh\necho signed-v2.2.0\n".to_vec();
+    let manifest_v220 = build_manifest("2.2.0", 600, &[(asset, &bin_v220)]);
+    files.insert(
+        "download/v2.2.0/hogman-SHA256SUMS".to_owned(),
+        manifest_v220.clone(),
+    );
+    files.insert(
+        "download/v2.2.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v220),
+    );
+    files.insert(
+        "download/v2.2.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v220, RELEASE_SIG_CONTEXT),
+    );
+    files.insert(format!("download/v2.2.0/{asset}"), bin_v220.clone());
+
+    let base_url = spawn_mock_release_server(MockReleaseServerState {
+        files,
+        redirects: BTreeMap::new(),
+    })
+    .await;
+
+    // 2a. Cold-start (update_serial absent => 0): v2.1.0 MUST refuse signed v2.0.0!
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+    let chk_dg = check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "2.1.0", &signer.keyring)
+        .await
+        .expect_err("cold-start check_for_update must reject v2.1.0 -> v2.0.0 downgrade");
+    assert!(
+        chk_dg.to_string().contains("downgrade") || chk_dg.to_string().contains("rollback"),
+        "unexpected error: {chk_dg}"
+    );
+    let app_dg = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.0.0"),
+        "2.1.0",
+        &signer.keyring,
+    )
+    .await
+    .expect_err("cold-start apply_update must reject v2.1.0 -> v2.0.0 downgrade");
+    assert!(
+        app_dg.to_string().contains("downgrade") || app_dg.to_string().contains("rollback"),
+        "unexpected error: {app_dg}"
+    );
+    assert_eq!(std::fs::read(&target_bin).unwrap(), installed_bytes);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+
+    // 2b. Cold-start (update_serial absent => 0): v2.0.0 with signed v2.0.0 reports up_to_date without overwriting!
+    let chk_eq = check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "2.0.0", &signer.keyring)
+        .await
+        .expect("cold-start same-version check_for_update must succeed");
+    assert!(chk_eq.up_to_date);
+    assert!(!chk_eq.updated);
+    let app_eq = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.0.0"),
+        "v2.0.0",
+        &signer.keyring,
+    )
+    .await
+    .expect("cold-start same-version apply_update must report up_to_date");
+    assert!(app_eq.up_to_date);
+    assert!(!app_eq.updated);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), installed_bytes);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+
+    // 2c. Legitimate upgrade v2.1.0 -> v2.2.0 succeeds under single exclusive state lock!
+    let up = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.2.0"),
+        "2.1.0",
+        &signer.keyring,
+    )
+    .await
+    .expect("upgrade v2.1.0 -> v2.2.0 must succeed");
+    assert!(up.updated);
+    assert!(!up.up_to_date);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), bin_v220);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 600);
+
+    // 3. Deterministic concurrent race: lower serial (700, v2.3.0) begins downloading BEFORE
+    //    higher serial (800, v2.4.0) commits, then tries to commit under the exclusive state lock.
+    //    Single-lock re-check MUST reject serial 700 without overwriting the v2.4.0 binary!
+    let bin_v230 = b"#!/bin/sh\necho signed-v2.3.0\n".to_vec();
+    let manifest_v230 = build_manifest("2.3.0", 700, &[(asset, &bin_v230)]);
+    let bin_v240 = b"#!/bin/sh\necho signed-v2.4.0\n".to_vec();
+    let manifest_v240 = build_manifest("2.4.0", 800, &[(asset, &bin_v240)]);
+
+    let mut race_files = BTreeMap::new();
+    race_files.insert("download/v2.3.0/hogman-SHA256SUMS".to_owned(), manifest_v230.clone());
+    race_files.insert(
+        "download/v2.3.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v230),
+    );
+    race_files.insert(
+        "download/v2.3.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v230, RELEASE_SIG_CONTEXT),
+    );
+    race_files.insert(format!("download/v2.3.0/{asset}"), bin_v230);
+
+    race_files.insert("download/v2.4.0/hogman-SHA256SUMS".to_owned(), manifest_v240.clone());
+    race_files.insert(
+        "download/v2.4.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v240),
+    );
+    race_files.insert(
+        "download/v2.4.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v240, RELEASE_SIG_CONTEXT),
+    );
+    race_files.insert(format!("download/v2.4.0/{asset}"), bin_v240.clone());
+
+    let started_v230_dl = Arc::new(tokio::sync::Notify::new());
+    let release_v230_dl = Arc::new(tokio::sync::Notify::new());
+    let delayed_key = format!("download/v2.3.0/{asset}");
+
+    #[derive(Clone)]
+    struct RaceServerState {
+        files: Arc<BTreeMap<String, Vec<u8>>>,
+        delayed_key: String,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn race_handler(
+        State(st): State<RaceServerState>,
+        axum::extract::Path(path): axum::extract::Path<String>,
+    ) -> Response {
+        if path == st.delayed_key {
+            st.started.notify_one();
+            st.release.notified().await;
+        }
+        match st.files.get(&path) {
+            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let race_addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/{*path}", get(race_handler))
+        .with_state(RaceServerState {
+            files: Arc::new(race_files),
+            delayed_key,
+            started: Arc::clone(&started_v230_dl),
+            release: Arc::clone(&release_v230_dl),
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let race_url = Url::parse(&format!("http://{race_addr}")).unwrap();
+
+    let ed_pub: [u8; 32] = signer.ed.public_key().as_ref().try_into().unwrap();
+    let keyring_slow =
+        ReleaseKeyring::from_raw_keys(&[ed_pub], &[signer.pq.public_key().as_ref()]).unwrap();
+    let state_dir_slow = state_dir.clone();
+    let target_bin_slow = target_bin.clone();
+    let race_url_slow = race_url.clone();
+
+    // Start slower lower-serial update (serial=700); wait until it passes pre-check and starts binary download.
+    let slow_task = tokio::spawn(async move {
+        apply_update(
+            &state_dir_slow,
+            &target_bin_slow,
+            Some(&race_url_slow),
+            Some("v2.3.0"),
+            "2.2.0",
+            &keyring_slow,
+        )
+        .await
+    });
+    started_v230_dl.notified().await;
+
+    // Meanwhile, higher-serial update (serial=800) completes and writes binary + serial 800.
+    let fast_res = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&race_url),
+        Some("v2.4.0"),
+        "2.2.0",
+        &signer.keyring,
+    )
+    .await
+    .expect("higher-serial concurrent update must succeed");
+    assert!(fast_res.updated);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 800);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), bin_v240);
+
+    // Unblock lower-serial download -> post-download locked serial re-check MUST fail closed!
+    release_v230_dl.notify_one();
+    let slow_err = slow_task
+        .await
+        .expect("slow task join")
+        .expect_err("lower-serial concurrent update must fail closed under exclusive state lock");
+    assert!(
+        slow_err.to_string().contains("rollback"),
+        "expected rollback error, got: {slow_err}"
+    );
+    assert_eq!(
+        std::fs::read(&target_bin).unwrap(),
+        bin_v240,
+        "lower-serial update MUST NOT overwrite higher-serial binary"
+    );
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 800);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -423,6 +423,15 @@ impl Ns1HttpClient {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = ShareFqdn::parse_challenge_fqdn(raw, &self.pen_apex)
                     .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+                if let Some(ref binding) = self.pen_slug_binding
+                    && parsed.pen() != binding.pen_slug
+                {
+                    return Err(AcmeError::DnsChallenge(format!(
+                        "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
+                        parsed.pen(),
+                        binding.pen_slug
+                    )));
+                }
                 let salt = self.scope_salt_for_share(&parsed)?;
                 (Some(parsed.challenge_fqdn()), salt)
             }
@@ -442,6 +451,11 @@ impl Ns1HttpClient {
             ts,
         )?;
 
+        let pen_slug_binding = if canonical_fqdn.is_some() {
+            self.pen_slug_binding.clone()
+        } else {
+            None
+        };
         let url = self.endpoint("/v1/eab")?;
         let resp = self
             .http
@@ -449,6 +463,7 @@ impl Ns1HttpClient {
             .json(&EabRequest {
                 fqdn: canonical_fqdn,
                 auth,
+                pen_slug_binding,
             })
             .send()
             .await

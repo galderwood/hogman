@@ -32,7 +32,7 @@ pub const UPDATE_SERIAL_FILENAME: &str = "update_serial";
 /// Maximum permitted byte size of `<state_dir>/update_serial`.
 const MAX_UPDATE_SERIAL_BYTES: u64 = 64;
 
-fn read_update_serial_unlocked(state_dir: &Path) -> anyhow::Result<u64> {
+pub(super) fn read_update_serial_unlocked(state_dir: &Path) -> anyhow::Result<u64> {
     let path = state_dir.join(UPDATE_SERIAL_FILENAME);
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -108,14 +108,7 @@ pub fn read_update_serial(state_dir: &Path) -> anyhow::Result<u64> {
     read_update_serial_unlocked(state_dir)
 }
 
-/// Atomically persists a strictly higher release serial watermark into `<state_dir>/update_serial`
-/// (`0600`, `O_NOFOLLOW`, exclusive lock), refusing any regression (`new_serial <= current`).
-pub fn write_update_serial(state_dir: &Path, new_serial: u64) -> anyhow::Result<()> {
-    if new_serial == 0 {
-        bail!("refusing to persist zero release serial watermark");
-    }
-    crate::state::ensure_private_dir(state_dir)?;
-    let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+pub(super) fn ensure_update_serial_not_symlink(state_dir: &Path) -> anyhow::Result<()> {
     let path = state_dir.join(UPDATE_SERIAL_FILENAME);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -124,10 +117,18 @@ pub fn write_update_serial(state_dir: &Path, new_serial: u64) -> anyhow::Result<
                 path.display()
             );
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
+}
+
+pub(super) fn write_update_serial_unlocked(state_dir: &Path, new_serial: u64) -> anyhow::Result<()> {
+    if new_serial == 0 {
+        bail!("refusing to persist zero release serial watermark");
+    }
+    ensure_update_serial_not_symlink(state_dir)?;
+    let path = state_dir.join(UPDATE_SERIAL_FILENAME);
     let current = read_update_serial_unlocked(state_dir)?;
     if new_serial <= current {
         bail!(
@@ -137,4 +138,15 @@ pub fn write_update_serial(state_dir: &Path, new_serial: u64) -> anyhow::Result<
     let payload = format!("{new_serial}\n");
     crate::state::atomic_write_private(&path, payload.as_bytes())?;
     Ok(())
+}
+
+/// Atomically persists a strictly higher release serial watermark into `<state_dir>/update_serial`
+/// (`0600`, `O_NOFOLLOW`, exclusive lock), refusing any regression (`new_serial <= current`).
+pub fn write_update_serial(state_dir: &Path, new_serial: u64) -> anyhow::Result<()> {
+    if new_serial == 0 {
+        bail!("refusing to persist zero release serial watermark");
+    }
+    crate::state::ensure_private_dir(state_dir)?;
+    let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+    write_update_serial_unlocked(state_dir, new_serial)
 }

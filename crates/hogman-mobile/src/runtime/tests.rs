@@ -744,3 +744,494 @@ fn i127_verify_monotonic_replacement_rejects_forks_and_unlinked_same_epoch_compa
         .set_pen_authority_state(pen_id, cold_cp5)
         .expect("chained checkpoint matching prev_checkpoint_hash must be accepted");
 }
+
+#[test]
+fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation_or_alg_floor_drops()
+{
+    use hogman_dag::{
+        CertGrantScope, CheckpointBlob, EmitCheckpointOp, EntryVerifier, GrantId, IssueCertGrantOp,
+        RaiseAlgFloorOp, RevokeGrantOp, sign_acme_root_grant,
+    };
+
+    struct PermissiveAlgTestVerifier;
+    impl EntryVerifier for PermissiveAlgTestVerifier {
+        fn verify_entry_signatures(&self, entry: &SignedLogEntry) -> hogman_dag::Result<EntryHash> {
+            let hash = entry.body.entry_hash()?;
+            entry
+                .body
+                .author
+                .verify_strict(hash.as_bytes(), &entry.signature)?;
+            Ok(hash)
+        }
+        fn check_sig_alg_supported(&self, _sig_alg: SigAlg) -> hogman_dag::Result<()> {
+            Ok(())
+        }
+        fn check_wrap_alg_supported(&self, _wrap_alg: WrapAlg) -> hogman_dag::Result<()> {
+            Ok(())
+        }
+    }
+
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let mut pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    let genesis = pen.genesis_entry.clone();
+    let genesis_hash = genesis.entry_hash().expect("genesis hash");
+    let genesis_pk_owner = pen.sk_owner.public_key();
+
+    runtime
+        .start_scope(pen.scope_config("preaudit-h2"))
+        .expect("start scope");
+
+    let emit_cp_for_blob = |st: &AuthorityState, blob: &CheckpointBlob| -> SignedLogEntry {
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen_id,
+            seq: blob.seq,
+            prev_hash: blob.prev_hash,
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: genesis_pk_owner,
+            co_signer: None,
+            sig_alg: st.min_sig_alg(),
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&pen.sk_owner)
+        .unwrap()
+    };
+
+    // Add a host device (seq 3), issue & revoke a CertGrant (seq 4..5), then revoke a device (seq 6).
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let host_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    let add_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: host_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: host_ek.clone(),
+            device_pop: sign_device_pop(&host_sk, &pen_id, &host_ek).unwrap(),
+            is_host: true,
+            device_wrap: wrap_gmk(&pen.gmk, &host_ek, &pen_id, 1, 1, &host_pk).unwrap(),
+        })),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    pen.state.apply_entry(add_host, None).unwrap();
+
+    let grant_id = GrantId([0x77; 16]);
+    let expires_at_unix = 1_900_000_000i64;
+    let issue_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix,
+            ns1_grant_sig: sign_acme_root_grant(
+                &pen.sk_owner,
+                &pen_id,
+                1,
+                &grant_id,
+                &host_pk,
+                expires_at_unix,
+            ),
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    pen.state.apply_entry(issue_grant, None).unwrap();
+
+    let revoke_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    pen.state.apply_entry(revoke_grant, None).unwrap();
+
+    let gmk2 = Gmk::generate().unwrap();
+    let revoke_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: host_pk,
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&pen_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &pen.rec_bundle.ek_recovery,
+                &pen_id,
+                1,
+                2,
+                &pen.rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &pen_id,
+                pen.state.head_seq() + 1,
+                1,
+                2,
+                &genesis_pk_owner,
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    pen.state.apply_entry(revoke_host, None).unwrap();
+    assert_eq!(pen.state.head_seq(), 6);
+    assert_eq!(pen.state.last_checkpoint_seq(), None);
+    assert!(pen.state.revoked_pubkeys().contains(&host_pk));
+    assert!(pen.state.revoked_grants().contains(&grant_id));
+
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("install non-checkpoint state at seq 6");
+
+    // 1. Forged CheckpointBlob claiming prev_checkpoint_seq == Some(existing.head_seq())
+    //    against a NON-checkpoint state MUST BE REJECTED!
+    let mut forged_prev_cp_blob = pen.state.build_checkpoint_blob().unwrap();
+    forged_prev_cp_blob.seq = 8;
+    forged_prev_cp_blob.prev_hash = EntryHash([0xCC; 32]);
+    forged_prev_cp_blob.prev_checkpoint_seq = Some(pen.state.head_seq());
+    forged_prev_cp_blob.prev_checkpoint_hash = Some(pen.state.head_hash());
+    let forged_prev_cp_entry = emit_cp_for_blob(&pen.state, &forged_prev_cp_blob);
+    let cold_forged_prev_cp = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&forged_prev_cp_entry),
+        Some(&forged_prev_cp_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .set_pen_authority_state(pen_id, cold_forged_prev_cp)
+            .is_err(),
+        "forged prev_checkpoint_seq pointing at non-checkpoint head MUST be rejected"
+    );
+
+    // 2. Forged same-epoch ColdStartSpine checkpoint at existing.head_seq() + 1 that DROPS
+    //    a revoked device MUST BE REJECTED!
+    let mut drop_dev_blob = pen.state.build_checkpoint_blob().unwrap();
+    drop_dev_blob.revoked_pubkeys.remove(&host_pk);
+    let drop_dev_entry = emit_cp_for_blob(&pen.state, &drop_dev_blob);
+    let cold_drop_dev = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&drop_dev_entry),
+        Some(&drop_dev_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .set_pen_authority_state(pen_id, cold_drop_dev)
+            .is_err(),
+        "forged +1 checkpoint dropping a revoked device MUST be rejected"
+    );
+    assert!(
+        runtime
+            .apply_pen_authority_batch(
+                pen_id,
+                AuthoritySyncBatch::ColdStartSpine {
+                    genesis: Box::new(genesis.clone()),
+                    spine_entries: Vec::new(),
+                    latest_checkpoint_entry: Box::new(drop_dev_entry),
+                    latest_checkpoint_blob: Box::new(drop_dev_blob),
+                    tail_entries: Vec::new(),
+                },
+            )
+            .is_err(),
+        "ColdStartSpine +1 checkpoint dropping a revoked device MUST be rejected"
+    );
+
+    // 3. Forged same-epoch ColdStartSpine checkpoint at existing.head_seq() + 1 that DROPS
+    //    a revoked CertGrant MUST BE REJECTED!
+    let mut drop_grant_blob = pen.state.build_checkpoint_blob().unwrap();
+    drop_grant_blob.revoked_grants.remove(&grant_id);
+    let drop_grant_entry = emit_cp_for_blob(&pen.state, &drop_grant_blob);
+    let cold_drop_grant = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&drop_grant_entry),
+        Some(&drop_grant_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .set_pen_authority_state(pen_id, cold_drop_grant)
+            .is_err(),
+        "forged +1 checkpoint dropping a revoked CertGrant MUST be rejected"
+    );
+    assert!(
+        runtime
+            .apply_pen_authority_batch(
+                pen_id,
+                AuthoritySyncBatch::ColdStartSpine {
+                    genesis: Box::new(genesis.clone()),
+                    spine_entries: Vec::new(),
+                    latest_checkpoint_entry: Box::new(drop_grant_entry),
+                    latest_checkpoint_blob: Box::new(drop_grant_blob),
+                    tail_entries: Vec::new(),
+                },
+            )
+            .is_err(),
+        "ColdStartSpine +1 checkpoint dropping a revoked CertGrant MUST be rejected"
+    );
+
+    // 4. Forged same-epoch ColdStartSpine checkpoint at existing.head_seq() + 1 that tampers
+    //    with active_devices (while preserving prev_hash, prefix_chain_hash, revocations) MUST
+    //    BE REJECTED via exact build_checkpoint_blob equality!
+    let mut tamper_active_blob = pen.state.build_checkpoint_blob().unwrap();
+    tamper_active_blob
+        .active_devices
+        .remove(&pen.mobile_sk.public_key());
+    let tamper_active_entry = emit_cp_for_blob(&pen.state, &tamper_active_blob);
+    let cold_tamper_active = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&tamper_active_entry),
+        Some(&tamper_active_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .set_pen_authority_state(pen_id, cold_tamper_active)
+            .is_err(),
+        "forged +1 checkpoint mutating active_devices MUST be rejected"
+    );
+
+    // 5. Forged same-epoch ColdStartSpine checkpoint at existing.head_seq() + 1 that LOWERS
+    //    min_sig_alg or min_wrap_alg MUST BE REJECTED!
+    let (alg_pen_id, alg_rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &genesis_pk_owner,
+        WrapAlg::ReservedHybridTier2,
+    )
+    .unwrap();
+    let alg_init_sk = Ed25519SecretKey::generate().unwrap();
+    let alg_init_pk = alg_init_sk.public_key();
+    let mut alg_init_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    alg_init_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let alg_init_pop = sign_device_pop(&alg_init_sk, &alg_pen_id, &alg_init_ek).unwrap();
+    let alg_gmk = Gmk::generate().unwrap();
+    let mut alg_init_wrap =
+        wrap_gmk(&alg_gmk, &alg_init_ek, &alg_pen_id, 1, 1, &alg_init_pk).unwrap();
+    alg_init_wrap.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let mut alg_rec_wrap = wrap_gmk(
+        &alg_gmk,
+        &alg_rec_bundle.ek_recovery,
+        &alg_pen_id,
+        1,
+        1,
+        &alg_rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    alg_rec_wrap.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let upgraded_genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_pen_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: Some(WrapAlg::ReservedHybridTier2),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: genesis_pk_owner,
+            owner_key_alg: SigAlg::HybridEd25519MlDsa65,
+            pk_recovery: alg_rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::HybridEd25519MlDsa65,
+            ek_recovery: alg_rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: alg_rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: alg_init_pk,
+            initial_device_key_alg: SigAlg::HybridEd25519MlDsa65,
+            initial_device_ek: alg_init_ek,
+            initial_device_pop: alg_init_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: alg_init_wrap,
+            recovery_wrap: alg_rec_wrap,
+            key_commit: compute_key_commit(&alg_pen_id, 1, 1, &alg_gmk),
+            directory: encrypt_directory(
+                &alg_gmk,
+                &alg_pen_id,
+                1,
+                1,
+                1,
+                &genesis_pk_owner,
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    let upgraded_gen_hash = upgraded_genesis.entry_hash().unwrap();
+    let mut upgraded_state =
+        AuthorityState::from_genesis_with_verifier(upgraded_genesis.clone(), &PermissiveAlgTestVerifier)
+            .unwrap();
+    let raise_op = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_pen_id,
+        seq: 2,
+        prev_hash: upgraded_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: None,
+        op: LogOp::RaiseAlgFloor(RaiseAlgFloorOp {
+            new_min_sig_alg: SigAlg::HybridEd25519MlDsa65,
+            new_min_wrap_alg: WrapAlg::ReservedHybridTier2,
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    upgraded_state
+        .apply_entry_with_verifier(raise_op, None, &PermissiveAlgTestVerifier)
+        .unwrap();
+    assert_eq!(upgraded_state.min_sig_alg(), SigAlg::HybridEd25519MlDsa65);
+    assert_eq!(upgraded_state.min_wrap_alg(), WrapAlg::ReservedHybridTier2);
+
+    let rt_alg = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt_alg");
+    let mut alg_scope = pen.scope_config("preaudit-h2-alg");
+    alg_scope.pen_id = alg_pen_id;
+    alg_scope.transport_secret_key_hex = hex::encode(alg_init_sk.as_bytes());
+    alg_scope.pk_recovery = alg_rec_bundle.pk_recovery;
+    alg_scope.gmk_hex = Some(hex::encode(alg_gmk.as_bytes()));
+    rt_alg.start_scope(alg_scope).expect("start scope");
+    rt_alg
+        .set_pen_authority_state(alg_pen_id, upgraded_state.clone())
+        .expect("install upgraded alg-floor state");
+
+    // 5a. Lower min_sig_alg back to Ed25519.
+    let mut lower_sig_blob = upgraded_state.build_checkpoint_blob().unwrap();
+    lower_sig_blob.min_sig_alg = SigAlg::Ed25519;
+    let lower_sig_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_pen_id,
+        seq: lower_sig_blob.seq,
+        prev_hash: lower_sig_blob.prev_hash,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: lower_sig_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    let cold_lower_sig = AuthorityState::from_spine_and_checkpoint_with_pin_and_verifier(
+        std::slice::from_ref(&upgraded_genesis),
+        Some(&lower_sig_entry),
+        Some(&lower_sig_blob),
+        &upgraded_gen_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+        &PermissiveAlgTestVerifier,
+    )
+    .unwrap();
+    assert!(
+        rt_alg
+            .set_pen_authority_state(alg_pen_id, cold_lower_sig)
+            .is_err(),
+        "forged +1 checkpoint lowering min_sig_alg MUST be rejected"
+    );
+
+    // 5b. Lower min_wrap_alg back to X25519MlKem768.
+    let mut lower_wrap_blob = upgraded_state.build_checkpoint_blob().unwrap();
+    lower_wrap_blob.min_wrap_alg = WrapAlg::X25519MlKem768;
+    let lower_wrap_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_pen_id,
+        seq: lower_wrap_blob.seq,
+        prev_hash: lower_wrap_blob.prev_hash,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: genesis_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: lower_wrap_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .unwrap();
+    let cold_lower_wrap = AuthorityState::from_spine_and_checkpoint_with_pin_and_verifier(
+        std::slice::from_ref(&upgraded_genesis),
+        Some(&lower_wrap_entry),
+        Some(&lower_wrap_blob),
+        &upgraded_gen_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+        &PermissiveAlgTestVerifier,
+    )
+    .unwrap();
+    assert!(
+        rt_alg
+            .set_pen_authority_state(alg_pen_id, cold_lower_wrap)
+            .is_err(),
+        "forged +1 checkpoint lowering min_wrap_alg MUST be rejected"
+    );
+}

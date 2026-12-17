@@ -590,6 +590,10 @@ impl ClientStore {
         rec.gmk_epoch = new_gmk_epoch;
         rec.head_seq = new_head_seq;
         rec.head_hash = new_head_hash;
+        rec.head_is_checkpoint = false;
+        rec.prefix_chain_hash = None;
+        rec.pen_slug_binding = None;
+        rec.freshness_attestation = None;
         rec.status = PenLifecycleStatus::Active;
         rec.directory = Some(new_directory);
         rec.directory_seq = 0;

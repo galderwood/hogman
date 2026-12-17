@@ -7,7 +7,8 @@
 //!   -> `subpen create` -> `issue-grant` (Root + Sub-Pen)
 //!   -> live `POST /internal/v2/verify-acme-grant` (mTLS `ns1` role)
 //!   -> `kick` (GMK rotation + remaining device wraps)
-//!   -> revoked `bob` `sync` (revocation detection + GMK wipe + Quarantine)
+//!   -> revoked `bob` `sync`: bare HTTP 403 preserves local GMK & Active state (zero cloud kill-switch);
+//!      verified owner-signed Layer-0 `RevokeDevice` confirms revocation, wipes 0600 GMK, & Quarantines
 //!   -> unrevoked `charlie` & `owner` `sync` (rotated GMK epoch=2 unwrap)
 //!   -> MITM key-substitution rejection during `approve`.
 
@@ -479,6 +480,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_bob_1["wrapped_gmk_bytes"], bob_wrap_bytes);
     assert_eq!(sync_bob_1["gmk_unwrap_ok"], true);
     assert_eq!(sync_bob_1["revoked"], false);
+    assert_eq!(sync_bob_1["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_bob_1["registry_access_denied"], false);
     assert_eq!(
         sync_bob_1["allowed_relay_urls"],
         serde_json::json!(["https://relay1.hogman.example"])
@@ -562,6 +565,9 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     .await;
     assert_eq!(sync_charlie_1["gmk_unwrap_ok"], true);
     assert_eq!(sync_charlie_1["gmk_epoch"], 1);
+    assert_eq!(sync_charlie_1["revoked"], false);
+    assert_eq!(sync_charlie_1["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_charlie_1["registry_access_denied"], false);
 
     // 7. Owner: `hogman subpen create --pen myfarm --subpen dev` (seq = 4)
     let subpen_json = run_hogman_json(
@@ -750,7 +756,78 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         "revoked host's ACME grant MUST be denied immediately after hogman kick"
     );
 
-    // 13. Revoked Bob runs `hogman sync`: detects revocation, WIPES 0600 GMK, enters Quarantined!
+    // 13a. Zero cloud kill-switch invariant:
+    //      Bob's local Layer-0 log only covers seq <= 2 (no owner-signed RevokeDevice yet).
+    //      When hogman-registry returns a bare unsigned HTTP 403, `hogman sync` MUST NOT
+    //      wipe Bob's 0600 GMK or quarantine the pen!
+    let sync_bob_403 = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob_403["registry_access_denied"], true);
+    assert_eq!(sync_bob_403["revoked"], false);
+    assert_eq!(sync_bob_403["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_bob_403["gmk_unwrap_ok"], false);
+    assert_eq!(sync_bob_403["wrapped_gmk_bytes"], 0);
+    assert!(
+        bob_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .is_some(),
+        "bare unsigned HTTP 403 from registry MUST NOT wipe local 0600 GMK (zero cloud kill-switch)"
+    );
+    let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_rec_after_403 = bob_store
+        .get_pen(&gid)
+        .expect("Active pen record must remain intact after bare 403");
+    assert_eq!(
+        bob_rec_after_403.status,
+        PenLifecycleStatus::Active,
+        "bare unsigned HTTP 403 MUST NOT transition pen to Quarantined"
+    );
+
+    // 13b. Verified Layer-0 revocation invariant:
+    //      Apply the real owner-signed Layer-0 entries (including RevokeDevice(Bob) at seq=7)
+    //      directly into Bob's ClientStore (simulating peer/owner Layer-0 gossip), verifying
+    //      Genesis pin + signatures. Now `hogman sync` confirms Layer-0 revocation, WIPES
+    //      the 0600 GMK, and transitions the pen to Quarantined!
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_state = owner_store
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("Owner must have persisted verified Layer-0 authority log");
+    let owner_entries: Vec<_> = (1..=owner_state.head_seq())
+        .map(|seq| {
+            (
+                owner_state
+                    .entry(seq)
+                    .expect("contiguous Layer-0 entry")
+                    .clone(),
+                None,
+            )
+        })
+        .collect();
+    let bob_verified_revoked_state = bob_store
+        .verify_and_sync_entries(&gid, owner_entries)
+        .expect("Bob must accept valid owner-signed Layer-0 RevokeDevice entry");
+    assert!(
+        bob_verified_revoked_state
+            .revoked_pubkeys()
+            .contains(&Ed25519PublicKey::from_hex(&bob_dev_pk_hex).unwrap()),
+        "verified Layer-0 state must list Bob in revoked_pubkeys"
+    );
+    bob_store
+        .save_pen_authority_log(&bob_verified_revoked_state)
+        .unwrap();
+
     let sync_bob_revoked = run_hogman_json(
         &bob_dir,
         &[
@@ -764,18 +841,30 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     )
     .await;
     assert_eq!(sync_bob_revoked["revoked"], true);
+    assert_eq!(sync_bob_revoked["layer0_revocation_confirmed"], true);
+    assert_eq!(sync_bob_revoked["registry_access_denied"], true);
     assert_eq!(sync_bob_revoked["gmk_unwrap_ok"], false);
     assert_eq!(sync_bob_revoked["wrapped_gmk_bytes"], 0);
+    assert_eq!(sync_bob_revoked["head_seq"], 7);
+    assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
     assert!(
         bob_kc
             .load_secret(&KeychainSlot::pen_gmk(gid))
             .unwrap()
             .is_none(),
-        "Bob's local 0600 GMK MUST be wiped on revocation"
+        "Bob's local 0600 GMK MUST be wiped once verified Layer-0 RevokeDevice is applied"
     );
-    let bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_rec = bob_store.get_pen(&gid).expect("Quarantined pen record preserved");
-    assert!(matches!(bob_rec.status, PenLifecycleStatus::Quarantined { .. }));
+    let bob_store_after_l0 = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_rec = bob_store_after_l0
+        .get_pen(&gid)
+        .expect("Quarantined pen record preserved");
+    assert!(matches!(
+        bob_rec.status,
+        PenLifecycleStatus::Quarantined {
+            revoked_at_seq: Some(7),
+            ..
+        }
+    ));
     assert_eq!(bob_rec.device_pubkey.to_hex(), bob_dev_pk_hex);
     assert_eq!(bob_rec.genesis_hash.to_hex(), genesis_hash_hex);
     assert_eq!(bob_rec.genesis_pk_owner.to_hex(), pk_owner_hex);
@@ -799,6 +888,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_charlie_2["device_pubkey"], charlie_dev_pk_hex);
     assert_eq!(sync_charlie_2["gmk_unwrap_ok"], true);
     assert_eq!(sync_charlie_2["revoked"], false);
+    assert_eq!(sync_charlie_2["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_charlie_2["registry_access_denied"], false);
     assert!(
         (1100..=1250).contains(&sync_charlie_2["wrapped_gmk_bytes"].as_u64().unwrap()),
         "rotated GMK wrap must be ~1.15 KB"
@@ -815,6 +906,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_owner_2["device_pubkey"], owner_dev_pk_hex);
     assert_eq!(sync_owner_2["gmk_unwrap_ok"], true);
     assert_eq!(sync_owner_2["revoked"], false);
+    assert_eq!(sync_owner_2["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_owner_2["registry_access_denied"], false);
 
     // Verify Charlie and Owner unwrapped the exact same rotated GMK!
     let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();

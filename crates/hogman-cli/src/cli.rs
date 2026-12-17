@@ -1042,13 +1042,97 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         if !previously_active {
                             return Err(err.into());
                         }
-                        // Previously active member denied by registry (403 Forbidden) -> wipe GMK & quarantine!
-                        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-                        store.quarantine_pen(
-                            &rec.group_id,
-                            "device revoked from pen (registry returned 403 Forbidden)",
-                            None,
-                        )?;
+                        // NEVER wipe GMK or quarantine on a bare unsigned HTTP 403 from
+                        // hogman-registry (zero cloud kill-switch). Only wipe & quarantine if
+                        // cryptographically verified Layer-0 AuthorityState confirms revocation!
+                        if let Some(local_state) = store.load_pen_authority_log(&rec.group_id)? {
+                            let local_revoked = local_state
+                                .revoked_pubkeys()
+                                .contains(&rec.device_pubkey);
+                            if local_revoked {
+                                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                                store.quarantine_pen(
+                                    &rec.group_id,
+                                    "RevokeDevice(self) confirmed in verified Layer-0 authority log",
+                                    Some(local_state.head_seq()),
+                                )?;
+                                if cli.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "group_id": rec.group_id.to_hex(),
+                                            "head_seq": local_state.head_seq(),
+                                            "owner_epoch": local_state.owner_epoch(),
+                                            "gmk_epoch": local_state.gmk_epoch(),
+                                            "device_pubkey": rec.device_pubkey.to_hex(),
+                                            "wrapped_gmk_bytes": 0,
+                                            "gmk_unwrap_ok": false,
+                                            "revoked": true,
+                                            "layer0_revocation_confirmed": true,
+                                            "registry_access_denied": true,
+                                            "allowed_relay_urls": Vec::<String>::new(),
+                                        }))?
+                                    );
+                                } else {
+                                    println!(
+                                        "Device {} revocation confirmed in Layer-0 at seq={} (GMK wiped; pen Quarantined).",
+                                        rec.device_pubkey.to_hex(),
+                                        local_state.head_seq()
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            if local_state.is_frozen() {
+                                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                                let mut frozen_rec = store
+                                    .get_pen(&rec.group_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| rec.clone());
+                                frozen_rec.zeroize_gmk_and_caches();
+                                frozen_rec.status = PenLifecycleStatus::Frozen {
+                                    equiv_seq: local_state
+                                        .equiv_seq()
+                                        .unwrap_or(local_state.head_seq()),
+                                };
+                                store.upsert_pen(frozen_rec)?;
+                                if cli.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "group_id": rec.group_id.to_hex(),
+                                            "head_seq": local_state.head_seq(),
+                                            "owner_epoch": local_state.owner_epoch(),
+                                            "gmk_epoch": local_state.gmk_epoch(),
+                                            "device_pubkey": rec.device_pubkey.to_hex(),
+                                            "wrapped_gmk_bytes": 0,
+                                            "gmk_unwrap_ok": false,
+                                            "revoked": false,
+                                            "layer0_revocation_confirmed": true,
+                                            "registry_access_denied": true,
+                                            "allowed_relay_urls": Vec::<String>::new(),
+                                        }))?
+                                    );
+                                } else {
+                                    println!(
+                                        "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).",
+                                        rec.group_id.to_hex(),
+                                        local_state.head_seq()
+                                    );
+                                }
+                                return Ok(());
+                            }
+                        }
+
+                        warn!(
+                            group_id = %rec.group_id.to_hex(),
+                            device_pubkey = %rec.device_pubkey.to_hex(),
+                            "hogman-registry returned HTTP 403 Forbidden without signed Layer-0 revocation proof; preserving local GMK and pen state"
+                        );
+                        let preserved_relays: Vec<String> = rec
+                            .allowed_relay_urls
+                            .iter()
+                            .map(Url::to_string)
+                            .collect();
                         if cli.json {
                             println!(
                                 "{}",
@@ -1060,13 +1144,15 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                                     "device_pubkey": rec.device_pubkey.to_hex(),
                                     "wrapped_gmk_bytes": 0,
                                     "gmk_unwrap_ok": false,
-                                    "revoked": true,
-                                    "allowed_relay_urls": Vec::<String>::new(),
+                                    "revoked": false,
+                                    "layer0_revocation_confirmed": false,
+                                    "registry_access_denied": true,
+                                    "allowed_relay_urls": preserved_relays,
                                 }))?
                             );
                         } else {
                             println!(
-                                "Device {} was revoked from pen {} (GMK wiped; pen Quarantined).",
+                                "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.",
                                 rec.device_pubkey.to_hex(),
                                 rec.group_id.to_hex()
                             );
@@ -1086,10 +1172,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             )
             .await?;
 
-            let device_revoked = state.revoked_pubkeys().contains(&rec.device_pubkey)
-                || !state.active_devices().contains_key(&rec.device_pubkey);
+            let device_revoked = state.revoked_pubkeys().contains(&rec.device_pubkey);
             if device_revoked {
                 keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                store.save_pen_authority_log(&state)?;
                 store.quarantine_pen(
                     &rec.group_id,
                     "RevokeDevice(self) confirmed in Layer-0 authority log",
@@ -1107,6 +1193,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                             "wrapped_gmk_bytes": 0,
                             "gmk_unwrap_ok": false,
                             "revoked": true,
+                            "layer0_revocation_confirmed": true,
+                            "registry_access_denied": false,
                             "allowed_relay_urls": Vec::<String>::new(),
                         }))?
                     );
@@ -1114,6 +1202,54 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     println!(
                         "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).",
                         rec.device_pubkey.to_hex(),
+                        state.head_seq()
+                    );
+                }
+                return Ok(());
+            }
+
+            if !state.active_devices().contains_key(&rec.device_pubkey) {
+                bail!(
+                    "device {} is not active in pen {} authority log (seq={})",
+                    rec.device_pubkey.to_hex(),
+                    rec.group_id.to_hex(),
+                    state.head_seq()
+                );
+            }
+
+            if state.is_frozen() {
+                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                let mut frozen_rec = store
+                    .get_pen(&rec.group_id)
+                    .cloned()
+                    .unwrap_or_else(|| rec.clone());
+                frozen_rec.zeroize_gmk_and_caches();
+                frozen_rec.status = PenLifecycleStatus::Frozen {
+                    equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+                };
+                store.upsert_pen(frozen_rec)?;
+                store.save_pen_authority_log(&state)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "group_id": rec.group_id.to_hex(),
+                            "head_seq": state.head_seq(),
+                            "owner_epoch": state.owner_epoch(),
+                            "gmk_epoch": state.gmk_epoch(),
+                            "device_pubkey": rec.device_pubkey.to_hex(),
+                            "wrapped_gmk_bytes": 0,
+                            "gmk_unwrap_ok": false,
+                            "revoked": false,
+                            "layer0_revocation_confirmed": true,
+                            "registry_access_denied": false,
+                            "allowed_relay_urls": Vec::<String>::new(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).",
+                        rec.group_id.to_hex(),
                         state.head_seq()
                     );
                 }
@@ -1208,6 +1344,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         "wrapped_gmk_bytes": wrapped_gmk_bytes,
                         "gmk_unwrap_ok": true,
                         "revoked": false,
+                        "layer0_revocation_confirmed": false,
+                        "registry_access_denied": false,
                         "allowed_relay_urls": meta.allowed_relay_urls,
                     }))?
                 );

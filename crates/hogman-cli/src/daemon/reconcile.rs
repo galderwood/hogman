@@ -1,5 +1,6 @@
 //! Per-pen lifecycle reconciliation: starting/stopping `ManagedPenEndpoint` +
-//! `BlindConnectProxy`, background sync loops, relay reconciliation, and teardown.
+//! `BlindConnectProxy`, background pending-join auto-sync + TTL expiry cleanup (`#4392`, `#4395`),
+//! lock-free registry sync (`C5`), verified Layer-0 route table updates (`C4`), and teardown.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,14 +20,10 @@ use hogman_net::endpoint::PenEndpointConfig;
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, SyncPenOutcome};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
-    validate_control_plane_url,
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
 };
 
-use super::resolver::{
-    DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
-    extract_recent_gossip_cbor,
-};
+use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
 use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher};
@@ -34,9 +31,16 @@ use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher};
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
     has_gmk: bool,
-    gossip_cbor: Vec<Vec<u8>>,
+    authority_routes: VerifiedAuthorityRoutes,
     master_seed: [u8; 32],
 }
+
+pub(super) type LockFreeSyncResult = (
+    SyncPenOutcome,
+    Option<PenClientRecord>,
+    VerifiedAuthorityRoutes,
+    bool,
+);
 
 impl DaemonInner {
     pub(super) async fn refresh_from_store(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -54,16 +58,16 @@ impl DaemonInner {
             let mut out = Vec::with_capacity(records.len());
             for rec in records {
                 let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                let gossip_cbor = store
+                let authority_routes = store
                     .load_pen_authority_log(&rec.group_id)
                     .ok()
                     .flatten()
-                    .map(|st| extract_recent_gossip_cbor(&st, MAX_DAEMON_GOSSIP_ENTRIES))
+                    .map(|st| VerifiedAuthorityRoutes::from_authority_state(&st))
                     .unwrap_or_default();
                 out.push(PenSnapshotFromDisk {
                     rec,
                     has_gmk,
-                    gossip_cbor,
+                    authority_routes,
                     master_seed,
                 });
             }
@@ -71,7 +75,7 @@ impl DaemonInner {
         };
 
         let known_ids: HashSet<GroupId> = disk_pens.iter().map(|p| p.rec.group_id).collect();
-        let stale_ids: Vec<GroupId> = {
+        let stale_active_ids: Vec<GroupId> = {
             self.active_pens
                 .lock()
                 .await
@@ -80,17 +84,38 @@ impl DaemonInner {
                 .filter(|gid| !known_ids.contains(gid))
                 .collect()
         };
-        for gid in stale_ids {
+        for gid in stale_active_ids {
             self.teardown_pen(&gid, true, false).await;
         }
+        self.prune_pending_tasks_not_in(&known_ids);
 
+        let now_unix = ops::unix_now_secs();
         for item in disk_pens {
             let gid = item.rec.group_id;
-            let is_active = matches!(item.rec.status, PenLifecycleStatus::Active);
-            if !is_active || !item.has_gmk {
+            let is_active_status = matches!(item.rec.status, PenLifecycleStatus::Active);
+
+            // Pending join (head_seq == 0) while not quarantined/frozen (#4392, #4395).
+            if is_active_status && item.rec.head_seq == 0 {
+                self.teardown_pen(&gid, true, false).await;
+                if let Some(exp) = item.rec.pending_invite_expires_at_unix
+                    && now_unix >= exp
+                {
+                    self.stop_pending_join_task(&gid);
+                    self.cleanup_expired_pending_pen(&gid).await;
+                    continue;
+                }
+                self.ensure_pending_join_poller(gid);
+                continue;
+            }
+
+            if !is_active_status || !item.has_gmk {
+                self.stop_pending_join_task(&gid);
                 self.teardown_pen(&gid, true, false).await;
                 continue;
             }
+
+            // Pen is now active with GMK: stop any pending-join poller cleanly.
+            self.stop_pending_join_task(&gid);
 
             let sk_transport = derive_pen_transport_key(&item.master_seed, &gid);
             if sk_transport.public_key() != item.rec.device_pubkey {
@@ -117,7 +142,7 @@ impl DaemonInner {
                             .update(
                                 item.rec.directory.clone(),
                                 item.rec.allowed_relay_urls.clone(),
-                                item.gossip_cbor.clone(),
+                                item.authority_routes.clone(),
                             );
                         let relays_changed = running.allowed_relays != item.rec.allowed_relay_urls
                             && !item.rec.allowed_relay_urls.is_empty();
@@ -145,7 +170,7 @@ impl DaemonInner {
             if needs_restart_or_start {
                 self.teardown_pen(&gid, true, false).await;
                 if let Err(err) = self
-                    .start_pen_runtime(&item.rec, sk_transport, item.gossip_cbor)
+                    .start_pen_runtime(&item.rec, sk_transport, item.authority_routes)
                     .await
                 {
                     warn!(
@@ -166,7 +191,7 @@ impl DaemonInner {
         self: &Arc<Self>,
         rec: &PenClientRecord,
         sk_transport: Ed25519SecretKey,
-        gossip_cbor: Vec<Vec<u8>>,
+        authority_routes: VerifiedAuthorityRoutes,
     ) -> anyhow::Result<()> {
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
@@ -197,8 +222,9 @@ impl DaemonInner {
         let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
             rec.directory.clone(),
             rec.allowed_relay_urls.clone(),
-            gossip_cbor,
+            authority_routes,
             hints,
+            Some(rec.device_pubkey),
         )));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
         let dialer = Arc::new(
@@ -277,7 +303,6 @@ impl DaemonInner {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            // Consume immediate first tick (startup already performed initial sync).
             ticker.tick().await;
 
             loop {
@@ -307,42 +332,66 @@ impl DaemonInner {
         })
     }
 
-    pub(super) async fn sync_and_apply_pen(
+    /// Executes lock-free 3-stage sync (`C5`): `store_lock` is NEVER held across async HTTP I/O.
+    pub(super) async fn sync_pen_lock_free(
         self: &Arc<Self>,
         group_id: GroupId,
-        from_sync_task: bool,
-    ) -> anyhow::Result<SyncPenOutcome> {
-        let (outcome, updated_rec, gossip_cbor, verified_revoked_or_frozen) = {
+        treat_pending_403_as_pending: bool,
+    ) -> anyhow::Result<LockFreeSyncResult> {
+        // Stage 1 (brief lock): load local record + keys, release lock before network I/O.
+        let prepared = {
             let _guard = self.store_lock.lock().await;
-            let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            let store = ClientStore::open(self.config.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
-            let device_pubkey = store
-                .get_pen(&group_id)
-                .map(|r| r.device_pubkey)
-                .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
-            let outcome = ops::sync_pen_once(
-                &mut store,
+            ops::prepare_pen_sync(
+                &store,
                 &keychain,
                 &group_id.to_hex(),
                 None,
-                false,
                 self.config.allow_insecure_http,
-            )
-            .await?;
+            )?
+        };
+
+        // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
+        let fetched = ops::fetch_pen_sync_network(&prepared).await?;
+
+        // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
+        let result = {
+            let _guard = self.store_lock.lock().await;
+            let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+            let device_pubkey = prepared.rec.device_pubkey;
+            let (outcome, state_opt) = ops::apply_pen_sync_result(
+                &mut store,
+                &keychain,
+                &prepared,
+                fetched,
+                false,
+                treat_pending_403_as_pending,
+            )?;
 
             let verified_revoked_or_frozen = (outcome.revoked || outcome.frozen)
                 && outcome.layer0_revocation_confirmed
                 && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
 
             let updated_rec = store.get_pen(&group_id).cloned();
-            let gossip_cbor = store
-                .load_pen_authority_log(&group_id)
-                .ok()
-                .flatten()
-                .map(|st| extract_recent_gossip_cbor(&st, MAX_DAEMON_GOSSIP_ENTRIES))
+            let authority_routes = state_opt
+                .as_ref()
+                .map(VerifiedAuthorityRoutes::from_authority_state)
                 .unwrap_or_default();
-            (outcome, updated_rec, gossip_cbor, verified_revoked_or_frozen)
+            (outcome, updated_rec, authority_routes, verified_revoked_or_frozen)
         };
+
+        Ok(result)
+    }
+
+    pub(super) async fn sync_and_apply_pen(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        from_sync_task: bool,
+    ) -> anyhow::Result<SyncPenOutcome> {
+        let (outcome, updated_rec, authority_routes, verified_revoked_or_frozen) =
+            self.sync_pen_lock_free(group_id, false).await?;
 
         if verified_revoked_or_frozen {
             warn!(
@@ -374,7 +423,7 @@ impl DaemonInner {
                         .update(
                             rec.directory.clone(),
                             rec.allowed_relay_urls.clone(),
-                            gossip_cbor,
+                            authority_routes,
                         );
                     if running.allowed_relays != rec.allowed_relay_urls
                         && !rec.allowed_relay_urls.is_empty()

@@ -3650,3 +3650,419 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
     host_cancel.cancel();
     let _ = host_task.await;
 }
+
+#[tokio::test]
+async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_closed() {
+    use hogman_hostd::HostdError;
+
+    let mut pen = TestPen::new();
+    let group_id = pen.group_id;
+    let genesis_hash = pen.state.genesis_hash();
+    let owner_pk = pen.owner_sk.public_key();
+
+    let make_cfg = |sk: &Ed25519SecretKey| HostdConfig {
+        group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_pk),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    // 1. Personal (non-server, is_host=false) enrolled device MUST fail closed!
+    assert!(pen.state.active_devices().contains_key(&pen.peer_pk));
+    assert!(!pen.state.is_host_active(&pen.peer_pk));
+    let personal_err = HostdServer::start(
+        make_cfg(&pen.peer_sk),
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect_err("HostdServer::start MUST refuse personal (is_host=false) device key");
+    assert!(
+        matches!(personal_err, HostdError::Forbidden(_)),
+        "expected Forbidden error for personal device, got: {personal_err}"
+    );
+    assert!(
+        personal_err.to_string().contains("is_host=false")
+            && personal_err.to_string().contains("hogman join --server"),
+        "error must explain server enrollment clearly: {personal_err}"
+    );
+
+    // 2. Unenrolled unknown device key MUST fail closed!
+    let unknown_sk = Ed25519SecretKey::generate().unwrap();
+    let unknown_err = HostdServer::start(
+        make_cfg(&unknown_sk),
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect_err("HostdServer::start MUST refuse unknown unenrolled device key");
+    assert!(matches!(unknown_err, HostdError::Forbidden(_)));
+
+    // 3. Previously active server key that was revoked MUST fail closed!
+    let host2_sk = Ed25519SecretKey::generate().unwrap();
+    let add_host2 = pen.sign_add_device(&host2_sk, true);
+    pen.state.apply_entry(add_host2, None).unwrap();
+    assert!(pen.state.is_host_active(&host2_sk.public_key()));
+    let _revoke_host2 = pen.sign_root_kick(host2_sk.public_key());
+    assert!(!pen.state.is_host_active(&host2_sk.public_key()));
+
+    let revoked_err = HostdServer::start(
+        make_cfg(&host2_sk),
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect_err("HostdServer::start MUST refuse revoked server key");
+    assert!(matches!(revoked_err, HostdError::Forbidden(_)));
+}
+
+#[tokio::test]
+async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_clear_certs() {
+    use std::collections::BTreeSet;
+
+    use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
+    use hogman_hostd::acl::AclScope;
+
+    let mut pen = TestPen::new();
+    let ca = TestCa::new();
+    let fqdn1 = format!("app1--mypen.{PEN_APEX}");
+    let fqdn2 = format!("app2--mypen.{PEN_APEX}");
+
+    // Enroll a second active server host2 at seq = head_seq + 1.
+    let pre_host2_seq = pen.state.head_seq();
+    let host2_sk = Ed25519SecretKey::generate().unwrap();
+    let host2_pk = host2_sk.public_key();
+    let add_host2 = pen.sign_add_device(&host2_sk, true);
+    pen.state.apply_entry(add_host2, None).unwrap();
+    assert!(pen.state.is_host_active(&host2_pk));
+
+    let group_id = pen.group_id;
+    let genesis_hash = pen.state.genesis_hash();
+    let owner_pk = pen.owner_sk.public_key();
+    let make_cfg = |sk: &Ed25519SecretKey| HostdConfig {
+        group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_pk),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    // --- Case A: RotateOwner rollback evicts host2 without revoking it explicitly ---
+    let resolver2 = ShareCertResolver::new();
+    resolver2.insert_cert(&fqdn1, ca.issue_single_san(&fqdn1));
+    resolver2.insert_cert(&fqdn2, ca.issue_single_san(&fqdn2));
+    assert_eq!(resolver2.len(), 2);
+
+    let hostd2 = HostdServer::start(make_cfg(&host2_sk), pen.state.clone(), Arc::clone(&resolver2))
+        .await
+        .expect("active server host2 must start cleanly");
+    let session_guard2 = hostd2
+        .acl()
+        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .await
+        .expect("authorized peer session before rollback");
+    let cancel2 = CancellationToken::new();
+    let run2 = {
+        let srv = Arc::clone(&hostd2);
+        let c = cancel2.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let owner2_sk = Ed25519SecretKey::generate().unwrap();
+    let rec_secrets = pen.rec_bundle.phrase.derive_secrets();
+    let rec_sk = rec_secrets.sk_recovery();
+    let gmk2 = Gmk::generate().unwrap();
+    let next_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
+    let rollback_seq = pre_host2_seq;
+    let rotate_seq = rollback_seq + 1;
+    let prev_hash_at_rollback = pen.state.entry_hash(rollback_seq).unwrap();
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: rotate_seq,
+        prev_hash: prev_hash_at_rollback,
+        owner_epoch: 2,
+        recovery_epoch: pen.state.recovery_epoch(),
+        author: pen.rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: rollback_seq,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&pen.group_id, 2, next_gmk_epoch, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &pen.rec_bundle.ek_recovery,
+                &pen.group_id,
+                2,
+                next_gmk_epoch,
+                &pen.rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &pen.group_id,
+                2,
+                next_gmk_epoch,
+                rotate_seq,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                rec_sk,
+                &pen.group_id,
+                2,
+                &owner2_sk.public_key(),
+            ),
+        })),
+    }
+    .sign(rec_sk)
+    .unwrap();
+
+    let outcome = hostd2
+        .acl()
+        .apply_log_entry(rotate_entry, None)
+        .await
+        .expect("valid RotateOwner rollback must apply");
+    assert!(
+        outcome.self_revoked,
+        "RotateOwner rollback removing host2 must mark self_revoked"
+    );
+    assert!(hostd2.acl().is_self_revoked());
+    assert!(hostd2.acl().self_revoked_token().is_cancelled());
+    assert!(
+        session_guard2.token().is_cancelled(),
+        "active peer sessions must be cancelled immediately on host rollback"
+    );
+    assert!(
+        resolver2.is_empty(),
+        "ShareCertResolver MUST be cleared atomically when host2 is rolled back"
+    );
+    tokio::time::timeout(Duration::from_secs(5), run2)
+        .await
+        .expect("HostdServer::run must stop listeners cleanly after RotateOwner rollback")
+        .unwrap()
+        .unwrap();
+
+    // --- Case B: Live RevokeDevice against running host1 clears certs and shuts down ---
+    let resolver1 = ShareCertResolver::new();
+    resolver1.insert_cert(&fqdn1, ca.issue_single_san(&fqdn1));
+    assert!(resolver1.has_cert(&fqdn1));
+
+    let hostd1 = HostdServer::start(
+        make_cfg(&pen.host_sk),
+        pen.state.clone(),
+        Arc::clone(&resolver1),
+    )
+    .await
+    .expect("active server host1 must start cleanly");
+    let cancel1 = CancellationToken::new();
+    let run1 = {
+        let srv = Arc::clone(&hostd1);
+        let c = cancel1.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let revoke_host1 = pen.sign_root_kick(pen.host_pk);
+    let revoke_outcome = hostd1
+        .acl()
+        .apply_log_entry(revoke_host1, None)
+        .await
+        .expect("RevokeDevice on host1 must apply");
+    assert!(revoke_outcome.self_revoked);
+    assert!(
+        resolver1.is_empty(),
+        "ShareCertResolver MUST be cleared immediately on live host revocation"
+    );
+    tokio::time::timeout(Duration::from_secs(5), run1)
+        .await
+        .expect("HostdServer::run must exit cleanly when host1 is revoked")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts() {
+    use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+
+    let mut pen = TestPen::new();
+    let ca = TestCa::new();
+    let fqdn1 = format!("diskcert1--mypen.{PEN_APEX}");
+    let fqdn2 = format!("diskcert2--mypen.{PEN_APEX}");
+
+    let mut rnd = [0u8; 6];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut rnd)
+        .unwrap();
+    let tmp_dir = std::env::temp_dir().join(format!("hogman-h2-disk-certs-{}", hex::encode(rnd)));
+    let acme_dir = tmp_dir.join("acme-storage");
+    let storage = AcmeStorage::open(&acme_dir).unwrap();
+
+    // Populate disk certs under certs/, retry.json, and CA account files (account-le.json + accounts/).
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for fqdn in [&fqdn1, &fqdn2] {
+        let cert = StoredCertificate {
+            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
+            key_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_owned(),
+            meta: CertMetadata {
+                fqdn: fqdn.clone(),
+                provider: AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".to_owned(),
+                account_id: "acct-1".to_owned(),
+                ari_cert_id: None,
+                not_before_unix: now_unix - 3600,
+                not_after_unix: now_unix + 86_400 * 60,
+                issued_at_unix: now_unix - 3600,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        };
+        storage.save_cert(&cert).unwrap();
+        let _ = storage.record_failure(fqdn, "transient", None);
+    }
+    let le_account_path = acme_dir.join("account-le.json");
+    let accounts_dir = acme_dir.join("accounts");
+    fs::create_dir_all(&accounts_dir).unwrap();
+    let ca_key_path = accounts_dir.join("le-key.json");
+    fs::write(&le_account_path, br#"{"provider":"le"}"#).unwrap();
+    fs::write(&ca_key_path, br#"{"kty":"EC"}"#).unwrap();
+
+    assert!(storage.load_cert(&fqdn1).unwrap().is_some());
+    assert!(storage.load_cert(&fqdn2).unwrap().is_some());
+    assert!(!storage.load_retry_state().unwrap().entries.is_empty());
+
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&fqdn1, ca.issue_single_san(&fqdn1));
+    resolver.insert_cert(&fqdn2, ca.issue_single_san(&fqdn2));
+
+    // Configure acme_storage_dir WITHOUT an active config.acme worker: HostdServer::run
+    // MUST STILL synchronously clear all disk certs on live revocation/demotion!
+    let cfg = HostdConfig {
+        group_id: pen.group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pen.state.genesis_hash()),
+        pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(acme_dir.clone()),
+        acme: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    let hostd = HostdServer::start(cfg, pen.state.clone(), Arc::clone(&resolver))
+        .await
+        .expect("start hostd");
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&hostd);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let revoke_host = pen.sign_root_kick(pen.host_pk);
+    let outcome = hostd
+        .acl()
+        .apply_log_entry(revoke_host, None)
+        .await
+        .expect("RevokeDevice must apply");
+    assert!(outcome.self_revoked);
+
+    // Wait for HostdServer::run to return; disk certs MUST already be cleared synchronously.
+    tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("HostdServer::run must exit promptly on self-revocation")
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        resolver.is_empty(),
+        "in-memory ShareCertResolver must be empty on host revocation"
+    );
+    assert!(
+        storage.load_cert(&fqdn1).unwrap().is_none()
+            && !acme_dir.join("certs").join(&fqdn1).exists(),
+        "H2: disk cert for {fqdn1} MUST be cleared by the time HostdServer::run exits"
+    );
+    assert!(
+        storage.load_cert(&fqdn2).unwrap().is_none()
+            && !acme_dir.join("certs").join(&fqdn2).exists(),
+        "H2: disk cert for {fqdn2} MUST be cleared by the time HostdServer::run exits"
+    );
+    assert!(
+        storage.load_retry_state().unwrap().entries.is_empty(),
+        "H2: retry state entries must be cleared on host revocation"
+    );
+    assert!(
+        le_account_path.exists() && ca_key_path.exists(),
+        "H2: CA account keys MUST remain intact after clearing share certs"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

@@ -13,10 +13,18 @@ use super::*;
 #[test]
 fn clap_parses_all_v2_subcommands() {
     for argv in [
-        vec!["hogman", "init", "--pen", "myfarm", "--name", "My Farm"],
-        vec!["hogman", "init", "--pen", "myfarm", "--name", "My Farm", "--offline"],
+        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm"],
+        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--server", "--offline"],
         vec!["hogman", "invite", "--pen", "myfarm"],
-        vec!["hogman", "invite", "--pen", "myfarm", "--offline"],
+        vec!["hogman", "invite", "--pen", "myfarm", "--for", "alice", "--offline"],
+        vec![
+            "hogman",
+            "join",
+            "--handle",
+            "bob",
+            "--server",
+            "--stdin",
+        ],
         vec![
             "hogman",
             "join",
@@ -36,8 +44,24 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--apex",
             "p.hogpen.network",
-            "--invite-secret-stdin",
+            "--handle",
+            "bob",
+            "--device-name",
+            "nas-box",
+            "--server",
+            "--stdin",
             "--offline",
+        ],
+        vec![
+            "hogman",
+            "approve",
+            "--pen",
+            "myfarm",
+            "482-917",
+            "--handle",
+            "bob2",
+            "--yes",
+            "--confirm-server",
         ],
         vec![
             "hogman",
@@ -46,11 +70,7 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--invite-id",
             "00000000000000000000000000000000",
-            "--is-host",
-            "--handle",
-            "host1",
-            "--device-name",
-            "nas-box",
+            "--yes",
         ],
         vec![
             "hogman",
@@ -188,6 +208,13 @@ fn clap_parses_all_v2_subcommands() {
     }
 
     for argv in [
+        // #4391: init MUST require --handle (no default "owner").
+        vec!["hogman", "init", "--pen", "myfarm"],
+        // #4371: --is-host is replaced by --server.
+        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--is-host"],
+        // #4375: approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
+        vec!["hogman", "approve", "--pen", "myfarm", "--is-host"],
+        vec!["hogman", "approve", "--pen", "myfarm", "--server"],
         vec![
             "hogman",
             "kick",
@@ -211,8 +238,17 @@ fn clap_parses_all_v2_subcommands() {
 fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
 
-    let init = Cli::try_parse_from(["hogman", "init", "--pen", "myfarm", "--name", "My Farm"])
-        .expect("parse init");
+    let init = Cli::try_parse_from([
+        "hogman",
+        "init",
+        "--pen",
+        "myfarm",
+        "--handle",
+        "alice",
+        "--name",
+        "My Farm",
+    ])
+    .expect("parse init");
     match init.command {
         Commands::Init { apex, name, .. } => {
             assert_eq!(apex, "p.hogpen.network");
@@ -221,8 +257,15 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let init_default_name =
-        Cli::try_parse_from(["hogman", "init", "--pen", "homelab"]).expect("parse init without --name");
+    let init_default_name = Cli::try_parse_from([
+        "hogman",
+        "init",
+        "--pen",
+        "homelab",
+        "--handle",
+        "alice",
+    ])
+    .expect("parse init without --name");
     match init_default_name.command {
         Commands::Init { pen, name, .. } => {
             assert_eq!(pen, "homelab");
@@ -293,6 +336,8 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         "init",
         "--pen",
         "myfarm",
+        "--handle",
+        "alice",
         "--name",
         "My Farm",
         "--registry",
@@ -312,6 +357,8 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         "init",
         "--pen",
         "myfarm",
+        "--handle",
+        "alice",
         "--name",
         "My Farm",
         "--relay",
@@ -332,6 +379,8 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         "init",
         "--pen",
         "myfarm",
+        "--handle",
+        "alice",
         "--name",
         "My Farm",
         "--registry",
@@ -352,6 +401,8 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         "init",
         "--pen",
         "myfarm",
+        "--handle",
+        "alice",
         "--name",
         "My Farm",
         "--registry",
@@ -474,19 +525,24 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
         &owner_sk.public_key().to_hex(),
         &hex::encode(invite_id.as_bytes()),
         &invite_secret,
+        "bob",
+        Some("bob-laptop"),
         false,
     )
     .expect("hogman join must succeed and persist Genesis pin");
     assert_eq!(join_out["min_owner_epoch"], 1);
     assert_eq!(join_out["registry_synced"], false);
+    assert_eq!(join_out["handle"], "bob");
+    assert_eq!(join_out["device_name"], "bob-laptop");
+    assert_eq!(join_out["requested_server"], false);
+    assert!(join_out["verify_code"].as_str().unwrap().contains('-'));
     assert!(
         join_out.get("bind_mac").is_none(),
         "join stdout MUST NOT emit bind_mac"
     );
-    assert_eq!(
-        join_out["submit_token"].as_str().unwrap().len(),
-        64,
-        "offline join output must include submit_token for manual Step-2 submission"
+    assert!(
+        join_out.get("submit_token").is_none(),
+        "execute_join_with_secret JSON MUST NOT leak submit_token"
     );
 
     // Verify ClientStore immediately holds the pinned PenClientRecord!
@@ -569,4 +625,214 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
     assert!(safe.contains("\\x1b[31mRED\\r\\n\\t"));
     assert!(safe.contains("\\x9b2K\\u{202e}spoof"));
     assert_eq!(sanitize_cli_display("My Clean Share 01"), "My Clean Share 01");
+}
+
+#[test]
+fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
+    use std::collections::BTreeSet;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
+    use crate::ops::PreparedApproveInvite;
+
+    let make_cand = |code: u32, handle: &str| {
+        let inv_id = InviteId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        PreparedApproveInvite {
+            group_id: GroupId::generate().unwrap(),
+            pen_slug: "myfarm".to_owned(),
+            invite_id: inv_id,
+            invite_id_hex: inv_id.to_hex(),
+            submitter_device_pubkey: pk,
+            submitter_fingerprint: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+            submitted_handle: handle.to_owned(),
+            handle: handle.to_owned(),
+            device_name: "laptop".to_owned(),
+            requested_server: false,
+            approved_is_host: false,
+            pinned_handle: None,
+            is_additional_device: false,
+            verify_code: code,
+            verify_code_formatted: hogman_dag::format_verify_code(code),
+            handle_collision: false,
+            active_handles: BTreeSet::new(),
+        }
+    };
+
+    // 0 matches -> fail closed.
+    let err_none = super::approve::match_candidate_by_verify_code(
+        vec![make_cand(123_456, "bob")],
+        "999-999",
+    )
+    .expect_err("missing verify code must fail closed");
+    assert!(err_none.to_string().contains("no pending invite"));
+
+    // 1 match (with or without hyphen) -> succeeds.
+    let ok = super::approve::match_candidate_by_verify_code(
+        vec![make_cand(482_917, "bob")],
+        "482917",
+    )
+    .expect("unique verify code must match");
+    assert_eq!(ok.handle, "bob");
+
+    // >1 matches sharing the same 6-digit code -> fail closed requiring --invite-id!
+    let err_dup = super::approve::match_candidate_by_verify_code(
+        vec![make_cand(482_917, "bob"), make_cand(482_917, "charlie")],
+        "482-917",
+    )
+    .expect_err("ambiguous duplicate 6-digit verify code MUST fail closed");
+    assert!(
+        err_dup
+            .to_string()
+            .contains("multiple pending invites match code 482-917; disambiguate with --invite-id"),
+        "unexpected duplicate-code error: {err_dup}"
+    );
+}
+
+#[test]
+fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation() {
+    use std::collections::{BTreeSet, VecDeque};
+    use std::io;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
+    use crate::ops::PreparedApproveInvite;
+
+    struct ScriptedIo {
+        inputs: VecDeque<String>,
+        prompts: String,
+        outputs: String,
+    }
+
+    impl ScriptedIo {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                inputs: lines.iter().map(|s| format!("{s}\n")).collect(),
+                prompts: String::new(),
+                outputs: String::new(),
+            }
+        }
+    }
+
+    impl ApprovePromptIo for ScriptedIo {
+        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(self.inputs.pop_front())
+        }
+
+        fn write_output(&mut self, text: &str) -> io::Result<()> {
+            self.outputs.push_str(text);
+            Ok(())
+        }
+    }
+
+    let make_cand = |code: u32, handle: &str, device_name: &str, is_server: bool| {
+        let inv_id = InviteId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        PreparedApproveInvite {
+            group_id: GroupId::generate().unwrap(),
+            pen_slug: "myfarm".to_owned(),
+            invite_id: inv_id,
+            invite_id_hex: inv_id.to_hex(),
+            submitter_device_pubkey: pk,
+            submitter_fingerprint: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+            submitted_handle: handle.to_owned(),
+            handle: handle.to_owned(),
+            device_name: device_name.to_owned(),
+            requested_server: is_server,
+            approved_is_host: is_server,
+            pinned_handle: None,
+            is_additional_device: false,
+            verify_code: code,
+            verify_code_formatted: hogman_dag::format_verify_code(code),
+            handle_collision: false,
+            active_handles: BTreeSet::new(),
+        }
+    };
+
+    // 1. Pending list MUST NOT print verify code and MUST require typing the matching 6-digit code.
+    let personal = make_cand(731_904, "bob", "bob-laptop", false);
+    let server = make_cand(482_917, "ops", "nas-1", true);
+
+    let mut wrong_io = ScriptedIo::new(&["111-111"]);
+    let wrong_err = super::approve::select_candidate_interactive_io(
+        "myfarm",
+        vec![personal.clone(), server.clone()],
+        &mut wrong_io,
+    )
+    .expect_err("wrong 6-digit verify code must fail closed");
+    assert!(wrong_err.to_string().contains("no pending invite"));
+    assert!(!wrong_err.to_string().contains("731-904"));
+    assert!(!wrong_err.to_string().contains("482-917"));
+    assert!(
+        !wrong_io.prompts.contains("731-904")
+            && !wrong_io.prompts.contains("731904")
+            && !wrong_io.prompts.contains("482-917")
+            && !wrong_io.prompts.contains("482917"),
+        "interactive pending list MUST NEVER leak expected 6-digit verify codes:\n{}",
+        wrong_io.prompts
+    );
+    assert!(wrong_io.prompts.contains("role=personal"));
+    assert!(wrong_io.prompts.contains("role=SERVER"));
+    assert!(wrong_io.prompts.contains(VERIFY_CODE_PROMPT));
+    assert!(wrong_io.prompts.contains(&personal.invite_id_hex[..12]));
+    assert!(wrong_io.prompts.contains(&server.invite_id_hex[..12]));
+
+    // Entering matching code selects the exact candidate without ever printing it first.
+    let mut match_io = ScriptedIo::new(&["482-917"]);
+    let chosen = super::approve::select_candidate_interactive_io(
+        "myfarm",
+        vec![personal.clone(), server.clone()],
+        &mut match_io,
+    )
+    .expect("matching 6-digit verify code must select server candidate");
+    assert_eq!(chosen.handle, "ops");
+    assert!(chosen.approved_is_host);
+    assert!(!match_io.prompts.contains("482-917"));
+
+    // 2. --invite-id interactive path ALSO hides expected code and strictly checks entered code.
+    let mut wrong_id_io = ScriptedIo::new(&["000-000"]);
+    let wrong_id_err =
+        super::approve::verify_selected_code_interactive_io(&server, &mut wrong_id_io)
+            .expect_err("mismatched code for --invite-id must fail closed");
+    assert!(
+        !wrong_id_err.to_string().contains("482-917")
+            && !wrong_id_io.prompts.contains("482-917"),
+        "mismatch error and prompt must never reveal expected code"
+    );
+    let mut right_id_io = ScriptedIo::new(&["482917"]);
+    super::approve::verify_selected_code_interactive_io(&server, &mut right_id_io)
+        .expect("matching code for --invite-id must pass");
+
+    // 3. SERVER confirmation MUST refuse "y", "yes", "server", "", EOF; ONLY exact "SERVER" approves!
+    for rejected in ["y", "yes", "YES", "server", "Server", "no", ""] {
+        let mut io = ScriptedIo::new(&[rejected]);
+        assert!(
+            super::approve::confirm_approval_interactive_io(&server, &mut io).is_err(),
+            "interactive SERVER confirmation MUST refuse {rejected:?}"
+        );
+        assert!(
+            io.prompts
+                .contains("Type SERVER to approve server access for 'ops' (nas-1)"),
+            "unexpected SERVER prompt: {}",
+            io.prompts
+        );
+    }
+    let mut eof_io = ScriptedIo::new(&[]);
+    assert!(super::approve::confirm_approval_interactive_io(&server, &mut eof_io).is_err());
+
+    let mut exact_srv_io = ScriptedIo::new(&["SERVER"]);
+    super::approve::confirm_approval_interactive_io(&server, &mut exact_srv_io)
+        .expect("typing exact SERVER must approve server access");
+
+    // 4. Personal device confirmation accepts y/yes and rejects n/empty.
+    for ok_ans in ["y", "yes", "Y", "YES"] {
+        let mut io = ScriptedIo::new(&[ok_ans]);
+        super::approve::confirm_approval_interactive_io(&personal, &mut io)
+            .expect("personal approval should accept y/yes");
+    }
+    for no_ans in ["n", "no", ""] {
+        let mut io = ScriptedIo::new(&[no_ans]);
+        assert!(super::approve::confirm_approval_interactive_io(&personal, &mut io).is_err());
+    }
 }

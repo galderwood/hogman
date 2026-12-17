@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use http_body_util::BodyExt;
 
 use super::handlers::error_response;
-use super::rate_limit::GenesisRateLimiter;
+use super::rate_limit::{GenesisRateLimiter, InviteBundleRateLimiter};
 use super::server::IdleTimeoutStream;
 use super::{normalize_authority, normalize_rate_limit_ip};
 use crate::RegistryError;
@@ -85,6 +85,30 @@ fn normalize_authority_and_rate_limit_ip_rules() {
         ),
         "IPv4-mapped IPv6 must share bucket with IPv4 /32"
     );
+
+    // InviteBundleRateLimiter enforces BOTH normalized IPv6 /64 per-IP cap AND per-invite_id cap.
+    let bundle_lim = InviteBundleRateLimiter::new(600, 3, 2);
+    let invite_a = hogman_dag::InviteId([0x11; 16]);
+    let invite_b = hogman_dag::InviteId([0x22; 16]);
+    // Per-invite cap (2) triggers even across different source IPs!
+    assert!(bundle_lim.check_and_record(v4, Some(invite_a), now).is_ok());
+    assert!(
+        bundle_lim
+            .check_and_record(v6_other_net, Some(invite_a), now)
+            .is_ok()
+    );
+    assert!(matches!(
+        bundle_lim.check_and_record("198.51.100.5".parse().unwrap(), Some(invite_a), now),
+        Err(RegistryError::TooManyRequests(_))
+    ));
+    // Per-IP cap (3) shares bucket across IPv6 /64 hosts even across distinct invite_ids!
+    assert!(bundle_lim.check_and_record(v6_a, Some(invite_b), now).is_ok());
+    assert!(bundle_lim.check_and_record(v6_b, Some(invite_b), now).is_ok());
+    assert!(bundle_lim.check_and_record(v6_a, None, now).is_ok());
+    assert!(matches!(
+        bundle_lim.check_and_record(v6_b, None, now),
+        Err(RegistryError::TooManyRequests(_))
+    ));
 }
 
 #[tokio::test]
@@ -137,4 +161,18 @@ async fn idle_timeout_stream_resets_on_writes_and_times_out_when_stalled() {
         .await
         .expect_err("stalled IdleTimeoutStream must fail with TimedOut");
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn fetch_invite_bundle_request_debug_redacts_fetch_token() {
+    let secret_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let req = super::FetchInviteBundleRequest {
+        fetch_token_hex: secret_hex.to_owned(),
+    };
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
+    assert!(
+        !dbg.contains(secret_hex),
+        "Debug output MUST NOT leak fetch_token_hex: {dbg}"
+    );
 }

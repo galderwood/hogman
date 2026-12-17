@@ -68,13 +68,25 @@ pub(super) async fn prepare_live_action_prompt(
                 .map_err(map_ops_err)?
                 .clone();
             let ttl = req.ttl_secs.unwrap_or(DEFAULT_ADMIN_INVITE_TTL_SECS);
+            let for_desc = match req.for_handle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_h) => {
+                    let norm = hogman_dag::normalize_member_handle(raw_h)
+                        .map_err(|e| AdminActionError::BadRequest(e.to_string()))?;
+                    format!(" for={norm}")
+                }
+                None => String::new(),
+            };
             Ok(PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::CreateInvite,
                     pen_slug: rec.pen_slug.clone(),
-                    target: format!("ttl={ttl}s"),
-                    summary: format!("Create 2-step invite (ttl={ttl}s) in pen {}", rec.pen_slug),
+                    target: format!("ttl={ttl}s{for_desc}"),
+                    summary: format!(
+                        "Create 1-key invite (ttl={ttl}s{for_desc}) in pen {}",
+                        rec.pen_slug
+                    ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
                 },
                 pinned_target: None,
             })
@@ -88,29 +100,45 @@ pub(super) async fn prepare_live_action_prompt(
                 &keychain,
                 &req.pen,
                 &req.invite_id,
-                req.is_host.unwrap_or(false),
-                req.handle.clone(),
-                req.device_name.clone(),
+                req.override_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                req.downgrade_to_personal,
                 allow_insecure_http,
             )
             .await
             .map_err(map_ops_err)?;
-            let role = if prepared.is_host {
+            let membership = prepared.membership_label();
+            let role = if prepared.approved_is_host {
                 "SERVER"
             } else {
                 "PERSONAL DEVICE"
             };
+            let downgrade_note = if prepared.requested_server && !prepared.approved_is_host {
+                " (downgraded)"
+            } else {
+                ""
+            };
             let pk_hex = prepared.submitter_device_pubkey.to_hex();
+            let summary = format!(
+                "Approve {membership} {role}{downgrade_note} handle={} device={} code={} in {}",
+                prepared.handle,
+                prepared.device_name,
+                prepared.verify_code_formatted,
+                prepared.pen_slug
+            );
             Ok(PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::ApproveDevice,
                     pen_slug: prepared.pen_slug.clone(),
-                    target: format!("{} ({pk_hex})", prepared.submitter_fingerprint),
-                    summary: format!(
-                        "Approve {role} device {} for invite {} in pen {}",
-                        prepared.submitter_fingerprint, prepared.invite_id_hex, prepared.pen_slug
+                    target: format!(
+                        "code={} {} ({pk_hex})",
+                        prepared.verify_code_formatted, prepared.submitter_fingerprint
                     ),
+                    summary,
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: prepared.approved_is_host,
                 },
                 pinned_target: Some(pk_hex),
             })
@@ -163,6 +191,7 @@ pub(super) async fn prepare_live_action_prompt(
                         req.subpen, rec.pen_slug
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
                 },
                 pinned_target: Some(format!("{}:{}", req.subpen, admin_pk.to_hex())),
             })
@@ -207,6 +236,7 @@ pub(super) async fn prepare_live_action_prompt(
                         rec.pen_slug
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
                 },
                 pinned_target: Some(fqdn),
             })
@@ -242,6 +272,7 @@ pub(super) async fn prepare_live_action_prompt(
                         rec.pen_slug
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
                 },
                 pinned_target: Some(fqdn),
             })
@@ -290,6 +321,7 @@ pub(super) async fn prepare_live_action_prompt(
                         rec.pen_slug
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
                 },
                 pinned_target: Some(host_pk.to_hex()),
             })
@@ -328,6 +360,7 @@ pub(super) async fn prepare_live_action_prompt(
                             rec.pen_slug
                         ),
                         reactivated_devices: Vec::new(),
+                        requires_server_confirm: false,
                     },
                     pinned_target: Some(pk_hex),
                 })
@@ -394,6 +427,7 @@ pub(super) async fn prepare_live_action_prompt(
                             rec.pen_slug
                         ),
                         reactivated_devices: Vec::new(),
+                        requires_server_confirm: false,
                     },
                     pinned_target: Some(format!("{subpen_slug}:{pk_hex}")),
                 })

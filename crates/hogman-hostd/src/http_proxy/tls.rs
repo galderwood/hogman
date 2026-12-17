@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use aws_lc_rs::digest;
-use dashmap::DashMap;
 use hogman_acme::IssuedCertificate;
 use hogman_net::ensure_crypto_provider;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -20,13 +21,13 @@ use crate::{HostdError, Result};
 /// Single-SAN TLS certificate store and SNI resolver for `hogman-hostd`.
 #[derive(Default)]
 pub struct ShareCertResolver {
-    certs: DashMap<String, Arc<CertifiedKey>>,
+    certs: ArcSwap<HashMap<String, Arc<CertifiedKey>>>,
 }
 
 impl fmt::Debug for ShareCertResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShareCertResolver")
-            .field("cert_count", &self.certs.len())
+            .field("cert_count", &self.certs.load().len())
             .finish()
     }
 }
@@ -39,7 +40,12 @@ impl ShareCertResolver {
 
     /// Registers or replaces the single-SAN certificate for `fqdn`.
     pub fn insert_cert(&self, fqdn: &str, key: Arc<CertifiedKey>) {
-        self.certs.insert(fqdn.trim().to_ascii_lowercase(), key);
+        let normalized = fqdn.trim().to_ascii_lowercase();
+        self.certs.rcu(|current| {
+            let mut next = (**current).clone();
+            next.insert(normalized.clone(), Arc::clone(&key));
+            next
+        });
     }
 
     /// Installs a verified [`IssuedCertificate`] from `hogman-acme`.
@@ -49,14 +55,36 @@ impl ShareCertResolver {
         Ok(())
     }
 
-    /// Removes the certificate for a deleted share.
+    /// Removes the certificate for a deleted or ungranted share.
     pub fn remove_cert(&self, fqdn: &str) {
-        self.certs.remove(&fqdn.trim().to_ascii_lowercase());
+        let normalized = fqdn.trim().to_ascii_lowercase();
+        self.certs.rcu(|current| {
+            let mut next = (**current).clone();
+            next.remove(&normalized);
+            next
+        });
+    }
+
+    /// Atomically drops all loaded single-SAN certificates (e.g. on host revocation or demotion).
+    pub fn clear(&self) {
+        self.certs.store(Arc::new(HashMap::new()));
     }
 
     /// Returns `true` if a certificate is loaded for `fqdn`.
     pub fn has_cert(&self, fqdn: &str) -> bool {
-        self.certs.contains_key(&fqdn.trim().to_ascii_lowercase())
+        self.certs
+            .load()
+            .contains_key(&fqdn.trim().to_ascii_lowercase())
+    }
+
+    /// Returns the number of currently loaded single-SAN certificates.
+    pub fn len(&self) -> usize {
+        self.certs.load().len()
+    }
+
+    /// Returns `true` when zero single-SAN certificates are loaded.
+    pub fn is_empty(&self) -> bool {
+        self.certs.load().is_empty()
     }
 }
 
@@ -64,7 +92,7 @@ impl ResolvesServerCert for ShareCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = client_hello.server_name()?;
         let normalized = sni.trim().to_ascii_lowercase();
-        self.certs.get(&normalized).map(|entry| Arc::clone(entry.value()))
+        self.certs.load().get(&normalized).cloned()
     }
 }
 

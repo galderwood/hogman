@@ -25,7 +25,8 @@ use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DirectorySnapshot, DnsScopeCommit,
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, IssueCertGrantOp, LogOp, RotateOwnerOp, ScopeSalt, SigAlg, SignedLogEntry,
+    InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, LogOp, RotateOwnerOp, ScopeSalt,
+    SigAlg, SignedLogEntry,
     SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit,
     compute_key_commit, encrypt_directory, sign_acme_owner_rotate, sign_acme_recovery_rotate,
     sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
@@ -602,6 +603,8 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
                 invite_id: hex::encode(invite_id.as_bytes()),
                 submit_token_hash: hex::encode(submit_token.hash().as_bytes()),
                 ttl_secs: 600,
+                fetch_token_hash_hex: None,
+                enc_bundle_cbor_hex: None,
             })
             .unwrap(),
             now,
@@ -612,6 +615,7 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
     let invitee = TestDevice::generate(false);
     let genesis_hash = fx.state.genesis_hash();
     let pk_owner = fx.sk_owner.public_key();
+    let meta = InviteSubmissionMeta::new("alice", "Laptop", false).unwrap();
     let submit_path = format!(
         "/v2/pens/{}/invites/{}/submit",
         fx.group_id.to_hex(),
@@ -643,6 +647,7 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
         &invitee.sk,
         SigAlg::Ed25519,
         invitee.kem.public_key().unwrap(),
+        &meta,
     )
     .unwrap();
     let (st_bad_gen, _) = send_step2(&swapped_genesis_sub).await;
@@ -659,6 +664,7 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
         &invitee.sk,
         SigAlg::Ed25519,
         invitee.kem.public_key().unwrap(),
+        &meta,
     )
     .unwrap();
     let (st_bad_owner, _) = send_step2(&swapped_owner_sub).await;
@@ -674,6 +680,7 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
         &invitee.sk,
         SigAlg::Ed25519,
         invitee.kem.public_key().unwrap(),
+        &meta,
     )
     .unwrap();
     let (st_good, _) = send_step2(&valid_sub).await;

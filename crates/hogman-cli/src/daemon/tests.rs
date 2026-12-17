@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use crate::native_host::{DaemonSnapshotSource, NativeHostSnapshot, NativePenEntr
 
 use super::resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
-    extract_recent_gossip_cbor,
+    VerifiedAuthorityRoutes, extract_recent_gossip_cbor,
 };
 use super::sync_loop::{SseEvent, SseLineParser};
 
@@ -148,14 +148,31 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let gossip = extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES);
     assert_eq!(gossip.len(), 1);
 
+    let local_member = Ed25519SecretKey::generate().unwrap().public_key();
+    let mut active_hosts = HashSet::new();
+    active_hosts.insert(root_host);
+    active_hosts.insert(eng_host);
+    let mut active_subpens = HashSet::new();
+    active_subpens.insert(eng_id);
+    let mut subpen_members = HashMap::new();
+    subpen_members.insert(eng_id, HashSet::from([local_member]));
+    let authority = VerifiedAuthorityRoutes {
+        active_hosts,
+        active_subpens,
+        subpen_members,
+        subpen_admins: HashMap::new(),
+        recent_gossip_cbor: gossip.clone(),
+    };
+
     let mut direct_addrs = HashMap::new();
     direct_addrs.insert(root_host, vec![direct_hint]);
 
     let table = Arc::new(RwLock::new(LivePenRouteTable::new(
-        Some(dir),
+        Some(dir.clone()),
         vec![relay_url.clone()],
-        gossip.clone(),
+        authority,
         direct_addrs,
+        Some(local_member),
     )));
     let resolver = DynamicShareHostResolver::new(Arc::clone(&table));
 
@@ -168,11 +185,40 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let eng_label = ShareLabel::new("app", Some("eng"), "myfarm").unwrap();
     let eng_addr = resolver.resolve_host(&eng_label).expect("subpen share resolved");
     assert_eq!(eng_addr.peer_id, *eng_host.as_bytes());
-    assert_eq!(eng_addr.relay_urls, vec![relay_url]);
+    assert_eq!(eng_addr.relay_urls, vec![relay_url.clone()]);
     assert!(eng_addr.direct_addrs.is_empty());
 
     let missing_subpen = ShareLabel::new("app", Some("ops"), "myfarm").unwrap();
     assert!(resolver.resolve_host(&missing_subpen).is_none());
+
+    // C4: Demoting root_host out of verified Layer-0 active_hosts MUST refuse dialing immediately!
+    {
+        let mut guard = table.write().unwrap();
+        let mut demoted_auth = VerifiedAuthorityRoutes {
+            active_hosts: HashSet::from([eng_host]),
+            active_subpens: HashSet::from([eng_id]),
+            subpen_members: HashMap::from([(eng_id, HashSet::from([local_member]))]),
+            subpen_admins: HashMap::new(),
+            recent_gossip_cbor: gossip.clone(),
+        };
+        guard.update(Some(dir.clone()), vec![relay_url.clone()], demoted_auth.clone());
+        assert!(
+            guard.resolve(&root_label).is_none(),
+            "demoted or personal-device host MUST fail closed on ALPN_WEB resolution"
+        );
+        assert!(
+            guard.resolve(&eng_label).is_some(),
+            "active server host in valid Sub-Pen must still resolve"
+        );
+
+        // Removing local client from Sub-Pen members also fails closed for Sub-Pen shares.
+        demoted_auth.subpen_members.clear();
+        guard.update(Some(dir), vec![relay_url], demoted_auth);
+        assert!(
+            guard.resolve(&eng_label).is_none(),
+            "client outside Sub-Pen membership MUST NOT dial Sub-Pen share"
+        );
+    }
 
     let provider = resolver.gossip_provider();
     assert_eq!(provider(), gossip);
@@ -563,7 +609,7 @@ async fn daemon_test_admin_login(addr: SocketAddr, code: &str) -> String {
 
 #[tokio::test]
 async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pubkey() {
-    use hogman_dag::{AddDeviceOp, CanonicalCbor, InviteSecret, InviteSubmission};
+    use hogman_dag::{AddDeviceOp, CanonicalCbor, InviteSubmission};
     use hogman_registry::api::{PublicApiState, build_public_router};
     use hogman_registry::relay_sync::RelaySyncService;
     use hogman_registry::store::{RegistryStore, StoreConfig};
@@ -803,6 +849,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
             handle: Some("fake".to_owned()),
             device_name: Some("fake".to_owned()),
         }],
+        requires_server_confirm: false,
     })
     .unwrap();
     let hostile_req = format!(
@@ -837,20 +884,18 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     }
     srv.shutdown().await;
 
-    // 2. C1 + C2 ApproveDevice: prepare fetches & verifies Step-2 InviteSubmission so the
-    //    confirmation prompt displays the server-verified submitter fingerprint + SERVER role
-    //    (ignoring spoofed browser labels), and commits pinned to that verified pubkey!
-    let inv = create_invite(&store, &keychain, "myfarm", 3600, false, true)
+    // 2. C1 + C2 + #4388 + #4395 ApproveDevice: prepare fetches & verifies Step-2 InviteSubmission
+    //    so the confirmation prompt displays verified handle, device_name, SERVER role, 6-digit
+    //    verify code, fingerprint, and commits pinned to that verified pubkey!
+    let inv = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
         .await
         .expect("create_invite");
-    let inv_secret_bytes: [u8; 32] = hex::decode(&*inv.invite_secret_oob)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let inv_secret = InviteSecret::from_bytes(inv_secret_bytes);
+    let inv_secret = hogman_dag::parse_invite_token(&inv.invite_token_oob).expect("parse hoginv_");
     let invitee_sk = Ed25519SecretKey::generate().unwrap();
     let invitee_pk = invitee_sk.public_key();
     let invitee_kem = HybridKemKeyPair::generate().unwrap();
+    let invitee_meta =
+        hogman_dag::InviteSubmissionMeta::new("new-srv", "box-1", true).expect("meta");
     let submission = InviteSubmission::create(
         &inv_secret,
         group_id,
@@ -860,6 +905,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         &invitee_sk,
         SigAlg::Ed25519,
         invitee_kem.public_key().unwrap(),
+        &invitee_meta,
     )
     .unwrap();
     reg_client
@@ -878,14 +924,17 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         &keychain,
         "myfarm",
         &hex::encode(inv.invite_id.as_bytes()),
-        true,
-        Some("new-srv".to_owned()),
-        Some("box-1".to_owned()),
+        None,
+        false,
         true,
     )
     .await
     .expect("prepare_approve_invite");
     assert_eq!(tampered_prepared.submitter_device_pubkey, invitee_pk);
+    assert_eq!(tampered_prepared.handle, "new-srv");
+    assert_eq!(tampered_prepared.device_name, "box-1");
+    assert!(tampered_prepared.requested_server);
+    assert!(tampered_prepared.approved_is_host);
     tampered_prepared.submitter_device_pubkey = forged_pk;
     let pin_err = commit_approve_invite(&mut store, &keychain, &tampered_prepared, true)
         .await
@@ -895,7 +944,8 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         "unexpected error: {pin_err}"
     );
 
-    // Now approve via AdminUiServer -> confirm gate must see verified SERVER + fingerprint + invite_id.
+    // Now approve via AdminUiServer -> confirm gate must see verified SERVER + 6-digit verify code
+    // + fingerprint + handle + device_name; browser cannot supply `is_host` or spoof labels!
     let approve_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let approve_srv = AdminUiServer::start(AdminUiConfig {
         owner_confirm_gate: Arc::new(CaptureConfirmGate {
@@ -915,9 +965,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     let approve_body = serde_json::json!({
         "pen": "myfarm",
         "invite_id": inv_id_hex,
-        "is_host": true,
-        "handle": "spoofed-browser-label",
-        "device_name": "spoofed-device",
+        "downgrade_to_personal": false,
     })
     .to_string();
     let approve_req = format!(
@@ -940,12 +988,153 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         assert!(prompt.target.contains(&invitee_fp));
         assert!(prompt.target.contains(&invitee_pk.to_hex()));
         assert!(prompt.summary.contains("SERVER"));
-        assert!(prompt.summary.contains(&invitee_fp));
-        assert!(prompt.summary.contains(&inv_id_hex));
+        assert!(prompt.summary.contains("new-srv"));
+        assert!(prompt.summary.contains("box-1"));
+        assert!(prompt.summary.contains(&tampered_prepared.verify_code_formatted));
         assert!(
-            !prompt.summary.contains("spoofed-browser-label"),
-            "approve prompt must NOT trust browser-supplied handle: {}",
-            prompt.summary
+            prompt.requires_server_confirm,
+            "SERVER approval prompt MUST require typing SERVER in TerminalOwnerConfirmGate"
+        );
+        assert!(
+            !prompt.summary.contains(crate::ops::SAS_VERIFY_CODE_WARNING),
+            "SAS warning must not be duplicated into prompt.summary (printed once by TerminalOwnerConfirmGate)"
+        );
+    }
+
+    // 2b. #4388 + #4395: Admin UI downgrade-only + handle collision override + `--for` pinning!
+    // Create a second SERVER invite whose joiner requests already-taken handle "alice".
+    let inv2 = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
+        .await
+        .expect("create_invite 2");
+    let inv2_secret = hogman_dag::parse_invite_token(&inv2.invite_token_oob).expect("parse 2");
+    let inv2_sk = Ed25519SecretKey::generate().unwrap();
+    let inv2_kem = HybridKemKeyPair::generate().unwrap();
+    let inv2_meta =
+        hogman_dag::InviteSubmissionMeta::new("alice", "box-2", true).expect("meta 2");
+    let inv2_sub = InviteSubmission::create(
+        &inv2_secret,
+        group_id,
+        state.genesis_hash(),
+        sk_owner.public_key(),
+        inv2.invite_id,
+        &inv2_sk,
+        SigAlg::Ed25519,
+        inv2_kem.public_key().unwrap(),
+        &inv2_meta,
+    )
+    .unwrap();
+    reg_client
+        .submit_invite(
+            &group_id,
+            &inv2.invite_id,
+            &inv2_secret.submit_token(),
+            &inv2_sub.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    let inv2_id_hex = hex::encode(inv2.invite_id.as_bytes());
+
+    // Without override_handle, colliding handle "alice" MUST fail closed (409) without wiping pending invite!
+    let collide_body = serde_json::json!({
+        "pen": "myfarm",
+        "invite_id": inv2_id_hex,
+        "downgrade_to_personal": true,
+    })
+    .to_string();
+    let collide_req = format!(
+        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{collide_body}",
+        collide_body.len()
+    );
+    let collide_resp = daemon_test_http_exchange(a_addr, collide_req.as_bytes()).await;
+    assert!(
+        collide_resp.starts_with("HTTP/1.1 409"),
+        "expected 409 on handle collision without override_handle, got: {collide_resp}"
+    );
+    assert!(
+        store
+            .load_pending_invite(&group_id, &inv2.invite_id)
+            .unwrap()
+            .is_some(),
+        "pending invite MUST remain intact after handle collision rejection"
+    );
+
+    // Retrying with override_handle + downgrade_to_personal=true MUST succeed with is_host=false and handle="alice2"!
+    let override_body = serde_json::json!({
+        "pen": "myfarm",
+        "invite_id": inv2_id_hex,
+        "downgrade_to_personal": true,
+        "override_handle": "alice2",
+    })
+    .to_string();
+    let override_req = format!(
+        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{override_body}",
+        override_body.len()
+    );
+    let override_resp = daemon_test_http_exchange(a_addr, override_req.as_bytes()).await;
+    assert!(
+        override_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK with override_handle + downgrade_to_personal, got: {override_resp}"
+    );
+    assert!(override_resp.contains(r#""is_host":false"#));
+    assert!(override_resp.contains(r#""handle":"alice2""#));
+
+    // 2c. #4395 `--for alice`: even if joiner sends handle="eve" in enc_meta, Admin UI approve
+    //     ignores "eve", assigns "alice", and shows "ADDITIONAL device for 'alice'"!
+    let inv3 = create_invite(&mut store, &keychain, "myfarm", Some("alice"), 3600, false, true)
+        .await
+        .expect("create_invite --for alice");
+    let inv3_secret = hogman_dag::parse_invite_token(&inv3.invite_token_oob).expect("parse 3");
+    let inv3_sk = Ed25519SecretKey::generate().unwrap();
+    let inv3_kem = HybridKemKeyPair::generate().unwrap();
+    let inv3_meta =
+        hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
+    let inv3_sub = InviteSubmission::create(
+        &inv3_secret,
+        group_id,
+        state.genesis_hash(),
+        sk_owner.public_key(),
+        inv3.invite_id,
+        &inv3_sk,
+        SigAlg::Ed25519,
+        inv3_kem.public_key().unwrap(),
+        &inv3_meta,
+    )
+    .unwrap();
+    reg_client
+        .submit_invite(
+            &group_id,
+            &inv3.invite_id,
+            &inv3_secret.submit_token(),
+            &inv3_sub.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    let inv3_id_hex = hex::encode(inv3.invite_id.as_bytes());
+    let for_body = serde_json::json!({
+        "pen": "myfarm",
+        "invite_id": inv3_id_hex,
+        "downgrade_to_personal": false,
+    })
+    .to_string();
+    let for_req = format!(
+        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{for_body}",
+        for_body.len()
+    );
+    let for_resp = daemon_test_http_exchange(a_addr, for_req.as_bytes()).await;
+    assert!(
+        for_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for --for alice approve, got: {for_resp}"
+    );
+    assert!(for_resp.contains(r#""handle":"alice""#));
+    assert!(for_resp.contains(r#""is_host":false"#));
+    assert!(for_resp.contains(r#""is_additional_device":true"#));
+    {
+        let captured = approve_seen.lock().unwrap();
+        let last_prompt = captured.last().expect("prompt recorded");
+        assert!(
+            last_prompt.summary.contains("ADDITIONAL device for 'alice'"),
+            "prompt must show ADDITIONAL device for 'alice': {}",
+            last_prompt.summary
         );
     }
 
@@ -984,6 +1173,545 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     assert_eq!(share_slugs, vec!["good"]);
 
     approve_srv.shutdown().await;
+    reg_cancel.cancel();
+    let _ = reg_task.await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforces_cooldown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
+
+    use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
+    use crate::state::{
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
+        PenClientRecord,
+    };
+
+    let mut r = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).unwrap();
+    let work_dir = std::env::temp_dir().join(format!("hogman-c5-test-{}", hex::encode(r)));
+    let state_dir = work_dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Slow mock registry for Pen A: notifies `entered` and waits on `release` before replying 403.
+    let slow_entered = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let slow_entered_c = Arc::clone(&slow_entered);
+    let slow_release_c = Arc::clone(&slow_release);
+    let slow_hits_c = Arc::clone(&slow_hits);
+    let slow_app = Router::new().route(
+        "/v2/pens/{group_id}/entries",
+        get(move || {
+            let entered = Arc::clone(&slow_entered_c);
+            let release = Arc::clone(&slow_release_c);
+            let hits = Arc::clone(&slow_hits_c);
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                (StatusCode::FORBIDDEN, "unsigned deny")
+            }
+        }),
+    );
+    let slow_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_cancel = CancellationToken::new();
+    let sc = slow_cancel.clone();
+    let slow_task = tokio::spawn(async move {
+        let _ = axum::serve(slow_listener, slow_app)
+            .with_graceful_shutdown(async move { sc.cancelled().await })
+            .await;
+    });
+    let slow_url = Url::parse(&format!("http://{slow_addr}")).unwrap();
+
+    // Provision a valid active pen in ClientStore pointing at the slow mock registry.
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&keychain).unwrap();
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let sk_dev = hogman_dag::derive_pen_transport_key(&master_seed, &group_id);
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let dir = DirectorySnapshot {
+        pen_name: "Slow Pen".to_owned(),
+        pen_slug: "slowpen".to_owned(),
+        ..Default::default()
+    };
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: sk_dev.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_dev.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &dir,
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    keychain
+        .store_secret(
+            &KeychainSlot::owner_key(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    store_device_hybrid_kem(&keychain, group_id, &dev_kem).unwrap();
+    store_pen_gmk(&keychain, group_id, &gmk).unwrap();
+    let rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "slowpen".to_owned(),
+        "pens.example".to_owned(),
+        sk_dev.public_key(),
+        sk_owner.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        slow_url,
+        Vec::new(),
+        Some(dir),
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // Start DaemonRuntime with long sync interval so only our explicit sync drives the slow server.
+    // Release the startup sync immediately after it hits (n == 0).
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.sync_interval = Duration::from_secs(300);
+    cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+
+    // Spawn DaemonRuntime::start while the slow HTTP handler is blocked on `slow_release`.
+    let start_task = tokio::spawn(super::DaemonRuntime::start(cfg));
+    tokio::time::timeout(Duration::from_secs(3), slow_entered.notified())
+        .await
+        .expect("startup sync should reach slow mock registry");
+    slow_release.notify_one();
+    let daemon = Arc::new(start_task.await.unwrap().expect("daemon started"));
+
+    // Now test a live blocked sync on Pen A: reset hits = 0 so the next fetch suspends on `slow_release`.
+    slow_hits.store(0, Ordering::SeqCst);
+    let inner_c = Arc::clone(&daemon.inner);
+    let sync_task = tokio::spawn(async move { inner_c.sync_and_apply_pen(group_id, false).await });
+    tokio::time::timeout(Duration::from_secs(3), slow_entered.notified())
+        .await
+        .expect("explicit sync should be suspended inside HTTP I/O");
+
+    // While Pen A's HTTP fetch is blocked indefinitely, Admin UI snapshot + store_lock MUST NOT block!
+    let snap = tokio::time::timeout(
+        Duration::from_millis(300),
+        daemon.current_admin_snapshot(),
+    )
+    .await
+    .expect("C5: Admin UI snapshot MUST NOT block on store_lock while another pen sync is in HTTP I/O");
+    assert_eq!(snap.pens.len(), 1);
+    assert_eq!(snap.pens[0].pen_slug, "slowpen");
+
+    // Release the blocked HTTP response and let sync finish cleanly.
+    slow_release.notify_one();
+    let sync_out = sync_task.await.unwrap().expect("sync finished");
+    assert!(sync_out.registry_access_denied);
+    assert!(!sync_out.revoked);
+
+    // 2. C5 per-pen deny cooldown on Layer0RevocationVerifier:
+    //    10 rapid Deny hints within the cooldown window MUST hit the registry ONLY ONCE!
+    let verifier = super::Layer0RevocationVerifier::for_daemon(&daemon.inner, group_id)
+        .with_cooldown(Duration::from_millis(180));
+    let dummy_relay = Url::parse("https://relay.example").unwrap();
+    slow_hits.store(100, Ordering::SeqCst); // >= 1 so handler returns 403 immediately
+    for _ in 0..10 {
+        let action = verifier
+            .verify_revocation(*group_id.as_bytes(), dummy_relay.clone(), "denied".to_owned())
+            .await;
+        assert_eq!(
+            action,
+            RevocationAction::KeepRunning,
+            "unsigned 403 must never confirm revocation"
+        );
+    }
+    // Each un-throttled sync tries transport key + fallback owner key (2 HTTP calls),
+    // so 1 sync = 2 HTTP hits (not 20!).
+    let hits_after_burst = slow_hits.load(Ordering::SeqCst) - 100;
+    assert!(
+        hits_after_burst <= 2,
+        "C5: 10 rapid Deny hints within cooldown MUST trigger at most 1 sync (got {hits_after_burst} HTTP hits)"
+    );
+
+    // After cooldown elapses, the next Deny hint triggers exactly 1 fresh sync.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        verifier
+            .verify_revocation(*group_id.as_bytes(), dummy_relay, "denied".to_owned())
+            .await,
+        RevocationAction::KeepRunning
+    );
+    let hits_after_cooldown = slow_hits.load(Ordering::SeqCst) - 100;
+    assert!(
+        hits_after_cooldown > hits_after_burst && hits_after_cooldown <= 4,
+        "expected fresh sync after cooldown elapsed (before={hits_after_burst}, after={hits_after_cooldown})"
+    );
+
+    daemon.shutdown_shared().await;
+    slow_cancel.cancel();
+    let _ = slow_task.await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watcher() {
+    use hogman_dag::{CanonicalCbor, InviteSubmission, InviteSubmissionMeta, parse_invite_token};
+    use hogman_registry::api::{PublicApiState, build_public_router};
+    use hogman_registry::relay_sync::RelaySyncService;
+    use hogman_registry::store::{RegistryStore, StoreConfig};
+    use tokio::net::TcpListener;
+
+    use crate::admin_ui::{AdminUiConfig, AdminUiServer};
+    use crate::ops::{
+        approve_invite, create_invite, load_or_init_master_seed, store_device_hybrid_kem,
+    };
+    use crate::registry_client::RegistryClient;
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+    let mut r = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).unwrap();
+    let work_dir = std::env::temp_dir().join(format!("hogman-h1-poller-{}", hex::encode(r)));
+    let owner_dir = work_dir.join("owner");
+    let bob_dir = work_dir.join("bob");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::create_dir_all(&bob_dir).unwrap();
+
+    // 1. Start in-process hogman-registry.
+    hogman_registry::ensure_crypto_provider();
+    let reg_store = Arc::new(
+        RegistryStore::open(
+            &work_dir.join("reg.sqlite"),
+            StoreConfig::new(vec!["https://relay.example.net".to_owned()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let relay_sync = Arc::new(RelaySyncService::new(Arc::clone(&reg_store), Vec::new(), None));
+    let app = build_public_router(PublicApiState::new(reg_store, relay_sync));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let reg_addr = listener.local_addr().unwrap();
+    let reg_cancel = CancellationToken::new();
+    let rc = reg_cancel.clone();
+    let reg_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { rc.cancelled().await })
+        .await;
+    });
+    let reg_url = Url::parse(&format!("http://{reg_addr}")).unwrap();
+
+    // 2. Owner initializes pen on registry and creates a 1-key invite.
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_master = load_or_init_master_seed(&owner_kc).unwrap();
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let owner_dev_sk = hogman_dag::derive_pen_transport_key(&owner_master, &group_id);
+    let owner_kem = HybridKemKeyPair::generate().unwrap();
+    let owner_ek = owner_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let mut dir = DirectorySnapshot {
+        pen_name: "Poller Farm".to_owned(),
+        pen_slug: "pollerfarm".to_owned(),
+        ..Default::default()
+    };
+    dir.members.insert(
+        owner_dev_sk.public_key(),
+        MemberProfile {
+            handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
+        },
+    );
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: owner_dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: owner_ek.clone(),
+            initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(
+                &gmk,
+                &owner_ek,
+                &group_id,
+                1,
+                1,
+                &owner_dev_sk.public_key(),
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &dir,
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    reg_client
+        .create_pen(&sk_owner, &genesis, &[])
+        .await
+        .expect("create pen");
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore};
+    owner_kc
+        .store_secret(
+            &KeychainSlot::owner_key(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    store_device_hybrid_kem(&owner_kc, group_id, &owner_kem).unwrap();
+    crate::ops::store_pen_gmk(&owner_kc, group_id, &gmk).unwrap();
+    let owner_rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "pollerfarm".to_owned(),
+        "p.hogpen.network".to_owned(),
+        owner_dev_sk.public_key(),
+        sk_owner.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        reg_url.clone(),
+        Vec::new(),
+        Some(dir),
+    );
+    owner_store.upsert_pen(owner_rec).unwrap();
+    owner_store.save_pen_authority_log(&state).unwrap();
+
+    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", None, 3600, false, true)
+        .await
+        .expect("create invite");
+    let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
+
+    // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
+    let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
+    let bob_sk = hogman_dag::derive_pen_transport_key(&bob_master, &group_id);
+    let bob_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&bob_kc, group_id, &bob_kem).unwrap();
+    let bob_meta = InviteSubmissionMeta::new("bob", "bob-laptop", false).unwrap();
+    let bob_sub = InviteSubmission::create(
+        &inv_secret,
+        group_id,
+        state.genesis_hash(),
+        sk_owner.public_key(),
+        inv.invite_id,
+        &bob_sk,
+        SigAlg::Ed25519,
+        bob_kem.public_key().unwrap(),
+        &bob_meta,
+    )
+    .unwrap();
+    reg_client
+        .submit_invite(
+            &group_id,
+            &inv.invite_id,
+            &inv_secret.submit_token(),
+            &bob_sub.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .expect("bob submit_invite");
+    let mut bob_rec = PenClientRecord::new_joined_pin(
+        group_id,
+        state.genesis_hash(),
+        sk_owner.public_key(),
+        bob_sk.public_key(),
+    );
+    bob_rec.registry_url = reg_url.clone();
+    bob_rec.pen_slug = "pollerfarm".to_owned();
+    bob_rec.pending_invite_expires_at_unix = Some(inv.expires_at_unix);
+    bob_store.upsert_pen(bob_rec).unwrap();
+
+    // 4. Start Bob's DaemonRuntime, attach AdminUiServer, and IMMEDIATELY STOP the store
+    //    watcher task so ONLY the pending-join poller can activate the pen!
+    let mut bob_cfg = super::DaemonConfig::new(bob_dir.clone());
+    bob_cfg.allow_insecure_http = true;
+    bob_cfg.allow_relay_disabled = true;
+    bob_cfg.sync_interval = Duration::from_millis(60);
+    bob_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let bob_daemon = Arc::new(super::DaemonRuntime::start(bob_cfg).await.expect("start bob daemon"));
+    let admin_ui = Arc::new(
+        AdminUiServer::start(AdminUiConfig::default())
+            .await
+            .expect("start admin ui"),
+    );
+    bob_daemon.attach_admin_ui(Arc::clone(&admin_ui)).await;
+
+    if let Some(watcher) = bob_daemon.inner.store_watcher_task.lock().await.take() {
+        watcher.abort();
+        let _ = watcher.await;
+    }
+
+    assert!(bob_daemon.pen_proxy_addr(&group_id).await.is_none());
+    assert_eq!(admin_ui.current_snapshot().pens[0].status, "pending");
+    assert!(
+        bob_daemon
+            .inner
+            .pending_join_tasks
+            .lock()
+            .unwrap()
+            .contains_key(&group_id),
+        "pending-join poller must be running before approval"
+    );
+
+    // 5. Owner approves Bob -> the pending-join poller ALONE (without any store-watcher tick)
+    //    MUST complete `refresh_from_store()` without self-aborting, start the proxy, and
+    //    immediately publish an active snapshot!
+    approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "pollerfarm",
+        &inv.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("owner approves bob");
+
+    let proxy_addr = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(addr) = bob_daemon.pen_proxy_addr(&group_id).await
+                && admin_ui.current_snapshot().pens.first().is_some_and(|p| p.status == "active")
+            {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("H1: pending-join poller MUST finish refresh_from_store() uninterrupted and publish active snapshot without store-watcher");
+
+    assert!(proxy_addr.port() > 0);
+    let admin_snap = admin_ui.current_snapshot();
+    assert_eq!(admin_snap.pens.len(), 1);
+    assert_eq!(admin_snap.pens[0].status, "active");
+    assert_eq!(admin_snap.pens[0].proxy_port, Some(proxy_addr.port()));
+
+    let native_snap = bob_daemon.current_native_snapshot().await;
+    assert_eq!(native_snap.pens.len(), 1);
+    assert!(native_snap.pens[0].up);
+    assert_eq!(native_snap.pens[0].port, proxy_addr.port());
+    assert!(
+        !bob_daemon
+            .inner
+            .pending_join_tasks
+            .lock()
+            .unwrap()
+            .contains_key(&group_id),
+        "completed pending-join poller handle must be removed cleanly"
+    );
+
+    bob_daemon.shutdown_shared().await;
     reg_cancel.cancel();
     let _ = reg_task.await;
     let _ = std::fs::remove_dir_all(&work_dir);

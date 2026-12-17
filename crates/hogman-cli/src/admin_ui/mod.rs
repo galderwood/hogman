@@ -124,6 +124,11 @@ pub struct OwnerMutationRequest {
     /// `RotateOwner(rollback_to_seq)` rollback (`#4322` Low).
     #[serde(default)]
     pub reactivated_devices: Vec<crate::state::ReactivatedDevice>,
+    /// Server-derived flag set strictly by `prepare_action_prompt` when approving a
+    /// `SERVER` (`is_host=true`) device, requiring the operator to type `SERVER`
+    /// instead of `yes` in [`TerminalOwnerConfirmGate`]. Never accepted from browser JSON.
+    #[serde(skip)]
+    pub requires_server_confirm: bool,
 }
 
 /// Outcome of an [`OwnerConfirmGate`] confirmation check.

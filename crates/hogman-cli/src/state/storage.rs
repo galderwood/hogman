@@ -12,8 +12,7 @@ use zeroize::Zeroizing;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    BindKey, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, EntryHash, Gmk, GroupId,
-    InviteId, SignedLogEntry,
+    CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, EntryHash, Gmk, GroupId, SignedLogEntry,
 };
 
 use crate::{CliError, Result};
@@ -21,8 +20,6 @@ use crate::{CliError, Result};
 use super::fs_security::{
     atomic_write_private, ensure_private_dir, wipe_and_remove_private_file,
 };
-#[cfg(unix)]
-use super::fs_security::{unix_o_nofollow, unix_o_nonblock};
 use super::types::{
     KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
     PendingSignedOp,
@@ -418,100 +415,6 @@ impl ClientStore {
         self.root_dir
             .join("pending")
             .join(format!("{}-seq{seq}.json", group_id.to_hex()))
-    }
-
-    /// Persists the one-time registry-blind 32-byte `bind_key` for an Owner-created invite
-    /// with `0600` permissions so `hogman approve` can authenticate the invitee's Step-2 submission.
-    pub fn save_pending_invite_bind_key(
-        &self,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-        bind_key: &BindKey,
-    ) -> Result<()> {
-        ensure_private_dir(&self.root_dir.join("invites"))?;
-        atomic_write_private(
-            &self.pending_invite_bind_key_path(group_id, invite_id),
-            bind_key.as_bytes(),
-        )
-    }
-
-    /// Loads a persisted one-time invite `bind_key` using a TOCTOU-free `O_NOFOLLOW | O_NONBLOCK`
-    /// open on Unix, verifying regular file type, `0600`-strict permissions (`mode & 0o077 == 0`),
-    /// and a bounded read requiring exact 32-byte length.
-    pub fn load_pending_invite_bind_key(
-        &self,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-    ) -> Result<Option<BindKey>> {
-        use std::io::Read;
-
-        let path = self.pending_invite_bind_key_path(group_id, invite_id);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
-        }
-        let file = match opts.open(&path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(CliError::Config(format!(
-                    "failed opening pending invite bind_key {} (O_NOFOLLOW|O_NONBLOCK): {err}",
-                    path.display()
-                )));
-            }
-        };
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(CliError::Config(format!(
-                "refusing non-regular pending invite bind_key file {}",
-                path.display()
-            )));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(CliError::Config(format!(
-                    "refusing pending invite bind_key {} with overly permissive mode {:04o} (must have no group/other bits)",
-                    path.display(),
-                    mode
-                )));
-            }
-        }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(33));
-        file.take(33).read_to_end(&mut bytes)?;
-        let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-            CliError::Config(format!(
-                "corrupt pending invite bind_key length (expected 32, got {})",
-                bytes.len()
-            ))
-        })?;
-        Ok(Some(BindKey::from_bytes(arr)))
-    }
-
-    /// Overwrites and deletes a one-time invite `bind_key` immediately after Owner approval.
-    pub fn delete_pending_invite_bind_key(
-        &self,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-    ) -> Result<()> {
-        wipe_and_remove_private_file(&self.pending_invite_bind_key_path(group_id, invite_id))
-    }
-
-    pub(super) fn pending_invite_bind_key_path(
-        &self,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-    ) -> PathBuf {
-        self.root_dir.join("invites").join(format!(
-            "{}-{}.bind",
-            group_id.to_hex(),
-            hex::encode(invite_id.as_bytes())
-        ))
     }
 
     pub(super) fn save(&self) -> Result<()> {

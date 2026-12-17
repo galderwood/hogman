@@ -5,14 +5,17 @@ use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, InviteId, InviteSubmission, RevocationAck,
-    SubmitToken, SubmitTokenHash, WrapBlobKey,
+    CanonicalCbor, Ed25519PublicKey, EntryHash, FetchToken, FetchTokenHash, GroupId,
+    INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, RevocationAck, SubmitToken,
+    SubmitTokenHash, WrapBlobKey,
 };
 
 use super::auth::{extract_submit_token_hex, record_request_nonce, verify_request_signature};
 use super::handlers::{cbor_no_store, error_response, extract_cbor_or_json_hex, json_no_store};
+use super::rate_limit::PeerIp;
 use super::{
-    JsonInviteSubmitBody, JsonRevocationAckBody, PublicApiState, RegisterInviteRequest,
+    FetchInviteBundleRequest, FetchInviteBundleResponse, JsonInviteSubmitBody,
+    JsonRevocationAckBody, PublicApiState, RegisterInviteRequest,
 };
 use crate::{RegistryError, decode_lower_hex_fixed};
 
@@ -234,10 +237,51 @@ pub(super) async fn handle_register_invite(
         Err(err) => return error_response(err),
     };
 
-    match state
-        .store
-        .register_invite(group_id, invite_id, token_hash, req.ttl_secs, state.now_unix())
-    {
+    let (fetch_token_hash, enc_bundle_cbor) =
+        match (&req.fetch_token_hash_hex, &req.enc_bundle_cbor_hex) {
+            (None, None) => (None, None),
+            (Some(_), None) | (None, Some(_)) => {
+                return error_response(RegistryError::BadRequest(
+                    "fetch_token_hash_hex and enc_bundle_cbor_hex must be provided together"
+                        .to_owned(),
+                ));
+            }
+            (Some(fth_hex), Some(bundle_hex)) => {
+                let fth = match decode_lower_hex_fixed::<32>(fth_hex, "fetch_token_hash_hex") {
+                    Ok(b) => FetchTokenHash::from_bytes(b),
+                    Err(err) => return error_response(err),
+                };
+                if bundle_hex.len() > INVITE_BUNDLE_MAX_BYTES * 2
+                    || bundle_hex.len() % 2 != 0
+                    || !bundle_hex
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return error_response(RegistryError::BadRequest(format!(
+                        "enc_bundle_cbor_hex must be valid lowercase hex decoding to <= {INVITE_BUNDLE_MAX_BYTES} bytes"
+                    )));
+                }
+                let bundle_bytes = match hex::decode(bundle_hex) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return error_response(RegistryError::BadRequest(format!(
+                            "invalid enc_bundle_cbor_hex: {err}"
+                        )));
+                    }
+                };
+                (Some(fth), Some(bundle_bytes))
+            }
+        };
+
+    match state.store.register_invite(
+        group_id,
+        invite_id,
+        token_hash,
+        req.ttl_secs,
+        fetch_token_hash,
+        enc_bundle_cbor.as_deref(),
+        state.now_unix(),
+    ) {
         Ok(expires_at) => json_no_store(
             StatusCode::CREATED,
             serde_json::json!({
@@ -246,6 +290,63 @@ pub(super) async fn handle_register_invite(
                 "expires_at": expires_at,
             }),
         ),
+        Err(err) => error_response(err),
+    }
+}
+
+/// Uniform `404 Not Found` body returned by `POST /v2/invites/{invite_id}/bundle`
+/// for unknown, expired, consumed, missing-bundle, or wrong-token requests (zero oracle).
+fn uniform_bundle_not_found() -> Response {
+    json_no_store(
+        StatusCode::NOT_FOUND,
+        serde_json::json!({ "error": "invite bundle not found" }),
+    )
+}
+
+pub(super) async fn handle_fetch_invite_bundle(
+    State(state): State<PublicApiState>,
+    PeerIp(peer_ip): PeerIp,
+    Path(invite_id_hex): Path<String>,
+    body: Bytes,
+) -> Response {
+    let now_unix = state.now_unix();
+    let parsed_invite_id = decode_lower_hex_fixed::<16>(&invite_id_hex, "invite_id")
+        .ok()
+        .map(InviteId);
+
+    if let Err(err) = state
+        .invite_bundle_rate_limiter
+        .check_and_record(peer_ip, parsed_invite_id, now_unix)
+    {
+        return error_response(err);
+    }
+
+    let req: FetchInviteBundleRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return error_response(RegistryError::BadRequest(format!("invalid JSON: {err}")));
+        }
+    };
+    let token_bytes = match decode_lower_hex_fixed::<32>(&req.fetch_token_hex, "fetch_token_hex") {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
+    let Some(invite_id) = parsed_invite_id else {
+        return uniform_bundle_not_found();
+    };
+    let fetch_token = FetchToken::from_bytes(token_bytes);
+
+    match state
+        .store
+        .fetch_invite_bundle(&invite_id, &fetch_token, now_unix)
+    {
+        Ok(Some(enc_bundle_cbor)) => json_no_store(
+            StatusCode::OK,
+            FetchInviteBundleResponse {
+                enc_bundle_cbor_hex: hex::encode(enc_bundle_cbor),
+            },
+        ),
+        Ok(None) => uniform_bundle_not_found(),
         Err(err) => error_response(err),
     }
 }

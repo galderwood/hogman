@@ -1,8 +1,11 @@
 //! Request, response, verified entry, and error types for `hogman-registry`.
 
+use std::fmt;
+
 use hogman_dag::{CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedLogEntry, WrappedGmk};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Errors returned by [`super::RegistryClient`].
 #[derive(Debug, Error)]
@@ -83,6 +86,30 @@ pub(super) struct RegisterInviteRequest {
     pub(super) invite_id: String,
     pub(super) submit_token_hash: String,
     pub(super) ttl_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fetch_token_hash_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enc_bundle_cbor_hex: Option<String>,
+}
+
+/// Wire request body for `POST /v2/invites/{invite_id}/bundle`.
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+pub(super) struct FetchInviteBundleRequest {
+    pub(super) fetch_token_hex: String,
+}
+
+impl fmt::Debug for FetchInviteBundleRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchInviteBundleRequest")
+            .field("fetch_token_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Wire response body for `POST /v2/invites/{invite_id}/bundle`.
+#[derive(Debug, Deserialize)]
+pub(super) struct FetchInviteBundleResponse {
+    pub(super) enc_bundle_cbor_hex: String,
 }
 
 /// Success response returned by `POST /v2/pens` and `POST /v2/pens/{group_id}/entries`.

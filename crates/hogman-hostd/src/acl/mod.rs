@@ -19,6 +19,7 @@ mod apply;
 mod bootstrap;
 mod controller;
 mod persistence;
+mod pin;
 mod push;
 mod registry_watch;
 mod session;
@@ -27,11 +28,17 @@ mod sse;
 #[cfg(test)]
 mod tests;
 
-pub use controller::AclController;
+pub use bootstrap::load_or_bootstrap_authority_state;
+pub use controller::{AclController, find_active_cert_grant_in_state};
 pub use persistence::{
     PersistedAuthorityLog, load_authority_log_from_file_with_pin,
     load_authority_state_from_file_with_pin, save_authority_log_atomic,
     save_authority_state_to_file, save_authority_state_with_min_epoch,
+};
+pub use pin::{
+    AUTHORITY_PIN_VERSION, AuthorityPinRecord, MAX_AUTHORITY_PIN_FILE_BYTES,
+    authority_pin_path_for_log, load_authority_pin_file, verify_pin_matches_genesis,
+    verify_state_against_pin,
 };
 pub use push::{
     ALPN_REVOCATION_PUSH, DEFAULT_LOG_PUSH_READ_TIMEOUT, LogPushItem, LogPushRequest,

@@ -114,7 +114,10 @@ pub(super) fn map_ops_err(err: anyhow::Error) -> AdminActionError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("not found") {
         AdminActionError::NotFound(msg)
-    } else if lower.contains("conflict") || lower.contains("409") {
+    } else if lower.contains("conflict")
+        || lower.contains("409")
+        || lower.contains("already taken")
+    {
         AdminActionError::Conflict(msg)
     } else if lower.contains("invalid")
         || lower.contains("must be")
@@ -125,6 +128,9 @@ pub(super) fn map_ops_err(err: anyhow::Error) -> AdminActionError {
         || lower.contains("changed during confirmation")
         || lower.contains("quarantined")
         || lower.contains("frozen")
+        || lower.contains("cannot override")
+        || lower.contains("expired")
+        || lower.contains("mismatch")
     {
         AdminActionError::BadRequest(msg)
     } else {
@@ -187,14 +193,18 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
         Box::pin(async move {
             let outcome = {
                 let _guard = self.store_lock.lock().await;
-                let store =
+                let mut store =
                     ClientStore::open(self.state_dir.clone()).map_err(|e| map_ops_err(e.into()))?;
                 let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                     .map_err(|e| map_ops_err(e.into()))?;
                 ops::create_invite(
-                    &store,
+                    &mut store,
                     &keychain,
                     &req.pen,
+                    req.for_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                     req.ttl_secs.unwrap_or(DEFAULT_ADMIN_INVITE_TTL_SECS),
                     req.offline.unwrap_or(false),
                     self.allow_insecure_http,
@@ -203,13 +213,15 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                 .map_err(map_ops_err)?
             };
             self.refresh_live_state().await;
-            // Strictly omit submit_token and bind_key from Admin UI response.
+            // Strictly omit submit_token, bind_key, fetch_token, and invite_meta_key.
             Ok(CreateInviteActionResponse {
                 group_id: outcome.group_id.to_hex(),
                 genesis_hash: outcome.genesis_hash.to_hex(),
                 pk_owner: outcome.pk_owner.to_hex(),
-                invite_id: hex::encode(outcome.invite_id.as_bytes()),
-                invite_secret_oob: (*outcome.invite_secret_oob).clone(),
+                invite_id: outcome.invite_id.to_hex(),
+                expires_at_unix: outcome.expires_at_unix,
+                pinned_handle: outcome.pinned_handle,
+                invite_token_oob: (*outcome.invite_token_oob).clone(),
                 registry_synced: outcome.registry_synced,
             })
         })
@@ -233,21 +245,27 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                     ClientStore::open(self.state_dir.clone()).map_err(|e| map_ops_err(e.into()))?;
                 let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                     .map_err(|e| map_ops_err(e.into()))?;
-                let rec = ops::resolve_pen(&store, &req.pen)
-                    .map_err(map_ops_err)?
-                    .clone();
-                let inv_id = ops::parse_invite_id_hex(&req.invite_id).map_err(map_ops_err)?;
-                let prepared = ops::PreparedApproveInvite {
-                    group_id: rec.group_id,
-                    pen_slug: rec.pen_slug,
-                    invite_id: inv_id,
-                    invite_id_hex: hex::encode(inv_id.as_bytes()),
-                    submitter_device_pubkey: pinned_pk,
-                    submitter_fingerprint: ops::format_device_fingerprint(&pinned_pk),
-                    is_host: req.is_host.unwrap_or(false),
-                    handle: req.handle,
-                    device_name: req.device_name,
-                };
+                let prepared = ops::prepare_approve_invite(
+                    &mut store,
+                    &keychain,
+                    &req.pen,
+                    &req.invite_id,
+                    req.override_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    req.downgrade_to_personal,
+                    self.allow_insecure_http,
+                )
+                .await
+                .map_err(map_ops_err)?;
+                if prepared.submitter_device_pubkey != pinned_pk {
+                    return Err(AdminActionError::BadRequest(format!(
+                        "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
+                        pinned_pk.to_hex(),
+                        prepared.submitter_device_pubkey.to_hex()
+                    )));
+                }
                 ops::commit_approve_invite(&mut store, &keychain, &prepared, self.allow_insecure_http)
                     .await
                     .map_err(map_ops_err)?
@@ -373,21 +391,39 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
             let outcome = if let Some(ref daemon) = self.daemon {
                 daemon.trigger_sync(&req.pen).await.map_err(map_ops_err)?
             } else {
-                let out = {
+                // Lock-free 3-stage sync (C5): never hold store_lock across network I/O.
+                let prepared = {
+                    let _guard = self.store_lock.lock().await;
+                    let store = ClientStore::open(self.state_dir.clone())
+                        .map_err(|e| map_ops_err(e.into()))?;
+                    let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
+                        .map_err(|e| map_ops_err(e.into()))?;
+                    ops::prepare_pen_sync(
+                        &store,
+                        &keychain,
+                        &req.pen,
+                        None,
+                        self.allow_insecure_http,
+                    )
+                    .map_err(map_ops_err)?
+                };
+                let fetched = ops::fetch_pen_sync_network(&prepared)
+                    .await
+                    .map_err(map_ops_err)?;
+                let (out, _) = {
                     let _guard = self.store_lock.lock().await;
                     let mut store = ClientStore::open(self.state_dir.clone())
                         .map_err(|e| map_ops_err(e.into()))?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                         .map_err(|e| map_ops_err(e.into()))?;
-                    ops::sync_pen_once(
+                    ops::apply_pen_sync_result(
                         &mut store,
                         &keychain,
-                        &req.pen,
-                        None,
+                        &prepared,
+                        fetched,
                         false,
-                        self.allow_insecure_http,
+                        false,
                     )
-                    .await
                     .map_err(map_ops_err)?
                 };
                 self.refresh_live_state().await;

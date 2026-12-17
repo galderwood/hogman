@@ -364,12 +364,17 @@ pub fn spawn_acme_worker(
         let self_revoked = acl.self_revoked_token();
 
         loop {
-            if cancel.is_cancelled() || self_revoked.is_cancelled() {
+            if self_revoked.is_cancelled() {
+                quarantine_clear_certs(&cert_resolver, &cert_manager);
+                break;
+            }
+            if cancel.is_cancelled() {
                 break;
             }
 
             // Mark current Layer-0 state revision as observed BEFORE sweeping so any
-            // entry applied mid-sweep (e.g. IssueCertGrant) immediately wakes the next select.
+            // entry applied mid-sweep (e.g. IssueCertGrant or RevokeGrant) immediately
+            // wakes the next select.
             let _ = state_rev_rx.borrow_and_update();
 
             let now_unix = clock();
@@ -377,12 +382,84 @@ pub fn spawn_acme_worker(
                 i64::try_from(renewal_check_interval_secs).unwrap_or(3_600),
             );
 
+            // 1. Zero-network Layer-0 CertGrant check FIRST for every managed share
+            //    (BEFORE `check_ari_renewal` `UpToDate`): immediately unload cached certs
+            //    whose grant was revoked/expired/invalidated and remove stale certs from
+            //    disk without touching ACME CA accounts or writing `retry.json`.
+            let mut shares_with_active_grant: Vec<(&str, &ShareScope)> = Vec::new();
+            let mut fqdns_with_active_grant: HashSet<String> = HashSet::new();
+            let mut needs_ungranted_disk_gc = false;
+
             for (fqdn, scope) in &managed_shares {
-                if cancel.is_cancelled() || self_revoked.is_cancelled() {
+                if self_revoked.is_cancelled() {
+                    quarantine_clear_certs(&cert_resolver, &cert_manager);
+                    return;
+                }
+                if cancel.is_cancelled() {
                     return;
                 }
 
-                // 1. Evaluate cached certificate and ARI renewal schedule.
+                if let Some(grant) = acl.find_active_cert_grant_for_scope(scope, now_unix).await {
+                    clamp_earlier_wakeup(&mut next_wakeup_unix, grant.expires_at_unix, now_unix);
+                    fqdns_with_active_grant.insert(fqdn.clone());
+                    shares_with_active_grant.push((fqdn.as_str(), scope));
+                } else {
+                    let had_mem_cert = cert_resolver.has_cert(fqdn);
+                    cert_resolver.remove_cert(fqdn);
+                    let has_disk_cert = cert_manager
+                        .storage()
+                        .cert_dir(fqdn)
+                        .is_ok_and(|dir| dir.exists());
+                    if had_mem_cert || has_disk_cert {
+                        needs_ungranted_disk_gc = true;
+                        warn!(
+                            fqdn = %fqdn,
+                            "unloaded cached certificate because share has no active Layer-0 CertGrant"
+                        );
+                    } else if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
+                        warn!(
+                            fqdn = %fqdn,
+                            "Sub-Pen share is missing scope_salt; skipping ACME issuance until configured"
+                        );
+                    } else {
+                        info!(
+                            fqdn = %fqdn,
+                            "waiting for active Layer-0 CertGrant before ACME issuance"
+                        );
+                    }
+                }
+            }
+
+            if needs_ungranted_disk_gc {
+                match cert_manager.gc_deleted_shares(&fqdns_with_active_grant) {
+                    Ok(removed) if !removed.is_empty() => {
+                        warn!(
+                            removed_count = removed.len(),
+                            "removed cached ACME certificates from disk for shares without active Layer-0 CertGrant"
+                        );
+                        debug!(?removed, "garbage-collected ungranted share FQDNs");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            "failed to remove stale cached ACME certificates for ungranted shares"
+                        );
+                    }
+                }
+            }
+
+            // 2. Only for shares with a valid active Layer-0 CertGrant, evaluate ARI
+            //    renewal / cached cert loading and issue or renew as needed.
+            for (fqdn, scope) in shares_with_active_grant {
+                if self_revoked.is_cancelled() {
+                    quarantine_clear_certs(&cert_resolver, &cert_manager);
+                    return;
+                }
+                if cancel.is_cancelled() {
+                    return;
+                }
+
                 match cert_manager.check_ari_renewal(fqdn).await {
                     Ok(RenewalDecision::UpToDate {
                         renew_at_unix,
@@ -393,6 +470,10 @@ pub fn spawn_acme_worker(
                         } else {
                             match cert_manager.load_certified_key(fqdn) {
                                 Ok(Some(ck)) => {
+                                    if self_revoked.is_cancelled() {
+                                        quarantine_clear_certs(&cert_resolver, &cert_manager);
+                                        return;
+                                    }
                                     cert_resolver.insert_cert(fqdn, ck);
                                     debug!(
                                         fqdn = %fqdn,
@@ -435,30 +516,27 @@ pub fn spawn_acme_worker(
                     }
                 }
 
-                // 2. Zero-network Layer-0 CertGrant preflight BEFORE touching ACME / retry.json.
-                if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
-                    warn!(
-                        fqdn = %fqdn,
-                        "Sub-Pen share is missing scope_salt; skipping ACME issuance until configured"
-                    );
-                    continue;
-                }
-
-                if acl
-                    .find_active_cert_grant_for_scope(scope, now_unix)
-                    .await
-                    .is_none()
-                {
-                    info!(
-                        fqdn = %fqdn,
-                        "waiting for active Layer-0 CertGrant before ACME issuance"
-                    );
-                    continue;
-                }
-
                 // 3. Issue or renew via CertManager and hot-swap live into ShareCertResolver.
                 match cert_manager.ensure_certificate(fqdn).await {
                     Ok(issued) => {
+                        if self_revoked.is_cancelled() {
+                            quarantine_clear_certs(&cert_resolver, &cert_manager);
+                            return;
+                        }
+                        if acl
+                            .find_active_cert_grant_for_scope(scope, clock())
+                            .await
+                            .is_none()
+                        {
+                            cert_resolver.remove_cert(fqdn);
+                            fqdns_with_active_grant.remove(fqdn);
+                            let _ = cert_manager.gc_deleted_shares(&fqdns_with_active_grant);
+                            warn!(
+                                fqdn = %fqdn,
+                                "unloaded cached certificate because share has no active Layer-0 CertGrant"
+                            );
+                            continue;
+                        }
                         match cert_resolver.insert_issued(&issued) {
                             Ok(()) => {
                                 info!(
@@ -513,7 +591,11 @@ pub fn spawn_acme_worker(
                 }
             }
 
-            if cancel.is_cancelled() || self_revoked.is_cancelled() {
+            if self_revoked.is_cancelled() {
+                quarantine_clear_certs(&cert_resolver, &cert_manager);
+                break;
+            }
+            if cancel.is_cancelled() {
                 break;
             }
 
@@ -527,11 +609,11 @@ pub fn spawn_acme_worker(
 
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break,
                 _ = self_revoked.cancelled() => {
-                    warn!("hogman-hostd quarantined by Layer-0 revocation; stopping ACME worker");
+                    quarantine_clear_certs(&cert_resolver, &cert_manager);
                     break;
                 }
+                _ = cancel.cancelled() => break,
                 changed = state_rev_rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -542,6 +624,14 @@ pub fn spawn_acme_worker(
             }
         }
     }))
+}
+
+fn quarantine_clear_certs(cert_resolver: &ShareCertResolver, cert_manager: &CertManager) {
+    cert_resolver.clear();
+    let _ = cert_manager.gc_deleted_shares(&HashSet::new());
+    warn!(
+        "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
+    );
 }
 
 fn clamp_earlier_wakeup(next_wakeup_unix: &mut i64, candidate_unix: i64, now_unix: i64) {

@@ -424,3 +424,101 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
     cancel2.cancel();
     let _ = t2.await;
 }
+
+#[tokio::test]
+async fn invite_token_redaction_and_409_conflict_and_fetch_bundle_bounds() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use hogman_dag::{GroupId, INVITE_BUNDLE_MAX_BYTES, InviteSecret};
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let secret = InviteSecret::generate().unwrap();
+    let tok = secret.to_token_string();
+    let raw = format!("request failed for token {tok} and prefix hoginv_ bare");
+    let sanitized = redact_invite_tokens(&raw);
+    assert!(!sanitized.contains(&tok), "token leaked: {sanitized}");
+    assert!(sanitized.contains("[REDACTED_INVITE_TOKEN]"));
+    assert!(
+        sanitized.contains("prefix hoginv_ bare"),
+        "bare hoginv_ prefix in error hints must remain readable: {sanitized}"
+    );
+
+    // Mock server returning 409 on /submit and oversized/secret-echoing responses on /bundle.
+    let leaked_tok = tok.clone();
+    let app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/invites/{invite_id}/submit",
+            post(move || {
+                let leak = leaked_tok.clone();
+                async move { (StatusCode::CONFLICT, format!("duplicate for {leak}")) }
+            }),
+        )
+        .route(
+            "/v2/invites/{invite_id}/bundle",
+            post(|| async move {
+                let huge = hex::encode(vec![0xAAu8; INVITE_BUNDLE_MAX_BYTES + 32]);
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    format!(r#"{{"enc_bundle_cbor_hex":"{huge}"}}"#),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let c = cancel.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { c.cancelled().await })
+            .await;
+    });
+
+    let client = RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let iid = secret.invite_id();
+
+    let conflict_err = client
+        .submit_invite(&gid, &iid, &secret.submit_token(), b"cbor")
+        .await
+        .expect_err("409 conflict must fail closed");
+    let conflict_msg = conflict_err.to_string();
+    assert!(
+        conflict_msg.contains("invite key was already used (single-use invite token may have leaked)"),
+        "unexpected 409 message: {conflict_msg}"
+    );
+    assert!(
+        !conflict_msg.contains(&tok),
+        "409 error MUST redact leaked hoginv_ token: {conflict_msg}"
+    );
+
+    let oversized_err = client
+        .fetch_invite_bundle(&iid, &secret.fetch_token())
+        .await
+        .expect_err("oversized >4096B CBOR bundle must fail closed");
+    assert!(
+        oversized_err.to_string().contains("4096"),
+        "unexpected oversized bundle error: {oversized_err}"
+    );
+
+    cancel.cancel();
+    let _ = srv.await;
+}
+
+#[test]
+fn client_fetch_invite_bundle_request_debug_redacts_fetch_token() {
+    let secret_hex = "deadbeef0123456789abcdef01234567deadbeef0123456789abcdef01234567";
+    let req = super::types::FetchInviteBundleRequest {
+        fetch_token_hex: secret_hex.to_owned(),
+    };
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
+    assert!(
+        !dbg.contains(secret_hex),
+        "Debug output MUST NOT leak fetch_token_hex: {dbg}"
+    );
+}

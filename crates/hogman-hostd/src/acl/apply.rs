@@ -184,8 +184,7 @@ impl AclController {
             )?;
             let is_frozen_now = state.is_frozen();
             let became_frozen = !prev_frozen && is_frozen_now;
-            let self_revoked_now = state.revoked_pubkeys().contains(&self.host_pubkey)
-                || !state.active_devices().contains_key(&self.host_pubkey);
+            let self_revoked_now = !state.is_host_active(&self.host_pubkey);
 
             let valid_cp_seqs: BTreeSet<u64> = (1..=head_seq)
                 .filter(|&s| {
@@ -240,13 +239,19 @@ impl AclController {
             );
         }
 
-        if self_revoked_now && !self.self_revoked.swap(true, Ordering::AcqRel) {
-            warn!(seq, "hostd itself was revoked; entering quarantined state");
-            self.self_revoked_cancel.cancel();
-            self.cancel_all_sessions_and_connections(
-                HOSTD_CLOSE_CODE_REVOKED,
-                b"host quarantined",
-            );
+        if self_revoked_now {
+            self.clear_attached_cert_resolver();
+            if !self.self_revoked.swap(true, Ordering::AcqRel) {
+                warn!(
+                    seq,
+                    "hostd is no longer an active server in Layer-0 state; entering quarantined state and clearing cached TLS certificates"
+                );
+                self.self_revoked_cancel.cancel();
+                self.cancel_all_sessions_and_connections(
+                    HOSTD_CLOSE_CODE_REVOKED,
+                    b"host quarantined",
+                );
+            }
         }
 
         // Atomically persist updated log (write-temp + fsync + rename, 0600 on Unix)

@@ -276,7 +276,7 @@ impl RegistryStore {
                 }
             }
             let pending_invites_deleted = tx.execute(
-                "DELETE FROM pending_invites WHERE expires_at < ?1",
+                "DELETE FROM pending_invites WHERE expires_at <= ?1",
                 params![now_unix],
             )?;
             tx.commit()?;

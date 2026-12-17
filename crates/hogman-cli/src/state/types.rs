@@ -273,6 +273,9 @@ pub struct PenClientRecord {
     pub pen_slug: String,
     pub pen_apex: String,
     pub device_pubkey: Ed25519PublicKey,
+    /// Whether this local device requested or holds server (`is_host`) authority in this pen.
+    #[serde(default)]
+    pub is_host: bool,
     /// Current active `pk_owner` (equals `genesis_pk_owner` at epoch 1; updated on `RotateOwner`).
     pub pk_owner: Ed25519PublicKey,
     /// Pinned Layer-0 recovery public key (preserved across Quarantine for `RotateOwner`).
@@ -293,6 +296,11 @@ pub struct PenClientRecord {
     /// registry from rolling back a published directory within the same epoch.
     #[serde(default)]
     pub directory_seq: u64,
+    /// Optional invite expiry timestamp (Unix seconds) recorded on `hogman join` while the
+    /// pen awaits Owner approval (`head_seq == 0`). Cleared once synced (`head_seq > 0`), and
+    /// used by `DaemonRuntime` to clean up expired pending joins automatically (`#4392`, `#4395`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_invite_expires_at_unix: Option<i64>,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -306,6 +314,7 @@ impl fmt::Debug for PenClientRecord {
             .field("genesis_pk_owner", &self.genesis_pk_owner)
             .field("pen_slug", &self.pen_slug)
             .field("pen_apex", &self.pen_apex)
+            .field("is_host", &self.is_host)
             .field("owner_epoch", &self.owner_epoch)
             .field("min_owner_epoch", &self.min_owner_epoch)
             .field("gmk_epoch", &self.gmk_epoch)
@@ -345,6 +354,7 @@ impl PenClientRecord {
             pen_slug,
             pen_apex,
             device_pubkey,
+            is_host: false,
             pk_owner,
             pk_recovery,
             owner_epoch,
@@ -358,6 +368,7 @@ impl PenClientRecord {
             status: PenLifecycleStatus::Active,
             directory,
             directory_seq: 0,
+            pending_invite_expires_at_unix: None,
             gmk: None,
         }
     }
@@ -379,6 +390,7 @@ impl PenClientRecord {
             pen_slug: placeholder_slug,
             pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_string(),
             device_pubkey,
+            is_host: false,
             pk_owner: genesis_pk_owner,
             pk_recovery: Ed25519PublicKey([0u8; 32]),
             owner_epoch: 1,
@@ -393,6 +405,7 @@ impl PenClientRecord {
             status: PenLifecycleStatus::Active,
             directory: None,
             directory_seq: 0,
+            pending_invite_expires_at_unix: None,
             gmk: None,
         }
     }

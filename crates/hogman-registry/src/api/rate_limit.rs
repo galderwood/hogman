@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId, InviteId};
 
 use super::server::PublicConnectInfo;
 use super::MAX_REQUEST_CLOCK_SKEW_SECS;
@@ -310,6 +310,121 @@ impl GenesisRateLimiter {
 
         if self.max_global > 0 {
             guard.global.push_back(now_unix);
+        }
+        Ok(())
+    }
+}
+
+/// Sliding-window per-IP (`/32` IPv4, `/64` IPv6) and per-`invite_id` rate limiter
+/// for public `POST /v2/invites/{invite_id}/bundle` fetches (`#4369` #2).
+pub(super) struct InviteBundleRateLimiter {
+    window_secs: i64,
+    max_per_ip: usize,
+    max_per_invite: usize,
+    inner: Mutex<InviteBundleRateState>,
+}
+
+struct InviteBundleRateState {
+    per_ip: HashMap<IpAddr, VecDeque<i64>>,
+    per_invite: HashMap<InviteId, VecDeque<i64>>,
+}
+
+impl InviteBundleRateLimiter {
+    pub(super) fn new(window_secs: i64, max_per_ip: usize, max_per_invite: usize) -> Self {
+        Self {
+            window_secs: window_secs.max(1),
+            max_per_ip,
+            max_per_invite,
+            inner: Mutex::new(InviteBundleRateState {
+                per_ip: HashMap::new(),
+                per_invite: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(super) fn check_and_record(
+        &self,
+        ip: IpAddr,
+        invite_id: Option<InviteId>,
+        now_unix: i64,
+    ) -> Result<()> {
+        if self.max_per_ip == 0 && self.max_per_invite == 0 {
+            return Ok(());
+        }
+        let ip = normalize_rate_limit_ip(ip);
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("invite bundle rate limiter lock poisoned");
+        let cutoff = now_unix.saturating_sub(self.window_secs);
+
+        if self.max_per_ip > 0 {
+            if guard.per_ip.len() > 4_096 {
+                guard.per_ip.retain(|_, q| {
+                    while let Some(&ts) = q.front() {
+                        if ts <= cutoff {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    !q.is_empty()
+                });
+            }
+            if let Some(ip_q) = guard.per_ip.get_mut(&ip) {
+                while let Some(&ts) = ip_q.front() {
+                    if ts <= cutoff {
+                        ip_q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if ip_q.len() >= self.max_per_ip {
+                    return Err(RegistryError::TooManyRequests(
+                        "per-IP invite bundle fetch rate limit exceeded; retry later".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if self.max_per_invite > 0
+            && let Some(iid) = invite_id
+        {
+            if guard.per_invite.len() > 4_096 {
+                guard.per_invite.retain(|_, q| {
+                    while let Some(&ts) = q.front() {
+                        if ts <= cutoff {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    !q.is_empty()
+                });
+            }
+            if let Some(id_q) = guard.per_invite.get_mut(&iid) {
+                while let Some(&ts) = id_q.front() {
+                    if ts <= cutoff {
+                        id_q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if id_q.len() >= self.max_per_invite {
+                    return Err(RegistryError::TooManyRequests(
+                        "per-invite bundle fetch attempt limit exceeded; retry later".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if self.max_per_ip > 0 {
+            guard.per_ip.entry(ip).or_default().push_back(now_unix);
+        }
+        if self.max_per_invite > 0
+            && let Some(iid) = invite_id
+        {
+            guard.per_invite.entry(iid).or_default().push_back(now_unix);
         }
         Ok(())
     }

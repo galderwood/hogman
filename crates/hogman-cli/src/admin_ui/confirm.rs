@@ -8,7 +8,9 @@
 //! - Serializes concurrent prompts behind a `tokio::sync::Mutex<()>` so overlapping
 //!   HTTP requests never interleave stderr prompts.
 //! - Bounds each prompt to a 30-second timeout and approves strictly on exact
-//!   `line.trim() == "yes"`, denying all other inputs, EOF, errors, or timeouts.
+//!   `line.trim() == "SERVER"` for server approvals (`ApproveDevice` with
+//!   `requires_server_confirm = true`) or `line.trim() == "yes"` for all other
+//!   mutations, denying all other inputs, EOF, errors, or timeouts.
 //! - Uses a single reusable OS stdin reader thread + bounded channel so a timed-out
 //!   prompt never deadlocks subsequent prompts on `stdin.lock()` or hangs Tokio
 //!   runtime shutdown.
@@ -89,8 +91,17 @@ struct StdinReaderState {
     rx: Option<mpsc::Receiver<LineResult>>,
 }
 
+/// Returns the exact confirmation token required from the operator for `request`.
+fn expected_confirmation_token(request: &OwnerMutationRequest) -> &'static str {
+    if request.kind == super::OwnerMutationKind::ApproveDevice && request.requires_server_confirm {
+        "SERVER"
+    } else {
+        "yes"
+    }
+}
+
 /// Interactive terminal [`OwnerConfirmGate`] prompting the operator on `stderr`
-/// and reading an explicit `"yes"` confirmation line from `stdin`.
+/// and reading an explicit `"SERVER"` (for server approvals) or `"yes"` confirmation line from `stdin`.
 pub struct TerminalOwnerConfirmGate {
     prompt_lock: Mutex<StdinReaderState>,
     timeout: Duration,
@@ -168,6 +179,9 @@ impl TerminalOwnerConfirmGate {
         if !summary.is_empty() {
             let _ = writeln!(writer, "  Summary:   {summary}");
         }
+        if request.kind == super::OwnerMutationKind::ApproveDevice {
+            let _ = writeln!(writer, "  WARNING:   {}", crate::ops::SAS_VERIFY_CODE_WARNING);
+        }
         if !sanitized_reactivated.is_empty() {
             let _ = writeln!(
                 writer,
@@ -203,13 +217,20 @@ impl TerminalOwnerConfirmGate {
                 }
             }
         }
-        let _ = write!(writer, "Type 'yes' to approve (anything else denies): ");
+        if expected_confirmation_token(request) == "SERVER" {
+            let _ = write!(
+                writer,
+                "Type SERVER to approve server access (grants hosting & ACME rights; anything else denies): "
+            );
+        } else {
+            let _ = write!(writer, "Type 'yes' to approve (anything else denies): ");
+        }
         let _ = writer.flush();
         Ok(())
     }
 
     /// Evaluates an interactive confirmation prompt against an explicit `BufRead` + `Write`
-    /// pair (used directly by unit tests to verify strict `"yes"` matching and denial paths).
+    /// pair (used directly by unit tests to verify strict `"SERVER"` / `"yes"` matching and denial paths).
     #[cfg(test)]
     pub(crate) fn evaluate_prompt_io<R: BufRead, W: Write>(
         request: &OwnerMutationRequest,
@@ -219,11 +240,14 @@ impl TerminalOwnerConfirmGate {
         if let Err(reason) = Self::format_prompt(request, writer) {
             return OwnerConfirmDecision::Denied(reason);
         }
+        let expected = expected_confirmation_token(request);
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => OwnerConfirmDecision::Denied("confirmation canceled (EOF)".to_owned()),
-            Ok(_) if line.trim() == "yes" => OwnerConfirmDecision::Approved,
-            Ok(_) => OwnerConfirmDecision::Denied("operator did not confirm with 'yes'".to_owned()),
+            Ok(_) if line.trim() == expected => OwnerConfirmDecision::Approved,
+            Ok(_) => OwnerConfirmDecision::Denied(format!(
+                "operator did not confirm with '{expected}'"
+            )),
             Err(err) => {
                 OwnerConfirmDecision::Denied(format!("failed reading confirmation input: {err}"))
             }
@@ -302,11 +326,14 @@ impl OwnerConfirmGate for TerminalOwnerConfirmGate {
             })
             .await;
 
+            let expected = expected_confirmation_token(&req);
             match tokio::time::timeout(self.timeout, rx.recv()).await {
-                Ok(Some(Ok(Some(line)))) if line.trim() == "yes" => OwnerConfirmDecision::Approved,
-                Ok(Some(Ok(Some(_)))) => {
-                    OwnerConfirmDecision::Denied("operator did not confirm with 'yes'".to_owned())
+                Ok(Some(Ok(Some(line)))) if line.trim() == expected => {
+                    OwnerConfirmDecision::Approved
                 }
+                Ok(Some(Ok(Some(_)))) => OwnerConfirmDecision::Denied(format!(
+                    "operator did not confirm with '{expected}'"
+                )),
                 Ok(Some(Ok(None))) | Ok(None) => {
                     guard.rx = None;
                     OwnerConfirmDecision::Denied("confirmation canceled (EOF)".to_owned())

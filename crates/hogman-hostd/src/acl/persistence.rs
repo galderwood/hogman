@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::Read as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash, LogOp,
@@ -9,6 +9,10 @@ use hogman_dag::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::pin::{
+    AUTHORITY_PIN_VERSION, AuthorityPinRecord, atomic_write_private_file, load_authority_pin_file,
+    merge_pin_record, save_authority_pin_atomic, verify_state_against_pin,
+};
 use crate::{HostdError, Result};
 
 /// Monotonic nonce for atomic temporary persistence files.
@@ -60,12 +64,18 @@ pub fn load_authority_log_from_file_with_pin(
         .validate()
         .map_err(|err| HostdError::Config(format!("invalid expected_genesis_pk_owner: {err}")))?;
 
-    let raw = std::fs::read_to_string(path).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to read authority log {}: {err}",
+    let existing_pin = load_authority_pin_file(path)?;
+    if let Some(ref pin) = existing_pin
+        && (pin.pinned_genesis_hash != *expected_genesis_hash
+            || pin.pinned_pk_owner != *expected_genesis_pk_owner)
+    {
+        return Err(HostdError::Forbidden(format!(
+            "companion authority pin for {} does not match configured Genesis pin",
             path.display()
-        ))
-    })?;
+        )));
+    }
+
+    let raw = read_regular_authority_log_file(path)?;
     let persisted: PersistedAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
         HostdError::Config(format!(
             "failed to parse authority log {}: {err}",
@@ -102,7 +112,10 @@ pub fn load_authority_log_from_file_with_pin(
         }
     }
 
-    let effective_min_owner_epoch = min_owner_epoch.max(persisted.min_owner_epoch);
+    let pin_min_epoch = existing_pin.as_ref().map_or(1, |p| p.min_owner_epoch);
+    let effective_min_owner_epoch = min_owner_epoch
+        .max(persisted.min_owner_epoch)
+        .max(pin_min_epoch);
 
     let mut decoded_entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
     for entry_hex in &persisted.entries_cbor_hex {
@@ -128,9 +141,48 @@ pub fn load_authority_log_from_file_with_pin(
         effective_min_owner_epoch,
         &path.display().to_string(),
     )?;
+    if let Some(ref pin) = existing_pin {
+        verify_state_against_pin(&state, pin)?;
+    }
 
     let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
     Ok((state, checkpoints, observed_min_owner_epoch))
+}
+
+fn read_regular_authority_log_file(path: &Path) -> Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to read authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        HostdError::Config(format!(
+            "failed to fstat authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(HostdError::Config(format!(
+            "authority log path {} must be a regular file",
+            path.display()
+        )));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to read authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(raw)
 }
 
 /// Reconstructs and verifies an [`AuthorityState`] from either a contiguous Layer-0 log
@@ -290,57 +342,59 @@ pub(super) fn build_persisted_authority_log(
     })
 }
 
+fn extract_pin_record(persisted: &PersistedAuthorityLog) -> Result<AuthorityPinRecord> {
+    let (Some(pinned_genesis_hash), Some(pinned_pk_owner)) =
+        (persisted.pinned_genesis_hash, persisted.pinned_pk_owner)
+    else {
+        return Err(HostdError::Config(
+            "persisted authority log is missing mandatory Genesis pin metadata".to_owned(),
+        ));
+    };
+    let last_hex = persisted.entries_cbor_hex.last().ok_or_else(|| {
+        HostdError::Config("persisted authority log is empty (missing Genesis entry)".to_owned())
+    })?;
+    let last_bytes = hex::decode(last_hex).map_err(|err| {
+        HostdError::Config(format!("invalid head authority log entry hex: {err}"))
+    })?;
+    let head_entry = SignedLogEntry::from_canonical_cbor(&last_bytes)?;
+    let head_hash = head_entry.entry_hash()?;
+    let candidate = AuthorityPinRecord {
+        version: AUTHORITY_PIN_VERSION,
+        group_id: head_entry.body.group_id,
+        pinned_genesis_hash,
+        pinned_pk_owner,
+        min_owner_epoch: persisted
+            .min_owner_epoch
+            .max(head_entry.body.owner_epoch)
+            .max(1),
+        head_seq: head_entry.body.seq,
+        head_hash,
+    };
+    candidate.validate()?;
+    Ok(candidate)
+}
+
 /// Atomically persists a [`PersistedAuthorityLog`] via `write-temp + fsync + rename`
-/// with strict `0600` file permissions on Unix.
+/// with strict `0600` file permissions on Unix AND atomically updates the sibling
+/// companion pin file (`<filename>.pin.json`) with monotonic `min_owner_epoch` and
+/// latest `(head_seq, head_hash)`.
 pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(persisted).map_err(|err| {
+    let candidate_pin = extract_pin_record(persisted)?;
+    let existing_pin = load_authority_pin_file(path)?;
+    let merged_pin = merge_pin_record(existing_pin.as_ref(), candidate_pin)?;
+
+    let mut persisted_to_write = persisted.clone();
+    persisted_to_write.min_owner_epoch = merged_pin.min_owner_epoch;
+
+    let bytes = serde_json::to_vec_pretty(&persisted_to_write).map_err(|err| {
         HostdError::Protocol(format!("failed to serialize persisted authority log: {err}"))
     })?;
 
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("authority.log");
-    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
-
-    let write_res: std::io::Result<()> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(HostdError::Io(err));
-    }
+    // Crash-consistency order: persist the log first, then advance the companion pin.
+    // If the process crashes between the two renames, the new log still extends the
+    // previous pin cleanly (same-epoch higher seq or higher owner_epoch).
+    atomic_write_private_file(path, &bytes)?;
+    save_authority_pin_atomic(path, &merged_pin)?;
     Ok(())
 }
 

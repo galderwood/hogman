@@ -1,9 +1,10 @@
-//! Zero-cloud-kill-switch cryptographic Layer-0 [`RevocationVerifier`] and local
-//! revocation/freeze state transition helpers for [`super::DaemonRuntime`].
+//! Zero-cloud-kill-switch cryptographic Layer-0 [`RevocationVerifier`] with lock-free
+//! registry fetch and per-pen deny cooldown (`C5`), plus local revocation/freeze transition helpers.
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -21,19 +22,27 @@ use crate::state::{
 
 use super::runtime::DaemonInner;
 
+/// Default per-pen cooldown between relay `Deny`-triggered Layer-0 revocation rechecks (`C5`).
+pub const DEFAULT_DENY_RECHECK_COOLDOWN: Duration = Duration::from_secs(15);
+
 /// Cryptographic Layer-0 [`RevocationVerifier`] wired into every pen's [`hogman_net::endpoint::PenEndpointConfig`].
 ///
-/// When `hogman-relay` reports an authentication denial, this verifier triggers an
-/// authenticated [`ops::sync_pen_once`] and returns [`RevocationAction::ShutdownEndpoint`]
-/// **strictly** when verified Layer-0 [`AuthorityState`] confirms self-revocation
-/// (`revoked_pubkeys.contains(&device_pubkey)`) or `state.is_frozen()`. Bare unsigned
-/// HTTP 403 responses or transient errors ALWAYS return [`RevocationAction::KeepRunning`].
+/// Security & concurrency contracts (`C5`):
+/// - Enforces a per-pen cooldown (`DEFAULT_DENY_RECHECK_COOLDOWN = 15 s`) so repeated relay
+///   `Deny` hints cannot hammer `hogman-registry` or stall other pens.
+/// - NEVER holds `store_lock` across async network HTTP I/O: briefly loads local pins/keys,
+///   releases `store_lock`, fetches & verifies from `hogman-registry`, then briefly re-acquires
+///   `store_lock` to persist atomically.
+/// - Returns [`RevocationAction::ShutdownEndpoint`] **strictly** when verified Layer-0
+///   [`AuthorityState`] confirms self-revocation or active-epoch equivocation freeze.
 pub struct Layer0RevocationVerifier {
     state_dir: PathBuf,
     group_id: GroupId,
     allow_insecure_http: bool,
     store_lock: Arc<Mutex<()>>,
     daemon: Option<Weak<DaemonInner>>,
+    cooldown: Duration,
+    last_recheck: StdMutex<Option<Instant>>,
 }
 
 impl fmt::Debug for Layer0RevocationVerifier {
@@ -42,12 +51,13 @@ impl fmt::Debug for Layer0RevocationVerifier {
             .field("state_dir", &self.state_dir)
             .field("group_id", &self.group_id)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("cooldown", &self.cooldown)
             .finish()
     }
 }
 
 impl Layer0RevocationVerifier {
-    /// Creates a verifier bound to a running [`DaemonInner`].
+    /// Creates a verifier bound to a running [`DaemonInner`] with default `15 s` deny cooldown.
     pub(super) fn for_daemon(inner: &Arc<DaemonInner>, group_id: GroupId) -> Self {
         Self {
             state_dir: inner.config.state_dir.clone(),
@@ -55,6 +65,8 @@ impl Layer0RevocationVerifier {
             allow_insecure_http: inner.config.allow_insecure_http,
             store_lock: Arc::clone(&inner.store_lock),
             daemon: Some(Arc::downgrade(inner)),
+            cooldown: DEFAULT_DENY_RECHECK_COOLDOWN,
+            last_recheck: StdMutex::new(None),
         }
     }
 
@@ -66,10 +78,69 @@ impl Layer0RevocationVerifier {
             allow_insecure_http,
             store_lock: Arc::new(Mutex::new(())),
             daemon: None,
+            cooldown: DEFAULT_DENY_RECHECK_COOLDOWN,
+            last_recheck: StdMutex::new(None),
         }
     }
 
+    /// Overrides the per-pen deny recheck cooldown (primarily for deterministic tests).
+    pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
     async fn check_layer0_revocation(&self) -> RevocationAction {
+        // Enforce per-pen cooldown BEFORE acquiring store_lock or hitting hogman-registry (C5).
+        if !self.cooldown.is_zero() {
+            let mut last = self.last_recheck.lock().expect("cooldown mutex poisoned");
+            if let Some(prev) = *last
+                && prev.elapsed() < self.cooldown
+            {
+                debug!(
+                    group_id = %self.group_id.to_hex(),
+                    cooldown_secs = self.cooldown.as_secs(),
+                    "skipping Layer-0 revocation recheck during per-pen deny cooldown"
+                );
+                return RevocationAction::KeepRunning;
+            }
+            *last = Some(Instant::now());
+        }
+
+        // Stage 1 (brief lock, zero network): snapshot local pins + keys.
+        let prepared = {
+            let _guard = self.store_lock.lock().await;
+            let Ok(store) = ClientStore::open(self.state_dir.clone()) else {
+                return RevocationAction::KeepRunning;
+            };
+            let Ok(keychain) = LocalFileKeychain::open(self.state_dir.join("keys")) else {
+                return RevocationAction::KeepRunning;
+            };
+            match ops::prepare_pen_sync(
+                &store,
+                &keychain,
+                &self.group_id.to_hex(),
+                None,
+                self.allow_insecure_http,
+            ) {
+                Ok(p) => p,
+                Err(_) => return RevocationAction::KeepRunning,
+            }
+        };
+
+        // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+            Ok(f) => f,
+            Err(err) => {
+                debug!(
+                    %err,
+                    group_id = %self.group_id.to_hex(),
+                    "Layer0RevocationVerifier sync failed; keeping endpoint running (zero cloud kill-switch)"
+                );
+                return RevocationAction::KeepRunning;
+            }
+        };
+
+        // Stage 3 (brief lock, atomic persist + monotonic verification).
         let confirmed = {
             let _guard = self.store_lock.lock().await;
             let Ok(mut store) = ClientStore::open(self.state_dir.clone()) else {
@@ -78,23 +149,10 @@ impl Layer0RevocationVerifier {
             let Ok(keychain) = LocalFileKeychain::open(self.state_dir.join("keys")) else {
                 return RevocationAction::KeepRunning;
             };
-            let device_pubkey = match store.get_pen(&self.group_id) {
-                Some(rec) => rec.device_pubkey,
-                None => return RevocationAction::KeepRunning,
-            };
-
-            let sync_outcome = ops::sync_pen_once(
-                &mut store,
-                &keychain,
-                &self.group_id.to_hex(),
-                None,
-                false,
-                self.allow_insecure_http,
-            )
-            .await;
-
-            match sync_outcome {
-                Ok(outcome)
+            let device_pubkey = prepared.rec.device_pubkey;
+            match ops::apply_pen_sync_result(&mut store, &keychain, &prepared, fetched, false, false)
+            {
+                Ok((outcome, _))
                     if (outcome.revoked || outcome.frozen)
                         && outcome.layer0_revocation_confirmed =>
                 {
@@ -105,7 +163,7 @@ impl Layer0RevocationVerifier {
                     debug!(
                         %err,
                         group_id = %self.group_id.to_hex(),
-                        "Layer0RevocationVerifier sync failed; keeping endpoint running (zero cloud kill-switch)"
+                        "Layer0RevocationVerifier apply failed; keeping endpoint running"
                     );
                     false
                 }

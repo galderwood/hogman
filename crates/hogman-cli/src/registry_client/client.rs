@@ -3,7 +3,7 @@
 
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId,
-    InviteId, InviteSubmission, SignedLogEntry, SubmitToken, SubmitTokenHash, WrappedGmk,
+    SignedLogEntry, WrappedGmk,
 };
 use http::{Method, StatusCode, header};
 use url::Url;
@@ -15,18 +15,14 @@ pub(super) use super::wire::MAX_ERROR_BODY_BYTES;
 pub(super) use super::wire::ensure_success_status;
 use super::wire::{
     canonical_request_auth_message, generate_nonce_hex, normalized_url_authority,
-    read_bounded_response, unix_now_secs,
+    read_bounded_response, redact_invite_tokens, unix_now_secs,
 };
-use super::types::{
-    AppendEntryRequest, CreatePenRequest, PendingInviteView, RegisterInviteRequest,
-    WireEntriesPage,
-};
+use super::types::{AppendEntryRequest, CreatePenRequest, WireEntriesPage};
 use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
     DirectoryPutResponse, EntriesMeta, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
     HEADER_TIMESTAMP, MAX_DIRECTORY_BODY_BYTES, MAX_RESPONSE_BYTES, MAX_TOTAL_SYNC_BYTES,
-    MAX_TOTAL_SYNC_ENTRIES, RegisterInviteResponse, RegistryClientError, Result, StoredEntry,
-    WrapUpload,
+    MAX_TOTAL_SYNC_ENTRIES, RegistryClientError, Result, StoredEntry, WrapUpload,
 };
 
 /// Maximum number of pages fetched during a single paginated entries sync (infinite-loop guard).
@@ -37,8 +33,8 @@ const MAX_ENTRIES_PAGES: usize = 10_000;
 pub struct RegistryClient {
     base_url: Url,
     base_path_prefix: String,
-    authority: String,
-    http: reqwest::Client,
+    pub(super) authority: String,
+    pub(super) http: reqwest::Client,
 }
 
 impl RegistryClient {
@@ -87,7 +83,7 @@ impl RegistryClient {
         &self.authority
     }
 
-    fn build_path_and_url(&self, rel_path_and_query: &str) -> (String, String) {
+    pub(super) fn build_path_and_url(&self, rel_path_and_query: &str) -> (String, String) {
         let full_path_and_query = format!("{}{rel_path_and_query}", self.base_path_prefix);
         let full_url = format!(
             "{}{rel_path_and_query}",
@@ -96,7 +92,7 @@ impl RegistryClient {
         (full_path_and_query, full_url)
     }
 
-    async fn send_signed(
+    pub(super) async fn send_signed(
         &self,
         sk: &Ed25519SecretKey,
         method: Method,
@@ -115,7 +111,7 @@ impl RegistryClient {
         .await
     }
 
-    async fn send_signed_bounded(
+    pub(super) async fn send_signed_bounded(
         &self,
         sk: &Ed25519SecretKey,
         method: Method,
@@ -153,7 +149,9 @@ impl RegistryClient {
             .body(body)
             .send()
             .await
-            .map_err(|err| RegistryClientError::Transport(format!("{url}: {err}")))?;
+            .map_err(|err| {
+                RegistryClientError::Transport(redact_invite_tokens(&format!("{url}: {err}")))
+            })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, max_response_bytes).await?;
         Ok((status, bytes))
@@ -181,101 +179,6 @@ impl RegistryClient {
         serde_json::from_slice(&resp_bytes).map_err(|err| {
             RegistryClientError::Protocol(format!("invalid CreatePenResponse JSON: {err}"))
         })
-    }
-
-    /// Registers Step 1 of a 2-step invite (`POST /v2/pens/{group_id}/invites`).
-    /// Registry only receives `BLAKE3(submit_token)` and NEVER sees `bind_key`.
-    pub async fn register_invite(
-        &self,
-        sk_owner: &Ed25519SecretKey,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-        submit_token_hash: &SubmitTokenHash,
-        ttl_secs: u64,
-    ) -> Result<RegisterInviteResponse> {
-        let rel_path = format!("/v2/pens/{}/invites", group_id.to_hex());
-        let payload = RegisterInviteRequest {
-            invite_id: hex::encode(invite_id.as_bytes()),
-            submit_token_hash: hex::encode(submit_token_hash.as_bytes()),
-            ttl_secs,
-        };
-        let body = serde_json::to_vec(&payload).map_err(|err| {
-            RegistryClientError::Protocol(format!("failed serializing RegisterInviteRequest: {err}"))
-        })?;
-        let (status, resp_bytes) = self
-            .send_signed(sk_owner, Method::POST, &rel_path, body, Some("application/json"))
-            .await?;
-        ensure_success_status(status, &resp_bytes)?;
-        serde_json::from_slice(&resp_bytes).map_err(|err| {
-            RegistryClientError::Protocol(format!("invalid RegisterInviteResponse JSON: {err}"))
-        })
-    }
-
-    /// Submits Step 2 of a 2-step invite (`POST /v2/pens/{group_id}/invites/{invite_id}/submit`)
-    /// authenticated strictly by `Authorization: Bearer <submit_token>`.
-    pub async fn submit_invite(
-        &self,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-        submit_token: &SubmitToken,
-        submission_cbor: &[u8],
-    ) -> Result<()> {
-        let rel_path = format!(
-            "/v2/pens/{}/invites/{}/submit",
-            group_id.to_hex(),
-            hex::encode(invite_id.as_bytes()),
-        );
-        let (_, url) = self.build_path_and_url(&rel_path);
-        let bearer = format!("Bearer {}", hex::encode(submit_token.as_bytes()));
-        let resp = self
-            .http
-            .post(&url)
-            .header(header::HOST, &self.authority)
-            .header(header::AUTHORIZATION, bearer)
-            .header(header::CONTENT_TYPE, "application/cbor")
-            .body(submission_cbor.to_vec())
-            .send()
-            .await
-            .map_err(|err| RegistryClientError::Transport(format!("{url}: {err}")))?;
-        let status = resp.status();
-        let resp_bytes = read_bounded_response(resp, MAX_RESPONSE_BYTES).await?;
-        ensure_success_status(status, &resp_bytes)?;
-        Ok(())
-    }
-
-    /// Owner fetches a submitted Step-2 [`InviteSubmission`] (`GET /v2/pens/{group_id}/invites/{invite_id}`).
-    pub async fn get_invite_submission(
-        &self,
-        sk_owner: &Ed25519SecretKey,
-        group_id: &GroupId,
-        invite_id: &InviteId,
-    ) -> Result<InviteSubmission> {
-        let rel_path = format!(
-            "/v2/pens/{}/invites/{}",
-            group_id.to_hex(),
-            hex::encode(invite_id.as_bytes()),
-        );
-        let (status, resp_bytes) = self
-            .send_signed(sk_owner, Method::GET, &rel_path, Vec::new(), None)
-            .await?;
-        ensure_success_status(status, &resp_bytes)?;
-        let view: PendingInviteView = serde_json::from_slice(&resp_bytes).map_err(|err| {
-            RegistryClientError::Protocol(format!("invalid PendingInviteView JSON: {err}"))
-        })?;
-        if !view.submitted {
-            return Err(RegistryClientError::Protocol(
-                "invite has not been submitted by the invitee yet".to_owned(),
-            ));
-        }
-        let hex_cbor = view.submission_cbor_hex.ok_or_else(|| {
-            RegistryClientError::Protocol(
-                "registry returned submitted=true without submission_cbor_hex".to_owned(),
-            )
-        })?;
-        let raw_cbor = hex::decode(&hex_cbor).map_err(|err| {
-            RegistryClientError::Protocol(format!("invalid submission_cbor_hex: {err}"))
-        })?;
-        Ok(InviteSubmission::from_canonical_cbor(&raw_cbor)?)
     }
 
     /// Appends a signed Layer-0 entry (`POST /v2/pens/{group_id}/entries`) with optional

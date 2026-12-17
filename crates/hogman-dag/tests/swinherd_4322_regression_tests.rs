@@ -14,7 +14,8 @@ use hogman_dag::{
     AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DagError,
     DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
+    InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, KeyRotationProof, LogOp,
+    MAX_IN_MEMORY_SNAPSHOTS,
     PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg, StrictV2Verifier, SubPenId,
     UnsignedLogEntry, WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload,
     acme_subpen_delegation_payload, acme_subpen_grant_payload, compute_bind_mac,
@@ -201,6 +202,8 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
     let kem_dev = HybridKemKeyPair::generate().unwrap();
     let dev_ek = kem_dev.public_key().unwrap();
 
+    let meta = InviteSubmissionMeta::new("bob", "Workstation", false).unwrap();
+
     // Zero genesis_hash rejected at creation.
     assert!(
         InviteSubmission::create(
@@ -212,6 +215,7 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
             &sk_dev,
             SigAlg::Ed25519,
             dev_ek.clone(),
+            &meta,
         )
         .is_err()
     );
@@ -225,6 +229,7 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         &sk_dev,
         SigAlg::Ed25519,
         dev_ek.clone(),
+        &meta,
     )
     .unwrap();
 
@@ -267,7 +272,7 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
             .is_err()
     );
 
-    // compute_bind_mac commits directly to both genesis_hash and pk_owner.
+    // compute_bind_mac commits directly to genesis_hash, pk_owner, and enc_meta.
     let mac_real = compute_bind_mac(
         &bind_key,
         &pen.group_id,
@@ -276,7 +281,9 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         &invite_id,
         &sk_dev.public_key(),
         &dev_ek,
-    );
+        &sub.enc_meta,
+    )
+    .unwrap();
     let mac_fake_gen = compute_bind_mac(
         &bind_key,
         &pen.group_id,
@@ -285,7 +292,9 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         &invite_id,
         &sk_dev.public_key(),
         &dev_ek,
-    );
+        &sub.enc_meta,
+    )
+    .unwrap();
     let mac_fake_owner = compute_bind_mac(
         &bind_key,
         &pen.group_id,
@@ -294,7 +303,9 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         &invite_id,
         &sk_dev.public_key(),
         &dev_ek,
-    );
+        &sub.enc_meta,
+    )
+    .unwrap();
     assert_ne!(mac_real, mac_fake_gen);
     assert_ne!(mac_real, mac_fake_owner);
 

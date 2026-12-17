@@ -70,12 +70,6 @@ pub const CHECKPOINT_BLOB_DOMAIN: &[u8] = b"hogman-v2-checkpoint-blob";
 /// Domain separator for out-of-log `RevocationAck` signed host receipts.
 pub const REVOCATION_ACK_DOMAIN: &[u8] = b"hogman-v2-revocation-ack";
 
-/// Domain separator for 2-step invite submission tokens.
-pub const INVITE_SUBMIT_DOMAIN: &[u8] = b"hogman-v2-invite-submit";
-
-/// Domain separator for 2-step invite binding keys.
-pub const INVITE_BIND_DOMAIN: &[u8] = b"hogman-v2-invite-bind";
-
 /// Domain separator for 2-step invitee Ed25519 Proof-of-Possession signatures.
 pub const INVITE_POP_DOMAIN: &[u8] = b"hogman-v2-invite-pop";
 
@@ -194,9 +188,19 @@ pub use crate::crypto::{
     validate_x25519_public_key, verify_device_pop, wrap_gmk,
 };
 pub use crate::invite::{
-    BindKey, InviteBindMac, InviteId, InviteSecret, InviteSubmission, SubmitToken, SubmitTokenHash,
-    compute_bind_mac, compute_submit_token_hash, derive_bind_key, derive_submit_token,
-    verify_submit_token,
+    BindKey, EncryptedInviteBundle, EncryptedSubmissionMeta, FetchToken, FetchTokenHash,
+    INVITE_BIND_KDF_CONTEXT, INVITE_BUNDLE_AAD_DOMAIN, INVITE_BUNDLE_MAX_BYTES,
+    INVITE_FETCH_HASH_KDF_CONTEXT, INVITE_FETCH_KDF_CONTEXT, INVITE_ID_KDF_CONTEXT,
+    INVITE_META_KDF_CONTEXT, INVITE_SUBMISSION_META_AAD_DOMAIN, INVITE_SUBMISSION_META_MAX_BYTES,
+    INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT, INVITE_TOKEN_PREFIX,
+    INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBindMac, InviteBundle, InviteId,
+    InviteSecret, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS,
+    MAX_MEMBER_HANDLE_LEN, SubmitToken, SubmitTokenHash, compute_bind_mac,
+    compute_submit_token_hash, decrypt_invite_bundle, decrypt_submission_meta, derive_bind_key,
+    derive_fetch_token, derive_invite_id, derive_invite_meta_key, derive_invite_verify_code,
+    derive_submit_token, encrypt_invite_bundle, encrypt_submission_meta, format_invite_token,
+    format_verify_code, hash_fetch_token, hash_submit_token, normalize_member_handle,
+    parse_invite_token, parse_verify_code, verify_fetch_token, verify_submit_token,
 };
 pub use crate::log::{
     AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, EmitCheckpointOp,

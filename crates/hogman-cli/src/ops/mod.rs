@@ -1,11 +1,14 @@
 //! Reusable Hogman V2 pen, membership, directory, sync, and `hostd` configuration
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `AdminUiServer`.
 
+mod approve;
 mod directory;
 mod hostd_config;
+mod invite;
 mod membership;
 mod subpen_grants;
 mod sync;
+mod sync_reconstruct;
 
 #[cfg(test)]
 mod tests;
@@ -30,18 +33,20 @@ pub use directory::{
     list_shares, publish_directory, remove_share,
 };
 pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
-pub use membership::{
-    ApproveInviteOutcome, CreateInviteOutcome, KickDeviceOutcome, PreparedApproveInvite,
-    approve_invite, commit_approve_invite, create_invite, format_device_fingerprint, kick_device,
-    prepare_approve_invite,
+pub use approve::{
+    ApproveInviteOutcome, PreparedApproveInvite, approve_invite, commit_approve_invite,
+    list_verified_pending_approvals, prepare_approve_invite, prepare_approve_invite_with_options,
 };
+pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
+pub use membership::{KickDeviceOutcome, format_device_fingerprint, kick_device};
 pub use subpen_grants::{
     CreateSubpenOutcome, GrantSubpenAdminOutcome, IssueCertGrantOutcome, create_subpen,
     grant_subpen_admin, issue_cert_grant,
 };
 pub use sync::{
-    SyncPenOutcome, decrypt_latest_directory, sync_authority_state_from_registry,
-    sync_owner_log_or_local, sync_pen_once,
+    FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
+    decrypt_latest_directory, fetch_pen_sync_network, prepare_pen_sync,
+    sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {

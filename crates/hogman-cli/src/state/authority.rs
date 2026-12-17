@@ -1,0 +1,595 @@
+//! Layer-0 authority log verification, monotonic intra-epoch prefix pinning (`R8-82-1`),
+//! cold-start spine + checkpoint reconstruction, disk log persistence, and rollback reactivation analysis.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey, EntryHash,
+    GroupId, LogOp, SignedLogEntry,
+};
+
+use crate::{CliError, Result};
+
+use super::fs_security::atomic_write_private;
+use super::storage::ClientStore;
+use super::types::{PenClientRecord, ReactivatedDevice};
+
+/// Computes the exact set of devices that were revoked after `rollback_to_seq` (via
+/// `RevokeDevice` or `Relink`) and will be **reactivated** by rolling back `state` to
+/// `rollback_to_seq` (`#4322` Low).
+///
+/// Devices revoked at or before `rollback_to_seq` remain revoked and are excluded.
+/// Devices that were both added AND revoked strictly after `rollback_to_seq` were never
+/// active at `rollback_to_seq` and are likewise excluded.
+pub fn find_reactivated_devices_on_rollback(
+    state: &AuthorityState,
+    rollback_to_seq: u64,
+    directory: Option<&DirectorySnapshot>,
+) -> Result<Vec<ReactivatedDevice>> {
+    if rollback_to_seq == 0 || rollback_to_seq > state.head_seq() {
+        return Err(CliError::Config(format!(
+            "rollback_to_seq {rollback_to_seq} out of range 1..={}",
+            state.head_seq()
+        )));
+    }
+    if rollback_to_seq < state.last_owner_rot_seq() || rollback_to_seq < state.last_rec_rot_seq() {
+        return Err(CliError::Config(format!(
+            "rollback_to_seq {rollback_to_seq} cannot cross prior owner/recovery rotation spine (owner={}, recovery={})",
+            state.last_owner_rot_seq(),
+            state.last_rec_rot_seq()
+        )));
+    }
+
+    let mut active_at_target: BTreeSet<Ed25519PublicKey> =
+        state.active_devices().keys().copied().collect();
+    let mut revoked_after: BTreeMap<Ed25519PublicKey, u64> = BTreeMap::new();
+
+    for seq in ((rollback_to_seq + 1)..=state.head_seq()).rev() {
+        let Some(entry) = state.entry(seq) else {
+            return Err(CliError::Config(format!(
+                "missing authority log entry at seq {seq}; cannot compute rollback reactivation list"
+            )));
+        };
+        match &entry.body.op {
+            LogOp::AddDevice(op) => {
+                active_at_target.remove(&op.device_pubkey);
+            }
+            LogOp::RevokeDevice(op) => {
+                active_at_target.insert(op.device_pubkey);
+                revoked_after.entry(op.device_pubkey).or_insert(seq);
+            }
+            LogOp::Relink(op) => {
+                active_at_target.remove(&op.new_device_pubkey);
+                active_at_target.insert(op.old_device_pubkey);
+                revoked_after.entry(op.old_device_pubkey).or_insert(seq);
+            }
+            _ => {}
+        }
+    }
+
+    let mut reactivated = Vec::new();
+    for pk in active_at_target {
+        if state.revoked_pubkeys().contains(&pk)
+            && let Some(&revoked_at_seq) = revoked_after.get(&pk)
+        {
+            let profile = directory.and_then(|d| d.members.get(&pk));
+            reactivated.push(ReactivatedDevice {
+                device_pubkey: pk,
+                revoked_at_seq,
+                handle: profile.map(|p| p.handle.clone()),
+                device_name: profile.map(|p| p.device_name.clone()),
+            });
+        }
+    }
+    reactivated.sort_by_key(|d| (d.revoked_at_seq, d.device_pubkey));
+    Ok(reactivated)
+}
+
+/// Formats a prominent operator warning banner listing every device reactivated by a
+/// `RotateOwner` rollback, reminding the operator to re-revoke any compromised devices.
+pub fn format_reactivated_devices_warning(
+    devices: &[ReactivatedDevice],
+    rollback_to_seq: u64,
+) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "WARNING: Rolling back to seq {rollback_to_seq} will REACTIVATE {} previously revoked device(s):\n",
+        devices.len()
+    );
+    for dev in devices {
+        let label = match (&dev.handle, &dev.device_name) {
+            (Some(h), Some(n)) => format!(" ({h} / {n})"),
+            (Some(h), None) => format!(" ({h})"),
+            (None, Some(n)) => format!(" ({n})"),
+            (None, None) => String::new(),
+        };
+        out.push_str(&format!(
+            "  - {}{} [was revoked at seq {}]\n",
+            dev.device_pubkey.to_hex(),
+            label,
+            dev.revoked_at_seq
+        ));
+    }
+    out.push_str(
+        "ACTION REQUIRED: Immediately run `hogman kick --pen <pen> --device <pubkey> --confirm` \
+         for any compromised or untrusted device listed above after recovery completes.",
+    );
+    Some(out)
+}
+
+impl PenClientRecord {
+    /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
+    /// strictly matches this record's `group_id`, pinned `(genesis_hash, genesis_pk_owner)`,
+    /// monotonic `min_owner_epoch` (`#4324 #2c, #3`), AND monotonic intra-epoch `(head_seq,
+    /// head_hash)` prefix pin (`R8-82-1`), rejecting fake-pen Genesis swaps, retired-owner
+    /// epoch downgrades, intra-epoch log truncation/rollback, and intra-epoch forks fail-closed.
+    pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
+        if state.group_id() != self.group_id {
+            return Err(CliError::Config(
+                "authority state group_id does not match pinned pen record".to_string(),
+            ));
+        }
+        let pinned_min_epoch = self.min_owner_epoch.max(1);
+        state.verify_genesis_and_epoch_pin(
+            &self.genesis_hash,
+            &self.genesis_pk_owner,
+            pinned_min_epoch,
+        )?;
+        // Monotonic intra-epoch prefix pin: within the same owner_epoch, the authority log
+        // MUST NEVER regress in head_seq or diverge at the pinned (head_seq, head_hash).
+        // A verified RotateOwner advances `state.owner_epoch() > pinned_min_epoch` and is
+        // legitimately permitted to roll back head_seq to rollback_to_seq.
+        if self.head_seq > 0 && state.owner_epoch() == pinned_min_epoch {
+            if state.head_seq() < self.head_seq {
+                return Err(CliError::Config(format!(
+                    "authority log rollback detected: incoming head_seq {} < pinned head_seq {} within owner_epoch {}",
+                    state.head_seq(),
+                    self.head_seq,
+                    pinned_min_epoch
+                )));
+            }
+            if let Some(entry) = state.entry(self.head_seq) {
+                let entry_hash = entry.entry_hash()?;
+                if entry_hash != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at seq {} within owner_epoch {}: incoming entry_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        entry_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else if let Some(entry_hash) = state.entry_hash(self.head_seq) {
+                if entry_hash != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at seq {} within owner_epoch {}: incoming entry_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        entry_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else if self.head_seq == state.head_seq() {
+                if state.head_hash() != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at head seq {} within owner_epoch {}: incoming head_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        state.head_hash().to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            } else {
+                // Entry at `self.head_seq` was pruned by compaction: require a verified newer
+                // checkpoint strictly past `self.head_seq` AND `state.head_seq() > self.head_seq`.
+                let Some(cp) = state.checkpoint() else {
+                    return Err(CliError::Config(format!(
+                        "authority log missing pinned entry at seq {} without a verified checkpoint (head_seq={}, owner_epoch={})",
+                        self.head_seq,
+                        state.head_seq(),
+                        pinned_min_epoch
+                    )));
+                };
+                if cp.blob.seq <= self.head_seq || state.head_seq() <= self.head_seq {
+                    return Err(CliError::Config(format!(
+                        "authority log missing pinned entry at seq {} without a newer verified checkpoint (checkpoint_seq={}, head_seq={}, owner_epoch={})",
+                        self.head_seq,
+                        cp.blob.seq,
+                        state.head_seq(),
+                        pinned_min_epoch
+                    )));
+                }
+                if cp.blob.seq == self.head_seq.saturating_add(1)
+                    && cp.blob.prev_hash != self.head_hash
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected before checkpoint at seq {} within owner_epoch {}: checkpoint prev_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        cp.blob.prev_hash.to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_client_log_min_owner_epoch() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedClientAuthorityLog {
+    entries_cbor_hex: Vec<String>,
+    #[serde(default)]
+    checkpoints_cbor_hex: BTreeMap<u64, String>,
+    #[serde(default)]
+    pinned_genesis_hash: Option<EntryHash>,
+    #[serde(default)]
+    pinned_pk_owner: Option<Ed25519PublicKey>,
+    #[serde(default = "default_client_log_min_owner_epoch")]
+    min_owner_epoch: u64,
+}
+
+impl ClientStore {
+    /// Monotonically advances a pinned pen record's `min_owner_epoch` and intra-epoch
+    /// `(head_seq, head_hash)` prefix pin whenever verified authority state progresses
+    /// (or transitions to a higher verified `owner_epoch` via `RotateOwner`).
+    fn record_verified_state_progress(&mut self, state: &AuthorityState) -> Result<()> {
+        let mut dirty = false;
+        if let Some(rec) = self.pens.get_mut(&state.group_id()) {
+            let observed_epoch = state.owner_epoch();
+            let observed_seq = state.head_seq();
+            let observed_hash = state.head_hash();
+            if observed_epoch > rec.min_owner_epoch {
+                rec.min_owner_epoch = observed_epoch;
+                rec.owner_epoch = observed_epoch;
+                rec.pk_owner = state.pk_owner();
+                rec.recovery_epoch = state.recovery_epoch();
+                rec.pk_recovery = state.pk_recovery();
+                rec.gmk_epoch = state.gmk_epoch();
+                rec.head_seq = observed_seq;
+                rec.head_hash = observed_hash;
+                dirty = true;
+            } else if observed_epoch == rec.min_owner_epoch {
+                if observed_epoch > rec.owner_epoch {
+                    rec.owner_epoch = observed_epoch;
+                    rec.pk_owner = state.pk_owner();
+                    dirty = true;
+                }
+                if observed_seq > rec.head_seq
+                    || (observed_seq == rec.head_seq
+                        && observed_seq > 0
+                        && rec.head_hash == EntryHash::ZERO)
+                {
+                    rec.head_seq = observed_seq;
+                    rec.head_hash = observed_hash;
+                    rec.recovery_epoch = state.recovery_epoch();
+                    rec.pk_recovery = state.pk_recovery();
+                    rec.gmk_epoch = state.gmk_epoch();
+                    dirty = true;
+                }
+            }
+            if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
+                rec.pk_recovery = state.pk_recovery();
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Reconstructs and verifies a pen's [`AuthorityState`] from a cold-start spine +
+    /// checkpoint returned by `hogman-registry`, enforcing
+    /// `AuthorityState::from_spine_and_checkpoint_with_pin` against the locally pinned
+    /// `(genesis_hash, genesis_pk_owner, min_owner_epoch)` BEFORE accepting any entries
+    /// (`#4322 #1`, `#4324 #3`), and monotonically bumping `min_owner_epoch` on higher epochs.
+    pub fn verify_and_load_cold_start_spine(
+        &mut self,
+        group_id: &GroupId,
+        genesis: &SignedLogEntry,
+        spine_entries: &[SignedLogEntry],
+        latest_checkpoint_entry: &SignedLogEntry,
+        latest_checkpoint_blob: &CheckpointBlob,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+    ) -> Result<AuthorityState> {
+        let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config("pen not found in client store".to_string()));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
+        };
+        let mut full_spine = Vec::with_capacity(1 + spine_entries.len());
+        full_spine.push(genesis.clone());
+        full_spine.extend_from_slice(spine_entries);
+
+        let state = AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(latest_checkpoint_entry),
+            Some(latest_checkpoint_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            min_owner_epoch,
+            tail_entries,
+        )?;
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
+        Ok(state)
+    }
+
+    /// Replays a contiguous list of synced Layer-0 entries from `hogman-registry`, enforcing
+    /// `verify_genesis_and_epoch_pin` against the pinned `(genesis_hash, genesis_pk_owner,
+    /// min_owner_epoch)` BEFORE accepting any entries (`#4322 #1`, `#4324 #3`) and
+    /// monotonically bumping `min_owner_epoch` on higher epochs.
+    pub fn verify_and_sync_entries(
+        &mut self,
+        group_id: &GroupId,
+        entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+    ) -> Result<AuthorityState> {
+        let (genesis_hash, genesis_pk_owner) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config("pen not found in client store".to_string()));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner)
+        };
+        let mut iter = entries.into_iter();
+        let Some((genesis, _)) = iter.next() else {
+            return Err(CliError::Config(
+                "synced entries list is empty (missing Genesis)".to_string(),
+            ));
+        };
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        if state.group_id() != *group_id {
+            return Err(CliError::Config(
+                "synced Genesis group_id does not match pinned pen record".to_string(),
+            ));
+        }
+        state.verify_genesis_and_epoch_pin(&genesis_hash, &genesis_pk_owner, 1)?;
+        for (entry, blob) in iter {
+            state.apply_entry(entry, blob)?;
+        }
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
+        Ok(state)
+    }
+
+    /// Atomically persists a verified pen's Layer-0 authority log to `logs/<group_id>.json`
+    /// with `0600` permissions on Unix.
+    ///
+    /// ALWAYS requires a matching pinned [`PenClientRecord`] (fails closed if unpinned),
+    /// enforces `verify_genesis_and_epoch_pin`, and monotonically bumps `min_owner_epoch`
+    /// when a higher verified `owner_epoch` is observed (`#4324 #2c, #3`).
+    pub fn save_pen_authority_log(&mut self, state: &AuthorityState) -> Result<()> {
+        let Some(rec) = self.pens.get(&state.group_id()) else {
+            return Err(CliError::Config(
+                "cannot save authority log for unpinned pen; init or join pen first".to_string(),
+            ));
+        };
+        rec.verify_authority_state(state)?;
+        let mut entries_cbor_hex = Vec::new();
+        let mut checkpoints_cbor_hex = BTreeMap::new();
+        let latest_cp = state.checkpoint();
+        for seq in 1..=state.head_seq() {
+            let Some(entry) = state.entry(seq) else {
+                continue;
+            };
+            entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
+            if matches!(entry.body.op, LogOp::EmitCheckpoint(_))
+                && let Some(cp) = latest_cp.filter(|c| c.blob.seq == seq)
+            {
+                checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
+            }
+        }
+        let effective_min_owner_epoch = rec.min_owner_epoch.max(state.owner_epoch()).max(1);
+        let payload = PersistedClientAuthorityLog {
+            entries_cbor_hex,
+            checkpoints_cbor_hex,
+            pinned_genesis_hash: Some(state.genesis_hash()),
+            pinned_pk_owner: Some(state.genesis_pk_owner()),
+            min_owner_epoch: effective_min_owner_epoch,
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
+        atomic_write_private(&self.authority_log_path(&state.group_id()), &bytes)?;
+        self.record_verified_state_progress(state)?;
+        Ok(())
+    }
+
+    /// Loads and cryptographically verifies a persisted pen authority log from disk.
+    ///
+    /// ALWAYS requires a matching pinned [`PenClientRecord`] (fails closed if unpinned),
+    /// enforces `verify_genesis_and_epoch_pin` / `from_spine_and_checkpoint_with_pin`, and
+    /// monotonically bumps `min_owner_epoch` when a higher verified `owner_epoch` is observed
+    /// (`#4324 #2c, #3`).
+    pub fn load_pen_authority_log(&mut self, group_id: &GroupId) -> Result<Option<AuthorityState>> {
+        let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config(
+                    "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+                ));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
+        };
+        let path = self.authority_log_path(group_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let state = load_authority_state_from_file_with_pin(
+            &path,
+            &genesis_hash,
+            &genesis_pk_owner,
+            min_owner_epoch,
+        )?;
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
+        Ok(Some(state))
+    }
+
+    fn authority_log_path(&self, group_id: &GroupId) -> PathBuf {
+        self.root_dir
+            .join("logs")
+            .join(format!("{}.json", group_id.to_hex()))
+    }
+}
+
+/// Loads and cryptographically verifies a persisted JSON Layer-0 authority log file
+/// (either contiguous from Genesis or compacted spine + checkpoint + tail), enforcing
+/// mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin
+/// verification fail-closed (`#4324 #2c, #3`).
+pub fn load_authority_state_from_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<AuthorityState> {
+    if min_owner_epoch < 1 {
+        return Err(CliError::Config(
+            "min_owner_epoch must be >= 1".to_string(),
+        ));
+    }
+    if *expected_genesis_hash == EntryHash::ZERO {
+        return Err(CliError::Config(
+            "expected_genesis_hash pin must be non-zero".to_string(),
+        ));
+    }
+    expected_genesis_pk_owner.validate()?;
+
+    let raw = std::fs::read_to_string(path)?;
+    let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw)
+        .map_err(|err| CliError::Config(format!("invalid authority log {}: {err}", path.display())))?;
+    if let Some(file_gh) = persisted.pinned_genesis_hash
+        && file_gh != *expected_genesis_hash
+    {
+        return Err(CliError::Config(format!(
+            "authority log {} pinned_genesis_hash mismatch",
+            path.display()
+        )));
+    }
+    if let Some(file_pk) = persisted.pinned_pk_owner
+        && file_pk != *expected_genesis_pk_owner
+    {
+        return Err(CliError::Config(format!(
+            "authority log {} pinned_pk_owner mismatch",
+            path.display()
+        )));
+    }
+    let effective_min_owner_epoch = min_owner_epoch.max(persisted.min_owner_epoch.max(1));
+    if persisted.entries_cbor_hex.is_empty() {
+        return Err(CliError::Config(format!(
+            "authority log {} is empty",
+            path.display()
+        )));
+    }
+    let mut entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
+    for h in &persisted.entries_cbor_hex {
+        let raw = hex::decode(h)
+            .map_err(|err| CliError::Config(format!("invalid entry hex: {err}")))?;
+        entries.push(SignedLogEntry::from_canonical_cbor(&raw)?);
+    }
+    let mut checkpoints = BTreeMap::new();
+    for (&seq, h) in &persisted.checkpoints_cbor_hex {
+        let raw = hex::decode(h)
+            .map_err(|err| CliError::Config(format!("invalid checkpoint hex at seq {seq}: {err}")))?;
+        checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&raw)?);
+    }
+    let contiguous = entries
+        .iter()
+        .enumerate()
+        .all(|(i, e)| e.body.seq == (i as u64) + 1);
+    let reconstruct_from_checkpoint = || -> Result<AuthorityState> {
+        let cp_idx = entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rfind(|(_, e)| {
+                matches!(e.body.op, LogOp::EmitCheckpoint(_))
+                    && checkpoints.contains_key(&e.body.seq)
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| {
+                CliError::Config("compacted authority log missing checkpoint entry/blob".to_string())
+            })?;
+        let mut spine = Vec::with_capacity(cp_idx);
+        spine.push(entries[0].clone());
+        spine.extend(
+            entries[1..cp_idx]
+                .iter()
+                .filter(|e| e.body.op.is_spine_op())
+                .cloned(),
+        );
+        let cp_entry = &entries[cp_idx];
+        let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
+            CliError::Config("missing checkpoint blob for compacted log".to_string())
+        })?;
+        let tail: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = entries[cp_idx + 1..]
+            .iter()
+            .cloned()
+            .map(|e| {
+                let b = checkpoints.get(&e.body.seq).cloned();
+                (e, b)
+            })
+            .collect();
+        Ok(AuthorityState::from_spine_and_checkpoint_with_pin(
+            &spine,
+            Some(cp_entry),
+            Some(cp_blob),
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
+            &tail,
+        )?)
+    };
+    if contiguous {
+        let replay_contiguous = || -> Result<AuthorityState> {
+            let mut iter = entries.iter().cloned();
+            let genesis = iter.next().expect("checked non-empty");
+            let mut state = AuthorityState::from_genesis(genesis)?;
+            state.verify_genesis_and_epoch_pin(
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                1,
+            )?;
+            for entry in iter {
+                let blob = checkpoints.get(&entry.body.seq).cloned();
+                state.apply_entry(entry, blob)?;
+            }
+            state.verify_genesis_and_epoch_pin(
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                effective_min_owner_epoch,
+            )?;
+            Ok(state)
+        };
+        match replay_contiguous() {
+            Ok(state) => Ok(state),
+            Err(CliError::Dag(hogman_dag::DagError::RollbackRejected(_)))
+                if !checkpoints.is_empty() =>
+            {
+                // Active chain after a RotateOwner rollback past a GMK-rotating op may jump
+                // over rolled-back gmk_epochs; reconstruct cleanly via verified spine + checkpoint.
+                reconstruct_from_checkpoint()
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        reconstruct_from_checkpoint()
+    }
+}

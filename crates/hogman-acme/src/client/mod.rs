@@ -1,0 +1,429 @@
+//! Pure-Rust ACME DNS-01 engine (`CertManager`) on `instant-acme 0.8.6` +
+//! `rcgen 0.14.12` (`aws-lc-rs`) + `rustls 0.23`.
+//!
+//! Architectural guarantees:
+//! - **1 LE + 1 lazy GTS account per `hostd`/pen** (never per share; GTS account
+//!   is registered lazily via `ns1` `POST /v1/eab` ONLY when LE triggers failover,
+//!   passing the returned `mailto:` contact, and then reused for all subsequent shares).
+//! - **Strict failover policy:** Fail over LE -> GTS **strictly** on HTTP `429`
+//!   (excluding duplicate-certificate and failed-authorization limits), `5xx`, or
+//!   CA transport/outage errors — **NEVER** on DNS errors, RFC 5890/5891 R-LDH,
+//!   malformed/rejected identifier, or client auth failures.
+//! - **Directory-checked ARI (`renewalInfo` / RFC 9773):** Always verifies the CA
+//!   directory advertises `renewalInfo` before querying ARI or passing `replaces`;
+//!   passes `replaces` ONLY when `(CA, account)` matches prior cert metadata, with
+//!   an automatic **1-shot retry without `replaces`** on HTTP `400` / `403` / `409`.
+//! - **Single-SAN enforcement:** Verifies both the outgoing CSR and the CA-issued
+//!   leaf certificate carry strictly the single validated V2 FQDN (zero wildcards,
+//!   zero multi-SAN certs).
+//! - **Immediate TXT cleanup:** Deletes `_acme-challenge.<fqdn>` immediately in a
+//!   finally + drop-safe cleanup path on both success and failure.
+
+mod errors;
+mod issuance;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use instant_acme::Account;
+use reqwest::Certificate;
+use rustls::sign::CertifiedKey;
+use tokio::sync::Mutex;
+use tracing::debug;
+use url::Url;
+
+use crate::ari::{
+    AcmeDirectoryInfo, AriRenewalInfo, DEFAULT_ARI_RETRY_AFTER_SECS, clamp_ari_retry_after,
+    fallback_renewal_time_unix, fetch_renewal_info, select_renewal_time_unix,
+};
+use crate::fqdn::{ShareFqdn, validate_pen_apex};
+use crate::ns1::{ClockFn, Dns01Client, system_unix_secs, validate_contact_mailto};
+use crate::storage::{AcmeStorage, StoragePersistenceStatus, StoredCertificate};
+use crate::x509::{parse_pem_cert_chain, parse_pem_private_key};
+use crate::{AcmeError, Result};
+
+pub use errors::{classify_acme_problem, should_failover_to_fallback};
+pub use types::{AcmeConfig, DEFAULT_GTS_DIRECTORY_URL, IssuedCertificate, RenewalDecision};
+
+#[derive(Default)]
+struct CachedAccounts {
+    le: Option<Account>,
+    gts: Option<Account>,
+}
+
+/// Pure-Rust ACME DNS-01 certificate lifecycle manager for a Hogman V2 `hostd`/pen.
+pub struct CertManager {
+    config: AcmeConfig,
+    storage: AcmeStorage,
+    dns_client: Arc<dyn Dns01Client>,
+    http: reqwest::Client,
+    clock: ClockFn,
+    accounts: Mutex<CachedAccounts>,
+    directories: Mutex<HashMap<String, AcmeDirectoryInfo>>,
+}
+
+impl fmt::Debug for CertManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertManager")
+            .field("config", &self.config)
+            .field("storage", &self.storage)
+            .finish()
+    }
+}
+
+impl CertManager {
+    /// Constructs a `CertManager`, validating CA URLs & `pen_apex` and initializing
+    /// atomic storage (logging a warning if storage is on `tmpfs`/ephemeral media).
+    pub fn new(config: AcmeConfig, dns_client: Arc<dyn Dns01Client>) -> Result<Self> {
+        validate_pen_apex(&config.pen_apex)
+            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        validate_ca_url(
+            "primary_ca_url",
+            &config.primary_ca_url,
+            config.allow_insecure_http,
+        )?;
+        if let Some(fallback) = &config.fallback_ca_url {
+            validate_ca_url("fallback_ca_url", fallback, config.allow_insecure_http)?;
+        }
+        if let Some(contact) = &config.primary_contact_mailto {
+            validate_contact_mailto(contact)?;
+        }
+
+        let clock = config
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(system_unix_secs));
+
+        let storage = AcmeStorage::open_with_options(
+            &config.storage_dir,
+            config.lock_mode,
+            config.stale_lock_timeout,
+            Arc::clone(&clock),
+            None,
+        )?;
+
+        let http = build_ca_http_client(
+            config.custom_root_pem_path.as_deref(),
+            config.allow_insecure_http,
+        )?;
+
+        Ok(Self {
+            config,
+            storage,
+            dns_client,
+            http,
+            clock,
+            accounts: Mutex::new(CachedAccounts::default()),
+            directories: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Returns a reference to the underlying atomic storage.
+    pub fn storage(&self) -> &AcmeStorage {
+        &self.storage
+    }
+
+    /// Returns the ephemeral filesystem persistence check status.
+    pub fn storage_persistence_status(&self) -> &StoragePersistenceStatus {
+        self.storage.persistence_status()
+    }
+
+    /// Ensures a valid single-SAN certificate exists for `fqdn`, returning a cached
+    /// certificate if still fresh or issuing/renewing via DNS-01 (with LE -> lazy GTS
+    /// failover strictly on 429/5xx/outage and directory-checked ARI `replaces`).
+    pub async fn ensure_certificate(&self, fqdn: &str) -> Result<IssuedCertificate> {
+        let parsed_fqdn = ShareFqdn::parse(fqdn, &self.config.pen_apex)
+            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let canonical = parsed_fqdn.as_str();
+
+        let _fqdn_lock = self.storage.try_lock(canonical)?;
+        let now = (self.clock)();
+
+        let prior = self.storage.load_cert(canonical)?;
+        if let Some(existing) = prior.as_ref() {
+            match self.evaluate_renewal_locked(existing, now).await {
+                RenewalDecision::UpToDate { .. } => {
+                    return Ok(IssuedCertificate {
+                        fqdn: canonical.to_owned(),
+                        cert_pem: existing.cert_pem.clone(),
+                        key_pem: existing.key_pem.clone(),
+                        metadata: existing.meta.clone(),
+                    });
+                }
+                RenewalDecision::RenewNow { reason } => {
+                    debug!(fqdn = %canonical, reason = %reason, "certificate due for renewal");
+                }
+            }
+        }
+
+        // Enforce persisted exponential retry backoff across restarts.
+        let retry_state = self.storage.load_retry_state().unwrap_or_default();
+        if let Some(entry) = retry_state.entries.get(canonical)
+            && now < entry.next_attempt_unix
+        {
+            return Err(AcmeError::BackoffActive {
+                fqdn: canonical.to_owned(),
+                retry_after_unix: entry.next_attempt_unix,
+            });
+        }
+
+        let prior_meta = prior.as_ref().map(|c| &c.meta);
+        match self.issue_with_failover(&parsed_fqdn, prior_meta).await {
+            Ok(issued) => {
+                self.storage.save_cert(&StoredCertificate {
+                    cert_pem: issued.cert_pem.clone(),
+                    key_pem: issued.key_pem.clone(),
+                    meta: issued.metadata.clone(),
+                })?;
+                self.storage.clear_retry(canonical)?;
+                Ok(issued)
+            }
+            Err(err) => {
+                let _ = self.storage.record_failure(canonical, &err.to_string(), None);
+                Err(err)
+            }
+        }
+    }
+
+    /// Forces immediate issuance or renewal for `fqdn` (ignoring cached freshness and
+    /// retry backoff — useful for explicit renewal triggers and tests).
+    pub async fn renew_now(&self, fqdn: &str) -> Result<IssuedCertificate> {
+        let parsed_fqdn = ShareFqdn::parse(fqdn, &self.config.pen_apex)
+            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let canonical = parsed_fqdn.as_str();
+
+        let _fqdn_lock = self.storage.try_lock(canonical)?;
+        let prior = self.storage.load_cert(canonical)?;
+        let prior_meta = prior.as_ref().map(|c| &c.meta);
+
+        match self.issue_with_failover(&parsed_fqdn, prior_meta).await {
+            Ok(issued) => {
+                self.storage.save_cert(&StoredCertificate {
+                    cert_pem: issued.cert_pem.clone(),
+                    key_pem: issued.key_pem.clone(),
+                    meta: issued.metadata.clone(),
+                })?;
+                self.storage.clear_retry(canonical)?;
+                Ok(issued)
+            }
+            Err(err) => {
+                let _ = self.storage.record_failure(canonical, &err.to_string(), None);
+                Err(err)
+            }
+        }
+    }
+
+    /// Checks RFC 9773 ARI (when advertised by the issuing CA's directory) for a stored
+    /// certificate, updating `meta.json` with the suggested window and jittered renewal time.
+    pub async fn check_ari_renewal(&self, fqdn: &str) -> Result<RenewalDecision> {
+        let parsed = ShareFqdn::parse(fqdn, &self.config.pen_apex)
+            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let _fqdn_lock = self.storage.try_lock(parsed.as_str())?;
+        let Some(existing) = self.storage.load_cert(parsed.as_str())? else {
+            return Ok(RenewalDecision::RenewNow {
+                reason: "no certificate stored".into(),
+            });
+        };
+        let now = (self.clock)();
+        Ok(self.evaluate_renewal_locked(&existing, now).await)
+    }
+
+    /// Loads a cached certificate for `fqdn` and builds a `rustls::sign::CertifiedKey`
+    /// ready for `hogman-hostd` SNI serving.
+    pub fn load_certified_key(&self, fqdn: &str) -> Result<Option<Arc<CertifiedKey>>> {
+        let parsed = ShareFqdn::parse(fqdn, &self.config.pen_apex)
+            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let Some(stored) = self.storage.load_cert(parsed.as_str())? else {
+            return Ok(None);
+        };
+        let ck = build_certified_key(&stored.cert_pem, &stored.key_pem)?;
+        Ok(Some(ck))
+    }
+
+    /// Removes certificates, keys, metadata, and retry entries for deleted shares not
+    /// in `active_fqdns`.
+    pub fn gc_deleted_shares(&self, active_fqdns: &HashSet<String>) -> Result<Vec<String>> {
+        self.storage.gc_deleted_shares(active_fqdns)
+    }
+
+    async fn evaluate_renewal_locked(
+        &self,
+        existing: &StoredCertificate,
+        now_unix: i64,
+    ) -> RenewalDecision {
+        // Hard expiry check first.
+        if now_unix >= existing.meta.not_after_unix {
+            return RenewalDecision::RenewNow {
+                reason: "certificate expired".into(),
+            };
+        }
+
+        // Check stored ARI selected renewal timestamp if already fetched.
+        if let Some(selected) = existing.meta.ari_selected_renew_unix
+            && now_unix >= selected
+        {
+            return RenewalDecision::RenewNow {
+                reason: "ARI suggested renewal time reached".into(),
+            };
+        }
+
+        // Query ARI if the issuing CA advertises `renewalInfo` and the next check time arrived.
+        let ari_check_due = existing
+            .meta
+            .ari_next_check_unix
+            .is_none_or(|next_check| now_unix >= next_check);
+
+        if ari_check_due
+            && let Some(cert_id) = existing.meta.ari_cert_id.as_deref()
+            && let Ok(dir) = self.get_directory_info(&existing.meta.ca_directory_url).await
+            && let Some(renewal_info_url) = dir.renewal_info_url()
+        {
+            if let Err(err) = validate_ca_url(
+                "renewal_info_url",
+                renewal_info_url,
+                self.config.allow_insecure_http,
+            ) {
+                debug!(
+                    fqdn = %existing.meta.fqdn,
+                    error = %err,
+                    "ARI renewalInfo URL rejected; falling back to certificate lifetime schedule"
+                );
+            } else {
+                match fetch_renewal_info(&self.http, renewal_info_url, cert_id, now_unix).await {
+                    Ok(ari) => {
+                        return self.apply_ari_info(existing, &ari, now_unix);
+                    }
+                    Err(err) => {
+                        debug!(
+                            fqdn = %existing.meta.fqdn,
+                            error = %err,
+                            "ARI fetch failed; falling back to certificate lifetime schedule"
+                        );
+                    }
+                }
+            }
+        }
+
+        // If we already have a future ARI-selected renewal time, honor it.
+        if let Some(selected) = existing.meta.ari_selected_renew_unix {
+            return RenewalDecision::UpToDate {
+                renew_at_unix: selected,
+                next_check_unix: existing.meta.ari_next_check_unix,
+            };
+        }
+
+        // Fallback: standard 2/3-lifetime renewal window.
+        let fallback_renew =
+            fallback_renewal_time_unix(existing.meta.not_before_unix, existing.meta.not_after_unix);
+        if now_unix >= fallback_renew {
+            RenewalDecision::RenewNow {
+                reason: "certificate entered 2/3 lifetime renewal window".into(),
+            }
+        } else {
+            RenewalDecision::UpToDate {
+                renew_at_unix: fallback_renew,
+                next_check_unix: existing.meta.ari_next_check_unix,
+            }
+        }
+    }
+
+    fn apply_ari_info(
+        &self,
+        existing: &StoredCertificate,
+        ari: &AriRenewalInfo,
+        now_unix: i64,
+    ) -> RenewalDecision {
+        let selected = select_renewal_time_unix(&ari.suggested_window, now_unix)
+            .unwrap_or(ari.suggested_window.start_unix);
+        let clamped_retry = clamp_ari_retry_after(ari.retry_after);
+        let next_check = now_unix.saturating_add(
+            i64::try_from(clamped_retry.as_secs()).unwrap_or(DEFAULT_ARI_RETRY_AFTER_SECS as i64),
+        );
+
+        let mut updated_meta = existing.meta.clone();
+        updated_meta.ari_window_start_unix = Some(ari.suggested_window.start_unix);
+        updated_meta.ari_window_end_unix = Some(ari.suggested_window.end_unix);
+        updated_meta.ari_selected_renew_unix = Some(selected);
+        updated_meta.ari_next_check_unix = Some(next_check);
+        updated_meta.ari_explanation_url = ari.explanation_url.clone();
+        let _ = self.storage.save_cert_metadata(&updated_meta);
+
+        if now_unix >= selected {
+            RenewalDecision::RenewNow {
+                reason: "ARI suggested immediate renewal".into(),
+            }
+        } else {
+            RenewalDecision::UpToDate {
+                renew_at_unix: selected,
+                next_check_unix: Some(next_check),
+            }
+        }
+    }
+}
+
+fn validate_ca_url(label: &str, raw: &str, allow_insecure_http: bool) -> Result<()> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|e| AcmeError::Protocol(format!("invalid {label} {raw:?}: {e}")))?;
+    let scheme_ok =
+        parsed.scheme() == "https" || (allow_insecure_http && parsed.scheme() == "http");
+    if !scheme_ok
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        let expected = if allow_insecure_http {
+            "an https:// (or http:// with allow_insecure_http) URL"
+        } else {
+            "an https:// URL"
+        };
+        return Err(AcmeError::Protocol(format!(
+            "{label} {raw:?} must be {expected} without embedded credentials"
+        )));
+    }
+    Ok(())
+}
+
+fn build_ca_http_client(
+    custom_root_pem_path: Option<&std::path::Path>,
+    allow_insecure_http: bool,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(!allow_insecure_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+
+    if let Some(pem_path) = custom_root_pem_path {
+        let pem_bytes = std::fs::read(pem_path)?;
+        let certs = Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
+            AcmeError::Protocol(format!(
+                "failed to parse custom ACME root CA {}: {e}",
+                pem_path.display()
+            ))
+        })?;
+        builder = builder.tls_certs_only(certs);
+    }
+
+    builder
+        .build()
+        .map_err(|e| AcmeError::Protocol(format!("failed to build ACME HTTP client: {e}")))
+}
+
+/// Builds and verifies a `rustls::sign::CertifiedKey` (`aws-lc-rs`) from PEM cert chain & key.
+pub fn build_certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>> {
+    let chain = parse_pem_cert_chain(cert_pem)?;
+    let key_der = parse_pem_private_key(key_pem)?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
+        .map_err(|e| AcmeError::Protocol(format!("unsupported certificate private key: {e}")))?;
+    let ck = CertifiedKey::new(chain, signing_key);
+    ck.keys_match()
+        .map_err(|e| AcmeError::Protocol(format!("leaf cert and private key do not match: {e}")))?;
+    Ok(Arc::new(ck))
+}

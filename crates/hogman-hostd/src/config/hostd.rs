@@ -1,0 +1,386 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use hogman_acme::validate_pen_apex;
+use hogman_dag::{Ed25519PublicKey, EntryHash, GroupId};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+use url::Url;
+
+use super::secret_io::{
+    CONFIG_TMP_NONCE, MAX_HOSTD_CONFIG_FILE_BYTES, MAX_HOSTD_KEY_FILE_BYTES,
+    read_private_secret_file, validate_control_plane_url,
+};
+use super::share::{ShareConfig, UpstreamTarget};
+use crate::sidecar::CaBundleConfig;
+use crate::ssrf::UpstreamPolicy;
+use crate::{HostdError, Result};
+
+/// Default per-peer concurrent HTTP/WebSocket stream ceiling.
+pub const DEFAULT_MAX_STREAMS_PER_PEER: usize = 64;
+
+/// Default per-share concurrent request ceiling.
+pub const DEFAULT_MAX_REQUESTS_PER_SHARE: usize = 32;
+
+/// Default TLS handshake timeout on `ALPN_WEB` streams (`5 s`).
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default HTTP header read timeout on `ALPN_WEB` streams (`10 s`).
+pub const DEFAULT_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Configuration for local-first Layer-0 revocation watch stream from `hogman-registry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryWatchConfig {
+    /// Base HTTPS URL of `hogman-registry` (e.g. `https://registry.example`).
+    pub registry_url: Url,
+    /// Initial reconnect backoff when the registry is unreachable (zero cloud kill-switch:
+    /// hostd keeps serving locally during outages and reconnects when the registry returns).
+    #[serde(default = "default_watch_backoff_ms")]
+    pub initial_backoff_ms: u64,
+    /// Maximum reconnect backoff in milliseconds.
+    #[serde(default = "default_watch_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    /// Explicitly allow plaintext `http://` `registry_url` (strictly for local loopback tests).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl RegistryWatchConfig {
+    /// Validates `registry_url` scheme (`https://` by default unless `allow_insecure_http`).
+    pub fn validate(&self, parent_allow_insecure_http: bool) -> Result<()> {
+        validate_control_plane_url(
+            "registry_watch.registry_url",
+            &self.registry_url,
+            self.allow_insecure_http || parent_allow_insecure_http,
+        )
+    }
+}
+
+const fn default_watch_backoff_ms() -> u64 {
+    1_000
+}
+
+const fn default_watch_max_backoff_ms() -> u64 {
+    30_000
+}
+
+/// Top-level local configuration for one `hogman-hostd` pen instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostdConfig {
+    /// Opaque 32-byte pen `GroupID`.
+    pub group_id: GroupId,
+    /// Dedicated V2 pen apex domain (e.g. `pens.example`).
+    pub pen_apex: String,
+    /// 32-byte per-pen HKDF transport & host signing key (hex-encoded in local config file;
+    /// NEVER logged or printed in `Debug`). Omit when using `host_secret_key_file`.
+    #[serde(default)]
+    pub host_secret_key_hex: String,
+    /// Optional path to a `0400`/`0600` owner-only file containing the 64-hex-char host
+    /// secret key (e.g. Docker secret `/run/secrets/hostd_key` in sealed sidecar mode).
+    #[serde(default)]
+    pub host_secret_key_file: Option<PathBuf>,
+    /// Mandatory pinned Genesis entry hash verified fail-closed on startup and sync (`#4324 #2b`).
+    #[serde(default)]
+    pub pinned_genesis_hash: Option<EntryHash>,
+    /// Mandatory pinned Genesis `pk_owner` verified alongside `pinned_genesis_hash` (`#4324 #2b`).
+    #[serde(default)]
+    pub pinned_pk_owner: Option<Ed25519PublicKey>,
+    /// Monotonic minimum `owner_epoch` floor enforced on startup and sync (`>= 1`, default `1`, `#4324 #3`).
+    #[serde(default = "default_min_owner_epoch")]
+    pub min_owner_epoch: u64,
+    /// Authoritative list of allowed relay URLs for `hogman-net`.
+    #[serde(default)]
+    pub allowed_relay_urls: Vec<Url>,
+    /// Permit zero relays (direct-only local LAN or loopback test mode).
+    #[serde(default)]
+    pub allow_relay_disabled: bool,
+    /// Explicitly permit plaintext `http://` control-plane URLs (registry/relay) for local tests.
+    /// Defaults to `false` (`https://` required).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Optional explicit IP socket bind addresses for the pen `iroh::Endpoint`.
+    #[serde(default)]
+    pub bind_addrs: Vec<SocketAddr>,
+    /// Optional path to persisted canonical CBOR Layer-0 genesis + log entries.
+    #[serde(default)]
+    pub authority_log_path: Option<PathBuf>,
+    /// Optional directory for ACME single-SAN certificate storage.
+    #[serde(default)]
+    pub acme_storage_dir: Option<PathBuf>,
+    /// Optional `hogman-registry` watch stream configuration.
+    #[serde(default)]
+    pub registry_watch: Option<RegistryWatchConfig>,
+    /// CA bundle resolution and freshness configuration.
+    #[serde(default)]
+    pub ca_bundle: CaBundleConfig,
+    /// Whether `hostd` is running inside a sealed `FROM scratch` sidecar container
+    /// (enforces UnixSocket-only share targets).
+    #[serde(default)]
+    pub sealed_sidecar: bool,
+    /// Local-only SSRF / upstream egress policy.
+    #[serde(default)]
+    pub upstream_policy: UpstreamPolicy,
+    /// Strictly local share configurations (HTTP/HTTPS/Unix/StaticFolder/Game).
+    #[serde(default)]
+    pub shares: Vec<ShareConfig>,
+    /// Maximum concurrent `ALPN_WEB` streams per remote peer.
+    #[serde(default = "default_max_streams_per_peer")]
+    pub max_streams_per_peer: usize,
+    /// Maximum concurrent requests per share.
+    #[serde(default = "default_max_requests_per_share")]
+    pub max_requests_per_share: usize,
+    /// TLS handshake timeout in milliseconds (default 5000 ms).
+    #[serde(default = "default_tls_timeout_ms")]
+    pub tls_handshake_timeout_ms: u64,
+    /// HTTP request header timeout in milliseconds (default 10000 ms).
+    #[serde(default = "default_http_header_timeout_ms")]
+    pub http_header_timeout_ms: u64,
+}
+
+const fn default_min_owner_epoch() -> u64 {
+    1
+}
+
+const fn default_max_streams_per_peer() -> usize {
+    DEFAULT_MAX_STREAMS_PER_PEER
+}
+
+const fn default_max_requests_per_share() -> usize {
+    DEFAULT_MAX_REQUESTS_PER_SHARE
+}
+
+const fn default_tls_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_http_header_timeout_ms() -> u64 {
+    10_000
+}
+
+impl fmt::Debug for HostdConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostdConfig")
+            .field("group_id", &self.group_id)
+            .field("pen_apex", &self.pen_apex)
+            .field("host_secret_key_hex", &"<redacted>")
+            .field("host_secret_key_file", &self.host_secret_key_file)
+            .field("pinned_genesis_hash", &self.pinned_genesis_hash)
+            .field("pinned_pk_owner", &self.pinned_pk_owner)
+            .field("min_owner_epoch", &self.min_owner_epoch)
+            .field("allowed_relay_urls", &self.allowed_relay_urls)
+            .field("allow_relay_disabled", &self.allow_relay_disabled)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("sealed_sidecar", &self.sealed_sidecar)
+            .field("upstream_policy", &self.upstream_policy)
+            .field("shares_count", &self.shares.len())
+            .field("max_streams_per_peer", &self.max_streams_per_peer)
+            .field("max_requests_per_share", &self.max_requests_per_share)
+            .finish()
+    }
+}
+
+impl HostdConfig {
+    /// Loads and validates a local JSON `HostdConfig` file from disk, enforcing
+    /// non-symlink regular file + `0600`/`0400` + current-UID ownership (`#4322 #11`).
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let cfg = Self::load_from_file_unvalidated(path)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads a local JSON `HostdConfig` file atomically via `O_NOFOLLOW` + `fstat` (`0600`/`0400`,
+    /// owner UID, 1 MiB cap) without running `validate()` yet (for CLI flag overrides such as
+    /// `--key-file` or `sidecar`).
+    pub fn load_from_file_unvalidated(path: &Path) -> Result<Self> {
+        let raw = read_private_secret_file(path, MAX_HOSTD_CONFIG_FILE_BYTES)?;
+        serde_json::from_str(&raw).map_err(|err| {
+            HostdError::Config(format!(
+                "failed to parse hostd config {}: {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Atomically writes this `HostdConfig` to `path` with strict `0600` permissions on Unix.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+            HostdError::Config(format!("failed to serialize hostd config: {err}"))
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hostd.json");
+        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
+
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(HostdError::Io(err));
+        }
+        Ok(())
+    }
+
+    /// Returns the mandatory validated `(pinned_genesis_hash, pinned_pk_owner)` pin pair,
+    /// failing closed if either field is missing, zero, or invalid (`#4324 #2b`).
+    pub fn pinned_genesis(&self) -> Result<(EntryHash, Ed25519PublicKey)> {
+        let Some(hash) = self.pinned_genesis_hash else {
+            return Err(HostdError::Config(
+                "pinned_genesis_hash is mandatory and must be configured".to_owned(),
+            ));
+        };
+        if hash == EntryHash::ZERO {
+            return Err(HostdError::Config(
+                "pinned_genesis_hash must be non-zero".to_owned(),
+            ));
+        }
+        let Some(pk) = self.pinned_pk_owner else {
+            return Err(HostdError::Config(
+                "pinned_pk_owner is mandatory and must be configured".to_owned(),
+            ));
+        };
+        pk.validate()
+            .map_err(|err| HostdError::Config(format!("invalid pinned_pk_owner: {err}")))?;
+        Ok((hash, pk))
+    }
+
+    /// Parses the 32-byte host secret key seed from `host_secret_key_file` (opened atomically
+    /// with `O_NOFOLLOW` + `fstat` `0600`/`0400` + owner UID + 4096 B cap) or inline
+    /// `host_secret_key_hex`.
+    pub fn secret_key_bytes(&self) -> Result<[u8; 32]> {
+        let inline_trimmed = self.host_secret_key_hex.trim();
+        let hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
+            (Some(key_path), true) => {
+                read_private_secret_file(key_path, MAX_HOSTD_KEY_FILE_BYTES)?
+            }
+            (Some(_), false) => {
+                return Err(HostdError::Config(
+                    "configure either host_secret_key_file or host_secret_key_hex, not both"
+                        .to_owned(),
+                ));
+            }
+            (None, false) => inline_trimmed.to_owned(),
+            (None, true) => {
+                return Err(HostdError::Config(
+                    "missing host secret key: configure host_secret_key_file or host_secret_key_hex"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let decoded = hex::decode(hex_source.trim()).map_err(|err| {
+            HostdError::Config(format!("invalid hex in host secret key: {err}"))
+        })?;
+        if decoded.len() != 32 {
+            return Err(HostdError::Config(format!(
+                "host secret key must decode to 32 bytes, got {}",
+                decoded.len()
+            )));
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        Ok(out)
+    }
+
+    /// Returns the configured TLS handshake timeout.
+    pub fn tls_handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.tls_handshake_timeout_ms.max(100))
+    }
+
+    /// Returns the configured HTTP header read timeout.
+    pub fn http_header_timeout(&self) -> Duration {
+        Duration::from_millis(self.http_header_timeout_ms.max(100))
+    }
+
+    /// Validates all local config invariants, FQDNs, uniqueness, sealed-mode constraints,
+    /// HTTPS control-plane enforcement, and SSRF bounds.
+    pub fn validate(&self) -> Result<()> {
+        validate_pen_apex(&self.pen_apex)
+            .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
+        let _ = self.secret_key_bytes()?;
+
+        let _ = self.pinned_genesis()?;
+        if self.min_owner_epoch < 1 {
+            return Err(HostdError::Config(
+                "min_owner_epoch must be >= 1".to_owned(),
+            ));
+        }
+
+        if self.allow_insecure_http
+            || self
+                .registry_watch
+                .as_ref()
+                .is_some_and(|w| w.allow_insecure_http)
+        {
+            warn!(
+                "allow_insecure_http is enabled; plaintext http:// control-plane URLs are restricted strictly to loopback hosts and must not be used in production"
+            );
+        }
+
+        if self.allowed_relay_urls.is_empty() && !self.allow_relay_disabled {
+            return Err(HostdError::Config(
+                "allowed_relay_urls must be non-empty unless allow_relay_disabled=true".to_owned(),
+            ));
+        }
+        for relay_url in &self.allowed_relay_urls {
+            validate_control_plane_url("allowed_relay_url", relay_url, self.allow_insecure_http)?;
+        }
+        if let Some(ref watch) = self.registry_watch {
+            watch.validate(self.allow_insecure_http)?;
+        }
+
+        if self.max_streams_per_peer == 0 || self.max_requests_per_share == 0 {
+            return Err(HostdError::Config(
+                "max_streams_per_peer and max_requests_per_share must be >= 1".to_owned(),
+            ));
+        }
+
+        let mut seen_fqdns = HashSet::new();
+        for share in &self.shares {
+            if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. }) {
+                return Err(HostdError::Config(format!(
+                    "sealed sidecar mode permits ONLY UnixSocket share targets; share {:?} is forbidden",
+                    share.fqdn
+                )));
+            }
+            let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
+            if !seen_fqdns.insert(parsed.as_str().to_owned()) {
+                return Err(HostdError::Config(format!(
+                    "duplicate share FQDN {:?} in local hostd config",
+                    parsed.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+}

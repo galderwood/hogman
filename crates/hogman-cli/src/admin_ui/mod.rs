@@ -1,0 +1,433 @@
+//! Hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI for Hogman V2.
+//!
+//! Security contracts implemented (V2 Blueprint Section 4.3.4):
+//! - Binds directly to an ephemeral `127.0.0.1:0` loopback port (Windows `SO_EXCLUSIVEADDRUSE`
+//!   via `socket2`), with zero `file://` trampoline and zero secrets in URL, `argv`, or temp files.
+//! - Wraps every accepted `TcpStream` in [`crate::cookie_filter::CookieDiscardStream`] *before*
+//!   `hyper`, defeating loopback `431` cookie-bomb DoS (`800 KiB` `Cookie:` succeeds with `200 OK`,
+//!   `2 MiB` discard cap, `16 KiB` non-Cookie cap).
+//! - Caps concurrent connections to `<= 32` (transferring `OwnedSemaphorePermit` into upgraded
+//!   WebSocket tasks) and enforces a `5 s` header read timeout with `TokioTimer::new()`.
+//! - Pins exact `Host == 127.0.0.1:<exact-ephemeral-port>` on every request (DNS-rebinding defense).
+//! - Emits strict security headers on every HTTP response (`X-Frame-Options: DENY`, strict CSP with
+//!   `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`,
+//!   `X-Content-Type-Options: nosniff`) and NEVER sets cookies.
+//! - Authenticates via single-use `>= 64`-bit (80-bit Base32) pairing code with 120 s TTL and
+//!   **max 5 global failed attempts across all connections → immediate invalidation & forced
+//!   regeneration**, constant-time compared (`subtle::ConstantTimeEq`).
+//! - `POST /api/login` requires genuine `Sec-Fetch-Site: same-origin` + exact `Origin` and mints
+//!   a 256-bit Bearer token stored strictly in browser `sessionStorage`.
+//! - WebSocket `/api/ws` requires exact `Origin` + `Sec-Fetch-Site: same-origin`, rejects query
+//!   parameters (no token in URL), and enforces first-frame Bearer auth.
+//! - High-privilege Owner mutations (`RotateOwner`, `RotateRecoveryKey`, `RevokeDevice`,
+//!   `GrantSubPenAdmin`) require explicit approval via [`OwnerConfirmGate`].
+
+mod auth;
+mod handlers;
+mod html;
+mod ws;
+
+#[cfg(test)]
+mod tests;
+
+use std::convert::Infallible;
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::{HeaderValue, Request};
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+use zeroize::Zeroizing;
+
+use crate::cookie_filter::CookieDiscardStream;
+use crate::net_bind::bind_exclusive_loopback;
+use crate::peer_uid::verify_loopback_tcp_peer_uid_async;
+
+use auth::{PairingCodeManager, SessionStore};
+use handlers::handle_admin_request;
+
+/// Hard maximum concurrent connections for the Local Admin UI (`<= 32`).
+pub const MAX_ADMIN_CONNECTIONS: usize = 32;
+
+/// Default header read timeout for HTTP/1.1 requests (5 s).
+pub const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default single-use pairing code TTL (120 s).
+pub const DEFAULT_PAIRING_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum global failed pairing attempts across all connections before immediate invalidation.
+pub const MAX_GLOBAL_PAIRING_FAILURES: u32 = 5;
+
+/// First-frame Bearer auth timeout on WebSocket `/api/ws` (5 s).
+pub const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default finite TTL for authenticated Admin UI Bearer sessions (30 minutes).
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Errors produced by the Local Admin UI server.
+#[derive(Debug, Error)]
+pub enum AdminUiError {
+    #[error("CSPRNG entropy generation failed")]
+    Entropy,
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// High-privilege Owner mutation kinds requiring explicit CLI/tray confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerMutationKind {
+    RotateOwner,
+    RotateRecoveryKey,
+    RevokeDevice,
+    GrantSubPenAdmin,
+}
+
+/// Request payload for a high-privilege Owner mutation submitted via the Admin UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMutationRequest {
+    pub kind: OwnerMutationKind,
+    pub pen_slug: String,
+    pub target: String,
+    #[serde(default)]
+    pub summary: String,
+    /// Optional list of previously revoked devices that will be reactivated by a
+    /// `RotateOwner(rollback_to_seq)` rollback (`#4322` Low).
+    #[serde(default)]
+    pub reactivated_devices: Vec<crate::state::ReactivatedDevice>,
+}
+
+/// Outcome of an [`OwnerConfirmGate`] confirmation check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerConfirmDecision {
+    Approved,
+    Denied(String),
+}
+
+/// Boxed `Send` future alias for [`OwnerConfirmGate`].
+pub type ConfirmFuture<'a> = Pin<Box<dyn Future<Output = OwnerConfirmDecision> + Send + 'a>>;
+
+/// Explicit CLI or system-tray confirmation hook required before executing any
+/// high-privilege Owner mutation (`RotateOwner`, `RotateRecoveryKey`, `RevokeDevice`,
+/// `GrantSubPenAdmin`).
+pub trait OwnerConfirmGate: fmt::Debug + Send + Sync + 'static {
+    fn confirm(&self, request: &OwnerMutationRequest) -> ConfirmFuture<'_>;
+}
+
+/// Fail-closed default [`OwnerConfirmGate`] that denies all high-privilege Owner
+/// mutations unless an interactive CLI/tray confirmation gate is explicitly wired.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyAllOwnerConfirmGate;
+
+impl OwnerConfirmGate for DenyAllOwnerConfirmGate {
+    fn confirm(&self, request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
+        let kind = request.kind;
+        Box::pin(async move {
+            OwnerConfirmDecision::Denied(format!(
+                "CLI or tray confirmation required to approve {kind:?}"
+            ))
+        })
+    }
+}
+
+/// Read-only dashboard snapshot displayed by the Local Admin UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDashboardSnapshot {
+    pub pens: Vec<AdminPenView>,
+    pub applied_mutations: Vec<String>,
+}
+
+/// Pen summary shown in the Local Admin UI dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPenView {
+    pub pen_slug: String,
+    pub pen_apex: String,
+    pub pen_name: String,
+    pub status: String,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub head_seq: u64,
+    pub proxy_port: Option<u16>,
+    pub members: Vec<AdminMemberView>,
+    pub subpens: Vec<AdminSubPenView>,
+    pub shares: Vec<AdminShareView>,
+}
+
+/// Member summary shown in the Local Admin UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminMemberView {
+    pub handle: String,
+    pub device_name: String,
+    pub device_pubkey_hex: String,
+    pub is_host: bool,
+}
+
+/// Sub-Pen summary shown in the Local Admin UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSubPenView {
+    pub slug: String,
+    pub name: String,
+    pub member_count: usize,
+}
+
+/// Share summary shown in the Local Admin UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminShareView {
+    pub share_slug: String,
+    pub subpen_slug: Option<String>,
+    pub fqdn: String,
+    pub display_name: String,
+}
+
+/// Configuration for [`AdminUiServer`].
+#[derive(Clone)]
+pub struct AdminUiConfig {
+    /// Maximum concurrent TCP/WebSocket connections (clamped to `1..=32`).
+    pub max_connections: usize,
+    /// HTTP/1.1 header read timeout.
+    pub header_read_timeout: Duration,
+    /// Single-use pairing code TTL (default `120 s`).
+    pub pairing_ttl: Duration,
+    /// Authenticated Bearer session TTL (default `30 min`).
+    pub session_ttl: Duration,
+    /// WebSocket first-frame auth timeout (default `5 s`).
+    pub ws_auth_timeout: Duration,
+    /// Explicit CLI/tray confirmation gate for high-privilege Owner mutations.
+    pub owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
+    /// Initial pen/member/Sub-Pen/share snapshot rendered by the Admin UI.
+    pub initial_snapshot: AdminDashboardSnapshot,
+}
+
+impl fmt::Debug for AdminUiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminUiConfig")
+            .field("max_connections", &self.max_connections)
+            .field("header_read_timeout", &self.header_read_timeout)
+            .field("pairing_ttl", &self.pairing_ttl)
+            .field("session_ttl", &self.session_ttl)
+            .field("ws_auth_timeout", &self.ws_auth_timeout)
+            .field("owner_confirm_gate", &self.owner_confirm_gate)
+            .finish()
+    }
+}
+
+impl Default for AdminUiConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_ADMIN_CONNECTIONS,
+            header_read_timeout: ADMIN_HEADER_READ_TIMEOUT,
+            pairing_ttl: DEFAULT_PAIRING_TTL,
+            session_ttl: DEFAULT_SESSION_TTL,
+            ws_auth_timeout: WS_FIRST_FRAME_AUTH_TIMEOUT,
+            owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
+            initial_snapshot: AdminDashboardSnapshot::default(),
+        }
+    }
+}
+
+struct AdminState {
+    expected_host: String,
+    expected_origin: String,
+    csp_header: HeaderValue,
+    pairing: PairingCodeManager,
+    sessions: SessionStore,
+    snapshot: RwLock<AdminDashboardSnapshot>,
+    owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
+    ws_auth_timeout: Duration,
+}
+
+/// Running hardened Local Admin UI server bound to `http://127.0.0.1:<ephemeral>/`.
+pub struct AdminUiServer {
+    local_addr: SocketAddr,
+    initial_pairing_code: Zeroizing<String>,
+    state: Arc<AdminState>,
+    cancel: CancellationToken,
+    server_task: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for AdminUiServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminUiServer")
+            .field("local_addr", &self.local_addr)
+            .field("url", &self.url())
+            .field("pairing_code", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AdminUiServer {
+    /// Starts the Local Admin UI on an ephemeral `127.0.0.1:0` loopback port.
+    pub async fn start(config: AdminUiConfig) -> Result<Self, AdminUiError> {
+        let listener = bind_exclusive_loopback(0)?;
+        let local_addr = listener.local_addr()?;
+        let port = local_addr.port();
+
+        let expected_host = format!("127.0.0.1:{port}");
+        let expected_origin = format!("http://127.0.0.1:{port}");
+        let csp = format!(
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; connect-src 'self' ws://127.0.0.1:{port}"
+        );
+        let csp_header = HeaderValue::from_str(&csp).expect("valid static CSP header");
+
+        let (pairing, initial_pairing_code) = PairingCodeManager::new(config.pairing_ttl)?;
+        let state = Arc::new(AdminState {
+            expected_host,
+            expected_origin,
+            csp_header,
+            pairing,
+            sessions: SessionStore::new(config.session_ttl),
+            snapshot: RwLock::new(config.initial_snapshot),
+            owner_confirm_gate: config.owner_confirm_gate,
+            ws_auth_timeout: config.ws_auth_timeout,
+        });
+
+        let max_conns = config.max_connections.clamp(1, MAX_ADMIN_CONNECTIONS);
+        let permits = Arc::new(Semaphore::new(max_conns));
+        let header_timeout = config.header_read_timeout;
+        let cancel = CancellationToken::new();
+
+        let accept_cancel = cancel.clone();
+        let accept_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = accept_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let (stream, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                debug!(%err, "admin UI accept error");
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            debug!("admin UI reached <= 32 connection cap; dropping socket");
+                            drop(stream);
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+
+                        let conn_state = accept_state.clone();
+                        let conn_cancel = accept_cancel.clone();
+                        let conn_permit = Arc::new(Mutex::new(Some(permit)));
+                        let conn_local_addr = local_addr;
+
+                        tokio::spawn(async move {
+                            // Verify local loopback TCP peer UID BEFORE reading any HTTP bytes (#4322 #6).
+                            if let Err(err) =
+                                verify_loopback_tcp_peer_uid_async(peer, conn_local_addr).await
+                            {
+                                debug!(%peer, %err, "admin UI rejected local TCP peer UID");
+                                drop(stream);
+                                drop(conn_permit);
+                                return;
+                            }
+                            // Pre-hyper streaming O(1) RAM Cookie: discard filter.
+                            let filtered = CookieDiscardStream::new(stream);
+                            let io = TokioIo::new(filtered);
+                            let svc_permit = conn_permit.clone();
+                            let svc_cancel = conn_cancel.clone();
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st = conn_state.clone();
+                                let p = svc_permit.clone();
+                                let c = svc_cancel.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        handle_admin_request(req, st, p, c).await,
+                                    )
+                                }
+                            });
+
+                            let conn = server_http1::Builder::new()
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(header_timeout)
+                                .serve_connection(io, svc)
+                                .with_upgrades();
+
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => {}
+                                res = conn => {
+                                    if let Err(err) = res {
+                                        debug!(%err, "admin UI connection ended");
+                                    }
+                                }
+                            }
+                            drop(conn_permit);
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            initial_pairing_code,
+            state,
+            cancel,
+            server_task: Some(server_task),
+        })
+    }
+
+    /// Returns the bound `127.0.0.1:<ephemeral>` socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the direct Admin UI URL (`http://127.0.0.1:<ephemeral>/` — zero secrets in URL).
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.local_addr.port())
+    }
+
+    /// Returns the initial single-use `>= 64`-bit pairing code formatted for CLI/tray display.
+    pub fn initial_pairing_code(&self) -> &str {
+        &self.initial_pairing_code
+    }
+
+    /// Forces regeneration of a fresh single-use 80-bit pairing code and clears lockout state.
+    pub fn regenerate_pairing_code(&self) -> Result<Zeroizing<String>, AdminUiError> {
+        self.state.pairing.regenerate()
+    }
+
+    /// Returns `true` if the pairing code was invalidated by hitting the global 5-failure lockout.
+    pub fn is_pairing_locked_out(&self) -> bool {
+        self.state.pairing.is_locked_out()
+    }
+
+    /// Returns `true` if a non-expired, unconsumed pairing code is currently active.
+    pub fn has_active_pairing_code(&self) -> bool {
+        self.state.pairing.has_active_code()
+    }
+
+    /// Updates the live pen/member/Sub-Pen/share snapshot served by `/api/status` and `/api/ws`.
+    pub async fn update_snapshot(&self, snapshot: AdminDashboardSnapshot) {
+        *self.state.snapshot.write().await = snapshot;
+    }
+
+    /// Gracefully stops the Admin UI server and active WebSocket sessions.
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.server_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AdminUiServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}

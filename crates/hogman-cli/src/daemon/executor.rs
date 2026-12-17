@@ -266,9 +266,19 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                         prepared.submitter_device_pubkey.to_hex()
                     )));
                 }
-                ops::commit_approve_invite(&mut store, &keychain, &prepared, self.allow_insecure_http)
-                    .await
-                    .map_err(map_ops_err)?
+                // #4416: Admin UI MUST NEVER populate local `auto_renew_grants`!
+                ops::commit_approve_invite_with_options(
+                    &mut store,
+                    &keychain,
+                    &prepared,
+                    &ops::ApproveCommitOptions {
+                        add_to_subpens: Vec::new(),
+                        no_auto_renew: true,
+                    },
+                    self.allow_insecure_http,
+                )
+                .await
+                .map_err(map_ops_err)?
             };
             self.refresh_live_state().await;
             serde_json::to_value(outcome).map_err(|e| AdminActionError::Internal(e.to_string()))
@@ -367,14 +377,19 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                     ClientStore::open(self.state_dir.clone()).map_err(|e| map_ops_err(e.into()))?;
                 let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                     .map_err(|e| map_ops_err(e.into()))?;
+                // #4416: Admin UI MUST NEVER populate local `auto_renew_grants`!
+                let pen_target = ops::PenTarget {
+                    pen_slug: req.pen,
+                    subpen_slug: req.subpen,
+                };
                 ops::issue_cert_grant(
                     &mut store,
                     &keychain,
-                    &req.pen,
+                    &pen_target,
                     &req.host_pubkey,
-                    req.subpen,
                     req.scope_salt,
                     req.ttl_days.unwrap_or(DEFAULT_ADMIN_GRANT_TTL_DAYS),
+                    false,
                     req.offline.unwrap_or(false),
                     self.allow_insecure_http,
                 )

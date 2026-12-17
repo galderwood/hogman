@@ -120,6 +120,7 @@ pub(super) async fn publish_directory_with_state(
 
     let gmk = load_verified_pen_gmk(keychain, state)?;
     let group_id = state.group_id();
+    store.reload()?;
     let rec = store
         .get_pen(&group_id)
         .cloned()
@@ -151,23 +152,31 @@ pub(super) async fn publish_directory_with_state(
         registry_synced = true;
     }
 
-    let mut updated_rec = store
-        .get_pen(&group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    updated_rec.head_seq = state.head_seq();
-    updated_rec.head_hash = state.head_hash();
-    updated_rec.owner_epoch = state.owner_epoch();
-    updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
-    updated_rec.recovery_epoch = state.recovery_epoch();
-    updated_rec.gmk_epoch = state.gmk_epoch();
-    updated_rec.pk_owner = state.pk_owner();
-    updated_rec.pk_recovery = state.pk_recovery();
-    updated_rec.directory = Some(snapshot);
-    updated_rec.directory_seq = next_dir_seq;
-    let pen_slug = updated_rec.pen_slug.clone();
-    store.upsert_pen(updated_rec)?;
-    store.save_pen_authority_log(state)?;
+    let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
+        if state.owner_epoch() > updated_rec.owner_epoch
+            || (state.owner_epoch() == updated_rec.owner_epoch
+                && state.head_seq() >= updated_rec.head_seq)
+        {
+            updated_rec.head_seq = state.head_seq();
+            updated_rec.head_hash = state.head_hash();
+        }
+        updated_rec.owner_epoch = state.owner_epoch();
+        updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
+        updated_rec.recovery_epoch = state.recovery_epoch();
+        updated_rec.gmk_epoch = state.gmk_epoch();
+        updated_rec.pk_owner = state.pk_owner();
+        updated_rec.pk_recovery = state.pk_recovery();
+        updated_rec.directory = Some(snapshot);
+        updated_rec.directory_seq = next_dir_seq;
+        Ok(())
+    })?;
+    let pen_slug = persisted.pen_slug;
+    if state.owner_epoch() > persisted.owner_epoch
+        || (state.owner_epoch() == persisted.owner_epoch
+            && state.head_seq() >= persisted.head_seq)
+    {
+        store.save_pen_authority_log(state)?;
+    }
 
     Ok(PublishDirectoryOutcome {
         group_id,

@@ -1,0 +1,337 @@
+//! Handle/machine/pubkey `hogman kick` CLI handler with owner self-exclusion,
+//! interactive disambiguation, `--device` narrowing, and `--all` revocation
+//! (`#4414`, `#4416`, `#4424`, `#4429`).
+
+use std::io::{self, IsTerminal};
+use std::path::Path;
+
+use anyhow::bail;
+
+use crate::ops::{
+    KickDeviceOutcome, ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_device,
+    prepare_kick_targets,
+};
+use crate::state::{ClientStore, LocalFileKeychain};
+
+use super::CliContext;
+use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::terminal::sanitize_cli_display;
+
+pub(super) async fn run_kick(
+    ctx: &CliContext,
+    pen: String,
+    target: Option<String>,
+    device: Option<String>,
+    all: bool,
+    confirm: bool,
+) -> anyhow::Result<()> {
+    let interactive = io::stdin().is_terminal() && !ctx.json;
+    let mut std_io = StdApproveIo;
+    run_kick_with_io(ctx, pen, target, device, all, confirm, interactive, &mut std_io).await
+}
+
+/// Executes `hogman kick` against an explicit [`ApprovePromptIo`] for deterministic tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: String,
+    target: Option<String>,
+    device: Option<String>,
+    all: bool,
+    confirm: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let ctx = CliContext {
+        state_dir: state_dir.to_path_buf(),
+        json,
+        allow_insecure_http,
+    };
+    run_kick_with_io(&ctx, pen, target, device, all, confirm, interactive, io).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_kick_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    pen: String,
+    target: Option<String>,
+    device: Option<String>,
+    all: bool,
+    confirm: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let (primary_query, narrowing_device) = match (target, device) {
+        (Some(t), narrowing) => (t, narrowing),
+        (None, Some(d)) => (d, None),
+        (None, None) => {
+            bail!(
+                "pass a target handle/machine/pubkey or --device <name|64hex> (e.g. `hogman kick --pen {pen} alice`)"
+            );
+        }
+    };
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved = prepare_kick_targets(
+        &mut store,
+        &keychain,
+        &pen,
+        &primary_query,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+
+    let mut candidates = match resolved {
+        ResolvedDeviceMatch::ExactPubkey(c) | ResolvedDeviceMatch::UniqueDeviceName(c) => vec![c],
+        ResolvedDeviceMatch::Handle { devices, .. } => devices,
+        ResolvedDeviceMatch::Ambiguous(cands) => {
+            let listing = cands
+                .iter()
+                .map(format_kick_candidate_inline)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!(
+                "kick target '{}' is ambiguous ({} devices match: {}); specify the handle, --device <64hex>, or exact 64-hex pubkey",
+                sanitize_cli_display(&primary_query),
+                cands.len(),
+                listing,
+            );
+        }
+    };
+
+    if let Some(ref narrow) = narrowing_device {
+        candidates = narrow_kick_candidates(&candidates, narrow)?;
+    }
+    if candidates.is_empty() {
+        bail!(
+            "no revocable active devices matched '{}'",
+            sanitize_cli_display(&primary_query)
+        );
+    }
+
+    let interactive_flow = interactive && !confirm;
+    let selected: Vec<ResolvedDeviceCandidate> = if candidates.len() == 1 {
+        let cand = candidates.remove(0);
+        if !confirm {
+            if !interactive_flow {
+                bail!("RevokeDevice is a high-privilege Owner mutation; pass --confirm to proceed");
+            }
+            io.write_prompt(&format!(
+                "Revoke device in pen '{}':\n  {}\nProceed? [y/N]: ",
+                sanitize_cli_display(&pen),
+                format_kick_candidate_line(&cand),
+            ))?;
+            confirm_yes_no_default_no(io, "kick canceled")?;
+        }
+        vec![cand]
+    } else if all {
+        if !confirm {
+            if !interactive_flow {
+                bail!(
+                    "non-interactive `hogman kick --all` requires --confirm (affecting {} devices)",
+                    candidates.len()
+                );
+            }
+            let mut prompt = format!(
+                "Revoke ALL {} active devices matching '{}' in pen '{}':\n",
+                candidates.len(),
+                sanitize_cli_display(&primary_query),
+                sanitize_cli_display(&pen),
+            );
+            for cand in &candidates {
+                prompt.push_str(&format!("  - {}\n", format_kick_candidate_line(cand)));
+            }
+            prompt.push_str("Revoke all listed devices? [y/N]: ");
+            io.write_prompt(&prompt)?;
+            confirm_yes_no_default_no(io, "kick canceled")?;
+        }
+        candidates
+    } else if interactive_flow {
+        let mut prompt = format!(
+            "Multiple active devices match '{}' in pen '{}':\n",
+            sanitize_cli_display(&primary_query),
+            sanitize_cli_display(&pen),
+        );
+        for (idx, cand) in candidates.iter().enumerate() {
+            prompt.push_str(&format!(
+                "  [{}] {}\n",
+                idx + 1,
+                format_kick_candidate_line(cand)
+            ));
+        }
+        prompt.push_str("Select device number to revoke (or press Enter to cancel): ");
+        io.write_prompt(&prompt)?;
+        let Some(line) = io.read_line()? else {
+            bail!("kick canceled");
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            bail!("kick canceled");
+        }
+        let choice: usize = trimmed
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid device selection '{trimmed}'"))?;
+        if choice == 0 || choice > candidates.len() {
+            bail!("selection {choice} out of range (1..={})", candidates.len());
+        }
+        let chosen = candidates.remove(choice - 1);
+        io.write_prompt(&format!(
+            "Revoke {}? [y/N]: ",
+            format_kick_candidate_line(&chosen)
+        ))?;
+        confirm_yes_no_default_no(io, "kick canceled")?;
+        vec![chosen]
+    } else {
+        let listing = candidates
+            .iter()
+            .map(format_kick_candidate_inline)
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "handle '{}' has {} active devices ({}); pass --device <name|64hex> or --all --confirm",
+            sanitize_cli_display(&primary_query),
+            candidates.len(),
+            listing,
+        );
+    };
+
+    let mut outcomes: Vec<KickDeviceOutcome> = Vec::with_capacity(selected.len());
+    for cand in &selected {
+        let out = kick_device(
+            &mut store,
+            &keychain,
+            &pen,
+            &cand.device_pubkey.to_hex(),
+            ctx.allow_insecure_http,
+        )
+        .await?;
+        outcomes.push(out);
+    }
+
+    if ctx.json {
+        if outcomes.len() == 1 {
+            let out = &outcomes[0];
+            io.write_output(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "group_id": out.group_id.to_hex(),
+                    "revoked_device": out.revoked_device.to_hex(),
+                    "gmk_epoch": out.gmk_epoch,
+                    "gmk_rotated": out.gmk_rotated,
+                    "entry_seq": out.entry_seq,
+                    "registry_synced": out.registry_synced,
+                }))?
+            ))?;
+        } else {
+            let last = outcomes.last().expect("non-empty outcomes");
+            let revoked_devices: Vec<String> = outcomes
+                .iter()
+                .map(|o| o.revoked_device.to_hex())
+                .collect();
+            io.write_output(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "group_id": last.group_id.to_hex(),
+                    "revoked_devices": revoked_devices,
+                    "count": outcomes.len(),
+                    "gmk_epoch": last.gmk_epoch,
+                    "gmk_rotated": last.gmk_rotated,
+                    "entry_seq": last.entry_seq,
+                    "registry_synced": last.registry_synced,
+                }))?
+            ))?;
+        }
+    } else {
+        for out in &outcomes {
+            io.write_output(&format!(
+                "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})\n",
+                out.revoked_device.to_hex(),
+                sanitize_cli_display(&out.pen_slug),
+                out.group_id.to_hex(),
+                out.entry_seq,
+                out.gmk_epoch,
+                out.registry_synced,
+            ))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn narrow_kick_candidates(
+    candidates: &[ResolvedDeviceCandidate],
+    raw_device: &str,
+) -> anyhow::Result<Vec<ResolvedDeviceCandidate>> {
+    let trimmed = raw_device.trim();
+    if trimmed.is_empty() {
+        bail!("--device selector must not be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_hex_selector =
+        (16..=64).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let mut matched = Vec::new();
+    for c in candidates {
+        if is_hex_selector && c.device_pubkey.to_hex().starts_with(&lower) {
+            matched.push(c.clone());
+            continue;
+        }
+        if c.device_name
+            .as_deref()
+            .is_some_and(|dn| dn.eq_ignore_ascii_case(trimmed))
+        {
+            matched.push(c.clone());
+        }
+    }
+    match matched.len() {
+        0 => bail!(
+            "no active device for this target matches --device '{}'",
+            sanitize_cli_display(trimmed)
+        ),
+        1 => Ok(matched),
+        _ => bail!(
+            "--device '{}' matched {} devices; pass the exact 64-hex pubkey",
+            sanitize_cli_display(trimmed),
+            matched.len()
+        ),
+    }
+}
+
+fn format_kick_role(cand: &ResolvedDeviceCandidate) -> &'static str {
+    if cand.is_host { "SERVER" } else { "DEVICE" }
+}
+
+fn format_kick_candidate_line(cand: &ResolvedDeviceCandidate) -> String {
+    format!(
+        "handle={} | device={} | role={} | fingerprint={}",
+        sanitize_cli_display(cand.handle.as_deref().unwrap_or("<unknown>")),
+        sanitize_cli_display(cand.device_name.as_deref().unwrap_or("<unknown>")),
+        format_kick_role(cand),
+        cand.fingerprint,
+    )
+}
+
+fn format_kick_candidate_inline(cand: &ResolvedDeviceCandidate) -> String {
+    format!(
+        "{} ({}, {}, {})",
+        sanitize_cli_display(cand.handle.as_deref().unwrap_or("<unknown>")),
+        sanitize_cli_display(cand.device_name.as_deref().unwrap_or("<unknown>")),
+        format_kick_role(cand),
+        cand.fingerprint,
+    )
+}
+
+fn confirm_yes_no_default_no<IO: ApprovePromptIo>(io: &mut IO, cancel_msg: &str) -> anyhow::Result<()> {
+    let Some(line) = io.read_line()? else {
+        bail!("{cancel_msg}");
+    };
+    let trimmed = line.trim();
+    if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        bail!("{cancel_msg}")
+    }
+}

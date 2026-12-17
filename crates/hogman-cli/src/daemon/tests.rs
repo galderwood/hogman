@@ -167,8 +167,43 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let mut direct_addrs = HashMap::new();
     direct_addrs.insert(root_host, vec![direct_hint]);
 
+    let future_exp = crate::ops::unix_now_secs() + 86_400;
+    let resolved_shares = vec![
+        crate::ops::ResolvedShareRoute {
+            scope_key: crate::state::canonical_share_scope_key(None, "app"),
+            share_slug: "app".to_owned(),
+            subpen_slug: None,
+            subpen_id: None,
+            fqdn: "app--myfarm.pens.example".to_owned(),
+            url: "https://app--myfarm.pens.example/".to_owned(),
+            display_name: "Root App".to_owned(),
+            kind: hogman_dag::HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            host_pubkey: root_host,
+            grant_expires_at_unix: future_exp,
+            from_owner_directory: true,
+        },
+        crate::ops::ResolvedShareRoute {
+            scope_key: crate::state::canonical_share_scope_key(Some("eng"), "app"),
+            share_slug: "app".to_owned(),
+            subpen_slug: Some("eng".to_owned()),
+            subpen_id: Some(eng_id),
+            fqdn: "app--eng--myfarm.pens.example".to_owned(),
+            url: "https://app--eng--myfarm.pens.example/".to_owned(),
+            display_name: "Eng App".to_owned(),
+            kind: hogman_dag::HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            host_pubkey: eng_host,
+            grant_expires_at_unix: future_exp,
+            from_owner_directory: true,
+        },
+    ];
+    let _ = &dir;
+
     let table = Arc::new(RwLock::new(LivePenRouteTable::new(
-        Some(dir.clone()),
+        resolved_shares.clone(),
         vec![relay_url.clone()],
         authority,
         direct_addrs,
@@ -201,7 +236,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             subpen_admins: HashMap::new(),
             recent_gossip_cbor: gossip.clone(),
         };
-        guard.update(Some(dir.clone()), vec![relay_url.clone()], demoted_auth.clone());
+        guard.update(resolved_shares.clone(), vec![relay_url.clone()], demoted_auth.clone());
         assert!(
             guard.resolve(&root_label).is_none(),
             "demoted or personal-device host MUST fail closed on ALPN_WEB resolution"
@@ -213,7 +248,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
 
         // Removing local client from Sub-Pen members also fails closed for Sub-Pen shares.
         demoted_auth.subpen_members.clear();
-        guard.update(Some(dir), vec![relay_url], demoted_auth);
+        guard.update(resolved_shares, vec![relay_url], demoted_auth);
         assert!(
             guard.resolve(&eng_label).is_none(),
             "client outside Sub-Pen membership MUST NOT dial Sub-Pen share"
@@ -1139,8 +1174,48 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         );
     }
 
-    // 3. Snapshot builder Nit: verify mismatched share_key in directory.shares is skipped.
+    // 3. Snapshot builder: shares without an active CertGrant are hidden fail-closed, and once
+    //    a RootPen CertGrant is issued, mismatched share_key in directory.shares is still skipped.
     let mut check_store = ClientStore::open(state_dir.clone()).unwrap();
+    let check_kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    {
+        let mut r = check_store.get_pen(&group_id).unwrap().clone();
+        let mut d = r.directory.clone().unwrap();
+        d.shares.insert(
+            "good--myfarm".to_owned(),
+            ShareDefinition {
+                share_slug: "good".to_owned(),
+                display_name: "Good Share".to_owned(),
+                subpen_id: None,
+                host_pubkey: sk_host.public_key(),
+                grant_id: None,
+            },
+        );
+        r.directory = Some(d);
+        check_store.upsert_pen(r).unwrap();
+        let pre_grant_snap = super::build_admin_dashboard_snapshot(&mut check_store, &HashMap::new());
+        assert!(
+            pre_grant_snap.pens[0].shares.is_empty(),
+            "shares hosted by a server with no active CertGrant MUST be omitted fail-closed"
+        );
+    }
+
+    crate::ops::issue_cert_grant(
+        &mut check_store,
+        &check_kc,
+        &crate::ops::PenTarget {
+            pen_slug: "myfarm".to_owned(),
+            subpen_slug: None,
+        },
+        &sk_host.public_key().to_hex(),
+        None,
+        30,
+        false,
+        false,
+        true,
+    )
+    .await
+    .expect("issue RootPen CertGrant for genesis host");
     let mut r = check_store.get_pen(&group_id).unwrap().clone();
     let mut d = r.directory.clone().unwrap();
     d.shares.insert(

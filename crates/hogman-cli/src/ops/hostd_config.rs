@@ -14,6 +14,7 @@ use hogman_dag::{Ed25519PublicKey, EntryHash, GroupId, derive_pen_transport_key}
 
 use crate::state::{ClientStore, KeychainStore, validate_control_plane_url};
 
+use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
 use super::{load_or_init_master_seed, resolve_pen};
 
 /// Parameters for generating a ready-to-run `0600` `hostd.key` and `hostd.json`.
@@ -85,6 +86,10 @@ struct HostdConfigJson {
     acme: Option<HostdAcmeJson>,
     registry_watch: HostdRegistryWatchJson,
     shares: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid_file: Option<PathBuf>,
 }
 
 /// Writes an enrolled host device's `0600` `hostd.key` (64-hex Ed25519 transport seed —
@@ -197,6 +202,11 @@ pub fn init_hostd_config(
     let effective_allow_insecure_http = req.allow_insecure_http && any_http;
     let min_owner_epoch = rec.min_owner_epoch.max(rec.owner_epoch).max(1);
 
+    let canonical_state_dir =
+        std::fs::canonicalize(store.root_dir()).unwrap_or_else(|_| store.root_dir().to_path_buf());
+    let shares_file_path = default_shares_file_path(&canonical_state_dir, &rec.group_id);
+    let pid_file_path = default_hostd_pid_path(&shares_file_path);
+
     let cfg = HostdConfigJson {
         group_id: rec.group_id,
         pen_apex: rec.pen_apex.clone(),
@@ -218,6 +228,8 @@ pub fn init_hostd_config(
             allow_insecure_http: effective_allow_insecure_http,
         },
         shares: Vec::new(),
+        shares_file: Some(shares_file_path),
+        pid_file: Some(pid_file_path),
     };
 
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;

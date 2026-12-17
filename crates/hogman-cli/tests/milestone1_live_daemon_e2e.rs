@@ -972,7 +972,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "issue-grant",
             "--pen",
             TEST_PEN_SLUG,
-            "--host-pubkey",
+            "--server",
             &host_pk_hex,
             "--ttl-days",
             "30",

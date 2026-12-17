@@ -247,12 +247,7 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
-            return Err(AcmeError::DnsChallenge(format!(
-                "ns1 {} returned HTTP {}: {body}",
-                action.as_str(),
-                status.as_u16()
-            )));
+            return Err(classify_ns1_error_response(action.as_str(), resp, (self.clock)()).await);
         }
         Ok(())
     }
@@ -293,11 +288,9 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
-            return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/check returned HTTP {}: {body}",
-                status.as_u16()
-            )));
+            return Err(
+                classify_ns1_error_response("POST /v1/check", resp, (self.clock)()).await,
+            );
         }
         Ok(())
     }
@@ -355,11 +348,9 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
-            return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/issued returned HTTP {}: {body}",
-                status.as_u16()
-            )));
+            return Err(
+                classify_ns1_error_response("POST /v1/issued", resp, (self.clock)()).await,
+            );
         }
         Ok(())
     }
@@ -406,11 +397,7 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
-            return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/eab returned HTTP {}: {body}",
-                status.as_u16()
-            )));
+            return Err(classify_ns1_error_response("POST /v1/eab", resp, (self.clock)()).await);
         }
 
         let body = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)
@@ -558,4 +545,57 @@ impl Drop for TxtRecordGuard {
             });
         }
     }
+}
+
+async fn classify_ns1_error_response(
+    action_label: &str,
+    resp: reqwest::Response,
+    now_unix: i64,
+) -> AcmeError {
+    let status = resp.status().as_u16();
+    let header_retry_after = if status == 429 {
+        resp.headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| crate::ari::parse_http_retry_after_unix(v, now_unix))
+    } else {
+        None
+    };
+    let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
+    if status == 429 {
+        let parsed_json = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let scope = parsed_json
+            .as_ref()
+            .and_then(|v| {
+                v.get("scope")
+                    .or_else(|| v.get("limit_scope"))
+                    .and_then(|s| s.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ns1")
+            .to_owned();
+        let retry_after_unix = header_retry_after.or_else(|| {
+            let v = parsed_json.as_ref()?;
+            if let Some(ts) = v.get("retry_after_unix").and_then(|n| n.as_i64())
+                && ts >= now_unix
+            {
+                return Some(ts.min(now_unix.saturating_add(crate::ari::MAX_HTTP_RETRY_AFTER_SECS)));
+            }
+            if let Some(secs) = v
+                .get("retry_after_secs")
+                .or_else(|| v.get("retry_after"))
+                .and_then(|n| n.as_u64())
+            {
+                return crate::ari::parse_http_retry_after_unix(&secs.to_string(), now_unix);
+            }
+            None
+        });
+        return AcmeError::RateLimited {
+            retry_after_unix,
+            scope,
+            message: format!("ns1 {action_label} returned HTTP 429: {body}"),
+        };
+    }
+    AcmeError::DnsChallenge(format!("ns1 {action_label} returned HTTP {status}: {body}"))
 }

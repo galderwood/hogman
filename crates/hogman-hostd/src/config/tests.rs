@@ -223,6 +223,9 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
         max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
         max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
         tls_handshake_timeout_ms: 5_000,
@@ -679,4 +682,802 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
         serde_json::from_str::<ShareScope>(&json_without).unwrap(),
         sub_no_salt
     );
+}
+
+#[test]
+fn target_validation_web_allowlist_denylist_credentials_and_self_ports() {
+    let policy = TargetValidationPolicy::with_self_listeners(
+        [9090, 80],
+        [SocketAddr::from(([192, 168, 1, 77], 9443))],
+    );
+
+    // Allowed: loopback (127/8, ::1, localhost), RFC1918 (10/8, 172.16/12, 192.168/16), IPv6 ULA (fc00::/7),
+    // and IPv4-mapped IPv6 whose unmapped IPv4 is in the allowed ranges.
+    let allowed = [
+        "http://127.0.0.1:8080",
+        "https://127.0.1.9:8443/app",
+        "http://[::1]:3000",
+        "http://localhost:8080",
+        "https://LOCALHOST:8443",
+        "http://10.0.0.5:8080",
+        "http://10.255.255.254:8080",
+        "http://172.16.0.1:8080",
+        "http://172.31.255.254:8080",
+        "http://192.168.1.50:8080",
+        "http://192.168.1.50:9090", // different LAN machine than hostd's loopback port 9090
+        "http://[fd00::1]:8080",
+        "http://[fc00::1]:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[::ffff:10.0.0.5]:8080",
+    ];
+    for raw in allowed {
+        assert!(
+            validate_web_target(raw, &policy).is_ok(),
+            "expected web target {raw:?} to be allowed"
+        );
+    }
+
+    // Refused unconditionally: IMDS, link-local, unspecified, multicast, broadcast,
+    // IPv4-mapped bypasses, public IPs, CGNAT, external hostnames, credentials, bad schemes,
+    // port 0, and hostd's own forbidden self-ports / bound addresses.
+    let refused = [
+        // IPv4 link-local / cloud metadata
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.1.1:8080",
+        "http://100.100.100.200/",
+        // IPv6 link-local & cloud metadata / reserved mesh
+        "http://[fe80::1]:8080",
+        "http://[febf::1]:8080",
+        "http://[fd00:ec2::254]/",
+        "http://[fd7a:115c:a1e0::1]:8080",
+        // IPv4-mapped IPv6 bypasses
+        "http://[::ffff:169.254.169.254]:80",
+        "http://[::ffff:a9fe:a9fe]:80",
+        "http://[::ffff:8.8.8.8]:80",
+        "http://[::ffff:0.0.0.0]:80",
+        "http://[::ffff:224.0.0.1]:80",
+        // Unspecified / multicast / broadcast / reserved
+        "http://0.0.0.0:8080",
+        "http://0.1.2.3:8080",
+        "http://[::]:8080",
+        "http://224.0.0.1:8080",
+        "http://[ff02::1]:8080",
+        "http://255.255.255.255:8080",
+        // Public IPs, RFC1918 boundary misses, CGNAT
+        "http://8.8.8.8:80",
+        "https://1.1.1.1:443",
+        "http://172.15.255.254:8080",
+        "http://172.32.0.1:8080",
+        "http://100.64.0.1:8080",
+        "https://[2606:4700:4700::1111]:443",
+        // External / non-literal hostnames
+        "http://example.com:8080",
+        "https://example.com",
+        "http://metadata.google.internal/",
+        "http://localhost.example.com:8080",
+        "http://mybox.local:8080",
+        // Embedded credentials
+        "http://user:pass@127.0.0.1:8080",
+        "http://admin@127.0.0.1:8080",
+        "https://:secret@192.168.1.50:8443",
+        // Forbidden schemes & port 0 & surrounding whitespace
+        "ftp://127.0.0.1:21",
+        "file:///etc/passwd",
+        "ws://127.0.0.1:8080",
+        "http://127.0.0.1:0",
+        " http://127.0.0.1:8080",
+        // Hostd self-ports (loopback explicit, IPv6, localhost, mapped, implicit default 80, bound LAN addr)
+        "http://127.0.0.1:9090",
+        "http://[::1]:9090",
+        "http://localhost:9090",
+        "http://[::ffff:127.0.0.1]:9090",
+        "http://127.0.0.1/metrics",
+        "http://localhost/metrics",
+        "https://192.168.1.77:9443",
+    ];
+    for raw in refused {
+        assert!(
+            validate_web_target(raw, &policy).is_err(),
+            "expected web target {raw:?} to be REFUSED"
+        );
+    }
+}
+
+#[test]
+fn target_validation_game_matrix_d92_protocols_and_self_ports() {
+    let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
+
+    let allowed = [
+        ("tcp", "127.0.0.1:25565", GameProtocol::Tcp, "127.0.0.1:25565"),
+        ("udp", "[::1]:2456", GameProtocol::Udp, "[::1]:2456"),
+        ("tcp_udp", "localhost:25565", GameProtocol::TcpUdp, "127.0.0.1:25565"),
+        ("tcp", "10.0.0.5:25565", GameProtocol::Tcp, "10.0.0.5:25565"),
+        ("udp", "172.16.0.5:7777", GameProtocol::Udp, "172.16.0.5:7777"),
+        ("tcp_udp", "192.168.1.20:27015", GameProtocol::TcpUdp, "192.168.1.20:27015"),
+        ("tcp", "[fd00::1]:25565", GameProtocol::Tcp, "[fd00::1]:25565"),
+        ("tcp", "[::ffff:127.0.0.1]:25565", GameProtocol::Tcp, "127.0.0.1:25565"),
+    ];
+    for (proto, addr, expected_proto, expected_addr) in allowed {
+        let (got_proto, got_addr) = validate_game_target(proto, addr, &policy)
+            .unwrap_or_else(|e| panic!("expected game ({proto}, {addr}) to pass: {e}"));
+        assert_eq!(got_proto, expected_proto);
+        assert_eq!(got_addr, expected_addr.parse::<SocketAddr>().unwrap());
+    }
+
+    // Bad protocols
+    for bad_proto in ["", "TCP", "UDP", "tcp+udp", "sctp", "icmp", "quic"] {
+        assert!(
+            validate_game_target(bad_proto, "127.0.0.1:25565", &policy).is_err(),
+            "bad game protocol {bad_proto:?} must be refused"
+        );
+    }
+
+    // Bad addresses, D-92 ports, IMDS, link-local, unspecified, multicast, mapped bypasses, public, self-port
+    let bad_addrs = [
+        "127.0.0.1:0",
+        "localhost:0",
+        "127.0.0.1:22",
+        "127.0.0.1:80",
+        "127.0.0.1:443",
+        "127.0.0.1:1023",
+        "127.0.0.1:2375",
+        "127.0.0.1:3306",
+        "127.0.0.1:5432",
+        "127.0.0.1:6379",
+        "localhost:5432",
+        // Hostd self-port
+        "127.0.0.1:25566",
+        "[::1]:25566",
+        "localhost:25566",
+        "[::ffff:127.0.0.1]:25566",
+        // Forbidden IPs & hostnames
+        "169.254.169.254:25565",
+        "169.254.1.1:25565",
+        "[fe80::1]:25565",
+        "[::ffff:169.254.169.254]:25565",
+        "[::ffff:8.8.8.8]:25565",
+        "8.8.8.8:25565",
+        "example.com:25565",
+        "0.0.0.0:25565",
+        "[::]:25565",
+        "224.0.0.1:25565",
+        "[ff02::1]:25565",
+        "127.0.0.1",
+        "localhost:+25565",
+    ];
+    for addr in bad_addrs {
+        assert!(
+            validate_game_target("tcp", addr, &policy).is_err(),
+            "game target {addr:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
+    let nonce = {
+        #[cfg(unix)]
+        {
+            CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        }
+        #[cfg(not(unix))]
+        {
+            1u64
+        }
+    };
+    let base = std::env::temp_dir().join(format!(
+        "hogman-hostd-folder-val-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dir = base.join("real-share");
+    let nested_dir = real_dir.join("child");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let regular_file = base.join("plain.txt");
+    std::fs::write(&regular_file, b"hello").unwrap();
+
+    let policy = TargetValidationPolicy::default();
+
+    // Valid absolute real directory succeeds (including under macOS /var -> /private/var).
+    assert!(validate_folder_target(&real_dir, &policy).is_ok());
+    assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
+
+    // Relative, empty, root, missing, file, and '..'/'.' traversal paths are rejected.
+    assert!(validate_folder_target(std::path::Path::new(""), &policy).is_err());
+    assert!(validate_folder_target(std::path::Path::new("relative/dir"), &policy).is_err());
+    assert!(validate_folder_target(std::path::Path::new("/"), &policy).is_err());
+    assert!(validate_folder_target(&base.join("does-not-exist"), &policy).is_err());
+    assert!(validate_folder_target(&regular_file, &policy).is_err());
+    assert!(validate_folder_target(&nested_dir.join(".."), &policy).is_err());
+    assert!(validate_folder_target(&real_dir.join("."), &policy).is_err());
+
+    #[cfg(unix)]
+    {
+        // Symlink as final share root MUST fail closed.
+        let link_root = base.join("link-root");
+        std::os::unix::fs::symlink(&real_dir, &link_root).unwrap();
+        assert!(
+            validate_folder_target(&link_root, &policy).is_err(),
+            "symlinked share root must be refused"
+        );
+        assert!(
+            crate::folder::ConfinedFolderServer::open(&link_root, false).is_err(),
+            "ConfinedFolderServer::open must refuse symlinked share root"
+        );
+
+        // Symlink as an intermediate path component MUST fail closed.
+        let via_mid_link = link_root.join("child");
+        assert!(
+            validate_folder_target(&via_mid_link, &policy).is_err(),
+            "intermediate symlink component in folder target must be refused"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden_roots() {
+    use super::target_validation::validate_folder_target_with_home;
+
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "hogman-hostd-sensitive-folder-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let fake_home = base.join("fake-home");
+    let home_hogman = fake_home.join(".hogman");
+    let home_ssh = fake_home.join(".ssh");
+    let home_media_photos = fake_home.join("Media").join("Photos");
+    let dot_secret = base.join(".secret");
+    let dot_secret_child = dot_secret.join("nested");
+    let hostd_state = base.join("hostd-state");
+    let hostd_keys = hostd_state.join("keys");
+    let hostd_acme = hostd_state.join("acme");
+    let hostd_logs = hostd_state.join("logs");
+    let hostd_shares_dir = hostd_state.join("shares");
+    let hostd_pid_dir = hostd_state.join("run");
+    let hostd_cert_dir = hostd_state.join("certs");
+    let hostd_acme_child = hostd_acme.join("inner");
+    let safe_share = base.join("public-share");
+
+    for dir in [
+        &fake_home,
+        &home_hogman,
+        &home_ssh,
+        &home_media_photos,
+        &dot_secret_child,
+        &hostd_keys,
+        &hostd_acme_child,
+        &hostd_logs,
+        &hostd_shares_dir,
+        &hostd_pid_dir,
+        &hostd_cert_dir,
+        &safe_share,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut cfg = base_test_config(&"aa".repeat(32));
+    cfg.authority_log_path = Some(hostd_logs.join("authority.log"));
+    cfg.host_secret_key_file = Some(hostd_keys.join("hostd.key"));
+    cfg.acme_storage_dir = Some(hostd_acme.clone());
+    cfg.shares_file = Some(hostd_shares_dir.join("shares.json"));
+    cfg.cert_status_file = Some(hostd_cert_dir.join("cert_status.json"));
+    cfg.pid_file = Some(hostd_pid_dir.join("hostd.pid"));
+
+    let policy = cfg.target_validation_policy(std::iter::empty());
+
+    // 1. Safe non-dot subdirectory under $HOME and under temp_dir MUST remain allowed.
+    assert!(
+        validate_folder_target_with_home(&home_media_photos, &policy, Some(&fake_home)).is_ok(),
+        "$HOME/Media/Photos must remain allowed"
+    );
+    assert!(
+        validate_folder_target_with_home(&safe_share, &policy, Some(&fake_home)).is_ok(),
+        "sibling non-sensitive temp directory must remain allowed"
+    );
+
+    // 2. Dot-prefixed components (~/.hogman, ~/.ssh, .secret, .secret/nested) MUST fail closed.
+    for dot_path in [&home_hogman, &home_ssh, &dot_secret, &dot_secret_child] {
+        assert!(
+            validate_folder_target_with_home(dot_path, &policy, Some(&fake_home)).is_err(),
+            "dot-prefixed path {} MUST be refused",
+            dot_path.display()
+        );
+    }
+
+    // 3. $HOME itself (both synthetic and real env $HOME) MUST fail closed.
+    assert!(
+        validate_folder_target_with_home(&fake_home, &policy, Some(&fake_home)).is_err(),
+        "synthetic $HOME itself MUST be refused"
+    );
+    if let Some(real_home) = std::env::var_os("HOME") {
+        let real_home_path = PathBuf::from(real_home);
+        if real_home_path.is_absolute() && real_home_path.is_dir() {
+            assert!(
+                validate_folder_target(&real_home_path, &policy).is_err(),
+                "real $HOME {} MUST be refused",
+                real_home_path.display()
+            );
+            assert!(
+                validate_folder_target(&real_home_path.join(".hogman"), &policy).is_err(),
+                "real ~/.hogman MUST be refused"
+            );
+        }
+    }
+
+    // 4. System sensitive directories MUST fail closed.
+    for sys_dir in [
+        "/etc",
+        "/private/etc",
+        "/etc/ssh",
+        "/root",
+        "/var/lib",
+        "/private/var/lib",
+        "/var/lib/hogman",
+        "/proc",
+        "/sys",
+        "/dev",
+    ] {
+        assert!(
+            validate_folder_target_with_home(
+                std::path::Path::new(sys_dir),
+                &policy,
+                Some(&fake_home)
+            )
+            .is_err(),
+            "system sensitive directory {sys_dir} MUST be refused"
+        );
+    }
+
+    // 5. Directories equal to, inside, or containing any HostdConfig state/key/ACME/config/PID dir MUST fail closed.
+    for forbidden_target in [
+        &hostd_state,       // ancestor containing keys/acme/logs/shares/pid/certs
+        &base,              // ancestor containing hostd_state
+        &hostd_keys,        // host_secret_key_file parent
+        &hostd_acme,        // acme_storage_dir itself
+        &hostd_acme_child,  // inside acme_storage_dir
+        &hostd_logs,        // authority_log_path parent
+        &hostd_shares_dir,  // shares_file parent
+        &hostd_cert_dir,    // cert_status_file parent
+        &hostd_pid_dir,     // pid_file parent
+    ] {
+        assert!(
+            validate_folder_target_with_home(forbidden_target, &policy, Some(&fake_home)).is_err(),
+            "hostd sensitive directory {} MUST be refused",
+            forbidden_target.display()
+        );
+    }
+
+    // 6. OS prefix symlink normalization (/tmp vs /private/tmp on macOS):
+    let tmp_alias_base = PathBuf::from(format!(
+        "/tmp/hogman-hostd-alias-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_alias_base);
+    let tmp_state = tmp_alias_base.join("state");
+    std::fs::create_dir_all(&tmp_state).unwrap();
+    if let Ok(canon_state) = std::fs::canonicalize(&tmp_state) {
+        let alias_policy = TargetValidationPolicy::default()
+            .with_forbidden_folder_roots([tmp_state.clone()]);
+        assert!(
+            validate_folder_target_with_home(&canon_state, &alias_policy, Some(&fake_home))
+                .is_err(),
+            "canonicalized {} must match /tmp forbidden root {}",
+            canon_state.display(),
+            tmp_state.display()
+        );
+        let reverse_policy = TargetValidationPolicy::default()
+            .with_forbidden_folder_roots([canon_state]);
+        assert!(
+            validate_folder_target_with_home(&tmp_state, &reverse_policy, Some(&fake_home))
+                .is_err(),
+            "/tmp root {} must match canonicalized forbidden root",
+            tmp_state.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_alias_base);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-shares-file-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let folder_root = dir.join("public-files");
+    std::fs::create_dir_all(&folder_root).unwrap();
+
+    let shares_path = dir.join("shares.json");
+
+    // 1. Missing shares_file returns Ok(None) on optional load, Err on required load.
+    assert_eq!(
+        LocalSharesFile::load_from_file_optional(&shares_path).unwrap(),
+        None
+    );
+    assert!(LocalSharesFile::load_from_file(&shares_path).is_err());
+
+    // 2. Round-trip save (0600) + load + to_share_configs for Web, Folder, Game, and SubPen.
+    let subpen_id = SubPenId([0x33u8; 16]);
+    let salt = hogman_dag::ScopeSalt([0x77u8; 32]);
+    let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
+    file.upsert_share(LocalShareSpec::web("app", "http://127.0.0.1:8080"));
+    file.upsert_share(LocalShareSpec::folder("docs", &folder_root, true));
+    file.upsert_share(
+        LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565")
+            .with_subpen("ops", subpen_id, Some(salt)),
+    );
+    file.save_to_file(&shares_path).unwrap();
+
+    let saved_mode = std::fs::symlink_metadata(&shares_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(saved_mode, 0o600, "saved shares.json must have mode 0600");
+
+    let loaded = LocalSharesFile::load_from_file(&shares_path).unwrap();
+    assert_eq!(loaded, file);
+    let policy = TargetValidationPolicy::default();
+    let configs = loaded.to_share_configs("pens.example", &policy).unwrap();
+    assert_eq!(configs.len(), 3);
+    assert_eq!(configs[0].fqdn, "app--mypen.pens.example");
+    assert_eq!(configs[1].fqdn, "docs--mypen.pens.example");
+    assert_eq!(configs[2].fqdn, "mcsrv--ops--mypen.pens.example");
+
+    // 3. Mode 0400 is permitted; 0644, 0640, and 0700 (owner exec bit) MUST fail closed!
+    std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(LocalSharesFile::load_from_file(&shares_path).is_ok());
+
+    for bad_mode in [0o644u32, 0o640, 0o604, 0o660, 0o700, 0o755] {
+        std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert!(
+            LocalSharesFile::load_from_file(&shares_path).is_err(),
+            "mode {:04o} must be rejected",
+            bad_mode
+        );
+        assert!(
+            LocalSharesFile::load_from_file_optional(&shares_path).is_err(),
+            "mode {:04o} must fail closed on optional load too",
+            bad_mode
+        );
+    }
+    std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 4. Symlink to valid 0600 file and dangling symlink MUST fail closed via O_NOFOLLOW!
+    let link_shares = dir.join("shares-link.json");
+    std::os::unix::fs::symlink(&shares_path, &link_shares).unwrap();
+    assert!(LocalSharesFile::load_from_file(&link_shares).is_err());
+    assert!(LocalSharesFile::load_from_file_optional(&link_shares).is_err());
+    assert!(
+        file.save_to_file(&link_shares).is_err(),
+        "save_to_file must refuse overwriting a symlink"
+    );
+
+    let dangling_link = dir.join("dangling-shares.json");
+    std::os::unix::fs::symlink(dir.join("nonexistent-target.json"), &dangling_link).unwrap();
+    assert!(
+        LocalSharesFile::load_from_file_optional(&dangling_link).is_err(),
+        "dangling symlink must fail closed rather than returning Ok(None)"
+    );
+
+    // 5. Symlinked ancestor directory MUST fail closed on both load and save!
+    let real_sub = dir.join("real-sub");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    let real_sub_file = real_sub.join("shares.json");
+    file.save_to_file(&real_sub_file).unwrap();
+    let link_sub = dir.join("link-sub");
+    std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+    assert!(LocalSharesFile::load_from_file(&link_sub.join("shares.json")).is_err());
+    assert!(LocalSharesFile::load_from_file_optional(&link_sub.join("shares.json")).is_err());
+    assert!(file.save_to_file(&link_sub.join("other.json")).is_err());
+
+    // 6. Oversized file (> 256 KiB) MUST fail closed!
+    let oversized = dir.join("oversized.json");
+    std::fs::write(
+        &oversized,
+        vec![b' '; (MAX_LOCAL_SHARES_FILE_BYTES as usize) + 1],
+    )
+    .unwrap();
+    std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(LocalSharesFile::load_from_file(&oversized).is_err());
+
+    // 7. Unsupported schema version & duplicate FQDN fail closed!
+    let bad_ver = dir.join("bad-ver.json");
+    write_strict_owner_file(
+        &bad_ver,
+        br#"{"version": 2, "shares": []}"#,
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    assert!(LocalSharesFile::load_from_file(&bad_ver).is_err());
+
+    let dup_file = LocalSharesFile::new(
+        Some("mypen".to_owned()),
+        vec![
+            LocalShareSpec::web("app", "http://127.0.0.1:8080"),
+            LocalShareSpec::web("app", "http://127.0.0.1:8081"),
+        ],
+    );
+    assert!(dup_file.to_share_configs("pens.example", &policy).is_err());
+
+    // 8. PID file write (0600), exclusive hostd.pid.lock flock, symlink rejection, and clean removal on Drop!
+    let pid_path = dir.join("hostd.pid");
+    let pid_lock = pid_lock_path(&pid_path);
+    {
+        let guard = write_pid_file(&pid_path).unwrap();
+        let pid_mode = std::fs::symlink_metadata(&pid_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(pid_mode, 0o600);
+        let lock_mode = std::fs::symlink_metadata(&pid_lock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
+        assert_eq!(read_pid_file(&pid_path).unwrap(), std::process::id());
+        assert_eq!(guard.pid(), std::process::id());
+        assert_eq!(guard.lock_path(), pid_lock.as_path());
+
+        // Probing `<pid_path>.lock` on a fresh FD MUST report WouldBlock while guard is held.
+        let probe = std::fs::File::open(&pid_lock).unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "PidFileGuard MUST hold an exclusive flock on hostd.pid.lock"
+        );
+        // Second concurrent write_pid_file against the same path MUST fail closed instead of blocking.
+        assert!(
+            write_pid_file(&pid_path).is_err(),
+            "second write_pid_file while lock is held MUST fail closed"
+        );
+
+        let pid_link = dir.join("hostd-link.pid");
+        std::os::unix::fs::symlink(&pid_path, &pid_link).unwrap();
+        assert!(read_pid_file(&pid_link).is_err());
+        assert!(write_pid_file(&pid_link).is_err());
+        assert!(
+            !pid_lock_path(&pid_link).exists(),
+            "failed write_pid_file on symlink must not leave stray lock file behind"
+        );
+
+        // Symlink at `<pid>.lock` MUST fail closed via O_NOFOLLOW!
+        let bad_lock_pid = dir.join("bad-lock.pid");
+        std::os::unix::fs::symlink(&pid_lock, pid_lock_path(&bad_lock_pid)).unwrap();
+        assert!(
+            write_pid_file(&bad_lock_pid).is_err(),
+            "symlinked hostd.pid.lock MUST fail closed"
+        );
+    }
+    assert!(
+        !pid_path.exists(),
+        "PidFileGuard drop must remove hostd.pid cleanly"
+    );
+    assert!(
+        !pid_lock.exists(),
+        "PidFileGuard drop must remove hostd.pid.lock cleanly"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruning() {
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-cert-status-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. D-56 sanitization: control chars, BiDi overrides, non-printable ASCII escaped;
+    //    exact >160 char replacement (NEVER truncated!).
+    assert_eq!(
+        sanitize_cert_status_error("DNS failed\n\x1b[31mred\x1b[0m"),
+        "DNS failed\\u{000A}\\u{001B}[31mred\\u{001B}[0m"
+    );
+    assert_eq!(
+        sanitize_cert_status_error("bad\u{202E}bidi\u{2066}iso"),
+        "bad\\u{202E}bidi\\u{2066}iso"
+    );
+    let exact_160 = format!("{}err!", "err ".repeat(39));
+    assert_eq!(exact_160.chars().count(), MAX_CERT_STATUS_ERROR_CHARS);
+    assert_eq!(sanitize_cert_status_error(&exact_160), exact_160);
+    let over_160 = format!("{exact_160}!");
+    assert_eq!(
+        sanitize_cert_status_error(&over_160),
+        CERT_STATUS_FALLBACK_ERROR_MESSAGE
+    );
+    // Raw <= 160 chars that expands past 160 chars after escaping must ALSO be replaced
+    // wholesale (never truncated!).
+    let expands_over_160 = "\n".repeat(25); // 25 * 8 = 200 chars > 160
+    assert_eq!(
+        sanitize_cert_status_error(&expands_over_160),
+        CERT_STATUS_FALLBACK_ERROR_MESSAGE
+    );
+
+    // 2. Zero secret / ACME order URL leakage!
+    for secret_msg in [
+        "failed order https://acme-v02.api.letsencrypt.org/acme/order/123/456",
+        "http://127.0.0.1:8080/v1/txt failed",
+        "-----BEGIN PRIVATE KEY-----abc",
+        "Authorization: Bearer supersecret",
+        "hmac_b64url invalid",
+        "account_key corrupt",
+        "token failed: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(
+            sanitize_cert_status_error(secret_msg),
+            CERT_STATUS_FALLBACK_ERROR_MESSAGE,
+            "sensitive error {secret_msg:?} must be replaced wholesale"
+        );
+    }
+
+    // 3. Rate limit scope sanitization and real Retry-After classification (#4450).
+    assert_eq!(sanitize_rate_limit_scope("Pen_Limit"), "pen_limit");
+    assert_eq!(sanitize_rate_limit_scope("bad\nscope"), "rate_limit");
+    assert_eq!(
+        classify_acme_error_for_cert_status(&hogman_acme::AcmeError::RateLimited {
+            retry_after_unix: Some(1_750_000_900),
+            scope: "pen".to_owned(),
+            message: "ns1 429 https://ns1.example/v1/txt secret_token_12345678901234567890123456789012"
+                .to_owned(),
+        }),
+        ShareCertStatus::RateLimited {
+            retry_after_unix: 1_750_000_900,
+            scope: "pen".to_owned(),
+        }
+    );
+    // 429 WITHOUT a real Retry-After MUST NOT invent a guessed timestamp!
+    assert!(matches!(
+        classify_acme_error_for_cert_status(&hogman_acme::AcmeError::RateLimited {
+            retry_after_unix: None,
+            scope: "pen".to_owned(),
+            message: "429 without header".to_owned(),
+        }),
+        ShareCertStatus::Error { .. }
+    ));
+
+    // 4. Atomic 0600 write + O_NOFOLLOW + mode check + pruning.
+    let status_path = dir.join("cert_status.json");
+    let mut file = CertStatusFile::new();
+    assert!(file.set_share(
+        "App--MyPen.pens.example.",
+        ShareCertStatus::Ready {
+            issued_at_unix: 1_750_000_123,
+        }
+    ));
+    assert!(file.set_share(
+        "old--mypen.pens.example",
+        ShareCertStatus::Minting {
+            started_at_unix: 1_750_000_100,
+        }
+    ));
+    assert!(file.set_share(
+        "rl--mypen.pens.example",
+        ShareCertStatus::rate_limited(1_750_000_999, "pen")
+    ));
+    assert!(file.set_share(
+        "err--mypen.pens.example",
+        ShareCertStatus::error("https://acme.example/order/secret")
+    ));
+    file.save_to_file(&status_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&status_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600, "cert_status.json must be written 0600");
+    }
+
+    let loaded = CertStatusFile::load_from_file(&status_path).unwrap();
+    assert_eq!(loaded.version, CERT_STATUS_FILE_VERSION);
+    assert_eq!(
+        loaded.shares.get("app--mypen.pens.example"),
+        Some(&ShareCertStatus::Ready {
+            issued_at_unix: 1_750_000_123
+        })
+    );
+    assert_eq!(
+        loaded.shares.get("rl--mypen.pens.example"),
+        Some(&ShareCertStatus::RateLimited {
+            retry_after_unix: 1_750_000_999,
+            scope: "pen".to_owned(),
+        })
+    );
+    assert_eq!(
+        loaded.shares.get("err--mypen.pens.example"),
+        Some(&ShareCertStatus::Error {
+            message: CERT_STATUS_FALLBACK_ERROR_MESSAGE.to_owned(),
+        })
+    );
+
+    // Prune deleted shares cleanly.
+    let active: std::collections::HashSet<String> =
+        ["app--mypen.pens.example".to_owned()].into_iter().collect();
+    assert!(file.prune_to_active(&active));
+    file.save_to_file(&status_path).unwrap();
+    let pruned = CertStatusFile::load_from_file(&status_path).unwrap();
+    assert_eq!(pruned.shares.len(), 1);
+    assert!(pruned.shares.contains_key("app--mypen.pens.example"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Symlink MUST fail closed on both read and write (O_NOFOLLOW).
+        let link = dir.join("cert_status_link.json");
+        std::os::unix::fs::symlink(&status_path, &link).unwrap();
+        assert!(CertStatusFile::load_from_file(&link).is_err());
+        assert!(file.save_to_file(&link).is_err());
+
+        // Unsafe permissions (0644) MUST fail closed on read.
+        std::fs::set_permissions(&status_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(CertStatusFile::load_from_file(&status_path).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wildcard_self_listener_blocks_rfc1918_and_ula_web_and_game_targets() {
+    let policy = TargetValidationPolicy::with_self_listeners(
+        [],
+        [
+            SocketAddr::from(([0, 0, 0, 0], 7842)),
+            SocketAddr::from(([0u16; 8], 7843)),
+        ],
+    );
+
+    for blocked_web in [
+        "http://192.168.1.50:7842",
+        "http://10.0.0.5:7842",
+        "http://[fd00::1]:7842",
+        "http://127.0.0.1:7842",
+        "http://localhost:7842",
+        "http://192.168.1.50:7843",
+        "http://[fd00::1]:7843",
+    ] {
+        assert!(
+            validate_web_target(blocked_web, &policy).is_err(),
+            "wildcard self-listener MUST block web target {blocked_web}"
+        );
+    }
+    for blocked_game in [
+        "192.168.1.50:7842",
+        "10.0.0.5:7842",
+        "[fd00::1]:7842",
+        "127.0.0.1:7842",
+        "192.168.1.50:7843",
+        "[fd00::1]:7843",
+    ] {
+        assert!(
+            validate_game_target("udp", blocked_game, &policy).is_err(),
+            "wildcard self-listener MUST block game target {blocked_game}"
+        );
+    }
+
+    // Non-colliding ports on RFC1918/ULA remain permitted.
+    assert!(validate_web_target("http://192.168.1.50:8080", &policy).is_ok());
+    assert!(validate_web_target("http://[fd00::1]:8080", &policy).is_ok());
+    assert!(validate_game_target("udp", "192.168.1.50:25565", &policy).is_ok());
 }

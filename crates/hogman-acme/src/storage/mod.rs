@@ -262,6 +262,18 @@ impl AcmeStorage {
         error_msg: &str,
         retry_after_secs: Option<u64>,
     ) -> Result<RetryEntry> {
+        self.record_failure_with_scope(fqdn, error_msg, retry_after_secs, None)
+    }
+
+    /// Records a failure for `fqdn` with optional explicit server `retry_after_secs` and
+    /// `rate_limit_scope` metadata persisted into `retry.json`.
+    pub fn record_failure_with_scope(
+        &self,
+        fqdn: &str,
+        error_msg: &str,
+        retry_after_secs: Option<u64>,
+        rate_limit_scope: Option<&str>,
+    ) -> Result<RetryEntry> {
         let _lock = self.try_lock("retry-state")?;
         let mut state = self.load_retry_state().unwrap_or_default();
         let prev_failures = state.entries.get(fqdn).map_or(0, |e| e.failures);
@@ -276,6 +288,7 @@ impl AcmeStorage {
             next_attempt_unix: now.saturating_add(i64::try_from(delay_secs).unwrap_or(3600)),
             last_error: error_msg.to_owned(),
             explicit_retry_after: retry_after_secs.is_some(),
+            rate_limit_scope: rate_limit_scope.map(str::to_owned),
         };
         state.entries.insert(fqdn.to_owned(), entry.clone());
         self.save_retry_state(&state)?;

@@ -256,12 +256,16 @@ fn apply_verified_state_progress_to_record(
         rec.head_seq = observed_seq;
         rec.head_hash = observed_hash;
         rec.directory_seq = 0;
+        rec.reset_host_shares_for_new_epoch();
+        rec.auto_renew_grants.clear();
         dirty = true;
     } else if observed_epoch == rec.min_owner_epoch {
         if observed_epoch > rec.owner_epoch {
             rec.owner_epoch = observed_epoch;
             rec.pk_owner = state.pk_owner();
             rec.directory_seq = 0;
+            rec.reset_host_shares_for_new_epoch();
+            rec.auto_renew_grants.clear();
             dirty = true;
         }
         if observed_seq > rec.head_seq
@@ -271,6 +275,7 @@ fn apply_verified_state_progress_to_record(
         {
             if state.gmk_epoch() != rec.gmk_epoch {
                 rec.directory_seq = 0;
+                rec.reset_host_shares_for_new_epoch();
             }
             rec.head_seq = observed_seq;
             rec.head_hash = observed_hash;

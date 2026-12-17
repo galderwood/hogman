@@ -8,10 +8,14 @@ use hogman_dag::names::ShareLabel;
 use hogman_dag::{AuthorityState, GroupId, SubPenId};
 
 use crate::admin_ui::{
-    AdminDashboardSnapshot, AdminMemberView, AdminPenView, AdminShareView, AdminSubPenView,
+    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
+    AdminPenView, AdminShareView, AdminSubPenView,
 };
 use crate::native_host::{NativeHostSnapshot, NativePenEntry};
+use crate::ops;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
+
+use super::autorenew::collect_expiring_cert_grants;
 
 /// Builds a populated [`AdminDashboardSnapshot`] from `store`, merging persisted verified
 /// Layer-0 `AuthorityState` membership/Sub-Pen data with each pen's decrypted
@@ -23,10 +27,12 @@ pub fn build_admin_dashboard_snapshot(
     let mut records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
     records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug).then_with(|| a.group_id.cmp(&b.group_id)));
 
+    let state_dir = store.root_dir().to_path_buf();
     let mut pens = Vec::with_capacity(records.len());
     for rec in &records {
         let authority = store.load_pen_authority_log(&rec.group_id).ok().flatten();
         pens.push(build_admin_pen_view(
+            &state_dir,
             rec,
             authority.as_ref(),
             proxy_ports.get(&rec.group_id).copied(),
@@ -40,6 +46,7 @@ pub fn build_admin_dashboard_snapshot(
 }
 
 fn build_admin_pen_view(
+    state_dir: &std::path::Path,
     rec: &PenClientRecord,
     authority: Option<&AuthorityState>,
     proxy_port: Option<u16>,
@@ -129,10 +136,42 @@ fn build_admin_pen_view(
     let mut subpens: Vec<AdminSubPenView> = subpen_map.into_values().collect();
     subpens.sort_by(|a, b| a.slug.cmp(&b.slug));
 
-    // 3. Shares: map directory.shares into canonical AdminShareView entries,
-    // dropping any entry whose validated ShareLabel or FQDN fails to construct.
+    // 3. Shares: prefer fail-closed `resolve_effective_pen_shares` (merging Owner directory +
+    //    verified anti-hijack pinned SignedHostShares) when verified Layer-0 state is present,
+    //    and enrich non-game shares with validated local `0600` `cert_status.json` state (#4441).
+    let now_unix = ops::unix_now_secs();
+    let cert_status_path = ops::default_cert_status_path(&ops::default_shares_file_path(
+        state_dir,
+        &rec.group_id,
+    ));
+    let local_cert_status = ops::load_cert_status_file_optional(&cert_status_path)
+        .ok()
+        .flatten();
+    let lookup_cert_status = |fqdn: &str| -> Option<String> {
+        let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+        local_cert_status
+            .as_ref()
+            .and_then(|f| f.shares.get(&key))
+            .map(|st| st.display_summary(now_unix))
+    };
+
     let mut shares = Vec::new();
-    if let Some(d) = dir {
+    if let Some(state) = authority {
+        for route in ops::resolve_effective_pen_shares(state, rec, now_unix) {
+            let cert_status = if route.kind == hogman_dag::HostShareKind::Game {
+                None
+            } else {
+                lookup_cert_status(&route.fqdn)
+            };
+            shares.push(AdminShareView {
+                share_slug: route.share_slug,
+                subpen_slug: route.subpen_slug,
+                fqdn: route.fqdn,
+                display_name: route.display_name,
+                cert_status,
+            });
+        }
+    } else if let Some(d) = dir {
         for (share_key, def) in &d.shares {
             let subpen_slug = match def.subpen_id {
                 Some(id) => match d.subpens.get(&id) {
@@ -152,15 +191,46 @@ fn build_admin_pen_view(
             let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
                 continue;
             };
+            let cert_status = lookup_cert_status(&fqdn);
             shares.push(AdminShareView {
                 share_slug: def.share_slug.clone(),
                 subpen_slug,
                 fqdn,
                 display_name: def.display_name.clone(),
+                cert_status,
             });
         }
     }
     shares.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
+
+    // 4. Expiring CertGrants (<= 14d remaining) & recent auto-renew audit entries (#4416).
+    let expiring_cert_grants = authority
+        .map(|st| {
+            collect_expiring_cert_grants(st, rec, now_unix)
+                .into_iter()
+                .map(|g| AdminExpiringGrantView {
+                    grant_id_hex: g.grant_id.to_hex(),
+                    host_pubkey_hex: g.host_pubkey.to_hex(),
+                    scope: g.scope_label,
+                    expires_at_unix: g.expires_at_unix,
+                    remaining_secs: g.remaining_secs,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let auto_renew_audit: Vec<AdminAutoRenewAuditView> = rec
+        .auto_renew_audit
+        .iter()
+        .map(|entry| AdminAutoRenewAuditView {
+            timestamp_unix: entry.timestamp_unix,
+            old_grant_id_hex: entry.old_grant_id.to_hex(),
+            new_grant_id_hex: entry.new_grant_id.to_hex(),
+            host_pubkey_hex: entry.host_pubkey.to_hex(),
+            scope: entry.scope_label.clone(),
+            expires_at_unix: entry.expires_at_unix,
+        })
+        .collect();
 
     let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq == 0;
     let effective_port = match &rec.status {
@@ -187,6 +257,8 @@ fn build_admin_pen_view(
         members,
         subpens,
         shares,
+        expiring_cert_grants,
+        auto_renew_audit,
     }
 }
 

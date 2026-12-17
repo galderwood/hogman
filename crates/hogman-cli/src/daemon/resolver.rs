@@ -1,6 +1,7 @@
 //! Dynamic per-pen share-to-host route table, [`ShareHostResolver`] implementation,
-//! fail-closed Layer-0 `is_host_active` & Sub-Pen membership enforcement (`C4`, `#4371`, `#4375`),
-//! and verified Layer-0 peer gossip extraction for outgoing `ALPN_WEB` streams.
+//! fail-closed Layer-0 `is_host_active` + active `CertGrant` + anti-hijack host pinning
+//! (`C4`, `#4371`, `#4375`, `#4395`), and verified Layer-0 peer gossip extraction for
+//! outgoing `ALPN_WEB` streams.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -9,11 +10,13 @@ use std::sync::{Arc, RwLock};
 use url::Url;
 
 use hogman_dag::names::ShareLabel;
-use hogman_dag::{AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, SubPenId};
+use hogman_dag::{AuthorityState, CanonicalCbor, Ed25519PublicKey, SubPenId};
 use hogman_net::preamble::{MAX_PREAMBLE_GOSSIP_ENTRY_BYTES, MAX_PREAMBLE_TOTAL_BYTES};
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::blind_proxy::{GossipProvider, ShareHostResolver};
+use crate::ops::{self, ResolvedShareRoute};
+use crate::state::{PenClientRecord, canonical_share_scope_key};
 
 /// Maximum number of recent verified Layer-0 entry CBOR frames carried as peer gossip
 /// in each outgoing `ALPN_WEB` [`hogman_net::preamble::WebStreamPreamble`].
@@ -71,10 +74,12 @@ impl VerifiedAuthorityRoutes {
     }
 }
 
-/// Mutable in-memory routing snapshot for a single active pen.
+/// Mutable in-memory routing snapshot for a single active pen powered by
+/// [`ops::resolve_effective_pen_shares`].
 #[derive(Debug, Clone, Default)]
 pub struct LivePenRouteTable {
-    pub directory: Option<DirectorySnapshot>,
+    /// Fail-closed resolved shares keyed by canonical share scope key (`""/<slug>` or `<subpen>/<slug>`).
+    pub resolved_shares: HashMap<String, ResolvedShareRoute>,
     pub allowed_relay_urls: Vec<Url>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
     pub direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
@@ -91,16 +96,21 @@ pub struct LivePenRouteTable {
 }
 
 impl LivePenRouteTable {
-    /// Creates a new [`LivePenRouteTable`] populated from verified Layer-0 authority routes.
+    /// Creates a new [`LivePenRouteTable`] from pre-resolved fail-closed share routes and
+    /// verified Layer-0 authority sets.
     pub fn new(
-        directory: Option<DirectorySnapshot>,
+        resolved_shares: Vec<ResolvedShareRoute>,
         allowed_relay_urls: Vec<Url>,
         authority: VerifiedAuthorityRoutes,
         direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
         local_device_pubkey: Option<Ed25519PublicKey>,
     ) -> Self {
+        let map = resolved_shares
+            .into_iter()
+            .map(|r| (r.scope_key.clone(), r))
+            .collect();
         Self {
-            directory,
+            resolved_shares: map,
             allowed_relay_urls,
             recent_gossip_cbor: authority.recent_gossip_cbor,
             direct_addrs,
@@ -112,15 +122,37 @@ impl LivePenRouteTable {
         }
     }
 
-    /// Updates directory, allowed relay URLs, and verified Layer-0 authority sets in place,
-    /// preserving any configured direct address hints and `local_device_pubkey`.
+    /// Builds a [`LivePenRouteTable`] directly from a verified [`AuthorityState`] and
+    /// [`PenClientRecord`] via [`ops::resolve_effective_pen_shares`].
+    pub fn from_verified_state(
+        state: &AuthorityState,
+        rec: &PenClientRecord,
+        direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
+        now_unix: i64,
+    ) -> Self {
+        let authority = VerifiedAuthorityRoutes::from_authority_state(state);
+        let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
+        Self::new(
+            shares,
+            rec.allowed_relay_urls.clone(),
+            authority,
+            direct_addrs,
+            Some(rec.device_pubkey),
+        )
+    }
+
+    /// Updates resolved share routes, allowed relay URLs, and verified Layer-0 authority sets
+    /// in place, preserving any configured direct address hints and `local_device_pubkey`.
     pub fn update(
         &mut self,
-        directory: Option<DirectorySnapshot>,
+        resolved_shares: Vec<ResolvedShareRoute>,
         allowed_relay_urls: Vec<Url>,
         authority: VerifiedAuthorityRoutes,
     ) {
-        self.directory = directory;
+        self.resolved_shares = resolved_shares
+            .into_iter()
+            .map(|r| (r.scope_key.clone(), r))
+            .collect();
         self.allowed_relay_urls = allowed_relay_urls;
         self.recent_gossip_cbor = authority.recent_gossip_cbor;
         self.active_hosts = authority.active_hosts;
@@ -129,9 +161,21 @@ impl LivePenRouteTable {
         self.subpen_admins = authority.subpen_admins;
     }
 
+    /// Refreshes this route table directly from verified [`AuthorityState`] + [`PenClientRecord`].
+    pub fn update_from_verified_state(
+        &mut self,
+        state: &AuthorityState,
+        rec: &PenClientRecord,
+        now_unix: i64,
+    ) {
+        let authority = VerifiedAuthorityRoutes::from_authority_state(state);
+        let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
+        self.update(shares, rec.allowed_relay_urls.clone(), authority);
+    }
+
     /// Clears all routes, authority sets, relays, gossip frames, and direct hints on revocation or freeze.
     pub fn clear(&mut self) {
-        self.directory = None;
+        self.resolved_shares.clear();
         self.allowed_relay_urls.clear();
         self.recent_gossip_cbor.clear();
         self.direct_addrs.clear();
@@ -150,36 +194,27 @@ impl LivePenRouteTable {
         }
     }
 
-    /// Resolves a validated [`ShareLabel`] to the target host's [`PeerEndpointAddr`],
-    /// enforcing fail-closed Layer-0 `is_host_active` (`C4`) and Sub-Pen eligibility:
-    ///
-    /// 1. Matches a [`hogman_dag::ShareDefinition`] in `directory` strictly on `share_slug` and scope.
-    /// 2. Enforces `self.active_hosts.contains(&def.host_pubkey)` fail-closed (rejects demoted,
-    ///    revoked, or personal `is_host=false` devices even if still listed in the directory).
-    /// 3. For Sub-Pen shares (`def.subpen_id == Some(sp_id)`), enforces that `sp_id` exists in
-    ///    verified Layer-0 authority state, AND (when `local_device_pubkey` is set) that this
-    ///    client device is an active member/admin of `sp_id`.
-    pub fn resolve(&self, label: &ShareLabel) -> Option<PeerEndpointAddr> {
-        let dir = self.directory.as_ref()?;
-        let def = dir.shares.values().find(|def| {
-            if def.share_slug != label.share() {
-                return false;
-            }
-            match label.subpen() {
-                None => def.subpen_id.is_none(),
-                Some(sp) => def
-                    .subpen_id
-                    .and_then(|id| dir.subpens.get(&id))
-                    .is_some_and(|profile| profile.slug == sp),
-            }
-        })?;
+    /// Resolves a validated [`ShareLabel`] to the owning host's [`PeerEndpointAddr`] at `now_unix`,
+    /// enforcing fail-closed:
+    /// 1. Exact ownership match from [`ops::resolve_effective_pen_shares`] (Owner `DirectorySnapshot`
+    ///    or anti-hijack pinned `SignedHostShares` — NEVER another host that merely holds a cert!).
+    /// 2. `self.active_hosts.contains(&route.host_pubkey)` (`C4`).
+    /// 3. Active non-expired Layer-0 `CertGrant` covering the share's exact scope (`route.grant_expires_at_unix > now_unix`).
+    /// 4. For Sub-Pen shares, verified active Sub-Pen commitment and local client Sub-Pen membership.
+    pub fn resolve_at(&self, label: &ShareLabel, now_unix: i64) -> Option<PeerEndpointAddr> {
+        let scope_key = canonical_share_scope_key(label.subpen(), label.share());
+        let route = self.resolved_shares.get(&scope_key)?;
 
         // Fail-closed C4: target host MUST be an active verified Layer-0 server (`is_host_active`).
-        if !self.active_hosts.contains(&def.host_pubkey) {
+        if !self.active_hosts.contains(&route.host_pubkey) {
+            return None;
+        }
+        // Fail-closed grant expiry re-check at dial time.
+        if route.grant_expires_at_unix <= now_unix {
             return None;
         }
 
-        if let Some(sp_id) = def.subpen_id {
+        if let Some(sp_id) = route.subpen_id {
             let subpen_exists = self.active_subpens.contains(&sp_id)
                 || self.subpen_members.contains_key(&sp_id)
                 || self.subpen_admins.contains_key(&sp_id);
@@ -201,16 +236,21 @@ impl LivePenRouteTable {
             }
         }
 
-        let mut addr = PeerEndpointAddr::new(*def.host_pubkey.as_bytes());
+        let mut addr = PeerEndpointAddr::new(*route.host_pubkey.as_bytes());
         for relay in &self.allowed_relay_urls {
             addr = addr.with_relay_url(relay.clone());
         }
-        if let Some(hints) = self.direct_addrs.get(&def.host_pubkey) {
+        if let Some(hints) = self.direct_addrs.get(&route.host_pubkey) {
             for socket_addr in hints {
                 addr = addr.with_direct_addr(*socket_addr);
             }
         }
         Some(addr)
+    }
+
+    /// Resolves a validated [`ShareLabel`] using current wall-clock Unix time.
+    pub fn resolve(&self, label: &ShareLabel) -> Option<PeerEndpointAddr> {
+        self.resolve_at(label, ops::unix_now_secs())
     }
 }
 

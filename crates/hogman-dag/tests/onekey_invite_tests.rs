@@ -10,17 +10,18 @@ use hogman_dag::cbor::{
 };
 use hogman_dag::{
     DEFAULT_PEN_APEX, Ed25519SecretKey, EncryptedInviteBundle, EncryptedSubmissionMeta, EntryHash,
-    GroupId, HybridKemKeyPair, INVITE_BIND_KDF_CONTEXT, INVITE_BUNDLE_MAX_BYTES,
-    INVITE_FETCH_HASH_KDF_CONTEXT, INVITE_FETCH_KDF_CONTEXT, INVITE_ID_KDF_CONTEXT,
-    INVITE_META_KDF_CONTEXT, INVITE_SUBMISSION_META_MAX_BYTES, INVITE_SUBMIT_HASH_KDF_CONTEXT,
-    INVITE_SUBMIT_KDF_CONTEXT, INVITE_TOKEN_PREFIX, INVITE_TOKEN_VERSION_V1,
-    INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBundle, InviteId, InviteSecret, InviteSubmission,
-    InviteSubmissionMeta, MAX_INVITE_TTL_SECS, SigAlg, compute_bind_mac, decrypt_invite_bundle,
-    decrypt_submission_meta, derive_bind_key, derive_fetch_token, derive_invite_id,
-    derive_invite_meta_key, derive_invite_verify_code, derive_submit_token, encrypt_invite_bundle,
-    encrypt_submission_meta, format_invite_token, format_verify_code, hash_fetch_token,
-    hash_submit_token, normalize_member_handle, parse_invite_token, parse_verify_code,
-    verify_fetch_token, verify_submit_token,
+    GroupId, HybridKemKeyPair, INVITE_BIND_KDF_CONTEXT, INVITE_BIND_MAC_DOMAIN,
+    INVITE_BUNDLE_MAX_BYTES, INVITE_BUNDLE_PAD_BUCKETS, INVITE_FETCH_HASH_KDF_CONTEXT,
+    INVITE_FETCH_KDF_CONTEXT, INVITE_ID_KDF_CONTEXT, INVITE_META_KDF_CONTEXT,
+    INVITE_SUBMISSION_META_MAX_BYTES, INVITE_SUBMISSION_META_PAD_BUCKETS,
+    INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT, INVITE_TOKEN_PREFIX,
+    INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBundle, InviteId, InviteSecret,
+    InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS, SigAlg, compute_bind_mac,
+    decrypt_invite_bundle, decrypt_submission_meta, derive_bind_key, derive_fetch_token,
+    derive_invite_id, derive_invite_meta_key, derive_invite_verify_code, derive_submit_token,
+    encrypt_invite_bundle, encrypt_submission_meta, format_invite_token, format_verify_code,
+    hash_fetch_token, hash_submit_token, normalize_member_handle, parse_invite_token,
+    parse_verify_code, verify_fetch_token, verify_submit_token,
 };
 
 #[test]
@@ -509,4 +510,116 @@ fn encrypted_submission_meta_and_submission_bind_requested_server_registry_blind
             .verify(&bind_key, &group_id, &genesis_hash, &owner_pk, &invite_id)
             .is_err()
     );
+}
+
+#[test]
+fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_domain_tag() {
+    let secret = InviteSecret::generate().unwrap();
+    let invite_id = secret.invite_id();
+    let meta_key = secret.meta_key();
+    let bind_key = secret.bind_key();
+    let group_id = GroupId::generate().unwrap();
+    let genesis_hash = EntryHash([0x55; 32]);
+    let owner_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let dev_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    let now = 1_750_000_000i64;
+
+    // 1. InviteSubmissionMeta: short vs long handle + device_name within bucket 256 produce
+    //    IDENTICAL ciphertext lengths (256 + 16 = 272) and identical CBOR lengths!
+    let meta_short = InviteSubmissionMeta::new("a", "x", false).unwrap();
+    let meta_medium = InviteSubmissionMeta::new(
+        "alice_long_member_handle_1234",
+        "Workstation Pro 16-inch Upstairs Office",
+        true,
+    )
+    .unwrap();
+    let enc_short = encrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &meta_short).unwrap();
+    let enc_medium = encrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &meta_medium).unwrap();
+    assert_eq!(enc_short.ciphertext.len(), INVITE_SUBMISSION_META_PAD_BUCKETS[0] + 16);
+    assert_eq!(enc_short.ciphertext.len(), enc_medium.ciphertext.len());
+    assert_eq!(
+        enc_short.to_canonical_cbor().unwrap().len(),
+        enc_medium.to_canonical_cbor().unwrap().len()
+    );
+    assert!(enc_medium.to_canonical_cbor().unwrap().len() <= INVITE_SUBMISSION_META_MAX_BYTES);
+
+    // 2. InviteBundle: short vs longer bundle fields within bucket 512 produce IDENTICAL
+    //    ciphertext lengths (512 + 16 = 528) and identical CBOR lengths!
+    let bundle_short = InviteBundle {
+        group_id,
+        genesis_hash,
+        pk_owner: owner_pk,
+        pen_slug: "pen".to_owned(),
+        pen_apex: DEFAULT_PEN_APEX.to_owned(),
+        expires_at_unix: now + 3600,
+        registry_url: None,
+        relay_urls: vec![],
+        pinned_handle: None,
+    };
+    let bundle_longer = InviteBundle {
+        group_id,
+        genesis_hash,
+        pk_owner: owner_pk,
+        pen_slug: "homelab-production".to_owned(),
+        pen_apex: DEFAULT_PEN_APEX.to_owned(),
+        expires_at_unix: now + 3600,
+        registry_url: Some("https://registry.example.net".to_owned()),
+        relay_urls: vec![
+            "https://relay-1.example.net".to_owned(),
+            "https://relay-2.example.net".to_owned(),
+        ],
+        pinned_handle: Some("alice_long_member_handle".to_owned()),
+    };
+    let enc_b_short = encrypt_invite_bundle(&secret, &invite_id, &bundle_short, now).unwrap();
+    let enc_b_longer = encrypt_invite_bundle(&secret, &invite_id, &bundle_longer, now).unwrap();
+    assert_eq!(enc_b_short.ciphertext.len(), INVITE_BUNDLE_PAD_BUCKETS[0] + 16);
+    assert_eq!(enc_b_short.ciphertext.len(), enc_b_longer.ciphertext.len());
+    assert_eq!(
+        enc_b_short.to_canonical_cbor().unwrap().len(),
+        enc_b_longer.to_canonical_cbor().unwrap().len()
+    );
+
+    // Bundle crossing 512B moves cleanly into 1024B bucket and stays <= 4096B even in max bucket.
+    let mut bundle_large = bundle_longer.clone();
+    bundle_large.relay_urls = (0..18)
+        .map(|i| format!("https://relay-{i:02}.example.net/v2/path"))
+        .collect();
+    let enc_b_large = encrypt_invite_bundle(&secret, &invite_id, &bundle_large, now).unwrap();
+    assert_eq!(enc_b_large.ciphertext.len(), INVITE_BUNDLE_PAD_BUCKETS[1] + 16);
+    assert!(enc_b_large.to_canonical_cbor().unwrap().len() <= INVITE_BUNDLE_MAX_BYTES);
+    assert_eq!(
+        decrypt_invite_bundle(&secret, &invite_id, &enc_b_large, now).unwrap(),
+        bundle_large
+    );
+
+    // 3. compute_bind_mac MUST prefix INVITE_BIND_MAC_DOMAIN = b"hogman-v2-invite-bind-mac\x01"
+    //    (85a-N1) at the front of the keyed BLAKE3 input.
+    assert_eq!(INVITE_BIND_MAC_DOMAIN, b"hogman-v2-invite-bind-mac\x01");
+    let enc_meta_cbor = enc_short.to_canonical_cbor().unwrap();
+    let computed_mac = compute_bind_mac(
+        &bind_key,
+        &group_id,
+        &genesis_hash,
+        &owner_pk,
+        &invite_id,
+        &dev_pk,
+        &dev_ek,
+        &enc_short,
+    )
+    .unwrap();
+
+    let mut manual = blake3::Hasher::new_keyed(bind_key.as_bytes());
+    manual.update(b"hogman-v2-invite-bind-mac\x01");
+    manual.update(group_id.as_bytes());
+    manual.update(genesis_hash.as_bytes());
+    manual.update(owner_pk.as_bytes());
+    manual.update(invite_id.as_bytes());
+    manual.update(dev_pk.as_bytes());
+    manual.update(dev_ek.ek_x25519.as_bytes());
+    manual.update(dev_ek.ek_mlkem.as_bytes());
+    manual.update(&dev_ek.wrap_alg.as_u16().to_be_bytes());
+    manual.update(&(enc_meta_cbor.len() as u32).to_be_bytes());
+    manual.update(&enc_meta_cbor);
+    assert_eq!(computed_mac.as_bytes(), manual.finalize().as_bytes());
 }

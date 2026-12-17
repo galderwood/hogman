@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use hogman_acme::ns1::{ClockFn, system_unix_secs};
 use hogman_acme::{
     AcmeConfig, AcmeError, CertManager, Dns01Client, Ed25519HostSigner, GtsEabCredentials,
@@ -30,7 +31,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::acl::AclController;
-use crate::config::{AcmeHostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use crate::config::{
+    AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig, ShareScope, UpstreamTarget,
+    classify_acme_error_for_cert_status,
+};
 use crate::http_proxy::ShareCertResolver;
 use crate::{HostdError, Result};
 
@@ -46,7 +50,7 @@ pub struct AclBackedNs1Client {
     acl: Arc<AclController>,
     pen_apex: String,
     host_signer: Arc<Ed25519HostSigner>,
-    share_scopes: HashMap<String, ShareScope>,
+    share_scopes: ArcSwap<HashMap<String, ShareScope>>,
     acme_config: AcmeHostdConfig,
     allow_insecure_http: bool,
     custom_root_pem: Option<Vec<u8>>,
@@ -59,7 +63,7 @@ impl fmt::Debug for AclBackedNs1Client {
             .field("group_id", &self.acl.group_id())
             .field("pen_apex", &self.pen_apex)
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
-            .field("shares_count", &self.share_scopes.len())
+            .field("shares_count", &self.share_scopes.load().len())
             .field("ns1_url", &self.acme_config.ns1_url.as_str())
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
@@ -86,20 +90,24 @@ impl AclBackedNs1Client {
                 "ACME host signer public key does not match AclController host_pubkey".to_owned(),
             ));
         }
-        let normalized_scopes = share_scopes
-            .into_iter()
-            .map(|(fqdn, scope)| (fqdn.trim().trim_end_matches('.').to_ascii_lowercase(), scope))
-            .collect();
+        let normalized_scopes = normalize_share_scopes(share_scopes);
         Ok(Self {
             acl,
             pen_apex,
             host_signer,
-            share_scopes: normalized_scopes,
+            share_scopes: ArcSwap::from_pointee(normalized_scopes),
             acme_config,
             allow_insecure_http,
             custom_root_pem,
             clock,
         })
+    }
+
+    /// Atomically replaces the active share FQDN -> [`ShareScope`] lookup table
+    /// (called when `hogman-hostd` reloads `shares_file` on `SIGHUP`).
+    pub fn update_share_scopes(&self, share_scopes: HashMap<String, ShareScope>) {
+        self.share_scopes
+            .store(Arc::new(normalize_share_scopes(share_scopes)));
     }
 
     fn now_unix(&self) -> i64 {
@@ -111,26 +119,31 @@ impl AclBackedNs1Client {
     fn resolve_challenge_scope(
         &self,
         challenge_fqdn: &str,
-    ) -> hogman_acme::Result<(ShareFqdn, &ShareScope)> {
+    ) -> hogman_acme::Result<(ShareFqdn, ShareScope)> {
         let norm = challenge_fqdn
             .trim()
             .trim_end_matches('.')
             .to_ascii_lowercase();
         let parsed = ShareFqdn::parse_challenge_fqdn(&norm, &self.pen_apex)
             .map_err(|err| AcmeError::InvalidFqdn(err.to_string()))?;
-        let scope = self.share_scopes.get(parsed.as_str()).ok_or_else(|| {
-            AcmeError::DnsChallenge(format!(
-                "share FQDN {:?} is not configured on this host",
-                parsed.as_str()
-            ))
-        })?;
+        let scope = self
+            .share_scopes
+            .load()
+            .get(parsed.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                AcmeError::DnsChallenge(format!(
+                    "share FQDN {:?} is not configured on this host",
+                    parsed.as_str()
+                ))
+            })?;
         Ok((parsed, scope))
     }
 
     fn resolve_fqdn_or_challenge_scope(
         &self,
         fqdn_or_challenge: &str,
-    ) -> hogman_acme::Result<(ShareFqdn, &ShareScope)> {
+    ) -> hogman_acme::Result<(ShareFqdn, ShareScope)> {
         let norm = fqdn_or_challenge
             .trim()
             .trim_end_matches('.')
@@ -141,12 +154,17 @@ impl AclBackedNs1Client {
             ShareFqdn::parse(&norm, &self.pen_apex)
         }
         .map_err(|err| AcmeError::InvalidFqdn(err.to_string()))?;
-        let scope = self.share_scopes.get(parsed.as_str()).ok_or_else(|| {
-            AcmeError::DnsChallenge(format!(
-                "share FQDN {:?} is not configured on this host",
-                parsed.as_str()
-            ))
-        })?;
+        let scope = self
+            .share_scopes
+            .load()
+            .get(parsed.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                AcmeError::DnsChallenge(format!(
+                    "share FQDN {:?} is not configured on this host",
+                    parsed.as_str()
+                ))
+            })?;
         Ok((parsed, scope))
     }
 
@@ -201,7 +219,7 @@ impl AclBackedNs1Client {
     /// chain to `ns1` (`POST /v1/issued`) using the share's active Layer-0 `CertGrant`.
     pub async fn record_issued(&self, fqdn: &str, cert_pem: &str) -> hogman_acme::Result<()> {
         let (parsed, scope) = self.resolve_fqdn_or_challenge_scope(fqdn)?;
-        let client = self.build_scoped_ns1_client(scope).await?;
+        let client = self.build_scoped_ns1_client(&scope).await?;
         client.record_issued(parsed.as_str(), cert_pem).await
     }
 }
@@ -214,7 +232,7 @@ impl Dns01Client for AclBackedNs1Client {
     ) -> Pin<Box<dyn Future<Output = hogman_acme::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let (parsed, scope) = self.resolve_challenge_scope(challenge_fqdn)?;
-            let client = self.build_scoped_ns1_client(scope).await?;
+            let client = self.build_scoped_ns1_client(&scope).await?;
             client.present_txt(&parsed.challenge_fqdn(), txt_value).await
         })
     }
@@ -226,7 +244,7 @@ impl Dns01Client for AclBackedNs1Client {
     ) -> Pin<Box<dyn Future<Output = hogman_acme::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let (parsed, scope) = self.resolve_challenge_scope(challenge_fqdn)?;
-            let client = self.build_scoped_ns1_client(scope).await?;
+            let client = self.build_scoped_ns1_client(&scope).await?;
             client.delete_txt(&parsed.challenge_fqdn(), txt_value).await
         })
     }
@@ -239,7 +257,7 @@ impl Dns01Client for AclBackedNs1Client {
             match challenge_fqdn {
                 Some(raw) if !raw.trim().is_empty() => {
                     let (parsed, scope) = self.resolve_fqdn_or_challenge_scope(raw)?;
-                    let client = self.build_scoped_ns1_client(scope).await?;
+                    let client = self.build_scoped_ns1_client(&scope).await?;
                     client
                         .request_gts_eab_for(Some(&parsed.challenge_fqdn()))
                         .await
@@ -259,8 +277,16 @@ pub struct AcmeWorkerParams {
     pub cert_resolver: Arc<ShareCertResolver>,
     pub pen_apex: String,
     pub storage_dir: PathBuf,
+    /// Optional explicit path to the atomic `0600` `cert_status.json` file.
+    /// When `None`, defaults to `<storage_dir>/cert_status.json`.
+    pub cert_status_file: Option<PathBuf>,
     pub acme_config: AcmeHostdConfig,
     pub shares: Vec<ShareConfig>,
+    /// Optional watch channel publishing dynamically reloaded share tables from `HostdServer`
+    /// (`SIGHUP` / `reload_shares`). When `Some`, the worker stays alive even with 0 initial
+    /// shares and immediately reconciles additions and removals (issuing new certs and
+    /// unloading/GC'ing removed certs while preserving CA account keys).
+    pub shares_watch: Option<tokio::sync::watch::Receiver<Vec<ShareConfig>>>,
     pub host_secret_key_bytes: [u8; 32],
     pub allow_insecure_http: bool,
     pub clock: Option<ClockFn>,
@@ -271,8 +297,10 @@ impl fmt::Debug for AcmeWorkerParams {
         f.debug_struct("AcmeWorkerParams")
             .field("pen_apex", &self.pen_apex)
             .field("storage_dir", &self.storage_dir)
+            .field("cert_status_file", &self.cert_status_file)
             .field("acme_config", &self.acme_config)
             .field("shares_count", &self.shares.len())
+            .field("has_shares_watch", &self.shares_watch.is_some())
             .field("host_secret_key_bytes", &"<redacted>")
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
@@ -283,9 +311,10 @@ impl fmt::Debug for AcmeWorkerParams {
 /// one [`crate::HostdServer`].
 ///
 /// Builds ONE [`CertManager`] (enforcing 1 LE + 1 lazy GTS account per `hostd`/pen),
-/// garbage-collects certificates for deleted shares on startup, skips
-/// [`UpstreamTarget::Game`] shares, and wakes immediately on Layer-0 state updates
-/// (via `acl.subscribe_state_rev()`), shutdown (`cancel`), or self-revocation.
+/// garbage-collects certificates for deleted shares on startup and on live share-table
+/// reloads, skips [`UpstreamTarget::Game`] shares, and wakes immediately on Layer-0
+/// state updates (`acl.subscribe_state_rev()`), live `SIGHUP` share reloads (`shares_watch`),
+/// shutdown (`cancel`), or self-revocation.
 pub fn spawn_acme_worker(
     params: AcmeWorkerParams,
     cancel: CancellationToken,
@@ -294,18 +323,16 @@ pub fn spawn_acme_worker(
     let custom_root_pem = params.acme_config.load_custom_root_pem()?;
     let host_signer = Arc::new(Ed25519HostSigner::from_seed(&params.host_secret_key_bytes)?);
 
-    let mut managed_shares: Vec<(String, ShareScope)> = Vec::new();
-    let mut share_scopes: HashMap<String, ShareScope> = HashMap::new();
-    let mut active_fqdns: HashSet<String> = HashSet::new();
-    for share in &params.shares {
-        if matches!(share.target, UpstreamTarget::Game { .. }) {
-            continue;
-        }
-        let canonical = share.fqdn.trim().to_ascii_lowercase();
-        active_fqdns.insert(canonical.clone());
-        share_scopes.insert(canonical.clone(), share.scope.clone());
-        managed_shares.push((canonical, share.scope.clone()));
-    }
+    let mut shares_rx = params.shares_watch;
+    let initial_shares = match &mut shares_rx {
+        Some(rx) => rx.borrow_and_update().clone(),
+        None => params.shares.clone(),
+    };
+    let ManagedSharesSnapshot {
+        mut managed_shares,
+        share_scopes,
+        mut active_fqdns,
+    } = extract_managed_shares(&initial_shares);
 
     let ns1_client = Arc::new(AclBackedNs1Client::new(
         Arc::clone(&params.acl),
@@ -353,10 +380,15 @@ pub fn spawn_acme_worker(
     let cert_resolver = params.cert_resolver;
     let renewal_check_interval_secs = params.acme_config.renewal_check_interval_secs;
     let clock = params.clock.unwrap_or_else(|| Arc::new(system_unix_secs));
+    let cert_status_path = params
+        .cert_status_file
+        .unwrap_or_else(|| params.storage_dir.join("cert_status.json"));
+    let mut cert_status = CertStatusTracker::load_or_new(cert_status_path);
+    cert_status.prune(&active_fqdns);
 
     Ok(tokio::spawn(async move {
-        if managed_shares.is_empty() {
-            debug!("no non-game shares configured; ACME worker exiting cleanly");
+        if managed_shares.is_empty() && shares_rx.is_none() {
+            debug!("no non-game shares configured and no dynamic shares_watch; ACME worker exiting cleanly");
             return;
         }
 
@@ -365,11 +397,53 @@ pub fn spawn_acme_worker(
 
         loop {
             if self_revoked.is_cancelled() {
-                quarantine_clear_certs(&cert_resolver, &cert_manager);
+                quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                 break;
             }
             if cancel.is_cancelled() {
                 break;
+            }
+
+            // Observe any dynamic share-table reload BEFORE sweeping so additions/removals
+            // reconcile immediately and mid-sweep reloads wake the next select.
+            // Note: `watch::Receiver::changed()` marks the latest value as seen before
+            // returning, so compare the borrowed share table against `managed_shares`
+            // directly rather than relying on `has_changed()`.
+            if let Some(ref mut rx) = shares_rx {
+                let latest_shares = rx.borrow_and_update().clone();
+                let next = extract_managed_shares(&latest_shares);
+                if next.managed_shares != managed_shares {
+                    ns1_client.update_share_scopes(next.share_scopes);
+
+                    for old_fqdn in &active_fqdns {
+                        if !next.active_fqdns.contains(old_fqdn) {
+                            cert_resolver.remove_cert(old_fqdn);
+                            info!(
+                                fqdn = %old_fqdn,
+                                "unloaded single-SAN certificate for share removed via reload"
+                            );
+                        }
+                    }
+                    cert_status.prune(&next.active_fqdns);
+                    match cert_manager.gc_deleted_shares(&next.active_fqdns) {
+                        Ok(removed) if !removed.is_empty() => {
+                            info!(
+                                removed_count = removed.len(),
+                                "garbage-collected cached ACME certificates for removed shares while preserving CA accounts"
+                            );
+                            debug!(?removed, "garbage-collected removed share FQDNs");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                "failed to garbage-collect removed share certificates after reload"
+                            );
+                        }
+                    }
+                    managed_shares = next.managed_shares;
+                    active_fqdns = next.active_fqdns;
+                }
             }
 
             // Mark current Layer-0 state revision as observed BEFORE sweeping so any
@@ -386,13 +460,13 @@ pub fn spawn_acme_worker(
             //    (BEFORE `check_ari_renewal` `UpToDate`): immediately unload cached certs
             //    whose grant was revoked/expired/invalidated and remove stale certs from
             //    disk without touching ACME CA accounts or writing `retry.json`.
-            let mut shares_with_active_grant: Vec<(&str, &ShareScope)> = Vec::new();
+            let mut shares_with_active_grant: Vec<(String, ShareScope)> = Vec::new();
             let mut fqdns_with_active_grant: HashSet<String> = HashSet::new();
             let mut needs_ungranted_disk_gc = false;
 
             for (fqdn, scope) in &managed_shares {
                 if self_revoked.is_cancelled() {
-                    quarantine_clear_certs(&cert_resolver, &cert_manager);
+                    quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                     return;
                 }
                 if cancel.is_cancelled() {
@@ -402,7 +476,7 @@ pub fn spawn_acme_worker(
                 if let Some(grant) = acl.find_active_cert_grant_for_scope(scope, now_unix).await {
                     clamp_earlier_wakeup(&mut next_wakeup_unix, grant.expires_at_unix, now_unix);
                     fqdns_with_active_grant.insert(fqdn.clone());
-                    shares_with_active_grant.push((fqdn.as_str(), scope));
+                    shares_with_active_grant.push((fqdn.clone(), scope.clone()));
                 } else {
                     let had_mem_cert = cert_resolver.has_cert(fqdn);
                     cert_resolver.remove_cert(fqdn);
@@ -416,15 +490,27 @@ pub fn spawn_acme_worker(
                             fqdn = %fqdn,
                             "unloaded cached certificate because share has no active Layer-0 CertGrant"
                         );
+                        cert_status.set(
+                            fqdn,
+                            ShareCertStatus::error("no active Layer-0 CertGrant for share"),
+                        );
                     } else if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
                         warn!(
                             fqdn = %fqdn,
                             "Sub-Pen share is missing scope_salt; skipping ACME issuance until configured"
                         );
+                        cert_status.set(
+                            fqdn,
+                            ShareCertStatus::error("Sub-Pen share is missing scope_salt"),
+                        );
                     } else {
                         info!(
                             fqdn = %fqdn,
                             "waiting for active Layer-0 CertGrant before ACME issuance"
+                        );
+                        cert_status.set(
+                            fqdn,
+                            ShareCertStatus::error("waiting for active Layer-0 CertGrant"),
                         );
                     }
                 }
@@ -451,9 +537,10 @@ pub fn spawn_acme_worker(
 
             // 2. Only for shares with a valid active Layer-0 CertGrant, evaluate ARI
             //    renewal / cached cert loading and issue or renew as needed.
-            for (fqdn, scope) in shares_with_active_grant {
+            for (fqdn, scope) in &shares_with_active_grant {
+                let fqdn = fqdn.as_str();
                 if self_revoked.is_cancelled() {
-                    quarantine_clear_certs(&cert_resolver, &cert_manager);
+                    quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                     return;
                 }
                 if cancel.is_cancelled() {
@@ -471,7 +558,11 @@ pub fn spawn_acme_worker(
                             match cert_manager.load_certified_key(fqdn) {
                                 Ok(Some(ck)) => {
                                     if self_revoked.is_cancelled() {
-                                        quarantine_clear_certs(&cert_resolver, &cert_manager);
+                                        quarantine_clear_certs(
+                                            &cert_resolver,
+                                            &cert_manager,
+                                            &mut cert_status,
+                                        );
                                         return;
                                     }
                                     cert_resolver.insert_cert(fqdn, ck);
@@ -493,6 +584,13 @@ pub fn spawn_acme_worker(
                             }
                         };
                         if cert_loaded {
+                            let issued_at_unix = cert_manager
+                                .storage()
+                                .load_cert(fqdn)
+                                .ok()
+                                .flatten()
+                                .map_or(now_unix, |stored| stored.meta.issued_at_unix);
+                            cert_status.set(fqdn, ShareCertStatus::Ready { issued_at_unix });
                             let candidate = next_check_unix
                                 .map_or(renew_at_unix, |nc| nc.min(renew_at_unix));
                             clamp_earlier_wakeup(&mut next_wakeup_unix, candidate, now_unix);
@@ -512,16 +610,43 @@ pub fn spawn_acme_worker(
                             %err,
                             "ACME ARI renewal check failed; retrying on next sweep"
                         );
+                        if !cert_resolver.has_cert(fqdn) {
+                            cert_status.set(fqdn, classify_acme_error_for_cert_status(&err));
+                        }
                         continue;
                     }
                 }
 
                 // 3. Issue or renew via CertManager and hot-swap live into ShareCertResolver.
+                let attempt_now = clock();
+                if !cert_resolver.has_cert(fqdn)
+                    && !cert_status.is_rate_limited_after(fqdn, attempt_now)
+                {
+                    cert_status.set(
+                        fqdn,
+                        ShareCertStatus::Minting {
+                            started_at_unix: attempt_now,
+                        },
+                    );
+                }
+
                 match cert_manager.ensure_certificate(fqdn).await {
                     Ok(issued) => {
                         if self_revoked.is_cancelled() {
-                            quarantine_clear_certs(&cert_resolver, &cert_manager);
+                            quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                             return;
+                        }
+                        if shares_rx
+                            .as_ref()
+                            .is_some_and(|rx| !share_list_contains_non_game(&rx.borrow(), fqdn))
+                        {
+                            cert_resolver.remove_cert(fqdn);
+                            cert_status.remove(fqdn);
+                            debug!(
+                                fqdn = %fqdn,
+                                "skipping certificate install because share was removed mid-issuance"
+                            );
+                            continue;
                         }
                         if acl
                             .find_active_cert_grant_for_scope(scope, clock())
@@ -531,6 +656,10 @@ pub fn spawn_acme_worker(
                             cert_resolver.remove_cert(fqdn);
                             fqdns_with_active_grant.remove(fqdn);
                             let _ = cert_manager.gc_deleted_shares(&fqdns_with_active_grant);
+                            cert_status.set(
+                                fqdn,
+                                ShareCertStatus::error("no active Layer-0 CertGrant for share"),
+                            );
                             warn!(
                                 fqdn = %fqdn,
                                 "unloaded cached certificate because share has no active Layer-0 CertGrant"
@@ -539,6 +668,12 @@ pub fn spawn_acme_worker(
                         }
                         match cert_resolver.insert_issued(&issued) {
                             Ok(()) => {
+                                cert_status.set(
+                                    fqdn,
+                                    ShareCertStatus::Ready {
+                                        issued_at_unix: issued.metadata.issued_at_unix,
+                                    },
+                                );
                                 info!(
                                     fqdn = %fqdn,
                                     provider = ?issued.metadata.provider,
@@ -547,6 +682,10 @@ pub fn spawn_acme_worker(
                                 );
                             }
                             Err(err) => {
+                                cert_status.set(
+                                    fqdn,
+                                    ShareCertStatus::error("failed installing issued certificate"),
+                                );
                                 warn!(
                                     fqdn = %fqdn,
                                     %err,
@@ -570,6 +709,23 @@ pub fn spawn_acme_worker(
                             retry_after_unix,
                             "ACME issuance retry backoff active"
                         );
+                        if let Ok(retry_state) = cert_manager.storage().load_retry_state()
+                            && let Some(entry) = retry_state.entries.get(fqdn)
+                        {
+                            if entry.explicit_retry_after
+                                && let Some(ref scope_label) = entry.rate_limit_scope
+                            {
+                                cert_status.set(
+                                    fqdn,
+                                    ShareCertStatus::rate_limited(retry_after_unix, scope_label),
+                                );
+                            } else if !cert_status.has_share(fqdn) {
+                                cert_status.set(
+                                    fqdn,
+                                    ShareCertStatus::error("waiting for certificate retry backoff"),
+                                );
+                            }
+                        }
                         clamp_earlier_wakeup(&mut next_wakeup_unix, retry_after_unix, now_unix);
                     }
                     Err(err) => {
@@ -578,7 +734,10 @@ pub fn spawn_acme_worker(
                             %err,
                             "ACME certificate issuance/renewal failed; waiting for backoff"
                         );
-                        if let Ok(retry_state) = cert_manager.storage().load_retry_state()
+                        cert_status.set(fqdn, classify_acme_error_for_cert_status(&err));
+                        if let Some((retry_after_unix, _)) = err.rate_limit_retry_after() {
+                            clamp_earlier_wakeup(&mut next_wakeup_unix, retry_after_unix, now_unix);
+                        } else if let Ok(retry_state) = cert_manager.storage().load_retry_state()
                             && let Some(entry) = retry_state.entries.get(fqdn)
                         {
                             clamp_earlier_wakeup(
@@ -592,7 +751,7 @@ pub fn spawn_acme_worker(
             }
 
             if self_revoked.is_cancelled() {
-                quarantine_clear_certs(&cert_resolver, &cert_manager);
+                quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                 break;
             }
             if cancel.is_cancelled() {
@@ -610,7 +769,7 @@ pub fn spawn_acme_worker(
             tokio::select! {
                 biased;
                 _ = self_revoked.cancelled() => {
-                    quarantine_clear_certs(&cert_resolver, &cert_manager);
+                    quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
                     break;
                 }
                 _ = cancel.cancelled() => break,
@@ -620,15 +779,150 @@ pub fn spawn_acme_worker(
                     }
                     debug!("Layer-0 authority state revision changed; waking ACME worker");
                 }
+                changed = wait_for_shares_change(&mut shares_rx) => {
+                    if changed.is_err() {
+                        shares_rx = None;
+                    } else {
+                        debug!("local share table changed; waking ACME worker for immediate reconciliation");
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
     }))
 }
 
-fn quarantine_clear_certs(cert_resolver: &ShareCertResolver, cert_manager: &CertManager) {
+fn normalize_share_scopes(
+    share_scopes: HashMap<String, ShareScope>,
+) -> HashMap<String, ShareScope> {
+    share_scopes
+        .into_iter()
+        .map(|(fqdn, scope)| (fqdn.trim().trim_end_matches('.').to_ascii_lowercase(), scope))
+        .collect()
+}
+
+struct ManagedSharesSnapshot {
+    managed_shares: Vec<(String, ShareScope)>,
+    share_scopes: HashMap<String, ShareScope>,
+    active_fqdns: HashSet<String>,
+}
+
+fn extract_managed_shares(shares: &[ShareConfig]) -> ManagedSharesSnapshot {
+    let mut managed_shares = Vec::new();
+    let mut share_scopes = HashMap::new();
+    let mut active_fqdns = HashSet::new();
+    for share in shares {
+        if matches!(share.target, UpstreamTarget::Game { .. }) {
+            continue;
+        }
+        let canonical = share.fqdn.trim().to_ascii_lowercase();
+        if active_fqdns.insert(canonical.clone()) {
+            share_scopes.insert(canonical.clone(), share.scope.clone());
+            managed_shares.push((canonical, share.scope.clone()));
+        }
+    }
+    ManagedSharesSnapshot {
+        managed_shares,
+        share_scopes,
+        active_fqdns,
+    }
+}
+
+fn share_list_contains_non_game(shares: &[ShareConfig], fqdn: &str) -> bool {
+    let target = fqdn.trim().to_ascii_lowercase();
+    shares.iter().any(|share| {
+        !matches!(share.target, UpstreamTarget::Game { .. })
+            && share.fqdn.trim().to_ascii_lowercase() == target
+    })
+}
+
+async fn wait_for_shares_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<Vec<ShareConfig>>>,
+) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+    match rx {
+        Some(r) => r.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+struct CertStatusTracker {
+    path: PathBuf,
+    file: CertStatusFile,
+}
+
+impl CertStatusTracker {
+    fn load_or_new(path: PathBuf) -> Self {
+        let file = match CertStatusFile::load_from_file_optional(&path) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => CertStatusFile::new(),
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    %err,
+                    "failed loading existing cert_status.json; starting fresh"
+                );
+                CertStatusFile::new()
+            }
+        };
+        Self { path, file }
+    }
+
+    fn set(&mut self, fqdn: &str, status: ShareCertStatus) {
+        if self.file.set_share(fqdn, status) {
+            self.flush();
+        }
+    }
+
+    fn remove(&mut self, fqdn: &str) {
+        if self.file.remove_share(fqdn) {
+            self.flush();
+        }
+    }
+
+    fn prune(&mut self, active_fqdns: &HashSet<String>) {
+        if self.file.prune_to_active(active_fqdns) {
+            self.flush();
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.file.clear() {
+            self.flush();
+        }
+    }
+
+    fn has_share(&self, fqdn: &str) -> bool {
+        let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.file.shares.contains_key(&key)
+    }
+
+    fn is_rate_limited_after(&self, fqdn: &str, now_unix: i64) -> bool {
+        let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+        matches!(
+            self.file.shares.get(&key),
+            Some(ShareCertStatus::RateLimited { retry_after_unix, .. }) if *retry_after_unix > now_unix
+        )
+    }
+
+    fn flush(&self) {
+        if let Err(err) = self.file.save_to_file(&self.path) {
+            warn!(
+                path = %self.path.display(),
+                %err,
+                "failed atomically saving cert_status.json"
+            );
+        }
+    }
+}
+
+fn quarantine_clear_certs(
+    cert_resolver: &ShareCertResolver,
+    cert_manager: &CertManager,
+    cert_status: &mut CertStatusTracker,
+) {
     cert_resolver.clear();
     let _ = cert_manager.gc_deleted_shares(&HashSet::new());
+    cert_status.clear();
     warn!(
         "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
     );

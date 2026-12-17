@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hogman_dag::Ed25519PublicKey;
 use hogman_net::preamble::WebStreamPreamble;
@@ -63,9 +65,24 @@ pub(super) struct ShareRoute {
     pub(super) fqdn: String,
     pub(super) scope: AclScope,
     pub(super) backend: PreparedBackend,
+    pub(super) upstream_policy: UpstreamPolicy,
     pub(super) identity_headers: IdentityHeaderConfig,
     pub(super) set_cookie_guard: SetCookieGuardMode,
     pub(super) concurrency: Arc<Semaphore>,
+}
+
+/// Pre-validated, pre-opened HTTP/HTTPS/Unix/StaticFolder routing table ready to be
+/// swapped atomically into [`HttpProxyServer`] via [`HttpProxyServer::commit_prepared_shares`].
+pub struct PreparedHttpShareTable {
+    routes: HashMap<String, Arc<ShareRoute>>,
+}
+
+impl fmt::Debug for PreparedHttpShareTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedHttpShareTable")
+            .field("routes_count", &self.routes.len())
+            .finish()
+    }
 }
 
 /// Tuning parameters for [`HttpProxyServer`].
@@ -97,7 +114,7 @@ pub struct HttpProxyServer {
     pub(super) acl: Arc<AclController>,
     pub(super) tls_acceptor: TlsAcceptor,
     pub(super) cert_resolver: Arc<ShareCertResolver>,
-    pub(super) routes: DashMap<String, Arc<ShareRoute>>,
+    pub(super) routes: ArcSwap<HashMap<String, Arc<ShareRoute>>>,
     pub(super) peer_semaphores: DashMap<Ed25519PublicKey, Arc<Semaphore>>,
     pub(super) config: HttpProxyConfig,
     pub(super) default_upstream_roots: Arc<RootCertStore>,
@@ -107,7 +124,7 @@ pub struct HttpProxyServer {
 impl fmt::Debug for HttpProxyServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpProxyServer")
-            .field("routes_count", &self.routes.len())
+            .field("routes_count", &self.routes.load().len())
             .field("config", &self.config)
             .finish()
     }
@@ -126,7 +143,7 @@ impl HttpProxyServer {
             acl,
             tls_acceptor,
             cert_resolver,
-            routes: DashMap::new(),
+            routes: ArcSwap::from_pointee(HashMap::new()),
             peer_semaphores: DashMap::new(),
             config,
             default_upstream_roots: Arc::new(default_upstream_roots),
@@ -145,10 +162,24 @@ impl HttpProxyServer {
         &self.cert_resolver
     }
 
-    /// Registers a locally configured HTTP/HTTPS/Unix/StaticFolder share route.
-    ///
-    /// Game shares are ignored here (handled by `game_host.rs`).
-    pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
+    /// Returns the number of currently active HTTP/HTTPS/Unix/StaticFolder share routes.
+    pub fn route_count(&self) -> usize {
+        self.routes.load().len()
+    }
+
+    /// Returns `true` if a share route is currently loaded for `fqdn`.
+    pub fn has_route(&self, fqdn: &str) -> bool {
+        self.routes
+            .load()
+            .contains_key(&fqdn.trim().to_ascii_lowercase())
+    }
+
+    fn build_route(
+        &self,
+        share: &ShareConfig,
+        upstream_policy: UpstreamPolicy,
+        folder_policy: &crate::config::TargetValidationPolicy,
+    ) -> Result<Option<(String, Arc<ShareRoute>)>> {
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let scope = AclScope::from(&share.scope);
 
@@ -206,11 +237,15 @@ impl HttpProxyServer {
                 root_dir,
                 allow_directory_listing,
             } => {
-                let folder = ConfinedFolderServer::open(root_dir, *allow_directory_listing)?;
+                let folder = ConfinedFolderServer::open_with_policy(
+                    root_dir,
+                    *allow_directory_listing,
+                    folder_policy,
+                )?;
                 PreparedBackend::StaticFolder(Arc::new(folder))
             }
             UpstreamTarget::Game { .. } => {
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -218,18 +253,88 @@ impl HttpProxyServer {
             fqdn: fqdn.clone(),
             scope,
             backend,
+            upstream_policy,
             identity_headers: share.identity_headers,
             set_cookie_guard: share.set_cookie_guard,
             concurrency: Arc::new(Semaphore::new(self.config.max_requests_per_share)),
         });
-        self.routes.insert(fqdn, route);
+        Ok(Some((fqdn, route)))
+    }
+
+    /// Prepares a complete replacement routing table without mutating live traffic.
+    ///
+    /// If any share fails to prepare (e.g. invalid folder root or TLS CA PEM), returns
+    /// an error and leaves the live route table completely untouched.
+    pub fn prepare_shares_with_policy(
+        &self,
+        shares: &[(ShareConfig, UpstreamPolicy)],
+        folder_policy: &crate::config::TargetValidationPolicy,
+    ) -> Result<PreparedHttpShareTable> {
+        let mut routes = HashMap::new();
+        for (share, policy) in shares {
+            if let Some((fqdn, route)) = self.build_route(share, *policy, folder_policy)? {
+                routes.insert(fqdn, route);
+            }
+        }
+        Ok(PreparedHttpShareTable { routes })
+    }
+
+    /// Atomically swaps `prepared` into the live routing table and removes TLS certificates
+    /// for any FQDNs that were present previously and are no longer served.
+    ///
+    /// Returns the list of removed HTTP/Folder share FQDNs.
+    pub fn commit_prepared_shares(&self, prepared: PreparedHttpShareTable) -> Vec<String> {
+        let next = Arc::new(prepared.routes);
+        let prev = self.routes.swap(Arc::clone(&next));
+        let mut removed = Vec::new();
+        for fqdn in prev.keys() {
+            if !next.contains_key(fqdn) {
+                self.cert_resolver.remove_cert(fqdn);
+                removed.push(fqdn.clone());
+            }
+        }
+        removed
+    }
+
+    /// Prepares and atomically replaces all live HTTP/Folder share routes using this
+    /// server's configured `upstream_policy`.
+    pub fn replace_shares(&self, shares: &[ShareConfig]) -> Result<Vec<String>> {
+        let paired: Vec<(ShareConfig, UpstreamPolicy)> = shares
+            .iter()
+            .cloned()
+            .map(|s| (s, self.config.upstream_policy))
+            .collect();
+        let default_folder_policy = crate::config::TargetValidationPolicy::default();
+        let prepared = self.prepare_shares_with_policy(&paired, &default_folder_policy)?;
+        Ok(self.commit_prepared_shares(prepared))
+    }
+
+    /// Registers a locally configured HTTP/HTTPS/Unix/StaticFolder share route.
+    ///
+    /// Game shares are ignored here (handled by `game_host.rs`).
+    pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
+        let default_folder_policy = crate::config::TargetValidationPolicy::default();
+        let Some((fqdn, route)) =
+            self.build_route(share, self.config.upstream_policy, &default_folder_policy)?
+        else {
+            return Ok(());
+        };
+        self.routes.rcu(|current| {
+            let mut next = (**current).clone();
+            next.insert(fqdn.clone(), Arc::clone(&route));
+            next
+        });
         Ok(())
     }
 
     /// Removes a share route and its certificate.
     pub fn remove_share(&self, fqdn: &str) {
         let key = fqdn.trim().to_ascii_lowercase();
-        self.routes.remove(&key);
+        self.routes.rcu(|current| {
+            let mut next = (**current).clone();
+            next.remove(&key);
+            next
+        });
         self.cert_resolver.remove_cert(&key);
     }
 
@@ -334,6 +439,7 @@ impl HttpProxyServer {
         // (and if stream_target != SNI, Triple-Lock will still return 421 cleanly!).
         let initial_scope = self
             .routes
+            .load()
             .get(&norm_target)
             .map(|r| r.scope)
             .unwrap_or(AclScope::RootPen);
@@ -505,7 +611,7 @@ impl HttpProxyServer {
         };
 
         // 2. Resolve locally configured share route.
-        let Some(route) = self.routes.get(&verified_fqdn).map(|r| Arc::clone(r.value())) else {
+        let Some(route) = self.routes.load().get(&verified_fqdn).cloned() else {
             return hardened_text_response(StatusCode::NOT_FOUND, "share not found\n");
         };
 

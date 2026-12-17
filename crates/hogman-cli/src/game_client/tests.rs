@@ -429,6 +429,7 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
             protocol: GameProtocol::TcpAndUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
+            advisory_default_port: None,
             auto_reconnect: true,
             client_addr: None,
             udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
@@ -480,6 +481,7 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
             protocol: GameProtocol::Tcp,
             local_tcp_port: 0,
             local_udp_port: 0,
+            advisory_default_port: None,
             auto_reconnect: true,
             client_addr: None,
             udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
@@ -498,4 +500,41 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
     let _ = host_task.await;
     client_ep.shutdown().await;
     host_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn advisory_game_port_fallback_handles_addr_in_use_and_permission_denied() {
+    use std::io::ErrorKind;
+
+    assert!(is_advisory_bind_fallback_error(ErrorKind::AddrInUse));
+    assert!(is_advisory_bind_fallback_error(ErrorKind::PermissionDenied));
+    assert!(!is_advisory_bind_fallback_error(ErrorKind::AddrNotAvailable));
+    assert!(!is_advisory_bind_fallback_error(ErrorKind::InvalidInput));
+
+    // Occupy a loopback TCP port and verify advisory bind falls back cleanly to ephemeral,
+    // while explicit port propagates AddrInUse.
+    let occupied_tcp = bind_exclusive_loopback(0).unwrap();
+    let busy_tcp = occupied_tcp.local_addr().unwrap().port();
+    let fallback_tcp = bind_loopback_tcp_with_advisory(0, Some(busy_tcp)).unwrap();
+    assert_ne!(fallback_tcp.local_addr().unwrap().port(), busy_tcp);
+    assert_eq!(
+        bind_loopback_tcp_with_advisory(busy_tcp, None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(fallback_tcp);
+    drop(occupied_tcp);
+
+    // Occupy a loopback UDP port and verify advisory bind falls back cleanly to ephemeral.
+    let occupied_udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let busy_udp = occupied_udp.local_addr().unwrap().port();
+    let fallback_udp = bind_loopback_udp_with_advisory(0, Some(busy_udp))
+        .await
+        .unwrap();
+    assert_ne!(fallback_udp.local_addr().unwrap().port(), busy_udp);
+    drop(fallback_udp);
+    drop(occupied_udp);
 }

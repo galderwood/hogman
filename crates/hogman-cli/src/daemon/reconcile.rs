@@ -18,11 +18,12 @@ use hogman_dag::{Ed25519SecretKey, GroupId, derive_pen_transport_key};
 use hogman_net::endpoint::PenEndpointConfig;
 
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
-use crate::ops::{self, SyncPenOutcome};
+use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
     ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
 };
 
+use super::autorenew::run_autorenew_pass_for_pen;
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
@@ -32,6 +33,7 @@ struct PenSnapshotFromDisk {
     rec: PenClientRecord,
     has_gmk: bool,
     authority_routes: VerifiedAuthorityRoutes,
+    resolved_shares: Vec<ResolvedShareRoute>,
     master_seed: [u8; 32],
 }
 
@@ -39,6 +41,7 @@ pub(super) type LockFreeSyncResult = (
     SyncPenOutcome,
     Option<PenClientRecord>,
     VerifiedAuthorityRoutes,
+    Vec<ResolvedShareRoute>,
     bool,
 );
 
@@ -56,18 +59,23 @@ impl DaemonInner {
             let master_seed = ops::load_or_init_master_seed(&keychain)?;
             let records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
             let mut out = Vec::with_capacity(records.len());
+            let now_unix = ops::unix_now_secs();
             for rec in records {
                 let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                let authority_routes = store
-                    .load_pen_authority_log(&rec.group_id)
-                    .ok()
-                    .flatten()
-                    .map(|st| VerifiedAuthorityRoutes::from_authority_state(&st))
+                let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
+                let authority_routes = authority_opt
+                    .as_ref()
+                    .map(VerifiedAuthorityRoutes::from_authority_state)
+                    .unwrap_or_default();
+                let resolved_shares = authority_opt
+                    .as_ref()
+                    .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
                     .unwrap_or_default();
                 out.push(PenSnapshotFromDisk {
                     rec,
                     has_gmk,
                     authority_routes,
+                    resolved_shares,
                     master_seed,
                 });
             }
@@ -140,7 +148,7 @@ impl DaemonInner {
                             .write()
                             .expect("route table lock poisoned")
                             .update(
-                                item.rec.directory.clone(),
+                                item.resolved_shares.clone(),
                                 item.rec.allowed_relay_urls.clone(),
                                 item.authority_routes.clone(),
                             );
@@ -170,7 +178,12 @@ impl DaemonInner {
             if needs_restart_or_start {
                 self.teardown_pen(&gid, true, false).await;
                 if let Err(err) = self
-                    .start_pen_runtime(&item.rec, sk_transport, item.authority_routes)
+                    .start_pen_runtime(
+                        &item.rec,
+                        sk_transport,
+                        item.authority_routes,
+                        item.resolved_shares,
+                    )
                     .await
                 {
                     warn!(
@@ -192,6 +205,7 @@ impl DaemonInner {
         rec: &PenClientRecord,
         sk_transport: Ed25519SecretKey,
         authority_routes: VerifiedAuthorityRoutes,
+        resolved_shares: Vec<ResolvedShareRoute>,
     ) -> anyhow::Result<()> {
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
@@ -220,7 +234,7 @@ impl DaemonInner {
             .cloned()
             .unwrap_or_default();
         let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
-            rec.directory.clone(),
+            resolved_shares,
             rec.allowed_relay_urls.clone(),
             authority_routes,
             hints,
@@ -319,7 +333,31 @@ impl DaemonInner {
                     Ok(out) if (out.revoked || out.frozen) && out.layer0_revocation_confirmed => {
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(out) => {
+                        if !out.registry_access_denied && !pen_cancel.is_cancelled() {
+                            match run_autorenew_pass_for_pen(
+                                &inner.config.state_dir,
+                                group_id,
+                                &inner.store_lock,
+                                inner.config.allow_insecure_http,
+                                ops::unix_now_secs(),
+                            )
+                            .await
+                            {
+                                Ok(ar) if !ar.renewed.is_empty() || ar.pruned > 0 => {
+                                    let _ = inner.refresh_from_store().await;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    debug!(
+                                        group_id = %group_id.to_hex(),
+                                        %err,
+                                        "auto-renew pass deferred"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     Err(err) => {
                         debug!(
                             group_id = %group_id.to_hex(),
@@ -379,7 +417,18 @@ impl DaemonInner {
                 .as_ref()
                 .map(VerifiedAuthorityRoutes::from_authority_state)
                 .unwrap_or_default();
-            (outcome, updated_rec, authority_routes, verified_revoked_or_frozen)
+            let now_unix = ops::unix_now_secs();
+            let resolved_shares = match (&state_opt, &updated_rec) {
+                (Some(st), Some(rec)) => ops::resolve_effective_pen_shares(st, rec, now_unix),
+                _ => Vec::new(),
+            };
+            (
+                outcome,
+                updated_rec,
+                authority_routes,
+                resolved_shares,
+                verified_revoked_or_frozen,
+            )
         };
 
         Ok(result)
@@ -390,7 +439,7 @@ impl DaemonInner {
         group_id: GroupId,
         from_sync_task: bool,
     ) -> anyhow::Result<SyncPenOutcome> {
-        let (outcome, updated_rec, authority_routes, verified_revoked_or_frozen) =
+        let (outcome, updated_rec, authority_routes, resolved_shares, verified_revoked_or_frozen) =
             self.sync_pen_lock_free(group_id, false).await?;
 
         if verified_revoked_or_frozen {
@@ -421,7 +470,7 @@ impl DaemonInner {
                         .write()
                         .expect("route table lock poisoned")
                         .update(
-                            rec.directory.clone(),
+                            resolved_shares,
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );

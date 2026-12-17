@@ -1,6 +1,7 @@
 //! Authenticated WebSocket `/api/ws` upgrade and session-bound live status stream.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -166,11 +167,12 @@ pub(super) fn handle_ws_upgrade(
         // `POST /api/logout` racing with authentication can never be missed.
         let mut revocation_rx = ws_state.sessions.subscribe_revocations();
 
+        // First-frame WebSocket auth NEVER extends the 2h sliding idle timer (`touch_idle = false`, `#4423`).
         let authed_session = first_msg
             .as_text()
             .and_then(|txt| serde_json::from_str::<WsClientFrame>(txt).ok())
             .and_then(|frame| match frame {
-                WsClientFrame::Auth { token } => ws_state.sessions.verify_with_expiry(&token),
+                WsClientFrame::Auth { token } => ws_state.validate_token_with_expiry(&token, false),
                 _ => None,
             });
 
@@ -201,6 +203,11 @@ pub(super) fn handle_ws_upgrade(
         let expiry_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at));
         tokio::pin!(expiry_sleep);
 
+        let watch_disk_epoch = ws_state.state_dir.is_some();
+        let mut epoch_ticker = tokio::time::interval(Duration::from_millis(200));
+        epoch_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        epoch_ticker.tick().await;
+
         loop {
             tokio::select! {
                 biased;
@@ -209,7 +216,17 @@ pub(super) fn handle_ws_upgrade(
                     break;
                 }
                 _ = &mut expiry_sleep => {
-                    ws_state.sessions.prune_expired();
+                    // Re-check without touching idle: if an authenticated HTTP API call slid the
+                    // idle window within the 12h absolute cap, reschedule; otherwise close (#4423).
+                    if let Some(next_expiry) = ws_state.validate_hash_with_expiry(&token_hash, false) {
+                        expiry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(next_expiry));
+                        continue;
+                    }
+                    ws_state
+                        .sessions
+                        .prune_expired(ws_state.current_logout_epoch());
                     let _ = ws
                         .send(Message::close(
                             Some(CloseCode::POLICY_VIOLATION),
@@ -218,8 +235,21 @@ pub(super) fn handle_ws_upgrade(
                         .await;
                     break;
                 }
+                _ = epoch_ticker.tick(), if watch_disk_epoch => {
+                    if ws_state.validate_hash_with_expiry(&token_hash, false).is_none() {
+                        let _ = ws
+                            .send(Message::close(
+                                Some(CloseCode::POLICY_VIOLATION),
+                                "session revoked",
+                            ))
+                            .await;
+                        break;
+                    }
+                }
                 changed = revocation_rx.changed() => {
-                    if changed.is_err() || !ws_state.sessions.verify_hash(&token_hash) {
+                    if changed.is_err()
+                        || ws_state.validate_hash_with_expiry(&token_hash, false).is_none()
+                    {
                         let _ = ws
                             .send(Message::close(
                                 Some(CloseCode::POLICY_VIOLATION),
@@ -233,7 +263,7 @@ pub(super) fn handle_ws_upgrade(
                     if snap_changed.is_err() {
                         break;
                     }
-                    if !ws_state.sessions.verify_hash(&token_hash) {
+                    if ws_state.validate_hash_with_expiry(&token_hash, false).is_none() {
                         let _ = ws
                             .send(Message::close(
                                 Some(CloseCode::POLICY_VIOLATION),
@@ -256,7 +286,8 @@ pub(super) fn handle_ws_upgrade(
                     if msg.is_close() {
                         break;
                     }
-                    if !ws_state.sessions.verify_hash(&token_hash) {
+                    // WebSocket frames/pings NEVER extend the 2h sliding idle timer (#4423).
+                    if ws_state.validate_hash_with_expiry(&token_hash, false).is_none() {
                         let _ = ws
                             .send(Message::close(
                                 Some(CloseCode::POLICY_VIOLATION),

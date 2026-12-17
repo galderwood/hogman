@@ -12,7 +12,7 @@ use super::errors::{
 };
 use super::{CertManager, IssuedCertificate, build_certified_key};
 use crate::ari::{
-    AcmeDirectoryInfo, eligible_replaces_cert_id, fetch_directory_info,
+    AcmeDirectoryInfo, eligible_replaces_cert_id, fetch_directory_info_at,
     should_retry_without_replaces,
 };
 use crate::fqdn::ShareFqdn;
@@ -298,7 +298,7 @@ impl CertManager {
                 return Ok(info.clone());
             }
         }
-        let info = fetch_directory_info(&self.http, directory_url).await?;
+        let info = fetch_directory_info_at(&self.http, directory_url, (self.clock)()).await?;
         let mut cache = self.directories.lock().await;
         cache.insert(directory_url.to_owned(), info.clone());
         Ok(info)

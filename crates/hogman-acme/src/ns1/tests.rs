@@ -300,3 +300,99 @@ fn ns1_client_rejects_plaintext_http_by_default_and_allows_explicit_opt_in() {
     // Standard https:// succeeds by default.
     assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example")).is_ok());
 }
+
+#[tokio::test]
+async fn ns1_429_json_retry_after_unix_is_clamped_to_30_days() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let now_unix = 1_750_000_000i64;
+
+    async fn run_429_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+    let mk_client = |base_url: String| {
+        Ns1HttpClient::new_with_insecure_http(
+            Ns1ClientConfig {
+                base_url,
+                pen_apex: "hogmanpens.example".to_owned(),
+                group_id: "11".repeat(32),
+                signer_pubkey: "22".repeat(32),
+                grant_id: "33".repeat(16),
+                scope_salt: None,
+                host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+                custom_root_pem: None,
+                request_timeout: Duration::from_secs(5),
+                clock: Some(Arc::new(move || now_unix)),
+            },
+            true,
+        )
+        .unwrap()
+    };
+
+    // 1. i64::MAX must be clamped to now_unix + MAX_HTTP_RETRY_AFTER_SECS (30 days).
+    let (url_max, h1) = run_429_server(format!(
+        "{{\"scope\":\"pen\",\"retry_after_unix\":{}}}",
+        i64::MAX
+    ))
+    .await;
+    let err1 = mk_client(url_max)
+        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
+        .await
+        .expect_err("HTTP 429 must return RateLimited");
+    h1.await.unwrap();
+    match err1 {
+        AcmeError::RateLimited {
+            retry_after_unix,
+            scope,
+            ..
+        } => {
+            assert_eq!(scope, "pen");
+            assert_eq!(
+                retry_after_unix,
+                Some(now_unix + crate::ari::MAX_HTTP_RETRY_AFTER_SECS),
+                "retry_after_unix=i64::MAX MUST clamp to now_unix + 30 days"
+            );
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    // 2. Normal in-range retry_after_unix passes through unchanged.
+    let (url_ok, h2) = run_429_server(format!(
+        "{{\"scope\":\"host\",\"retry_after_unix\":{}}}",
+        now_unix + 300
+    ))
+    .await;
+    let err2 = mk_client(url_ok)
+        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
+        .await
+        .expect_err("HTTP 429 must return RateLimited");
+    h2.await.unwrap();
+    match err2 {
+        AcmeError::RateLimited {
+            retry_after_unix,
+            scope,
+            ..
+        } => {
+            assert_eq!(scope, "host");
+            assert_eq!(retry_after_unix, Some(now_unix + 300));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}

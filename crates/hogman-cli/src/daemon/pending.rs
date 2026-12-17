@@ -139,7 +139,7 @@ impl DaemonInner {
                 }
 
                 match inner.sync_pen_lock_free(group_id, true).await {
-                    Ok((out, _, _, _))
+                    Ok((out, _, _, _, _))
                         if out.head_seq > 0 && out.gmk_unwrap_ok && !out.revoked && !out.frozen =>
                     {
                         info!(
@@ -159,7 +159,7 @@ impl DaemonInner {
                         let _ = inner.refresh_from_store().await;
                         break;
                     }
-                    Ok((out, _, _, _)) if out.registry_access_denied && !out.revoked => {
+                    Ok((out, _, _, _, _)) if out.registry_access_denied && !out.revoked => {
                         debug!(
                             group_id = %group_id.to_hex(),
                             "pending join still awaiting owner approval (HTTP 403)"

@@ -19,8 +19,13 @@ use super::secret_io::{
     validate_control_plane_url,
 };
 use super::share::{ShareConfig, UpstreamTarget};
+use super::shares_file::LocalSharesFile;
+use super::target_validation::{
+    TargetValidationPolicy, check_forbidden_self_target, validate_folder_path_policy,
+    validate_folder_target,
+};
 use crate::sidecar::CaBundleConfig;
-use crate::ssrf::UpstreamPolicy;
+use crate::ssrf::{UpstreamPolicy, unmap_ip};
 use crate::{HostdError, Result};
 
 /// Default per-peer concurrent HTTP/WebSocket stream ceiling.
@@ -248,6 +253,22 @@ pub struct HostdConfig {
     /// Strictly local share configurations (HTTP/HTTPS/Unix/StaticFolder/Game).
     #[serde(default)]
     pub shares: Vec<ShareConfig>,
+    /// Optional path to a `0600`/`0400` `O_NOFOLLOW` JSON local shares file (`LocalSharesFile`)
+    /// dynamically reloaded on `SIGHUP` without restarting `hogman-hostd`.
+    /// If the file does not exist yet on startup, `hogman-hostd` starts cleanly with 0 file shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares_file: Option<PathBuf>,
+    /// Optional path to a `0600` `O_NOFOLLOW` PID file written while `hogman-hostd` is running
+    /// and removed cleanly on shutdown so `hogman share` can safely locate and `SIGHUP` the
+    /// local same-UID daemon without a control socket. Defaults to `<shares_file_dir>/hostd.pid`
+    /// when `shares_file` is configured and `pid_file` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_file: Option<PathBuf>,
+    /// Optional path to a `0600` `O_NOFOLLOW` JSON certificate status file (`CertStatusFile`)
+    /// updated atomically by the ACME worker. Defaults to `<shares_file_dir>/cert_status.json`
+    /// when `shares_file` is configured, or `<acme_storage_dir>/cert_status.json` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_status_file: Option<PathBuf>,
     /// Maximum concurrent `ALPN_WEB` streams per remote peer.
     #[serde(default = "default_max_streams_per_peer")]
     pub max_streams_per_peer: usize,
@@ -299,6 +320,9 @@ impl fmt::Debug for HostdConfig {
             .field("sealed_sidecar", &self.sealed_sidecar)
             .field("upstream_policy", &self.upstream_policy)
             .field("shares_count", &self.shares.len())
+            .field("shares_file", &self.shares_file)
+            .field("pid_file", &self.pid_file)
+            .field("cert_status_file", &self.cert_status_file)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
             .field("max_requests_per_share", &self.max_requests_per_share)
             .finish()
@@ -448,6 +472,140 @@ impl HostdConfig {
         Duration::from_millis(self.http_header_timeout_ms.max(100))
     }
 
+    /// Returns the effective PID file path: explicit `pid_file` if set, otherwise
+    /// `<shares_file_dir>/hostd.pid` when `shares_file` is configured.
+    pub fn effective_pid_file(&self) -> Option<PathBuf> {
+        if let Some(ref path) = self.pid_file {
+            return Some(path.clone());
+        }
+        self.shares_file.as_ref().and_then(|sf| {
+            sf.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|dir| dir.join("hostd.pid"))
+        })
+    }
+
+    /// Returns the effective `cert_status.json` path: explicit `cert_status_file` if set,
+    /// otherwise `<shares_file_dir>/cert_status.json` when `shares_file` is configured,
+    /// otherwise `<acme_storage_dir>/cert_status.json` when `acme_storage_dir` is configured.
+    pub fn effective_cert_status_file(&self) -> Option<PathBuf> {
+        if let Some(ref path) = self.cert_status_file {
+            return Some(path.clone());
+        }
+        if let Some(ref sf) = self.shares_file
+            && let Some(dir) = sf.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            return Some(dir.join("cert_status.json"));
+        }
+        self.acme_storage_dir
+            .as_ref()
+            .map(|dir| dir.join("cert_status.json"))
+    }
+
+    /// Collects sensitive daemon/state directories from this `HostdConfig` that MUST NEVER
+    /// be exposed as a folder share root (nor contained inside one):
+    /// `authority_log_path` parent, `host_secret_key_file` parent, `acme_storage_dir`,
+    /// `shares_file` parent, `cert_status_file` (and effective) parent, and `pid_file`
+    /// (and effective) parent.
+    pub fn forbidden_folder_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let push_dir = |roots: &mut Vec<PathBuf>, p: PathBuf| {
+            if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+        let push_parent = |roots: &mut Vec<PathBuf>, opt: Option<&PathBuf>| {
+            if let Some(p) = opt
+                && let Some(parent) = p.parent().filter(|par| !par.as_os_str().is_empty())
+            {
+                push_dir(roots, parent.to_path_buf());
+            }
+        };
+        push_parent(&mut roots, self.authority_log_path.as_ref());
+        push_parent(&mut roots, self.host_secret_key_file.as_ref());
+        if let Some(ref acme_dir) = self.acme_storage_dir {
+            push_dir(&mut roots, acme_dir.clone());
+        }
+        push_parent(&mut roots, self.shares_file.as_ref());
+        let eff_cert_status = self.effective_cert_status_file();
+        push_parent(&mut roots, self.cert_status_file.as_ref());
+        push_parent(&mut roots, eff_cert_status.as_ref());
+        let eff_pid = self.effective_pid_file();
+        push_parent(&mut roots, self.pid_file.as_ref());
+        push_parent(&mut roots, eff_pid.as_ref());
+        roots
+    }
+
+    /// Builds a [`TargetValidationPolicy`] combining `bind_addrs` + `extra_addrs` and all
+    /// sensitive [`Self::forbidden_folder_roots`].
+    pub fn target_validation_policy(
+        &self,
+        extra_addrs: impl IntoIterator<Item = SocketAddr>,
+    ) -> TargetValidationPolicy {
+        TargetValidationPolicy::with_self_listeners(
+            std::iter::empty(),
+            self.bind_addrs.iter().copied().chain(extra_addrs),
+        )
+        .with_forbidden_folder_roots(self.forbidden_folder_roots())
+    }
+
+    /// Loads and strictly validates all active shares (inline `self.shares` merged with
+    /// optional `self.shares_file`) against `target_policy` (including forbidden `hostd`
+    /// self-ports/addresses, `0600`/`0400` `O_NOFOLLOW` file security, SSRF allowlist,
+    /// D-92 game rules, folder symlink rejection, and `sealed_sidecar` restrictions).
+    ///
+    /// If `self.shares_file` does not exist yet (`ENOENT`), starts cleanly with 0 file shares.
+    pub fn resolve_effective_shares(
+        &self,
+        target_policy: &TargetValidationPolicy,
+    ) -> Result<Vec<(ShareConfig, UpstreamPolicy)>> {
+        let mut out = Vec::new();
+        let mut seen_fqdns = HashSet::new();
+
+        for share in &self.shares {
+            if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. }) {
+                return Err(HostdError::Config(format!(
+                    "sealed sidecar mode permits ONLY UnixSocket share targets; share {:?} is forbidden",
+                    share.fqdn
+                )));
+            }
+            let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
+            enforce_inline_share_policy(share, target_policy, true)?;
+            if !seen_fqdns.insert(parsed.as_str().to_owned()) {
+                return Err(HostdError::Config(format!(
+                    "duplicate share FQDN {:?} in local hostd config",
+                    parsed.as_str()
+                )));
+            }
+            out.push((share.clone(), self.upstream_policy));
+        }
+
+        if let Some(ref shares_path) = self.shares_file
+            && let Some(local_file) = LocalSharesFile::load_from_file_optional(shares_path)?
+        {
+            let file_shares = local_file.to_share_configs(&self.pen_apex, target_policy)?;
+            let file_policy = target_policy.to_upstream_policy();
+            for share in file_shares {
+                if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. })
+                {
+                    return Err(HostdError::Config(format!(
+                        "sealed sidecar mode permits ONLY UnixSocket share targets; shares_file entry {:?} is forbidden",
+                        share.fqdn
+                    )));
+                }
+                if !seen_fqdns.insert(share.fqdn.clone()) {
+                    return Err(HostdError::Config(format!(
+                        "duplicate share FQDN {:?} across hostd.json and shares_file",
+                        share.fqdn
+                    )));
+                }
+                out.push((share, file_policy));
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Validates all local config invariants, FQDNs, uniqueness, sealed-mode constraints,
     /// HTTPS control-plane enforcement, and SSRF bounds.
     pub fn validate(&self) -> Result<()> {
@@ -498,7 +656,29 @@ impl HostdConfig {
                 "max_streams_per_peer and max_requests_per_share must be >= 1".to_owned(),
             ));
         }
+        if let Some(ref shares_path) = self.shares_file
+            && shares_path.as_os_str().is_empty()
+        {
+            return Err(HostdError::Config(
+                "shares_file must not be empty when configured".to_owned(),
+            ));
+        }
+        if let Some(ref pid_path) = self.pid_file
+            && pid_path.as_os_str().is_empty()
+        {
+            return Err(HostdError::Config(
+                "pid_file must not be empty when configured".to_owned(),
+            ));
+        }
+        if let Some(ref cert_status_path) = self.cert_status_file
+            && cert_status_path.as_os_str().is_empty()
+        {
+            return Err(HostdError::Config(
+                "cert_status_file must not be empty when configured".to_owned(),
+            ));
+        }
 
+        let self_policy = self.target_validation_policy(std::iter::empty());
         let mut seen_fqdns = HashSet::new();
         for share in &self.shares {
             if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. }) {
@@ -508,6 +688,7 @@ impl HostdConfig {
                 )));
             }
             let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
+            enforce_inline_share_policy(share, &self_policy, false)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
                 return Err(HostdError::Config(format!(
                     "duplicate share FQDN {:?} in local hostd config",
@@ -517,4 +698,44 @@ impl HostdConfig {
         }
         Ok(())
     }
+}
+
+fn enforce_inline_share_policy(
+    share: &ShareConfig,
+    policy: &TargetValidationPolicy,
+    require_folder_on_disk: bool,
+) -> Result<()> {
+    match &share.target {
+        UpstreamTarget::Http { url, .. } | UpstreamTarget::Https { url, .. } => {
+            if let Some(port) = url.port_or_known_default() {
+                match url.host() {
+                    Some(url::Host::Ipv4(v4)) => {
+                        let ip = std::net::IpAddr::V4(v4);
+                        check_forbidden_self_target(Some(ip), ip.is_loopback(), port, policy)?;
+                    }
+                    Some(url::Host::Ipv6(v6)) => {
+                        let ip = unmap_ip(std::net::IpAddr::V6(v6));
+                        check_forbidden_self_target(Some(ip), ip.is_loopback(), port, policy)?;
+                    }
+                    Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => {
+                        check_forbidden_self_target(None, true, port, policy)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UpstreamTarget::Game { target, .. } => {
+            let ip = unmap_ip(target.ip());
+            check_forbidden_self_target(Some(ip), ip.is_loopback(), target.port(), policy)?;
+        }
+        UpstreamTarget::StaticFolder { root_dir, .. } => {
+            if require_folder_on_disk {
+                let _ = validate_folder_target(root_dir, policy)?;
+            } else {
+                validate_folder_path_policy(root_dir, policy)?;
+            }
+        }
+        UpstreamTarget::UnixSocket { .. } => {}
+    }
+    Ok(())
 }

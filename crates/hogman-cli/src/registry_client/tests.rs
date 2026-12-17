@@ -715,3 +715,133 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
 
     registry.shutdown().await;
 }
+
+#[tokio::test]
+async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
+    use hogman_dag::{
+        DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, LogOp,
+        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_and_sign_host_shares, encrypt_directory, sign_device_pop,
+        verify_and_decrypt_host_shares, wrap_gmk,
+    };
+
+    let registry = crate::mock_registry::MockRegistry::start().await;
+    let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_sk.public_key()).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let enc_dir = encrypt_directory(
+        &gmk,
+        &group_id,
+        1,
+        1,
+        1,
+        &sk_owner.public_key(),
+        &DirectorySnapshot {
+            pen_name: "Shares Pen".to_owned(),
+            pen_slug: "sharespen".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: host_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek,
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: host_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit,
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    client.create_pen(&sk_owner, &genesis, &[]).await.unwrap();
+
+    let payload = HostSharesPayload {
+        group_id,
+        host_pubkey: host_sk.public_key(),
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: vec![HostShareEntry {
+            slug: "valheim".to_owned(),
+            subpen_slug: None,
+            kind: HostShareKind::Game,
+            display_name: Some("Valheim".to_owned()),
+            game_proto: Some(GameProtocol::TcpUdp),
+            default_port: Some(2456),
+        }],
+    };
+    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();
+    let put_resp = client
+        .put_host_shares(&host_sk, &group_id, &signed)
+        .await
+        .expect("put_host_shares should succeed");
+    assert!(put_resp.ok);
+    assert_eq!(put_resp.shares_seq, 1);
+
+    // Non-monotonic replay must fail with 409 Conflict.
+    let replay_err = client
+        .put_host_shares(&host_sk, &group_id, &signed)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_err.http_status(), Some(409));
+
+    let list_resp = client
+        .get_host_shares(&host_sk, &group_id)
+        .await
+        .expect("get_host_shares should succeed");
+    assert_eq!(list_resp.group_id, group_id);
+    assert_eq!(list_resp.hosts.len(), 1);
+    let dec = verify_and_decrypt_host_shares(
+        &gmk,
+        &group_id,
+        &host_sk.public_key(),
+        &list_resp.hosts[0].signed,
+    )
+    .unwrap();
+    assert_eq!(dec, payload);
+
+    registry.shutdown().await;
+}

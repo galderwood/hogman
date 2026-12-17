@@ -14,12 +14,13 @@
 //! - Bridges TCP bi-streams and 6-byte framed UDP datagrams (`UdpFragmenter` /
 //!   `UdpReassembler`) strictly to locally configured game ports validated by `ssrf`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use arc_swap::ArcSwap;
 use hogman_dag::{ALPN_GAME, Ed25519PublicKey};
 use hogman_net::UDP_FRAME_MAX_PAYLOAD;
 use hogman_net::game::{
@@ -56,12 +57,20 @@ pub struct GameShareRoute {
     pub scope: AclScope,
     pub protocol: GameProtocol,
     pub target: SocketAddr,
+    pub upstream_policy: UpstreamPolicy,
+}
+
+/// Pre-validated Direct-Only game share routing table ready to be swapped atomically
+/// into [`GameHostServer`] via [`GameHostServer::commit_prepared_shares`].
+#[derive(Debug)]
+pub struct PreparedGameShareTable {
+    shares: HashMap<String, Arc<GameShareRoute>>,
 }
 
 /// Direct-Only `ALPN_GAME` host managing locally configured game port shares.
 pub struct GameHostServer {
     acl: Arc<AclController>,
-    shares: DashMap<String, Arc<GameShareRoute>>,
+    shares: ArcSwap<HashMap<String, Arc<GameShareRoute>>>,
     upstream_policy: UpstreamPolicy,
     max_tcp_streams_per_conn: usize,
 }
@@ -69,7 +78,7 @@ pub struct GameHostServer {
 impl fmt::Debug for GameHostServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GameHostServer")
-            .field("shares_count", &self.shares.len())
+            .field("shares_count", &self.shares.load().len())
             .field("upstream_policy", &self.upstream_policy)
             .finish()
     }
@@ -80,20 +89,18 @@ impl GameHostServer {
     pub fn new(acl: Arc<AclController>, upstream_policy: UpstreamPolicy) -> Arc<Self> {
         Arc::new(Self {
             acl,
-            shares: DashMap::new(),
+            shares: ArcSwap::from_pointee(HashMap::new()),
             upstream_policy,
             max_tcp_streams_per_conn: DEFAULT_MAX_GAME_TCP_STREAMS,
         })
     }
 
-    /// Registers a locally configured game share (`UpstreamTarget::Game`), directly
-    /// enforcing V1 D-92 unprivileged/denylisted game port checks and `UpstreamPolicy`
-    /// loopback/LAN restrictions (`#4324`).
-    ///
-    /// Non-game shares are ignored cleanly.
-    pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
+    fn build_route(
+        share: &ShareConfig,
+        upstream_policy: UpstreamPolicy,
+    ) -> Result<Option<(String, Arc<GameShareRoute>)>> {
         let UpstreamTarget::Game { protocol, target } = share.target else {
-            return Ok(());
+            return Ok(None);
         };
         let port = target.port();
         if is_denied_game_port(port) {
@@ -106,26 +113,87 @@ impl GameHostServer {
                 "game share target port {port} is forbidden by the D-92 sensitive-service denylist"
             )));
         }
-        let canonical_ip = validate_upstream_ip(target.ip(), &self.upstream_policy)?;
+        let canonical_ip = validate_upstream_ip(target.ip(), &upstream_policy)?;
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let route = Arc::new(GameShareRoute {
             fqdn: fqdn.clone(),
             scope: AclScope::from(&share.scope),
             protocol,
             target: SocketAddr::new(canonical_ip, port),
+            upstream_policy,
         });
-        self.shares.insert(fqdn, route);
+        Ok(Some((fqdn, route)))
+    }
+
+    /// Prepares a complete replacement game routing table without mutating live routes.
+    pub fn prepare_shares_with_policy(
+        &self,
+        shares: &[(ShareConfig, UpstreamPolicy)],
+    ) -> Result<PreparedGameShareTable> {
+        let mut next = HashMap::new();
+        for (share, policy) in shares {
+            if let Some((fqdn, route)) = Self::build_route(share, *policy)? {
+                next.insert(fqdn, route);
+            }
+        }
+        Ok(PreparedGameShareTable { shares: next })
+    }
+
+    /// Atomically swaps `prepared` into the live game share routing table.
+    pub fn commit_prepared_shares(&self, prepared: PreparedGameShareTable) {
+        self.shares.store(Arc::new(prepared.shares));
+    }
+
+    /// Prepares and atomically replaces all live game shares using this server's
+    /// default `upstream_policy`.
+    pub fn replace_shares(&self, shares: &[ShareConfig]) -> Result<()> {
+        let paired: Vec<(ShareConfig, UpstreamPolicy)> = shares
+            .iter()
+            .cloned()
+            .map(|s| (s, self.upstream_policy))
+            .collect();
+        let prepared = self.prepare_shares_with_policy(&paired)?;
+        self.commit_prepared_shares(prepared);
+        Ok(())
+    }
+
+    /// Registers a locally configured game share (`UpstreamTarget::Game`), directly
+    /// enforcing V1 D-92 unprivileged/denylisted game port checks and `UpstreamPolicy`
+    /// loopback/LAN restrictions (`#4324`).
+    ///
+    /// Non-game shares are ignored cleanly.
+    pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
+        let Some((fqdn, route)) = Self::build_route(share, self.upstream_policy)? else {
+            return Ok(());
+        };
+        self.shares.rcu(|current| {
+            let mut next = (**current).clone();
+            next.insert(fqdn.clone(), Arc::clone(&route));
+            next
+        });
         Ok(())
     }
 
     /// Removes a game share route by FQDN.
     pub fn remove_share(&self, fqdn: &str) {
-        self.shares.remove(&fqdn.trim().to_ascii_lowercase());
+        let key = fqdn.trim().to_ascii_lowercase();
+        self.shares.rcu(|current| {
+            let mut next = (**current).clone();
+            next.remove(&key);
+            next
+        });
+    }
+
+    /// Returns `true` if a game share route is currently loaded for `fqdn`.
+    pub fn has_share(&self, fqdn: &str) -> bool {
+        self.shares
+            .load()
+            .contains_key(&fqdn.trim().to_ascii_lowercase())
     }
 
     /// Returns the number of registered game shares.
     pub fn share_count(&self) -> usize {
-        self.shares.len()
+        self.shares.load().len()
     }
 
     /// Handles an accepted `ALPN_GAME` connection post-`incoming.await`.
@@ -186,7 +254,7 @@ impl GameHostServer {
             }
         };
 
-        let Some(route) = self.shares.get(&share_fqdn).map(|r| Arc::clone(r.value())) else {
+        let Some(route) = self.shares.load().get(&share_fqdn).cloned() else {
             let _ = ack_send.write_all(&[0x01]).await;
             let _ = ack_send.finish();
             direct_abort.abort();
@@ -248,7 +316,7 @@ impl GameHostServer {
             .await?;
 
         let key = share_fqdn.trim().to_ascii_lowercase();
-        let Some(route) = self.shares.get(&key).map(|r| Arc::clone(r.value())) else {
+        let Some(route) = self.shares.load().get(&key).cloned() else {
             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown game share");
             return Err(HostdError::Config(format!("unknown game share {key:?}")));
         };
@@ -277,8 +345,8 @@ impl GameHostServer {
         session_cancel: CancellationToken,
         mut direct_loss_rx: tokio::sync::oneshot::Receiver<DirectLossReason>,
     ) -> Result<()> {
-        // Re-verify target IP against SSRF policy before starting any bridge tasks.
-        let validated_ip = validate_upstream_ip(route.target.ip(), &self.upstream_policy)?;
+        // Re-verify target IP against route SSRF policy before starting any bridge tasks.
+        let validated_ip = validate_upstream_ip(route.target.ip(), &route.upstream_policy)?;
         let target_addr = SocketAddr::new(validated_ip, route.target.port());
 
         let bridge_cancel = session_cancel.child_token();

@@ -257,15 +257,13 @@ pub(super) fn evaluate_local_state_transition(
     }
     if state.is_frozen() {
         keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-        let mut frozen_rec = store
-            .get_pen(&rec.group_id)
-            .cloned()
-            .unwrap_or_else(|| rec.clone());
-        frozen_rec.zeroize_gmk_and_caches();
-        frozen_rec.status = PenLifecycleStatus::Frozen {
-            equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
-        };
-        store.upsert_pen(frozen_rec)?;
+        store.mutate_pen_atomic(&rec.group_id, |frozen_rec| {
+            frozen_rec.zeroize_gmk_and_caches();
+            frozen_rec.status = PenLifecycleStatus::Frozen {
+                equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+            };
+            Ok(())
+        })?;
         return Ok(SyncPenOutcome {
             group_id: rec.group_id,
             pen_slug: rec.pen_slug.clone(),

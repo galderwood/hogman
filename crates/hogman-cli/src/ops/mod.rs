@@ -2,14 +2,24 @@
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `AdminUiServer`.
 
 mod approve;
+mod approve_commit;
+mod cert_status;
 mod directory;
+mod host_shares;
 mod hostd_config;
 mod invite;
+mod local_shares_io;
 mod membership;
+mod resolve;
+mod share_resolve;
+mod share_target_validation;
+mod subpen;
 mod subpen_grants;
 mod sync;
 mod sync_reconstruct;
 
+#[cfg(test)]
+mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
 
@@ -28,20 +38,61 @@ use crate::state::{
     decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, validate_control_plane_url,
 };
 
+pub use approve::{
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, ApproveCommitOptions, ApproveInviteOutcome,
+    PreparedApproveInvite, list_verified_pending_approvals, prepare_approve_invite,
+    prepare_approve_invite_with_options,
+};
+pub use approve_commit::{
+    approve_invite, commit_approve_invite, commit_approve_invite_with_options,
+};
+pub use cert_status::{
+    CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
+    MAX_CERT_STATUS_ERROR_CHARS, MAX_CERT_STATUS_FILE_BYTES, ShareCertStatus,
+    compute_retry_wait_minutes, default_cert_status_path, load_cert_status_file_optional,
+    poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
+};
 pub use directory::{
     AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, add_share,
     list_shares, publish_directory, remove_share,
 };
-pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
-pub use approve::{
-    ApproveInviteOutcome, PreparedApproveInvite, approve_invite, commit_approve_invite,
-    list_verified_pending_approvals, prepare_approve_invite, prepare_approve_invite_with_options,
+pub use host_shares::{
+    PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
+    default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
 };
+pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
-pub use membership::{KickDeviceOutcome, format_device_fingerprint, kick_device};
+pub use local_shares_io::{
+    HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
+    signal_hostd_sighup,
+};
+pub use membership::{
+    KickDeviceOutcome, format_device_fingerprint, kick_device, prepare_kick_targets,
+};
+pub use resolve::{
+    PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
+    active_devices_for_handle, parse_pen_target, resolve_single_device, resolve_target_devices,
+    resolve_verified_subpen,
+};
+pub use share_resolve::{
+    ResolvedGameShare, ResolvedShareRoute, active_cert_grant_expiry_for_scope,
+    apply_fetched_host_shares_and_pins, host_add_seq, list_effective_shares,
+    resolve_effective_pen_shares, resolve_game_share, update_share_host_pin,
+};
+pub use share_target_validation::{
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalIdentityHeaderConfig,
+    LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile,
+    TargetValidationPolicy, is_denied_game_port, validate_folder_target, validate_game_port,
+    validate_game_target, validate_web_target,
+};
+pub use subpen::{
+    PreparedSubpenHandleTarget, SubpenAddOutcome, SubpenRemoveOutcome,
+    prepare_subpen_handle_targets, subpen_add_handle, subpen_remove_handle,
+};
 pub use subpen_grants::{
-    CreateSubpenOutcome, GrantSubpenAdminOutcome, IssueCertGrantOutcome, create_subpen,
-    grant_subpen_admin, issue_cert_grant,
+    CreateSubpenOutcome, GrantSubpenAdminOutcome, IssueCertGrantOutcome, IssueGrantTargetPreview,
+    RevokeCertGrantOutcome, create_subpen, grant_subpen_admin, issue_cert_grant,
+    prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,

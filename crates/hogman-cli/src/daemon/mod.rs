@@ -8,6 +8,7 @@
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot`
 //!   publishing + [`LiveAdminActionExecutor`] for the Local Admin UI.
 
+mod autorenew;
 mod executor;
 mod pending;
 mod prompt_prep;
@@ -19,6 +20,8 @@ mod snapshots;
 mod sync_loop;
 
 #[cfg(test)]
+mod phase_b1_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -28,6 +31,11 @@ use std::time::Duration;
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
 
+pub use autorenew::{
+    AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
+    EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
+    run_autorenew_pass_for_pen,
+};
 pub use executor::LiveAdminActionExecutor;
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,

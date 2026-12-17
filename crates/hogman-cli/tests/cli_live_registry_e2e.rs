@@ -280,6 +280,9 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(approve_bob["approved_device_pubkey"], bob_dev_pk_hex);
     assert_eq!(approve_bob["is_host"], true);
     assert_eq!(approve_bob["entry_seq"], 2);
+    assert_eq!(approve_bob["auto_cert_grant_seq"], 3);
+    assert!(approve_bob["auto_cert_grant_id"].is_string());
+    assert_eq!(approve_bob["auto_renew_enabled"], true);
     assert_eq!(approve_bob["gmk_epoch"], 1);
     let bob_wrap_bytes = approve_bob["wrapped_gmk_bytes"].as_u64().unwrap();
     assert!(
@@ -324,7 +327,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     )
     .await;
     assert_eq!(sync_bob_1["group_id"], group_id_hex);
-    assert_eq!(sync_bob_1["head_seq"], 2);
+    assert_eq!(sync_bob_1["head_seq"], 3);
     assert_eq!(sync_bob_1["owner_epoch"], 1);
     assert_eq!(sync_bob_1["gmk_epoch"], 1);
     assert_eq!(sync_bob_1["device_pubkey"], bob_dev_pk_hex);
@@ -400,7 +403,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         None,
     )
     .await;
-    assert_eq!(approve_charlie["entry_seq"], 3);
+    assert_eq!(approve_charlie["entry_seq"], 4);
     let sync_charlie_1 = run_hogman_json(
         &charlie_dir,
         &[
@@ -419,7 +422,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_charlie_1["layer0_revocation_confirmed"], false);
     assert_eq!(sync_charlie_1["registry_access_denied"], false);
 
-    // 7. Owner: `hogman subpen create --pen myfarm --subpen dev` (seq = 4)
+    // 7. Owner: `hogman subpen create myfarm/dev` (seq = 5)
     let subpen_json = run_hogman_json(
         &owner_dir,
         &[
@@ -427,10 +430,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
             "--json",
             "subpen",
             "create",
-            "--pen",
-            "myfarm",
-            "--subpen",
-            "dev",
+            "myfarm/dev",
         ],
         None,
     )
@@ -440,10 +440,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     let dns_scope_commit_hex = subpen_json["dns_scope_commit"].as_str().unwrap().to_owned();
     assert_eq!(subpen_json["group_id"], group_id_hex);
     assert_eq!(subpen_json["subpen_slug"], "dev");
-    assert_eq!(subpen_json["entry_seq"], 4);
+    assert_eq!(subpen_json["entry_seq"], 5);
     assert_eq!(subpen_json["registry_synced"], true);
 
-    // 8. Owner: `hogman issue-grant` for Bob (Root-Pen scope, seq = 5)
+    // 8. Owner: `hogman issue-grant` for Bob (Root-Pen scope, seq = 6)
     let root_grant = run_hogman_json(
         &owner_dir,
         &[
@@ -452,7 +452,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
             "issue-grant",
             "--pen",
             "myfarm",
-            "--host-pubkey",
+            "--server",
             &bob_dev_pk_hex,
             "--ttl-days",
             "30",
@@ -464,10 +464,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(root_grant["group_id"], group_id_hex);
     assert_eq!(root_grant["host_pubkey"], bob_dev_pk_hex);
     assert_eq!(root_grant["scope"], "root");
-    assert_eq!(root_grant["entry_seq"], 5);
+    assert_eq!(root_grant["entry_seq"], 6);
     assert!(root_grant["expires_at_unix"].as_i64().unwrap() > 1_700_000_000);
 
-    // 9. Owner: `hogman issue-grant` for Bob (Sub-Pen `dev` scope, seq = 6)
+    // 9. Owner: `hogman issue-grant` for Bob (Sub-Pen `dev` scope, seq = 7)
     let subpen_grant = run_hogman_json(
         &owner_dir,
         &[
@@ -475,11 +475,9 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
             "--json",
             "issue-grant",
             "--pen",
-            "myfarm",
-            "--host-pubkey",
+            "myfarm/dev",
+            "--server",
             &bob_dev_pk_hex,
-            "--subpen",
-            "dev",
             "--scope-salt",
             &scope_salt_hex,
             "--ttl-days",
@@ -494,7 +492,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(subpen_grant["scope"], "subpen");
     assert_eq!(subpen_grant["subpen_id"], subpen_id_hex);
     assert_eq!(subpen_grant["dns_scope_commit"], dns_scope_commit_hex);
-    assert_eq!(subpen_grant["entry_seq"], 6);
+    assert_eq!(subpen_grant["entry_seq"], 7);
 
     // 10. Verify BOTH CLI-issued ACME grants directly against Layer-0 AuthorityState + proof bundle!
     let now_unix = SystemTime::now()
@@ -602,8 +600,16 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(kick_bob["revoked_device"], bob_dev_pk_hex);
     assert_eq!(kick_bob["gmk_epoch"], 2);
     assert_eq!(kick_bob["gmk_rotated"], true);
-    assert_eq!(kick_bob["entry_seq"], 7);
+    assert_eq!(kick_bob["entry_seq"], 8);
     assert_eq!(kick_bob["registry_synced"], true);
+    {
+        let owner_store_after_kick = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_rec = owner_store_after_kick.get_pen(&gid).unwrap();
+        assert!(
+            owner_rec.auto_renew_grants.is_empty(),
+            "kick_device MUST clear local auto_renew_grants for the revoked host"
+        );
+    }
 
     // Immediately after kick, Bob's ACME grants MUST be denied by Layer-0 AuthorityState!
     let post_kick_state = registry
@@ -715,7 +721,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_bob_revoked["registry_access_denied"], true);
     assert_eq!(sync_bob_revoked["gmk_unwrap_ok"], false);
     assert_eq!(sync_bob_revoked["wrapped_gmk_bytes"], 0);
-    assert_eq!(sync_bob_revoked["head_seq"], 7);
+    assert_eq!(sync_bob_revoked["head_seq"], 8);
     assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
     assert!(
         bob_kc
@@ -731,7 +737,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert!(matches!(
         bob_rec.status,
         PenLifecycleStatus::Quarantined {
-            revoked_at_seq: Some(7),
+            revoked_at_seq: Some(8),
             ..
         }
     ));
@@ -753,7 +759,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         None,
     )
     .await;
-    assert_eq!(sync_charlie_2["head_seq"], 7);
+    assert_eq!(sync_charlie_2["head_seq"], 8);
     assert_eq!(sync_charlie_2["gmk_epoch"], 2);
     assert_eq!(sync_charlie_2["device_pubkey"], charlie_dev_pk_hex);
     assert_eq!(sync_charlie_2["gmk_unwrap_ok"], true);
@@ -771,7 +777,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         None,
     )
     .await;
-    assert_eq!(sync_owner_2["head_seq"], 7);
+    assert_eq!(sync_owner_2["head_seq"], 8);
     assert_eq!(sync_owner_2["gmk_epoch"], 2);
     assert_eq!(sync_owner_2["device_pubkey"], owner_dev_pk_hex);
     assert_eq!(sync_owner_2["gmk_unwrap_ok"], true);
@@ -789,7 +795,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     );
 
     // Also confirm store state has 2 active devices (owner + charlie) and 1 revoked (bob).
-    assert_eq!(registry.count_active_entries(gid), 7);
+    assert_eq!(registry.count_active_entries(gid), 8);
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1042,6 +1048,7 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
     .await;
     let gid = GroupId::from_hex(init_json["group_id"].as_str().unwrap()).unwrap();
     for slug in ["sp1", "sp2", "sp3", "sp4"] {
+        let target = format!("pagepen/{slug}");
         let _ = run_hogman_json(
             &owner_dir,
             &[
@@ -1049,10 +1056,7 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
                 "--json",
                 "subpen",
                 "create",
-                "--pen",
-                "pagepen",
-                "--subpen",
-                slug,
+                &target,
             ],
             None,
         )
@@ -1269,6 +1273,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
 
     // Create subpens `ops` (seq=4) and `ops2` (seq=5), then kick Bob (seq=6, RevokeDevice(Bob)).
     for sp in ["ops", "ops2"] {
+        let target = format!("rbpen/{sp}");
         let _ = run_hogman_json(
             &owner_dir,
             &[
@@ -1276,10 +1281,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 "--json",
                 "subpen",
                 "create",
-                "--pen",
-                "rbpen",
-                "--subpen",
-                sp,
+                &target,
             ],
             None,
         )
@@ -1945,10 +1947,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
             "--json",
             "subpen",
             "create",
-            "--pen",
-            "myfarm",
-            "--subpen",
-            "dev",
+            "myfarm/dev",
         ],
         None,
     )

@@ -8,11 +8,12 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use hogman_dag::{format_verify_code, parse_verify_code};
+use hogman_dag::{SubPenId, format_verify_code, parse_verify_code};
 
 use crate::ops::{
-    PreparedApproveInvite, SAS_VERIFY_CODE_WARNING, commit_approve_invite,
-    list_verified_pending_approvals, prepare_approve_invite_with_options,
+    ApproveCommitOptions, PreparedApproveInvite, SAS_VERIFY_CODE_WARNING,
+    commit_approve_invite_with_options, list_verified_pending_approvals,
+    prepare_approve_invite_with_options, resolve_pen,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
@@ -32,7 +33,7 @@ pub trait ApprovePromptIo {
     fn write_output(&mut self, text: &str) -> io::Result<()>;
 }
 
-struct StdApproveIo;
+pub(super) struct StdApproveIo;
 
 impl ApprovePromptIo for StdApproveIo {
     fn write_prompt(&mut self, text: &str) -> io::Result<()> {
@@ -68,6 +69,8 @@ pub(super) async fn run_approve(
     handle_override: Option<String>,
     yes: bool,
     confirm_server: bool,
+    no_auto_renew: bool,
+    add_to_subpens: Option<String>,
 ) -> anyhow::Result<()> {
     let interactive = io::stdin().is_terminal() && !ctx.json;
     let mut std_io = StdApproveIo;
@@ -80,6 +83,8 @@ pub(super) async fn run_approve(
         handle_override,
         yes,
         confirm_server,
+        no_auto_renew,
+        add_to_subpens,
         interactive,
         &mut std_io,
     )
@@ -104,6 +109,44 @@ pub async fn execute_approve_with_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
+    execute_approve_with_options_io(
+        state_dir,
+        allow_insecure_http,
+        json,
+        pen,
+        verify_code,
+        invite_id,
+        device,
+        handle_override,
+        yes,
+        confirm_server,
+        false,
+        None,
+        interactive,
+        io,
+    )
+    .await
+}
+
+/// Extended [`execute_approve_with_io`] exposing `--no-auto-renew` and `--add-to-subpens`
+/// for deterministic CLI approval tests (`#4393`, `#4402`, `#4433`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_approve_with_options_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: String,
+    verify_code: Option<String>,
+    invite_id: Option<String>,
+    device: Option<String>,
+    handle_override: Option<String>,
+    yes: bool,
+    confirm_server: bool,
+    no_auto_renew: bool,
+    add_to_subpens: Option<String>,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
     let ctx = CliContext {
         state_dir: state_dir.to_path_buf(),
         json,
@@ -118,6 +161,8 @@ pub async fn execute_approve_with_io<IO: ApprovePromptIo>(
         handle_override,
         yes,
         confirm_server,
+        no_auto_renew,
+        add_to_subpens,
         interactive,
         io,
     )
@@ -134,6 +179,8 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
     handle_override: Option<String>,
     yes: bool,
     confirm_server: bool,
+    no_auto_renew: bool,
+    add_to_subpens_csv: Option<String>,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
@@ -245,8 +292,27 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         );
     }
 
-    let out =
-        commit_approve_invite(&mut store, &keychain, &selected, ctx.allow_insecure_http).await?;
+    // Explicit Sub-Pen enrollment for `--for <handle>` devices (NEVER implicit per #4433 #2!).
+    let add_to_subpens = resolve_explicit_approve_subpens(
+        &store,
+        &selected,
+        add_to_subpens_csv.as_deref(),
+        interactive_flow,
+        io,
+    )?;
+
+    let commit_opts = ApproveCommitOptions {
+        add_to_subpens,
+        no_auto_renew,
+    };
+    let out = commit_approve_invite_with_options(
+        &mut store,
+        &keychain,
+        &selected,
+        &commit_opts,
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
     if ctx.json {
         io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;
@@ -509,9 +575,10 @@ pub(super) fn confirm_approval_interactive_io<IO: ApprovePromptIo>(
 ) -> anyhow::Result<()> {
     if selected.approved_is_host {
         let prompt = format!(
-            "Type SERVER to approve server access for '{}' ({}) [anything else cancels]: ",
+            "Type SERVER to approve server access for '{}' ({}) and grant certificates for *.{} for 90 days [anything else cancels]: ",
             sanitize_cli_display(&selected.handle),
             sanitize_cli_display(&selected.device_name),
+            sanitize_cli_display(&selected.pen_apex),
         );
         io.write_prompt(&prompt)?;
         let Some(line) = io.read_line()? else {
@@ -533,6 +600,84 @@ pub(super) fn confirm_approval_interactive_io<IO: ApprovePromptIo>(
             bail!("approval canceled by owner");
         }
     }
+}
+
+fn resolve_explicit_approve_subpens<IO: ApprovePromptIo>(
+    store: &ClientStore,
+    selected: &PreparedApproveInvite,
+    add_to_subpens_csv: Option<&str>,
+    interactive_flow: bool,
+    io: &mut IO,
+) -> anyhow::Result<Vec<SubPenId>> {
+    if let Some(csv) = add_to_subpens_csv {
+        if !selected.is_additional_device {
+            bail!("--add-to-subpens is only valid when approving a --for <handle> invite");
+        }
+        let requested: Vec<&str> = csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if requested.is_empty() {
+            bail!("--add-to-subpens must list at least one Sub-Pen slug");
+        }
+        let rec = resolve_pen(store, &selected.pen_slug)?;
+        let dir = rec.directory.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "local directory snapshot missing for pen '{}'; run `hogman sync` first",
+                selected.pen_slug
+            )
+        })?;
+        let mut out = Vec::with_capacity(requested.len());
+        for slug in requested {
+            let sp_id = selected
+                .existing_handle_subpens
+                .iter()
+                .find_map(|(id, s)| (s == slug).then_some(*id))
+                .or_else(|| {
+                    dir.subpens
+                        .iter()
+                        .find_map(|(id, sp)| (sp.slug == slug).then_some(*id))
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Sub-Pen '{slug}' not found in pen '{}'",
+                        selected.pen_slug
+                    )
+                })?;
+            if !out.contains(&sp_id) {
+                out.push(sp_id);
+            }
+        }
+        return Ok(out);
+    }
+
+    if interactive_flow
+        && selected.is_additional_device
+        && !selected.existing_handle_subpens.is_empty()
+    {
+        let names: Vec<String> = selected
+            .existing_handle_subpens
+            .iter()
+            .map(|(_, slug)| sanitize_cli_display(slug))
+            .collect();
+        io.write_prompt(&format!(
+            "also add to Sub-Pens: {}? [y/N]: ",
+            names.join(", ")
+        ))?;
+        if let Some(line) = io.read_line()? {
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                return Ok(selected
+                    .existing_handle_subpens
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect());
+            }
+        }
+    }
+
+    Ok(Vec::new())
 }
 
 pub(super) fn match_candidate_by_verify_code(

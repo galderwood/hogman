@@ -53,8 +53,21 @@ pub const INVITE_TOKEN_VERSION_V1: u8 = 0x01;
 /// Maximum canonical CBOR byte size of an [`EncryptedInviteBundle`] (`4096` bytes).
 pub const INVITE_BUNDLE_MAX_BYTES: usize = 4096;
 
+/// Fixed plaintext padding buckets (in bytes) applied to [`InviteBundle`] before AEAD sealing
+/// (`#4419 85a-L2`). Even the largest bucket (`3840` B + 16 B tag + CBOR envelope) fits strictly
+/// within [`INVITE_BUNDLE_MAX_BYTES`] (`4096` B).
+pub const INVITE_BUNDLE_PAD_BUCKETS: &[usize] = &[512, 1024, 2048, 3840];
+
 /// Maximum canonical CBOR byte size of an [`EncryptedSubmissionMeta`] (`1024` bytes).
 pub const INVITE_SUBMISSION_META_MAX_BYTES: usize = 1024;
+
+/// Fixed plaintext padding buckets (in bytes) applied to [`InviteSubmissionMeta`] before AEAD
+/// sealing (`#4419 85a-L2`). Even the largest bucket (`960` B + 16 B tag + CBOR envelope) fits
+/// strictly within [`INVITE_SUBMISSION_META_MAX_BYTES`] (`1024` B).
+pub const INVITE_SUBMISSION_META_PAD_BUCKETS: &[usize] = &[256, 512, 960];
+
+/// Domain separator prefixed to keyed BLAKE3 [`InviteBindMac`] input (`#4419 85a-N1`).
+pub const INVITE_BIND_MAC_DOMAIN: &[u8] = b"hogman-v2-invite-bind-mac\x01";
 
 /// Maximum invite TTL in seconds (`7` days).
 pub const MAX_INVITE_TTL_SECS: i64 = 7 * 86_400;

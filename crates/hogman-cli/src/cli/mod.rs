@@ -3,9 +3,11 @@
 mod approve;
 mod args;
 mod invite;
+mod kick;
 mod pen;
 mod runtime;
 mod share;
+mod subpen;
 mod sync;
 mod terminal;
 
@@ -22,12 +24,16 @@ use crate::ops::{
     load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
 };
 
-pub use approve::{ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io};
+pub use approve::{
+    ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
+};
 pub use args::{
-    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ShareCommand,
+    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ShareArgs, ShareCommand,
     SubpenCommand,
 };
 pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
+pub use kick::execute_kick_with_io;
+pub use subpen::execute_subpen_with_io;
 pub use terminal::default_device_name;
 #[cfg(test)]
 pub(crate) use runtime::spawn_native_snapshot_watcher;
@@ -185,6 +191,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             handle,
             yes,
             confirm_server,
+            no_auto_renew,
+            add_to_subpens,
         } => {
             approve::run_approve(
                 &ctx,
@@ -195,6 +203,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 handle,
                 yes,
                 confirm_server,
+                no_auto_renew,
+                add_to_subpens,
             )
             .await
         }
@@ -206,19 +216,39 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => sync::run_sync(&ctx, group_id, pen, registry, save_registry).await,
         Commands::IssueGrant {
             pen,
-            host_pubkey,
-            subpen,
+            server,
             scope_salt,
             ttl_days,
+            auto_renew,
             offline,
-        } => share::run_issue_grant(&ctx, pen, host_pubkey, subpen, scope_salt, ttl_days, offline).await,
+        } => {
+            subpen::run_issue_grant(
+                &ctx,
+                pen,
+                server,
+                scope_salt,
+                ttl_days,
+                auto_renew,
+                offline,
+            )
+            .await
+        }
         Commands::Kick {
             pen,
+            target,
             device,
+            all,
             confirm,
-        } => pen::run_kick(&ctx, pen, device, confirm).await,
-        Commands::Subpen { action } => share::run_subpen(&ctx, action).await,
-        Commands::Share { action } => share::run_share(&ctx, action).await,
+        } => kick::run_kick(&ctx, pen, target, device, all, confirm).await,
+        Commands::Subpen { action } => subpen::run_subpen(&ctx, action).await,
+        Commands::Share(args) => share::run_share(&ctx, args).await,
+        Commands::Unshare {
+            name,
+            pen,
+            shares_file,
+            pid_file,
+            offline,
+        } => share::run_unshare(&ctx, name, pen, shares_file, pid_file, offline).await,
         Commands::Hostd { action } => share::run_hostd(&ctx, action),
         Commands::Game { action } => runtime::run_game(&ctx, action).await,
         Commands::Recover {
@@ -226,7 +256,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             rollback_to_seq,
             authority_log,
         } => pen::run_recover(&ctx, pen, rollback_to_seq, authority_log),
-        Commands::Admin { pairing_ttl_secs } => runtime::run_admin(&ctx, pairing_ttl_secs).await,
+        Commands::Admin {
+            pairing_ttl_secs,
+            logout_all,
+        } => runtime::run_admin(&ctx, pairing_ttl_secs, logout_all).await,
         Commands::Doctor {
             relays,
             proxy,

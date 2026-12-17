@@ -35,7 +35,15 @@ fn failover_policy_only_allows_429_5xx_and_outages() {
     // Transport outage -> YES failover
     assert!(should_failover_to_fallback(&AcmeError::CaUnavailable {
         status: None,
+        retry_after_unix: None,
         message: "connection refused".into(),
+    }));
+
+    // ns1 budget rate limit (429) -> NO failover
+    assert!(!should_failover_to_fallback(&AcmeError::RateLimited {
+        retry_after_unix: Some(1_750_000_900),
+        scope: "pen".into(),
+        message: "ns1 returned HTTP 429".into(),
     }));
 
     // Duplicate-cert 429 -> NO failover

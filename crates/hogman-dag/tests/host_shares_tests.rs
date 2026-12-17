@@ -1,0 +1,517 @@
+//! Unit & security tests for shared fixed-bucket AEAD padding and the GMK-encrypted,
+//! host-signed [`SignedHostShares`] protocol (`#4393`, `#4395`, `#4417`, `#4419`, `#4420`).
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ciborium::Value;
+use hogman_dag::cbor::{
+    CanonicalCbor, CborMapBuilder, cbor_bytes, cbor_text, cbor_u16, cbor_u64,
+    encode_canonical_value_int_keys,
+};
+use hogman_dag::{
+    Ed25519SecretKey, GameProtocol, Gmk, GroupId, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_MAX_BYTES,
+    HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS,
+    HOST_SHARES_SIGNING_CONTEXT, HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind,
+    HostSharesPayload, SignedHostShares, derive_host_shares_key, encrypt_and_sign_host_shares,
+    pad_to_buckets, unpad_from_buckets, verify_and_decrypt_host_shares,
+};
+
+#[test]
+fn bucket_padding_exact_boundaries_minimal_canonical_and_fail_closed_checks() {
+    let buckets = &[16, 32, 64];
+
+    // Empty plaintext -> 4 + 0 = 4 <= 16 -> bucket 16.
+    let p0 = pad_to_buckets(&[], buckets).unwrap();
+    assert_eq!(p0.len(), 16);
+    assert_eq!(&p0[..4], &0u32.to_be_bytes());
+    assert!(p0[4..].iter().all(|&b| b == 0));
+    assert_eq!(unpad_from_buckets(&p0, buckets).unwrap(), Vec::<u8>::new());
+
+    // Exact fit in smallest bucket: 4 + 12 = 16 -> bucket 16.
+    let data12 = vec![0xAB; 12];
+    let p12 = pad_to_buckets(&data12, buckets).unwrap();
+    assert_eq!(p12.len(), 16);
+    assert_eq!(unpad_from_buckets(&p12, buckets).unwrap(), data12);
+
+    // 1 byte over smallest bucket: 4 + 13 = 17 -> bucket 32.
+    let data13 = vec![0xCD; 13];
+    let p13 = pad_to_buckets(&data13, buckets).unwrap();
+    assert_eq!(p13.len(), 32);
+    assert_eq!(unpad_from_buckets(&p13, buckets).unwrap(), data13);
+
+    // Exact fit in largest bucket: 4 + 60 = 64 -> bucket 64.
+    let data60 = vec![0xEF; 60];
+    let p60 = pad_to_buckets(&data60, buckets).unwrap();
+    assert_eq!(p60.len(), 64);
+    assert_eq!(unpad_from_buckets(&p60, buckets).unwrap(), data60);
+
+    // Exceeds largest bucket: 4 + 61 = 65 > 64 -> rejected fail-closed!
+    assert!(pad_to_buckets(&[0x11; 61], buckets).is_err());
+
+    // Invalid bucket tables rejected on both pad & unpad.
+    assert!(pad_to_buckets(b"hi", &[]).is_err());
+    assert!(pad_to_buckets(b"hi", &[3]).is_err());
+    assert!(pad_to_buckets(b"hi", &[32, 32]).is_err());
+    assert!(pad_to_buckets(b"hi", &[32, 16]).is_err());
+    assert!(unpad_from_buckets(&p0, &[]).is_err());
+    assert!(unpad_from_buckets(&p0, &[32, 16]).is_err());
+
+    // Non-member padded length rejected.
+    let mut wrong_len = p0.clone();
+    wrong_len.push(0);
+    assert!(unpad_from_buckets(&wrong_len, buckets).is_err());
+    assert!(unpad_from_buckets(&[0u8; 4], buckets).is_err());
+
+    // Declared length exceeding bucket payload capacity rejected.
+    let mut overflow_len = vec![0u8; 16];
+    overflow_len[..4].copy_from_slice(&13u32.to_be_bytes());
+    assert!(unpad_from_buckets(&overflow_len, buckets).is_err());
+    let mut huge_len = vec![0u8; 16];
+    huge_len[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(unpad_from_buckets(&huge_len, buckets).is_err());
+
+    // Non-minimal bucket rejected (12 bytes fits in 16, must NOT be accepted in 32!).
+    let mut non_minimal = vec![0u8; 32];
+    non_minimal[..4].copy_from_slice(&12u32.to_be_bytes());
+    non_minimal[4..16].copy_from_slice(&data12);
+    assert!(
+        unpad_from_buckets(&non_minimal, buckets).is_err(),
+        "non-minimal bucket encoding must be rejected"
+    );
+
+    // Non-zero trailing padding byte (first, middle, or last) MUST fail closed!
+    for pos in [17usize, 24, 31] {
+        let mut dirty = p13.clone();
+        dirty[pos] = 0x01;
+        assert!(
+            unpad_from_buckets(&dirty, buckets).is_err(),
+            "non-zero padding byte at index {pos} must be rejected"
+        );
+    }
+}
+
+fn sample_payload(group_id: GroupId, host_sk: &Ed25519SecretKey) -> HostSharesPayload {
+    HostSharesPayload {
+        group_id,
+        host_pubkey: host_sk.public_key(),
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: vec![
+            HostShareEntry {
+                slug: "files".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Folder,
+                display_name: Some("Shared Photos".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "web".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Home Dashboard".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "mc-server".to_owned(),
+                subpen_slug: Some("friends".to_owned()),
+                kind: HostShareKind::Game,
+                display_name: Some("Survival World".to_owned()),
+                game_proto: Some(GameProtocol::Tcp),
+                default_port: Some(25565),
+            },
+            HostShareEntry {
+                slug: "valheim".to_owned(),
+                subpen_slug: Some("friends".to_owned()),
+                kind: HostShareKind::Game,
+                display_name: None,
+                game_proto: Some(GameProtocol::TcpUdp),
+                default_port: Some(HOST_SHARES_MIN_GAME_PORT),
+            },
+        ],
+    }
+}
+
+#[test]
+fn signed_host_shares_roundtrip_length_hiding_and_domain_separation() {
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+
+    // AEAD key is strictly domain-separated from raw GMK and across group_ids.
+    let derived_key = derive_host_shares_key(&gmk, &group_id);
+    assert_ne!(&derived_key, gmk.as_bytes());
+    let other_gid = GroupId::generate().unwrap();
+    assert_ne!(derived_key, derive_host_shares_key(&gmk, &other_gid));
+
+    let payload = sample_payload(group_id, &host_sk);
+    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();
+
+    // Registry-blind verification succeeds without GMK.
+    signed.verify_signature_only().unwrap();
+
+    // Canonical CBOR roundtrip stays <= 32 KiB and hides plaintext share slugs/names.
+    let cbor = signed.to_canonical_cbor().unwrap();
+    assert!(cbor.len() <= HOST_SHARES_MAX_BYTES);
+    for secret_word in [b"files".as_slice(), b"Shared Photos", b"mc-server", b"Survival World"] {
+        assert!(
+            !cbor.windows(secret_word.len()).any(|w| w == secret_word),
+            "SignedHostShares CBOR leaked plaintext bytes"
+        );
+    }
+
+    let decoded = SignedHostShares::from_canonical_cbor(&cbor).unwrap();
+    assert_eq!(decoded, signed);
+    let decrypted = verify_and_decrypt_host_shares(&gmk, &group_id, &host_pk, &decoded).unwrap();
+    assert_eq!(decrypted, payload);
+
+    // Different payload sizes within the same 512B bucket yield IDENTICAL ciphertext & CBOR lengths!
+    let tiny_payload = HostSharesPayload {
+        group_id,
+        host_pubkey: host_pk,
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: vec![],
+    };
+    let signed_tiny = encrypt_and_sign_host_shares(&gmk, &host_sk, &tiny_payload).unwrap();
+    assert_eq!(signed.ciphertext.len(), HOST_SHARES_PAD_BUCKETS[0] + 16);
+    assert_eq!(signed.ciphertext.len(), signed_tiny.ciphertext.len());
+    assert_eq!(
+        signed.to_canonical_cbor().unwrap().len(),
+        signed_tiny.to_canonical_cbor().unwrap().len()
+    );
+}
+
+#[test]
+fn signed_host_shares_rejects_wrong_keys_tampering_swapped_headers_and_oversized() {
+    let gmk = Gmk::generate().unwrap();
+    let wrong_gmk = Gmk::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let wrong_group_id = GroupId::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let other_sk = Ed25519SecretKey::generate().unwrap();
+    let other_pk = other_sk.public_key();
+
+    let payload = sample_payload(group_id, &host_sk);
+
+    // Encrypting with wrong host_sk != payload.host_pubkey rejected.
+    assert!(encrypt_and_sign_host_shares(&gmk, &other_sk, &payload).is_err());
+
+    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();
+
+    // Wrong GMK, wrong group_id, wrong host_pubkey rejected on decrypt.
+    assert!(verify_and_decrypt_host_shares(&wrong_gmk, &group_id, &host_pk, &signed).is_err());
+    assert!(verify_and_decrypt_host_shares(&gmk, &wrong_group_id, &host_pk, &signed).is_err());
+    assert!(verify_and_decrypt_host_shares(&gmk, &group_id, &other_pk, &signed).is_err());
+
+    // Swapping gmk_epoch / shares_seq / group_id / nonce / ciphertext / signature fails verify_signature_only!
+    let mut bad_epoch = signed.clone();
+    bad_epoch.gmk_epoch = 2;
+    assert!(bad_epoch.verify_signature_only().is_err());
+
+    let mut bad_seq = signed.clone();
+    bad_seq.shares_seq = 2;
+    assert!(bad_seq.verify_signature_only().is_err());
+
+    let mut bad_gid = signed.clone();
+    bad_gid.group_id = wrong_group_id;
+    assert!(bad_gid.verify_signature_only().is_err());
+
+    let mut bad_sig = signed.clone();
+    bad_sig.signature.0[0] ^= 0x01;
+    assert!(bad_sig.verify_signature_only().is_err());
+
+    let mut bad_ct = signed.clone();
+    bad_ct.ciphertext[0] ^= 0x01;
+    assert!(bad_ct.verify_signature_only().is_err());
+
+    let mut bad_nonce = signed.clone();
+    bad_nonce.nonce[0] ^= 0x01;
+    assert!(bad_nonce.verify_signature_only().is_err());
+
+    let mut bad_ver = signed.clone();
+    bad_ver.version = 0x02;
+    assert!(bad_ver.verify_signature_only().is_err());
+    assert!(bad_ver.to_canonical_cbor().is_err());
+
+    let mut zero_epoch = signed.clone();
+    zero_epoch.gmk_epoch = 0;
+    assert!(zero_epoch.verify_signature_only().is_err());
+
+    let mut zero_seq = signed.clone();
+    zero_seq.shares_seq = 0;
+    assert!(zero_seq.verify_signature_only().is_err());
+
+    let mut short_ct = signed.clone();
+    short_ct.ciphertext = vec![0xAA; 15];
+    assert!(short_ct.verify_signature_only().is_err());
+
+    // Even if a malicious host re-signs an envelope whose outer gmk_epoch != inner payload gmk_epoch,
+    // verify_and_decrypt_host_shares MUST reject it!
+    let inner_cbor = payload.to_canonical_cbor().unwrap(); // gmk_epoch = 1
+    let padded = pad_to_buckets(&inner_cbor, HOST_SHARES_PAD_BUCKETS).unwrap();
+    let key = derive_host_shares_key(&gmk, &group_id);
+    let nonce = [0x42u8; 24];
+    let mut forged_aad = Vec::new();
+    forged_aad.extend_from_slice(HOST_SHARES_AAD_DOMAIN);
+    forged_aad.push(HOST_SHARES_VERSION_V1);
+    forged_aad.extend_from_slice(group_id.as_bytes());
+    forged_aad.extend_from_slice(host_pk.as_bytes());
+    forged_aad.extend_from_slice(&2u64.to_be_bytes()); // mismatched outer gmk_epoch = 2
+    forged_aad.extend_from_slice(&1u64.to_be_bytes());
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
+    let forged_ct = cipher
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: &padded,
+                aad: &forged_aad,
+            },
+        )
+        .unwrap();
+    let mut forged_sign_in = Vec::new();
+    forged_sign_in.extend_from_slice(HOST_SHARES_SIGNING_CONTEXT);
+    forged_sign_in.push(HOST_SHARES_VERSION_V1);
+    forged_sign_in.extend_from_slice(group_id.as_bytes());
+    forged_sign_in.extend_from_slice(host_pk.as_bytes());
+    forged_sign_in.extend_from_slice(&2u64.to_be_bytes());
+    forged_sign_in.extend_from_slice(&1u64.to_be_bytes());
+    forged_sign_in.extend_from_slice(&nonce);
+    forged_sign_in.extend_from_slice(&(forged_ct.len() as u64).to_be_bytes());
+    forged_sign_in.extend_from_slice(&forged_ct);
+    let forged = SignedHostShares {
+        version: HOST_SHARES_VERSION_V1,
+        group_id,
+        host_pubkey: host_pk,
+        gmk_epoch: 2,
+        shares_seq: 1,
+        nonce,
+        ciphertext: forged_ct,
+        signature: host_sk.sign(&forged_sign_in),
+    };
+    forged.verify_signature_only().unwrap(); // blind registry sees valid signature
+    assert!(
+        verify_and_decrypt_host_shares(&gmk, &group_id, &host_pk, &forged).is_err(),
+        "mismatched inner vs outer gmk_epoch must fail closed on decrypt"
+    );
+
+    // Oversized (> 32 KiB) rejected on both encode and decode!
+    let mut oversized = signed;
+    oversized.ciphertext = vec![0xAA; HOST_SHARES_MAX_BYTES];
+    assert!(oversized.to_canonical_cbor().is_err());
+    assert!(oversized.verify_signature_only().is_err());
+    assert!(SignedHostShares::from_canonical_cbor(&vec![0x00; HOST_SHARES_MAX_BYTES + 1]).is_err());
+}
+
+#[test]
+fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unknown_cbor_keys() {
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+
+    // 1. Game requires game_proto.
+    let missing_proto = HostShareEntry {
+        slug: "minecraft".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Game,
+        display_name: None,
+        game_proto: None,
+        default_port: Some(25565),
+    };
+    assert!(missing_proto.validate().is_err());
+    assert!(missing_proto.to_canonical_cbor().is_err());
+
+    // 2. Game default_port < 1024 rejected; >= 1024 accepted; None accepted.
+    for bad_port in [0u16, 22, 80, 443, 1023] {
+        let entry = HostShareEntry {
+            slug: "minecraft".to_owned(),
+            subpen_slug: None,
+            kind: HostShareKind::Game,
+            display_name: None,
+            game_proto: Some(GameProtocol::Udp),
+            default_port: Some(bad_port),
+        };
+        assert!(entry.validate().is_err(), "port {bad_port} must be rejected");
+        // Also ensure raw CBOR decoding rejects default_port < 1024!
+        let mut raw_map = CborMapBuilder::new();
+        raw_map
+            .insert(0, cbor_text("minecraft"))
+            .insert(2, cbor_u64(3))
+            .insert(4, cbor_u64(2))
+            .insert(5, cbor_u16(bad_port));
+        let raw_cbor = encode_canonical_value_int_keys(&raw_map.build()).unwrap();
+        assert!(HostShareEntry::from_canonical_cbor(&raw_cbor).is_err());
+    }
+    let game_no_port = HostShareEntry {
+        slug: "minecraft".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Game,
+        display_name: None,
+        game_proto: Some(GameProtocol::Udp),
+        default_port: None,
+    };
+    game_no_port.validate().unwrap();
+
+    // 3. Non-Game (Web, Folder) rejects game_proto and default_port.
+    for kind in [HostShareKind::Web, HostShareKind::Folder] {
+        let with_proto = HostShareEntry {
+            slug: "photos".to_owned(),
+            subpen_slug: None,
+            kind,
+            display_name: None,
+            game_proto: Some(GameProtocol::Tcp),
+            default_port: None,
+        };
+        assert!(with_proto.validate().is_err());
+
+        let with_port = HostShareEntry {
+            slug: "photos".to_owned(),
+            subpen_slug: None,
+            kind,
+            display_name: None,
+            game_proto: None,
+            default_port: Some(8080),
+        };
+        assert!(with_port.validate().is_err());
+    }
+
+    // 4. Unknown enum tags & strings strictly rejected (never coerced).
+    assert!(HostShareKind::from_u8(0).is_err());
+    assert!(HostShareKind::from_u8(4).is_err());
+    assert!(HostShareKind::parse_strict("http").is_err());
+    assert!(GameProtocol::from_u8(0).is_err());
+    assert!(GameProtocol::from_u8(4).is_err());
+    assert!(GameProtocol::parse_strict("quic").is_err());
+
+    let mut bad_kind_map = CborMapBuilder::new();
+    bad_kind_map
+        .insert(0, cbor_text("photos"))
+        .insert(2, cbor_u64(99));
+    let bad_kind_cbor = encode_canonical_value_int_keys(&bad_kind_map.build()).unwrap();
+    assert!(HostShareEntry::from_canonical_cbor(&bad_kind_cbor).is_err());
+
+    let mut bad_proto_map = CborMapBuilder::new();
+    bad_proto_map
+        .insert(0, cbor_text("minecraft"))
+        .insert(2, cbor_u64(3))
+        .insert(4, cbor_u64(77));
+    let bad_proto_cbor = encode_canonical_value_int_keys(&bad_proto_map.build()).unwrap();
+    assert!(HostShareEntry::from_canonical_cbor(&bad_proto_cbor).is_err());
+
+    // 5. Reserved share slug, bad subpen slug, BiDi display_name rejected.
+    let bad_slug = HostShareEntry {
+        slug: "admin".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Web,
+        display_name: None,
+        game_proto: None,
+        default_port: None,
+    };
+    assert!(bad_slug.validate().is_err());
+
+    let bad_display = HostShareEntry {
+        slug: "photos".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Web,
+        display_name: Some("Bad\u{202E}Name".to_owned()),
+        game_proto: None,
+        default_port: None,
+    };
+    assert!(bad_display.validate().is_err());
+
+    // 6. Unsorted or duplicate (subpen_slug, slug) entries rejected!
+    let e_a = HostShareEntry {
+        slug: "alpha".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Web,
+        display_name: None,
+        game_proto: None,
+        default_port: None,
+    };
+    let e_b = HostShareEntry {
+        slug: "bravo".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Web,
+        display_name: None,
+        game_proto: None,
+        default_port: None,
+    };
+    let unsorted = HostSharesPayload {
+        group_id,
+        host_pubkey: host_pk,
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: vec![e_b.clone(), e_a.clone()],
+    };
+    assert!(unsorted.validate().is_err());
+    assert!(encrypt_and_sign_host_shares(&gmk, &host_sk, &unsorted).is_err());
+
+    let duplicate = HostSharesPayload {
+        group_id,
+        host_pubkey: host_pk,
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: vec![e_a.clone(), e_a],
+    };
+    assert!(duplicate.validate().is_err());
+
+    // 7. Exceeding HOST_SHARES_MAX_ENTRIES (256) rejected.
+    let too_many: Vec<HostShareEntry> = (0..=HOST_SHARES_MAX_ENTRIES)
+        .map(|i| HostShareEntry {
+            slug: format!("s{i:04}"),
+            subpen_slug: None,
+            kind: HostShareKind::Web,
+            display_name: None,
+            game_proto: None,
+            default_port: None,
+        })
+        .collect();
+    let over_entries = HostSharesPayload {
+        group_id,
+        host_pubkey: host_pk,
+        gmk_epoch: 1,
+        shares_seq: 1,
+        shares: too_many,
+    };
+    assert!(over_entries.validate().is_err());
+
+    // 8. Unknown CBOR map keys rejected fail-closed in HostShareEntry, HostSharesPayload, SignedHostShares.
+    let mut extra_entry = CborMapBuilder::new();
+    extra_entry
+        .insert(0, cbor_text("photos"))
+        .insert(2, cbor_u64(1))
+        .insert(99, cbor_text("extra"));
+    let extra_entry_cbor = encode_canonical_value_int_keys(&extra_entry.build()).unwrap();
+    assert!(HostShareEntry::from_canonical_cbor(&extra_entry_cbor).is_err());
+
+    let mut extra_payload = CborMapBuilder::new();
+    extra_payload
+        .insert(0, cbor_bytes(group_id.as_bytes().as_slice()))
+        .insert(1, cbor_bytes(host_pk.as_bytes().as_slice()))
+        .insert(2, cbor_u64(1))
+        .insert(3, cbor_u64(1))
+        .insert(4, Value::Array(vec![]))
+        .insert(77, cbor_u64(0));
+    let extra_payload_cbor = encode_canonical_value_int_keys(&extra_payload.build()).unwrap();
+    assert!(HostSharesPayload::from_canonical_cbor(&extra_payload_cbor).is_err());
+
+    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &sample_payload(group_id, &host_sk))
+        .unwrap();
+    let mut extra_signed = CborMapBuilder::new();
+    extra_signed
+        .insert(0, cbor_u64(u64::from(signed.version)))
+        .insert(1, cbor_bytes(signed.group_id.as_bytes().as_slice()))
+        .insert(2, cbor_bytes(signed.host_pubkey.as_bytes().as_slice()))
+        .insert(3, cbor_u64(signed.gmk_epoch))
+        .insert(4, cbor_u64(signed.shares_seq))
+        .insert(5, cbor_bytes(signed.nonce.as_slice()))
+        .insert(6, cbor_bytes(signed.ciphertext.as_slice()))
+        .insert(7, cbor_bytes(signed.signature.as_bytes().as_slice()))
+        .insert(88, cbor_text("unexpected"));
+    let extra_signed_cbor = encode_canonical_value_int_keys(&extra_signed.build()).unwrap();
+    assert!(SignedHostShares::from_canonical_cbor(&extra_signed_cbor).is_err());
+}

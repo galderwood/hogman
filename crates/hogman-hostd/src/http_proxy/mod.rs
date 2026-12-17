@@ -36,6 +36,6 @@ pub use headers::{
     TripleLockError, enforce_set_cookie_guard, harden_response_headers, is_set_cookie_domain_safe,
     loopback_http_url, verify_triple_lock,
 };
-pub use server::{HttpProxyConfig, HttpProxyServer};
+pub use server::{HttpProxyConfig, HttpProxyServer, PreparedHttpShareTable};
 pub use stream::{CancellableIrohBiStream, CancellableStream, StreamResetHook};
 pub use tls::{ShareCertResolver, build_tls_acceptor, spki_sha256_hex};

@@ -102,6 +102,16 @@ pub async fn fetch_directory_info(
     http: &reqwest::Client,
     directory_url: &str,
 ) -> Result<AcmeDirectoryInfo> {
+    fetch_directory_info_at(http, directory_url, crate::ns1::system_unix_secs()).await
+}
+
+/// Fetches and parses an ACME CA directory JSON document using `http` and explicit `now_unix`
+/// (used to compute real `retry_after_unix` timestamps from HTTP `429` `Retry-After` headers).
+pub async fn fetch_directory_info_at(
+    http: &reqwest::Client,
+    directory_url: &str,
+    now_unix: i64,
+) -> Result<AcmeDirectoryInfo> {
     validate_http_url("ACME directory URL", directory_url)?;
     let resp = http
         .get(directory_url)
@@ -109,14 +119,24 @@ pub async fn fetch_directory_info(
         .await
         .map_err(|e| AcmeError::CaUnavailable {
             status: None,
+            retry_after_unix: None,
             message: format!("failed to reach ACME directory {directory_url}: {e}"),
         })?;
 
     let status = resp.status();
     if status.as_u16() == 429 || status.is_server_error() {
+        let retry_after_unix = if status.as_u16() == 429 {
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| parse_http_retry_after_unix(v, now_unix))
+        } else {
+            None
+        };
         let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::CaUnavailable {
             status: Some(status.as_u16()),
+            retry_after_unix,
             message: format!(
                 "ACME directory {directory_url} returned HTTP {}: {body}",
                 status.as_u16()
@@ -152,14 +172,24 @@ pub async fn fetch_renewal_info(
         .await
         .map_err(|e| AcmeError::CaUnavailable {
             status: None,
+            retry_after_unix: None,
             message: format!("ARI GET {url} failed: {e}"),
         })?;
 
     let status = resp.status();
     if status.as_u16() == 429 || status.is_server_error() {
+        let retry_after_unix = if status.as_u16() == 429 {
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| parse_http_retry_after_unix(v, now_unix))
+        } else {
+            None
+        };
         let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::CaUnavailable {
             status: Some(status.as_u16()),
+            retry_after_unix,
             message: format!("ARI GET {url} returned HTTP {}: {body}", status.as_u16()),
         });
     }
@@ -368,6 +398,64 @@ fn parse_u_digits(s: &str) -> Result<i64> {
     }
     s.parse::<i64>()
         .map_err(|_| AcmeError::Protocol(format!("invalid integer {s:?}")))
+}
+
+/// Maximum accepted `Retry-After` delta for HTTP `429` rate-limit responses (30 days).
+pub const MAX_HTTP_RETRY_AFTER_SECS: i64 = 30 * 86_400;
+
+/// Parses an HTTP `Retry-After` header value (RFC 9110 delta-seconds or IMF-fixdate)
+/// into an absolute Unix timestamp relative to `now_unix`.
+///
+/// Returns `None` for missing, malformed, or negative values — never invents a guess.
+pub fn parse_http_retry_after_unix(value: &str, now_unix: i64) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed.parse::<u64>().ok()?;
+        let clamped = i64::try_from(secs)
+            .unwrap_or(MAX_HTTP_RETRY_AFTER_SECS)
+            .min(MAX_HTTP_RETRY_AFTER_SECS);
+        return Some(now_unix.saturating_add(clamped));
+    }
+    // IMF-fixdate: e.g. "Thu, 17 Dec 2026 16:30:00 GMT"
+    let ts = parse_imf_fixdate_unix(trimmed)?;
+    let max_ts = now_unix.saturating_add(MAX_HTTP_RETRY_AFTER_SECS);
+    Some(ts.clamp(now_unix, max_ts))
+}
+
+fn parse_imf_fixdate_unix(s: &str) -> Option<i64> {
+    let (_, rest) = s.split_once(',')?;
+    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day = parse_u_digits(parts[0]).ok()?;
+    let month: i64 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_u_digits(parts[2]).ok()?;
+    let t_parts: Vec<&str> = parts[3].split(':').collect();
+    if t_parts.len() != 3 {
+        return None;
+    }
+    let hour = parse_u_digits(t_parts[0]).ok()?;
+    let min = parse_u_digits(t_parts[1]).ok()?;
+    let sec = parse_u_digits(t_parts[2]).ok()?;
+    ymdhms_to_unix(year, month, day, hour, min, sec).ok()
 }
 
 fn parse_retry_after_header(value: &str, _now_unix: i64) -> Option<Duration> {

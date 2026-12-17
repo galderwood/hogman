@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{
-    BindKey, INVITE_SUBMISSION_META_AAD_DOMAIN, INVITE_SUBMISSION_META_MAX_BYTES,
-    INVITE_TOKEN_VERSION_V1, InviteBindMac, InviteId, InviteSecret, derive_invite_meta_key,
-    normalize_member_handle, serde_fixed, validate_canonical_handle,
+    BindKey, INVITE_BIND_MAC_DOMAIN, INVITE_SUBMISSION_META_AAD_DOMAIN,
+    INVITE_SUBMISSION_META_MAX_BYTES, INVITE_SUBMISSION_META_PAD_BUCKETS, INVITE_TOKEN_VERSION_V1,
+    InviteBindMac, InviteId, InviteSecret, derive_invite_meta_key, normalize_member_handle,
+    serde_fixed, validate_canonical_handle,
 };
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, cbor_u16, cbor_u64,
@@ -18,8 +19,8 @@ use crate::cbor::{
 };
 use crate::crypto::{
     DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId,
-    HybridKemPublicKey, SigAlg, random_bytes, sign_device_pop, validate_directory_display_str,
-    verify_device_pop,
+    HybridKemPublicKey, SigAlg, pad_to_buckets, random_bytes, sign_device_pop, unpad_from_buckets,
+    validate_directory_display_str, verify_device_pop,
 };
 use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, INVITE_ID_LEN, INVITE_POP_DOMAIN,
@@ -195,7 +196,11 @@ pub fn encrypt_submission_meta(
     device_pubkey: &Ed25519PublicKey,
     meta: &InviteSubmissionMeta,
 ) -> Result<EncryptedSubmissionMeta> {
-    let plaintext = Zeroizing::new(meta.to_canonical_cbor()?);
+    let raw_cbor = Zeroizing::new(meta.to_canonical_cbor()?);
+    let plaintext = Zeroizing::new(pad_to_buckets(
+        raw_cbor.as_slice(),
+        INVITE_SUBMISSION_META_PAD_BUCKETS,
+    )?);
     let nonce: [u8; XCHACHA20_NONCE_LEN] = random_bytes()?;
     let aad = submission_meta_aad(invite_id, device_pubkey);
 
@@ -221,7 +226,7 @@ pub fn encrypt_submission_meta(
     Ok(enc)
 }
 
-/// Decrypts and validates an [`EncryptedSubmissionMeta`] under `invite_meta_key`.
+/// Decrypts, unpads, and validates an [`EncryptedSubmissionMeta`] under `invite_meta_key`.
 pub fn decrypt_submission_meta(
     invite_meta_key: &[u8; 32],
     invite_id: &InviteId,
@@ -234,7 +239,7 @@ pub fn decrypt_submission_meta(
     let aad = submission_meta_aad(invite_id, device_pubkey);
     let cipher = XChaCha20Poly1305::new_from_slice(invite_meta_key)
         .map_err(|_| DagError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;
-    let plaintext = Zeroizing::new(
+    let padded = Zeroizing::new(
         cipher
             .decrypt(
                 &XNonce::from(enc.nonce),
@@ -247,6 +252,10 @@ pub fn decrypt_submission_meta(
                 DagError::Crypto("InviteSubmissionMeta AEAD decryption failed".to_owned())
             })?,
     );
+    let plaintext = Zeroizing::new(unpad_from_buckets(
+        padded.as_slice(),
+        INVITE_SUBMISSION_META_PAD_BUCKETS,
+    )?);
 
     InviteSubmissionMeta::from_canonical_cbor(plaintext.as_slice())
 }
@@ -289,6 +298,7 @@ fn compute_bind_mac_raw(
     enc_meta_cbor: &[u8],
 ) -> InviteBindMac {
     let mut hasher = blake3::Hasher::new_keyed(bind_key.as_bytes());
+    hasher.update(INVITE_BIND_MAC_DOMAIN);
     hasher.update(group_id.as_bytes());
     hasher.update(genesis_hash.as_bytes());
     hasher.update(pk_owner.as_bytes());

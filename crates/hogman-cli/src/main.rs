@@ -13,6 +13,25 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .try_init();
 
+    // Multi-call Native Messaging dispatch: when invoked as `hogman-native-host`
+    // (or `hogman-native-host.exe`) by Chrome/Brave/Edge/Arc/Vivaldi/Firefox/LibreWolf,
+    // bypass `clap` and pass raw browser caller origin arguments (`argv[1..]`) directly
+    // to the fail-closed origin verifier and stdio loop.
+    let mut raw_args = std::env::args_os();
+    if let Some(argv0) = raw_args.next()
+        && hogman_cli::native_host::is_native_host_argv0(&argv0)
+    {
+        let rest: Vec<std::ffi::OsString> = raw_args.collect();
+        if let Err(err) = hogman_cli::cli::run_native_host_multicall(&rest).await {
+            eprintln!(
+                "Error: {}",
+                hogman_cli::registry_client::redact_invite_tokens(&format!("{err:#}"))
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let cli = match hogman_cli::cli::Cli::try_parse() {
         Ok(c) => c,
         Err(err) => {

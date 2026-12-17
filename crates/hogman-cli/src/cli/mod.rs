@@ -2,10 +2,12 @@
 
 mod approve;
 mod args;
+mod browser_setup;
 mod invite;
 mod kick;
 mod pen;
 mod runtime;
+mod service;
 mod share;
 mod subpen;
 mod sync;
@@ -28,11 +30,13 @@ pub use approve::{
     ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
 };
 pub use args::{
-    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ShareArgs, ShareCommand,
-    SubpenCommand,
+    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ServiceCommand,
+    ShareArgs, ShareCommand, SubpenCommand,
 };
 pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
 pub use kick::execute_kick_with_io;
+pub use runtime::run_native_host_multicall;
+pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use subpen::execute_subpen_with_io;
 pub use terminal::default_device_name;
 #[cfg(test)]
@@ -46,6 +50,7 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
 
 struct CliContext {
     state_dir: PathBuf,
+    using_default_state_dir: bool,
     json: bool,
     allow_insecure_http: bool,
 }
@@ -102,6 +107,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             "--allow-insecure-http is active; plaintext http:// control-plane URLs are restricted strictly to loopback hosts and must not be used in production"
         );
     }
+    let using_default_state_dir = cli.state_dir.is_none();
     let state_dir = match cli.state_dir {
         Some(dir) => dir,
         None => default_state_dir()?,
@@ -109,6 +115,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let default_sock = state_dir.join("daemon.sock");
     let ctx = CliContext {
         state_dir,
+        using_default_state_dir,
         json: cli.json,
         allow_insecure_http: cli.allow_insecure_http,
     };
@@ -124,6 +131,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             relays,
             server,
             offline,
+            no_service,
+            no_browser_setup,
         } => {
             let display_name = name.unwrap_or_else(|| pen.clone());
             pen::run_init(
@@ -137,6 +146,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 relays,
                 server,
                 offline,
+                no_service,
+                no_browser_setup,
             )
             .await
         }
@@ -154,6 +165,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             stdin,
             registry,
             offline,
+            no_service,
+            no_browser_setup,
             group_id,
             genesis_hash,
             pk_owner,
@@ -172,6 +185,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     stdin,
                     registry,
                     offline,
+                    no_service,
+                    no_browser_setup,
                     group_id,
                     genesis_hash,
                     pk_owner,
@@ -268,8 +283,52 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::NativeHost {
             socket,
             print_manifest,
+            parent_window,
+            #[cfg(any(test, debug_assertions))]
             extension_ids,
-        } => runtime::run_native_host(&ctx, default_sock, socket, print_manifest, extension_ids).await,
+            #[cfg(any(test, debug_assertions))]
+            insecure_allow_no_origin,
+            origin_args,
+        } => {
+            runtime::run_native_host(
+                &ctx,
+                runtime::NativeHostCommandArgs {
+                    default_sock,
+                    socket,
+                    print_manifest,
+                    parent_window,
+                    #[cfg(any(test, debug_assertions))]
+                    extension_ids,
+                    #[cfg(any(test, debug_assertions))]
+                    insecure_allow_no_origin,
+                    origin_args,
+                },
+            )
+            .await
+        }
+        Commands::Service { action } => service::run_service(&ctx, action),
+        Commands::BrowserSetup {
+            status,
+            uninstall,
+            all,
+            binary,
+            #[cfg(any(test, debug_assertions))]
+            chrome_ids,
+            #[cfg(any(test, debug_assertions))]
+            firefox_ids,
+        } => browser_setup::run_browser_setup(
+            &ctx,
+            browser_setup::BrowserSetupCommandArgs {
+                status,
+                uninstall,
+                all,
+                binary,
+                #[cfg(any(test, debug_assertions))]
+                chrome_ids,
+                #[cfg(any(test, debug_assertions))]
+                firefox_ids,
+            },
+        ),
         Commands::Daemon { socket, admin } => runtime::run_daemon(&ctx, default_sock, socket, admin).await,
     }
 }

@@ -46,6 +46,7 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
 ) -> anyhow::Result<()> {
     let ctx = CliContext {
         state_dir: state_dir.to_path_buf(),
+        using_default_state_dir: false,
         json,
         allow_insecure_http,
     };

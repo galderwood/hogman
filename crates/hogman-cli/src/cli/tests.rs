@@ -14,7 +14,18 @@ use super::*;
 fn clap_parses_all_v2_subcommands() {
     for argv in [
         vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm"],
-        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--server", "--offline"],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--server",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
+        ],
         vec!["hogman", "invite", "--pen", "myfarm"],
         vec!["hogman", "invite", "--pen", "myfarm", "--for", "alice", "--offline"],
         vec![
@@ -24,6 +35,8 @@ fn clap_parses_all_v2_subcommands() {
             "bob",
             "--server",
             "--stdin",
+            "--no-service",
+            "--no-browser-setup",
         ],
         vec![
             "hogman",
@@ -282,6 +295,43 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "admin"],
         vec!["hogman", "doctor"],
         vec!["hogman", "native-host"],
+        vec![
+            "hogman",
+            "native-host",
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
+            "--parent-window=12345",
+        ],
+        vec![
+            "hogman",
+            "native-host",
+            "--parent-window=12345",
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
+        ],
+        vec![
+            "hogman",
+            "native-host",
+            "/usr/local/share/mozilla/native-messaging-hosts/network.hogman.browser.json",
+            "hogman-browser@hogman.network",
+        ],
+        vec!["hogman", "service", "install"],
+        vec![
+            "hogman",
+            "service",
+            "install",
+            "--hostd",
+            "--hostd-binary",
+            "/usr/local/bin/hogman-hostd",
+        ],
+        vec!["hogman", "service", "status", "--json"],
+        vec!["hogman", "service", "status", "--hostd"],
+        vec!["hogman", "service", "start"],
+        vec!["hogman", "service", "stop", "--hostd"],
+        vec!["hogman", "service", "restart"],
+        vec!["hogman", "service", "uninstall", "--all"],
+        vec!["hogman", "browser-setup"],
+        vec!["hogman", "browser-setup", "--status", "--json"],
+        vec!["hogman", "browser-setup", "--uninstall"],
+        vec!["hogman", "browser-setup", "--all"],
         vec!["hogman", "daemon", "--admin"],
     ] {
         assert!(

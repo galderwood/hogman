@@ -15,6 +15,7 @@ use hogman_dag::{
     normalize_member_handle, parse_invite_token,
 };
 
+use crate::native_host::{OFFICIAL_CHROME_WEB_STORE_URL, OFFICIAL_FIREFOX_ADDONS_URL};
 use crate::ops::{create_invite, parse_invite_id_hex, unix_now_secs};
 use crate::registry_client::{RegistryClient, redact_invite_tokens};
 use crate::state::{
@@ -58,6 +59,8 @@ pub(super) struct JoinCommandArgs {
     pub stdin: bool,
     pub registry: Url,
     pub offline: bool,
+    pub no_service: bool,
+    pub no_browser_setup: bool,
     pub group_id: Option<String>,
     pub genesis_hash: Option<String>,
     pub pk_owner: Option<String>,
@@ -259,6 +262,9 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         return Err(err.into());
     }
 
+    let no_service = args.no_service;
+    let no_browser_setup = args.no_browser_setup;
+
     // Step 5: Persist pending pen record (head_seq = 0, expires_at from bundle) ONLY after Step-2 submit succeeded!
     persist_joined_pen_record(
         &ctx.state_dir,
@@ -274,7 +280,16 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         Some(bundle.expires_at_unix),
     )?;
 
-    emit_join_output(ctx, &prepared, true)
+    emit_join_output(ctx, &prepared, true)?;
+    super::service::maybe_auto_setup_after_enrollment(
+        ctx,
+        false,
+        no_service,
+        no_browser_setup,
+        !prepared.requested_server,
+        prepared.requested_server,
+    );
+    Ok(())
 }
 
 fn run_join_offline(
@@ -424,6 +439,9 @@ fn emit_join_output(
             println!(
                 "Pending owner approval — hogman daemon will sync your keys automatically once approved."
             );
+            println!("Install the official Hogman browser extension:");
+            println!("  Chrome / Brave / Edge / Arc / Vivaldi: {OFFICIAL_CHROME_WEB_STORE_URL}");
+            println!("  Firefox / LibreWolf:                   {OFFICIAL_FIREFOX_ADDONS_URL}");
         }
     }
     Ok(())

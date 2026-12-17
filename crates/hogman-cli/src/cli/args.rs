@@ -73,6 +73,14 @@ pub enum Commands {
         /// Create Genesis locally without POSTing to `hogman-registry`.
         #[arg(long)]
         offline: bool,
+
+        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
+        #[arg(long)]
+        no_service: bool,
+
+        /// Skip automatic browser Native Messaging host registration.
+        #[arg(long)]
+        no_browser_setup: bool,
     },
 
     /// Create a 1-key `hoginv_` invite (encrypted bundle + registry-blind local `0600` record).
@@ -122,6 +130,14 @@ pub enum Commands {
         /// Persist Genesis pin locally without fetching/submitting against `hogman-registry`.
         #[arg(long)]
         offline: bool,
+
+        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
+        #[arg(long)]
+        no_service: bool,
+
+        /// Skip automatic browser Native Messaging host registration.
+        #[arg(long)]
+        no_browser_setup: bool,
 
         /// Offline-only: hex-encoded `GroupID` (64 hex chars).
         #[arg(long, requires = "offline")]
@@ -357,9 +373,62 @@ pub enum Commands {
         #[arg(long, value_enum)]
         print_manifest: Option<BrowserTarget>,
 
-        /// Extension ID(s) embedded when using `--print-manifest`.
+        /// Windows Chromium `--parent-window=<hwnd>` argument (optional, hidden).
+        #[arg(long = "parent-window", hide = true)]
+        parent_window: Option<String>,
+
+        /// Debug/test-only extension ID override (compiled out of release builds).
+        #[cfg(any(test, debug_assertions))]
         #[arg(long = "extension-id")]
         extension_ids: Vec<String>,
+
+        /// Debug/test-only bypass of browser caller origin verification (compiled out of release builds).
+        #[cfg(any(test, debug_assertions))]
+        #[arg(long, hide = true)]
+        insecure_allow_no_origin: bool,
+
+        /// Browser-supplied caller origin arguments (e.g. `chrome-extension://<id>/` or `<manifest_path> <gecko_id>`).
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ORIGIN_ARGS"
+        )]
+        origin_args: Vec<String>,
+    },
+
+    /// Manage per-user background services (`hogman-daemon` / `hogman-hostd`, zero `sudo`).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
+
+    /// Register or manage browser Native Messaging manifests (`network.hogman.browser.json`, zero `sudo`).
+    BrowserSetup {
+        /// Inspect registered browser manifests and the `hogman-native-host` launcher without making changes.
+        #[arg(long, conflicts_with = "uninstall")]
+        status: bool,
+
+        /// Remove all `network.hogman.browser.json` manifests and the `hogman-native-host` launcher.
+        #[arg(long, conflicts_with = "status")]
+        uninstall: bool,
+
+        /// Register manifests for all supported browsers on this OS even if no profile directory exists yet.
+        #[arg(long, conflicts_with_all = ["status", "uninstall"])]
+        all: bool,
+
+        /// Explicit absolute path to the `hogman` executable (defaults to the current executable).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        /// Debug/test-only unpacked Chrome extension ID (`^[a-p]{32}$`, compiled out of release builds).
+        #[cfg(any(test, debug_assertions))]
+        #[arg(long = "chrome-id")]
+        chrome_ids: Vec<String>,
+
+        /// Debug/test-only unpacked Firefox Gecko extension ID (compiled out of release builds).
+        #[cfg(any(test, debug_assertions))]
+        #[arg(long = "firefox-id")]
+        firefox_ids: Vec<String>,
     },
 
     /// Run the desktop client daemon (local `0600` snapshot socket + optional Local Admin UI).
@@ -686,4 +755,65 @@ impl From<hogman_dag::GameProtocol> for GameProtocol {
 pub enum BrowserTarget {
     Chrome,
     Firefox,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Install and start the per-user background service (`hogman-daemon` by default, or `--hostd`).
+    Install {
+        /// Install the `hogman-hostd` server background service instead of `hogman-daemon`.
+        #[arg(long)]
+        hostd: bool,
+
+        /// Explicit absolute path to the service binary (defaults to the current `hogman` executable).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        /// Explicit absolute path to the `hogman-hostd` binary when installing with `--hostd`.
+        #[arg(long)]
+        hostd_binary: Option<PathBuf>,
+
+        /// Optional explicit `hostd.json` path for `--hostd` (defaults to `<state_dir>/hostd.json`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Show per-user background service installation and runtime status.
+    Status {
+        /// Check `hogman-hostd` status instead of `hogman-daemon`.
+        #[arg(long)]
+        hostd: bool,
+    },
+
+    /// Start an installed per-user background service.
+    Start {
+        /// Start `hogman-hostd` instead of `hogman-daemon`.
+        #[arg(long)]
+        hostd: bool,
+    },
+
+    /// Stop a running per-user background service.
+    Stop {
+        /// Stop `hogman-hostd` instead of `hogman-daemon`.
+        #[arg(long)]
+        hostd: bool,
+    },
+
+    /// Restart an installed per-user background service.
+    Restart {
+        /// Restart `hogman-hostd` instead of `hogman-daemon`.
+        #[arg(long)]
+        hostd: bool,
+    },
+
+    /// Stop, disable/unload, and remove installed per-user background service files.
+    Uninstall {
+        /// Uninstall `hogman-hostd` instead of `hogman-daemon`.
+        #[arg(long, conflicts_with = "all")]
+        hostd: bool,
+
+        /// Uninstall both `hogman-daemon` and `hogman-hostd` services cleanly.
+        #[arg(long, conflicts_with = "hostd")]
+        all: bool,
+    },
 }

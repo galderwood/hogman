@@ -15,6 +15,8 @@ use url::Url;
 use hogman_net::endpoint::{CaRootMode, preflight_relay_ping};
 use hogman_net::{PreflightError, redact_url};
 
+use crate::browser_setup::{BrowserSetupEnv, inspect_browser_setup};
+use crate::service::{CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
 use crate::state::{ClientStore, PenLifecycleStatus, validate_control_plane_url};
 
 /// Default per-relay preflight `/ping` timeout (5 s).
@@ -158,6 +160,9 @@ pub struct DoctorConfig {
     pub preflight_timeout: Duration,
     pub daemon_socket_path: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    pub service_env: Option<ServiceEnv>,
+    pub browser_setup_env: Option<BrowserSetupEnv>,
+    pub command_runner: Arc<dyn CommandRunner>,
     pub private_relay_probe: Arc<dyn PrivateRelayProbe>,
     /// Explicitly allow plaintext `http://` relay URLs (local dev/tests only; default `false`).
     pub allow_insecure_http: bool,
@@ -171,6 +176,8 @@ impl fmt::Debug for DoctorConfig {
             .field("proxy_url", &proxy)
             .field("daemon_socket_path", &self.daemon_socket_path)
             .field("state_dir", &self.state_dir)
+            .field("service_env", &self.service_env.is_some())
+            .field("browser_setup_env", &self.browser_setup_env.is_some())
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
@@ -185,6 +192,9 @@ impl Default for DoctorConfig {
             preflight_timeout: DOCTOR_PREFLIGHT_TIMEOUT,
             daemon_socket_path: None,
             state_dir: None,
+            service_env: None,
+            browser_setup_env: None,
+            command_runner: Arc::new(SystemCommandRunner),
             private_relay_probe: Arc::new(SystemPrivateRelayProbe),
             allow_insecure_http: false,
         }
@@ -508,6 +518,140 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
         }
     }
 
+    // 6. Per-user background service status check (`hogman service`).
+    if let Some(svc_env) = &config.service_env {
+        let daemon_st = service_status(svc_env, config.command_runner.as_ref(), ServiceKind::Daemon);
+        let hostd_st = service_status(svc_env, config.command_runner.as_ref(), ServiceKind::Hostd);
+        match (daemon_st, hostd_st) {
+            (Ok(d), Ok(h)) => {
+                if d.running || h.running {
+                    let mut active = Vec::new();
+                    if d.running {
+                        active.push(format!("{} ({})", d.label, d.detail));
+                    }
+                    if h.running {
+                        active.push(format!("{} ({})", h.label, h.detail));
+                    }
+                    checks.push(DoctorCheck {
+                        name: "background_service".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!("per-user service active: {}", active.join("; ")),
+                        remediation: None,
+                    });
+                } else if d.installed || h.installed {
+                    let mut stopped = Vec::new();
+                    if d.installed {
+                        stopped.push(format!("{} ({})", d.label, d.detail));
+                    }
+                    if h.installed {
+                        stopped.push(format!("{} ({})", h.label, h.detail));
+                    }
+                    checks.push(DoctorCheck {
+                        name: "background_service".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!("service installed but not running: {}", stopped.join("; ")),
+                        remediation: Some(
+                            "Run `hogman service start` (or `hogman service status` for details)."
+                                .to_string(),
+                        ),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "background_service".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "no per-user background service installed ({})",
+                            d.detail
+                        ),
+                        remediation: Some(
+                            "Run `hogman service install` (or `hogman service install --hostd` on a server)."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            (Err(err), _) | (_, Err(err)) => checks.push(DoctorCheck {
+                name: "background_service".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("could not inspect background service status: {err}"),
+                remediation: Some("Run `hogman service status` to inspect manually.".to_string()),
+            }),
+        }
+    }
+
+    // 7. Browser Native Messaging manifest registration check (`hogman browser-setup`).
+    if let Some(browser_env) = &config.browser_setup_env {
+        match inspect_browser_setup(browser_env, config.command_runner.as_ref()) {
+            Ok(bs) => {
+                let valid_browsers: Vec<&str> = bs
+                    .browsers
+                    .iter()
+                    .filter(|b| b.registered && b.valid)
+                    .map(|b| b.display_name.as_str())
+                    .collect();
+                let invalid_browsers: Vec<&str> = bs
+                    .browsers
+                    .iter()
+                    .filter(|b| b.registered && !b.valid)
+                    .map(|b| b.display_name.as_str())
+                    .collect();
+                let missing_detected: Vec<&str> = bs
+                    .browsers
+                    .iter()
+                    .filter(|b| b.detected && !b.registered)
+                    .map(|b| b.display_name.as_str())
+                    .collect();
+
+                if bs.launcher_valid && !valid_browsers.is_empty() && invalid_browsers.is_empty() && missing_detected.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "browser_native_messaging".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "network.hogman.browser.json verified for {}",
+                            valid_browsers.join(", ")
+                        ),
+                        remediation: None,
+                    });
+                } else {
+                    let mut notes = Vec::new();
+                    if !bs.launcher_valid {
+                        notes.push(format!("launcher {}", bs.launcher_detail));
+                    }
+                    if !invalid_browsers.is_empty() {
+                        notes.push(format!(
+                            "stale/invalid manifests: {}",
+                            invalid_browsers.join(", ")
+                        ));
+                    }
+                    if !missing_detected.is_empty() {
+                        notes.push(format!(
+                            "unregistered detected browsers: {}",
+                            missing_detected.join(", ")
+                        ));
+                    }
+                    if notes.is_empty() {
+                        notes.push("no browser Native Messaging manifests registered".to_owned());
+                    }
+                    checks.push(DoctorCheck {
+                        name: "browser_native_messaging".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: notes.join("; "),
+                        remediation: Some(
+                            "Run `hogman browser-setup` to register `network.hogman.browser.json`."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            Err(err) => checks.push(DoctorCheck {
+                name: "browser_native_messaging".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("could not inspect browser Native Messaging setup: {err}"),
+                remediation: Some("Run `hogman browser-setup --status` to inspect.".to_string()),
+            }),
+        }
+    }
+
     DoctorReport { checks }
 }
 
@@ -777,5 +921,165 @@ mod tests {
         assert_eq!(ok_check.status, CheckStatus::Pass);
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_background_service_and_browser_native_messaging_status() {
+        use crate::browser_setup::{
+            BrowserPlatform, BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup,
+        };
+        use crate::native_host::AllowedOrigins;
+        use crate::service::{
+            CmdOutput, CommandRunner, ServiceEnv, ServiceInstallRequest, ServiceKind,
+            ServicePlatform, install_service,
+        };
+
+        struct RunningLaunchdRunner;
+        impl CommandRunner for RunningLaunchdRunner {
+            fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+                if args.first().map(String::as_str) == Some("print")
+                    && args
+                        .get(1)
+                        .is_some_and(|t| t.ends_with("network.hogman.daemon"))
+                {
+                    return Ok(CmdOutput {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: "state = running\npid = 9001\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CmdOutput {
+                    success: args.first().map(String::as_str) != Some("print"),
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("hm-doc-pr3-{}", hex::encode(rnd)));
+        let home = tmp.join("home");
+        let state_dir = tmp.join("state");
+        let agents_dir = tmp.join("LaunchAgents");
+        let bin_dir = tmp.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(
+            home.join("Library")
+                .join("Application Support")
+                .join("Google")
+                .join("Chrome"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let bin = bin_dir.join("hogman");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let svc_env = ServiceEnv {
+            platform: ServicePlatform::Launchd,
+            home_dir: Some(home.clone()),
+            xdg_config_home: None,
+            xdg_runtime_dir: None,
+            state_dir: state_dir.clone(),
+            explicit_state_dir: false,
+            service_dir_override: Some(agents_dir),
+            uid: Some(501),
+        };
+        let browser_env = BrowserSetupEnv {
+            platform: BrowserPlatform::MacOs,
+            home_dir: Some(home),
+            xdg_config_home: None,
+            local_app_data: None,
+            app_data: None,
+            state_dir,
+        };
+
+        // Before install: browser_native_messaging warns and points to `hogman browser-setup`.
+        let before = run_doctor(&DoctorConfig {
+            service_env: Some(svc_env.clone()),
+            browser_setup_env: Some(browser_env.clone()),
+            command_runner: Arc::new(RunningLaunchdRunner),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let b_warn = before
+            .checks
+            .iter()
+            .find(|c| c.name == "browser_native_messaging")
+            .expect("browser_native_messaging check present");
+        assert_eq!(b_warn.status, CheckStatus::Warn);
+        assert!(
+            b_warn
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("hogman browser-setup")
+        );
+
+        // Install daemon service + Chrome manifest -> both checks transition to Pass!
+        install_service(
+            &svc_env,
+            &RunningLaunchdRunner,
+            &ServiceInstallRequest {
+                kind: ServiceKind::Daemon,
+                binary_path: bin.clone(),
+                hostd_config: None,
+            },
+        )
+        .unwrap();
+        install_browser_setup(
+            &browser_env,
+            &RunningLaunchdRunner,
+            &BrowserSetupInstallRequest {
+                binary_path: bin,
+                register_all: false,
+                allowed_origins: AllowedOrigins::official(),
+            },
+        )
+        .unwrap();
+
+        let after = run_doctor(&DoctorConfig {
+            service_env: Some(svc_env),
+            browser_setup_env: Some(browser_env),
+            command_runner: Arc::new(RunningLaunchdRunner),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let s_pass = after
+            .checks
+            .iter()
+            .find(|c| c.name == "background_service")
+            .expect("background_service check present");
+        assert_eq!(s_pass.status, CheckStatus::Pass);
+        assert!(s_pass.detail.contains("network.hogman.daemon"));
+
+        let b_pass = after
+            .checks
+            .iter()
+            .find(|c| c.name == "browser_native_messaging")
+            .expect("browser_native_messaging check present");
+        assert_eq!(b_pass.status, CheckStatus::Pass);
+        assert!(b_pass.detail.contains("Chrome"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

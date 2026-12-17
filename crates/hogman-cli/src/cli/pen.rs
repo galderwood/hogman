@@ -42,6 +42,8 @@ pub(super) async fn run_init(
     relays: Vec<Url>,
     server: bool,
     offline: bool,
+    no_service: bool,
+    no_browser_setup: bool,
 ) -> anyhow::Result<()> {
     validate_pen_slug(&pen)?;
     validate_pen_apex(&apex)?;
@@ -228,6 +230,15 @@ pub(super) async fn run_init(
         println!("Write down your 24-word offline recovery phrase (shown ONCE):");
         println!("  {}", &*words);
     }
+
+    super::service::maybe_auto_setup_after_enrollment(
+        ctx,
+        offline,
+        no_service,
+        no_browser_setup,
+        true,
+        server,
+    );
     Ok(())
 }
 

@@ -8,14 +8,18 @@ use hogman_dag::names::{ShareLabel, validate_subpen_slug};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
     GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, SubPenId, compute_dns_scope_commit,
-    validate_directory_display_str,
+    sign_pen_slug_binding, validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, KeychainStore};
 
+use super::hostd_config::refresh_hostd_config_pen_slug_binding;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
-use super::{load_owner_secret_key, load_verified_pen_gmk, resolve_pen};
+use super::{
+    collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
+    parse_and_validate_relays, resolve_pen,
+};
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
 #[derive(Debug, Clone, Serialize)]
@@ -108,7 +112,7 @@ pub(super) async fn publish_directory_with_state(
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,
-    snapshot: DirectorySnapshot,
+    mut snapshot: DirectorySnapshot,
     min_base_dir_seq: u64,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
     if state.is_frozen() {
@@ -125,6 +129,34 @@ pub(super) async fn publish_directory_with_state(
         .get_pen(&group_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("pen {} not found in client store", group_id.to_hex()))?;
+
+    // R3-ops-2: Ensure every owner-published DirectorySnapshot carries a valid current-epoch
+    // owner-signed PenSlugBinding for `(group_id, owner_epoch, pen_slug)`.
+    let effective_slug = if snapshot.pen_slug.is_empty() {
+        rec.pen_slug.clone()
+    } else {
+        snapshot.pen_slug.clone()
+    };
+    let binding_valid = snapshot.pen_slug_binding.as_ref().is_some_and(|b| {
+        b.pen_slug == effective_slug
+            && b.owner_epoch == state.owner_epoch()
+            && state.verify_pen_slug_binding(b).is_ok()
+    });
+    if !binding_valid && hogman_dag::names::validate_pen_slug(&effective_slug).is_ok() {
+        let fresh_binding =
+            sign_pen_slug_binding(sk_owner, group_id, state.owner_epoch(), &effective_slug)?;
+        snapshot.pen_slug_binding = Some(fresh_binding);
+    }
+
+    // L4: Populate owner-signed HTTPS relay URLs in DirectorySnapshot whenever available.
+    if snapshot.allowed_relay_urls.is_empty() {
+        let candidate_relays = if !rec.owner_signed_relay_urls.is_empty() {
+            &rec.owner_signed_relay_urls
+        } else {
+            &rec.allowed_relay_urls
+        };
+        snapshot.allowed_relay_urls = collect_directory_relay_urls(candidate_relays);
+    }
 
     let local_seq = if (rec.owner_epoch, rec.gmk_epoch) == (state.owner_epoch(), state.gmk_epoch())
     {
@@ -152,13 +184,18 @@ pub(super) async fn publish_directory_with_state(
         registry_synced = true;
     }
 
+    let owner_signed_relays = if snapshot.allowed_relay_urls.is_empty() {
+        Vec::new()
+    } else {
+        parse_and_validate_relays(&snapshot.allowed_relay_urls, false)?
+    };
+    let published_binding = snapshot.pen_slug_binding.clone();
     let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
         if state.owner_epoch() > updated_rec.owner_epoch
             || (state.owner_epoch() == updated_rec.owner_epoch
                 && state.head_seq() >= updated_rec.head_seq)
         {
-            updated_rec.head_seq = state.head_seq();
-            updated_rec.head_hash = state.head_hash();
+            updated_rec.record_verified_authority_head(state);
         }
         updated_rec.owner_epoch = state.owner_epoch();
         updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
@@ -166,10 +203,26 @@ pub(super) async fn publish_directory_with_state(
         updated_rec.gmk_epoch = state.gmk_epoch();
         updated_rec.pk_owner = state.pk_owner();
         updated_rec.pk_recovery = state.pk_recovery();
+        if let Some(ref b) = published_binding {
+            updated_rec.pen_slug_binding = Some(b.clone());
+        }
+        if !owner_signed_relays.is_empty() {
+            updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
+            updated_rec.allowed_relay_urls = owner_signed_relays;
+        }
         updated_rec.directory = Some(snapshot);
         updated_rec.directory_seq = next_dir_seq;
         Ok(())
     })?;
+    if let Some(ref binding) = published_binding {
+        if let Some(ref cfg_path) = persisted.hostd_config_path {
+            let _ = refresh_hostd_config_pen_slug_binding(cfg_path, &group_id, binding);
+        }
+        let default_hostd_cfg = store.root_dir().join("hostd.json");
+        if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg) {
+            let _ = refresh_hostd_config_pen_slug_binding(&default_hostd_cfg, &group_id, binding);
+        }
+    }
     let pen_slug = persisted.pen_slug;
     if state.owner_epoch() > persisted.owner_epoch
         || (state.owner_epoch() == persisted.owner_epoch

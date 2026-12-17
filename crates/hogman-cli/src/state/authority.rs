@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey, EntryHash,
-    GroupId, LogOp, SignedLogEntry,
+    FreshnessAttestation, GroupId, LogOp, SignedLogEntry,
 };
 
 use crate::{CliError, Result};
@@ -126,9 +126,22 @@ impl PenClientRecord {
     /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
     /// strictly matches this record's `group_id`, pinned `(genesis_hash, genesis_pk_owner)`,
     /// monotonic `min_owner_epoch` (`#4324 #2c, #3`), AND monotonic intra-epoch `(head_seq,
-    /// head_hash)` prefix pin (`R8-82-1`), rejecting fake-pen Genesis swaps, retired-owner
-    /// epoch downgrades, intra-epoch log truncation/rollback, and intra-epoch forks fail-closed.
+    /// head_hash, prefix_chain_hash)` prefix/checkpoint pin (`R8-82-1`), rejecting fake-pen
+    /// Genesis swaps, retired-owner epoch downgrades, intra-epoch log truncation/rollback,
+    /// intra-epoch forks, and unlinked same-epoch fork-then-compact jumps fail-closed.
     pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
+        self.verify_authority_state_with_freshness(state, None)
+    }
+
+    /// Same as [`Self::verify_authority_state`], additionally accepting an optional recovery-signed
+    /// [`FreshnessAttestation`] `(attestation, now_unix)` to authorize same-epoch compacted
+    /// checkpoint jumps (`cp.blob.seq >= self.head_seq + 2` without a direct `prev_hash` or
+    /// `prev_checkpoint_hash` link to `self.head_hash`) (`M1`).
+    pub fn verify_authority_state_with_freshness(
+        &self,
+        state: &AuthorityState,
+        freshness: Option<(&FreshnessAttestation, i64)>,
+    ) -> Result<()> {
         if state.group_id() != self.group_id {
             return Err(CliError::Config(
                 "authority state group_id does not match pinned pen record".to_string(),
@@ -141,9 +154,9 @@ impl PenClientRecord {
             pinned_min_epoch,
         )?;
         // Monotonic intra-epoch prefix pin: within the same owner_epoch, the authority log
-        // MUST NEVER regress in head_seq or diverge at the pinned (head_seq, head_hash).
-        // A verified RotateOwner advances `state.owner_epoch() > pinned_min_epoch` and is
-        // legitimately permitted to roll back head_seq to rollback_to_seq.
+        // MUST NEVER regress in head_seq or diverge at the pinned (head_seq, head_hash,
+        // prefix_chain_hash). A verified RotateOwner advances `state.owner_epoch() >
+        // pinned_min_epoch` and is legitimately permitted to roll back head_seq.
         if self.head_seq > 0 && state.owner_epoch() == pinned_min_epoch {
             if state.head_seq() < self.head_seq {
                 return Err(CliError::Config(format!(
@@ -153,7 +166,28 @@ impl PenClientRecord {
                     pinned_min_epoch
                 )));
             }
-            if let Some(entry) = state.entry(self.head_seq) {
+            if state.head_seq() == self.head_seq {
+                if state.head_hash() != self.head_hash {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at head seq {} within owner_epoch {}: incoming head_hash {} != pinned head_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        state.head_hash().to_hex(),
+                        self.head_hash.to_hex()
+                    )));
+                }
+                if let Some(pin_pch) = self.prefix_chain_hash
+                    && state.prefix_chain_hash().0 != pin_pch
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected at head seq {} within owner_epoch {}: incoming prefix_chain_hash {} != pinned prefix_chain_hash {}",
+                        self.head_seq,
+                        pinned_min_epoch,
+                        state.prefix_chain_hash().to_hex(),
+                        hex::encode(pin_pch)
+                    )));
+                }
+            } else if let Some(entry) = state.entry(self.head_seq) {
                 let entry_hash = entry.entry_hash()?;
                 if entry_hash != self.head_hash {
                     return Err(CliError::Config(format!(
@@ -174,19 +208,9 @@ impl PenClientRecord {
                         self.head_hash.to_hex()
                     )));
                 }
-            } else if self.head_seq == state.head_seq() {
-                if state.head_hash() != self.head_hash {
-                    return Err(CliError::Config(format!(
-                        "authority log intra-epoch fork/equivocation detected at head seq {} within owner_epoch {}: incoming head_hash {} != pinned head_hash {}",
-                        self.head_seq,
-                        pinned_min_epoch,
-                        state.head_hash().to_hex(),
-                        self.head_hash.to_hex()
-                    )));
-                }
             } else {
-                // Entry at `self.head_seq` was pruned by compaction: require a verified newer
-                // checkpoint strictly past `self.head_seq` AND `state.head_seq() > self.head_seq`.
+                // Entry at `self.head_seq` was pruned by compaction behind a checkpoint `cp`
+                // with `cp.blob.seq > self.head_seq`.
                 let Some(cp) = state.checkpoint() else {
                     return Err(CliError::Config(format!(
                         "authority log missing pinned entry at seq {} without a verified checkpoint (head_seq={}, owner_epoch={})",
@@ -204,15 +228,61 @@ impl PenClientRecord {
                         pinned_min_epoch
                     )));
                 }
-                if cp.blob.seq == self.head_seq.saturating_add(1)
-                    && cp.blob.prev_hash != self.head_hash
+                if cp.blob.genesis_hash != self.genesis_hash {
+                    return Err(CliError::Config(format!(
+                        "checkpoint blob genesis_hash {} does not match pinned genesis_hash {}",
+                        cp.blob.genesis_hash.to_hex(),
+                        self.genesis_hash.to_hex()
+                    )));
+                }
+                if cp.blob.last_spine_seq == self.head_seq
+                    && cp.blob.last_spine_hash != self.head_hash
                 {
                     return Err(CliError::Config(format!(
-                        "authority log intra-epoch fork/equivocation detected before checkpoint at seq {} within owner_epoch {}: checkpoint prev_hash {} != pinned head_hash {}",
-                        self.head_seq,
-                        pinned_min_epoch,
-                        cp.blob.prev_hash.to_hex(),
-                        self.head_hash.to_hex()
+                        "authority log intra-epoch fork/equivocation detected: checkpoint blob last_spine_hash diverges from pinned head_hash at seq {}",
+                        self.head_seq
+                    )));
+                }
+                if cp.blob.seq == self.head_seq.saturating_add(1) {
+                    if cp.blob.prev_hash != self.head_hash {
+                        return Err(CliError::Config(format!(
+                            "authority log intra-epoch fork/equivocation detected before checkpoint at seq {} within owner_epoch {}: checkpoint prev_hash {} != pinned head_hash {}",
+                            self.head_seq,
+                            pinned_min_epoch,
+                            cp.blob.prev_hash.to_hex(),
+                            self.head_hash.to_hex()
+                        )));
+                    }
+                    if let Some(pin_pch) = self.prefix_chain_hash
+                        && cp.blob.prefix_chain_hash.0 != pin_pch
+                    {
+                        return Err(CliError::Config(format!(
+                            "authority log intra-epoch fork/equivocation detected before checkpoint at seq {} within owner_epoch {}: checkpoint prefix_chain_hash {} != pinned prefix_chain_hash {}",
+                            self.head_seq,
+                            pinned_min_epoch,
+                            cp.blob.prefix_chain_hash.to_hex(),
+                            hex::encode(pin_pch)
+                        )));
+                    }
+                } else if cp.blob.prev_checkpoint_seq == Some(self.head_seq) {
+                    if cp.blob.prev_checkpoint_hash != Some(self.head_hash) {
+                        return Err(CliError::Config(format!(
+                            "authority log intra-epoch fork/equivocation detected: checkpoint at seq {} prev_checkpoint_hash diverges from pinned checkpoint hash at seq {}",
+                            cp.blob.seq, self.head_seq
+                        )));
+                    }
+                } else if let Some((att, now_unix)) = freshness {
+                    state.verify_freshness_attestation(att, now_unix)?;
+                    if att.head_seq < cp.blob.seq {
+                        return Err(CliError::Config(format!(
+                            "recovery freshness attestation head_seq {} does not cover compacted checkpoint seq {}",
+                            att.head_seq, cp.blob.seq
+                        )));
+                    }
+                } else {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation or unlinked compaction detected: pinned seq {} was compacted behind checkpoint seq {} on the same owner_epoch {} without a direct prev_hash/prev_checkpoint link or recovery freshness attestation",
+                        self.head_seq, cp.blob.seq, pinned_min_epoch
                     )));
                 }
             }
@@ -245,7 +315,6 @@ fn apply_verified_state_progress_to_record(
     let mut dirty = false;
     let observed_epoch = state.owner_epoch();
     let observed_seq = state.head_seq();
-    let observed_hash = state.head_hash();
     if observed_epoch > rec.min_owner_epoch {
         rec.min_owner_epoch = observed_epoch;
         rec.owner_epoch = observed_epoch;
@@ -253,9 +322,9 @@ fn apply_verified_state_progress_to_record(
         rec.recovery_epoch = state.recovery_epoch();
         rec.pk_recovery = state.pk_recovery();
         rec.gmk_epoch = state.gmk_epoch();
-        rec.head_seq = observed_seq;
-        rec.head_hash = observed_hash;
+        rec.record_verified_authority_head(state);
         rec.directory_seq = 0;
+        rec.pen_slug_binding = None;
         rec.reset_host_shares_for_new_epoch();
         rec.auto_renew_grants.clear();
         dirty = true;
@@ -264,6 +333,7 @@ fn apply_verified_state_progress_to_record(
             rec.owner_epoch = observed_epoch;
             rec.pk_owner = state.pk_owner();
             rec.directory_seq = 0;
+            rec.pen_slug_binding = None;
             rec.reset_host_shares_for_new_epoch();
             rec.auto_renew_grants.clear();
             dirty = true;
@@ -271,14 +341,13 @@ fn apply_verified_state_progress_to_record(
         if observed_seq > rec.head_seq
             || (observed_seq == rec.head_seq
                 && observed_seq > 0
-                && rec.head_hash == EntryHash::ZERO)
+                && (rec.head_hash == EntryHash::ZERO || rec.prefix_chain_hash.is_none()))
         {
             if state.gmk_epoch() != rec.gmk_epoch {
                 rec.directory_seq = 0;
                 rec.reset_host_shares_for_new_epoch();
             }
-            rec.head_seq = observed_seq;
-            rec.head_hash = observed_hash;
+            rec.record_verified_authority_head(state);
             rec.recovery_epoch = state.recovery_epoch();
             rec.pk_recovery = state.pk_recovery();
             rec.gmk_epoch = state.gmk_epoch();

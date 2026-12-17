@@ -195,19 +195,34 @@ fn validate_and_merge_pen_transition(
             if candidate.head_seq == 0 && candidate.head_hash == EntryHash::ZERO {
                 candidate.head_seq = existing.head_seq;
                 candidate.head_hash = existing.head_hash;
+                candidate.head_is_checkpoint = existing.head_is_checkpoint;
+                candidate.prefix_chain_hash = existing.prefix_chain_hash;
             } else if candidate.head_seq < existing.head_seq {
                 return Err(CliError::Config(format!(
                     "authority log rollback detected: refusing to regress pinned head_seq {} -> {} within owner_epoch {}",
                     existing.head_seq, candidate.head_seq, existing.min_owner_epoch
                 )));
-            } else if candidate.head_seq == existing.head_seq
-                && existing.head_hash != EntryHash::ZERO
-                && candidate.head_hash != existing.head_hash
-            {
-                return Err(CliError::Config(format!(
-                    "authority log intra-epoch fork/equivocation detected: refusing to overwrite pinned head_hash at seq {} within owner_epoch {}",
-                    existing.head_seq, existing.min_owner_epoch
-                )));
+            } else if candidate.head_seq == existing.head_seq {
+                if existing.head_hash != EntryHash::ZERO && candidate.head_hash != existing.head_hash
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected: refusing to overwrite pinned head_hash at seq {} within owner_epoch {}",
+                        existing.head_seq, existing.min_owner_epoch
+                    )));
+                }
+                if let (Some(ex_pch), Some(cand_pch)) =
+                    (existing.prefix_chain_hash, candidate.prefix_chain_hash)
+                    && ex_pch != cand_pch
+                {
+                    return Err(CliError::Config(format!(
+                        "authority log intra-epoch fork/equivocation detected: refusing to overwrite pinned prefix_chain_hash at seq {} within owner_epoch {}",
+                        existing.head_seq, existing.min_owner_epoch
+                    )));
+                }
+                candidate.prefix_chain_hash =
+                    candidate.prefix_chain_hash.or(existing.prefix_chain_hash);
+                candidate.head_is_checkpoint =
+                    candidate.head_is_checkpoint || existing.head_is_checkpoint;
             }
         }
         if existing.owner_epoch == candidate.owner_epoch

@@ -3,12 +3,12 @@
 # Runs only from main inside the protected `release` environment (requiring
 # maintainer approval). Requires an explicit semver tag (never "newest") plus
 # `#52` format-validated governance references (`decision_ref`,
-# `staging_signoff_ref`), re-verifies all 10 release binaries + SHA256SUMS +
-# dual Ed25519 and FIPS 204 ML-DSA-87 detached signatures + monotonic release
-# serial + GitHub SLSA build provenance (`release.yml`) + attested GHCR sidecar
-# digest, asserts `publishedAt` stays invariant across promotion, then flips
-# the GitHub Release to `latest` and moves `ghcr.io/<owner>/hogman-sidecar:latest`
-# to that exact attested digest.
+# `staging_signoff_ref`, `cutover_decision_ref`), re-verifies all 10 release
+# binaries + SHA256SUMS + dual domain-separated Ed25519 and FIPS 204 ML-DSA-87
+# detached signatures + monotonic release serial + GitHub SLSA build provenance
+# (`release.yml`) + attested GHCR sidecar digest, asserts `publishedAt` stays
+# invariant across promotion, then flips the GitHub Release to `latest` and
+# moves `ghcr.io/<owner>/hogman-sidecar:latest` to that exact attested digest.
 name: promote
 
 on:
@@ -24,6 +24,10 @@ on:
         type: string
       staging_signoff_ref:
         description: "Recorded independent staging verification sign-off message reference (format: #<number>, e.g. #4064)."
+        required: true
+        type: string
+      cutover_decision_ref:
+        description: "Approved decision reference (e.g., D-99) authorizing V2 /releases/latest promotion"
         required: true
         type: string
 
@@ -55,11 +59,13 @@ jobs:
         env:
           DECISION_REF: ${{ inputs.decision_ref }}
           STAGING_SIGNOFF_REF: ${{ inputs.staging_signoff_ref }}
+          CUTOVER_DECISION_REF: ${{ inputs.cutover_decision_ref }}
         run: |
           set -euo pipefail
           export LC_ALL=C
           decision_ref="${DECISION_REF:-}"
           staging_signoff_ref="${STAGING_SIGNOFF_REF:-}"
+          cutover_decision_ref="${CUTOVER_DECISION_REF:-}"
           tag="${TAG_INPUT:-}"
 
           if ! [[ "$decision_ref" =~ ^D-[1-9][0-9]*$ ]]; then
@@ -68,6 +74,10 @@ jobs:
           fi
           if ! [[ "$staging_signoff_ref" =~ ^#[1-9][0-9]*$ ]]; then
             printf 'promote: invalid staging_signoff_ref %q (want ^#[1-9][0-9]*$, e.g. #4064)\n' "$staging_signoff_ref" >&2
+            exit 1
+          fi
+          if ! [[ "$cutover_decision_ref" =~ ^D-[0-9]+$ ]]; then
+            printf 'promote: invalid cutover_decision_ref %q (want ^D-[0-9]+$, e.g. D-99)\n' "$cutover_decision_ref" >&2
             exit 1
           fi
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$tag" == *..* ]]; then
@@ -83,10 +93,11 @@ jobs:
               printf '| `tag` | `%s` |\n' "$tag"
               printf '| `decision_ref` | `%s` |\n' "$decision_ref"
               printf '| `staging_signoff_ref` | `%s` |\n' "$staging_signoff_ref"
+              printf '| `cutover_decision_ref` | `%s` |\n' "$cutover_decision_ref"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          echo "governance validated: tag=$tag decision_ref=$decision_ref staging_signoff_ref=$staging_signoff_ref"
+          echo "governance validated: tag=$tag decision_ref=$decision_ref staging_signoff_ref=$staging_signoff_ref cutover_decision_ref=$cutover_decision_ref"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -285,7 +296,8 @@ jobs:
           )
 
           const (
-          	sigContext = "hogman-client-release-v2"
+          	sigContextV2 = "hogman-client-release-v2"
+          	sigContextV1 = "hogman-client-release-v1"
           	pinnedEdPEM = `-----BEGIN PUBLIC KEY-----
           MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
           -----END PUBLIC KEY-----
@@ -386,7 +398,7 @@ jobs:
           	return edKeys, pqKeys, nil
           }
 
-          func parsePQEnv(raw []byte) ([]byte, error) {
+          func parsePQEnv(raw []byte, wantCtx string) ([]byte, error) {
           	trimmed := strings.TrimRight(string(raw), "\r\n")
           	lines := strings.Split(trimmed, "\n")
           	if len(lines) != 3 {
@@ -409,8 +421,8 @@ jobs:
           			return nil, fmt.Errorf("unexpected ML-DSA-87 field %q", k)
           		}
           	}
-          	if alg != "ml-dsa-87" || ctx != sigContext {
-          		return nil, fmt.Errorf("unexpected ML-DSA-87 alg=%q context=%q", alg, ctx)
+          	if alg != "ml-dsa-87" || ctx != wantCtx {
+          		return nil, fmt.Errorf("unexpected ML-DSA-87 alg=%q context=%q (want %q)", alg, ctx, wantCtx)
           	}
           	sig, err := base64.StdEncoding.DecodeString(sigB64)
           	if err != nil {
@@ -423,25 +435,38 @@ jobs:
           }
 
           func main() {
-          	if len(os.Args) != 4 && len(os.Args) != 5 {
-          		die(errors.New("usage: release-sig-verify <manifest> <ed-sig> <pq-sig> [expect-ver]"))
+          	if len(os.Args) != 5 && len(os.Args) != 6 {
+          		die(errors.New("usage: release-sig-verify <v2|v1> <manifest> <ed-sig> <pq-sig> [expect-ver]"))
           	}
-          	manifest, err := os.ReadFile(os.Args[1])
+          	mode := os.Args[1]
+          	var wantCtx string
+          	var useEdDomainPrefix bool
+          	switch mode {
+          	case "v2":
+          		wantCtx = sigContextV2
+          		useEdDomainPrefix = true
+          	case "v1":
+          		wantCtx = sigContextV1
+          		useEdDomainPrefix = false
+          	default:
+          		die(fmt.Errorf("invalid verification mode %q (want v2 or v1)", mode))
+          	}
+          	manifest, err := os.ReadFile(os.Args[2])
           	if err != nil {
           		die(err)
           	}
-          	edSig, err := os.ReadFile(os.Args[2])
+          	edSig, err := os.ReadFile(os.Args[3])
           	if err != nil {
           		die(err)
           	}
-          	pqEnv, err := os.ReadFile(os.Args[3])
+          	pqEnv, err := os.ReadFile(os.Args[4])
           	if err != nil {
           		die(err)
           	}
           	if len(edSig) != ed25519.SignatureSize {
           		die(fmt.Errorf("invalid Ed25519 sig len %d", len(edSig)))
           	}
-          	pqSig, err := parsePQEnv(pqEnv)
+          	pqSig, err := parsePQEnv(pqEnv, wantCtx)
           	if err != nil {
           		die(err)
           	}
@@ -449,25 +474,34 @@ jobs:
           	if err != nil {
           		die(err)
           	}
+          	var edMsg []byte
+          	if useEdDomainPrefix {
+          		edMsg = make([]byte, 0, len(sigContextV2)+1+len(manifest))
+          		edMsg = append(edMsg, sigContextV2...)
+          		edMsg = append(edMsg, '\n')
+          		edMsg = append(edMsg, manifest...)
+          	} else {
+          		edMsg = manifest
+          	}
           	edOK := false
           	for _, pk := range edKeys {
-          		if ed25519.Verify(pk, manifest, edSig) {
+          		if ed25519.Verify(pk, edMsg, edSig) {
           			edOK = true
           			break
           		}
           	}
           	if !edOK {
-          		die(errors.New("Ed25519 signature did not match any pinned release key"))
+          		die(fmt.Errorf("Ed25519 (%s) signature did not match any pinned release key", mode))
           	}
           	pqOK := false
           	for _, pk := range pqKeys {
-          		if mldsa.Verify(pk, manifest, pqSig, &mldsa.Options{Context: sigContext}) == nil {
+          		if mldsa.Verify(pk, manifest, pqSig, &mldsa.Options{Context: wantCtx}) == nil {
           			pqOK = true
           			break
           		}
           	}
           	if !pqOK {
-          		die(errors.New("ML-DSA-87 signature did not match any pinned release key"))
+          		die(fmt.Errorf("ML-DSA-87 (%s) signature did not match any pinned release key", mode))
           	}
 
           	var gotVer, gotSerial string
@@ -493,14 +527,14 @@ jobs:
           	if _, err := strconv.ParseUint(gotSerial, 10, 64); err != nil {
           		die(err)
           	}
-          	if len(os.Args) == 5 && gotVer != os.Args[4] {
-          		die(fmt.Errorf("signed version %q != expected %q", gotVer, os.Args[4]))
+          	if len(os.Args) == 6 && gotVer != os.Args[5] {
+          		die(fmt.Errorf("signed version %q != expected %q", gotVer, os.Args[5]))
           	}
           	fmt.Printf("version=%s\nserial=%s\n", gotVer, gotSerial)
           }
           GOEOF
 
-          sig_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . \
+          sig_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v2 \
             "$work/hogman-SHA256SUMS" \
             "$work/hogman-SHA256SUMS.sig" \
             "$work/hogman-SHA256SUMS.mldsa87.sig" \
@@ -508,9 +542,12 @@ jobs:
           cand_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$sig_meta")"
           [[ "$cand_serial" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: missing valid signed release serial in hogman-SHA256SUMS" >&2; exit 1; }
-          echo "verified dual Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS (version=$ver serial=$cand_serial)"
+          echo "verified dual V2 Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS (version=$ver serial=$cand_serial)"
 
           # If a promoted latest release already carries a signed serial, require strict monotonicity.
+          # On the initial V1 -> V2 cutover, verify legacy V1 releases (calendar vYYYY.MM.DD-<sha> or v0./v1.
+          # with context=hogman-client-release-v1) under V1 rules while enforcing strict V2 domain-separated
+          # Ed25519 + V2 ML-DSA-87 verification on all V2 releases.
           if [ "$non_pre_count" != "0" ]; then
             lat_tag="$(jq -r '.tagName // empty' <<<"$cur_latest")"
             [ -n "$lat_tag" ] || { echo "promote: could not resolve current latest tagName" >&2; exit 1; }
@@ -522,16 +559,35 @@ jobs:
             [ -f "$lat_work/hogman-SHA256SUMS" ] \
               || { echo "promote: current latest $lat_tag is missing hogman-SHA256SUMS" >&2; exit 1; }
             if grep -q '^# hogman-release-serial: ' "$lat_work/hogman-SHA256SUMS"; then
-              lat_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . \
-                "$lat_work/hogman-SHA256SUMS" \
-                "$lat_work/hogman-SHA256SUMS.sig" \
-                "$lat_work/hogman-SHA256SUMS.mldsa87.sig")"
-              lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
-              [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
-                || { echo "promote: invalid signed serial on current latest $lat_tag" >&2; exit 1; }
-              [ "$cand_serial" -gt "$lat_serial" ] \
-                || { echo "promote: refusing rollback — candidate serial $cand_serial <= current latest $lat_tag serial $lat_serial" >&2; exit 1; }
-              echo "verified signed release serial $cand_serial > current latest $lat_tag serial $lat_serial"
+              lat_is_v1_tag=0
+              if [[ "$lat_tag" =~ ^v20[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]+$ ]] || [[ "$lat_tag" =~ ^v[01]\. ]]; then
+                lat_is_v1_tag=1
+              fi
+              if [ "$lat_is_v1_tag" = "1" ] \
+                && [ -f "$lat_work/hogman-SHA256SUMS.mldsa87.sig" ] \
+                && grep -qx 'context=hogman-client-release-v1' "$lat_work/hogman-SHA256SUMS.mldsa87.sig"; then
+                lat_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v1 \
+                  "$lat_work/hogman-SHA256SUMS" \
+                  "$lat_work/hogman-SHA256SUMS.sig" \
+                  "$lat_work/hogman-SHA256SUMS.mldsa87.sig")"
+                lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
+                [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
+                  || { echo "promote: invalid V1 signed serial on current latest $lat_tag" >&2; exit 1; }
+                [ "$cand_serial" -gt "$lat_serial" ] \
+                  || { echo "promote: refusing rollback across V1->V2 cutover — candidate serial $cand_serial <= legacy V1 latest $lat_tag serial $lat_serial" >&2; exit 1; }
+                echo "verified legacy V1 latest $lat_tag (context=hogman-client-release-v1) serial $lat_serial < V2 candidate serial $cand_serial"
+              else
+                lat_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v2 \
+                  "$lat_work/hogman-SHA256SUMS" \
+                  "$lat_work/hogman-SHA256SUMS.sig" \
+                  "$lat_work/hogman-SHA256SUMS.mldsa87.sig")"
+                lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
+                [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
+                  || { echo "promote: invalid signed serial on current latest $lat_tag" >&2; exit 1; }
+                [ "$cand_serial" -gt "$lat_serial" ] \
+                  || { echo "promote: refusing rollback — candidate serial $cand_serial <= current latest $lat_tag serial $lat_serial" >&2; exit 1; }
+                echo "verified V2 signed release serial $cand_serial > current latest $lat_tag serial $lat_serial"
+              fi
             else
               echo "note: current latest $lat_tag predates signed '# hogman-release-serial:' metadata; skipping serial delta check"
             fi

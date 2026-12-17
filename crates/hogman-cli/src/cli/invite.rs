@@ -612,6 +612,9 @@ fn persist_joined_pen_record(
         device_pubkey,
     );
     rec.registry_url = registry;
+    if !relays.is_empty() {
+        rec.owner_signed_relay_urls = relays.clone();
+    }
     rec.allowed_relay_urls = relays;
     rec.pen_slug = pen_slug;
     rec.pen_apex = apex;

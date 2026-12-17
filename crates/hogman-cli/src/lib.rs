@@ -22,6 +22,7 @@ pub mod peer_uid;
 pub mod registry_client;
 pub mod service;
 pub mod state;
+pub mod update;
 
 #[cfg(test)]
 #[path = "../tests/common/mock_registry.rs"]

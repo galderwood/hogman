@@ -28,7 +28,7 @@ pub(crate) const fn unix_o_nofollow() -> i32 {
     libc::O_NOFOLLOW
 }
 
-pub(super) fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -77,7 +77,7 @@ pub(super) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = target.parent() {
         ensure_private_dir(parent)?;
     }
@@ -167,7 +167,7 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
 
 /// Acquires an exclusive cross-process advisory file lock (`std::fs::File::lock`, zero `unsafe`)
 /// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
-pub(super) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::File> {
+pub(crate) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::File> {
     let file = open_state_lock_file(root_dir)?;
     file.lock()?;
     Ok(file)
@@ -175,7 +175,7 @@ pub(super) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::F
 
 /// Acquires a shared cross-process advisory file lock (`std::fs::File::lock_shared`, zero `unsafe`)
 /// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
-pub(super) fn acquire_state_lock_shared(root_dir: &Path) -> Result<std::fs::File> {
+pub(crate) fn acquire_state_lock_shared(root_dir: &Path) -> Result<std::fs::File> {
     let file = open_state_lock_file(root_dir)?;
     file.lock_shared()?;
     Ok(file)

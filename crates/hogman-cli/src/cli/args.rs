@@ -431,6 +431,21 @@ pub enum Commands {
         firefox_ids: Vec<String>,
     },
 
+    /// Verify and install a dual-signed (`Ed25519` + `ML-DSA-87`) Hogman V2 client release.
+    Update {
+        /// Verify the latest release manifest, dual signatures, and anti-rollback serial without modifying the installed binary.
+        #[arg(long)]
+        check_only: bool,
+
+        /// Specific release version tag to verify or install (e.g. `v2.0.0`). Defaults to `/releases/latest`.
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Custom releases base URL (strictly `https://` in release builds; loopback `http://` allowed only in debug/test builds).
+        #[arg(long)]
+        releases_base_url: Option<Url>,
+    },
+
     /// Run the desktop client daemon (local `0600` snapshot socket + optional Local Admin UI).
     Daemon {
         /// Local daemon Unix socket path (`0600`).

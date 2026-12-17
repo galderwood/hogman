@@ -12,10 +12,14 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
     SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_directory, normalize_member_handle, sign_device_pop, validate_directory_display_str,
-    wrap_gmk,
+    encrypt_directory, normalize_member_handle, sign_device_pop, sign_pen_slug_binding,
+    validate_directory_display_str, wrap_gmk,
 };
 
+use crate::ops::{
+    collect_directory_relay_urls, mint_and_store_freshness_attestation,
+    mint_freshness_attestation_for_state, unix_now_secs,
+};
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
@@ -91,9 +95,13 @@ pub(super) async fn run_init(
         &rec_bundle.pk_recovery,
     )?;
 
+    let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &pen)?;
+    let dir_relay_urls = collect_directory_relay_urls(&relays);
     let mut dir_snap = DirectorySnapshot {
         pen_name: name,
         pen_slug: pen.clone(),
+        pen_slug_binding: Some(pen_slug_binding.clone()),
+        allowed_relay_urls: dir_relay_urls,
         ..Default::default()
     };
     dir_snap.members.insert(
@@ -150,6 +158,10 @@ pub(super) async fn run_init(
     let state_check = AuthorityState::from_genesis(genesis.clone())?;
     let genesis_hash = state_check.genesis_hash();
     state_check.verify_genesis_and_epoch_pin(&genesis_hash, &sk_owner.public_key(), 1)?;
+    state_check.verify_pen_slug_binding(&pen_slug_binding)?;
+    // M1: Mint a fresh 90-day recovery-signed FreshnessAttestation while `sk_recovery` is live.
+    let freshness_att =
+        mint_freshness_attestation_for_state(&rec_bundle.sk_recovery, &state_check, unix_now_secs())?;
     let pending = store.persist_pending_op(&genesis)?;
 
     keychain.store_secret(
@@ -160,6 +172,7 @@ pub(super) async fn run_init(
     store_device_hybrid_kem(&keychain, group_id, &dev_kem)?;
     store_pen_gmk(&keychain, group_id, &gmk)?;
 
+    let explicit_owner_relays = !relays.is_empty();
     let mut effective_relays = relays;
     let mut registry_synced = false;
     if !offline {
@@ -177,6 +190,11 @@ pub(super) async fn run_init(
     }
 
     let relay_url_out = effective_relays.first().map(Url::to_string);
+    let owner_signed_relays = if explicit_owner_relays {
+        effective_relays.clone()
+    } else {
+        Vec::new()
+    };
     let mut rec = PenClientRecord::new_active(
         group_id,
         genesis_hash,
@@ -194,6 +212,10 @@ pub(super) async fn run_init(
         effective_relays,
         Some(dir_snap),
     );
+    rec.record_verified_authority_head(&state_check);
+    rec.owner_signed_relay_urls = owner_signed_relays;
+    rec.pen_slug_binding = Some(pen_slug_binding);
+    rec.freshness_attestation = Some(freshness_att);
     rec.is_host = server;
     rec.set_gmk(gmk)?;
     store.upsert_pen(rec)?;
@@ -278,6 +300,17 @@ pub(super) fn run_recover(
         }
         None => store.load_pen_authority_log(&rec.group_id)?,
     };
+    if let Some(ref st) = loaded_state
+        && derived.pk_recovery() == st.pk_recovery()
+    {
+        let _ = mint_and_store_freshness_attestation(
+            &mut store,
+            &rec.group_id,
+            derived.sk_recovery(),
+            st,
+            unix_now_secs(),
+        )?;
+    }
     let reactivated = match loaded_state {
         Some(ref st) => find_reactivated_devices_on_rollback(
             st,

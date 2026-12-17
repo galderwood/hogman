@@ -332,6 +332,16 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "browser-setup", "--status", "--json"],
         vec!["hogman", "browser-setup", "--uninstall"],
         vec!["hogman", "browser-setup", "--all"],
+        vec!["hogman", "update"],
+        vec!["hogman", "update", "--check-only"],
+        vec![
+            "hogman",
+            "update",
+            "--version",
+            "v2.0.1",
+            "--releases-base-url",
+            "https://github.com/galderwood/hogman/releases",
+        ],
         vec!["hogman", "daemon", "--admin"],
     ] {
         assert!(

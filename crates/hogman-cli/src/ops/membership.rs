@@ -103,6 +103,24 @@ pub async fn kick_device(
             .await?
             .snapshot;
     dir_snap.members.remove(&target_pk);
+    if dir_snap.pen_slug_binding.is_none()
+        && let Ok(binding) = hogman_dag::sign_pen_slug_binding(
+            &sk_owner,
+            rec.group_id,
+            state.owner_epoch(),
+            &rec.pen_slug,
+        )
+    {
+        dir_snap.pen_slug_binding = Some(binding);
+    }
+    if dir_snap.allowed_relay_urls.is_empty() {
+        let candidates = if !rec.owner_signed_relay_urls.is_empty() {
+            &rec.owner_signed_relay_urls
+        } else {
+            &rec.allowed_relay_urls
+        };
+        dir_snap.allowed_relay_urls = super::collect_directory_relay_urls(candidates);
+    }
 
     let new_gmk = Gmk::generate()?;
     let owner_epoch = state.owner_epoch();
@@ -177,8 +195,7 @@ pub async fn kick_device(
 
     store_pen_gmk(keychain, rec.group_id, &new_gmk)?;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         updated_rec.gmk_epoch = state.gmk_epoch();
         updated_rec.directory_seq = 0;
         updated_rec.directory = Some(dir_snap);

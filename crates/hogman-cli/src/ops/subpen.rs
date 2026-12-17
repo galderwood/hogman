@@ -311,8 +311,7 @@ pub async fn subpen_add_handle(
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         updated_rec.owner_epoch = state.owner_epoch();
         if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
             == (state.owner_epoch(), state.gmk_epoch())
@@ -602,8 +601,7 @@ fn persist_subpen_remove_state(
     revoked_grants: &[GrantId],
 ) -> anyhow::Result<()> {
     store.mutate_pen_atomic(group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(state);
         updated_rec.owner_epoch = state.owner_epoch();
         for dev_pk in devices_to_clear {
             updated_rec.remove_auto_renew_for_host_subpen(dev_pk, subpen_id);

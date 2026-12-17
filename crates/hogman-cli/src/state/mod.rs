@@ -25,6 +25,10 @@ pub use authority::{
     find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
     load_authority_state_from_file_with_pin,
 };
+pub(crate) use fs_security::{
+    acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
+    ensure_private_dir,
+};
 #[cfg(unix)]
 pub(crate) use fs_security::{unix_o_nofollow, unix_o_nonblock};
 pub use fs_security::{bump_admin_logout_epoch, read_admin_logout_epoch};

@@ -907,8 +907,7 @@ mod tests {
         .unwrap();
         state.apply_entry(g2_entry, None).unwrap();
         let mut rec2 = store.get_pen(&group_id).unwrap().clone();
-        rec2.head_seq = state.head_seq();
-        rec2.head_hash = state.head_hash();
+        rec2.record_verified_authority_head(&state);
         store.upsert_pen(rec2).unwrap();
         store.save_pen_authority_log(&state).unwrap();
 

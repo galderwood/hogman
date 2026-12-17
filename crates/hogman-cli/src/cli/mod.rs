@@ -12,6 +12,7 @@ mod share;
 mod subpen;
 mod sync;
 mod terminal;
+mod update;
 
 #[cfg(test)]
 mod tests;
@@ -329,6 +330,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 firefox_ids,
             },
         ),
+        Commands::Update {
+            check_only,
+            version,
+            releases_base_url,
+        } => update::run_update(&ctx, check_only, version, releases_base_url).await,
         Commands::Daemon { socket, admin } => runtime::run_daemon(&ctx, default_sock, socket, admin).await,
     }
 }

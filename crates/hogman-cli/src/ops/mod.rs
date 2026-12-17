@@ -10,6 +10,7 @@ mod hostd_config;
 mod invite;
 mod local_shares_io;
 mod membership;
+mod recovery;
 mod resolve;
 mod share_resolve;
 mod share_target_validation;
@@ -60,7 +61,10 @@ pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
 };
-pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
+pub use hostd_config::{
+    InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config,
+    refresh_hostd_config_pen_slug_binding,
+};
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
@@ -68,6 +72,10 @@ pub use local_shares_io::{
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, prepare_kick_targets,
+};
+pub use recovery::{
+    mint_and_store_freshness_attestation, mint_freshness_attestation_for_state,
+    sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
@@ -233,6 +241,61 @@ pub fn load_verified_pen_gmk(
         );
     }
     Ok(gmk)
+}
+
+/// Formats a relay [`Url`] into its canonical string form (trimming a lone root trailing `/`
+/// so `"https://relay.example/"` normalizes to `"https://relay.example"`).
+pub fn canonical_relay_url_str(url: &Url) -> String {
+    let raw = url.as_str();
+    if url.path() == "/" && url.query().is_none() && url.fragment().is_none() {
+        raw.trim_end_matches('/').to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Filters and deduplicates validated HTTPS DNS relay URLs suitable for embedding inside an
+/// owner-signed [`hogman_dag::DirectorySnapshot::allowed_relay_urls`] (`L4`).
+///
+/// Local loopback test relays (`http://127.0.0.1:...` / raw IP literals) are skipped here so
+/// local E2E test relays keep working without failing `hogman_dag::validate_relay_url`.
+pub fn collect_directory_relay_urls(relays: &[Url]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for url in relays {
+        let s = canonical_relay_url_str(url);
+        if hogman_dag::validate_relay_url(&s).is_ok() {
+            let norm = s.trim_end_matches('/').to_owned();
+            if seen.insert(norm) {
+                out.push(s);
+                if out.len() >= hogman_dag::MAX_DIRECTORY_RELAY_URLS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prioritizes an advisory `pinned_relay_url` hint ONLY when it is already a member of the
+/// validated `relays` slice; logs a warning and ignores any untrusted hint outside `relays` (`L4`).
+pub fn apply_pinned_relay_hint(relays: &mut [Url], pinned_relay_url: &str) {
+    let hint = pinned_relay_url.trim().trim_end_matches('/');
+    if hint.is_empty() || relays.is_empty() {
+        return;
+    }
+    if let Some(pos) = relays
+        .iter()
+        .position(|u| canonical_relay_url_str(u).trim_end_matches('/') == hint)
+    {
+        if pos > 0 {
+            relays[..=pos].rotate_right(1);
+        }
+    } else {
+        tracing::warn!(
+            "ignoring unsigned registry pinned_relay_url not present in owner-signed allowed_relay_urls"
+        );
+    }
 }
 
 /// Parses and validates a list of relay URLs against the HTTPS / loopback-only policy.

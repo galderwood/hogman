@@ -611,7 +611,11 @@ jobs:
           	if err != nil {
           		die(err)
           	}
-          	edSig := ed25519.Sign(edPriv, manifest)
+          	edMsg := make([]byte, 0, len(sigContext)+1+len(manifest))
+          	edMsg = append(edMsg, sigContext...)
+          	edMsg = append(edMsg, '\n')
+          	edMsg = append(edMsg, manifest...)
+          	edSig := ed25519.Sign(edPriv, edMsg)
           	pqSig, err := pqPriv.Sign(nil, manifest, &mldsa.Options{Context: sigContext})
           	if err != nil {
           		die(err)
@@ -625,7 +629,7 @@ jobs:
           	}
           	edOK := false
           	for _, pk := range edKeys {
-          		if ed25519.Verify(pk, manifest, edSig) {
+          		if ed25519.Verify(pk, edMsg, edSig) {
           			edOK = true
           			break
           		}

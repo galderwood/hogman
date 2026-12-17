@@ -1,0 +1,624 @@
+//! Comprehensive unit and mock-HTTP integration tests for dual-signed (`Ed25519` + `ML-DSA-87`)
+//! `hogman update` verification, anti-rollback serial persistence, and safe atomic replacement.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use data_encoding::BASE64;
+use tokio::net::TcpListener;
+use url::Url;
+
+use super::download::{apply_update, check_for_update, platform_asset_name, validate_releases_base_url};
+use super::verifier::{
+    MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
+    RELEASE_SIG_CONTEXT, ReleaseKeyring, build_v2_ed25519_message, parse_ed25519_spki_b64,
+    parse_mldsa87_pub_b64, verify_sha256_bytes,
+};
+use super::{read_update_serial, write_update_serial};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-update-test-{prefix}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+struct EphemeralSigner {
+    ed: Ed25519KeyPair,
+    pq: PqdsaKeyPair,
+    keyring: ReleaseKeyring,
+}
+
+impl EphemeralSigner {
+    fn generate() -> Self {
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .expect("generate Ed25519 keypair");
+        let ed = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).expect("parse Ed25519 pkcs8");
+        let pq = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).expect("generate ML-DSA-87 keypair");
+
+        let ed_pub: [u8; 32] = ed.public_key().as_ref().try_into().unwrap();
+        let keyring =
+            ReleaseKeyring::from_raw_keys(&[ed_pub], &[pq.public_key().as_ref()]).unwrap();
+        Self { ed, pq, keyring }
+    }
+
+    fn sign_ed25519_v2(&self, manifest: &[u8]) -> Vec<u8> {
+        let msg = build_v2_ed25519_message(manifest);
+        self.ed.sign(&msg).as_ref().to_vec()
+    }
+
+    fn sign_ed25519_v1_raw(&self, manifest: &[u8]) -> Vec<u8> {
+        self.ed.sign(manifest).as_ref().to_vec()
+    }
+
+    fn sign_mldsa87_env(&self, manifest: &[u8], context: &str) -> Vec<u8> {
+        let mut sig = vec![0u8; ML_DSA_87_SIG_LEN];
+        let len = self
+            .pq
+            .sign_with_context(manifest, context.as_bytes(), &mut sig)
+            .expect("ML-DSA-87 sign_with_context");
+        sig.truncate(len);
+        format!(
+            "alg=ml-dsa-87\ncontext={context}\nsig={}\n",
+            BASE64.encode(&sig)
+        )
+        .into_bytes()
+    }
+}
+
+fn build_manifest(version: &str, serial: u64, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = format!("# hogman-release-version: {version}\n# hogman-release-serial: {serial}\n");
+    for (name, content) in files {
+        let sha = digest(&SHA256, content);
+        out.push_str(&format!("{}  {name}\n", hex::encode(sha.as_ref())));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn valid_dual_signed_v2_manifest_passes_and_verifies_binary_sha256() {
+    let signer = EphemeralSigner::generate();
+    let bin_bytes = b"#!/bin/sh\necho hogman 2.0.1\n";
+    let asset = platform_asset_name().unwrap();
+    let manifest = build_manifest("2.0.1", 1_780_000_001, &[(asset, bin_bytes)]);
+    let ed_sig = signer.sign_ed25519_v2(&manifest);
+    let pq_env = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
+
+    let verified = signer
+        .keyring
+        .verify_manifest(&manifest, &ed_sig, &pq_env, Some("2.0.1"))
+        .expect("valid dual-signed V2 manifest must verify");
+    assert_eq!(verified.version, "2.0.1");
+    assert_eq!(verified.serial, 1_780_000_001);
+    let expected_sha = verified.checksums.get(asset).expect("asset checksum present");
+    verify_sha256_bytes(bin_bytes, expected_sha).expect("binary SHA-256 matches");
+    assert!(
+        verify_sha256_bytes(b"tampered binary", expected_sha).is_err(),
+        "tampered binary SHA-256 MUST fail closed"
+    );
+}
+
+#[test]
+fn v1_raw_ed25519_and_wrong_mldsa_context_are_rejected_strict_and() {
+    let signer = EphemeralSigner::generate();
+    let manifest = build_manifest("2.0.1", 10, &[("hogman-linux-amd64", b"payload")]);
+    let valid_ed = signer.sign_ed25519_v2(&manifest);
+    let valid_pq = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
+
+    // 1. V1-style raw-manifest (non-domain-separated) Ed25519 signature MUST fail closed!
+    let v1_raw_ed = signer.sign_ed25519_v1_raw(&manifest);
+    let err = signer
+        .keyring
+        .verify_manifest(&manifest, &v1_raw_ed, &valid_pq, Some("2.0.1"))
+        .expect_err("raw V1-style Ed25519 signature must be rejected");
+    assert!(
+        err.to_string().contains("Ed25519"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Wrong ML-DSA-87 context (`hogman-client-release-v1`) MUST fail closed!
+    let v1_pq = signer.sign_mldsa87_env(&manifest, "hogman-client-release-v1");
+    let err = signer
+        .keyring
+        .verify_manifest(&manifest, &valid_ed, &v1_pq, Some("2.0.1"))
+        .expect_err("V1 ML-DSA-87 context must be rejected");
+    assert!(
+        err.to_string().contains("context"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Envelope claiming V2 context while signature was produced under V1 context MUST fail!
+    let v1_sig_line = std::str::from_utf8(&v1_pq)
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("sig="))
+        .unwrap();
+    let spoofed_pq = format!("alg=ml-dsa-87\ncontext={RELEASE_SIG_CONTEXT}\n{v1_sig_line}\n");
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &valid_ed, spoofed_pq.as_bytes(), Some("2.0.1"))
+            .is_err(),
+        "ML-DSA-87 signature signed under V1 context MUST fail cryptographic verify under V2 context"
+    );
+
+    // 4. Tampered Ed25519 with valid ML-DSA-87 MUST fail closed (strict AND).
+    let mut bad_ed = valid_ed.clone();
+    bad_ed[0] ^= 0xff;
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &bad_ed, &valid_pq, Some("2.0.1"))
+            .is_err()
+    );
+
+    // 5. Empty Ed25519 or empty ML-DSA-87 MUST fail closed (strict AND).
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &[], &valid_pq, Some("2.0.1"))
+            .is_err()
+    );
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &valid_ed, &[], Some("2.0.1"))
+            .is_err()
+    );
+
+    // 6. Tampered ML-DSA-87 signature bytes with valid Ed25519 MUST fail closed (strict AND).
+    let mut bad_sig = vec![0u8; ML_DSA_87_SIG_LEN];
+    let len = signer
+        .pq
+        .sign_with_context(&manifest, RELEASE_SIG_CONTEXT.as_bytes(), &mut bad_sig)
+        .unwrap();
+    bad_sig.truncate(len);
+    bad_sig[17] ^= 0x01;
+    let bad_pq_env = format!(
+        "alg=ml-dsa-87\ncontext={RELEASE_SIG_CONTEXT}\nsig={}\n",
+        BASE64.encode(&bad_sig)
+    );
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &valid_ed, bad_pq_env.as_bytes(), Some("2.0.1"))
+            .is_err()
+    );
+}
+
+#[test]
+fn manifest_header_version_mismatch_traversal_duplicates_and_oversize_rejected() {
+    let signer = EphemeralSigner::generate();
+
+    // Version mismatch
+    let manifest = build_manifest("2.0.1", 10, &[("hogman-linux-amd64", b"bin")]);
+    let ed = signer.sign_ed25519_v2(&manifest);
+    let pq = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&manifest, &ed, &pq, Some("2.0.2"))
+            .is_err(),
+        "version mismatch must be rejected"
+    );
+
+    // Path traversal filename
+    let sha = hex::encode(digest(&SHA256, b"bin").as_ref());
+    let bad_traversal = format!(
+        "# hogman-release-version: 2.0.1\n# hogman-release-serial: 10\n{sha}  ../evil\n"
+    )
+    .into_bytes();
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(
+                &bad_traversal,
+                &signer.sign_ed25519_v2(&bad_traversal),
+                &signer.sign_mldsa87_env(&bad_traversal, RELEASE_SIG_CONTEXT),
+                Some("2.0.1"),
+            )
+            .is_err(),
+        "path traversal filename must be rejected"
+    );
+
+    // Duplicate filename
+    let dup_file = format!(
+        "# hogman-release-version: 2.0.1\n# hogman-release-serial: 10\n{sha}  hogman-linux-amd64\n{sha}  hogman-linux-amd64\n"
+    )
+    .into_bytes();
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(
+                &dup_file,
+                &signer.sign_ed25519_v2(&dup_file),
+                &signer.sign_mldsa87_env(&dup_file, RELEASE_SIG_CONTEXT),
+                Some("2.0.1"),
+            )
+            .is_err(),
+        "duplicate filename must be rejected"
+    );
+
+    // Duplicate serial header
+    let dup_serial = format!(
+        "# hogman-release-version: 2.0.1\n# hogman-release-serial: 10\n# hogman-release-serial: 11\n{sha}  hogman-linux-amd64\n"
+    )
+    .into_bytes();
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(
+                &dup_serial,
+                &signer.sign_ed25519_v2(&dup_serial),
+                &signer.sign_mldsa87_env(&dup_serial, RELEASE_SIG_CONTEXT),
+                Some("2.0.1"),
+            )
+            .is_err(),
+        "duplicate serial header must be rejected"
+    );
+
+    // Zero serial header
+    let zero_serial = format!(
+        "# hogman-release-version: 2.0.1\n# hogman-release-serial: 0\n{sha}  hogman-linux-amd64\n"
+    )
+    .into_bytes();
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(
+                &zero_serial,
+                &signer.sign_ed25519_v2(&zero_serial),
+                &signer.sign_mldsa87_env(&zero_serial, RELEASE_SIG_CONTEXT),
+                Some("2.0.1"),
+            )
+            .is_err(),
+        "serial=0 must be rejected"
+    );
+
+    // Oversized manifest (> 256 KiB)
+    let oversized = vec![b'a'; MAX_MANIFEST_BYTES + 1];
+    assert!(
+        signer
+            .keyring
+            .verify_manifest(&oversized, &ed, &pq, None)
+            .is_err(),
+        "oversized manifest must be rejected"
+    );
+}
+
+#[test]
+fn update_serial_watermark_is_monotonic_private_and_rejects_symlinks() {
+    let dir = temp_dir("serial-watermark");
+    assert_eq!(read_update_serial(&dir).unwrap(), 0);
+    assert!(write_update_serial(&dir, 0).is_err());
+
+    write_update_serial(&dir, 100).unwrap();
+    assert_eq!(read_update_serial(&dir).unwrap(), 100);
+    assert!(write_update_serial(&dir, 100).is_err(), "equal serial must fail");
+    assert!(write_update_serial(&dir, 99).is_err(), "lower serial must fail");
+
+    write_update_serial(&dir, 101).unwrap();
+    assert_eq!(read_update_serial(&dir).unwrap(), 101);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = dir.join("update_serial");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_update_serial(&dir).is_err(), "0644 serial file must fail closed");
+
+        std::fs::remove_file(&path).unwrap();
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "1\n").unwrap();
+        symlink(&decoy, &path).unwrap();
+        assert!(read_update_serial(&dir).is_err(), "symlink serial file must fail closed");
+        assert!(write_update_serial(&dir, 200).is_err(), "symlink serial overwrite must fail closed");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
+    let prod = ReleaseKeyring::production().expect("production keyring must parse cleanly");
+    assert!(format!("{prod:?}").contains("ed25519_keys_count: 1"));
+    assert!(format!("{prod:?}").contains("mldsa87_verifiers_count: 1"));
+
+    for spki in PINNED_ED25519_SPKI_B64 {
+        parse_ed25519_spki_b64(spki).expect("pinned Ed25519 SPKI parses");
+    }
+    for pq in PINNED_MLDSA87_PUB_B64 {
+        parse_mldsa87_pub_b64(pq).expect("pinned ML-DSA-87 public key parses");
+    }
+
+    // Verify exact byte-for-byte parity with .github/workflows/release.yml and promote.yml!
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for wf_rel in [".github/workflows/release.yml", ".github/workflows/promote.yml"] {
+        let wf_text = std::fs::read_to_string(repo_root.join(wf_rel))
+            .unwrap_or_else(|e| panic!("failed reading {wf_rel}: {e}"));
+
+        let ed_pem = extract_pem_body(&wf_text, "BEGIN PUBLIC KEY", "END PUBLIC KEY");
+        assert_eq!(
+            ed_pem, PINNED_ED25519_SPKI_B64[0],
+            "PINNED_ED25519_SPKI_B64 must match {wf_rel} byte-for-byte"
+        );
+
+        let pq_pem = extract_pem_body(
+            &wf_text,
+            "BEGIN ML-DSA-87 PUBLIC KEY",
+            "END ML-DSA-87 PUBLIC KEY",
+        );
+        assert_eq!(
+            pq_pem, PINNED_MLDSA87_PUB_B64[0],
+            "PINNED_MLDSA87_PUB_B64 must match {wf_rel} byte-for-byte"
+        );
+    }
+}
+
+fn extract_pem_body(text: &str, begin_marker: &str, end_marker: &str) -> String {
+    let start_tag = format!("-----{begin_marker}-----");
+    let end_tag = format!("-----{end_marker}-----");
+    let start = text
+        .find(&start_tag)
+        .unwrap_or_else(|| panic!("missing {start_tag}"))
+        + start_tag.len();
+    let end = text[start..]
+        .find(&end_tag)
+        .unwrap_or_else(|| panic!("missing {end_tag}"))
+        + start;
+    text[start..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect()
+}
+
+#[test]
+fn releases_base_url_rejects_non_loopback_http_and_userinfo() {
+    assert!(validate_releases_base_url(&Url::parse("https://github.com/galderwood/hogman/releases").unwrap()).is_ok());
+    assert!(validate_releases_base_url(&Url::parse("http://127.0.0.1:8080/releases").unwrap()).is_ok());
+    assert!(validate_releases_base_url(&Url::parse("http://evil.example/releases").unwrap()).is_err());
+    assert!(validate_releases_base_url(&Url::parse("https://user:pass@github.com/releases").unwrap()).is_err());
+    assert!(validate_releases_base_url(&Url::parse("https://github.com/releases?foo=bar").unwrap()).is_err());
+}
+
+#[derive(Clone)]
+struct MockReleaseServerState {
+    files: BTreeMap<String, Vec<u8>>,
+    redirects: BTreeMap<String, String>,
+}
+
+async fn serve_mock_release(
+    State(state): State<Arc<MockReleaseServerState>>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Response {
+    if let Some(loc) = state.redirects.get(&path) {
+        let mut resp = StatusCode::FOUND.into_response();
+        resp.headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_str(loc).unwrap());
+        return resp;
+    }
+    if let Some(body) = state.files.get(&path) {
+        return (StatusCode::OK, body.clone()).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn spawn_mock_release_server(state: MockReleaseServerState) -> Url {
+    let app = Router::new()
+        .route("/releases/{*path}", get(serve_mock_release))
+        .with_state(Arc::new(state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Url::parse(&format!("http://{addr}/releases")).unwrap()
+}
+
+#[tokio::test]
+async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+    let dir = temp_dir("e2e-apply");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    std::fs::write(&target_bin, b"#!/bin/sh\necho old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let new_bin_v2 = b"#!/bin/sh\necho new-v2.0.1\n".to_vec();
+    let manifest_v2 = build_manifest("2.0.1", 500, &[(asset, &new_bin_v2)]);
+    let ed_v2 = signer.sign_ed25519_v2(&manifest_v2);
+    let pq_v2 = signer.sign_mldsa87_env(&manifest_v2, RELEASE_SIG_CONTEXT);
+
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"2.0.1\n".to_vec());
+    files.insert("download/v2.0.1/hogman-SHA256SUMS".to_owned(), manifest_v2);
+    files.insert("download/v2.0.1/hogman-SHA256SUMS.sig".to_owned(), ed_v2);
+    files.insert(
+        "download/v2.0.1/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        pq_v2,
+    );
+    files.insert(format!("download/v2.0.1/{asset}"), new_bin_v2.clone());
+
+    // Also host an older serial=400 release v2.0.0 to test anti-rollback rejection!
+    let old_bin = b"#!/bin/sh\necho old-v2.0.0\n".to_vec();
+    let manifest_old = build_manifest("2.0.0", 400, &[(asset, &old_bin)]);
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS".to_owned(),
+        manifest_old.clone(),
+    );
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_old),
+    );
+    files.insert(
+        "download/v2.0.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_old, RELEASE_SIG_CONTEXT),
+    );
+    files.insert(format!("download/v2.0.0/{asset}"), old_bin);
+
+    // Also host a checksum-tampered release v2.0.2 (serial=600) where served binary != manifest SHA!
+    let manifest_tampered = build_manifest("2.0.2", 600, &[(asset, b"expected bytes")]);
+    files.insert(
+        "download/v2.0.2/hogman-SHA256SUMS".to_owned(),
+        manifest_tampered.clone(),
+    );
+    files.insert(
+        "download/v2.0.2/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_tampered),
+    );
+    files.insert(
+        "download/v2.0.2/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_tampered, RELEASE_SIG_CONTEXT),
+    );
+    files.insert(format!("download/v2.0.2/{asset}"), b"WRONG BYTES".to_vec());
+
+    // Also host a redirect to an untrusted external host (SSRF attempt) under v2.0.3!
+    let manifest_ssrf = build_manifest("2.0.3", 700, &[(asset, b"payload")]);
+    files.insert(
+        "download/v2.0.3/hogman-SHA256SUMS".to_owned(),
+        manifest_ssrf.clone(),
+    );
+    files.insert(
+        "download/v2.0.3/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_ssrf),
+    );
+    files.insert(
+        "download/v2.0.3/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_ssrf, RELEASE_SIG_CONTEXT),
+    );
+    let mut redirects = BTreeMap::new();
+    redirects.insert(
+        format!("download/v2.0.3/{asset}"),
+        "https://evil-redirect.example/malware".to_owned(),
+    );
+
+    let base_url = spawn_mock_release_server(MockReleaseServerState { files, redirects }).await;
+
+    // 1. `--check-only` verifies dual sig + serial without modifying binary or serial file.
+    let chk = check_for_update(&state_dir, Some(&base_url), None, "2.0.0", &signer.keyring)
+        .await
+        .expect("check_for_update must succeed");
+    assert_eq!(chk.available_version, "2.0.1");
+    assert_eq!(chk.release_serial, 500);
+    assert!(!chk.up_to_date);
+    assert!(!chk.updated);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), b"#!/bin/sh\necho old\n");
+
+    // 2. Full `apply_update` verifies dual sig + binary SHA-256, replaces binary atomically, bumps serial!
+    let applied = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        None,
+        "2.0.0",
+        &signer.keyring,
+    )
+    .await
+    .expect("apply_update must succeed");
+    assert!(applied.updated);
+    assert_eq!(applied.available_version, "2.0.1");
+    assert_eq!(applied.release_serial, 500);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_bin_v2);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
+
+    // 3. Rollback to serial=400 MUST fail closed and leave binary & serial untouched!
+    let rb_err = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.0.0"),
+        "2.0.1",
+        &signer.keyring,
+    )
+    .await
+    .expect_err("rollback to serial 400 <= 500 must fail closed");
+    assert!(rb_err.to_string().contains("rollback"), "got: {rb_err}");
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_bin_v2);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
+
+    // 4. Re-applying serial=500 with mismatched version MUST fail closed!
+    assert!(
+        apply_update(
+            &state_dir,
+            &target_bin,
+            Some(&base_url),
+            Some("v2.0.1"),
+            "2.0.0",
+            &signer.keyring,
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. Binary SHA-256 mismatch (v2.0.2) MUST fail closed without modifying binary or serial!
+    let sha_err = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.0.2"),
+        "2.0.1",
+        &signer.keyring,
+    )
+    .await
+    .expect_err("binary SHA-256 mismatch must fail closed");
+    assert!(sha_err.to_string().contains("SHA-256"), "got: {sha_err}");
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_bin_v2);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
+
+    // 6. Redirect to untrusted third-party host (v2.0.3) MUST be blocked by host allowlist!
+    let ssrf_err = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v2.0.3"),
+        "2.0.1",
+        &signer.keyring,
+    )
+    .await
+    .expect_err("redirect to untrusted host must be blocked");
+    assert!(
+        ssrf_err.to_string().contains("untrusted")
+            || ssrf_err.to_string().contains("redirect")
+            || ssrf_err.to_string().contains("downloading"),
+        "got: {ssrf_err}"
+    );
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

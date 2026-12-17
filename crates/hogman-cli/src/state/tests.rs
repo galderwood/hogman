@@ -50,8 +50,14 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         gmk_epoch: 1,
         head_seq: 1,
         head_hash: EntryHash::ZERO,
+        head_is_checkpoint: false,
+        prefix_chain_hash: None,
         registry_url: Url::parse("https://registry.example").unwrap(),
         allowed_relay_urls: vec![Url::parse("https://relay.example").unwrap()],
+        owner_signed_relay_urls: Vec::new(),
+        pen_slug_binding: None,
+        freshness_attestation: None,
+        hostd_config_path: None,
         status: PenLifecycleStatus::Active,
         directory: Some(DirectorySnapshot {
             pen_name: "My Farm".to_string(),
@@ -1964,6 +1970,266 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     });
     let parsed_ar: AutoRenewGrantRecord = serde_json::from_value(legacy_ar_json).unwrap();
     assert_eq!(parsed_ar.ttl_days, 90);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_prefix_pin_blocks_unlinked_same_epoch_compaction_and_accepts_chained_or_freshness_attested()
+{
+    use hogman_dag::{FRESHNESS_MAX_TTL_SECS, sign_freshness_attestation};
+
+    let dir = temp_dir("checkpoint-prefix-pin");
+    let mut store = ClientStore::open(dir.clone()).expect("open store");
+
+    let owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let dev1 = Ed25519SecretKey::generate().unwrap();
+    let kem1 = HybridKemKeyPair::generate().unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+
+    // Seq 1: Genesis
+    let genesis = make_genesis_for_test(group_id, &owner, &rec_bundle, &dev1, &kem1, &gmk1);
+    let mut full_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let genesis_hash = full_state.genesis_hash();
+
+    // Helper to add a device at next seq.
+    let add_dev = |st: &mut AuthorityState| -> SignedLogEntry {
+        let d = Ed25519SecretKey::generate().unwrap();
+        let k = HybridKemKeyPair::generate().unwrap();
+        let ek = k.public_key().unwrap();
+        let pop = sign_device_pop(&d, &group_id, &ek).unwrap();
+        let w = wrap_gmk(
+            &gmk1,
+            &ek,
+            &group_id,
+            st.owner_epoch(),
+            st.gmk_epoch(),
+            &d.public_key(),
+        )
+        .unwrap();
+        let e = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: d.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek,
+                device_pop: pop,
+                is_host: false,
+                device_wrap: w,
+            })),
+        }
+        .sign(&owner)
+        .unwrap();
+        st.apply_entry(e.clone(), None).unwrap();
+        e
+    };
+
+    // Seq 2: AddDevice
+    let _e2 = add_dev(&mut full_state);
+    let state_at_2 = full_state.clone();
+
+    // Pin client record at seq 2 with verified head & prefix_chain_hash.
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        genesis_hash,
+        "cpfarm".to_owned(),
+        "pens.example".to_owned(),
+        dev1.public_key(),
+        owner.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        state_at_2.head_seq(),
+        state_at_2.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+    rec.record_verified_authority_head(&state_at_2);
+    assert!(!rec.head_is_checkpoint);
+    assert_eq!(rec.prefix_chain_hash, Some(state_at_2.prefix_chain_hash().0));
+    store.upsert_pen(rec.clone()).unwrap();
+
+    // Seq 3: EmitCheckpoint #1 (direct +1 from seq 2).
+    let cp1_blob = full_state.build_checkpoint_blob().unwrap();
+    let cp1_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: full_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp1_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    full_state
+        .apply_entry(cp1_entry.clone(), Some(cp1_blob.clone()))
+        .unwrap();
+
+    // 1. Direct +1 compacted checkpoint (seq 2 -> cp1 at seq 3) MUST SUCCEED and pin head_is_checkpoint!
+    let compacted_cp1 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp1_entry),
+        Some(&cp1_blob),
+        &genesis_hash,
+        &owner.public_key(),
+        1,
+        &[],
+    )
+    .unwrap();
+    rec.verify_authority_state(&compacted_cp1)
+        .expect("direct +1 checkpoint chaining must succeed");
+
+    // Wrong pinned prefix_chain_hash at seq 2 MUST FAIL even when prev_hash matches!
+    let mut wrong_pch_rec = rec.clone();
+    wrong_pch_rec.prefix_chain_hash = Some([0xEE; 32]);
+    let err_pch = wrong_pch_rec
+        .verify_authority_state(&compacted_cp1)
+        .expect_err("mismatched prefix_chain_hash before +1 checkpoint must fail closed");
+    assert!(
+        err_pch.to_string().contains("prefix_chain_hash"),
+        "unexpected error: {err_pch}"
+    );
+
+    // Advance record to checkpoint #1 (seq 3).
+    let mut rec_at_cp1 = rec.clone();
+    rec_at_cp1.record_verified_authority_head(&compacted_cp1);
+    assert!(rec_at_cp1.head_is_checkpoint);
+    assert_eq!(rec_at_cp1.head_seq, 3);
+
+    // Seq 4: AddDevice, Seq 5: AddDevice, Seq 6: EmitCheckpoint #2 (chained to cp1 at seq 3!).
+    let _e4 = add_dev(&mut full_state);
+    let _e5 = add_dev(&mut full_state);
+    let cp2_blob = full_state.build_checkpoint_blob().unwrap();
+    assert_eq!(cp2_blob.prev_checkpoint_seq, Some(3));
+    assert_eq!(cp2_blob.prev_checkpoint_hash, Some(cp1_entry.entry_hash().unwrap()));
+    let cp2_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 6,
+        prev_hash: full_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp2_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    full_state
+        .apply_entry(cp2_entry.clone(), Some(cp2_blob.clone()))
+        .unwrap();
+
+    let compacted_cp2 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp2_entry),
+        Some(&cp2_blob),
+        &genesis_hash,
+        &owner.public_key(),
+        1,
+        &[],
+    )
+    .unwrap();
+
+    // 2. Checkpoint-to-checkpoint chaining (cp1 at seq 3 -> cp2 at seq 6) MUST SUCCEED!
+    rec_at_cp1
+        .verify_authority_state(&compacted_cp2)
+        .expect("checkpoint-to-checkpoint chaining must succeed");
+
+    // Wrong prev_checkpoint_hash (client pinned a different hash at seq 3) MUST FAIL!
+    let mut forked_cp1_rec = rec_at_cp1.clone();
+    forked_cp1_rec.head_hash = EntryHash([0xAA; 32]);
+    let err_prev_cp = forked_cp1_rec
+        .verify_authority_state(&compacted_cp2)
+        .expect_err("wrong prev_checkpoint_hash must fail closed");
+    assert!(
+        err_prev_cp.to_string().contains("prev_checkpoint_hash"),
+        "unexpected error: {err_prev_cp}"
+    );
+
+    // 3. Same-epoch unlinked compaction (client pinned at non-checkpoint seq 2, incoming cp2 at
+    //    seq 6 has prev_checkpoint_seq=Some(3) != Some(2) and seq != 3) MUST BE REJECTED!
+    let err_unlinked = rec
+        .verify_authority_state(&compacted_cp2)
+        .expect_err("same-epoch unlinked compacted jump (seq 2 -> cp seq 6) must fail closed");
+    assert!(
+        err_unlinked.to_string().contains("unlinked compaction")
+            || err_unlinked.to_string().contains("fork/equivocation"),
+        "unexpected error: {err_unlinked}"
+    );
+
+    // 4. Same-epoch unlinked compaction WITH valid recovery-signed FreshnessAttestation covering
+    //    head_seq >= cp2.seq (seq 6) MUST SUCCEED!
+    let now_unix = 1_780_000_000i64;
+    let valid_att = sign_freshness_attestation(
+        &rec_bundle.sk_recovery,
+        group_id,
+        1,
+        1,
+        compacted_cp2.head_seq(),
+        compacted_cp2.head_hash().0,
+        now_unix,
+        now_unix + FRESHNESS_MAX_TTL_SECS,
+    )
+    .unwrap();
+    rec.verify_authority_state_with_freshness(&compacted_cp2, Some((&valid_att, now_unix + 60)))
+        .expect("same-epoch unlinked compaction authorized by recovery FreshnessAttestation must succeed");
+
+    // Stale FreshnessAttestation whose head_seq < cp2.blob.seq MUST STILL FAIL!
+    let stale_att = sign_freshness_attestation(
+        &rec_bundle.sk_recovery,
+        group_id,
+        1,
+        1,
+        cp1_entry.body.seq,
+        cp1_entry.entry_hash().unwrap().0,
+        now_unix,
+        now_unix + FRESHNESS_MAX_TTL_SECS,
+    )
+    .unwrap();
+    let err_stale_att = rec
+        .verify_authority_state_with_freshness(&compacted_cp2, Some((&stale_att, now_unix + 60)))
+        .expect_err("FreshnessAttestation below checkpoint seq must be rejected");
+    assert!(
+        err_stale_att
+            .to_string()
+            .contains("does not cover compacted checkpoint"),
+        "unexpected error: {err_stale_att}"
+    );
+
+    // 5. Forged genesis_hash on record vs checkpoint MUST FAIL!
+    let mut wrong_genesis_rec = rec_at_cp1.clone();
+    wrong_genesis_rec.genesis_hash = EntryHash([0x99; 32]);
+    assert!(
+        wrong_genesis_rec
+            .verify_authority_state(&compacted_cp2)
+            .is_err(),
+        "forged/mismatched genesis_hash must be rejected"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -74,7 +74,7 @@ button.danger { background: #b91c1c; border-color: #991b1b; }
 a { color: #1d4ed8; }
 "#;
 
-pub(super) const ADMIN_APP_JS: &str = r#"(() => {
+pub(super) const ADMIN_APP_JS: &str = r##"(() => {
   const TOKEN_KEY = "hogman_admin_bearer_token";
   const loginView = document.getElementById("login-view");
   const dashView = document.getElementById("dashboard-view");
@@ -148,6 +148,12 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     if (msg) { loginErr.textContent = msg; loginErr.hidden = false; }
     else { loginErr.hidden = true; }
   }
+  const SAFE_SHARE_FQDN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)?\.[a-z0-9.-]+$/;
+  function isSafeShareFqdn(fqdn) {
+    if (typeof fqdn !== "string" || fqdn.length === 0 || fqdn.length > 253) return false;
+    if (fqdn.includes("..") || fqdn.includes("/") || fqdn.includes("?") || fqdn.includes("#") || fqdn.endsWith(".")) return false;
+    return SAFE_SHARE_FQDN_RE.test(fqdn);
+  }
   function buildSharesSection(pen) {
     const sec = el("div", "section");
     sec.appendChild(el("h3", "", `Shares (${(pen.shares || []).length})`));
@@ -155,12 +161,17 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     for (const share of (pen.shares || [])) {
       const li = document.createElement("li");
       const info = el("div", "row");
-      const link = document.createElement("a");
-      link.href = `https://${share.fqdn}/`;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = share.display_name || share.share_slug;
-      info.appendChild(link);
+      const labelText = share.display_name || share.share_slug;
+      if (isSafeShareFqdn(share.fqdn)) {
+        const link = document.createElement("a");
+        link.href = `https://${share.fqdn}/`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = labelText;
+        info.appendChild(link);
+      } else {
+        info.appendChild(el("span", "", labelText));
+      }
       info.appendChild(el("span", "mono muted", share.fqdn));
       if (share.subpen_slug) info.appendChild(el("span", "badge", `subpen:${share.subpen_slug}`));
       li.appendChild(info);
@@ -168,7 +179,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
       rmBtn.type = "button";
       rmBtn.addEventListener("click", async () => {
         try {
-          setBanner(`Removing share ${share.share_slug}...`, false);
+          setBanner("Waiting for terminal confirmation...", false);
           await apiPost("/api/actions/share/remove", {
             pen: pen.pen_slug,
             share: share.share_slug,
@@ -194,7 +205,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
-        setBanner(`Adding share ${slugIn.value.trim()}...`, false);
+        setBanner("Waiting for terminal confirmation...", false);
         await apiPost("/api/actions/share/add", {
           pen: pen.pen_slug,
           share: slugIn.value.trim(),
@@ -232,7 +243,6 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
             kind: "revoke_device",
             pen_slug: pen.pen_slug,
             target: m.device_pubkey_hex,
-            summary: `Revoke ${m.handle || "member"} (${m.device_name || "device"})`,
           });
           setBanner(`Revoked device ${shortKey(m.device_pubkey_hex)}.`, false);
         } catch (err) { setBanner(err.message, true); }
@@ -275,7 +285,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     renderInvite(inviteOutputByPen.get(pen.pen_slug));
     genBtn.addEventListener("click", async () => {
       try {
-        setBanner(`Creating invite for ${pen.pen_slug}...`, false);
+        setBanner("Waiting for terminal confirmation...", false);
         const inv = await apiPost("/api/actions/invite", { pen: pen.pen_slug });
         inviteOutputByPen.set(pen.pen_slug, inv);
         renderInvite(inv);
@@ -301,7 +311,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     appForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
-        setBanner(`Approving invite ${invIdIn.value.trim()}...`, false);
+        setBanner("Waiting for terminal confirmation...", false);
         await apiPost("/api/actions/approve", {
           pen: pen.pen_slug,
           invite_id: invIdIn.value.trim(),
@@ -365,7 +375,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     grantForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
-        setBanner("Issuing ACME CertGrant...", false);
+        setBanner("Waiting for terminal confirmation...", false);
         const out = await apiPost("/api/actions/grant/issue", {
           pen: pen.pen_slug,
           host_pubkey: gHostIn.value.trim(),
@@ -479,4 +489,4 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
   refreshBtn.addEventListener("click", () => { loadDashboard().catch(() => {}); });
   loadDashboard().catch(() => showLogin(""));
 })();
-"#;
+"##;

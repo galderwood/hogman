@@ -5,21 +5,53 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use super::keys::Ed25519SecretKey;
-use super::types::{Ed25519PublicKey, Ed25519Signature, GrantId, GroupId, ScopeSalt, SubPenId};
+use super::types::{Ed25519PublicKey, GrantId, GroupId, ScopeSalt, SubPenId};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, cbor_u64, expect_bytes,
-    expect_fixed_bytes, expect_text, expect_u64,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, expect_bytes,
+    expect_fixed_bytes, expect_text,
 };
 use crate::{
-    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
-    Result, SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
+    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, GRANT_ID_LEN, GROUP_ID_LEN, Result,
+    SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
 };
 
 /// Domain separator for out-of-log owner-signed [`SignedDirectorySnapshot`] payloads.
 pub const DIRECTORY_SNAPSHOT_SIGNING_CONTEXT: &[u8] = b"hogman-v2-directory-snapshot";
+
+/// Maximum length (in Unicode scalar values) of a human-readable directory display string.
+pub const MAX_DIRECTORY_DISPLAY_LEN: usize = 64;
+
+/// Validates a human-readable Layer-1 directory display string (`pen_name`, `handle`,
+/// `device_name`, `subpen.name`, `share.display_name`): `<= 64` chars, printable, rejecting
+/// all ASCII control chars (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), Unicode
+/// BiDi/line controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`, `U+061C`,
+/// `U+2028`, `U+2029`), and any other Unicode control characters.
+pub fn validate_directory_display_str(field: &str, s: &str) -> Result<()> {
+    if s.chars().count() > MAX_DIRECTORY_DISPLAY_LEN {
+        return Err(DagError::InvalidName(format!(
+            "{field} exceeds maximum length of {MAX_DIRECTORY_DISPLAY_LEN} characters"
+        )));
+    }
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp < 0x20
+            || cp == 0x7F
+            || (0x80..=0x9F).contains(&cp)
+            || matches!(
+                cp,
+                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
+            )
+            || ch.is_control()
+        {
+            return Err(DagError::InvalidName(format!(
+                "{field} contains forbidden control or bidirectional character U+{cp:04X}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Layer-1 human-readable member/device metadata (encrypted under `GMK`, never in Layer-0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +177,29 @@ pub struct DirectorySnapshot {
     pub members: BTreeMap<Ed25519PublicKey, MemberProfile>,
     pub subpens: BTreeMap<SubPenId, SubPenProfile>,
     pub shares: BTreeMap<String, ShareDefinition>,
+}
+
+impl DirectorySnapshot {
+    /// Validates all human-readable display fields in this snapshot against
+    /// [`validate_directory_display_str`].
+    pub fn validate_display_fields(&self) -> Result<()> {
+        validate_directory_display_str("pen_name", &self.pen_name)?;
+        validate_directory_display_str("pen_slug", &self.pen_slug)?;
+        for profile in self.members.values() {
+            validate_directory_display_str("member.handle", &profile.handle)?;
+            validate_directory_display_str("member.device_name", &profile.device_name)?;
+        }
+        for profile in self.subpens.values() {
+            validate_directory_display_str("subpen.name", &profile.name)?;
+            validate_directory_display_str("subpen.slug", &profile.slug)?;
+        }
+        for (key, share) in &self.shares {
+            validate_directory_display_str("share.key", key)?;
+            validate_directory_display_str("share.share_slug", &share.share_slug)?;
+            validate_directory_display_str("share.display_name", &share.display_name)?;
+        }
+        Ok(())
+    }
 }
 
 impl CanonicalCbor for DirectorySnapshot {
@@ -378,6 +433,7 @@ pub fn encrypt_directory(
     author_pubkey: &Ed25519PublicKey,
     snapshot: &DirectorySnapshot,
 ) -> Result<EncryptedDirectory> {
+    snapshot.validate_display_fields()?;
     let plaintext = snapshot.to_canonical_cbor()?;
     encrypt_directory_bytes(
         gmk,
@@ -409,202 +465,7 @@ pub fn decrypt_directory(
         author_pubkey,
         encrypted,
     )?;
-    DirectorySnapshot::from_canonical_cbor(&plaintext)
-}
-
-/// Unsigned canonical body of an out-of-log owner-signed directory snapshot.
-///
-/// Stored outside the 14-op Layer-0 authority log at `PUT/GET /v2/pens/{group_id}/directory`
-/// so owners can publish share definitions, Sub-Pen names, and member profiles without
-/// rotating `GMK` or modifying Layer-0 ops.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectorySnapshotBody {
-    pub group_id: GroupId,
-    pub owner_epoch: u64,
-    pub gmk_epoch: u64,
-    pub dir_seq: u64,
-    pub author: Ed25519PublicKey,
-    pub directory: EncryptedDirectory,
-}
-
-impl DirectorySnapshotBody {
-    fn signing_payload(&self) -> Result<Vec<u8>> {
-        if self.dir_seq == 0 {
-            return Err(DagError::InvalidLog(
-                "DirectorySnapshotBody dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        let body_cbor = self.to_canonical_cbor()?;
-        let mut msg =
-            Vec::with_capacity(DIRECTORY_SNAPSHOT_SIGNING_CONTEXT.len() + body_cbor.len());
-        msg.extend_from_slice(DIRECTORY_SNAPSHOT_SIGNING_CONTEXT);
-        msg.extend_from_slice(&body_cbor);
-        Ok(msg)
-    }
-}
-
-impl CanonicalCbor for DirectorySnapshotBody {
-    fn to_cbor_value(&self) -> Result<Value> {
-        if self.dir_seq == 0 {
-            return Err(DagError::CanonicalCbor(
-                "DirectorySnapshotBody dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_u64(self.owner_epoch))
-            .insert(2, cbor_u64(self.gmk_epoch))
-            .insert(3, cbor_u64(self.dir_seq))
-            .insert(4, cbor_bytes(self.author.as_bytes().as_slice()))
-            .insert(5, self.directory.to_cbor_value()?);
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let owner_epoch = expect_u64(r.take_required(1)?)?;
-        let gmk_epoch = expect_u64(r.take_required(2)?)?;
-        let dir_seq = expect_u64(r.take_required(3)?)?;
-        if dir_seq == 0 {
-            return Err(DagError::CanonicalCbor(
-                "DirectorySnapshotBody dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        let author = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(4)?)?);
-        let directory = EncryptedDirectory::from_cbor_value(r.take_required(5)?)?;
-        r.finish()?;
-        Ok(Self {
-            group_id,
-            owner_epoch,
-            gmk_epoch,
-            dir_seq,
-            author,
-            directory,
-        })
-    }
-}
-
-/// Owner-signed out-of-log encrypted pen directory snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedDirectorySnapshot {
-    pub body: DirectorySnapshotBody,
-    pub signature: Ed25519Signature,
-}
-
-impl SignedDirectorySnapshot {
-    /// Encrypts `snapshot` under `gmk` bound to `(group_id, owner_epoch, gmk_epoch, dir_seq, pk_owner)`
-    /// and signs `DIRECTORY_SNAPSHOT_SIGNING_CONTEXT || body.to_canonical_cbor()` with `owner_sk`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign(
-        owner_sk: &Ed25519SecretKey,
-        group_id: GroupId,
-        owner_epoch: u64,
-        gmk_epoch: u64,
-        dir_seq: u64,
-        gmk: &Gmk,
-        snapshot: &DirectorySnapshot,
-    ) -> Result<Self> {
-        if dir_seq == 0 {
-            return Err(DagError::InvalidLog(
-                "SignedDirectorySnapshot dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        let owner_pk = owner_sk.public_key();
-        let directory = encrypt_directory(
-            gmk,
-            &group_id,
-            owner_epoch,
-            gmk_epoch,
-            dir_seq,
-            &owner_pk,
-            snapshot,
-        )?;
-        let body = DirectorySnapshotBody {
-            group_id,
-            owner_epoch,
-            gmk_epoch,
-            dir_seq,
-            author: owner_pk,
-            directory,
-        };
-        let msg = body.signing_payload()?;
-        let signature = owner_sk.sign(&msg);
-        Ok(Self { body, signature })
-    }
-
-    /// Verifies `dir_seq >= 1`, `body.author == expected_pk_owner`, and the strict Ed25519
-    /// signature over `DIRECTORY_SNAPSHOT_SIGNING_CONTEXT || body.to_canonical_cbor()`.
-    pub fn verify_signature(&self, expected_pk_owner: &Ed25519PublicKey) -> Result<()> {
-        if self.body.dir_seq == 0 {
-            return Err(DagError::InvalidLog(
-                "SignedDirectorySnapshot dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        if self.body.author != *expected_pk_owner {
-            return Err(DagError::Unauthorized(
-                "SignedDirectorySnapshot author does not match expected pk_owner".to_owned(),
-            ));
-        }
-        let msg = self.body.signing_payload()?;
-        expected_pk_owner.verify_strict(&msg, &self.signature)
-    }
-
-    /// Verifies all metadata bindings (`group_id`, `pk_owner`, `owner_epoch`, `gmk_epoch`,
-    /// `dir_seq >= 1`), checks the strict Ed25519 signature, and decrypts the [`DirectorySnapshot`]
-    /// under `gmk`.
-    pub fn verify_and_decrypt(
-        &self,
-        expected_group_id: &GroupId,
-        expected_pk_owner: &Ed25519PublicKey,
-        expected_owner_epoch: u64,
-        expected_gmk_epoch: u64,
-        gmk: &Gmk,
-    ) -> Result<DirectorySnapshot> {
-        if self.body.group_id != *expected_group_id {
-            return Err(DagError::InvalidLog(
-                "SignedDirectorySnapshot group_id mismatch".to_owned(),
-            ));
-        }
-        if self.body.owner_epoch != expected_owner_epoch {
-            return Err(DagError::InvalidLog(format!(
-                "SignedDirectorySnapshot owner_epoch {} != expected {expected_owner_epoch}",
-                self.body.owner_epoch
-            )));
-        }
-        if self.body.gmk_epoch != expected_gmk_epoch {
-            return Err(DagError::InvalidLog(format!(
-                "SignedDirectorySnapshot gmk_epoch {} != expected {expected_gmk_epoch}",
-                self.body.gmk_epoch
-            )));
-        }
-        self.verify_signature(expected_pk_owner)?;
-        decrypt_directory(
-            gmk,
-            &self.body.group_id,
-            self.body.owner_epoch,
-            self.body.gmk_epoch,
-            self.body.dir_seq,
-            &self.body.author,
-            &self.body.directory,
-        )
-    }
-}
-
-impl CanonicalCbor for SignedDirectorySnapshot {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, self.body.to_cbor_value()?)
-            .insert(1, cbor_bytes(self.signature.as_bytes().as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let body = DirectorySnapshotBody::from_cbor_value(r.take_required(0)?)?;
-        let signature =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
-        r.finish()?;
-        Ok(Self { body, signature })
-    }
+    let snapshot = DirectorySnapshot::from_canonical_cbor(&plaintext)?;
+    snapshot.validate_display_fields()?;
+    Ok(snapshot)
 }

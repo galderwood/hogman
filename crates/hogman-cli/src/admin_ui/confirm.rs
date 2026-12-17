@@ -32,26 +32,28 @@ const MAX_TERMINAL_FIELD_LEN: usize = 256;
 pub const NON_INTERACTIVE_DENIAL_MSG: &str =
     "non-interactive stdin; run owner mutation from CLI with --confirm";
 
+/// Denial message returned when any confirmation prompt field exceeds [`MAX_TERMINAL_FIELD_LEN`].
+pub const OVER_LENGTH_FIELD_DENIAL_MSG: &str =
+    "confirmation prompt field exceeds maximum display length";
+
 /// Sanitizes an untrusted string for safe single-line terminal display.
 ///
 /// Escapes every character outside printable ASCII (`0x20..=0x7E`) — including
 /// ESC (`\x1b`), CSI/OSC escapes, `\r`, `\n`, `\t`, C0/C1 controls, and Unicode
-/// BiDi overrides — and bounds the rendered length to at most `max_len` bytes
-/// (appending `"..."` on truncation when `max_len > 3`). Never alters underlying
-/// request/cryptographic payloads; applies strictly to terminal display output.
-pub(crate) fn sanitize_terminal_field(raw: &str, max_len: usize) -> String {
-    if max_len == 0 {
-        return String::new();
+/// BiDi overrides — and fails closed (returning `Err` instead of truncating with
+/// `"..."`) if the raw character count or escaped display length exceeds `max_len`.
+/// Never alters underlying request/cryptographic payloads; applies strictly to
+/// terminal display output.
+pub(crate) fn sanitize_terminal_field(raw: &str, max_len: usize) -> Result<String, String> {
+    if raw.chars().count() > max_len {
+        return Err(OVER_LENGTH_FIELD_DENIAL_MSG.to_owned());
     }
     let mut out = String::with_capacity(raw.len().min(max_len));
-    let mut truncated = false;
-    let limit = if max_len > 3 { max_len - 3 } else { max_len };
 
     for ch in raw.chars() {
         if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) {
             if out.len() + 1 > max_len {
-                truncated = true;
-                break;
+                return Err(OVER_LENGTH_FIELD_DENIAL_MSG.to_owned());
             }
             out.push(ch);
         } else {
@@ -70,24 +72,15 @@ pub(crate) fn sanitize_terminal_field(raw: &str, max_len: usize) -> String {
                 }
             };
             if out.len() + piece.len() > max_len {
-                truncated = true;
-                break;
+                return Err(OVER_LENGTH_FIELD_DENIAL_MSG.to_owned());
             }
             out.push_str(piece);
         }
     }
 
-    if truncated {
-        if max_len > 3 {
-            out.truncate(limit);
-            out.push_str("...");
-        } else {
-            out.truncate(max_len);
-        }
-    }
     debug_assert!(out.len() <= max_len);
     debug_assert!(out.bytes().all(|b| (0x20..=0x7E).contains(&b)));
-    out
+    Ok(out)
 }
 
 type LineResult = io::Result<Option<String>>;
@@ -145,10 +138,27 @@ impl TerminalOwnerConfirmGate {
             .unwrap_or_else(|| io::stdin().is_terminal())
     }
 
-    fn format_prompt(request: &OwnerMutationRequest, writer: &mut impl Write) {
-        let pen_slug = sanitize_terminal_field(&request.pen_slug, MAX_TERMINAL_FIELD_LEN);
-        let target = sanitize_terminal_field(&request.target, MAX_TERMINAL_FIELD_LEN);
-        let summary = sanitize_terminal_field(&request.summary, MAX_TERMINAL_FIELD_LEN);
+    fn format_prompt(request: &OwnerMutationRequest, writer: &mut impl Write) -> Result<(), String> {
+        let pen_slug = sanitize_terminal_field(&request.pen_slug, MAX_TERMINAL_FIELD_LEN)?;
+        let target = sanitize_terminal_field(&request.target, MAX_TERMINAL_FIELD_LEN)?;
+        let summary = sanitize_terminal_field(&request.summary, MAX_TERMINAL_FIELD_LEN)?;
+
+        let mut sanitized_reactivated = Vec::with_capacity(request.reactivated_devices.len());
+        for dev in &request.reactivated_devices {
+            let pk_hex =
+                sanitize_terminal_field(&dev.device_pubkey.to_hex(), MAX_TERMINAL_FIELD_LEN)?;
+            let handle = dev
+                .handle
+                .as_deref()
+                .map(|h| sanitize_terminal_field(h, MAX_TERMINAL_FIELD_LEN))
+                .transpose()?;
+            let device_name = dev
+                .device_name
+                .as_deref()
+                .map(|n| sanitize_terminal_field(n, MAX_TERMINAL_FIELD_LEN))
+                .transpose()?;
+            sanitized_reactivated.push((pk_hex, handle, device_name, dev.revoked_at_seq));
+        }
 
         let _ = writeln!(writer);
         let _ = writeln!(writer, "=== Hogman Owner Confirmation Required ===");
@@ -158,50 +168,36 @@ impl TerminalOwnerConfirmGate {
         if !summary.is_empty() {
             let _ = writeln!(writer, "  Summary:   {summary}");
         }
-        if !request.reactivated_devices.is_empty() {
+        if !sanitized_reactivated.is_empty() {
             let _ = writeln!(
                 writer,
                 "  Reactivated devices ({}):",
-                request.reactivated_devices.len()
+                sanitized_reactivated.len()
             );
-            for dev in &request.reactivated_devices {
-                let pk_hex =
-                    sanitize_terminal_field(&dev.device_pubkey.to_hex(), MAX_TERMINAL_FIELD_LEN);
-                let handle = dev
-                    .handle
-                    .as_deref()
-                    .map(|h| sanitize_terminal_field(h, MAX_TERMINAL_FIELD_LEN));
-                let device_name = dev
-                    .device_name
-                    .as_deref()
-                    .map(|n| sanitize_terminal_field(n, MAX_TERMINAL_FIELD_LEN));
+            for (pk_hex, handle, device_name, revoked_at_seq) in sanitized_reactivated {
                 match (handle, device_name) {
                     (Some(h), Some(n)) => {
                         let _ = writeln!(
                             writer,
-                            "    - {pk_hex} ({h} / {n}) [was revoked at seq {}]",
-                            dev.revoked_at_seq
+                            "    - {pk_hex} ({h} / {n}) [was revoked at seq {revoked_at_seq}]"
                         );
                     }
                     (Some(h), None) => {
                         let _ = writeln!(
                             writer,
-                            "    - {pk_hex} ({h}) [was revoked at seq {}]",
-                            dev.revoked_at_seq
+                            "    - {pk_hex} ({h}) [was revoked at seq {revoked_at_seq}]"
                         );
                     }
                     (None, Some(n)) => {
                         let _ = writeln!(
                             writer,
-                            "    - {pk_hex} ({n}) [was revoked at seq {}]",
-                            dev.revoked_at_seq
+                            "    - {pk_hex} ({n}) [was revoked at seq {revoked_at_seq}]"
                         );
                     }
                     (None, None) => {
                         let _ = writeln!(
                             writer,
-                            "    - {pk_hex} [was revoked at seq {}]",
-                            dev.revoked_at_seq
+                            "    - {pk_hex} [was revoked at seq {revoked_at_seq}]"
                         );
                     }
                 }
@@ -209,6 +205,7 @@ impl TerminalOwnerConfirmGate {
         }
         let _ = write!(writer, "Type 'yes' to approve (anything else denies): ");
         let _ = writer.flush();
+        Ok(())
     }
 
     /// Evaluates an interactive confirmation prompt against an explicit `BufRead` + `Write`
@@ -219,7 +216,9 @@ impl TerminalOwnerConfirmGate {
         reader: &mut R,
         writer: &mut W,
     ) -> OwnerConfirmDecision {
-        Self::format_prompt(request, writer);
+        if let Err(reason) = Self::format_prompt(request, writer) {
+            return OwnerConfirmDecision::Denied(reason);
+        }
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => OwnerConfirmDecision::Denied("confirmation canceled (EOF)".to_owned()),
@@ -265,6 +264,10 @@ impl OwnerConfirmGate for TerminalOwnerConfirmGate {
     fn confirm(&self, request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
         let req = request.clone();
         Box::pin(async move {
+            let mut prompt_buf = Vec::new();
+            if let Err(reason) = Self::format_prompt(&req, &mut prompt_buf) {
+                return OwnerConfirmDecision::Denied(reason);
+            }
             if !self.is_interactive() {
                 return OwnerConfirmDecision::Denied(NON_INTERACTIVE_DENIAL_MSG.to_owned());
             }
@@ -291,11 +294,11 @@ impl OwnerConfirmGate for TerminalOwnerConfirmGate {
             // Drain any stale buffered lines entered before this prompt appeared.
             while rx.try_recv().is_ok() {}
 
-            let req_for_prompt = req.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let stderr = io::stderr();
                 let mut stderr_lock = stderr.lock();
-                Self::format_prompt(&req_for_prompt, &mut stderr_lock);
+                let _ = stderr_lock.write_all(&prompt_buf);
+                let _ = stderr_lock.flush();
             })
             .await;
 

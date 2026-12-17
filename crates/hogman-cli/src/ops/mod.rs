@@ -31,8 +31,9 @@ pub use directory::{
 };
 pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
 pub use membership::{
-    ApproveInviteOutcome, CreateInviteOutcome, KickDeviceOutcome, approve_invite, create_invite,
-    kick_device,
+    ApproveInviteOutcome, CreateInviteOutcome, KickDeviceOutcome, PreparedApproveInvite,
+    approve_invite, commit_approve_invite, create_invite, format_device_fingerprint, kick_device,
+    prepare_approve_invite,
 };
 pub use subpen_grants::{
     CreateSubpenOutcome, GrantSubpenAdminOutcome, IssueCertGrantOutcome, create_subpen,

@@ -67,6 +67,12 @@ impl TestPki {
 
         let ca_pem_path = temp_dir.join("test-root-ca.pem");
         fs::write(&ca_pem_path, &ca_pem).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&ca_pem_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let mut issuer_params = CertificateParams::default();
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

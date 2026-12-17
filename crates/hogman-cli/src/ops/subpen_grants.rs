@@ -9,7 +9,7 @@ use hogman_dag::{
     CertGrantScope, DnsScopeCommit, Ed25519PublicKey, GrantId, GrantSubPenAdminOp, GroupId,
     IssueCertGrantOp, LogOp, PROTOCOL_VERSION, ScopeSalt, SigAlg, SubPenId, SubPenProfile,
     UnsignedLogEntry, compute_dns_scope_commit, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant,
+    sign_acme_subpen_grant, validate_directory_display_str,
 };
 
 use crate::state::{ClientStore, KeychainStore};
@@ -76,6 +76,7 @@ pub async fn create_subpen(
     allow_insecure_http: bool,
 ) -> anyhow::Result<CreateSubpenOutcome> {
     validate_subpen_slug(subpen_slug)?;
+    validate_directory_display_str("subpen.name", subpen_slug)?;
     let rec = resolve_pen(store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
 
@@ -191,6 +192,7 @@ pub async fn grant_subpen_admin(
     allow_insecure_http: bool,
 ) -> anyhow::Result<GrantSubpenAdminOutcome> {
     validate_subpen_slug(subpen_slug)?;
+    validate_directory_display_str("subpen.name", subpen_slug)?;
     let admin_pk = Ed25519PublicKey::from_hex(admin_device_hex)?;
     admin_pk.validate()?;
 

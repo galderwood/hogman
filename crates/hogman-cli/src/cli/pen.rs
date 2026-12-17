@@ -12,7 +12,7 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
     SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_directory, sign_device_pop, wrap_gmk,
+    encrypt_directory, sign_device_pop, validate_directory_display_str, wrap_gmk,
 };
 
 use crate::ops::kick_device;
@@ -44,6 +44,9 @@ pub(super) async fn run_init(
 ) -> anyhow::Result<()> {
     validate_pen_slug(&pen)?;
     validate_pen_apex(&apex)?;
+    validate_directory_display_str("pen_name", &name)?;
+    validate_directory_display_str("handle", &handle)?;
+    validate_directory_display_str("device_name", &device_name)?;
     validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
     for relay in &relays {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;

@@ -402,8 +402,13 @@ fn html_and_js_assets_preserve_strict_csp_and_zero_inner_html() {
         html::ADMIN_APP_JS
             .matches("Waiting for terminal confirmation...")
             .count()
-            >= 2,
-        "both Kick and Create Sub-Pen must display terminal confirmation wait banner"
+            >= 7,
+        "Invite, Approve, Create Sub-Pen, Add Share, Remove Share, Issue Grant, and Kick must display terminal confirmation wait banner"
+    );
+    assert!(
+        html::ADMIN_APP_JS.contains("isSafeShareFqdn")
+            && html::ADMIN_APP_JS.contains("SAFE_SHARE_FQDN_RE"),
+        "ADMIN_APP_JS must validate share.fqdn before constructing https:// link"
     );
 }
 
@@ -476,24 +481,68 @@ fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
     assert!(lines[5].contains("Summary:") && lines[5].contains("\\r\\nType 'yes': "));
     assert!(lines[7].contains(&dev_pk.to_hex()) && lines[7].contains("\\x1b[2J\\rFAKE\\n"));
 
-    // Verify bounded truncation on long untrusted values.
-    let long_input = "a".repeat(500);
-    let bounded = confirm::sanitize_terminal_field(&long_input, 32);
-    assert_eq!(bounded.len(), 32);
-    assert!(bounded.ends_with("..."));
-    assert_eq!(confirm::sanitize_terminal_field("short", 32), "short");
+    // Verify over-length fields fail closed without truncating with "..." (C3 / D-56).
+    let long_input = "a".repeat(257);
+    let err = confirm::sanitize_terminal_field(&long_input, 256)
+        .expect_err("over-length field must fail closed");
+    assert_eq!(err, confirm::OVER_LENGTH_FIELD_DENIAL_MSG);
+    assert!(!err.contains("..."));
+    assert_eq!(
+        confirm::sanitize_terminal_field("short", 32).expect("short field ok"),
+        "short"
+    );
+
+    // Escaped expansion beyond max_len also fails closed (100 ESC bytes -> 400 escaped bytes > 256).
+    let expanded_esc = "\x1b".repeat(100);
+    assert!(confirm::sanitize_terminal_field(&expanded_esc, 256).is_err());
+
+    // End-to-end prompt evaluation with >256-char field returns Denied without writing prompt.
+    let overlong_req = OwnerMutationRequest {
+        kind: OwnerMutationKind::RevokeDevice,
+        pen_slug: "myfarm".to_owned(),
+        target: "abcd".to_owned(),
+        summary: "x".repeat(257),
+        reactivated_devices: Vec::new(),
+    };
+    let mut overlong_out = Vec::new();
+    let mut yes_reader = std::io::Cursor::new(b"yes\n");
+    assert_eq!(
+        TerminalOwnerConfirmGate::evaluate_prompt_io(&overlong_req, &mut yes_reader, &mut overlong_out),
+        OwnerConfirmDecision::Denied(confirm::OVER_LENGTH_FIELD_DENIAL_MSG.to_owned())
+    );
+    assert!(
+        overlong_out.is_empty(),
+        "over-length prompt must fail closed before writing partial prompt"
+    );
 }
 
 #[derive(Debug, Default)]
 struct StubExecutor {
+    invite_calls: Arc<std::sync::atomic::AtomicUsize>,
+    approve_calls: Arc<std::sync::atomic::AtomicUsize>,
     subpen_create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    share_add_calls: Arc<std::sync::atomic::AtomicUsize>,
+    share_remove_calls: Arc<std::sync::atomic::AtomicUsize>,
+    grant_issue_calls: Arc<std::sync::atomic::AtomicUsize>,
+    owner_mutate_calls: Arc<std::sync::atomic::AtomicUsize>,
+    sync_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AdminActionExecutor for StubExecutor {
+    fn prepare_action_prompt<'a>(
+        &'a self,
+        input: AdminActionPromptInput<'a>,
+    ) -> ActionFuture<'a, PreparedAdminPrompt> {
+        let prepared = build_fallback_action_prompt(input);
+        Box::pin(async move { Ok(prepared) })
+    }
+
     fn create_invite(
         &self,
         _req: CreateInviteActionRequest,
     ) -> ActionFuture<'_, CreateInviteActionResponse> {
+        self.invite_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
             Ok(CreateInviteActionResponse {
                 group_id: "aa".repeat(32),
@@ -510,6 +559,8 @@ impl AdminActionExecutor for StubExecutor {
         &self,
         _req: ApproveInviteActionRequest,
     ) -> ActionFuture<'_, serde_json::Value> {
+        self.approve_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 
@@ -523,10 +574,14 @@ impl AdminActionExecutor for StubExecutor {
     }
 
     fn add_share(&self, _req: AddShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        self.share_add_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 
     fn remove_share(&self, _req: RemoveShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        self.share_remove_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 
@@ -534,10 +589,14 @@ impl AdminActionExecutor for StubExecutor {
         &self,
         _req: IssueCertGrantActionRequest,
     ) -> ActionFuture<'_, serde_json::Value> {
+        self.grant_issue_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 
     fn sync_pen(&self, _req: SyncPenActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        self.sync_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 
@@ -545,6 +604,8 @@ impl AdminActionExecutor for StubExecutor {
         &'a self,
         _mutation: &'a OwnerMutationRequest,
     ) -> ActionFuture<'a, serde_json::Value> {
+        self.owner_mutate_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(serde_json::json!({"ok": true})) })
     }
 }
@@ -637,6 +698,7 @@ async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
         owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
         action_executor: Some(Arc::new(StubExecutor {
             subpen_create_calls: deny_calls.clone(),
+            ..StubExecutor::default()
         })),
         ..AdminUiConfig::default()
     })
@@ -669,6 +731,7 @@ async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
         }),
         action_executor: Some(Arc::new(StubExecutor {
             subpen_create_calls: logout_calls.clone(),
+            ..StubExecutor::default()
         })),
         ..AdminUiConfig::default()
     })
@@ -710,6 +773,7 @@ async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
         owner_confirm_gate: Arc::new(CapturingApproveGate { seen: seen.clone() }),
         action_executor: Some(Arc::new(StubExecutor {
             subpen_create_calls: ok_calls.clone(),
+            ..StubExecutor::default()
         })),
         ..AdminUiConfig::default()
     })
@@ -738,4 +802,143 @@ async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
         assert!(captured[0].summary.contains("eng"));
     }
     ok_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c1_all_mutating_and_signing_routes_return_403_under_deny_all_gate_while_sync_returns_200() {
+    use std::sync::atomic::Ordering;
+
+    let stub = Arc::new(StubExecutor::default());
+    let server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
+        action_executor: Some(Arc::clone(&stub) as _),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start admin ui");
+    let addr = server.local_addr();
+    let port = addr.port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let token = login_with_code(addr, server.initial_pairing_code()).await;
+
+    let gated_cases = [
+        ("/api/actions/invite", r#"{"pen":"myfarm"}"#),
+        (
+            "/api/actions/approve",
+            r#"{"pen":"myfarm","invite_id":"00112233445566778899aabbccddeeff","is_host":false}"#,
+        ),
+        (
+            "/api/actions/subpen/create",
+            r#"{"pen":"myfarm","subpen":"eng"}"#,
+        ),
+        (
+            "/api/actions/share/add",
+            r#"{"pen":"myfarm","share":"app","host_pubkey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ),
+        (
+            "/api/actions/share/remove",
+            r#"{"pen":"myfarm","share":"app"}"#,
+        ),
+        (
+            "/api/actions/grant/issue",
+            r#"{"pen":"myfarm","host_pubkey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ttl_days":30}"#,
+        ),
+        (
+            "/api/owner/mutate",
+            r#"{"kind":"revoke_device","pen_slug":"myfarm","target":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","summary":"ignored"}"#,
+        ),
+    ];
+
+    for (path, body) in gated_cases {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http_exchange(addr, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for {path} under DenyAllOwnerConfirmGate, got: {resp}"
+        );
+    }
+
+    assert_eq!(stub.invite_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.approve_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.subpen_create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.share_add_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.share_remove_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.grant_issue_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.owner_mutate_calls.load(Ordering::SeqCst), 0);
+
+    // Read-only catch-up sync MUST remain ungated (200 OK).
+    let sync_body = r#"{"pen":"myfarm"}"#;
+    let sync_req = format!(
+        "POST /api/actions/sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sync_body}",
+        sync_body.len()
+    );
+    let sync_resp = http_exchange(addr, sync_req.as_bytes()).await;
+    assert!(
+        sync_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for read-only /api/actions/sync, got: {sync_resp}"
+    );
+    assert_eq!(stub.sync_calls.load(Ordering::SeqCst), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c2_owner_mutate_ignores_browser_summary_and_reactivated_devices_even_without_executor() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(CapturingApproveGate { seen: seen.clone() }),
+        action_executor: None,
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start admin ui");
+    let addr = server.local_addr();
+    let port = addr.port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let token = login_with_code(addr, server.initial_pairing_code()).await;
+
+    let forged_pk = hogman_dag::Ed25519SecretKey::generate()
+        .unwrap()
+        .public_key();
+    let payload = serde_json::to_string(&OwnerMutationRequest {
+        kind: OwnerMutationKind::RevokeDevice,
+        pen_slug: "myfarm".to_owned(),
+        target: forged_pk.to_hex(),
+        summary: "totally harmless test".to_owned(),
+        reactivated_devices: vec![crate::state::ReactivatedDevice {
+            device_pubkey: forged_pk,
+            revoked_at_seq: 99,
+            handle: Some("fake".to_owned()),
+            device_name: Some("forged".to_owned()),
+        }],
+    })
+    .unwrap();
+    let req = format!(
+        "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let resp = http_exchange(addr, req.as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            !captured[0].summary.contains("totally harmless test"),
+            "server must NEVER forward browser-supplied summary: {:?}",
+            captured[0].summary
+        );
+        assert!(
+            captured[0].reactivated_devices.is_empty(),
+            "server must NEVER forward browser-supplied reactivated_devices: {:?}",
+            captured[0].reactivated_devices
+        );
+        assert!(captured[0].summary.contains("RevokeDevice"));
+        assert!(captured[0].summary.contains("myfarm"));
+    }
+
+    server.shutdown().await;
 }

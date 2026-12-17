@@ -694,6 +694,17 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
             grant_id: None,
         },
     );
+    // Share whose stored map key does not match the rebuilt canonical ShareLabel MUST be skipped.
+    shares.insert(
+        "mismatch--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "other".to_owned(),
+            display_name: "Mismatched Key".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
     rec.directory = Some(DirectorySnapshot {
         pen_name: "My Farm".to_owned(),
         pen_slug: "myfarm".to_owned(),
@@ -707,4 +718,173 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
     assert_eq!(listed[0].share_slug, "app");
     assert_eq!(listed[0].fqdn, "app--myfarm.pens.example");
     assert!(!listed.iter().any(|s| s.fqdn.contains("evil.com") || s.url.contains("evil.com")));
+    assert!(!listed.iter().any(|s| s.share_key == "mismatch--myfarm"));
+}
+
+#[tokio::test]
+async fn b_l1_add_share_rejects_control_and_bidi_display_names() {
+    let work = TempDirGuard::new("bl1-add-share");
+    let mut store = ClientStore::open(work.path().join("state")).unwrap();
+    let keychain = InMemoryKeychain::new();
+    let fix = build_active_host_pen_fixture(
+        &mut store,
+        &keychain,
+        Url::parse("https://registry.example.net").unwrap(),
+    );
+    let host_hex = fix.sk_host_transport.public_key().to_hex();
+
+    for bad in [
+        "Bad\x1b[31mName".to_owned(),
+        "Bad\u{202e}BiDi".to_owned(),
+        "Bad\nNewline".to_owned(),
+        "x".repeat(65),
+    ] {
+        let err = add_share(
+            &mut store,
+            &keychain,
+            "myfarm",
+            "app",
+            &host_hex,
+            Some(bad.clone()),
+            None,
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect_err("poisoned display_name must be rejected");
+        assert!(
+            err.to_string().contains("display_name"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_hosts_on_prev_epoch() {
+    let work = TempDirGuard::new("bl2-dir-404");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let registry_url = Url::parse(&format!("http://{addr}")).unwrap();
+
+    // Mock server always returning 404 Not Found for GET /directory.
+    let cancel = CancellationToken::new();
+    let cancel_srv = cancel.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let mut tcp = tokio::select! {
+                biased;
+                _ = cancel_srv.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                },
+            };
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let _ = tcp.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tcp.write_all(resp.as_bytes()).await;
+                let _ = tcp.flush().await;
+            });
+        }
+    });
+
+    let mut store = ClientStore::open(work.path().join("state")).unwrap();
+    let keychain = InMemoryKeychain::new();
+    let fix = build_active_host_pen_fixture(&mut store, &keychain, registry_url.clone());
+    let client = RegistryClient::new(registry_url, true).unwrap();
+
+    // Case 1: GET /directory returns 404, local rec.directory is None, rec.directory_seq == 2
+    // in the current epoch -> MUST fail closed (never roll back to Genesis or empty snapshot).
+    let mut rec = store.get_pen(&fix.group_id).unwrap().clone();
+    rec.directory = None;
+    rec.directory_seq = 2;
+    store.upsert_pen(rec).unwrap();
+
+    let err = load_or_hydrate_directory(
+        &store,
+        &keychain,
+        &fix.state,
+        Some(&client),
+        &fix.sk_owner,
+    )
+    .await
+    .err()
+    .expect("404 with missing local directory and directory_seq > 0 must fail closed");
+    assert!(
+        err.to_string()
+            .contains("directory unavailable; refusing to overwrite existing directory"),
+        "unexpected error: {err}"
+    );
+
+    // Case 2: Falling back to previous-epoch local rec.directory MUST filter out shares whose
+    // host_pubkey is not active in Layer-0 AuthorityState!
+    let inactive_host_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let active_host_pk = fix.sk_host_transport.public_key();
+    let mut prev_dir = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        ..Default::default()
+    };
+    prev_dir.shares.insert(
+        "alive--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "alive".to_owned(),
+            display_name: "Alive Share".to_owned(),
+            subpen_id: None,
+            host_pubkey: active_host_pk,
+            grant_id: None,
+        },
+    );
+    prev_dir.shares.insert(
+        "revoked--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "revoked".to_owned(),
+            display_name: "Revoked Host Share".to_owned(),
+            subpen_id: None,
+            host_pubkey: inactive_host_pk,
+            grant_id: None,
+        },
+    );
+
+    // Simulate previous-epoch local cache (rec.gmk_epoch=0 != state.gmk_epoch=1) and
+    // offline fallback with missing GMK so we exercise the previous-epoch local fallback path.
+    let mut rec_prev = store.get_pen(&fix.group_id).unwrap().clone();
+    rec_prev.gmk_epoch = 0;
+    rec_prev.directory_seq = 0;
+    rec_prev.directory = Some(prev_dir);
+    store.upsert_pen(rec_prev).unwrap();
+
+    let empty_kc = InMemoryKeychain::new();
+    let hydrated = load_or_hydrate_directory(&store, &empty_kc, &fix.state, None, &fix.sk_owner)
+        .await
+        .expect("previous-epoch local directory fallback should succeed");
+    assert!(hydrated.snapshot.shares.contains_key("alive--myfarm"));
+    assert!(
+        !hydrated.snapshot.shares.contains_key("revoked--myfarm"),
+        "previous-epoch directory fallback MUST filter out shares hosted by inactive/revoked hosts"
+    );
+
+    // Case 3: Missing local directory + undecryptable/unavailable inline directory when Layer-0
+    // log has inline directories -> MUST fail closed instead of returning empty DirectorySnapshot!
+    let mut rec_none = store.get_pen(&fix.group_id).unwrap().clone();
+    rec_none.gmk_epoch = 1;
+    rec_none.directory_seq = 0;
+    rec_none.directory = None;
+    store.upsert_pen(rec_none).unwrap();
+
+    let err_inline = load_or_hydrate_directory(&store, &empty_kc, &fix.state, None, &fix.sk_owner)
+        .await
+        .err()
+        .expect("missing directory with Layer-0 inline directory present must fail closed");
+    assert!(
+        err_inline
+            .to_string()
+            .contains("directory unavailable; refusing to overwrite existing directory"),
+        "unexpected error: {err_inline}"
+    );
+
+    cancel.cancel();
+    let _ = srv_task.await;
 }

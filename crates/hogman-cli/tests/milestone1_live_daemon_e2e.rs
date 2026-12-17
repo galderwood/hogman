@@ -280,6 +280,12 @@ impl MockAcmePki {
 
         let ca_pem_path = work_dir.join("mock-acme-root.pem");
         fs::write(&ca_pem_path, &ca_pem).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(work_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&ca_pem_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let mut issuer_params = CertificateParams::default();
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1685,11 +1691,12 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails
     }
 
     // Verify TerminalOwnerConfirmGate fails closed on non-TTY stdin AND on timeout via AdminUiServer!
+    let owner_pk_hex = init_out["device_pubkey"].as_str().unwrap().to_owned();
     let non_tty_gate = Arc::new(TerminalOwnerConfirmGate::new().with_interactive_override(false));
     let revoke_req = OwnerMutationRequest {
         kind: OwnerMutationKind::RevokeDevice,
         pen_slug: TEST_PEN_SLUG.to_owned(),
-        target: "aa".repeat(32),
+        target: owner_pk_hex,
         summary: "test revoke".to_owned(),
         reactivated_devices: Vec::new(),
     };

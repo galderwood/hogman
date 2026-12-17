@@ -133,7 +133,7 @@ fn build_admin_pen_view(
     // dropping any entry whose validated ShareLabel or FQDN fails to construct.
     let mut shares = Vec::new();
     if let Some(d) = dir {
-        for def in d.shares.values() {
+        for (share_key, def) in &d.shares {
             let subpen_slug = match def.subpen_id {
                 Some(id) => match d.subpens.get(&id) {
                     Some(sp) => Some(sp.slug.clone()),
@@ -146,6 +146,9 @@ fn build_admin_pen_view(
             else {
                 continue;
             };
+            if share_key.as_str() != label.as_label().as_str() {
+                continue;
+            }
             let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
                 continue;
             };

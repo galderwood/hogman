@@ -11,7 +11,7 @@ use std::pin::Pin;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::OwnerMutationRequest;
+use super::{OwnerMutationKind, OwnerMutationRequest};
 
 /// Boxed `Send` future alias for [`AdminActionExecutor`] methods.
 pub type ActionFuture<'a, T> =
@@ -110,6 +110,10 @@ pub struct ApproveInviteActionRequest {
     pub handle: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
+    /// Server-pinned verified submitter device public key (64-hex) populated strictly
+    /// by `prepare_action_prompt` before operator confirmation; never accepted from JSON.
+    #[serde(skip)]
+    pub pinned_device_pubkey_hex: Option<String>,
 }
 
 /// Request payload for `POST /api/actions/subpen/create`.
@@ -179,8 +183,169 @@ pub struct SyncPenActionRequest {
     pub pen: String,
 }
 
+/// Tagged action payload passed to [`AdminActionExecutor::prepare_action_prompt`]
+/// prior to displaying an [`super::OwnerConfirmGate`] prompt.
+#[derive(Debug, Clone)]
+pub enum AdminActionPromptInput<'a> {
+    CreateInvite(&'a CreateInviteActionRequest),
+    ApproveInvite(&'a ApproveInviteActionRequest),
+    CreateSubpen(&'a CreateSubpenActionRequest),
+    AddShare(&'a AddShareActionRequest),
+    RemoveShare(&'a RemoveShareActionRequest),
+    IssueCertGrant(&'a IssueCertGrantActionRequest),
+    OwnerMutation(&'a OwnerMutationRequest),
+}
+
+/// Server-constructed confirmation prompt plus optional pinned execution target.
+#[derive(Debug, Clone)]
+pub struct PreparedAdminPrompt {
+    /// Server-built prompt rendered to the operator by [`super::OwnerConfirmGate`].
+    pub prompt: OwnerMutationRequest,
+    /// Optional server-pinned target (e.g. verified 64-hex `device_pubkey` for
+    /// `ApproveDevice`/`RevokeDevice`, or `<subpen>:<device_pubkey_hex>` for
+    /// `GrantSubPenAdmin`) passed into post-confirmation execution.
+    pub pinned_target: Option<String>,
+}
+
+/// Builds a server-constructed fallback confirmation prompt when no live store-backed
+/// executor is attached (e.g. mock/unit tests). Always ignores any browser-supplied
+/// `summary` and `reactivated_devices`.
+pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> PreparedAdminPrompt {
+    match input {
+        AdminActionPromptInput::CreateInvite(req) => {
+            let ttl = req.ttl_secs.unwrap_or(86_400);
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::CreateInvite,
+                    pen_slug: req.pen.clone(),
+                    target: format!("ttl={ttl}s"),
+                    summary: format!("Create 2-step invite (ttl={ttl}s) in pen {}", req.pen),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::ApproveInvite(req) => {
+            let role = if req.is_host.unwrap_or(false) {
+                "SERVER"
+            } else {
+                "PERSONAL DEVICE"
+            };
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::ApproveDevice,
+                    pen_slug: req.pen.clone(),
+                    target: req.invite_id.clone(),
+                    summary: format!(
+                        "Approve {role} for invite {} in pen {}",
+                        req.invite_id, req.pen
+                    ),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::CreateSubpen(req) => {
+            let admin_target = req
+                .admin_device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("owner-device");
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::GrantSubPenAdmin,
+                    pen_slug: req.pen.clone(),
+                    target: format!("{}:{admin_target}", req.subpen),
+                    summary: format!(
+                        "Create Sub-Pen '{}' and grant SubPenAdmin + ACME delegation to {admin_target}",
+                        req.subpen
+                    ),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::AddShare(req) => {
+            let share_desc = match req.subpen.as_deref().filter(|s| !s.is_empty()) {
+                Some(sp) => format!("{}--{}--{}", req.share, sp, req.pen),
+                None => format!("{}--{}", req.share, req.pen),
+            };
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::AddShare,
+                    pen_slug: req.pen.clone(),
+                    target: share_desc.clone(),
+                    summary: format!(
+                        "Publish share {share_desc} hosted by {} in pen {}",
+                        req.host_pubkey, req.pen
+                    ),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::RemoveShare(req) => {
+            let share_desc = match req.subpen.as_deref().filter(|s| !s.is_empty()) {
+                Some(sp) => format!("{}--{}--{}", req.share, sp, req.pen),
+                None => format!("{}--{}", req.share, req.pen),
+            };
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::RemoveShare,
+                    pen_slug: req.pen.clone(),
+                    target: share_desc.clone(),
+                    summary: format!("Remove share {share_desc} from pen {}", req.pen),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::IssueCertGrant(req) => {
+            let ttl_days = req.ttl_days.unwrap_or(30);
+            let scope = match req.subpen.as_deref().filter(|s| !s.is_empty()) {
+                Some(sp) => format!("SubPen {sp}"),
+                None => "RootPen".to_owned(),
+            };
+            PreparedAdminPrompt {
+                prompt: OwnerMutationRequest {
+                    kind: OwnerMutationKind::IssueCertGrant,
+                    pen_slug: req.pen.clone(),
+                    target: req.host_pubkey.clone(),
+                    summary: format!(
+                        "Issue {scope} ACME CertGrant ({ttl_days}d) for host {} in pen {}",
+                        req.host_pubkey, req.pen
+                    ),
+                    reactivated_devices: Vec::new(),
+                },
+                pinned_target: None,
+            }
+        }
+        AdminActionPromptInput::OwnerMutation(req) => PreparedAdminPrompt {
+            prompt: OwnerMutationRequest {
+                kind: req.kind,
+                pen_slug: req.pen_slug.clone(),
+                target: req.target.clone(),
+                summary: format!(
+                    "Execute {:?} on target {} in pen {}",
+                    req.kind, req.target, req.pen_slug
+                ),
+                reactivated_devices: Vec::new(),
+            },
+            pinned_target: Some(req.target.clone()),
+        },
+    }
+}
+
 /// Backend executor invoked by authenticated Local Admin UI HTTP routes.
 pub trait AdminActionExecutor: fmt::Debug + Send + Sync + 'static {
+    /// Resolves and constructs a server-verified confirmation prompt from local
+    /// `AuthorityState`, decrypted `DirectorySnapshot`, or verified Step-2 `InviteSubmission`.
+    fn prepare_action_prompt<'a>(
+        &'a self,
+        input: AdminActionPromptInput<'a>,
+    ) -> ActionFuture<'a, PreparedAdminPrompt>;
+
     fn create_invite(
         &self,
         req: CreateInviteActionRequest,

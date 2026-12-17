@@ -9,6 +9,7 @@
 //!   publishing + [`LiveAdminActionExecutor`] for the Local Admin UI.
 
 mod executor;
+mod prompt_prep;
 mod reconcile;
 mod resolver;
 mod revocation;

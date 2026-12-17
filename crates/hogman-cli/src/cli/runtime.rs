@@ -2,6 +2,7 @@
 //! `daemon`, `admin`, `native-host`, `game`, and `doctor`.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,6 +113,22 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
     }
 }
 
+/// Formats the Admin UI pairing code notice, suppressing the pairing code whenever stdout is
+/// not an interactive terminal so pairing secrets never land in launchd/systemd service logs.
+pub(crate) fn render_pairing_code_notice(
+    code: &str,
+    ttl_secs: Option<u64>,
+    stdout_is_tty: bool,
+) -> String {
+    if !stdout_is_tty {
+        return "Pairing code suppressed on non-TTY stdout".to_owned();
+    }
+    match ttl_secs {
+        Some(ttl) => format!("Single-use pairing code (TTL {ttl}s): {code}"),
+        None => format!("Pairing code:   {code}"),
+    }
+}
+
 pub(super) async fn run_admin(ctx: &CliContext, pairing_ttl_secs: u64) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let snapshot = build_admin_dashboard_snapshot(&mut store, &HashMap::new());
@@ -133,9 +150,12 @@ pub(super) async fn run_admin(ctx: &CliContext, pairing_ttl_secs: u64) -> anyhow
 
     println!("Hogman V2 Local Admin UI: {}", server.url());
     println!(
-        "Single-use pairing code (TTL {}s): {}",
-        pairing_ttl_secs,
-        server.initial_pairing_code()
+        "{}",
+        render_pairing_code_notice(
+            server.initial_pairing_code(),
+            Some(pairing_ttl_secs),
+            std::io::stdout().is_terminal(),
+        )
     );
     println!("Press Ctrl-C to stop.");
     wait_for_shutdown_signal().await;
@@ -306,7 +326,14 @@ pub(super) async fn run_daemon(
             .await?,
         );
         println!("Local Admin UI: {}", admin_srv.url());
-        println!("Pairing code:   {}", admin_srv.initial_pairing_code());
+        println!(
+            "{}",
+            render_pairing_code_notice(
+                admin_srv.initial_pairing_code(),
+                None,
+                std::io::stdout().is_terminal(),
+            )
+        );
         daemon.attach_admin_ui(admin_srv).await;
     }
 

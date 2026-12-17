@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, Ed25519PublicKey, EntryHash, Gmk, GroupId, InviteId, InviteSecret,
     LogOp, MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, SubmitTokenHash,
-    UnsignedLogEntry, compute_key_commit, encrypt_directory, wrap_gmk,
+    UnsignedLogEntry, compute_key_commit, encrypt_directory, validate_directory_display_str,
+    wrap_gmk,
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
@@ -50,6 +51,33 @@ impl fmt::Debug for CreateInviteOutcome {
             .field("registry_synced", &self.registry_synced)
             .finish()
     }
+}
+
+/// Formats the first 16 uppercase hex characters of a device public key as
+/// `XXXX-XXXX-XXXX-XXXX` for operator verification prompts.
+pub fn format_device_fingerprint(pk: &Ed25519PublicKey) -> String {
+    let hex_str = pk.to_hex().to_ascii_uppercase();
+    format!(
+        "{}-{}-{}-{}",
+        &hex_str[0..4],
+        &hex_str[4..8],
+        &hex_str[8..12],
+        &hex_str[12..16]
+    )
+}
+
+/// Verified Step-2 invite submission ready for operator confirmation and Step-3 signing.
+#[derive(Debug, Clone)]
+pub struct PreparedApproveInvite {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub invite_id: InviteId,
+    pub invite_id_hex: String,
+    pub submitter_device_pubkey: Ed25519PublicKey,
+    pub submitter_fingerprint: String,
+    pub is_host: bool,
+    pub handle: Option<String>,
+    pub device_name: Option<String>,
 }
 
 /// Result of Step-3 Owner invite approval (`AddDevice` + optional directory profile publish).
@@ -120,11 +148,12 @@ pub async fn create_invite(
     })
 }
 
-/// Owner Step 3: verifies a submitted Step-2 invite using the local registry-blind `bind_key`,
-/// appends `AddDevice` with a `~1.15 KB` hybrid PQ `WrappedGmk`, deletes the one-time `bind_key`,
-/// and publishes the updated `DirectorySnapshot` (when `handle` or `device_name` is supplied).
+/// Owner Step 3 (prepare/verify phase): fetches the pending Step-2 `InviteSubmission` from
+/// `hogman-registry`, verifies the local registry-blind `bind_key` MAC + `DeviceKeyPop` +
+/// non-duplicate device check, and returns the server-verified submitter device key and
+/// formatted fingerprint for operator confirmation prior to signing `AddDevice`.
 #[allow(clippy::too_many_arguments)]
-pub async fn approve_invite(
+pub async fn prepare_approve_invite(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_slug: &str,
@@ -133,7 +162,14 @@ pub async fn approve_invite(
     handle: Option<String>,
     device_name: Option<String>,
     allow_insecure_http: bool,
-) -> anyhow::Result<ApproveInviteOutcome> {
+) -> anyhow::Result<PreparedApproveInvite> {
+    if let Some(ref h) = handle {
+        validate_directory_display_str("handle", h)?;
+    }
+    if let Some(ref d) = device_name {
+        validate_directory_display_str("device_name", d)?;
+    }
+
     let rec = resolve_pen(store, pen_slug)?.clone();
     let inv_id = parse_invite_id_hex(invite_id_hex)?;
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
@@ -157,8 +193,156 @@ pub async fn approve_invite(
         &inv_id,
     )?;
 
+    let (state, _meta) =
+        sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
+    if state.active_devices().contains_key(&submission.device_pubkey) {
+        bail!(
+            "device {} is already an active device in pen '{}'",
+            submission.device_pubkey.to_hex(),
+            rec.pen_slug
+        );
+    }
+    if state.revoked_pubkeys().contains(&submission.device_pubkey) {
+        bail!(
+            "device {} was previously revoked in pen '{}'",
+            submission.device_pubkey.to_hex(),
+            rec.pen_slug
+        );
+    }
+
+    Ok(PreparedApproveInvite {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug,
+        invite_id: inv_id,
+        invite_id_hex: hex::encode(inv_id.as_bytes()),
+        submitter_device_pubkey: submission.device_pubkey,
+        submitter_fingerprint: format_device_fingerprint(&submission.device_pubkey),
+        is_host,
+        handle,
+        device_name,
+    })
+}
+
+/// Owner Step 3 (commit/sign phase): re-verifies the pending Step-2 `InviteSubmission` against
+/// the local `bind_key` and fails closed if `submission.device_pubkey` no longer matches
+/// `prepared.submitter_device_pubkey`, then appends `AddDevice`, deletes `bind_key`, and
+/// publishes the updated directory profile when supplied.
+pub async fn commit_approve_invite(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    prepared: &PreparedApproveInvite,
+    allow_insecure_http: bool,
+) -> anyhow::Result<ApproveInviteOutcome> {
+    approve_invite_inner(
+        store,
+        keychain,
+        &prepared.pen_slug,
+        &prepared.invite_id_hex,
+        prepared.is_host,
+        prepared.handle.clone(),
+        prepared.device_name.clone(),
+        Some(prepared.submitter_device_pubkey),
+        allow_insecure_http,
+    )
+    .await
+}
+
+/// Owner Step 3: verifies a submitted Step-2 invite using the local registry-blind `bind_key`,
+/// appends `AddDevice` with a `~1.15 KB` hybrid PQ `WrappedGmk`, deletes the one-time `bind_key`,
+/// and publishes the updated `DirectorySnapshot` (when `handle` or `device_name` is supplied).
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_invite(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    invite_id_hex: &str,
+    is_host: bool,
+    handle: Option<String>,
+    device_name: Option<String>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<ApproveInviteOutcome> {
+    approve_invite_inner(
+        store,
+        keychain,
+        pen_slug,
+        invite_id_hex,
+        is_host,
+        handle,
+        device_name,
+        None,
+        allow_insecure_http,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn approve_invite_inner(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    invite_id_hex: &str,
+    is_host: bool,
+    handle: Option<String>,
+    device_name: Option<String>,
+    expected_device_pubkey: Option<Ed25519PublicKey>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<ApproveInviteOutcome> {
+    if let Some(ref h) = handle {
+        validate_directory_display_str("handle", h)?;
+    }
+    if let Some(ref d) = device_name {
+        validate_directory_display_str("device_name", d)?;
+    }
+
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let inv_id = parse_invite_id_hex(invite_id_hex)?;
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let bind_key = store
+        .load_pending_invite_bind_key(&rec.group_id, &inv_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pending invite bind_key not found locally for invite_id {invite_id_hex}"
+            )
+        })?;
+
+    let client = RegistryClient::new(rec.registry_url.clone(), allow_insecure_http)?;
+    let submission = client
+        .get_invite_submission(&sk_owner, &rec.group_id, &inv_id)
+        .await?;
+    submission.verify(
+        &bind_key,
+        &rec.group_id,
+        &rec.genesis_hash,
+        &rec.genesis_pk_owner,
+        &inv_id,
+    )?;
+
+    if let Some(expected_pk) = expected_device_pubkey
+        && submission.device_pubkey != expected_pk
+    {
+        bail!(
+            "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
+            expected_pk.to_hex(),
+            submission.device_pubkey.to_hex()
+        );
+    }
+
     let (mut state, meta) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
+    if state.active_devices().contains_key(&submission.device_pubkey) {
+        bail!(
+            "device {} is already an active device in pen '{}'",
+            submission.device_pubkey.to_hex(),
+            rec.pen_slug
+        );
+    }
+    if state.revoked_pubkeys().contains(&submission.device_pubkey) {
+        bail!(
+            "device {} was previously revoked in pen '{}'",
+            submission.device_pubkey.to_hex(),
+            rec.pen_slug
+        );
+    }
     let current_gmk = load_verified_pen_gmk(keychain, &state)?;
     let device_wrap = wrap_gmk(
         &current_gmk,

@@ -34,9 +34,10 @@ mod tests;
 
 pub use actions::{
     ActionFuture, AddShareActionRequest, AdminActionError, AdminActionExecutor,
-    ApproveInviteActionRequest, CreateInviteActionRequest, CreateInviteActionResponse,
-    CreateSubpenActionRequest, IssueCertGrantActionRequest, RemoveShareActionRequest,
-    SyncPenActionRequest,
+    AdminActionPromptInput, ApproveInviteActionRequest, CreateInviteActionRequest,
+    CreateInviteActionResponse, CreateSubpenActionRequest, IssueCertGrantActionRequest,
+    PreparedAdminPrompt, RemoveShareActionRequest, SyncPenActionRequest,
+    build_fallback_action_prompt,
 };
 pub use confirm::{DEFAULT_CONFIRM_TIMEOUT, TerminalOwnerConfirmGate};
 
@@ -96,7 +97,7 @@ pub enum AdminUiError {
     Io(#[from] std::io::Error),
 }
 
-/// High-privilege Owner mutation kinds requiring explicit CLI/tray confirmation.
+/// High-privilege Owner mutation and action kinds requiring explicit CLI/tray confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerMutationKind {
@@ -104,6 +105,11 @@ pub enum OwnerMutationKind {
     RotateRecoveryKey,
     RevokeDevice,
     GrantSubPenAdmin,
+    CreateInvite,
+    ApproveDevice,
+    AddShare,
+    RemoveShare,
+    IssueCertGrant,
 }
 
 /// Request payload for a high-privilege Owner mutation submitted via the Admin UI.

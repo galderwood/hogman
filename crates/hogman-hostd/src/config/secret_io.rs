@@ -184,6 +184,61 @@ pub fn read_validated_pem_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         )));
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = current_effective_uid()?;
+        let file_uid = meta.uid();
+        if file_uid != expected_uid && file_uid != 0 {
+            return Err(HostdError::Config(format!(
+                "PEM file {} is owned by UID {file_uid}, expected current UID {expected_uid} or root (0)",
+                path.display()
+            )));
+        }
+        let file_mode = meta.permissions().mode() & 0o7777;
+        if (file_mode & 0o022) != 0 {
+            return Err(HostdError::Config(format!(
+                "PEM file {} has unsafe permissions {:04o}; must not be group/world-writable",
+                path.display(),
+                file_mode
+            )));
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_meta = std::fs::metadata(parent).map_err(|err| {
+            HostdError::Config(format!(
+                "failed to stat parent directory of PEM file {}: {err}",
+                path.display()
+            ))
+        })?;
+        if !parent_meta.is_dir() {
+            return Err(HostdError::Config(format!(
+                "parent {} of PEM file {} must be a directory",
+                parent.display(),
+                path.display()
+            )));
+        }
+        let parent_uid = parent_meta.uid();
+        if parent_uid != expected_uid && parent_uid != 0 {
+            return Err(HostdError::Config(format!(
+                "parent directory {} of PEM file {} is owned by UID {parent_uid}, expected current UID {expected_uid} or root (0)",
+                parent.display(),
+                path.display()
+            )));
+        }
+        let parent_mode = parent_meta.permissions().mode() & 0o7777;
+        if (parent_mode & 0o022) != 0 {
+            return Err(HostdError::Config(format!(
+                "parent directory {} of PEM file {} has unsafe permissions {:04o}; must not be group/world-writable",
+                parent.display(),
+                path.display(),
+                parent_mode
+            )));
+        }
+    }
+
     let limit = max_bytes.saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes).map_err(|err| {

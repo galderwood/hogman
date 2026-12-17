@@ -1,6 +1,8 @@
 //! Share catalog, URL, static PAC, Sub-Pen delegation, ACME `CertGrant`, and `hostd`
 //! configuration CLI handlers: `share`, `subpen`, `issue-grant`, and `hostd`.
 
+use std::fmt;
+
 use anyhow::bail;
 
 use hogman_dag::names::{ShareLabel, validate_subpen_slug};
@@ -261,16 +263,41 @@ pub(super) async fn run_share(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 for s in &shares {
                     println!(
                         "{}  {}  host={}  ({})",
-                        s.share_key,
-                        s.url,
+                        sanitize_cli_display(&s.share_key),
+                        sanitize_cli_display(&s.url),
                         s.host_pubkey.to_hex(),
-                        s.display_name
+                        sanitize_cli_display(&s.display_name)
                     );
                 }
             }
             Ok(())
         }
     }
+}
+
+/// Sanitizes untrusted display strings before writing to stdout, escaping all characters
+/// outside printable ASCII (`0x20..=0x7E`) so ANSI/control/BiDi sequences can never inject
+/// terminal escape codes.
+pub(crate) fn sanitize_cli_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) {
+            out.push(ch);
+        } else {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) <= 0xFF => {
+                    let _ = fmt::write(&mut out, format_args!("\\x{:02x}", c as u32));
+                }
+                c => {
+                    let _ = fmt::write(&mut out, format_args!("\\u{{{:x}}}", c as u32));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {

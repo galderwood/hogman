@@ -684,3 +684,96 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
     let raw_zero_signed_cbor = encode_canonical_value_int_keys(&raw_zero_signed).unwrap();
     assert!(SignedDirectorySnapshot::from_canonical_cbor(&raw_zero_signed_cbor).is_err());
 }
+
+#[test]
+fn directory_display_str_validation_and_decrypt_reject_control_bidi_and_overlong_names() {
+    use hogman_dag::{
+        MAX_DIRECTORY_DISPLAY_LEN, encrypt_directory_bytes, validate_directory_display_str,
+    };
+
+    // Valid printable display names up to 64 chars (including empty default) pass.
+    assert!(validate_directory_display_str("display_name", "").is_ok());
+    assert!(validate_directory_display_str("display_name", &"a".repeat(MAX_DIRECTORY_DISPLAY_LEN)).is_ok());
+    assert!(validate_directory_display_str("display_name", "Family Photos 2026").is_ok());
+
+    // Over-length (>64 chars), ASCII controls, DEL, C1 controls, and Unicode BiDi controls fail closed.
+    let bad_inputs = [
+        "a".repeat(MAX_DIRECTORY_DISPLAY_LEN + 1),
+        "bad\x00null".to_owned(),
+        "bad\x1b[31mred".to_owned(),
+        "bad\nline".to_owned(),
+        "bad\rreturn".to_owned(),
+        "bad\ttab".to_owned(),
+        "bad\x7fdel".to_owned(),
+        "bad\u{0080}c1".to_owned(),
+        "bad\u{009b}csi".to_owned(),
+        "bad\u{202e}rlo".to_owned(),
+        "bad\u{2066}lri".to_owned(),
+        "bad\u{200e}lrm".to_owned(),
+        "bad\u{200f}rlm".to_owned(),
+        "bad\u{061c}alm".to_owned(),
+    ];
+    for bad in &bad_inputs {
+        assert!(
+            validate_directory_display_str("display_name", bad).is_err(),
+            "expected validate_directory_display_str to reject {bad:?}"
+        );
+    }
+
+    // Craft a poisoned encrypted directory using low-level encrypt_directory_bytes and verify
+    // decrypt_directory + SignedDirectorySnapshot::verify_and_decrypt BOTH fail closed.
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let owner_pk = owner_sk.public_key();
+    let host_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let group_id = GroupId([0x44u8; 32]);
+    let gmk = Gmk::generate().unwrap();
+
+    let mut poisoned = DirectorySnapshot {
+        pen_name: "Safe Pen".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        ..Default::default()
+    };
+    poisoned.shares.insert(
+        "app--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "app".to_owned(),
+            display_name: "Evil\x1b[2K\rSpoof\u{202e}".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+
+    // High-level encrypt_directory and SignedDirectorySnapshot::sign refuse poisoned display strings.
+    assert!(encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &poisoned).is_err());
+    assert!(SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 1, &gmk, &poisoned).is_err());
+
+    // Low-level encrypted poisoned CBOR MUST be rejected by decrypt_directory and verify_and_decrypt!
+    let raw_plain = poisoned.to_canonical_cbor().unwrap();
+    let raw_enc = encrypt_directory_bytes(&gmk, &group_id, 1, 1, 1, &owner_pk, &raw_plain).unwrap();
+    assert!(
+        decrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &raw_enc).is_err(),
+        "decrypt_directory MUST fail closed on poisoned display_name"
+    );
+
+    let body = DirectorySnapshotBody {
+        group_id,
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        dir_seq: 1,
+        author: owner_pk,
+        directory: raw_enc,
+    };
+    let mut msg = Vec::from(hogman_dag::DIRECTORY_SNAPSHOT_SIGNING_CONTEXT);
+    msg.extend_from_slice(&body.to_canonical_cbor().unwrap());
+    let signed = SignedDirectorySnapshot {
+        body,
+        signature: owner_sk.sign(&msg),
+    };
+    assert!(
+        signed
+            .verify_and_decrypt(&group_id, &owner_pk, 1, 1, &gmk)
+            .is_err(),
+        "SignedDirectorySnapshot::verify_and_decrypt MUST fail closed on poisoned display_name"
+    );
+}

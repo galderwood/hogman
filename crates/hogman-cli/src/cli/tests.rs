@@ -534,3 +534,39 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pairing_code_suppressed_on_non_tty_stdout_and_shown_on_tty() {
+    use super::runtime::render_pairing_code_notice;
+
+    let code = "ABCD-EFGH-IJKL-MNOP";
+    let non_tty_admin = render_pairing_code_notice(code, Some(120), false);
+    assert!(!non_tty_admin.contains(code));
+    assert!(non_tty_admin.contains("Pairing code suppressed on non-TTY stdout"));
+
+    let non_tty_daemon = render_pairing_code_notice(code, None, false);
+    assert!(!non_tty_daemon.contains(code));
+    assert!(non_tty_daemon.contains("Pairing code suppressed on non-TTY stdout"));
+
+    let tty_admin = render_pairing_code_notice(code, Some(120), true);
+    assert!(tty_admin.contains(code));
+    assert!(tty_admin.contains("120s"));
+
+    let tty_daemon = render_pairing_code_notice(code, None, true);
+    assert!(tty_daemon.contains(code));
+}
+
+#[test]
+fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
+    use super::share::sanitize_cli_display;
+
+    let raw = "Legit\x1b[31mRED\r\n\t\u{009b}2K\u{202e}spoof";
+    let safe = sanitize_cli_display(raw);
+    assert!(
+        safe.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+        "sanitized output must contain only printable ASCII: {safe:?}"
+    );
+    assert!(safe.contains("\\x1b[31mRED\\r\\n\\t"));
+    assert!(safe.contains("\\x9b2K\\u{202e}spoof"));
+    assert_eq!(sanitize_cli_display("My Clean Share 01"), "My Clean Share 01");
+}

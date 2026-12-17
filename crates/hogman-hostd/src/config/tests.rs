@@ -566,6 +566,11 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = rcgen::CertificateParams::default();
@@ -573,6 +578,11 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let valid_pem_path = dir.join("root.pem");
     std::fs::write(&valid_pem_path, ca_cert.pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&valid_pem_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 
     let mut pem_cfg = base.clone();
     pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(valid_pem_path.clone());
@@ -602,6 +612,8 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let link_pem = dir.join("root-link.pem");
         std::os::unix::fs::symlink(&valid_pem_path, &link_pem).unwrap();
         pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(link_pem);
@@ -609,6 +621,35 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
             pem_cfg.validate().is_err(),
             "symlink custom_root_pem_path MUST fail closed via O_NOFOLLOW"
         );
+
+        // Group/world-writable trust anchor PEM file MUST fail closed (A1).
+        let gw_pem = dir.join("group-writable.pem");
+        std::fs::write(&gw_pem, ca_cert.pem()).unwrap();
+        std::fs::set_permissions(&gw_pem, std::fs::Permissions::from_mode(0o664)).unwrap();
+        pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(gw_pem.clone());
+        assert!(
+            pem_cfg.validate().is_err(),
+            "group-writable custom_root_pem_path MUST fail closed"
+        );
+        std::fs::set_permissions(&gw_pem, std::fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(
+            pem_cfg.validate().is_err(),
+            "world-writable custom_root_pem_path MUST fail closed"
+        );
+
+        // Group/world-writable parent directory of trust anchor PEM MUST fail closed (A1).
+        let unsafe_parent = dir.join("unsafe-parent");
+        std::fs::create_dir_all(&unsafe_parent).unwrap();
+        let nested_pem = unsafe_parent.join("root.pem");
+        std::fs::write(&nested_pem, ca_cert.pem()).unwrap();
+        std::fs::set_permissions(&nested_pem, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(nested_pem);
+        assert!(
+            pem_cfg.validate().is_err(),
+            "custom_root_pem_path inside group-writable parent directory MUST fail closed"
+        );
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);

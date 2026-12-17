@@ -7,7 +7,8 @@ use serde::Serialize;
 use hogman_dag::names::{ShareLabel, validate_subpen_slug};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
-    GroupId, ShareDefinition, SignedDirectorySnapshot, SubPenId, compute_dns_scope_commit,
+    GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, SubPenId, compute_dns_scope_commit,
+    validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -183,6 +184,32 @@ pub(super) struct HydratedDirectory {
     pub dir_seq: u64,
 }
 
+fn is_directory_snapshot_empty(dir: &DirectorySnapshot) -> bool {
+    dir.pen_name.is_empty()
+        && dir.pen_slug.is_empty()
+        && dir.members.is_empty()
+        && dir.subpens.is_empty()
+        && dir.shares.is_empty()
+}
+
+fn state_has_inline_directory(state: &AuthorityState) -> bool {
+    for seq in 1..=state.head_seq() {
+        if let Some(entry) = state.entry(seq)
+            && matches!(
+                entry.body.op,
+                LogOp::Genesis(_)
+                    | LogOp::RevokeDevice(_)
+                    | LogOp::Relink(_)
+                    | LogOp::RotateOwner(_)
+                    | LogOp::RotateRecoveryKey(_)
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) async fn load_or_hydrate_directory(
     store: &ClientStore,
     keychain: &dyn KeychainStore,
@@ -196,41 +223,50 @@ pub(super) async fn load_or_hydrate_directory(
         .ok_or_else(|| anyhow::anyhow!("pen {} not found in client store", group_id.to_hex()))?;
     let same_epoch = (state.owner_epoch(), state.gmk_epoch()) == (rec.owner_epoch, rec.gmk_epoch);
     let pinned_dir_seq = if same_epoch { rec.directory_seq } else { 0 };
+    let local_non_empty = rec
+        .directory
+        .as_ref()
+        .filter(|d| !is_directory_snapshot_empty(d));
+    let mut registry_returned_404 = false;
 
     match load_verified_pen_gmk(keychain, state) {
         Ok(gmk) => {
-            if let Some(client) = client_opt
-                && let Some(cbor) = client.get_directory(&group_id, sk_owner).await?
-            {
-                let signed = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
-                let snap = signed.verify_and_decrypt(
-                    &group_id,
-                    &state.pk_owner(),
-                    state.owner_epoch(),
-                    state.gmk_epoch(),
-                    &gmk,
-                )?;
-                if signed.body.dir_seq < pinned_dir_seq {
-                    bail!(
-                        "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
-                        signed.body.dir_seq,
-                        pinned_dir_seq,
+            if let Some(client) = client_opt {
+                if let Some(cbor) = client.get_directory(&group_id, sk_owner).await? {
+                    let signed = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
+                    let snap = signed.verify_and_decrypt(
+                        &group_id,
+                        &state.pk_owner(),
                         state.owner_epoch(),
-                        state.gmk_epoch()
-                    );
+                        state.gmk_epoch(),
+                        &gmk,
+                    )?;
+                    if signed.body.dir_seq < pinned_dir_seq {
+                        bail!(
+                            "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
+                            signed.body.dir_seq,
+                            pinned_dir_seq,
+                            state.owner_epoch(),
+                            state.gmk_epoch()
+                        );
+                    }
+                    return Ok(HydratedDirectory {
+                        snapshot: snap,
+                        dir_seq: signed.body.dir_seq,
+                    });
                 }
-                return Ok(HydratedDirectory {
-                    snapshot: snap,
-                    dir_seq: signed.body.dir_seq,
-                });
+                registry_returned_404 = true;
             }
             if same_epoch
-                && let Some(ref existing) = rec.directory
+                && let Some(existing) = local_non_empty
             {
                 return Ok(HydratedDirectory {
                     snapshot: existing.clone(),
                     dir_seq: pinned_dir_seq,
                 });
+            }
+            if registry_returned_404 && pinned_dir_seq > 0 {
+                bail!("directory unavailable; refusing to overwrite existing directory");
             }
             if let Some(inline) = decrypt_latest_directory(state, &gmk) {
                 return Ok(HydratedDirectory {
@@ -241,7 +277,7 @@ pub(super) async fn load_or_hydrate_directory(
         }
         Err(gmk_err) => {
             if same_epoch
-                && let Some(ref existing) = rec.directory
+                && let Some(existing) = local_non_empty
             {
                 return Ok(HydratedDirectory {
                     snapshot: existing.clone(),
@@ -254,11 +290,21 @@ pub(super) async fn load_or_hydrate_directory(
         }
     }
 
-    if let Some(ref existing) = rec.directory {
+    if !same_epoch
+        && let Some(existing) = local_non_empty
+    {
+        let mut filtered = existing.clone();
+        filtered
+            .shares
+            .retain(|_, def| state.is_host_active(&def.host_pubkey));
         return Ok(HydratedDirectory {
-            snapshot: existing.clone(),
+            snapshot: filtered,
             dir_seq: pinned_dir_seq,
         });
+    }
+
+    if rec.directory_seq > 0 || state_has_inline_directory(state) {
+        bail!("directory unavailable; refusing to overwrite existing directory");
     }
 
     Ok(HydratedDirectory {
@@ -288,6 +334,8 @@ pub async fn add_share(
     let rec = resolve_pen(store, pen_slug)?.clone();
     let label = ShareLabel::new(share_slug, subpen_slug.as_deref(), &rec.pen_slug)?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
+    let effective_display = display_name.unwrap_or_else(|| share_slug.to_owned());
+    validate_directory_display_str("display_name", &effective_display)?;
 
     let host_pk = Ed25519PublicKey::from_hex(host_pubkey_hex)?;
     host_pk.validate()?;
@@ -338,7 +386,6 @@ pub async fn add_share(
         None => None,
     };
 
-    let effective_display = display_name.unwrap_or_else(|| share_slug.to_owned());
     let share_key = label.as_label();
     dir.shares.insert(
         share_key.clone(),
@@ -452,6 +499,9 @@ pub fn list_shares(
         else {
             continue;
         };
+        if share_key.as_str() != label.as_label().as_str() {
+            continue;
+        }
         let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
             continue;
         };

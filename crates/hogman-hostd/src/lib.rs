@@ -499,9 +499,12 @@ pub(crate) fn build_registry_watch_http_client(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10));
     for cert in loaded_pem_certs {
-        if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
-            client_builder = client_builder.add_root_certificate(req_cert);
-        }
+        let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+            HostdError::Tls(format!(
+                "failed to parse CA bundle certificate DER for registry HTTP client: {err}"
+            ))
+        })?;
+        client_builder = client_builder.add_root_certificate(req_cert);
     }
     client_builder
         .build()

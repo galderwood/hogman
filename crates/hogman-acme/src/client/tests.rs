@@ -207,6 +207,11 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
     let nonce = hex::encode(crate::ns1::random_bytes(6).unwrap());
     let dir = std::env::temp_dir().join(format!("hogman-acme-root-pem-{nonce}"));
     std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     // Generate a valid self-signed test root CA certificate PEM.
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -261,6 +266,11 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
     //    rejects directories, empty files, oversized (> 1 MiB) files, and Unix symlinks!
     let valid_path = dir.join("ca.pem");
     std::fs::write(&valid_path, &valid_pem_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let mut ok_path = AcmeConfig::new("hogmanpens.example", dir.join("s2"));
     ok_path.custom_root_pem_path = Some(valid_path.clone());
     let mgr_from_path = CertManager::new(ok_path, Arc::new(DummyDnsClient))
@@ -293,8 +303,11 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let target_path = dir.join("target-ca.pem");
         std::fs::write(&target_path, &valid_pem_bytes).unwrap();
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let link_path = dir.join("symlink-ca.pem");
         std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
         let mut link_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s6"));
@@ -303,6 +316,31 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
             CertManager::new(link_cfg, Arc::new(DummyDnsClient)).is_err(),
             "symlink custom_root_pem_path MUST fail closed via O_NOFOLLOW"
         );
+
+        // Group/world-writable custom_root_pem_path or parent MUST fail closed (A1).
+        let gw_path = dir.join("gw-ca.pem");
+        std::fs::write(&gw_path, &valid_pem_bytes).unwrap();
+        std::fs::set_permissions(&gw_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let mut gw_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s7"));
+        gw_cfg.custom_root_pem_path = Some(gw_path);
+        assert!(
+            CertManager::new(gw_cfg, Arc::new(DummyDnsClient)).is_err(),
+            "group-writable custom_root_pem_path MUST fail closed"
+        );
+
+        let unsafe_dir = dir.join("unsafe-parent");
+        std::fs::create_dir_all(&unsafe_dir).unwrap();
+        let nested_pem = unsafe_dir.join("ca.pem");
+        std::fs::write(&nested_pem, &valid_pem_bytes).unwrap();
+        std::fs::set_permissions(&nested_pem, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut parent_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s8"));
+        parent_cfg.custom_root_pem_path = Some(nested_pem);
+        assert!(
+            CertManager::new(parent_cfg, Arc::new(DummyDnsClient)).is_err(),
+            "custom_root_pem_path under world-writable parent MUST fail closed"
+        );
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);

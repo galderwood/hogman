@@ -9,22 +9,24 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
 use crate::admin_ui::{
-    ActionFuture, AddShareActionRequest, AdminActionError, AdminActionExecutor, AdminUiServer,
-    ApproveInviteActionRequest, CreateInviteActionRequest, CreateInviteActionResponse,
-    CreateSubpenActionRequest, IssueCertGrantActionRequest, OwnerMutationKind,
-    OwnerMutationRequest, RemoveShareActionRequest, SyncPenActionRequest,
+    ActionFuture, AddShareActionRequest, AdminActionError, AdminActionExecutor,
+    AdminActionPromptInput, AdminUiServer, ApproveInviteActionRequest, CreateInviteActionRequest,
+    CreateInviteActionResponse, CreateSubpenActionRequest, IssueCertGrantActionRequest,
+    OwnerMutationKind, OwnerMutationRequest, PreparedAdminPrompt, RemoveShareActionRequest,
+    SyncPenActionRequest,
 };
 use crate::ops;
 use crate::state::{ClientStore, LocalFileKeychain};
 
+use super::prompt_prep::prepare_live_action_prompt;
 use super::runtime::DaemonRuntime;
 use super::snapshots::build_admin_dashboard_snapshot;
 
 /// Default invite TTL when omitted by the Admin UI client (24 hours).
-const DEFAULT_ADMIN_INVITE_TTL_SECS: u64 = 86_400;
+pub(super) const DEFAULT_ADMIN_INVITE_TTL_SECS: u64 = 86_400;
 
 /// Default ACME `CertGrant` TTL in days when omitted by the Admin UI client (30 days).
-const DEFAULT_ADMIN_GRANT_TTL_DAYS: u64 = 30;
+pub(super) const DEFAULT_ADMIN_GRANT_TTL_DAYS: u64 = 30;
 
 /// Live [`AdminActionExecutor`] executing real Layer-0 and out-of-log directory
 /// operations via [`crate::ops`] and refreshing live daemon/Admin UI snapshots.
@@ -107,7 +109,7 @@ impl LiveAdminActionExecutor {
     }
 }
 
-fn map_ops_err(err: anyhow::Error) -> AdminActionError {
+pub(super) fn map_ops_err(err: anyhow::Error) -> AdminActionError {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("not found") {
@@ -118,6 +120,9 @@ fn map_ops_err(err: anyhow::Error) -> AdminActionError {
         || lower.contains("must be")
         || lower.contains("required")
         || lower.contains("not an active")
+        || lower.contains("already an active")
+        || lower.contains("previously revoked")
+        || lower.contains("changed during confirmation")
         || lower.contains("quarantined")
         || lower.contains("frozen")
     {
@@ -127,7 +132,9 @@ fn map_ops_err(err: anyhow::Error) -> AdminActionError {
     }
 }
 
-fn parse_grant_subpen_admin_target(target: &str) -> Result<(String, String), AdminActionError> {
+pub(super) fn parse_grant_subpen_admin_target(
+    target: &str,
+) -> Result<(String, String), AdminActionError> {
     let trimmed = target.trim();
     if trimmed.starts_with('{') {
         #[derive(serde::Deserialize)]
@@ -158,6 +165,21 @@ fn parse_grant_subpen_admin_target(target: &str) -> Result<(String, String), Adm
 }
 
 impl AdminActionExecutor for LiveAdminActionExecutor {
+    fn prepare_action_prompt<'a>(
+        &'a self,
+        input: AdminActionPromptInput<'a>,
+    ) -> ActionFuture<'a, PreparedAdminPrompt> {
+        Box::pin(async move {
+            prepare_live_action_prompt(
+                &self.state_dir,
+                self.allow_insecure_http,
+                &self.store_lock,
+                input,
+            )
+            .await
+        })
+    }
+
     fn create_invite(
         &self,
         req: CreateInviteActionRequest,
@@ -198,24 +220,37 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
         req: ApproveInviteActionRequest,
     ) -> ActionFuture<'_, serde_json::Value> {
         Box::pin(async move {
+            let pinned_hex = req.pinned_device_pubkey_hex.as_deref().ok_or_else(|| {
+                AdminActionError::BadRequest(
+                    "invite approval requires server-verified prepared device pubkey".to_owned(),
+                )
+            })?;
+            let pinned_pk = hogman_dag::Ed25519PublicKey::from_hex(pinned_hex)
+                .map_err(|e| AdminActionError::BadRequest(e.to_string()))?;
             let outcome = {
                 let _guard = self.store_lock.lock().await;
                 let mut store =
                     ClientStore::open(self.state_dir.clone()).map_err(|e| map_ops_err(e.into()))?;
                 let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                     .map_err(|e| map_ops_err(e.into()))?;
-                ops::approve_invite(
-                    &mut store,
-                    &keychain,
-                    &req.pen,
-                    &req.invite_id,
-                    req.is_host.unwrap_or(false),
-                    req.handle,
-                    req.device_name,
-                    self.allow_insecure_http,
-                )
-                .await
-                .map_err(map_ops_err)?
+                let rec = ops::resolve_pen(&store, &req.pen)
+                    .map_err(map_ops_err)?
+                    .clone();
+                let inv_id = ops::parse_invite_id_hex(&req.invite_id).map_err(map_ops_err)?;
+                let prepared = ops::PreparedApproveInvite {
+                    group_id: rec.group_id,
+                    pen_slug: rec.pen_slug,
+                    invite_id: inv_id,
+                    invite_id_hex: hex::encode(inv_id.as_bytes()),
+                    submitter_device_pubkey: pinned_pk,
+                    submitter_fingerprint: ops::format_device_fingerprint(&pinned_pk),
+                    is_host: req.is_host.unwrap_or(false),
+                    handle: req.handle,
+                    device_name: req.device_name,
+                };
+                ops::commit_approve_invite(&mut store, &keychain, &prepared, self.allow_insecure_http)
+                    .await
+                    .map_err(map_ops_err)?
             };
             self.refresh_live_state().await;
             serde_json::to_value(outcome).map_err(|e| AdminActionError::Internal(e.to_string()))
@@ -420,6 +455,13 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                             .to_owned(),
                     ))
                 }
+                OwnerMutationKind::CreateInvite
+                | OwnerMutationKind::ApproveDevice
+                | OwnerMutationKind::AddShare
+                | OwnerMutationKind::RemoveShare
+                | OwnerMutationKind::IssueCertGrant => Err(AdminActionError::BadRequest(
+                    "use the dedicated /api/actions/* endpoint for this owner operation".to_owned(),
+                )),
             }
         })
     }

@@ -303,9 +303,12 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
     for cert in &ca_report.loaded_pem_certs {
-        if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
-            client_builder = client_builder.add_root_certificate(req_cert);
-        }
+        let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+            HostdError::Tls(format!(
+                "failed to parse CA bundle certificate DER for registry bootstrap client: {err}"
+            ))
+        })?;
+        client_builder = client_builder.add_root_certificate(req_cert);
     }
     let http_client = client_builder.build().map_err(|err| {
         HostdError::Tls(format!(

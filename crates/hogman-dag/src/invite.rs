@@ -225,6 +225,12 @@ impl fmt::Debug for BindKey {
 }
 
 impl BindKey {
+    /// Wraps a raw 32-byte registry-blind MAC key.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self { bytes }
+    }
+
     /// Returns raw 32-byte MAC key.
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; 32] {

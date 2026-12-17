@@ -21,6 +21,10 @@ pub mod peer_uid;
 pub mod registry_client;
 pub mod state;
 
+#[cfg(test)]
+#[path = "../tests/common/mock_registry.rs"]
+pub(crate) mod mock_registry;
+
 use thiserror::Error;
 
 /// Crate semantic version.

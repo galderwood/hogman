@@ -610,11 +610,9 @@ async fn daemon_test_admin_login(addr: SocketAddr, code: &str) -> String {
 #[tokio::test]
 async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pubkey() {
     use hogman_dag::{AddDeviceOp, CanonicalCbor, InviteSubmission};
-    use hogman_registry::api::{PublicApiState, build_public_router};
-    use hogman_registry::relay_sync::RelaySyncService;
-    use hogman_registry::store::{RegistryStore, StoreConfig};
 
     use crate::admin_ui::{AdminUiConfig, AdminUiServer, OwnerMutationKind, OwnerMutationRequest};
+    use crate::mock_registry::MockRegistry;
     use crate::ops::{
         commit_approve_invite, create_invite, format_device_fingerprint, prepare_approve_invite,
         store_device_hybrid_kem, store_pen_gmk,
@@ -625,38 +623,15 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     };
 
     hogman_net::ensure_crypto_provider();
-    hogman_registry::ensure_crypto_provider();
 
     let mut rnd = [0u8; 6];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let work_dir = std::env::temp_dir().join(format!("hm-c1c2-live-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&work_dir).unwrap();
 
-    // Start real in-process hogman-registry.
-    let reg_store = Arc::new(
-        RegistryStore::open(
-            &work_dir.join("registry.sqlite"),
-            StoreConfig::new(vec!["https://relay.example.net".to_owned()]).unwrap(),
-        )
-        .unwrap(),
-    );
-    let relay_sync = Arc::new(RelaySyncService::new(reg_store.clone(), Vec::new(), None));
-    let app = build_public_router(PublicApiState::new(reg_store, relay_sync));
-    let reg_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let reg_addr = reg_listener.local_addr().unwrap();
-    let reg_url = Url::parse(&format!("http://{reg_addr}")).unwrap();
-    let reg_cancel = CancellationToken::new();
-    let reg_cancel_srv = reg_cancel.clone();
-    let reg_task = tokio::spawn(async move {
-        let _ = axum::serve(
-            reg_listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { reg_cancel_srv.cancelled().await })
-        .await;
-    });
+    // Start in-memory loopback mock HTTP registry.
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
 
     // Provision pen with Owner (host) + Member alice ("work-laptop", PERSONAL DEVICE).
     let state_dir = work_dir.join("owner-state");
@@ -1199,8 +1174,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     assert_eq!(share_slugs, vec!["good"]);
 
     approve_srv.shutdown().await;
-    reg_cancel.cancel();
-    let _ = reg_task.await;
+    registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 
@@ -1447,12 +1421,9 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 #[tokio::test]
 async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watcher() {
     use hogman_dag::{CanonicalCbor, InviteSubmission, InviteSubmissionMeta, parse_invite_token};
-    use hogman_registry::api::{PublicApiState, build_public_router};
-    use hogman_registry::relay_sync::RelaySyncService;
-    use hogman_registry::store::{RegistryStore, StoreConfig};
-    use tokio::net::TcpListener;
 
     use crate::admin_ui::{AdminUiConfig, AdminUiServer};
+    use crate::mock_registry::MockRegistry;
     use crate::ops::{
         approve_invite, create_invite, load_or_init_master_seed, store_device_hybrid_kem,
     };
@@ -1467,30 +1438,10 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     std::fs::create_dir_all(&owner_dir).unwrap();
     std::fs::create_dir_all(&bob_dir).unwrap();
 
-    // 1. Start in-process hogman-registry.
-    hogman_registry::ensure_crypto_provider();
-    let reg_store = Arc::new(
-        RegistryStore::open(
-            &work_dir.join("reg.sqlite"),
-            StoreConfig::new(vec!["https://relay.example.net".to_owned()]).unwrap(),
-        )
-        .unwrap(),
-    );
-    let relay_sync = Arc::new(RelaySyncService::new(Arc::clone(&reg_store), Vec::new(), None));
-    let app = build_public_router(PublicApiState::new(reg_store, relay_sync));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let reg_addr = listener.local_addr().unwrap();
-    let reg_cancel = CancellationToken::new();
-    let rc = reg_cancel.clone();
-    let reg_task = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { rc.cancelled().await })
-        .await;
-    });
-    let reg_url = Url::parse(&format!("http://{reg_addr}")).unwrap();
+    // 1. Start in-memory loopback mock HTTP registry.
+    hogman_net::ensure_crypto_provider();
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
 
     // 2. Owner initializes pen on registry and creates a 1-key invite.
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
@@ -1738,7 +1689,6 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     );
 
     bob_daemon.shutdown_shared().await;
-    reg_cancel.cancel();
-    let _ = reg_task.await;
+    registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }

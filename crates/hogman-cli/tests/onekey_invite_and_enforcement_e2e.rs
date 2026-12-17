@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use common::mock_registry::MockRegistry;
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime};
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain};
@@ -20,15 +23,9 @@ use hogman_dag::{
     InviteId, InviteSubmission, InviteSubmissionMeta, SigAlg, decrypt_invite_bundle,
     derive_invite_verify_code, format_verify_code, parse_invite_token,
 };
-use hogman_registry::api::{PublicApiState, build_public_router};
-use hogman_registry::relay_sync::RelaySyncService;
-use hogman_registry::store::{RegistryStore, StoreConfig};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
-use url::Url;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -42,54 +39,6 @@ fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hogman-onekey-e2e-{label}-{pid}-{n}"));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
-}
-
-struct SimpleRegistry {
-    public_url: Url,
-    cancel: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl SimpleRegistry {
-    async fn start(db_path: PathBuf) -> Self {
-        hogman_registry::ensure_crypto_provider();
-        let store = Arc::new(
-            RegistryStore::open(
-                &db_path,
-                StoreConfig::new(vec!["https://relay1.hogman.example".to_owned()]).unwrap(),
-            )
-            .unwrap(),
-        );
-        let relay_sync = Arc::new(RelaySyncService::new(store.clone(), Vec::new(), None));
-        let public_state = PublicApiState::new(store, relay_sync);
-        let app = build_public_router(public_state);
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let public_url = Url::parse(&format!("http://{addr}")).unwrap();
-
-        let cancel = CancellationToken::new();
-        let c = cancel.clone();
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move { c.cancelled().await })
-            .await;
-        });
-
-        Self {
-            public_url,
-            cancel,
-            task,
-        }
-    }
-
-    async fn shutdown(self) {
-        self.cancel.cancel();
-        let _ = self.task.await;
-    }
 }
 
 async fn run_hogman(
@@ -146,8 +95,9 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     let bob_dir = tmp.join("bob");
     let bob2_dir = tmp.join("bob2");
     let alice_srv_dir = tmp.join("alice-srv");
-    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let reg_url = reg_url.as_str();
 
     // 1. `hogman init` MUST require --handle (no default "owner").
     let (init_no_handle_ok, _, _) = run_hogman(
@@ -201,7 +151,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     let tok1 = inv1["invite_token_oob"].as_str().unwrap().to_owned();
     assert!(tok1.starts_with("hoginv_"));
     let secret1 = parse_invite_token(&tok1).unwrap();
-    let reg_client = RegistryClient::new(registry.public_url.clone(), true).unwrap();
+    let reg_client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
     let enc_bundle1 = reg_client
         .fetch_invite_bundle(&secret1.invite_id(), &secret1.fetch_token())
         .await
@@ -600,8 +550,9 @@ async fn daemon_auto_syncs_pending_join_after_approval_and_cleans_up_expired_pen
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
-    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let reg_url = reg_url.as_str();
 
     let init_json = run_hogman_json(
         &owner_dir,
@@ -790,8 +741,9 @@ async fn join_for_already_joined_pen_fails_closed_without_clobbering_kem_or_stat
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
-    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let reg_url = reg_url.as_str();
 
     let init_json = run_hogman_json(
         &owner_dir,
@@ -1080,8 +1032,9 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let srv_dir = tmp.join("srv");
-    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let reg_url = reg_url.as_str();
 
     let _ = run_hogman_json(
         &owner_dir,
@@ -1287,8 +1240,9 @@ async fn m1_approve_invite_id_yes_requires_verify_code_or_matching_device() {
     let bob_dir = tmp.join("bob");
     let carol_dir = tmp.join("carol");
     let dave_dir = tmp.join("dave");
-    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
-    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let reg_url = reg_url.as_str();
 
     let _ = run_hogman_json(
         &owner_dir,

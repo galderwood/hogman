@@ -55,6 +55,4 @@ zeroize.workspace = true
 [dev-dependencies]
 hogman-acme.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
-hogman-registry = { path = "../hogman-registry" }
-hogman-relay = { path = "../hogman-relay" }
 rcgen.workspace = true

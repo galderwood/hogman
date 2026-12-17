@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use hogman_acme::validate_pen_apex;
-use hogman_dag::{Ed25519PublicKey, EntryHash, GroupId};
+use hogman_acme::ns1::validate_contact_mailto;
+use hogman_acme::{DEFAULT_GTS_DIRECTORY_URL, validate_pen_apex};
+use hogman_dag::{Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use url::Url;
 
 use super::secret_io::{
-    CONFIG_TMP_NONCE, MAX_HOSTD_CONFIG_FILE_BYTES, MAX_HOSTD_KEY_FILE_BYTES,
-    read_private_secret_file, validate_control_plane_url,
+    CONFIG_TMP_NONCE, MAX_ACME_CUSTOM_ROOT_PEM_BYTES, MAX_HOSTD_CONFIG_FILE_BYTES,
+    MAX_HOSTD_KEY_FILE_BYTES, read_private_secret_file, read_validated_pem_file,
+    validate_control_plane_url,
 };
 use super::share::{ShareConfig, UpstreamTarget};
 use crate::sidecar::CaBundleConfig;
@@ -32,6 +34,121 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default HTTP header read timeout on `ALPN_WEB` streams (`10 s`).
 pub const DEFAULT_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default background ACME ARI / renewal check interval in seconds (1 hour).
+pub const DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS: u64 = 3_600;
+
+/// Minimum allowed background ACME renewal check interval in seconds.
+pub const MIN_ACME_RENEWAL_CHECK_INTERVAL_SECS: u64 = 10;
+
+/// Maximum allowed background ACME renewal check interval in seconds (24 hours).
+pub const MAX_ACME_RENEWAL_CHECK_INTERVAL_SECS: u64 = 86_400;
+
+/// Default DNS-01 propagation delay before notifying the ACME CA (2000 ms).
+pub const DEFAULT_ACME_PROPAGATION_DELAY_MS: u64 = 2_000;
+
+/// Maximum allowed DNS-01 propagation delay in milliseconds (60 s).
+pub const MAX_ACME_PROPAGATION_DELAY_MS: u64 = 60_000;
+
+/// Configuration for automatic single-SAN ACME DNS-01 issuance and ARI renewal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeHostdConfig {
+    /// Base HTTPS URL of `ns1` (`challenge-dns`) for DNS-01 TXT, EAB, and issued-cert accounting.
+    pub ns1_url: Url,
+    /// Optional primary ACME CA directory URL (defaults to Let's Encrypt production;
+    /// supports Let's Encrypt staging or local Pebble).
+    #[serde(default)]
+    pub directory_url: Option<Url>,
+    /// Optional fallback ACME CA directory URL (defaults to `DEFAULT_GTS_DIRECTORY_URL`
+    /// unless `disable_gts_fallback` is `true`).
+    #[serde(default)]
+    pub fallback_directory_url: Option<Url>,
+    /// Explicitly disable fallback to Google Trust Services.
+    #[serde(default)]
+    pub disable_gts_fallback: bool,
+    /// Optional ACME account contact URI (`mailto:...`), validated via `validate_contact_mailto`.
+    #[serde(default)]
+    pub contact_email: Option<String>,
+    /// Optional path to a custom root CA PEM bundle (e.g. Pebble or staging PKI).
+    #[serde(default)]
+    pub custom_root_pem_path: Option<PathBuf>,
+    /// Background ARI / renewal check interval in seconds (default `3600`, validated `10..=86_400`).
+    #[serde(default = "default_renewal_check_interval_secs")]
+    pub renewal_check_interval_secs: u64,
+    /// DNS-01 propagation delay in milliseconds before notifying the CA (default `2000`, `<= 60_000`).
+    #[serde(default = "default_propagation_delay_ms")]
+    pub propagation_delay_ms: u64,
+}
+
+const fn default_renewal_check_interval_secs() -> u64 {
+    DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS
+}
+
+const fn default_propagation_delay_ms() -> u64 {
+    DEFAULT_ACME_PROPAGATION_DELAY_MS
+}
+
+impl AcmeHostdConfig {
+    /// Returns the effective fallback ACME directory URL (defaulting to
+    /// `DEFAULT_GTS_DIRECTORY_URL` unless `disable_gts_fallback` is `true`).
+    pub fn effective_fallback_directory_url(&self) -> Option<String> {
+        if self.disable_gts_fallback {
+            return None;
+        }
+        Some(
+            self.fallback_directory_url
+                .as_ref()
+                .map_or_else(|| DEFAULT_GTS_DIRECTORY_URL.to_owned(), Url::to_string),
+        )
+    }
+
+    /// Loads and validates `custom_root_pem_path` if configured (regular file, `O_NOFOLLOW`,
+    /// bounded size <= 1 MiB, non-empty valid PEM).
+    pub fn load_custom_root_pem(&self) -> Result<Option<Vec<u8>>> {
+        match &self.custom_root_pem_path {
+            Some(path) => Ok(Some(read_validated_pem_file(
+                path,
+                MAX_ACME_CUSTOM_ROOT_PEM_BYTES,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Validates all ACME URLs, contact email, timing bounds, and optional custom root CA PEM.
+    pub fn validate(&self, allow_insecure_http: bool) -> Result<()> {
+        validate_control_plane_url("acme.ns1_url", &self.ns1_url, allow_insecure_http)?;
+        if let Some(ref dir_url) = self.directory_url {
+            validate_control_plane_url("acme.directory_url", dir_url, allow_insecure_http)?;
+        }
+        if let Some(ref fb_url) = self.fallback_directory_url {
+            validate_control_plane_url(
+                "acme.fallback_directory_url",
+                fb_url,
+                allow_insecure_http,
+            )?;
+        }
+        if let Some(ref contact) = self.contact_email {
+            validate_contact_mailto(contact)
+                .map_err(|err| HostdError::Config(format!("invalid acme.contact_email: {err}")))?;
+        }
+        if !(MIN_ACME_RENEWAL_CHECK_INTERVAL_SECS..=MAX_ACME_RENEWAL_CHECK_INTERVAL_SECS)
+            .contains(&self.renewal_check_interval_secs)
+        {
+            return Err(HostdError::Config(format!(
+                "acme.renewal_check_interval_secs must be in {MIN_ACME_RENEWAL_CHECK_INTERVAL_SECS}..={MAX_ACME_RENEWAL_CHECK_INTERVAL_SECS}, got {}",
+                self.renewal_check_interval_secs
+            )));
+        }
+        if self.propagation_delay_ms > MAX_ACME_PROPAGATION_DELAY_MS {
+            return Err(HostdError::Config(format!(
+                "acme.propagation_delay_ms must be <= {MAX_ACME_PROPAGATION_DELAY_MS}, got {}",
+                self.propagation_delay_ms
+            )));
+        }
+        let _ = self.load_custom_root_pem()?;
+        Ok(())
+    }
+}
 
 /// Configuration for local-first Layer-0 revocation watch stream from `hogman-registry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +229,9 @@ pub struct HostdConfig {
     /// Optional directory for ACME single-SAN certificate storage.
     #[serde(default)]
     pub acme_storage_dir: Option<PathBuf>,
+    /// Optional automatic ACME DNS-01 issuance and ARI renewal configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme: Option<AcmeHostdConfig>,
     /// Optional `hogman-registry` watch stream configuration.
     #[serde(default)]
     pub registry_watch: Option<RegistryWatchConfig>,
@@ -175,6 +295,7 @@ impl fmt::Debug for HostdConfig {
             .field("allowed_relay_urls", &self.allowed_relay_urls)
             .field("allow_relay_disabled", &self.allow_relay_disabled)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("acme", &self.acme)
             .field("sealed_sidecar", &self.sealed_sidecar)
             .field("upstream_policy", &self.upstream_policy)
             .field("shares_count", &self.shares.len())
@@ -312,6 +433,11 @@ impl HostdConfig {
         Ok(out)
     }
 
+    /// Loads the host's [`Ed25519SecretKey`] from `host_secret_key_file` or `host_secret_key_hex`.
+    pub fn load_host_secret_key(&self) -> Result<Ed25519SecretKey> {
+        Ok(Ed25519SecretKey::from_bytes(self.secret_key_bytes()?))
+    }
+
     /// Returns the configured TLS handshake timeout.
     pub fn tls_handshake_timeout(&self) -> Duration {
         Duration::from_millis(self.tls_handshake_timeout_ms.max(100))
@@ -357,6 +483,14 @@ impl HostdConfig {
         }
         if let Some(ref watch) = self.registry_watch {
             watch.validate(self.allow_insecure_http)?;
+        }
+        if let Some(ref acme) = self.acme {
+            if self.acme_storage_dir.is_none() {
+                return Err(HostdError::Config(
+                    "acme_storage_dir must be configured whenever acme is enabled".to_owned(),
+                ));
+            }
+            acme.validate(self.allow_insecure_http)?;
         }
 
         if self.max_streams_per_peer == 0 || self.max_requests_per_share == 0 {

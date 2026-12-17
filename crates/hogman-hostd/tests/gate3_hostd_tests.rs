@@ -857,6 +857,7 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -877,6 +878,7 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
                 scope: ShareScope::SubPen {
                     subpen_id: pen.ops_subpen_id,
                     subpen_slug: "ops".to_owned(),
+                    scope_salt: None,
                 },
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(sub_ws_addr),
@@ -1314,6 +1316,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         scope: ShareScope::SubPen {
             subpen_id: pen.ops_subpen_id,
             subpen_slug: "ops".to_owned(),
+            scope_salt: None,
         },
         target: UpstreamTarget::Game {
             protocol: GameProtocol::Udp,
@@ -1337,6 +1340,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1800,6 +1804,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             scope: ShareScope::SubPen {
                 subpen_id: pen.ops_subpen_id,
                 subpen_slug: "ops".to_owned(),
+                scope_salt: None,
             },
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
@@ -2254,6 +2259,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
             scope: ShareScope::SubPen {
                 subpen_id: pen.ops_subpen_id,
                 subpen_slug: "ops".to_owned(),
+                scope_salt: None,
             },
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
@@ -2480,6 +2486,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -3106,6 +3113,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -3535,6 +3543,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,

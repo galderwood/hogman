@@ -1,0 +1,246 @@
+//! Zero-cloud-kill-switch cryptographic Layer-0 [`RevocationVerifier`] and local
+//! revocation/freeze state transition helpers for [`super::DaemonRuntime`].
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+
+use tokio::sync::Mutex;
+use tracing::debug;
+use url::Url;
+
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
+use hogman_net::transport::{BoxFuture, PenId};
+
+use crate::ops::{self, SyncPenOutcome};
+use crate::state::{
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus,
+};
+
+use super::runtime::DaemonInner;
+
+/// Cryptographic Layer-0 [`RevocationVerifier`] wired into every pen's [`hogman_net::endpoint::PenEndpointConfig`].
+///
+/// When `hogman-relay` reports an authentication denial, this verifier triggers an
+/// authenticated [`ops::sync_pen_once`] and returns [`RevocationAction::ShutdownEndpoint`]
+/// **strictly** when verified Layer-0 [`AuthorityState`] confirms self-revocation
+/// (`revoked_pubkeys.contains(&device_pubkey)`) or `state.is_frozen()`. Bare unsigned
+/// HTTP 403 responses or transient errors ALWAYS return [`RevocationAction::KeepRunning`].
+pub struct Layer0RevocationVerifier {
+    state_dir: PathBuf,
+    group_id: GroupId,
+    allow_insecure_http: bool,
+    store_lock: Arc<Mutex<()>>,
+    daemon: Option<Weak<DaemonInner>>,
+}
+
+impl fmt::Debug for Layer0RevocationVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layer0RevocationVerifier")
+            .field("state_dir", &self.state_dir)
+            .field("group_id", &self.group_id)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .finish()
+    }
+}
+
+impl Layer0RevocationVerifier {
+    /// Creates a verifier bound to a running [`DaemonInner`].
+    pub(super) fn for_daemon(inner: &Arc<DaemonInner>, group_id: GroupId) -> Self {
+        Self {
+            state_dir: inner.config.state_dir.clone(),
+            group_id,
+            allow_insecure_http: inner.config.allow_insecure_http,
+            store_lock: Arc::clone(&inner.store_lock),
+            daemon: Some(Arc::downgrade(inner)),
+        }
+    }
+
+    /// Creates a standalone verifier operating directly on `state_dir` (for tests or custom callers).
+    pub fn standalone(state_dir: PathBuf, group_id: GroupId, allow_insecure_http: bool) -> Self {
+        Self {
+            state_dir,
+            group_id,
+            allow_insecure_http,
+            store_lock: Arc::new(Mutex::new(())),
+            daemon: None,
+        }
+    }
+
+    async fn check_layer0_revocation(&self) -> RevocationAction {
+        let confirmed = {
+            let _guard = self.store_lock.lock().await;
+            let Ok(mut store) = ClientStore::open(self.state_dir.clone()) else {
+                return RevocationAction::KeepRunning;
+            };
+            let Ok(keychain) = LocalFileKeychain::open(self.state_dir.join("keys")) else {
+                return RevocationAction::KeepRunning;
+            };
+            let device_pubkey = match store.get_pen(&self.group_id) {
+                Some(rec) => rec.device_pubkey,
+                None => return RevocationAction::KeepRunning,
+            };
+
+            let sync_outcome = ops::sync_pen_once(
+                &mut store,
+                &keychain,
+                &self.group_id.to_hex(),
+                None,
+                false,
+                self.allow_insecure_http,
+            )
+            .await;
+
+            match sync_outcome {
+                Ok(outcome)
+                    if (outcome.revoked || outcome.frozen)
+                        && outcome.layer0_revocation_confirmed =>
+                {
+                    confirm_revoked_or_frozen_in_store(&mut store, &self.group_id, &device_pubkey)
+                }
+                Ok(_) => false,
+                Err(err) => {
+                    debug!(
+                        %err,
+                        group_id = %self.group_id.to_hex(),
+                        "Layer0RevocationVerifier sync failed; keeping endpoint running (zero cloud kill-switch)"
+                    );
+                    false
+                }
+            }
+        };
+
+        if confirmed {
+            if let Some(weak) = &self.daemon
+                && let Some(inner) = weak.upgrade()
+            {
+                // Do not call endpoint_mgr.deactivate_pen synchronously here because
+                // ManagedPenEndpoint's revocation monitor closes the endpoint itself
+                // immediately upon receiving RevocationAction::ShutdownEndpoint.
+                inner.teardown_pen(&self.group_id, false, false).await;
+                inner.publish_snapshots().await;
+            }
+            RevocationAction::ShutdownEndpoint
+        } else {
+            RevocationAction::KeepRunning
+        }
+    }
+}
+
+impl RevocationVerifier for Layer0RevocationVerifier {
+    fn verify_revocation(
+        &self,
+        pen_id: PenId,
+        relay_url: Url,
+        reason: String,
+    ) -> BoxFuture<'_, RevocationAction> {
+        Box::pin(async move {
+            if pen_id != *self.group_id.as_bytes() {
+                return RevocationAction::KeepRunning;
+            }
+            debug!(
+                group_id = %self.group_id.to_hex(),
+                relay = %relay_url,
+                reason = %reason,
+                "relay reported auth denial; verifying against Layer-0 authority log"
+            );
+            self.check_layer0_revocation().await
+        })
+    }
+}
+
+/// Verifies strictly against the persisted verified Layer-0 authority log that
+/// `device_pubkey` is revoked or the pen is frozen by equivocation.
+pub(super) fn confirm_revoked_or_frozen_in_store(
+    store: &mut ClientStore,
+    group_id: &GroupId,
+    device_pubkey: &Ed25519PublicKey,
+) -> bool {
+    match store.load_pen_authority_log(group_id) {
+        Ok(Some(state)) => state.revoked_pubkeys().contains(device_pubkey) || state.is_frozen(),
+        _ => false,
+    }
+}
+
+/// Evaluates a verified local [`AuthorityState`] transition for `rec`, wiping `GMK`
+/// and entering `Quarantined` / `Frozen` if confirmed.
+pub(super) fn evaluate_local_state_transition(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    rec: &PenClientRecord,
+    state: &AuthorityState,
+) -> anyhow::Result<SyncPenOutcome> {
+    if state.revoked_pubkeys().contains(&rec.device_pubkey) {
+        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+        store.quarantine_pen(
+            &rec.group_id,
+            "RevokeDevice(self) confirmed in verified Layer-0 authority log",
+            Some(state.head_seq()),
+        )?;
+        return Ok(SyncPenOutcome {
+            group_id: rec.group_id,
+            pen_slug: rec.pen_slug.clone(),
+            head_seq: state.head_seq(),
+            owner_epoch: state.owner_epoch(),
+            gmk_epoch: state.gmk_epoch(),
+            directory_seq: 0,
+            device_pubkey: rec.device_pubkey,
+            wrapped_gmk_bytes: 0,
+            gmk_unwrap_ok: false,
+            revoked: true,
+            frozen: false,
+            layer0_revocation_confirmed: true,
+            registry_access_denied: false,
+            allowed_relay_urls: Vec::new(),
+            directory: None,
+        });
+    }
+    if state.is_frozen() {
+        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+        let mut frozen_rec = store
+            .get_pen(&rec.group_id)
+            .cloned()
+            .unwrap_or_else(|| rec.clone());
+        frozen_rec.zeroize_gmk_and_caches();
+        frozen_rec.status = PenLifecycleStatus::Frozen {
+            equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+        };
+        store.upsert_pen(frozen_rec)?;
+        return Ok(SyncPenOutcome {
+            group_id: rec.group_id,
+            pen_slug: rec.pen_slug.clone(),
+            head_seq: state.head_seq(),
+            owner_epoch: state.owner_epoch(),
+            gmk_epoch: state.gmk_epoch(),
+            directory_seq: 0,
+            device_pubkey: rec.device_pubkey,
+            wrapped_gmk_bytes: 0,
+            gmk_unwrap_ok: false,
+            revoked: false,
+            frozen: true,
+            layer0_revocation_confirmed: true,
+            registry_access_denied: false,
+            allowed_relay_urls: Vec::new(),
+            directory: None,
+        });
+    }
+    Ok(SyncPenOutcome {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug.clone(),
+        head_seq: state.head_seq(),
+        owner_epoch: state.owner_epoch(),
+        gmk_epoch: state.gmk_epoch(),
+        directory_seq: rec.directory_seq,
+        device_pubkey: rec.device_pubkey,
+        wrapped_gmk_bytes: 0,
+        gmk_unwrap_ok: ops::load_pen_gmk(keychain, rec.group_id)?.is_some(),
+        revoked: false,
+        frozen: false,
+        layer0_revocation_confirmed: false,
+        registry_access_denied: false,
+        allowed_relay_urls: rec.allowed_relay_urls.iter().map(Url::to_string).collect(),
+        directory: rec.directory.clone(),
+    })
+}

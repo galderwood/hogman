@@ -257,11 +257,13 @@ impl ClientStore {
                 rec.gmk_epoch = state.gmk_epoch();
                 rec.head_seq = observed_seq;
                 rec.head_hash = observed_hash;
+                rec.directory_seq = 0;
                 dirty = true;
             } else if observed_epoch == rec.min_owner_epoch {
                 if observed_epoch > rec.owner_epoch {
                     rec.owner_epoch = observed_epoch;
                     rec.pk_owner = state.pk_owner();
+                    rec.directory_seq = 0;
                     dirty = true;
                 }
                 if observed_seq > rec.head_seq
@@ -269,6 +271,9 @@ impl ClientStore {
                         && observed_seq > 0
                         && rec.head_hash == EntryHash::ZERO)
                 {
+                    if state.gmk_epoch() != rec.gmk_epoch {
+                        rec.directory_seq = 0;
+                    }
                     rec.head_seq = observed_seq;
                     rec.head_hash = observed_hash;
                     rec.recovery_epoch = state.recovery_epoch();
@@ -443,7 +448,8 @@ impl ClientStore {
         Ok(Some(state))
     }
 
-    fn authority_log_path(&self, group_id: &GroupId) -> PathBuf {
+    /// Returns the filesystem path where this pen's persisted Layer-0 authority log JSON lives.
+    pub fn authority_log_path(&self, group_id: &GroupId) -> PathBuf {
         self.root_dir
             .join("logs")
             .join(format!("{}.json", group_id.to_hex()))

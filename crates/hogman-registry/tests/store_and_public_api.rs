@@ -13,15 +13,16 @@ use hogman_dag::{
     DnsScopeCommit, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
     InviteSubmission, IssueCertGrantOp, LogOp, RevocationAck, RevocationAckBody, RevokeDeviceOp,
-    RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedLogEntry, SubPenAddMemberOp, SubPenId,
-    UnsignedLogEntry, WrapAlg, WrapBlobKey, WrappedGmk, compute_key_commit, encrypt_directory,
-    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_device_pop, unwrap_gmk, wrap_gmk,
+    RotateOwnerOp, RotateRecoveryKeyOp, ShareDefinition, SigAlg, SignedDirectorySnapshot,
+    SignedLogEntry, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, WrapBlobKey,
+    WrappedGmk, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
+    sign_acme_recovery_rotate, sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, CommitResponse, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY,
-    HEADER_SIGNATURE, HEADER_SUBMIT_TOKEN, HEADER_TIMESTAMP, PublicApiConfig, PublicApiState,
-    RegisterInviteRequest, build_public_router, sign_request_auth,
+    HEADER_SIGNATURE, HEADER_SUBMIT_TOKEN, HEADER_TIMESTAMP, MAX_DIRECTORY_BODY_BYTES,
+    PublicApiConfig, PublicApiState, RegisterInviteRequest, build_public_router, sign_request_auth,
 };
 use hogman_registry::relay_sync::RelaySyncService;
 use hogman_registry::store::{
@@ -2446,4 +2447,525 @@ async fn since_seq_overflow_and_forged_revocation_ack_rejected() {
     assert_eq!(store.list_revocation_acks(fx.group_id).unwrap().len(), 1);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn directory_snapshot_put_get_auth_monotonic_seq_limit_invalidation_and_sse() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
+    let client = LoopbackClient::new(addr);
+
+    let mut fx = PenFixture::new();
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    // Add a second active member dev2 (non-owner) so we can verify member GET, owner-only PUT, and revocation.
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store.append_entry(fx.group_id, e2.clone(), None, &[], now + 1).unwrap();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let dir_path = format!("/v2/pens/{}/directory", fx.group_id.to_hex());
+
+    // Initially GET /directory returns 404 Not Found.
+    let (st_empty, _) = client
+        .request_authed(&dev2.sk, Method::GET, &dir_path, None, vec![], now + 2)
+        .await;
+    assert_eq!(st_empty, StatusCode::NOT_FOUND);
+
+    // Subscribe dev1 to live SSE watch stream before publishing directory.
+    let watch_path = format!("/v2/pens/{}/watch?since_seq=2", fx.group_id.to_hex());
+    let mut sse_resp = {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let auth = sign_request_auth(
+            &fx.dev1.sk,
+            &addr.to_string(),
+            "GET",
+            &watch_path,
+            &[],
+            now + 2,
+            "00112233445566778899aabbccddeef1",
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&watch_path)
+            .header(header::HOST, addr.to_string())
+            .header(HEADER_PUBKEY, auth.pubkey_hex)
+            .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
+            .header(HEADER_NONCE, auth.nonce_hex)
+            .header(HEADER_SIGNATURE, auth.signature_hex)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        sender.send_request(req).await.unwrap()
+    };
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Build dir_seq = 1 signed by owner.
+    let mut snap1 = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        ..Default::default()
+    };
+    snap1.shares.insert(
+        "photos--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "photos".to_owned(),
+            display_name: "Photos".to_owned(),
+            subpen_id: None,
+            host_pubkey: fx.dev1.pk(),
+            grant_id: None,
+        },
+    );
+    let signed1 =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 1, 1, &fx.gmk, &snap1).unwrap();
+    let cbor1 = signed1.to_canonical_cbor().unwrap();
+
+    // Non-owner active member attempting PUT /directory MUST be rejected 403 Forbidden.
+    let (st_member_put, _) = client
+        .request_authed(
+            &dev2.sk,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            cbor1.clone(),
+            now + 3,
+        )
+        .await;
+    assert_eq!(st_member_put, StatusCode::FORBIDDEN);
+
+    // Oversized body (> 256 KiB) MUST be rejected (413 Payload Too Large).
+    let oversized = vec![0xAAu8; MAX_DIRECTORY_BODY_BYTES + 1];
+    let (st_oversized, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            oversized,
+            now + 4,
+        )
+        .await;
+    assert_eq!(st_oversized, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Owner PUT dir_seq = 1 succeeds 200 OK and emits SSE `event: directory_updated`.
+    let (st_put1, body_put1) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            cbor1.clone(),
+            now + 5,
+        )
+        .await;
+    assert_eq!(st_put1, StatusCode::OK);
+    let put1_json: serde_json::Value = serde_json::from_slice(&body_put1).unwrap();
+    assert_eq!(put1_json["ok"], true);
+    assert_eq!(put1_json["owner_epoch"], 1);
+    assert_eq!(put1_json["gmk_epoch"], 1);
+    assert_eq!(put1_json["dir_seq"], 1);
+
+    let sse_frame = tokio::time::timeout(Duration::from_secs(2), sse_resp.body_mut().frame())
+        .await
+        .expect("SSE directory_updated event must arrive promptly")
+        .unwrap()
+        .unwrap();
+    let sse_text = String::from_utf8(sse_frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(
+        sse_text.contains("event: directory_updated"),
+        "expected event: directory_updated, got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains(&format!("\"group_id\":\"{}\"", fx.group_id.to_hex()))
+            && sse_text.contains("\"owner_epoch\":1")
+            && sse_text.contains("\"gmk_epoch\":1")
+            && sse_text.contains("\"dir_seq\":1"),
+        "unexpected directory_updated payload: {sse_text}"
+    );
+
+    // Active member GET /directory returns exact canonical CBOR bytes.
+    let (st_get1, got1) = client
+        .request_authed(&dev2.sk, Method::GET, &dir_path, None, vec![], now + 6)
+        .await;
+    assert_eq!(st_get1, StatusCode::OK);
+    assert_eq!(got1, cbor1);
+    let verified1 = SignedDirectorySnapshot::from_canonical_cbor(&got1)
+        .unwrap()
+        .verify_and_decrypt(&fx.group_id, &fx.sk_owner.public_key(), 1, 1, &fx.gmk)
+        .unwrap();
+    assert_eq!(verified1, snap1);
+
+    // Replay of dir_seq = 1 MUST be rejected with 409 Conflict.
+    let (st_replay, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            cbor1.clone(),
+            now + 7,
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::CONFLICT);
+
+    // Advancing to dir_seq = 2 succeeds 200 OK; rolling back to dir_seq = 1 fails 409 Conflict.
+    let signed2 =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 1, 2, &fx.gmk, &snap1).unwrap();
+    let cbor2 = signed2.to_canonical_cbor().unwrap();
+    let (st_put2, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            cbor2,
+            now + 8,
+        )
+        .await;
+    assert_eq!(st_put2, StatusCode::OK);
+
+    let (st_rollback, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            cbor1,
+            now + 9,
+        )
+        .await;
+    assert_eq!(st_rollback, StatusCode::CONFLICT);
+
+    // GMK-rotating RevokeDevice(dev2) atomically invalidates old directory_snapshots row:
+    // - revoked dev2 GET /directory -> 403 Forbidden
+    // - active dev1 GET /directory -> 404 Not Found (old gmk_epoch=1 snapshot deleted!)
+    let gmk2 = Gmk::generate().unwrap();
+    let e3 = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: 3,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: dev2.pk(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &fx.recovery.ek_recovery,
+                &fx.group_id,
+                1,
+                2,
+                &fx.recovery.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &fx.group_id,
+                1,
+                2,
+                3,
+                &fx.sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    let dev1_wrap2 = wrap_gmk(
+        &gmk2,
+        &fx.dev1.kem.public_key().unwrap(),
+        &fx.group_id,
+        1,
+        2,
+        &fx.dev1.pk(),
+    )
+    .unwrap();
+    let wrap_up = WrapUpload {
+        owner_epoch: 1,
+        gmk_epoch: 2,
+        device_pubkey_hex: fx.dev1.pk().to_hex(),
+        wrapped_gmk_cbor_hex: hex::encode(dev1_wrap2.to_canonical_cbor().unwrap()),
+    };
+    store
+        .append_entry(fx.group_id, e3.clone(), None, &[wrap_up], now + 10)
+        .unwrap();
+    fx.state.apply_entry(e3, None).unwrap();
+
+    let (st_revoked_get, _) = client
+        .request_authed(&dev2.sk, Method::GET, &dir_path, None, vec![], now + 11)
+        .await;
+    assert_eq!(st_revoked_get, StatusCode::FORBIDDEN);
+
+    let (st_after_rotate, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &dir_path, None, vec![], now + 12)
+        .await;
+    assert_eq!(
+        st_after_rotate,
+        StatusCode::NOT_FOUND,
+        "GMK-rotating RevokeDevice MUST invalidate previous epoch directory snapshot"
+    );
+
+    // Owner can now publish dir_seq = 1 under new gmk_epoch = 2!
+    let signed_ep2 =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 2, 1, &gmk2, &snap1).unwrap();
+    let (st_ep2, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::PUT,
+            &dir_path,
+            Some("application/cbor"),
+            signed_ep2.to_canonical_cbor().unwrap(),
+            now + 13,
+        )
+        .await;
+    assert_eq!(st_ep2, StatusCode::OK);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn directory_update_burst_coalesces_without_sse_resync_or_disconnect_and_delivers_revocations()
+{
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
+    let client = LoopbackClient::new(addr);
+
+    let mut fx = PenFixture::new();
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    // Add dev2 so we can emit a Layer-0 RevokeDevice(dev2) after the >300 PUT /directory burst.
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store
+        .append_entry(fx.group_id, e2.clone(), None, &[], now + 1)
+        .unwrap();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    // Connect SSE watcher for dev1 and deliberately do NOT drain frames during the burst!
+    let watch_path = format!("/v2/pens/{}/watch?since_seq=2", fx.group_id.to_hex());
+    let mut sse_resp = {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let auth = sign_request_auth(
+            &fx.dev1.sk,
+            &addr.to_string(),
+            "GET",
+            &watch_path,
+            &[],
+            now + 2,
+            "11223344556677889900aabbccddeef2",
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&watch_path)
+            .header(header::HOST, addr.to_string())
+            .header(HEADER_PUBKEY, auth.pubkey_hex)
+            .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
+            .header(HEADER_NONCE, auth.nonce_hex)
+            .header(HEADER_SIGNATURE, auth.signature_hex)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        sender.send_request(req).await.unwrap()
+    };
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Fire 320 rapid PUT /directory updates (> 256 broadcast capacity) while SSE reader is idle!
+    let dir_path = format!("/v2/pens/{}/directory", fx.group_id.to_hex());
+    let snap = DirectorySnapshot {
+        pen_name: "Burst Pen".to_owned(),
+        pen_slug: "burstpen".to_owned(),
+        ..Default::default()
+    };
+    const BURST_UPDATES: u64 = 320;
+    for dir_seq in 1..=BURST_UPDATES {
+        let signed =
+            SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 1, dir_seq, &fx.gmk, &snap)
+                .unwrap();
+        let (st, _) = client
+            .request_authed(
+                &fx.sk_owner,
+                Method::PUT,
+                &dir_path,
+                Some("application/cbor"),
+                signed.to_canonical_cbor().unwrap(),
+                now + 3,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "PUT /directory seq {dir_seq} must succeed");
+    }
+
+    // Now commit a Layer-0 RevokeDevice(dev2) at seq = 3 — the SSE stream MUST still be alive,
+    // MUST NOT have emitted `event: resync`, and MUST deliver `event: log_entry` cleanly!
+    let gmk2 = Gmk::generate().unwrap();
+    let e3 = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: 3,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: dev2.pk(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &fx.recovery.ek_recovery,
+                &fx.group_id,
+                1,
+                2,
+                &fx.recovery.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &fx.group_id,
+                1,
+                2,
+                3,
+                &fx.sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    let dev1_wrap2 = wrap_gmk(
+        &gmk2,
+        &fx.dev1.kem.public_key().unwrap(),
+        &fx.group_id,
+        1,
+        2,
+        &fx.dev1.pk(),
+    )
+    .unwrap();
+    let wrap_up = WrapUpload {
+        owner_epoch: 1,
+        gmk_epoch: 2,
+        device_pubkey_hex: fx.dev1.pk().to_hex(),
+        wrapped_gmk_cbor_hex: hex::encode(dev1_wrap2.to_canonical_cbor().unwrap()),
+    };
+    store
+        .append_entry(fx.group_id, e3.clone(), None, &[wrap_up], now + 4)
+        .unwrap();
+    fx.state.apply_entry(e3, None).unwrap();
+
+    // Drain SSE frames until we have seen the seq = 3 revocation `event: log_entry`.
+    let mut saw_log_entry_seq3 = false;
+    let mut saw_dir_update = false;
+    let mut last_dir_seq = 0u64;
+    let mut buffer = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    while !saw_log_entry_seq3 || !saw_dir_update {
+        let frame_opt = tokio::time::timeout_at(deadline, sse_resp.body_mut().frame())
+            .await
+            .expect("timed out waiting for SSE events after directory burst");
+        let frame = frame_opt
+            .expect("SSE stream MUST NOT disconnect during or after >300 PUT /directory burst")
+            .unwrap();
+        let chunk = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        buffer.push_str(&chunk);
+
+        while let Some(idx) = buffer.find("\n\n") {
+            let raw_event = buffer[..idx].to_owned();
+            buffer.drain(..idx + 2);
+
+            assert!(
+                !raw_event.contains("event: resync"),
+                "directory burst MUST NOT trigger event: resync on SSE stream: {raw_event}"
+            );
+            if raw_event.contains("event: log_entry") && raw_event.contains("\"seq\":3") {
+                saw_log_entry_seq3 = true;
+            }
+            if raw_event.contains("event: directory_updated") {
+                saw_dir_update = true;
+                let data_line = raw_event
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data:"))
+                    .unwrap()
+                    .trim();
+                let val: serde_json::Value = serde_json::from_str(data_line).unwrap();
+                let seq = val["dir_seq"].as_u64().unwrap();
+                assert!(
+                    seq >= last_dir_seq && seq <= BURST_UPDATES,
+                    "directory_updated dir_seq must be monotonic and <= {BURST_UPDATES}, got {seq} after {last_dir_seq}"
+                );
+                last_dir_seq = seq;
+            }
+        }
+    }
+
+    assert!(saw_log_entry_seq3, "must deliver seq=3 revocation log_entry");
+    assert!(saw_dir_update, "must deliver coalesced directory_updated event");
+    server.abort();
+}
+
+#[test]
+fn get_directory_snapshot_returns_none_when_pen_is_frozen() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = RegistryStore::open_in_memory(cfg).unwrap();
+    let now = 1_700_000_000_i64;
+
+    let mut fx = PenFixture::new();
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    // Add one entry at seq = 2 and publish a valid directory snapshot.
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store
+        .append_entry(fx.group_id, e2.clone(), None, &[], now + 1)
+        .unwrap();
+    let prev_hash_for_equiv = fx.state.head_hash();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let snap = DirectorySnapshot {
+        pen_name: "Frozen Check".to_owned(),
+        pen_slug: "frozencheck".to_owned(),
+        ..Default::default()
+    };
+    let signed =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 1, 1, &fx.gmk, &snap).unwrap();
+    store
+        .put_directory_snapshot_at(&fx.group_id, &signed.to_canonical_cbor().unwrap(), now + 2)
+        .unwrap();
+    assert!(
+        store.get_directory_snapshot(&fx.group_id).unwrap().is_some(),
+        "active unfrozen pen must return stored directory snapshot"
+    );
+
+    // Freeze the pen via active-epoch owner equivocation at seq = 2.
+    let dev_conflict = TestDevice::generate(false);
+    let e2_conflict = fx.sign_add_device(&dev_conflict, 2, prev_hash_for_equiv);
+    let (outcome, _, _) = store.observe_equivocation(fx.group_id, e2_conflict).unwrap();
+    assert!(matches!(outcome, hogman_dag::EquivocationOutcome::Frozen { .. }));
+
+    assert!(
+        store.get_directory_snapshot(&fx.group_id).unwrap().is_none(),
+        "frozen pen MUST return Ok(None) from get_directory_snapshot"
+    );
 }

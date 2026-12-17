@@ -1,13 +1,16 @@
 //! Long-running client runtime and diagnostics command handlers:
 //! `daemon`, `admin`, `native-host`, `game`, and `doctor`.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -16,20 +19,23 @@ use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::admin_ui::{
-    AdminDashboardSnapshot, AdminPenView, AdminUiConfig, AdminUiServer, DEFAULT_PAIRING_TTL,
-    DenyAllOwnerConfirmGate,
+    AdminUiConfig, AdminUiServer, DEFAULT_PAIRING_TTL, TerminalOwnerConfirmGate,
+};
+use crate::daemon::{
+    DaemonConfig, DaemonRuntime, LiveAdminActionExecutor, build_admin_dashboard_snapshot,
 };
 use crate::doctor::{DoctorConfig, run_doctor};
 use crate::game_client::{DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameTunnelConfig};
 use crate::native_host::{
-    NativeHostSnapshot, NativePenEntry, chrome_native_manifest_json, firefox_native_manifest_json,
-    run_native_host_loop,
+    DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
+    firefox_native_manifest_json, run_native_host_loop,
 };
-use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
-};
+use crate::state::{ClientStore, LocalFileKeychain, validate_control_plane_url};
 
 use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
+
+/// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
+const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::Result<()> {
     match action {
@@ -99,7 +105,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 println!("Direct-Only Game UDP listening on {udp}");
             }
             println!("Press Ctrl-C to stop.");
-            let _ = tokio::signal::ctrl_c().await;
+            wait_for_shutdown_signal().await;
             tunnel.shutdown().await;
             endpoint.shutdown().await;
             Ok(())
@@ -107,26 +113,53 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
     }
 }
 
+/// Formats the Admin UI pairing code notice, suppressing the pairing code whenever stdout is
+/// not an interactive terminal so pairing secrets never land in launchd/systemd service logs.
+pub(crate) fn render_pairing_code_notice(
+    code: &str,
+    ttl_secs: Option<u64>,
+    stdout_is_tty: bool,
+) -> String {
+    if !stdout_is_tty {
+        return "Pairing code suppressed on non-TTY stdout".to_owned();
+    }
+    match ttl_secs {
+        Some(ttl) => format!("Single-use pairing code (TTL {ttl}s): {code}"),
+        None => format!("Pairing code:   {code}"),
+    }
+}
+
 pub(super) async fn run_admin(ctx: &CliContext, pairing_ttl_secs: u64) -> anyhow::Result<()> {
-    let store = ClientStore::open(ctx.state_dir.clone())?;
-    let snapshot = build_dashboard_snapshot(&store);
-    let server = AdminUiServer::start(AdminUiConfig {
-        pairing_ttl: Duration::from_secs(pairing_ttl_secs.max(10)),
-        owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
-        initial_snapshot: snapshot,
-        ..AdminUiConfig::default()
-    })
-    .await?;
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let snapshot = build_admin_dashboard_snapshot(&mut store, &HashMap::new());
+    let executor = Arc::new(LiveAdminActionExecutor::standalone(
+        ctx.state_dir.clone(),
+        ctx.allow_insecure_http,
+    ));
+    let server = Arc::new(
+        AdminUiServer::start(AdminUiConfig {
+            pairing_ttl: Duration::from_secs(pairing_ttl_secs.max(10)),
+            owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
+            initial_snapshot: snapshot,
+            action_executor: Some(Arc::clone(&executor) as _),
+            ..AdminUiConfig::default()
+        })
+        .await?,
+    );
+    executor.attach_admin_ui(Arc::clone(&server));
 
     println!("Hogman V2 Local Admin UI: {}", server.url());
     println!(
-        "Single-use pairing code (TTL {}s): {}",
-        pairing_ttl_secs,
-        server.initial_pairing_code()
+        "{}",
+        render_pairing_code_notice(
+            server.initial_pairing_code(),
+            Some(pairing_ttl_secs),
+            std::io::stdout().is_terminal(),
+        )
     );
     println!("Press Ctrl-C to stop.");
-    let _ = tokio::signal::ctrl_c().await;
-    server.shutdown().await;
+    wait_for_shutdown_signal().await;
+    server.shutdown_ref().await;
     Ok(())
 }
 
@@ -158,6 +191,43 @@ pub(super) async fn run_doctor_cmd(
     Ok(())
 }
 
+/// Spawns a polling watcher that periodically fetches [`NativeHostSnapshot`] from `source`
+/// and forwards changed snapshots over a [`watch::Receiver`] until `cancel` fires.
+pub(crate) async fn spawn_native_snapshot_watcher(
+    source: Arc<dyn DaemonSnapshotSource>,
+    poll_interval: Duration,
+    cancel: CancellationToken,
+) -> (watch::Receiver<NativeHostSnapshot>, JoinHandle<()>) {
+    let initial = source
+        .fetch_snapshot()
+        .await
+        .unwrap_or_else(|_| NativeHostSnapshot::v2(Vec::new()));
+    let (tx, rx) = watch::channel(initial);
+    let interval_dur = poll_interval.max(Duration::from_millis(50));
+
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    if let Ok(next_snap) = source.fetch_snapshot().await
+                        && next_snap != *tx.borrow()
+                    {
+                        let _ = tx.send(next_snap);
+                    }
+                }
+            }
+        }
+    });
+
+    (rx, handle)
+}
+
 pub(super) async fn run_native_host(
     _ctx: &CliContext,
     default_sock: PathBuf,
@@ -180,24 +250,35 @@ pub(super) async fn run_native_host(
     let cancel = CancellationToken::new();
 
     #[cfg(unix)]
-    let source: Arc<dyn crate::native_host::DaemonSnapshotSource> = Arc::new(
+    let source: Arc<dyn DaemonSnapshotSource> = Arc::new(
         crate::native_host::UnixSocketSnapshotSource::new(sock_path),
     );
     #[cfg(windows)]
-    let source: Arc<dyn crate::native_host::DaemonSnapshotSource> = Arc::new(
+    let source: Arc<dyn DaemonSnapshotSource> = Arc::new(
         crate::native_host::NamedPipeSnapshotSource::new(
             sock_path.to_string_lossy().into_owned(),
         ),
     );
 
-    run_native_host_loop(
+    let (watch_rx, watcher_task) = spawn_native_snapshot_watcher(
+        Arc::clone(&source),
+        NATIVE_HOST_WATCH_POLL_INTERVAL,
+        cancel.clone(),
+    )
+    .await;
+
+    let res = run_native_host_loop(
         tokio::io::stdin(),
         tokio::io::stdout(),
         source,
-        None,
-        cancel,
+        Some(watch_rx),
+        cancel.clone(),
     )
-    .await?;
+    .await;
+
+    cancel.cancel();
+    let _ = watcher_task.await;
+    res?;
     Ok(())
 }
 
@@ -207,80 +288,82 @@ pub(super) async fn run_daemon(
     socket: Option<PathBuf>,
     admin: bool,
 ) -> anyhow::Result<()> {
-    let store = ClientStore::open(ctx.state_dir.clone())?;
     let sock_path = socket.unwrap_or(default_sock);
-    let entries: Vec<NativePenEntry> = store
-        .list_pens()
-        .into_iter()
-        .filter_map(|p| NativePenEntry::new(p.pen_slug.clone(), p.pen_apex.clone(), 0, false).ok())
-        .collect();
-    let initial_snap = NativeHostSnapshot::v2(entries);
+    let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
+    cfg.socket_path = Some(sock_path.clone());
+    cfg.allow_insecure_http = ctx.allow_insecure_http;
 
-    #[cfg(unix)]
-    let daemon_ipc =
-        crate::native_host::UnixDaemonSnapshotServer::bind(sock_path.clone(), initial_snap)?;
-    #[cfg(not(unix))]
-    let _ = (&sock_path, &initial_snap);
+    let daemon = Arc::new(DaemonRuntime::start(cfg).await?);
 
-    let admin_server = if admin {
-        let srv = AdminUiServer::start(AdminUiConfig {
-            pairing_ttl: DEFAULT_PAIRING_TTL,
-            owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
-            initial_snapshot: build_dashboard_snapshot(&store),
-            ..AdminUiConfig::default()
-        })
-        .await?;
-        println!("Local Admin UI: {}", srv.url());
-        println!("Pairing code:   {}", srv.initial_pairing_code());
-        Some(srv)
-    } else {
-        None
-    };
+    let initial_admin_snap = daemon.current_admin_snapshot().await;
+    for pen in &initial_admin_snap.pens {
+        match pen.proxy_port {
+            Some(port) => println!(
+                "Pen '{}' ({}.{}) proxy listening on 127.0.0.1:{port}",
+                pen.pen_slug, pen.pen_slug, pen.pen_apex
+            ),
+            None => println!(
+                "Pen '{}' ({}.{}) status: {} (proxy not running)",
+                pen.pen_slug, pen.pen_slug, pen.pen_apex, pen.status
+            ),
+        }
+    }
+
+    if admin {
+        let executor = Arc::new(LiveAdminActionExecutor::for_daemon(
+            ctx.state_dir.clone(),
+            ctx.allow_insecure_http,
+            Arc::clone(&daemon),
+        ));
+        let admin_srv = Arc::new(
+            AdminUiServer::start(AdminUiConfig {
+                pairing_ttl: DEFAULT_PAIRING_TTL,
+                owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
+                initial_snapshot: initial_admin_snap,
+                action_executor: Some(executor),
+                ..AdminUiConfig::default()
+            })
+            .await?,
+        );
+        println!("Local Admin UI: {}", admin_srv.url());
+        println!(
+            "{}",
+            render_pairing_code_notice(
+                admin_srv.initial_pairing_code(),
+                None,
+                std::io::stdout().is_terminal(),
+            )
+        );
+        daemon.attach_admin_ui(admin_srv).await;
+    }
 
     println!(
         "Hogman V2 daemon running (socket: {}). Press Ctrl-C to stop.",
         sock_path.display()
     );
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
 
-    if let Some(srv) = admin_server {
-        srv.shutdown().await;
-    }
-    #[cfg(unix)]
-    daemon_ipc.shutdown().await;
-
-    let _ = (IpAddr::V4(Ipv4Addr::LOCALHOST), watch::channel::<()>(()));
+    daemon.shutdown_shared().await;
     Ok(())
 }
 
-fn build_dashboard_snapshot(store: &ClientStore) -> AdminDashboardSnapshot {
-    let pens = store
-        .list_pens()
-        .into_iter()
-        .map(|p| AdminPenView {
-            pen_slug: p.pen_slug.clone(),
-            pen_apex: p.pen_apex.clone(),
-            pen_name: p
-                .directory
-                .as_ref()
-                .map(|d| d.pen_name.clone())
-                .unwrap_or_else(|| p.pen_slug.clone()),
-            status: match &p.status {
-                PenLifecycleStatus::Active => "active".to_string(),
-                PenLifecycleStatus::Frozen { equiv_seq } => format!("frozen(seq={equiv_seq})"),
-                PenLifecycleStatus::Quarantined { reason, .. } => format!("quarantined({reason})"),
-            },
-            owner_epoch: p.owner_epoch,
-            gmk_epoch: p.gmk_epoch,
-            head_seq: p.head_seq,
-            proxy_port: None,
-            members: Vec::new(),
-            subpens: Vec::new(),
-            shares: Vec::new(),
-        })
-        .collect();
-    AdminDashboardSnapshot {
-        pens,
-        applied_mutations: Vec::new(),
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

@@ -42,9 +42,9 @@ pub enum Commands {
         #[arg(long)]
         pen: String,
 
-        /// Human-readable pen display name (stored only inside GMK-encrypted directory).
+        /// Human-readable pen display name (defaults to `--pen` slug; stored only inside GMK-encrypted directory).
         #[arg(long)]
-        name: String,
+        name: Option<String>,
 
         /// Dedicated pen apex domain (default: `p.hogpen.network`).
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
@@ -150,6 +150,14 @@ pub enum Commands {
         /// Authorize the approved device as a `hostd` server (`is_host = true`).
         #[arg(long, alias = "host")]
         is_host: bool,
+
+        /// Optional member handle recorded in the GMK-encrypted directory snapshot.
+        #[arg(long)]
+        handle: Option<String>,
+
+        /// Optional device display name recorded in the GMK-encrypted directory snapshot.
+        #[arg(long)]
+        device_name: Option<String>,
     },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
@@ -220,10 +228,16 @@ pub enum Commands {
         action: SubpenCommand,
     },
 
-    /// Inspect share URLs and generate static 1-line PAC scripts.
+    /// Inspect share URLs, manage directory shares, and generate static 1-line PAC scripts.
     Share {
         #[command(subcommand)]
         action: ShareCommand,
+    },
+
+    /// Generate and manage `hogman-hostd` host daemon configuration files.
+    Hostd {
+        #[command(subcommand)]
+        action: HostdCommand,
     },
 
     /// Connect to a Direct-Only `ALPN_GAME` port share (0 game bytes relayed).
@@ -355,6 +369,88 @@ pub enum ShareCommand {
         /// Do not emit fail-closed apex fallback line.
         #[arg(long)]
         no_fail_closed: bool,
+    },
+
+    /// Add or update a share entry in the pen's GMK-encrypted directory snapshot.
+    Add {
+        /// Pen slug.
+        #[arg(long)]
+        pen: String,
+        /// Share slug (`1..=20` lowercase RFC 1123 chars, no `--`).
+        #[arg(long)]
+        share: String,
+        /// Active host device Ed25519 public key (64 hex chars).
+        #[arg(long)]
+        host_pubkey: String,
+        /// Optional human-readable display name (defaults to `--share`).
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Optional Sub-Pen slug for Sub-Pen-scoped shares.
+        #[arg(long)]
+        subpen: Option<String>,
+        /// Optional associated Layer-0 ACME `CertGrant` ID (32 hex chars).
+        #[arg(long)]
+        grant_id: Option<String>,
+        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Remove a share entry from the pen's GMK-encrypted directory snapshot.
+    Remove {
+        /// Pen slug.
+        #[arg(long)]
+        pen: String,
+        /// Share slug.
+        #[arg(long)]
+        share: String,
+        /// Optional Sub-Pen slug if removing a Sub-Pen-scoped share.
+        #[arg(long)]
+        subpen: Option<String>,
+        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// List shares present in the pen's locally decrypted directory snapshot.
+    List {
+        /// Pen slug or 64-hex `GroupID`.
+        #[arg(long)]
+        pen: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostdCommand {
+    /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
+    InitConfig {
+        /// Pen slug or 64-hex `GroupID`.
+        #[arg(long)]
+        pen: String,
+        /// Output path for the `0600` `hostd.json` config file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout).
+        #[arg(long)]
+        key_out: PathBuf,
+        /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance.
+        #[arg(long)]
+        acme_ns1: Option<Url>,
+        /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
+        #[arg(long)]
+        acme_dir: Option<Url>,
+        /// Optional persistent directory for ACME single-SAN certificate storage.
+        #[arg(long)]
+        acme_storage_dir: Option<PathBuf>,
+        /// Optional ACME contact URI (`mailto:...`).
+        #[arg(long)]
+        acme_contact: Option<String>,
+        /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
+        #[arg(long = "bind-addr")]
+        bind_addrs: Vec<SocketAddr>,
+        /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
+        #[arg(long)]
+        force: bool,
     },
 }
 

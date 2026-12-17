@@ -9,13 +9,14 @@ use zeroize::Zeroize;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, RecoveryPhrase, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg,
-    compute_key_commit, derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
+    AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+    GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
+    SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
+    encrypt_directory, sign_device_pop, validate_directory_display_str, wrap_gmk,
 };
 
-use crate::registry_client::{RegistryClient, WrapUpload};
+use crate::ops::kick_device;
+use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     assert_owner_transport_key_separation, find_reactivated_devices_on_rollback,
@@ -23,10 +24,9 @@ use crate::state::{
     validate_control_plane_url,
 };
 
-use super::sync::sync_authority_state_from_registry;
 use super::{
-    CliContext, load_or_init_master_seed, load_owner_secret_key, parse_and_validate_relays,
-    store_device_hybrid_kem, store_pen_gmk,
+    CliContext, load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem,
+    store_pen_gmk,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +44,9 @@ pub(super) async fn run_init(
 ) -> anyhow::Result<()> {
     validate_pen_slug(&pen)?;
     validate_pen_apex(&apex)?;
+    validate_directory_display_str("pen_name", &name)?;
+    validate_directory_display_str("handle", &handle)?;
+    validate_directory_display_str("device_name", &device_name)?;
     validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
     for relay in &relays {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
@@ -233,138 +236,38 @@ pub(super) async fn run_kick(
             "RevokeDevice is a high-privilege Owner mutation; pass --confirm to proceed"
         );
     }
-    let target_pk = Ed25519PublicKey::from_hex(&device)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(rec) = store.find_by_slug(&pen).cloned() else {
-        bail!("pen '{pen}' not found");
-    };
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
-
-    let client = RegistryClient::new(rec.registry_url.clone(), ctx.allow_insecure_http)?;
-    let (mut state, _meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
-
-    if !state.active_devices().contains_key(&target_pk) {
-        bail!(
-            "device {} is not an active device in pen '{}'",
-            target_pk.to_hex(),
-            rec.pen_slug
-        );
-    }
-
-    let new_gmk = Gmk::generate()?;
-    let owner_epoch = state.owner_epoch();
-    let next_gmk_epoch = state.max_seen_gmk_epoch() + 1;
-    let next_seq = state.head_seq() + 1;
-    let key_commit = compute_key_commit(&rec.group_id, owner_epoch, next_gmk_epoch, &new_gmk);
-    let recovery_wrap = wrap_gmk(
-        &new_gmk,
-        state.ek_recovery(),
-        &rec.group_id,
-        owner_epoch,
-        next_gmk_epoch,
-        &state.pk_recovery(),
-    )?;
-
-    let mut dir_snap = rec.directory.clone().unwrap_or_else(|| DirectorySnapshot {
-        pen_name: rec.pen_slug.clone(),
-        pen_slug: rec.pen_slug.clone(),
-        ..Default::default()
-    });
-    dir_snap.members.remove(&target_pk);
-    let enc_dir = encrypt_directory(
-        &new_gmk,
-        &rec.group_id,
-        owner_epoch,
-        next_gmk_epoch,
-        next_seq,
-        &sk_owner.public_key(),
-        &dir_snap,
-    )?;
-
-    let revoke_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: rec.group_id,
-        seq: next_seq,
-        prev_hash: state.head_hash(),
-        owner_epoch,
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(state.ek_recovery().wrap_alg),
-        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
-            device_pubkey: target_pk,
-            gmk_epoch: next_gmk_epoch,
-            key_commit,
-            recovery_wrap,
-            directory: enc_dir,
-        })),
-    }
-    .sign(&sk_owner)?;
-
-    state.apply_entry(revoke_entry.clone(), None)?;
-
-    // Wrap rotated GMK to every remaining active device (excluding the revoked device).
-    let mut wraps = Vec::with_capacity(state.active_devices().len());
-    for (dev_pk, dev_rec) in state.active_devices() {
-        let wrapped = wrap_gmk(
-            &new_gmk,
-            &dev_rec.ek,
-            &rec.group_id,
-            owner_epoch,
-            next_gmk_epoch,
-            dev_pk,
-        )?;
-        wraps.push(WrapUpload::from_wrapped_gmk(
-            owner_epoch,
-            next_gmk_epoch,
-            dev_pk,
-            &wrapped,
-        )?);
-    }
-
-    store.persist_pending_op(&revoke_entry)?;
-    client
-        .append_entry(&sk_owner, &rec.group_id, &revoke_entry, None, &wraps)
-        .await?;
-    store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
-    let registry_synced = true;
-
-    store_pen_gmk(&keychain, rec.group_id, &new_gmk)?;
-    let mut updated_rec = store
-        .get_pen(&rec.group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    updated_rec.head_seq = state.head_seq();
-    updated_rec.head_hash = state.head_hash();
-    updated_rec.gmk_epoch = state.gmk_epoch();
-    updated_rec.directory = Some(dir_snap);
-    store.upsert_pen(updated_rec)?;
-    store.save_pen_authority_log(&state)?;
+    let out = kick_device(
+        &mut store,
+        &keychain,
+        &pen,
+        &device,
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": rec.group_id.to_hex(),
-                "revoked_device": target_pk.to_hex(),
-                "gmk_epoch": next_gmk_epoch,
-                "gmk_rotated": true,
-                "entry_seq": revoke_entry.body.seq,
-                "registry_synced": registry_synced,
+                "group_id": out.group_id.to_hex(),
+                "revoked_device": out.revoked_device.to_hex(),
+                "gmk_epoch": out.gmk_epoch,
+                "gmk_rotated": out.gmk_rotated,
+                "entry_seq": out.entry_seq,
+                "registry_synced": out.registry_synced,
             }))?
         );
     } else {
         println!(
             "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})",
-            target_pk.to_hex(),
-            rec.pen_slug,
-            rec.group_id.to_hex(),
-            revoke_entry.body.seq,
-            next_gmk_epoch,
-            registry_synced,
+            out.revoked_device.to_hex(),
+            out.pen_slug,
+            out.group_id.to_hex(),
+            out.entry_seq,
+            out.gmk_epoch,
+            out.registry_synced,
         );
     }
     Ok(())

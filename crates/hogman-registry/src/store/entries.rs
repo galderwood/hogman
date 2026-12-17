@@ -5,11 +5,20 @@ use rusqlite::{OptionalExtension, params};
 use tokio::sync::{broadcast, watch};
 
 use super::types::{
-    DEFAULT_ENTRIES_PAGE_LIMIT, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT,
-    PenEntriesSnapshot, StoredLogEntry, WatchEvent,
+    DEFAULT_ENTRIES_PAGE_LIMIT, DirectoryUpdateEvent, MAX_ENTRIES_PAGE_BYTES,
+    MAX_ENTRIES_PAGE_LIMIT, PenEntriesSnapshot, StoredLogEntry, WatchEvent,
 };
 use super::RegistryStore;
 use crate::{RegistryError, Result};
+
+/// Bundle of live watch channels returned by [`RegistryStore::subscribe_watch_full`].
+#[derive(Debug)]
+pub struct WatchSubscription {
+    pub backlog: Vec<WatchEvent>,
+    pub log_rx: broadcast::Receiver<WatchEvent>,
+    pub dir_rx: watch::Receiver<Option<DirectoryUpdateEvent>>,
+    pub auth_rx: watch::Receiver<u64>,
+}
 
 impl RegistryStore {
     /// Returns a paginated slice of active log entries (`superseded_at IS NULL`, `seq > since_seq`)
@@ -163,6 +172,17 @@ impl RegistryStore {
         broadcast::Receiver<WatchEvent>,
         watch::Receiver<u64>,
     )> {
+        let sub = self.subscribe_watch_full(group_id, since_seq)?;
+        Ok((sub.backlog, sub.log_rx, sub.auth_rx))
+    }
+
+    /// Subscribes to live Layer-0 log events, out-of-log directory update events, and auth/freeze
+    /// invalidation notifications for `group_id` under a single consistent read lock.
+    pub fn subscribe_watch_full(
+        &self,
+        group_id: GroupId,
+        since_seq: Option<u64>,
+    ) -> Result<WatchSubscription> {
         let since_i64 = match since_seq {
             Some(s) => Some(i64::try_from(s).map_err(|_| {
                 RegistryError::BadRequest(
@@ -179,6 +199,7 @@ impl RegistryStore {
 
         let pen = pen_arc.read().expect("pen rwlock poisoned");
         let rx = pen.watch_tx.subscribe();
+        let dir_rx = pen.dir_watch_tx.subscribe();
         let auth_rx = pen.watch_auth_tx.subscribe();
         let mut backlog = Vec::new();
         if let Some(since) = since_i64 {
@@ -228,6 +249,11 @@ impl RegistryStore {
                 });
             }
         }
-        Ok((backlog, rx, auth_rx))
+        Ok(WatchSubscription {
+            backlog,
+            log_rx: rx,
+            dir_rx,
+            auth_rx,
+        })
     }
 }

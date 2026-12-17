@@ -1,7 +1,7 @@
 //! Embedded static HTML, CSS, and JavaScript assets for the Local Admin UI
-//! (zero inline scripts/styles for strict CSP).
+//! (strict CSP: zero inline scripts/styles, zero `innerHTML`, pure DOM APIs).
 
-/// Minimal embedded HTML single-page Local Admin UI (zero inline script/style for strict CSP).
+/// Embedded HTML shell for the Local Admin UI (zero inline script/style for strict CSP).
 pub(super) const ADMIN_INDEX_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -33,6 +33,7 @@ pub(super) const ADMIN_INDEX_HTML: &str = r#"<!doctype html>
         <span id="ws-status" class="badge">Disconnected</span>
         <button id="refresh-btn" type="button">Refresh</button>
       </div>
+      <div id="action-banner" class="banner" role="status" hidden></div>
       <div id="pens-root"></div>
     </section>
   </main>
@@ -46,18 +47,34 @@ pub(super) const ADMIN_STYLE_CSS: &str = r#":root {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
 }
 body { margin: 0; padding: 24px; background: #f8fafc; color: #0f172a; }
-.shell { max-width: 820px; margin: 0 auto; }
-.topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
-.muted { color: #64748b; font-size: 14px; }
+.shell { max-width: 960px; margin: 0 auto; }
+.topbar, .toolbar, .card-head, .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.topbar, .toolbar { margin-bottom: 14px; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 18px; }
+.section { border-top: 1px solid #e2e8f0; margin-top: 14px; padding-top: 12px; }
+.muted { color: #64748b; font-size: 13px; }
 .error { color: #b91c1c; font-weight: 600; }
-.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e2e8f0; font-size: 12px; }
-.toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; margin: 8px 0 12px; font-family: ui-monospace, monospace; }
-button { padding: 8px 14px; border-radius: 6px; border: 1px solid #cbd5e1; background: #0f172a; color: #fff; cursor: pointer; }
+.banner { padding: 10px 12px; border-radius: 6px; margin-bottom: 14px; background: #e0f2fe; border: 1px solid #7dd3fc; font-size: 13px; }
+.banner.is-error { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #0f172a; font-size: 12px; }
+.badge-host { background: #dcfce7; color: #166534; }
+.badge-up { background: #dbeafe; color: #1d4ed8; }
+.list { list-style: none; padding: 0; margin: 8px 0; }
+.list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f1f5f9; flex-wrap: wrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.inline-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.inline-form input[type="text"], .inline-form input[type="number"] { flex: 1 1 140px; padding: 6px 8px; font-family: ui-monospace, monospace; font-size: 12px; }
+.inline-form label { font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }
+.invite-box { margin-top: 8px; padding: 10px; background: #f8fafc; border: 1px dashed #94a3b8; border-radius: 6px; }
+.invite-box pre { margin: 6px 0; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+#login-form input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; margin: 8px 0 12px; font-family: ui-monospace, monospace; }
+button { padding: 6px 12px; border-radius: 6px; border: 1px solid #cbd5e1; background: #0f172a; color: #fff; cursor: pointer; font-size: 13px; }
+button.secondary { background: #fff; color: #0f172a; }
+button.danger { background: #b91c1c; border-color: #991b1b; }
+a { color: #1d4ed8; }
 "#;
 
-pub(super) const ADMIN_APP_JS: &str = r#"(() => {
+pub(super) const ADMIN_APP_JS: &str = r##"(() => {
   const TOKEN_KEY = "hogman_admin_bearer_token";
   const loginView = document.getElementById("login-view");
   const dashView = document.getElementById("dashboard-view");
@@ -67,62 +84,353 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
   const logoutBtn = document.getElementById("logout-btn");
   const refreshBtn = document.getElementById("refresh-btn");
   const wsStatus = document.getElementById("ws-status");
+  const banner = document.getElementById("action-banner");
   const pensRoot = document.getElementById("pens-root");
   let socket = null;
+  const inviteOutputByPen = new Map();
 
-  function getToken() {
-    return window.sessionStorage.getItem(TOKEN_KEY) || "";
-  }
-
+  function getToken() { return window.sessionStorage.getItem(TOKEN_KEY) || ""; }
   function setToken(tok) {
     if (tok) window.sessionStorage.setItem(TOKEN_KEY, tok);
     else window.sessionStorage.removeItem(TOKEN_KEY);
   }
-
+  function shortKey(hex) {
+    if (!hex || hex.length <= 16) return hex || "";
+    return `${hex.slice(0, 8)}...${hex.slice(-8)}`;
+  }
+  function setBanner(msg, isError) {
+    if (!msg) { banner.hidden = true; banner.textContent = ""; return; }
+    banner.textContent = msg;
+    banner.className = isError ? "banner is-error" : "banner";
+    banner.hidden = false;
+  }
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+  function textInput(placeholder, name, required) {
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.name = name;
+    inp.placeholder = placeholder;
+    inp.autocomplete = "off";
+    inp.spellcheck = false;
+    if (required) inp.required = true;
+    return inp;
+  }
+  async function apiPost(path, payload) {
+    const token = getToken();
+    const res = await fetch(path, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      setToken("");
+      showLogin("Session expired. Enter a fresh pairing code.");
+      throw new Error(data.error || "Unauthorized");
+    }
+    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    return data;
+  }
   function showLogin(msg) {
     if (socket) { socket.close(); socket = null; }
     dashView.hidden = true;
     logoutBtn.hidden = true;
     loginView.hidden = false;
-    if (msg) {
-      loginErr.textContent = msg;
-      loginErr.hidden = false;
-    } else {
-      loginErr.hidden = true;
-    }
+    setBanner("", false);
+    if (msg) { loginErr.textContent = msg; loginErr.hidden = false; }
+    else { loginErr.hidden = true; }
   }
+  const SAFE_SHARE_FQDN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)?\.[a-z0-9.-]+$/;
+  function isSafeShareFqdn(fqdn) {
+    if (typeof fqdn !== "string" || fqdn.length === 0 || fqdn.length > 253) return false;
+    if (fqdn.includes("..") || fqdn.includes("/") || fqdn.includes("?") || fqdn.includes("#") || fqdn.endsWith(".")) return false;
+    return SAFE_SHARE_FQDN_RE.test(fqdn);
+  }
+  function buildSharesSection(pen) {
+    const sec = el("div", "section");
+    sec.appendChild(el("h3", "", `Shares (${(pen.shares || []).length})`));
+    const ul = el("ul", "list");
+    for (const share of (pen.shares || [])) {
+      const li = document.createElement("li");
+      const info = el("div", "row");
+      const labelText = share.display_name || share.share_slug;
+      if (isSafeShareFqdn(share.fqdn)) {
+        const link = document.createElement("a");
+        link.href = `https://${share.fqdn}/`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = labelText;
+        info.appendChild(link);
+      } else {
+        info.appendChild(el("span", "", labelText));
+      }
+      info.appendChild(el("span", "mono muted", share.fqdn));
+      if (share.subpen_slug) info.appendChild(el("span", "badge", `subpen:${share.subpen_slug}`));
+      li.appendChild(info);
+      const rmBtn = el("button", "secondary", "Remove");
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", async () => {
+        try {
+          setBanner("Waiting for terminal confirmation...", false);
+          await apiPost("/api/actions/share/remove", {
+            pen: pen.pen_slug,
+            share: share.share_slug,
+            subpen: share.subpen_slug || null,
+          });
+          setBanner(`Removed share ${share.share_slug}.`, false);
+        } catch (err) { setBanner(err.message, true); }
+      });
+      li.appendChild(rmBtn);
+      ul.appendChild(li);
+    }
+    if (!pen.shares || pen.shares.length === 0) ul.appendChild(el("li", "muted", "No shares published yet."));
+    sec.appendChild(ul);
 
+    const form = el("form", "inline-form");
+    const slugIn = textInput("share slug", "share", true);
+    const hostIn = textInput("host pubkey (64 hex)", "host_pubkey", true);
+    const dispIn = textInput("display name (opt)", "display_name", false);
+    const spIn = textInput("subpen (opt)", "subpen", false);
+    const addBtn = el("button", "", "Add Share");
+    addBtn.type = "submit";
+    form.append(slugIn, hostIn, dispIn, spIn, addBtn);
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        setBanner("Waiting for terminal confirmation...", false);
+        await apiPost("/api/actions/share/add", {
+          pen: pen.pen_slug,
+          share: slugIn.value.trim(),
+          host_pubkey: hostIn.value.trim(),
+          display_name: dispIn.value.trim() || null,
+          subpen: spIn.value.trim() || null,
+        });
+        form.reset();
+        setBanner("Share published.", false);
+      } catch (err) { setBanner(err.message, true); }
+    });
+    sec.appendChild(form);
+    return sec;
+  }
+  function buildMembersSection(pen) {
+    const sec = el("div", "section");
+    sec.appendChild(el("h3", "", `Members (${(pen.members || []).length})`));
+    const ul = el("ul", "list");
+    for (const m of (pen.members || [])) {
+      const li = document.createElement("li");
+      const info = el("div", "row");
+      info.appendChild(el("strong", "", m.handle || "member"));
+      info.appendChild(el("span", "muted", m.device_name || "device"));
+      const pk = el("span", "mono muted", shortKey(m.device_pubkey_hex));
+      pk.title = m.device_pubkey_hex;
+      info.appendChild(pk);
+      if (m.is_host) info.appendChild(el("span", "badge badge-host", "Host"));
+      li.appendChild(info);
+      const kickBtn = el("button", "danger", "Kick");
+      kickBtn.type = "button";
+      kickBtn.addEventListener("click", async () => {
+        try {
+          setBanner("Waiting for terminal confirmation...", false);
+          await apiPost("/api/owner/mutate", {
+            kind: "revoke_device",
+            pen_slug: pen.pen_slug,
+            target: m.device_pubkey_hex,
+          });
+          setBanner(`Revoked device ${shortKey(m.device_pubkey_hex)}.`, false);
+        } catch (err) { setBanner(err.message, true); }
+      });
+      li.appendChild(kickBtn);
+      ul.appendChild(li);
+    }
+    if (!pen.members || pen.members.length === 0) ul.appendChild(el("li", "muted", "No active members cached."));
+    sec.appendChild(ul);
+    return sec;
+  }
+  function buildInvitesSection(pen) {
+    const sec = el("div", "section");
+    const head = el("div", "row");
+    head.appendChild(el("h3", "", "Invites"));
+    const genBtn = el("button", "", "Create Invite");
+    genBtn.type = "button";
+    const outBox = el("div", "invite-box");
+    const renderInvite = (inv) => {
+      outBox.textContent = "";
+      if (!inv) { outBox.hidden = true; return; }
+      outBox.hidden = false;
+      const summary = [
+        `group_id: ${inv.group_id}`,
+        `genesis_hash: ${inv.genesis_hash}`,
+        `pk_owner: ${inv.pk_owner}`,
+        `invite_id: ${inv.invite_id}`,
+        `invite_secret_oob: ${inv.invite_secret_oob}`,
+        `registry_synced: ${inv.registry_synced}`,
+      ].join("\n");
+      outBox.appendChild(el("strong", "", "One-time Invite Details (share out-of-band):"));
+      outBox.appendChild(el("pre", "mono", summary));
+      const copyBtn = el("button", "secondary", "Copy Join Details");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(summary).catch(() => {});
+      });
+      outBox.appendChild(copyBtn);
+    };
+    renderInvite(inviteOutputByPen.get(pen.pen_slug));
+    genBtn.addEventListener("click", async () => {
+      try {
+        setBanner("Waiting for terminal confirmation...", false);
+        const inv = await apiPost("/api/actions/invite", { pen: pen.pen_slug });
+        inviteOutputByPen.set(pen.pen_slug, inv);
+        renderInvite(inv);
+        setBanner("Invite created. Share invite_secret_oob out-of-band.", false);
+      } catch (err) { setBanner(err.message, true); }
+    });
+    head.appendChild(genBtn);
+    sec.appendChild(head);
+    sec.appendChild(outBox);
+
+    const appForm = el("form", "inline-form");
+    const invIdIn = textInput("invite_id (32 hex)", "invite_id", true);
+    const handleIn = textInput("handle", "handle", false);
+    const devIn = textInput("device name", "device_name", false);
+    const hostLbl = document.createElement("label");
+    const hostChk = document.createElement("input");
+    hostChk.type = "checkbox";
+    hostChk.name = "is_host";
+    hostLbl.append(hostChk, document.createTextNode("Host"));
+    const appBtn = el("button", "", "Approve Invite");
+    appBtn.type = "submit";
+    appForm.append(invIdIn, handleIn, devIn, hostLbl, appBtn);
+    appForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        setBanner("Waiting for terminal confirmation...", false);
+        await apiPost("/api/actions/approve", {
+          pen: pen.pen_slug,
+          invite_id: invIdIn.value.trim(),
+          handle: handleIn.value.trim() || null,
+          device_name: devIn.value.trim() || null,
+          is_host: hostChk.checked,
+        });
+        appForm.reset();
+        setBanner("Invite approved.", false);
+      } catch (err) { setBanner(err.message, true); }
+    });
+    sec.appendChild(appForm);
+    return sec;
+  }
+  function buildSubpensAndGrantsSection(pen) {
+    const sec = el("div", "section");
+    sec.appendChild(el("h3", "", `Sub-Pens (${(pen.subpens || []).length}) & ACME Grants`));
+    const ul = el("ul", "list");
+    for (const sp of (pen.subpens || [])) {
+      const li = document.createElement("li");
+      li.appendChild(el("strong", "", `${sp.name || sp.slug} (${sp.slug})`));
+      li.appendChild(el("span", "badge", `${sp.member_count} member(s)`));
+      ul.appendChild(li);
+    }
+    if (!pen.subpens || pen.subpens.length === 0) ul.appendChild(el("li", "muted", "No Sub-Pens configured."));
+    sec.appendChild(ul);
+
+    const spForm = el("form", "inline-form");
+    const spSlugIn = textInput("new subpen slug", "subpen", true);
+    const spAdminIn = textInput("admin pubkey (opt)", "admin_device", false);
+    const spBtn = el("button", "", "Create Sub-Pen");
+    spBtn.type = "submit";
+    spForm.append(spSlugIn, spAdminIn, spBtn);
+    spForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        setBanner("Waiting for terminal confirmation...", false);
+        await apiPost("/api/actions/subpen/create", {
+          pen: pen.pen_slug,
+          subpen: spSlugIn.value.trim(),
+          admin_device: spAdminIn.value.trim() || null,
+        });
+        spForm.reset();
+        setBanner("Sub-Pen created.", false);
+      } catch (err) { setBanner(err.message, true); }
+    });
+    sec.appendChild(spForm);
+
+    const grantForm = el("form", "inline-form");
+    const gHostIn = textInput("host pubkey (64 hex)", "host_pubkey", true);
+    const gSubIn = textInput("subpen slug (opt)", "subpen", false);
+    const gTtlIn = document.createElement("input");
+    gTtlIn.type = "number";
+    gTtlIn.min = "1";
+    gTtlIn.max = "90";
+    gTtlIn.value = "30";
+    gTtlIn.placeholder = "ttl days";
+    const gBtn = el("button", "", "Issue ACME Grant");
+    gBtn.type = "submit";
+    grantForm.append(gHostIn, gSubIn, gTtlIn, gBtn);
+    grantForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        setBanner("Waiting for terminal confirmation...", false);
+        const out = await apiPost("/api/actions/grant/issue", {
+          pen: pen.pen_slug,
+          host_pubkey: gHostIn.value.trim(),
+          subpen: gSubIn.value.trim() || null,
+          ttl_days: Number(gTtlIn.value) || 30,
+        });
+        grantForm.reset();
+        gTtlIn.value = "30";
+        setBanner(`Issued ACME grant ${out.grant_id || ""}.`, false);
+      } catch (err) { setBanner(err.message, true); }
+    });
+    sec.appendChild(grantForm);
+    return sec;
+  }
   function renderSnapshot(snap) {
     pensRoot.textContent = "";
     const pens = (snap && Array.isArray(snap.pens)) ? snap.pens : [];
     if (pens.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No pens configured yet.";
-      pensRoot.appendChild(p);
+      pensRoot.appendChild(el("p", "muted", "No pens configured yet."));
       return;
     }
     for (const pen of pens) {
-      const card = document.createElement("section");
-      card.className = "card";
-      const h = document.createElement("h2");
-      h.textContent = `${pen.pen_name || pen.pen_slug} (${pen.pen_slug}.${pen.pen_apex})`;
-      card.appendChild(h);
-      const meta = document.createElement("p");
-      meta.className = "muted";
-      meta.textContent = `Status: ${pen.status} | Owner epoch: ${pen.owner_epoch} | GMK epoch: ${pen.gmk_epoch} | Seq: ${pen.head_seq}`;
-      card.appendChild(meta);
-      const counts = document.createElement("p");
-      counts.textContent = `Members: ${(pen.members || []).length} | Sub-Pens: ${(pen.subpens || []).length} | Shares: ${(pen.shares || []).length}`;
-      card.appendChild(counts);
+      const card = el("section", "card");
+      const head = el("div", "card-head");
+      head.appendChild(el("h2", "", `${pen.pen_name || pen.pen_slug} (${pen.pen_slug}.${pen.pen_apex})`));
+      const controls = el("div", "row");
+      const portText = pen.proxy_port ? `Proxy: 127.0.0.1:${pen.proxy_port}` : "Proxy: stopped";
+      controls.appendChild(el("span", pen.proxy_port ? "badge badge-up" : "badge", portText));
+      const syncBtn = el("button", "secondary", "Sync Now");
+      syncBtn.type = "button";
+      syncBtn.addEventListener("click", async () => {
+        try {
+          setBanner(`Syncing ${pen.pen_slug}...`, false);
+          await apiPost("/api/actions/sync", { pen: pen.pen_slug });
+          setBanner(`Synced ${pen.pen_slug}.`, false);
+        } catch (err) { setBanner(err.message, true); }
+      });
+      controls.appendChild(syncBtn);
+      head.appendChild(controls);
+      card.appendChild(head);
+      card.appendChild(el(
+        "p",
+        "muted",
+        `Status: ${pen.status} | Owner epoch: ${pen.owner_epoch} | GMK epoch: ${pen.gmk_epoch} | Seq: ${pen.head_seq}`
+      ));
+      card.appendChild(buildSharesSection(pen));
+      card.appendChild(buildMembersSection(pen));
+      card.appendChild(buildInvitesSection(pen));
+      card.appendChild(buildSubpensAndGrantsSection(pen));
       pensRoot.appendChild(card);
     }
   }
-
   function connectWs(token) {
     if (socket) socket.close();
-    const wsUrl = `ws://${window.location.host}/api/ws`;
-    socket = new WebSocket(wsUrl);
+    socket = new WebSocket(`ws://${window.location.host}/api/ws`);
     socket.addEventListener("open", () => {
       socket.send(JSON.stringify({ type: "auth", token }));
     });
@@ -135,22 +443,13 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
         }
       } catch (_) {}
     });
-    socket.addEventListener("close", () => {
-      wsStatus.textContent = "Disconnected";
-    });
+    socket.addEventListener("close", () => { wsStatus.textContent = "Disconnected"; });
   }
-
   async function loadDashboard() {
     const token = getToken();
     if (!token) { showLogin(""); return; }
-    const res = await fetch("/api/status", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) {
-      setToken("");
-      showLogin("Session expired. Enter a fresh pairing code.");
-      return;
-    }
+    const res = await fetch("/api/status", { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) { setToken(""); showLogin("Session expired. Enter a fresh pairing code."); return; }
     const snap = await res.json();
     loginView.hidden = true;
     dashView.hidden = false;
@@ -158,7 +457,6 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     renderSnapshot(snap);
     connectWs(token);
   }
-
   loginForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     loginErr.hidden = true;
@@ -177,7 +475,6 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     setToken(data.token);
     await loadDashboard();
   });
-
   logoutBtn.addEventListener("click", async () => {
     const token = getToken();
     if (token) {
@@ -189,8 +486,7 @@ pub(super) const ADMIN_APP_JS: &str = r#"(() => {
     setToken("");
     showLogin("");
   });
-
   refreshBtn.addEventListener("click", () => { loadDashboard().catch(() => {}); });
   loadDashboard().catch(() => showLogin(""));
 })();
-"#;
+"##;

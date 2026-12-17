@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acl;
+pub mod acme_worker;
 pub mod config;
 pub mod folder;
 pub mod game_host;
@@ -30,7 +31,7 @@ pub mod ssrf;
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{ALPN_GAME, ALPN_WEB, AuthorityState, Ed25519PublicKey, Ed25519SecretKey};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -44,6 +45,7 @@ use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, HOSTD_CLOSE_CODE_REVOKED,
     MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
+use crate::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
 use crate::config::HostdConfig;
 use crate::game_host::GameHostServer;
 use crate::http_proxy::{CancellableIrohBiStream, HttpProxyConfig, HttpProxyServer, ShareCertResolver};
@@ -268,30 +270,49 @@ impl HostdServer {
         self.revocation_push_sem.available_permits()
     }
 
-    /// Runs the accept loop and optional `hogman-registry` watch loop until `cancel` fires
-    /// or this host itself is revoked into Quarantined state.
+    /// Runs the accept loop, optional `hogman-registry` watch loop, and optional background
+    /// single-SAN ACME worker until `cancel` fires or this host itself is revoked into
+    /// Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
+        let worker_cancel = cancel.child_token();
+
         let watch_handle = if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
             if self.config.allow_insecure_http {
                 watch_cfg.allow_insecure_http = true;
             }
             watch_cfg.validate(self.config.allow_insecure_http)?;
-            let mut client_builder =
-                reqwest::Client::builder().https_only(!watch_cfg.allow_insecure_http);
-            for cert in &self.ca_report.loaded_pem_certs {
-                if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
-                    client_builder = client_builder.add_root_certificate(req_cert);
-                }
-            }
-            let http_client = client_builder.build().map_err(|err| {
-                HostdError::Tls(format!("failed to build registry HTTP client: {err}"))
-            })?;
+            let http_client = build_registry_watch_http_client(
+                &watch_cfg,
+                &self.ca_report.loaded_pem_certs,
+            )?;
             Some(spawn_registry_watch_loop(
                 Arc::clone(&self.acl),
                 watch_cfg,
                 http_client,
-                cancel.clone(),
+                worker_cancel.clone(),
             ))
+        } else {
+            None
+        };
+
+        let acme_handle = if let (Some(acme_cfg), Some(storage_dir)) =
+            (&self.config.acme, &self.config.acme_storage_dir)
+        {
+            let host_secret_key_bytes = self.config.secret_key_bytes()?;
+            Some(spawn_acme_worker(
+                AcmeWorkerParams {
+                    acl: Arc::clone(&self.acl),
+                    cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
+                    pen_apex: self.config.pen_apex.clone(),
+                    storage_dir: storage_dir.clone(),
+                    acme_config: acme_cfg.clone(),
+                    shares: self.config.shares.clone(),
+                    host_secret_key_bytes,
+                    allow_insecure_http: self.config.allow_insecure_http,
+                    clock: None,
+                },
+                worker_cancel.clone(),
+            )?)
         } else {
             None
         };
@@ -301,6 +322,7 @@ impl HostdServer {
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
             shares = self.config.shares.len(),
             sealed_sidecar = self.config.sealed_sidecar,
+            acme_enabled = acme_handle.is_some(),
             "hogman-hostd serving pen endpoint"
         );
 
@@ -333,7 +355,11 @@ impl HostdServer {
             });
         }
 
+        worker_cancel.cancel();
         if let Some(h) = watch_handle {
+            h.abort();
+        }
+        if let Some(h) = acme_handle {
             h.abort();
         }
         self.endpoint.shutdown().await;
@@ -459,4 +485,28 @@ impl HostdServer {
             }
         }
     }
+}
+
+/// Builds the hardened `reqwest::Client` used by `HostdServer::run` for `hogman-registry`
+/// watch/refetch traffic: disables HTTP redirects so signed `x-hogman-*` auth headers are
+/// never forwarded across redirects and enforces a 10-second TCP/TLS connect timeout.
+pub(crate) fn build_registry_watch_http_client(
+    watch_cfg: &crate::config::RegistryWatchConfig,
+    loaded_pem_certs: &[rustls_pki_types::CertificateDer<'static>],
+) -> Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder()
+        .https_only(!watch_cfg.allow_insecure_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10));
+    for cert in loaded_pem_certs {
+        let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+            HostdError::Tls(format!(
+                "failed to parse CA bundle certificate DER for registry HTTP client: {err}"
+            ))
+        })?;
+        client_builder = client_builder.add_root_certificate(req_cert);
+    }
+    client_builder
+        .build()
+        .map_err(|err| HostdError::Tls(format!("failed to build registry HTTP client: {err}")))
 }

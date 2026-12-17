@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EquivocationOutcome, GroupId,
-    LogOp, SignedLogEntry, StrictV2Verifier, WrapBlobKey,
+    CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EquivocationOutcome, GroupId, LogOp,
+    SignedLogEntry, StrictV2Verifier, WrapBlobKey,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio::sync::{broadcast, watch};
@@ -101,6 +101,7 @@ impl RegistryStore {
         };
 
         let (watch_tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
+        let (dir_watch_tx, _) = watch::channel(None);
         let (watch_auth_tx, _) = watch::channel(0u64);
         let upserts = vec![PeerRelayState {
             peer_id: *initial_dev_pk.as_bytes(),
@@ -119,6 +120,7 @@ impl RegistryStore {
             active_sub_id: None,
             created_at: now_unix,
             watch_tx,
+            dir_watch_tx,
             watch_auth_tx,
         };
         self.pens.insert(group_id, Arc::new(RwLock::new(runtime)));
@@ -191,6 +193,7 @@ impl RegistryStore {
         let prev_head_seq = pen.state.head_seq();
         let prev_head_hash = pen.state.head_hash();
         let prev_owner_epoch = pen.state.owner_epoch();
+        let prev_gmk_epoch = pen.state.gmk_epoch();
         let prev_pk_owner = pen.state.pk_owner();
         let prev_pk_recovery = pen.state.pk_recovery();
         let prev_active_devices: BTreeMap<Ed25519PublicKey, bool> = pen
@@ -503,13 +506,24 @@ impl RegistryStore {
                 }
             }
 
-            // Stamp superseded_at on replaced wrap_blobs whenever GMK rotates.
+            // Stamp superseded_at on replaced wrap_blobs whenever GMK rotates, and
+            // invalidate any stale out-of-log directory snapshot atomically in the same transaction.
             if is_gmk_rotate {
                 tx.execute(
                     "UPDATE wrap_blobs
                      SET superseded_at = ?1
                      WHERE group_id = ?2 AND superseded_at IS NULL",
                     params![now_unix, group_id.as_bytes().as_slice()],
+                )?;
+            }
+            if is_gmk_rotate
+                || new_owner_epoch != prev_owner_epoch
+                || new_gmk_epoch != prev_gmk_epoch
+                || staged.is_frozen()
+            {
+                tx.execute(
+                    "DELETE FROM directory_snapshots WHERE group_id = ?1",
+                    params![group_id.as_bytes().as_slice()],
                 )?;
             }
 
@@ -605,87 +619,5 @@ impl RegistryStore {
             relay_delta,
             ns1_notices,
         })
-    }
-
-    /// Evaluates an explicit conflicting-entry equivocation proof via `AuthorityState`.
-    ///
-    /// If active-epoch `pk_owner` equivocation is proven, persists `frozen = 1`, emits
-    /// a relay ACL revocation for all active peers, and returns an `ns1` `all_hosts` purge.
-    pub fn observe_equivocation(
-        &self,
-        group_id: GroupId,
-        candidate: SignedLogEntry,
-    ) -> Result<(EquivocationOutcome, Option<RelayAclDelta>, Option<Ns1RevokeNotice>)> {
-        let pen_arc = self
-            .pens
-            .get(&group_id)
-            .map(|r| r.value().clone())
-            .ok_or(RegistryError::PenNotFound)?;
-
-        let candidate_cbor = candidate.to_canonical_cbor()?;
-        let mut pen = pen_arc.write().expect("pen rwlock poisoned");
-        if pen.state.is_frozen() {
-            return Err(RegistryError::PenFrozen {
-                equiv_seq: pen.state.equiv_seq(),
-            });
-        }
-        let mut staged = pen.state.clone();
-        let outcome = staged.observe_conflicting_entry_with_verifier(&candidate, &StrictV2Verifier)?;
-
-        if matches!(outcome, EquivocationOutcome::Frozen { .. }) {
-            let (delta, notice) =
-                self.persist_equivocation_freeze(&mut pen, group_id, staged, &candidate_cbor)?;
-            Ok((outcome, Some(delta), Some(notice)))
-        } else {
-            pen.state = staged;
-            Ok((outcome, None, None))
-        }
-    }
-
-    fn persist_equivocation_freeze(
-        &self,
-        pen: &mut PenRuntime,
-        group_id: GroupId,
-        staged: AuthorityState,
-        candidate_cbor: &[u8],
-    ) -> Result<(RelayAclDelta, Ns1RevokeNotice)> {
-        let revoked: Vec<[u8; 32]> = staged
-            .active_devices()
-            .keys()
-            .map(|pk| *pk.as_bytes())
-            .collect();
-
-        let relay_seq = {
-            let mut conn = self.db.lock().expect("sqlite lock poisoned");
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE pens SET frozen = 1, equiv_entry_cbor = ?1 WHERE group_id = ?2",
-                params![candidate_cbor, group_id.as_bytes().as_slice()],
-            )?;
-            let seq = bump_relay_acl_seq(&tx)?;
-            tx.commit()?;
-            seq
-        };
-
-        pen.state = staged;
-        pen.watch_auth_tx
-            .send_modify(|rev| *rev = rev.wrapping_add(1));
-
-        let delta = RelayAclDelta {
-            seq: relay_seq,
-            group_id,
-            plan_tier: pen.plan_tier,
-            pinned_relay_url: pen.pinned_relay_url.clone(),
-            upserts: Vec::new(),
-            revocations: revoked,
-            revoke_on_non_pinned_relays: false,
-        };
-        let notice = Ns1RevokeNotice {
-            group_id: group_id.to_hex(),
-            host_pubkey: None,
-            grant_id: None,
-            all_hosts: true,
-        };
-        Ok((delta, notice))
     }
 }

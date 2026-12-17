@@ -5,6 +5,7 @@
 mod directory;
 mod hybrid_kem;
 mod keys;
+mod signed_directory;
 mod types;
 mod wrap;
 
@@ -14,9 +15,12 @@ use serde::{Deserialize, Deserializer, Serializer};
 use crate::{DagError, Result};
 
 pub use directory::{
-    DirectorySnapshot, EncryptedDirectory, MemberProfile, ShareDefinition, SubPenProfile,
-    decrypt_directory, decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, EncryptedDirectory,
+    MAX_DIRECTORY_DISPLAY_LEN, MemberProfile, ShareDefinition, SubPenProfile, decrypt_directory,
+    decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
+    validate_directory_display_str,
 };
+pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
 pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, validate_mlkem_ek,
     validate_x25519_public_key,

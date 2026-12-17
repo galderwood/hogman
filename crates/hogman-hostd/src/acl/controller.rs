@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use hogman_dag::{
-    AuthorityState, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId, LogOp,
-    RevocationAck, SignedLogEntry,
+    AuthorityState, CertGrant, CertGrantScope, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey,
+    EntryHash, GroupId, LogOp, RevocationAck, SignedLogEntry, compute_dns_scope_commit,
 };
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::persistence::{
@@ -19,6 +19,7 @@ use super::session::{
     AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession,
     SessionCancellationGuard,
 };
+use crate::config::ShareScope;
 use crate::{HostdError, Result};
 
 pub(super) struct AuthorityRuntimeState {
@@ -45,6 +46,7 @@ pub struct AclController {
     pub(super) self_revoked_cancel: CancellationToken,
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
+    pub(super) state_rev_tx: watch::Sender<u64>,
 }
 
 impl fmt::Debug for AclController {
@@ -166,6 +168,7 @@ impl AclController {
             self_revoked_cancel.cancel();
         }
         let (ack_tx, _) = broadcast::channel(64);
+        let (state_rev_tx, _) = watch::channel(0u64);
 
         Ok(Arc::new(Self {
             group_id,
@@ -187,6 +190,7 @@ impl AclController {
             self_revoked_cancel,
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
+            state_rev_tx,
         }))
     }
 
@@ -301,6 +305,82 @@ impl AclController {
     /// Subscribes to signed [`RevocationAck`] receipts emitted after applying log entries.
     pub fn subscribe_acks(&self) -> broadcast::Receiver<RevocationAck> {
         self.ack_tx.subscribe()
+    }
+
+    /// Subscribes to monotonic state revision notifications bumped whenever a verified
+    /// Layer-0 log entry is successfully applied.
+    pub fn subscribe_state_rev(&self) -> watch::Receiver<u64> {
+        self.state_rev_tx.subscribe()
+    }
+
+    /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
+    /// authorizing this host (`self.host_pubkey`) for `scope` at `now_unix`.
+    ///
+    /// Performs a zero-network preflight against `AuthorityState` (requiring `scope_salt`
+    /// and failing closed on missing/mismatched Sub-Pen `dns_scope_commit` as well as
+    /// verifying `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the
+    /// valid grant with the largest `expires_at_unix`.
+    pub async fn find_active_cert_grant_for_scope(
+        &self,
+        scope: &ShareScope,
+        now_unix: i64,
+    ) -> Option<CertGrant> {
+        if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
+            return None;
+        }
+        if self.is_self_revoked() {
+            return None;
+        }
+        let runtime = self.state.read().await;
+        let state = &runtime.state;
+        if state.is_frozen() || !state.is_host_active(&self.host_pubkey) {
+            return None;
+        }
+
+        let expected_subpen_commit = match scope {
+            ShareScope::RootPen => None,
+            ShareScope::SubPen {
+                subpen_slug,
+                scope_salt: Some(salt),
+                ..
+            } => Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?),
+            ShareScope::SubPen {
+                scope_salt: None, ..
+            } => return None,
+        };
+
+        state
+            .active_grants()
+            .values()
+            .filter(|grant| {
+                if grant.host_pubkey != self.host_pubkey {
+                    return false;
+                }
+                if grant.expires_at_unix <= now_unix {
+                    return false;
+                }
+                let scope_matches = match (scope, &grant.scope) {
+                    (ShareScope::RootPen, CertGrantScope::RootPen) => true,
+                    (
+                        ShareScope::SubPen { subpen_id, .. },
+                        CertGrantScope::SubPen {
+                            subpen_id: grant_subpen_id,
+                            dns_scope_commit,
+                        },
+                    ) => {
+                        if grant_subpen_id != subpen_id {
+                            return false;
+                        }
+                        expected_subpen_commit
+                            .as_ref()
+                            .is_some_and(|expected| expected.ct_eq(dns_scope_commit))
+                    }
+                    _ => false,
+                };
+                scope_matches && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
+            })
+            .max_by_key(|grant| (grant.expires_at_unix, grant.grant_id))
+            .cloned()
     }
 
     /// Returns the most recently signed [`RevocationAck`], if any.

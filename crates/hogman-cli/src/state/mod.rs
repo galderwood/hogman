@@ -24,6 +24,8 @@ pub use authority::{
     find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
     load_authority_state_from_file_with_pin,
 };
+#[cfg(unix)]
+pub(crate) use fs_security::unix_o_nofollow;
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     ENCODED_HYBRID_KEM_KEYPAIR_LEN, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,

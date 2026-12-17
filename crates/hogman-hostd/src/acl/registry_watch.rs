@@ -2,12 +2,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hogman_dag::{
-    CanonicalCbor, CheckpointBlob, DagError, EntryHash, LogOp, RevocationAck, SignedLogEntry,
+    CanonicalCbor, CheckpointBlob, DagError, Ed25519SecretKey, EntryHash, LogOp, RevocationAck,
+    SignedLogEntry,
 };
-use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+pub use super::bootstrap::{
+    MAX_TOTAL_BOOTSTRAP_BYTES, MAX_TOTAL_BOOTSTRAP_ENTRIES, bootstrap_authority_log_from_registry,
+    bootstrap_authority_log_from_registry_with_limit,
+};
+use super::bootstrap::{
+    MAX_REGISTRY_ENTRIES_PAGES, SyncBudget, advance_pagination_cursor,
+    decode_verified_inline_checkpoint_blob, fetch_entries_page_bounded, read_bounded_http_body,
+};
 use super::controller::AclController;
 use super::push::{LogPushItem, MAX_LOG_PUSH_FRAME_BYTES};
 use super::sse::{
@@ -16,47 +24,8 @@ use super::sse::{
 use crate::config::RegistryWatchConfig;
 use crate::{HostdError, Result};
 
-/// Maximum response body size accepted from `GET /v2/pens/{group_id}/entries` (8 MiB,
-/// matching `hogman-registry` `MAX_ENTRY_BODY_BYTES`). Oversized responses fail closed.
-const MAX_REGISTRY_ENTRIES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-
 /// Default page size requested from `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=<n>`.
 pub const DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT: usize = 200;
-
-/// Maximum number of paginated `/entries` pages fetched in a single catch-up sync (infinite-loop guard).
-const MAX_REGISTRY_ENTRIES_PAGES: usize = 10_000;
-
-#[derive(Debug, Deserialize)]
-struct RegistryEntriesResponse {
-    entries: Vec<RegistryFetchedEntry>,
-    #[serde(default)]
-    has_more: bool,
-    #[serde(default)]
-    next_since_seq: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct RegistryFetchedEntry {
-    seq: u64,
-    entry_cbor_hex: String,
-    #[serde(default)]
-    checkpoint_blob_cbor_hex: Option<String>,
-}
-
-async fn read_bounded_http_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        HostdError::Upstream(format!("failed reading registry response chunk: {err}"))
-    })? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(HostdError::Protocol(format!(
-                "registry HTTP response exceeded maximum {max_bytes} byte limit"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
 
 async fn send_revocation_ack_to_registry(
     acl: &AclController,
@@ -87,14 +56,15 @@ async fn send_revocation_ack_to_registry(
     let _ = req.body(ack_cbor).send().await;
 }
 
-async fn fetch_checkpoint_blob_from_registry(
-    acl: &AclController,
+pub(super) async fn fetch_checkpoint_blob_with_sk(
+    host_sk: Option<&Ed25519SecretKey>,
     config: &RegistryWatchConfig,
     http_client: &reqwest::Client,
     group_hex: &str,
     authority: &str,
     blob_hash: &EntryHash,
-) -> Result<CheckpointBlob> {
+    max_bytes: usize,
+) -> Result<(CheckpointBlob, usize)> {
     let path_and_query = format!("/v2/pens/{group_hex}/checkpoints/{}", blob_hash.to_hex());
     let url = format!(
         "{}{path_and_query}",
@@ -102,7 +72,7 @@ async fn fetch_checkpoint_blob_from_registry(
     );
     let req = attach_registry_auth_headers(
         http_client.get(&url),
-        acl.host_sk.as_ref(),
+        host_sk,
         authority,
         "GET",
         &path_and_query,
@@ -117,18 +87,48 @@ async fn fetch_checkpoint_blob_from_registry(
             resp.status()
         )));
     }
-    let bytes = read_bounded_http_body(resp, MAX_LOG_PUSH_FRAME_BYTES).await?;
-    Ok(CheckpointBlob::from_canonical_cbor(&bytes)?)
+    let bytes = read_bounded_http_body(resp, max_bytes.min(MAX_LOG_PUSH_FRAME_BYTES)).await?;
+    let blob = CheckpointBlob::from_canonical_cbor(&bytes)?;
+    let actual_hash = blob.blob_hash()?;
+    if actual_hash != *blob_hash {
+        return Err(HostdError::Protocol(format!(
+            "registry checkpoint blob hash mismatch: expected {}, got {}",
+            blob_hash.to_hex(),
+            actual_hash.to_hex()
+        )));
+    }
+    Ok((blob, bytes.len()))
+}
+
+async fn fetch_checkpoint_blob_from_registry(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    blob_hash: &EntryHash,
+    max_bytes: usize,
+) -> Result<(CheckpointBlob, usize)> {
+    fetch_checkpoint_blob_with_sk(
+        acl.host_sk.as_ref(),
+        config,
+        http_client,
+        group_hex,
+        authority,
+        blob_hash,
+        max_bytes,
+    )
+    .await
 }
 
 /// Performs a paginated catch-up refetch via
 /// `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=200` and applies every
 /// fetched page in strict sequence order (`#4322 #4`, `#4324`).
 ///
-/// Signs each page's exact `authority` + `path_and_query`, verifies Genesis pin and
-/// monotonic `min_owner_epoch` fail-closed, guards against pagination stalls/infinite
-/// loops, fetches out-of-line checkpoint blobs when needed, and posts the resulting
-/// signed [`RevocationAck`].
+/// Signs each page's exact `authority` + `path_and_query`, enforces cumulative byte and entry
+/// caps across pages, strictly verifies entry signatures before fetching any checkpoint blob,
+/// verifies Genesis pin and monotonic `min_owner_epoch` fail-closed, guards against pagination
+/// stalls/infinite loops, and posts the resulting signed [`RevocationAck`].
 pub async fn refetch_entries_from_registry(
     acl: &AclController,
     config: &RegistryWatchConfig,
@@ -159,44 +159,56 @@ pub async fn refetch_entries_from_registry_with_limit(
     since_seq: u64,
     page_limit: usize,
 ) -> Result<usize> {
+    refetch_entries_from_registry_with_caps(
+        acl,
+        config,
+        http_client,
+        group_hex,
+        authority,
+        since_seq,
+        page_limit,
+        MAX_TOTAL_BOOTSTRAP_ENTRIES,
+        MAX_TOTAL_BOOTSTRAP_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn refetch_entries_from_registry_with_caps(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    since_seq: u64,
+    page_limit: usize,
+    max_total_entries: usize,
+    max_total_bytes: usize,
+) -> Result<usize> {
     let limit = page_limit.clamp(1, 500);
     let mut cursor = since_seq;
+    let mut budget = SyncBudget::new(max_total_entries, max_total_bytes, "registry resync");
     let mut total_applied = 0usize;
     let mut last_ack: Option<RevocationAck> = None;
     let mut saw_any_entry = false;
     let mut max_fetched_owner_epoch = 0u64;
 
     for page_idx in 0..MAX_REGISTRY_ENTRIES_PAGES {
-        let path_and_query =
-            format!("/v2/pens/{group_hex}/entries?since_seq={cursor}&limit={limit}");
-        let url = format!(
-            "{}{path_and_query}",
-            config.registry_url.as_str().trim_end_matches('/')
-        );
-        let req = attach_registry_auth_headers(
-            http_client.get(&url),
+        let parsed = fetch_entries_page_bounded(
             acl.host_sk.as_ref(),
+            &config.registry_url,
+            http_client,
+            group_hex,
             authority,
-            "GET",
-            &path_and_query,
-            &[],
-        );
-        let resp = req.send().await.map_err(|err| {
-            HostdError::Upstream(format!("registry resync /entries fetch failed: {err}"))
-        })?;
-        if !resp.status().is_success() {
-            return Err(HostdError::Upstream(format!(
-                "registry resync /entries returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body = read_bounded_http_body(resp, MAX_REGISTRY_ENTRIES_RESPONSE_BYTES).await?;
-        let mut parsed: RegistryEntriesResponse = serde_json::from_slice(&body).map_err(|err| {
-            HostdError::Protocol(format!("invalid registry /entries JSON response: {err}"))
-        })?;
-        parsed.entries.sort_by_key(|e| e.seq);
+            cursor,
+            limit,
+            &mut budget,
+        )
+        .await?;
 
         let max_page_seq = parsed.entries.last().map(|e| e.seq);
+        let current_head_seq = acl.head_seq().await;
+        let mut saw_rotate_owner = false;
         let mut batch: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
             Vec::with_capacity(parsed.entries.len());
         for item in parsed.entries {
@@ -204,31 +216,55 @@ pub async fn refetch_entries_from_registry_with_limit(
                 HostdError::Protocol(format!("invalid entry_cbor_hex at seq {}: {err}", item.seq))
             })?;
             let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
+            entry.verify_signatures_strict()?;
+            if entry.body.seq != item.seq {
+                return Err(HostdError::Protocol(format!(
+                    "registry resync seq mismatch: envelope {} != entry {}",
+                    item.seq, entry.body.seq
+                )));
+            }
+            if entry.body.group_id != acl.group_id() {
+                return Err(HostdError::Forbidden(
+                    "refetched Layer-0 entry group_id does not match hosted pen".to_owned(),
+                ));
+            }
             if entry.body.seq == 1 {
                 acl.verify_genesis_entry_matches_pin(&entry)?;
             }
+            if matches!(entry.body.op, LogOp::RotateOwner(_)) {
+                saw_rotate_owner = true;
+            }
             saw_any_entry = true;
             max_fetched_owner_epoch = max_fetched_owner_epoch.max(entry.body.owner_epoch);
-            let blob = if let Some(ref bhex) = item.checkpoint_blob_cbor_hex {
-                let raw_blob = hex::decode(bhex).map_err(|err| {
-                    HostdError::Protocol(format!(
-                        "invalid checkpoint_blob_cbor_hex at seq {}: {err}",
-                        item.seq
-                    ))
-                })?;
-                Some(CheckpointBlob::from_canonical_cbor(&raw_blob)?)
-            } else if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
-                Some(
-                    fetch_checkpoint_blob_from_registry(
+            let blob = if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
+                if let Some(ref bhex) = item.checkpoint_blob_cbor_hex {
+                    Some(decode_verified_inline_checkpoint_blob(
+                        entry.body.seq,
+                        &cp_op.checkpoint_blob_hash,
+                        bhex,
+                    )?)
+                } else if entry.body.seq > current_head_seq || saw_rotate_owner {
+                    let rem = budget.remaining_bytes();
+                    if rem == 0 {
+                        return Err(HostdError::Protocol(format!(
+                            "registry resync exceeded cumulative {max_total_bytes} byte limit"
+                        )));
+                    }
+                    let (cp_blob, blob_len) = fetch_checkpoint_blob_from_registry(
                         acl,
                         config,
                         http_client,
                         group_hex,
                         authority,
                         &cp_op.checkpoint_blob_hash,
+                        rem,
                     )
-                    .await?,
-                )
+                    .await?;
+                    budget.record_bytes(blob_len)?;
+                    Some(cp_blob)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -246,29 +282,13 @@ pub async fn refetch_entries_from_registry_with_limit(
         if !parsed.has_more {
             break;
         }
-
-        // Guard against stalled or infinite pagination loops: require a non-empty page
-        // and a strictly advancing cursor on every continuation page.
-        let Some(page_max) = max_page_seq else {
-            return Err(HostdError::Protocol(format!(
-                "registry /entries returned empty page with has_more=true at cursor {cursor}"
-            )));
-        };
-        let next_cursor = if parsed.next_since_seq > cursor {
-            parsed.next_since_seq
-        } else if page_max > cursor {
-            page_max
-        } else {
-            return Err(HostdError::Protocol(format!(
-                "registry /entries pagination cursor stalled at {cursor} with has_more=true"
-            )));
-        };
-        if page_idx + 1 >= MAX_REGISTRY_ENTRIES_PAGES {
-            return Err(HostdError::Protocol(format!(
-                "registry /entries pagination exceeded maximum {MAX_REGISTRY_ENTRIES_PAGES} pages"
-            )));
-        }
-        cursor = next_cursor;
+        cursor = advance_pagination_cursor(
+            budget.label,
+            cursor,
+            page_idx,
+            max_page_seq,
+            parsed.next_since_seq,
+        )?;
     }
 
     // If a full since_seq=0 sync completed with entries whose highest owner_epoch is below
@@ -500,17 +520,27 @@ async fn handle_sse_message(
     authority: &str,
     msg: SseMessage,
 ) {
-    if msg.event.as_deref() == Some("resync") {
-        trigger_catchup_resync(
-            acl,
-            config,
-            http_client,
-            group_hex,
-            authority,
-            "SSE event: resync",
-        )
-        .await;
-        return;
+    match msg.event.as_deref() {
+        Some("resync") => {
+            trigger_catchup_resync(
+                acl,
+                config,
+                http_client,
+                group_hex,
+                authority,
+                "SSE event: resync",
+            )
+            .await;
+            return;
+        }
+        None | Some("log_entry") => {}
+        Some(other) => {
+            debug!(
+                event = other,
+                "ignoring unknown non-log_entry SSE event from registry watch"
+            );
+            return;
+        }
     }
 
     let json_payload = msg.data.trim();

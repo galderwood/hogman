@@ -45,6 +45,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         scope: ShareScope::SubPen {
             subpen_id: SubPenId([7u8; 16]),
             subpen_slug: "team".to_owned(),
+            scope_salt: None,
         },
         target: root_ok.target.clone(),
         identity_headers: IdentityHeaderConfig::default(),
@@ -81,6 +82,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         scope: ShareScope::SubPen {
             subpen_id: SubPenId([9u8; 16]),
             subpen_slug: "subpen".to_owned(),
+            scope_salt: None,
         },
         target: root_ok.target.clone(),
         identity_headers: IdentityHeaderConfig::default(),
@@ -210,6 +212,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         bind_addrs: Vec::new(),
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: Url::parse("https://registry.example").unwrap(),
             initial_backoff_ms: 1_000,
@@ -441,4 +444,239 @@ fn enforces_0600_0400_and_no_symlink_on_config_and_key_file() {
     // Restore writable mode on key_path before cleanup.
     let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
+    let key_bytes = [0x66u8; 32];
+    let key_hex = hex::encode(key_bytes);
+    let mut base = base_test_config(&key_hex);
+    assert_eq!(
+        base.load_host_secret_key().unwrap().public_key(),
+        hogman_dag::Ed25519SecretKey::from_bytes(key_bytes).public_key()
+    );
+
+    let acme_ok = AcmeHostdConfig {
+        ns1_url: Url::parse("https://ns1.example.com").unwrap(),
+        directory_url: None,
+        fallback_directory_url: None,
+        disable_gts_fallback: false,
+        contact_email: Some("mailto:ops@example.com".to_owned()),
+        custom_root_pem_path: None,
+        renewal_check_interval_secs: DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
+        propagation_delay_ms: DEFAULT_ACME_PROPAGATION_DELAY_MS,
+    };
+
+    // 1. acme_storage_dir is REQUIRED whenever acme is Some.
+    base.acme = Some(acme_ok.clone());
+    base.acme_storage_dir = None;
+    assert!(
+        base.validate().is_err(),
+        "acme.is_some() without acme_storage_dir MUST fail closed"
+    );
+
+    // 2. Setting acme_storage_dir allows valid HTTPS config; GTS fallback defaults to DEFAULT_GTS_DIRECTORY_URL.
+    base.acme_storage_dir = Some(PathBuf::from("/var/lib/hogman/acme"));
+    assert!(base.validate().is_ok());
+    assert_eq!(
+        acme_ok.effective_fallback_directory_url().as_deref(),
+        Some(hogman_acme::DEFAULT_GTS_DIRECTORY_URL)
+    );
+
+    let mut disabled_gts = acme_ok.clone();
+    disabled_gts.disable_gts_fallback = true;
+    assert_eq!(disabled_gts.effective_fallback_directory_url(), None);
+
+    // 3. Plaintext http:// ns1_url / directory_url / fallback_directory_url rejected by default.
+    for mutate in [
+        (|a: &mut AcmeHostdConfig| a.ns1_url = Url::parse("http://127.0.0.1:8053").unwrap())
+            as fn(&mut AcmeHostdConfig),
+        |a| a.directory_url = Some(Url::parse("http://127.0.0.1:14000/dir").unwrap()),
+        |a| a.fallback_directory_url = Some(Url::parse("http://127.0.0.1:14001/dir").unwrap()),
+    ] {
+        let mut cfg = base.clone();
+        mutate(cfg.acme.as_mut().unwrap());
+        assert!(
+            cfg.validate().is_err(),
+            "plaintext http:// ACME URL must be rejected when allow_insecure_http=false"
+        );
+        // Loopback http:// allowed when allow_insecure_http=true.
+        cfg.allow_insecure_http = true;
+        assert!(
+            cfg.validate().is_ok(),
+            "loopback http:// ACME URL should succeed when allow_insecure_http=true"
+        );
+    }
+
+    // 4. Non-loopback http:// MUST STILL fail closed even with allow_insecure_http=true.
+    for bad_url in [
+        "http://ns1.example.com",
+        "http://192.168.1.50:8053",
+        "http://10.0.0.2:14000/dir",
+    ] {
+        let mut cfg = base.clone();
+        cfg.allow_insecure_http = true;
+        cfg.acme.as_mut().unwrap().ns1_url = Url::parse(bad_url).unwrap();
+        assert!(
+            cfg.validate().is_err(),
+            "non-loopback {bad_url} MUST be rejected even with allow_insecure_http=true"
+        );
+    }
+
+    // 5. contact_email validated strictly via validate_contact_mailto.
+    for bad_contact in [
+        "ops@example.com",
+        "mailto:not-an-email",
+        "mailto:bad <ops@example.com>",
+        "mailto:@example.com",
+    ] {
+        let mut cfg = base.clone();
+        cfg.acme.as_mut().unwrap().contact_email = Some(bad_contact.to_owned());
+        assert!(
+            cfg.validate().is_err(),
+            "invalid contact_email {bad_contact:?} MUST fail closed"
+        );
+    }
+
+    // 6. renewal_check_interval_secs and propagation_delay_ms bounds.
+    for bad_interval in [0u64, 9, 86_401] {
+        let mut cfg = base.clone();
+        cfg.acme.as_mut().unwrap().renewal_check_interval_secs = bad_interval;
+        assert!(cfg.validate().is_err());
+    }
+    for ok_interval in [10u64, 3_600, 86_400] {
+        let mut cfg = base.clone();
+        cfg.acme.as_mut().unwrap().renewal_check_interval_secs = ok_interval;
+        assert!(cfg.validate().is_ok());
+    }
+    {
+        let mut cfg = base.clone();
+        cfg.acme.as_mut().unwrap().propagation_delay_ms = 60_001;
+        assert!(cfg.validate().is_err());
+        cfg.acme.as_mut().unwrap().propagation_delay_ms = 0;
+        assert!(cfg.validate().is_ok());
+        cfg.acme.as_mut().unwrap().propagation_delay_ms = 60_000;
+        assert!(cfg.validate().is_ok());
+    }
+
+    // 7. custom_root_pem_path validation (valid PEM, empty, corrupt, >1 MiB, directory, symlink).
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-acme-pem-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let valid_pem_path = dir.join("root.pem");
+    std::fs::write(&valid_pem_path, ca_cert.pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&valid_pem_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let mut pem_cfg = base.clone();
+    pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(valid_pem_path.clone());
+    assert!(pem_cfg.validate().is_ok());
+
+    let empty_pem = dir.join("empty.pem");
+    std::fs::write(&empty_pem, b"").unwrap();
+    pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(empty_pem);
+    assert!(pem_cfg.validate().is_err());
+
+    let garbage_pem = dir.join("garbage.pem");
+    std::fs::write(&garbage_pem, b"not a certificate").unwrap();
+    pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(garbage_pem);
+    assert!(pem_cfg.validate().is_err());
+
+    let oversized_pem = dir.join("oversized.pem");
+    std::fs::write(
+        &oversized_pem,
+        vec![b'A'; (MAX_ACME_CUSTOM_ROOT_PEM_BYTES as usize) + 1],
+    )
+    .unwrap();
+    pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(oversized_pem);
+    assert!(pem_cfg.validate().is_err());
+
+    pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(dir.clone());
+    assert!(pem_cfg.validate().is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let link_pem = dir.join("root-link.pem");
+        std::os::unix::fs::symlink(&valid_pem_path, &link_pem).unwrap();
+        pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(link_pem);
+        assert!(
+            pem_cfg.validate().is_err(),
+            "symlink custom_root_pem_path MUST fail closed via O_NOFOLLOW"
+        );
+
+        // Group/world-writable trust anchor PEM file MUST fail closed (A1).
+        let gw_pem = dir.join("group-writable.pem");
+        std::fs::write(&gw_pem, ca_cert.pem()).unwrap();
+        std::fs::set_permissions(&gw_pem, std::fs::Permissions::from_mode(0o664)).unwrap();
+        pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(gw_pem.clone());
+        assert!(
+            pem_cfg.validate().is_err(),
+            "group-writable custom_root_pem_path MUST fail closed"
+        );
+        std::fs::set_permissions(&gw_pem, std::fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(
+            pem_cfg.validate().is_err(),
+            "world-writable custom_root_pem_path MUST fail closed"
+        );
+
+        // Group/world-writable parent directory of trust anchor PEM MUST fail closed (A1).
+        let unsafe_parent = dir.join("unsafe-parent");
+        std::fs::create_dir_all(&unsafe_parent).unwrap();
+        let nested_pem = unsafe_parent.join("root.pem");
+        std::fs::write(&nested_pem, ca_cert.pem()).unwrap();
+        std::fs::set_permissions(&nested_pem, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        pem_cfg.acme.as_mut().unwrap().custom_root_pem_path = Some(nested_pem);
+        assert!(
+            pem_cfg.validate().is_err(),
+            "custom_root_pem_path inside group-writable parent directory MUST fail closed"
+        );
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 8. ShareScope::SubPen scope_salt serde round-trip (omitted when None, preserved when Some).
+    let salt = hogman_dag::ScopeSalt([0x77u8; 32]);
+    let sub_with_salt = ShareScope::SubPen {
+        subpen_id: SubPenId([0x42u8; 16]),
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(salt),
+    };
+    let json_with = serde_json::to_string(&sub_with_salt).unwrap();
+    assert!(json_with.contains("scope_salt"));
+    assert_eq!(
+        serde_json::from_str::<ShareScope>(&json_with).unwrap(),
+        sub_with_salt
+    );
+
+    let sub_no_salt = ShareScope::SubPen {
+        subpen_id: SubPenId([0x42u8; 16]),
+        subpen_slug: "ops".to_owned(),
+        scope_salt: None,
+    };
+    let json_without = serde_json::to_string(&sub_no_salt).unwrap();
+    assert!(!json_without.contains("scope_salt"));
+    assert_eq!(
+        serde_json::from_str::<ShareScope>(&json_without).unwrap(),
+        sub_no_salt
+    );
 }

@@ -1941,3 +1941,583 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin() {
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+
+    let tmp = make_temp_dir("dir-shares-hostd");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let charlie_dir = tmp.join("charlie");
+    let registry = LiveTestRegistry::start(tmp.join("registry.sqlite")).await;
+    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+
+    // 1. Owner: `hogman init`
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "myfarm",
+            "--name",
+            "My Farm",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    let group_id_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let genesis_hash_hex = init_json["genesis_hash"].as_str().unwrap().to_owned();
+    let pk_owner_hex = init_json["pk_owner"].as_str().unwrap().to_owned();
+    let gid = GroupId::from_hex(&group_id_hex).unwrap();
+
+    // 2. Onboard Bob as host (`--host`) and approve with `--is-host --handle host1`.
+    let inv_bob = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let bob_inv_id = inv_bob["invite_id"].as_str().unwrap().to_owned();
+    let bob_secret = inv_bob["invite_secret_oob"].as_str().unwrap().to_owned();
+    let join_bob = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &group_id_hex,
+            "--genesis-hash",
+            &genesis_hash_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &bob_inv_id,
+            "--registry",
+            reg_url,
+            "--invite-secret-stdin",
+            "--host",
+        ],
+        Some(&format!("{bob_secret}\n")),
+    )
+    .await;
+    let bob_pk_hex = join_bob["device_pubkey"].as_str().unwrap().to_owned();
+
+    let approve_bob = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "myfarm",
+            "--invite-id",
+            &bob_inv_id,
+            "--is-host",
+            "--handle",
+            "host1",
+            "--device-name",
+            "nas-box",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_bob["approved_device_pubkey"], bob_pk_hex);
+    assert_eq!(approve_bob["is_host"], true);
+    assert_eq!(approve_bob["directory_published"], true);
+    assert_eq!(approve_bob["directory_seq"], 1);
+
+    // 3. Onboard Charlie as regular member.
+    let inv_charlie = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let charlie_inv_id = inv_charlie["invite_id"].as_str().unwrap().to_owned();
+    let charlie_secret = inv_charlie["invite_secret_oob"].as_str().unwrap().to_owned();
+    let join_charlie = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--group-id",
+            &group_id_hex,
+            "--genesis-hash",
+            &genesis_hash_hex,
+            "--pk-owner",
+            &pk_owner_hex,
+            "--invite-id",
+            &charlie_inv_id,
+            "--registry",
+            reg_url,
+            "--invite-secret-stdin",
+        ],
+        Some(&format!("{charlie_secret}\n")),
+    )
+    .await;
+    let charlie_pk_hex = join_charlie["device_pubkey"].as_str().unwrap().to_owned();
+
+    let approve_charlie = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "myfarm",
+            "--invite-id",
+            &charlie_inv_id,
+            "--handle",
+            "charlie",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_charlie["directory_published"], true);
+    assert_eq!(approve_charlie["directory_seq"], 2);
+
+    // 4. Bob syncs so Bob has verified Layer-0 state and `pen_slug == "myfarm"`.
+    let sync_bob = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob["gmk_unwrap_ok"], true);
+    assert_eq!(sync_bob["directory_seq"], 2);
+
+    // 5. Owner creates Sub-Pen `dev` (publishes directory dir_seq = 3).
+    let subpen_dev = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "subpen",
+            "create",
+            "--pen",
+            "myfarm",
+            "--subpen",
+            "dev",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(subpen_dev["directory_seq"], 3);
+
+    // 6. Owner `share add` rejects non-host pubkey fail-closed.
+    let (bad_share_ok, _, _) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--host-pubkey",
+            &charlie_pk_hex,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !bad_share_ok,
+        "share add targeting non-host device MUST fail closed"
+    );
+
+    // 7. Owner adds root share `photos` (dir_seq = 4) and Sub-Pen share `git` under `dev` (dir_seq = 5).
+    let share_photos = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--host-pubkey",
+            &bob_pk_hex,
+            "--display-name",
+            "Family Photos",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(share_photos["share_key"], "photos--myfarm");
+    assert_eq!(share_photos["fqdn"], "photos--myfarm.p.hogpen.network");
+    assert_eq!(share_photos["host_pubkey"], bob_pk_hex);
+    assert_eq!(share_photos["dir_seq"], 4);
+    assert_eq!(share_photos["registry_synced"], true);
+
+    let share_git = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "git",
+            "--subpen",
+            "dev",
+            "--host-pubkey",
+            &bob_pk_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(share_git["share_key"], "git--dev--myfarm");
+    assert_eq!(share_git["fqdn"], "git--dev--myfarm.p.hogpen.network");
+    assert_eq!(share_git["dir_seq"], 5);
+
+    // Capture the signed dir_seq=5 CBOR from registry for the rollback-rejection test below.
+    let captured_dir_seq5_cbor = registry
+        .store
+        .get_directory_snapshot(&gid)
+        .unwrap()
+        .expect("dir_seq=5 stored on registry");
+
+    // 8. Member Charlie runs `hogman sync` and discovers shares, FQDN, host_pubkey, member handle & Sub-Pen!
+    let sync_charlie_1 = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_1["gmk_unwrap_ok"], true);
+    assert_eq!(sync_charlie_1["directory_seq"], 5);
+
+    let charlie_list_1 = run_hogman_json(
+        &charlie_dir,
+        &["--json", "share", "list", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let listed_1 = charlie_list_1["shares"].as_array().unwrap();
+    assert_eq!(listed_1.len(), 2);
+    let photos_entry = listed_1
+        .iter()
+        .find(|s| s["share_key"] == "photos--myfarm")
+        .expect("Charlie must discover photos--myfarm");
+    assert_eq!(photos_entry["fqdn"], "photos--myfarm.p.hogpen.network");
+    assert_eq!(photos_entry["host_pubkey"], bob_pk_hex);
+    assert_eq!(photos_entry["display_name"], "Family Photos");
+
+    let git_entry = listed_1
+        .iter()
+        .find(|s| s["share_key"] == "git--dev--myfarm")
+        .expect("Charlie must discover git--dev--myfarm");
+    assert_eq!(git_entry["fqdn"], "git--dev--myfarm.p.hogpen.network");
+    assert_eq!(git_entry["host_pubkey"], bob_pk_hex);
+    assert_eq!(git_entry["subpen_slug"], "dev");
+
+    // Verify Charlie's decrypted directory also carries Bob's member handle `host1` & Sub-Pen `dev`.
+    let charlie_store_1 = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_dir_snap = charlie_store_1
+        .get_pen(&gid)
+        .unwrap()
+        .directory
+        .as_ref()
+        .expect("Charlie has decrypted directory");
+    let bob_pk = Ed25519PublicKey::from_hex(&bob_pk_hex).unwrap();
+    assert_eq!(
+        charlie_dir_snap
+            .members
+            .get(&bob_pk)
+            .map(|m| m.handle.as_str()),
+        Some("host1")
+    );
+    assert!(
+        charlie_dir_snap
+            .subpens
+            .values()
+            .any(|sp| sp.slug == "dev")
+    );
+
+    // 9. Owner removes `photos` (dir_seq = 6); Charlie syncs and sees removal!
+    let remove_photos = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "remove",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(remove_photos["share_key"], "photos--myfarm");
+    assert_eq!(remove_photos["dir_seq"], 6);
+    assert_eq!(remove_photos["registry_synced"], true);
+
+    let sync_charlie_2 = run_hogman_json(
+        &charlie_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_2["directory_seq"], 6);
+
+    let charlie_list_2 = run_hogman_json(
+        &charlie_dir,
+        &["--json", "share", "list", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let listed_2 = charlie_list_2["shares"].as_array().unwrap();
+    assert_eq!(listed_2.len(), 1);
+    assert_eq!(listed_2[0]["share_key"], "git--dev--myfarm");
+
+    // 10. Host Bob runs `hogman hostd init-config` -> writes 0600 key + valid 0600 hostd.json
+    //     WITHOUT leaking the 64-hex host secret key to stdout!
+    let hostd_cfg_path = tmp.join("hostd-out").join("hostd.json");
+    let hostd_key_path = tmp.join("hostd-out").join("hostd.key");
+    let acme_dir = tmp.join("hostd-out").join("acme");
+
+    let (init_cfg_ok, init_cfg_stdout, init_cfg_stderr) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "init-config",
+            "--pen",
+            "myfarm",
+            "--out",
+            hostd_cfg_path.to_str().unwrap(),
+            "--key-out",
+            hostd_key_path.to_str().unwrap(),
+            "--acme-ns1",
+            "https://ns1.example.net",
+            "--acme-storage-dir",
+            acme_dir.to_str().unwrap(),
+            "--acme-contact",
+            "mailto:ops@example.net",
+            "--bind-addr",
+            "127.0.0.1:0",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        init_cfg_ok,
+        "hostd init-config failed:\nstdout:\n{init_cfg_stdout}\nstderr:\n{init_cfg_stderr}"
+    );
+    let init_cfg_json: Value = serde_json::from_str(&init_cfg_stdout).unwrap();
+    assert_eq!(init_cfg_json["group_id"], group_id_hex);
+    assert_eq!(init_cfg_json["host_pubkey"], bob_pk_hex);
+    assert_eq!(init_cfg_json["host_active_verified"], true);
+    assert_eq!(init_cfg_json["acme_enabled"], true);
+
+    let key_file_hex = std::fs::read_to_string(&hostd_key_path)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(key_file_hex.len(), 64);
+    assert!(
+        !init_cfg_stdout.contains(&key_file_hex),
+        "hostd init-config stdout MUST NEVER leak the host secret key seed!"
+    );
+    assert!(
+        !init_cfg_stderr.contains(&key_file_hex),
+        "hostd init-config stderr MUST NEVER leak the host secret key seed!"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_mode = std::fs::metadata(&hostd_key_path).unwrap().permissions().mode() & 0o777;
+        let cfg_mode = std::fs::metadata(&hostd_cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600, "hostd.key must have strict 0600 permissions");
+        assert_eq!(cfg_mode, 0o600, "hostd.json must have strict 0600 permissions");
+    }
+
+    // Load & validate the generated hostd.json directly with real `hogman-hostd`!
+    let loaded_hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&hostd_cfg_path)
+        .expect("generated hostd.json must validate cleanly with hogman_hostd::HostdConfig");
+    assert_eq!(loaded_hostd_cfg.group_id, gid);
+    assert_eq!(
+        loaded_hostd_cfg.pinned_genesis_hash,
+        Some(EntryHash::from_hex(&genesis_hash_hex).unwrap())
+    );
+    assert_eq!(
+        loaded_hostd_cfg.pinned_pk_owner,
+        Some(Ed25519PublicKey::from_hex(&pk_owner_hex).unwrap())
+    );
+    assert!(loaded_hostd_cfg.shares.is_empty());
+    assert!(loaded_hostd_cfg.acme.is_some());
+    let loaded_sk = loaded_hostd_cfg.load_host_secret_key().unwrap();
+    assert_eq!(loaded_sk.public_key().to_hex(), bob_pk_hex);
+
+    // Non-host Charlie attempting `hostd init-config` without `--force` MUST fail closed!
+    let (charlie_hostd_ok, _, _) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "hostd",
+            "init-config",
+            "--pen",
+            "myfarm",
+            "--out",
+            tmp.join("charlie-hostd.json").to_str().unwrap(),
+            "--key-out",
+            tmp.join("charlie-hostd.key").to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_hostd_ok,
+        "non-host device running hostd init-config without --force MUST fail closed"
+    );
+
+    // 11. Directory Rollback Refusal (fail-closed):
+    //     Stand up a rogue registry serving the real current /entries + real /wraps +
+    //     the STALE captured dir_seq=5 CBOR (which still contained removed `photos--myfarm`).
+    let real_entries_snap = registry.store.get_active_entries(gid, 0).unwrap();
+    let real_entries_bytes = Arc::new(serde_json::to_vec(&real_entries_snap).unwrap());
+    let charlie_pk = Ed25519PublicKey::from_hex(&charlie_pk_hex).unwrap();
+    let charlie_wrap_bytes = Arc::new(
+        registry
+            .store
+            .get_wrap_blob(hogman_dag::WrapBlobKey::new(gid, 1, 1, charlie_pk))
+            .unwrap(),
+    );
+    let stale_dir_bytes = Arc::new(captured_dir_seq5_cbor);
+
+    let rogue_app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/entries",
+            get({
+                let body = real_entries_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey}",
+            get({
+                let body = charlie_wrap_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/cbor")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/directory",
+            get({
+                let body = stale_dir_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/cbor")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+    let rogue_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_url = format!("http://{rogue_addr}");
+    let rogue_cancel = CancellationToken::new();
+    let rogue_cancel_srv = rogue_cancel.clone();
+    let rogue_task = tokio::spawn(async move {
+        let _ = axum::serve(rogue_listener, rogue_app)
+            .with_graceful_shutdown(async move { rogue_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let (rollback_ok, _, rollback_stderr) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "myfarm",
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !rollback_ok,
+        "sync receiving rolled-back directory dir_seq=5 (< pinned 6) MUST fail closed"
+    );
+    assert!(
+        rollback_stderr.contains("directory rollback detected"),
+        "expected directory rollback diagnostic, got stderr: {rollback_stderr}"
+    );
+
+    // Verify Charlie's ClientStore preserved directory_seq == 6 and did NOT resurrect `photos--myfarm`.
+    let charlie_store_after = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_after = charlie_store_after.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_after.directory_seq, 6);
+    assert!(
+        !charlie_rec_after
+            .directory
+            .as_ref()
+            .unwrap()
+            .shares
+            .contains_key("photos--myfarm"),
+        "rolled-back directory MUST NOT resurrect removed share"
+    );
+
+    rogue_cancel.cancel();
+    let _ = rogue_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

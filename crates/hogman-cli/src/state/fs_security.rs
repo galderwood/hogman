@@ -53,7 +53,7 @@ pub(super) const fn unix_o_nonblock() -> i32 {
 /// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
 #[cfg(unix)]
 #[inline]
-pub(super) const fn unix_o_nofollow() -> i32 {
+pub(crate) const fn unix_o_nofollow() -> i32 {
     #[cfg(any(
         target_vendor = "apple",
         target_os = "freebsd",

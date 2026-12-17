@@ -17,6 +17,42 @@ use crate::{
     SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
 };
 
+/// Domain separator for out-of-log owner-signed [`SignedDirectorySnapshot`] payloads.
+pub const DIRECTORY_SNAPSHOT_SIGNING_CONTEXT: &[u8] = b"hogman-v2-directory-snapshot";
+
+/// Maximum length (in Unicode scalar values) of a human-readable directory display string.
+pub const MAX_DIRECTORY_DISPLAY_LEN: usize = 64;
+
+/// Validates a human-readable Layer-1 directory display string (`pen_name`, `handle`,
+/// `device_name`, `subpen.name`, `share.display_name`): `<= 64` chars, printable, rejecting
+/// all ASCII control chars (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), Unicode
+/// BiDi/line controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`, `U+061C`,
+/// `U+2028`, `U+2029`), and any other Unicode control characters.
+pub fn validate_directory_display_str(field: &str, s: &str) -> Result<()> {
+    if s.chars().count() > MAX_DIRECTORY_DISPLAY_LEN {
+        return Err(DagError::InvalidName(format!(
+            "{field} exceeds maximum length of {MAX_DIRECTORY_DISPLAY_LEN} characters"
+        )));
+    }
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp < 0x20
+            || cp == 0x7F
+            || (0x80..=0x9F).contains(&cp)
+            || matches!(
+                cp,
+                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
+            )
+            || ch.is_control()
+        {
+            return Err(DagError::InvalidName(format!(
+                "{field} contains forbidden control or bidirectional character U+{cp:04X}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Layer-1 human-readable member/device metadata (encrypted under `GMK`, never in Layer-0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberProfile {
@@ -141,6 +177,29 @@ pub struct DirectorySnapshot {
     pub members: BTreeMap<Ed25519PublicKey, MemberProfile>,
     pub subpens: BTreeMap<SubPenId, SubPenProfile>,
     pub shares: BTreeMap<String, ShareDefinition>,
+}
+
+impl DirectorySnapshot {
+    /// Validates all human-readable display fields in this snapshot against
+    /// [`validate_directory_display_str`].
+    pub fn validate_display_fields(&self) -> Result<()> {
+        validate_directory_display_str("pen_name", &self.pen_name)?;
+        validate_directory_display_str("pen_slug", &self.pen_slug)?;
+        for profile in self.members.values() {
+            validate_directory_display_str("member.handle", &profile.handle)?;
+            validate_directory_display_str("member.device_name", &profile.device_name)?;
+        }
+        for profile in self.subpens.values() {
+            validate_directory_display_str("subpen.name", &profile.name)?;
+            validate_directory_display_str("subpen.slug", &profile.slug)?;
+        }
+        for (key, share) in &self.shares {
+            validate_directory_display_str("share.key", key)?;
+            validate_directory_display_str("share.share_slug", &share.share_slug)?;
+            validate_directory_display_str("share.display_name", &share.display_name)?;
+        }
+        Ok(())
+    }
 }
 
 impl CanonicalCbor for DirectorySnapshot {
@@ -374,6 +433,7 @@ pub fn encrypt_directory(
     author_pubkey: &Ed25519PublicKey,
     snapshot: &DirectorySnapshot,
 ) -> Result<EncryptedDirectory> {
+    snapshot.validate_display_fields()?;
     let plaintext = snapshot.to_canonical_cbor()?;
     encrypt_directory_bytes(
         gmk,
@@ -405,5 +465,7 @@ pub fn decrypt_directory(
         author_pubkey,
         encrypted,
     )?;
-    DirectorySnapshot::from_canonical_cbor(&plaintext)
+    let snapshot = DirectorySnapshot::from_canonical_cbor(&plaintext)?;
+    snapshot.validate_display_fields()?;
+    Ok(snapshot)
 }

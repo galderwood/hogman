@@ -288,6 +288,11 @@ pub struct PenClientRecord {
     pub allowed_relay_urls: Vec<Url>,
     pub status: PenLifecycleStatus,
     pub directory: Option<DirectorySnapshot>,
+    /// Monotonic out-of-log directory sequence pin within `(owner_epoch, gmk_epoch)`.
+    /// Reset to `0` whenever `(owner_epoch, gmk_epoch)` advances; prevents a rogue
+    /// registry from rolling back a published directory within the same epoch.
+    #[serde(default)]
+    pub directory_seq: u64,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -305,6 +310,7 @@ impl fmt::Debug for PenClientRecord {
             .field("min_owner_epoch", &self.min_owner_epoch)
             .field("gmk_epoch", &self.gmk_epoch)
             .field("head_seq", &self.head_seq)
+            .field("directory_seq", &self.directory_seq)
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -351,6 +357,7 @@ impl PenClientRecord {
             allowed_relay_urls,
             status: PenLifecycleStatus::Active,
             directory,
+            directory_seq: 0,
             gmk: None,
         }
     }
@@ -385,6 +392,7 @@ impl PenClientRecord {
             allowed_relay_urls: Vec::new(),
             status: PenLifecycleStatus::Active,
             directory: None,
+            directory_seq: 0,
             gmk: None,
         }
     }

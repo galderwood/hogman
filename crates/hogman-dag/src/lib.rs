@@ -183,13 +183,15 @@ pub use crate::acme_proof::{
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
-    DeviceKeyPop, DirectorySnapshot, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey,
-    Ed25519Signature, EncryptedDirectory, EntryHash, Gmk, GrantId, GroupId, HybridKemKeyPair,
-    HybridKemPublicKey, KeyCommit, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
-    ScopeSalt, ShareDefinition, SigAlg, SubPenId, SubPenProfile, WrapAlg, WrappedGmk,
-    X25519PublicKey, X25519SecretKey, compute_key_commit, decrypt_directory, decrypt_directory_bytes,
-    derive_pen_transport_key, encrypt_directory, encrypt_directory_bytes, sign_device_pop,
-    unwrap_gmk, validate_mlkem_ek, validate_x25519_public_key, verify_device_pop, wrap_gmk,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DeviceKeyPop, DirectorySnapshot, DirectorySnapshotBody,
+    DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EncryptedDirectory,
+    EntryHash, Gmk, GrantId, GroupId, HybridKemKeyPair, HybridKemPublicKey, KeyCommit,
+    MAX_DIRECTORY_DISPLAY_LEN, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
+    ScopeSalt, ShareDefinition, SigAlg, SignedDirectorySnapshot, SubPenId, SubPenProfile, WrapAlg,
+    WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit, decrypt_directory,
+    decrypt_directory_bytes, derive_pen_transport_key, encrypt_directory, encrypt_directory_bytes,
+    sign_device_pop, unwrap_gmk, validate_directory_display_str, validate_mlkem_ek,
+    validate_x25519_public_key, verify_device_pop, wrap_gmk,
 };
 pub use crate::invite::{
     BindKey, InviteBindMac, InviteId, InviteSecret, InviteSubmission, SubmitToken, SubmitTokenHash,

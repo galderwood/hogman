@@ -395,10 +395,20 @@ impl CertManager {
         Ok(acct)
     }
 
-    fn account_builder(&self) -> Result<AccountBuilder> {
-        match &self.config.custom_root_pem_path {
-            Some(path) => Account::builder_with_root(path)
-                .map_err(|e| AcmeError::Protocol(format!("failed to load ACME root CA: {e}"))),
+    pub(super) fn account_builder(&self) -> Result<AccountBuilder> {
+        match self.resolved_custom_root_pem.as_deref() {
+            Some(pem_bytes) => {
+                // Materialize the already-validated in-memory PEM strictly into a private 0600
+                // ephemeral file inside our 0700 storage directory (immediately unlinked on drop)
+                // so `instant-acme` never re-opens any caller-configured path from disk.
+                let ephemeral_pem = crate::storage::create_ephemeral_0600_file(
+                    self.storage.root_dir(),
+                    "custom-root",
+                    pem_bytes,
+                )?;
+                Account::builder_with_root(ephemeral_pem.path())
+                    .map_err(|e| AcmeError::Protocol(format!("failed to load ACME root CA: {e}")))
+            }
             None => Account::builder()
                 .map_err(|e| AcmeError::Protocol(format!("failed to init ACME client: {e}"))),
         }

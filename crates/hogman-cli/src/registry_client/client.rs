@@ -1,9 +1,6 @@
 //! Hardened HTTPS client implementation, request-proof signing, pagination,
 //! and fail-closed response sanitization for `hogman-registry`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId,
     InviteId, InviteSubmission, SignedLogEntry, SubmitToken, SubmitTokenHash, WrappedGmk,
@@ -13,82 +10,27 @@ use url::Url;
 
 use crate::state::validate_control_plane_url;
 
+#[cfg(test)]
+pub(super) use super::wire::MAX_ERROR_BODY_BYTES;
+pub(super) use super::wire::ensure_success_status;
+use super::wire::{
+    canonical_request_auth_message, generate_nonce_hex, normalized_url_authority,
+    read_bounded_response, unix_now_secs,
+};
 use super::types::{
     AppendEntryRequest, CreatePenRequest, PendingInviteView, RegisterInviteRequest,
-    WireEntriesPage, WireErrorBody,
+    WireEntriesPage,
 };
 use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
-    EntriesMeta, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP,
-    MAX_RESPONSE_BYTES, MAX_TOTAL_SYNC_BYTES, MAX_TOTAL_SYNC_ENTRIES, REQUEST_AUTH_DOMAIN,
-    RegisterInviteResponse, RegistryClientError, Result, StoredEntry, WrapUpload,
+    DirectoryPutResponse, EntriesMeta, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP, MAX_DIRECTORY_BODY_BYTES, MAX_RESPONSE_BYTES, MAX_TOTAL_SYNC_BYTES,
+    MAX_TOTAL_SYNC_ENTRIES, RegisterInviteResponse, RegistryClientError, Result, StoredEntry,
+    WrapUpload,
 };
-
-/// Hard upper bound on JSON error response bodies inspected for safe ASCII diagnostics.
-pub(super) const MAX_ERROR_BODY_BYTES: usize = 1024;
 
 /// Maximum number of pages fetched during a single paginated entries sync (infinite-loop guard).
 const MAX_ENTRIES_PAGES: usize = 10_000;
-
-/// Normalizes a registry `url::Url` into its canonical lowercase ASCII `host[:port]` authority,
-/// omitting default ports (`:443` for `https` and `:80` for `http`), matching `hogman-registry`'s
-/// `normalize_authority` byte-for-byte.
-pub fn normalized_url_authority(url: &Url) -> Result<String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| RegistryClientError::Config("registry URL missing host".to_owned()))?
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host.bytes().any(|b| {
-            !b.is_ascii()
-                || b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
-        })
-    {
-        return Err(RegistryClientError::Config(
-            "registry URL host contains invalid authority characters".to_owned(),
-        ));
-    }
-    match url.port() {
-        Some(443) | Some(80) | None => Ok(host),
-        Some(port) => Ok(format!("{host}:{port}")),
-    }
-}
-
-/// Builds the canonical 7-line `\n`-terminated `hogman-registry-auth-v2` signing transcript
-/// matching `hogman-registry/src/api.rs` byte-for-byte:
-///
-/// `hogman-registry-auth-v2\n{authority}\n{method}\n{path_and_query}\n{ts}\n{nonce_hex}\n{body_blake3_hex}\n`
-pub fn canonical_request_auth_message(
-    authority: &str,
-    method: &str,
-    path_and_query: &str,
-    timestamp_unix: i64,
-    nonce_hex: &str,
-    body: &[u8],
-) -> Vec<u8> {
-    let body_blake3_hex = hex::encode(blake3::hash(body).as_bytes());
-    format!(
-        "{REQUEST_AUTH_DOMAIN}\n{authority}\n{method}\n{path_and_query}\n{timestamp_unix}\n{nonce_hex}\n{body_blake3_hex}\n"
-    )
-    .into_bytes()
-}
-
-fn generate_nonce_hex() -> Result<String> {
-    let mut nonce = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| RegistryClientError::Protocol("OS CSPRNG failed generating nonce".to_owned()))?;
-    Ok(hex::encode(nonce))
-}
-
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// Hardened HTTPS client for `hogman-registry`.
 #[derive(Debug, Clone)]
@@ -624,54 +566,61 @@ impl RegistryClient {
         let wrapped = WrappedGmk::from_canonical_cbor(&resp_bytes)?;
         Ok(Some(wrapped))
     }
-}
 
-fn is_safe_printable_ascii(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
-}
-
-pub(super) fn ensure_success_status(status: StatusCode, body: &[u8]) -> Result<()> {
-    if status.is_success() {
-        return Ok(());
-    }
-    let canonical = status
-        .canonical_reason()
-        .unwrap_or("unexpected HTTP status")
-        .to_owned();
-    let message = if body.len() <= MAX_ERROR_BODY_BYTES
-        && let Ok(parsed) = serde_json::from_slice::<WireErrorBody>(body)
-        && is_safe_printable_ascii(&parsed.error)
-    {
-        parsed.error
-    } else {
-        canonical
-    };
-    Err(RegistryClientError::HttpStatus {
-        status: status.as_u16(),
-        message,
-    })
-}
-
-async fn read_bounded_response(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
-    {
-        return Err(RegistryClientError::Protocol(format!(
-            "registry HTTP response Content-Length {cl} exceeds maximum {max_bytes} byte limit"
-        )));
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| RegistryClientError::Transport(format!("failed reading response body: {err}")))?
-    {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
+    /// Publishes an owner-signed canonical CBOR [`hogman_dag::SignedDirectorySnapshot`]
+    /// (`PUT /v2/pens/{group_id}/directory`).
+    pub async fn put_directory(
+        &self,
+        group_id: &GroupId,
+        sk: &Ed25519SecretKey,
+        cbor_bytes: &[u8],
+    ) -> Result<DirectoryPutResponse> {
+        if cbor_bytes.len() > MAX_DIRECTORY_BODY_BYTES {
             return Err(RegistryClientError::Protocol(format!(
-                "registry HTTP response body exceeded maximum {max_bytes} byte limit"
+                "directory snapshot ({} bytes) exceeds maximum {MAX_DIRECTORY_BODY_BYTES} byte limit",
+                cbor_bytes.len()
             )));
         }
-        out.extend_from_slice(&chunk);
+        let rel_path = format!("/v2/pens/{}/directory", group_id.to_hex());
+        let (status, resp_bytes) = self
+            .send_signed(
+                sk,
+                Method::PUT,
+                &rel_path,
+                cbor_bytes.to_vec(),
+                Some("application/cbor"),
+            )
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+        serde_json::from_slice(&resp_bytes).map_err(|err| {
+            RegistryClientError::Protocol(format!("invalid DirectoryPutResponse JSON: {err}"))
+        })
     }
-    Ok(out)
+
+    /// Fetches the latest owner-signed canonical CBOR [`hogman_dag::SignedDirectorySnapshot`]
+    /// (`GET /v2/pens/{group_id}/directory`), strictly capped at [`MAX_DIRECTORY_BODY_BYTES`].
+    ///
+    /// Returns `Ok(None)` on `404 Not Found`.
+    pub async fn get_directory(
+        &self,
+        group_id: &GroupId,
+        sk: &Ed25519SecretKey,
+    ) -> Result<Option<Vec<u8>>> {
+        let rel_path = format!("/v2/pens/{}/directory", group_id.to_hex());
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk,
+                Method::GET,
+                &rel_path,
+                Vec::new(),
+                None,
+                MAX_DIRECTORY_BODY_BYTES,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure_success_status(status, &resp_bytes)?;
+        Ok(Some(resp_bytes))
+    }
 }

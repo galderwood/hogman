@@ -1,0 +1,87 @@
+//! Live Hogman V2 desktop client daemon runtime:
+//! - Per-pen [`hogman_net::endpoint::ManagedPenEndpoint`] managed via
+//!   [`hogman_net::endpoint::PenEndpointManager`]
+//! - Per-pen [`crate::blind_proxy::BlindConnectProxy`] dialing `hogman-hostd` over
+//!   `iroh` (`ALPN_WEB`) with live [`DynamicShareHostResolver`] and peer Layer-0 gossip
+//! - Zero-cloud-kill-switch [`Layer0RevocationVerifier`] and signed SSE `/watch` +
+//!   periodic reconciliation loop
+//! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot`
+//!   publishing + [`LiveAdminActionExecutor`] for the Local Admin UI.
+
+mod executor;
+mod prompt_prep;
+mod reconcile;
+mod resolver;
+mod revocation;
+mod runtime;
+mod snapshots;
+mod sync_loop;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use hogman_dag::{Ed25519PublicKey, GroupId};
+
+pub use executor::LiveAdminActionExecutor;
+pub use resolver::{
+    DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
+    extract_recent_gossip_cbor,
+};
+pub use revocation::Layer0RevocationVerifier;
+pub use runtime::DaemonRuntime;
+pub use snapshots::{build_admin_dashboard_snapshot, build_native_host_snapshot};
+pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
+
+/// Default background reconciliation interval for each active pen (30 seconds).
+pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default initial reconnect backoff for the registry SSE `/watch` stream (1 second).
+pub const DEFAULT_SSE_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Default maximum reconnect backoff for the registry SSE `/watch` stream (30 seconds).
+pub const DEFAULT_SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Configuration for starting [`DaemonRuntime`].
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Local client state directory (`client_state.json`, `keys/`, `logs/`, etc.).
+    pub state_dir: PathBuf,
+    /// Optional local `0600` Unix socket path for `UnixDaemonSnapshotServer`.
+    pub socket_path: Option<PathBuf>,
+    /// Periodic reconciliation interval per active pen (default `30 s`).
+    pub sync_interval: Duration,
+    /// Initial SSE reconnect backoff (default `1 s`).
+    pub sse_initial_backoff: Duration,
+    /// Maximum SSE reconnect backoff (default `30 s`).
+    pub sse_max_backoff: Duration,
+    /// Explicitly permit loopback plaintext `http://` control-plane URLs (tests only).
+    pub allow_insecure_http: bool,
+    /// Allow binding `iroh` endpoints with zero relays (direct-only local tests).
+    pub allow_relay_disabled: bool,
+    /// Optional explicit IP socket bind addresses for `iroh` endpoints (empty = default).
+    pub bind_addrs: Vec<SocketAddr>,
+    /// Optional direct host socket hints keyed by `(GroupId, host_pubkey)` (tests / LAN hints).
+    pub direct_addrs: HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>,
+}
+
+impl DaemonConfig {
+    /// Creates a production-default [`DaemonConfig`] rooted at `state_dir`.
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            socket_path: None,
+            sync_interval: DEFAULT_DAEMON_SYNC_INTERVAL,
+            sse_initial_backoff: DEFAULT_SSE_INITIAL_BACKOFF,
+            sse_max_backoff: DEFAULT_SSE_MAX_BACKOFF,
+            allow_insecure_http: false,
+            allow_relay_disabled: false,
+            bind_addrs: Vec::new(),
+            direct_addrs: HashMap::new(),
+        }
+    }
+}

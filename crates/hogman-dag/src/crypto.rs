@@ -623,7 +623,7 @@ const ML_KEM_768_POLYVEC_BYTES: usize = 1152;
 ///    until `encapsulate()`).
 /// 2. Validates construction via `aws-lc-rs` `EncapsulationKey::new(&ML_KEM_768, ...)`.
 pub fn validate_mlkem_ek(ek: &MlKem768EncapsulationKey) -> Result<()> {
-    for chunk in ek.as_bytes()[..ML_KEM_768_POLYVEC_BYTES].chunks_exact(3) {
+    for chunk in ek.as_bytes()[..ML_KEM_768_POLYVEC_BYTES].as_chunks::<3>().0 {
         let c0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0f) << 8);
         let c1 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
         if c0 >= ML_KEM_Q || c1 >= ML_KEM_Q {

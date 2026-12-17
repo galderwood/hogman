@@ -49,6 +49,9 @@ pub enum RelayError {
     #[error("peer not authorized by registry ACL")]
     UnauthorizedPeer,
 
+    #[error("relay capacity exhausted: {0}")]
+    CapacityFull(String),
+
     #[error("invalid relay configuration: {0}")]
     Config(String),
 

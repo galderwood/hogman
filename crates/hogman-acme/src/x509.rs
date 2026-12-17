@@ -253,6 +253,13 @@ pub fn verify_leaf_cert_single_san(
 
 /// Parses a PEM certificate chain into DER certificates (leaf first).
 pub fn parse_pem_cert_chain(cert_pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    if cert_pem.len() > crate::MAX_CERT_CHAIN_BYTES {
+        return Err(AcmeError::Protocol(format!(
+            "certificate PEM size ({} bytes) exceeds maximum allowed {} bytes",
+            cert_pem.len(),
+            crate::MAX_CERT_CHAIN_BYTES
+        )));
+    }
     let mut reader = std::io::BufReader::new(cert_pem.as_bytes());
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut reader) {
@@ -799,6 +806,15 @@ mod tests {
         ]);
         assert!(matches!(
             parse_leaf_cert(&dup_aki_cert),
+            Err(AcmeError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn parse_pem_cert_chain_rejects_oversized_chain_over_1mib() {
+        let oversized = "A".repeat(crate::MAX_CERT_CHAIN_BYTES + 1);
+        assert!(matches!(
+            parse_pem_cert_chain(&oversized),
             Err(AcmeError::Protocol(_))
         ));
     }

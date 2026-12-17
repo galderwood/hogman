@@ -9,19 +9,33 @@
 //! 5. Active-epoch equivocation scoping, co-signed `RotateRecoveryKey`, and compaction spine protection
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::acme_proof::{
+    AcmeGrantProofBundle, verify_acme_owner_rotate, verify_acme_root_grant,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant,
+};
 use crate::crypto::{
-    DnsScopeCommit, Ed25519PublicKey, EntryHash, GrantId, GroupId, HybridKemPublicKey, KeyCommit,
-    ScopeSalt, SigAlg, SubPenId, WrapAlg, verify_device_pop,
+    DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId,
+    HybridKemPublicKey, KeyCommit, ScopeSalt, SigAlg, SubPenId, WrapAlg, verify_device_pop,
 };
 use crate::log::{
-    CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry, WrapBlobKey,
+    CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry,
+    SubPenAdminDelegation, WrapBlobKey,
 };
 use crate::names::{ShareLabel, compute_dns_scope_commit};
 use crate::recovery::{EncryptedRecoveryDk, RECOVERY_DK_CIPHERTEXT_LEN};
 use crate::{DagError, PROTOCOL_VERSION, ROLLBACK_RETENTION_DAYS, Result};
+
+/// Maximum number of non-anchor in-memory rollback snapshots retained alongside the
+/// irreversible rollback floor anchor and active checkpoint (`#4322 #9`).
+///
+/// Prevents quadratic snapshot-clone memory growth on long Layer-0 chains while still
+/// supporting full 30-day `RotateOwner` rollback (replaying from the nearest cached
+/// anchor when rolling back beyond the 64-entry hot cache).
+pub const MAX_IN_MEMORY_SNAPSHOTS: usize = 64;
 
 /// Verifier abstraction separating strict V2.0 cryptographic verification
 /// ([`StrictV2Verifier`]) from future algorithm-agility upgrades and tests.
@@ -81,7 +95,11 @@ pub struct SupersededRecord {
     pub superseded_day: u64,
 }
 
-/// Point-in-time state snapshot retained per `seq` to support 30-day `RotateOwner` rollback.
+/// Point-in-time state snapshot retained for `RotateOwner` rollback.
+///
+/// Uses a compact `(snapshot_seq, active_from_seq, spine_seqs)` representation instead
+/// of cloning the full `active_seqs` set on every entry, and shares `ActiveCheckpoint`
+/// via `Arc` to eliminate quadratic memory growth (`#4322 #9`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshot {
     pub active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
@@ -89,12 +107,47 @@ pub struct StateSnapshot {
     pub subpen_members: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     pub subpen_admins: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     pub subpen_commits: BTreeMap<SubPenId, DnsScopeCommit>,
+    pub subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     pub grants: BTreeMap<GrantId, CertGrant>,
     pub revoked_grants: BTreeSet<GrantId>,
     pub min_sig_alg: SigAlg,
     pub min_wrap_alg: WrapAlg,
-    pub active_seqs: BTreeSet<u64>,
-    pub checkpoint: Option<ActiveCheckpoint>,
+    pub snapshot_seq: u64,
+    pub active_from_seq: u64,
+    pub spine_seqs: Vec<u64>,
+    pub checkpoint: Option<Arc<ActiveCheckpoint>>,
+}
+
+impl StateSnapshot {
+    /// Materializes the exact `active_seqs` set at `self.snapshot_seq`.
+    pub fn active_seqs_set(&self) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        for &s in &self.spine_seqs {
+            out.insert(s);
+        }
+        if self.active_from_seq <= self.snapshot_seq {
+            for s in self.active_from_seq..=self.snapshot_seq {
+                out.insert(s);
+            }
+        }
+        out
+    }
+
+    fn all_active_seqs_match(&self, mut pred: impl FnMut(u64) -> bool) -> bool {
+        for &s in &self.spine_seqs {
+            if !pred(s) {
+                return false;
+            }
+        }
+        if self.active_from_seq <= self.snapshot_seq {
+            for s in self.active_from_seq..=self.snapshot_seq {
+                if !pred(s) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Outcome of inspecting a conflicting/duplicate Layer-0 log entry at `seq <= head_seq`.
@@ -132,15 +185,17 @@ pub struct AuthorityState {
     entry_gmk_epochs: BTreeMap<u64, u64>,
     entry_floors: BTreeMap<u64, (SigAlg, WrapAlg)>,
     active_seqs: BTreeSet<u64>,
-    checkpoint: Option<ActiveCheckpoint>,
+    checkpoint: Option<Arc<ActiveCheckpoint>>,
     anchor_checkpoint_seq: Option<u64>,
     snapshots: BTreeMap<u64, StateSnapshot>,
     archived_at_day: BTreeMap<u64, u64>,
     superseded_retained: Vec<SupersededRecord>,
 
     owner_epoch: u64,
+    genesis_pk_owner: Ed25519PublicKey,
     pk_owner: Ed25519PublicKey,
     owner_key_alg: SigAlg,
+    owner_rotate_sig: Option<Ed25519Signature>,
     retired_owner_pks: BTreeSet<Ed25519PublicKey>,
     last_owner_rot_seq: u64,
 
@@ -172,6 +227,7 @@ pub struct AuthorityState {
     subpen_members: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     subpen_admins: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     subpen_commits: BTreeMap<SubPenId, DnsScopeCommit>,
+    subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     grants: BTreeMap<GrantId, CertGrant>,
     revoked_grants: BTreeSet<GrantId>,
     ever_grants: BTreeSet<GrantId>,
@@ -348,11 +404,14 @@ impl AuthorityState {
             subpen_members: BTreeMap::new(),
             subpen_admins: BTreeMap::new(),
             subpen_commits: BTreeMap::new(),
+            subpen_admin_delegations: BTreeMap::new(),
             grants: BTreeMap::new(),
             revoked_grants: BTreeSet::new(),
             min_sig_alg,
             min_wrap_alg,
-            active_seqs: active_seqs.clone(),
+            snapshot_seq: 1,
+            active_from_seq: 1,
+            spine_seqs: Vec::new(),
             checkpoint: None,
         };
         let mut snapshots = BTreeMap::new();
@@ -372,8 +431,10 @@ impl AuthorityState {
             archived_at_day: BTreeMap::new(),
             superseded_retained: Vec::new(),
             owner_epoch: 1,
+            genesis_pk_owner: pk_owner,
             pk_owner,
             owner_key_alg,
+            owner_rotate_sig: None,
             retired_owner_pks: BTreeSet::new(),
             last_owner_rot_seq: 1,
             recovery_epoch: 1,
@@ -400,6 +461,7 @@ impl AuthorityState {
             subpen_members: BTreeMap::new(),
             subpen_admins: BTreeMap::new(),
             subpen_commits: BTreeMap::new(),
+            subpen_admin_delegations: BTreeMap::new(),
             grants: BTreeMap::new(),
             revoked_grants: BTreeSet::new(),
             ever_grants: BTreeSet::new(),
@@ -482,9 +544,11 @@ impl AuthorityState {
         }
 
         // 3. Walk and cryptographically verify the spine from Genesis up to cp_seq.
+        let genesis_pk_owner = genesis_state.genesis_pk_owner;
         let mut cur_owner_epoch = genesis_state.owner_epoch;
         let mut cur_pk_owner = genesis_state.pk_owner;
         let mut cur_owner_key_alg = genesis_state.owner_key_alg;
+        let mut cur_owner_rotate_sig: Option<Ed25519Signature> = None;
         let mut retired_owner_pks = BTreeSet::new();
         let mut last_owner_rot_seq = 1u64;
 
@@ -551,7 +615,9 @@ impl AuthorityState {
                     "spine entry algorithm violates Genesis floor".to_owned(),
                 ));
             }
-            if entry.body.seq == last_spine_seq + 1 && entry.body.prev_hash != last_spine_hash {
+            if last_spine_seq.checked_add(1) == Some(entry.body.seq)
+                && entry.body.prev_hash != last_spine_hash
+            {
                 return Err(DagError::InvalidLog(format!(
                     "spine hash chain broken at seq {}",
                     entry.body.seq
@@ -565,7 +631,7 @@ impl AuthorityState {
                             "spine RotateOwner must be signed by active pk_recovery".to_owned(),
                         ));
                     }
-                    let expected_owner_epoch = cur_owner_epoch + 1;
+                    let expected_owner_epoch = checked_next(cur_owner_epoch, "owner_epoch")?;
                     if entry.body.owner_epoch != expected_owner_epoch
                         || op.new_owner_epoch != expected_owner_epoch
                     {
@@ -604,9 +670,10 @@ impl AuthorityState {
                                 .to_owned(),
                         ));
                     }
+                    let expected_ro_seq = checked_next(op.rollback_to_seq, "rollback_to_seq")?;
                     if op.rollback_to_seq < last_owner_rot_seq
                         || op.rollback_to_seq < last_rec_rot_seq
-                        || entry.body.seq != op.rollback_to_seq + 1
+                        || entry.body.seq != expected_ro_seq
                     {
                         return Err(DagError::RollbackRejected(format!(
                             "spine RotateOwner seq/rollback_to_seq invalid at seq {}",
@@ -619,11 +686,19 @@ impl AuthorityState {
                             op.gmk_epoch, cur_max_seen_gmk_epoch
                         )));
                     }
+                    verify_acme_owner_rotate(
+                        &cur_pk_recovery,
+                        &group_id,
+                        op.new_owner_epoch,
+                        &op.pk_owner_new,
+                        &op.ns1_rotate_sig,
+                    )?;
 
                     retired_owner_pks.insert(cur_pk_owner);
                     cur_owner_epoch = expected_owner_epoch;
                     cur_pk_owner = op.pk_owner_new;
                     cur_owner_key_alg = op.pk_owner_new_alg;
+                    cur_owner_rotate_sig = Some(op.ns1_rotate_sig);
                     last_owner_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
                     op.gmk_epoch
@@ -635,7 +710,7 @@ impl AuthorityState {
                             entry.body.owner_epoch
                         )));
                     }
-                    let expected_rec_epoch = cur_recovery_epoch + 1;
+                    let expected_rec_epoch = checked_next(cur_recovery_epoch, "recovery_epoch")?;
                     if entry.body.recovery_epoch != expected_rec_epoch
                         || op.new_recovery_epoch != expected_rec_epoch
                     {
@@ -740,7 +815,8 @@ impl AuthorityState {
                 "duplicate entry_hash at latest_checkpoint_entry".to_owned(),
             ));
         }
-        if cp_seq == last_spine_seq + 1 && latest_checkpoint_entry.body.prev_hash != last_spine_hash
+        if last_spine_seq.checked_add(1) == Some(cp_seq)
+            && latest_checkpoint_entry.body.prev_hash != last_spine_hash
         {
             return Err(DagError::InvalidLog(
                 "latest_checkpoint_entry prev_hash does not match preceding spine entry".to_owned(),
@@ -856,6 +932,40 @@ impl AuthorityState {
                 }
             }
         }
+        for (&(sp_id, dev_pk), del) in &blob.subpen_admin_delegations {
+            if !blob
+                .subpen_admins
+                .get(&sp_id)
+                .is_some_and(|admins| admins.contains(&dev_pk))
+            {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob subpen_admin_delegations references non-admin device"
+                        .to_owned(),
+                ));
+            }
+            if del.owner_epoch < 1 || del.owner_epoch > cur_owner_epoch {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob subpen_admin_delegations has out-of-range owner_epoch"
+                        .to_owned(),
+                ));
+            }
+            let Some(commit) = blob.subpen_commits.get(&sp_id) else {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob subpen_admin_delegations references unknown Sub-Pen".to_owned(),
+                ));
+            };
+            if del.owner_epoch == cur_owner_epoch {
+                verify_acme_subpen_delegation(
+                    &cur_pk_owner,
+                    &group_id,
+                    del.owner_epoch,
+                    &sp_id,
+                    &dev_pk,
+                    commit,
+                    &del.ns1_delegation_sig,
+                )?;
+            }
+        }
         for (gid, g) in &blob.active_grants {
             if g.grant_id != *gid {
                 return Err(DagError::InvalidLog(
@@ -867,17 +977,48 @@ impl AuthorityState {
                     "CheckpointBlob active_grants intersects revoked_grants".to_owned(),
                 ));
             }
+            if g.owner_epoch < 1 || g.owner_epoch > cur_owner_epoch {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob CertGrant has out-of-range owner_epoch".to_owned(),
+                ));
+            }
             g.host_pubkey.validate()?;
             g.issuer_pubkey.validate()?;
-            if let CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } = &g.scope
-                && blob.subpen_commits.get(subpen_id) != Some(dns_scope_commit)
-            {
-                return Err(DagError::InvalidLog(
-                    "CheckpointBlob Sub-Pen grant commit does not match subpen_commits".to_owned(),
-                ));
+            match &g.scope {
+                CertGrantScope::RootPen => {
+                    if g.owner_epoch == cur_owner_epoch && g.issuer_pubkey == cur_pk_owner {
+                        verify_acme_root_grant(
+                            &g.issuer_pubkey,
+                            &group_id,
+                            g.owner_epoch,
+                            &g.grant_id,
+                            &g.host_pubkey,
+                            &g.ns1_grant_sig,
+                        )?;
+                    }
+                }
+                CertGrantScope::SubPen {
+                    subpen_id,
+                    dns_scope_commit,
+                } => {
+                    if blob.subpen_commits.get(subpen_id) != Some(dns_scope_commit) {
+                        return Err(DagError::InvalidLog(
+                            "CheckpointBlob Sub-Pen grant commit does not match subpen_commits"
+                                .to_owned(),
+                        ));
+                    }
+                    if g.owner_epoch == cur_owner_epoch {
+                        verify_acme_subpen_grant(
+                            &g.issuer_pubkey,
+                            &group_id,
+                            g.owner_epoch,
+                            &g.grant_id,
+                            &g.host_pubkey,
+                            dns_scope_commit,
+                            &g.ns1_grant_sig,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -894,10 +1035,10 @@ impl AuthorityState {
             Some(cp_seq)
         };
 
-        let active_checkpoint = ActiveCheckpoint {
+        let active_checkpoint = Arc::new(ActiveCheckpoint {
             entry_hash: cp_hash,
             blob: blob.clone(),
-        };
+        });
         let ever_grants: BTreeSet<GrantId> = blob
             .active_grants
             .keys()
@@ -910,17 +1051,25 @@ impl AuthorityState {
             .map(|&pk| (pk, cur_pk_recovery))
             .collect();
 
+        let spine_seqs_before_cp: Vec<u64> = active_seqs
+            .iter()
+            .copied()
+            .filter(|&s| s < cp_seq)
+            .collect();
         let cp_snap = StateSnapshot {
             active_devices: blob.active_devices.clone(),
             revoked_pubkeys: blob.revoked_pubkeys.clone(),
             subpen_members: blob.subpen_members.clone(),
             subpen_admins: blob.subpen_admins.clone(),
             subpen_commits: blob.subpen_commits.clone(),
+            subpen_admin_delegations: blob.subpen_admin_delegations.clone(),
             grants: blob.active_grants.clone(),
             revoked_grants: blob.revoked_grants.clone(),
             min_sig_alg: blob.min_sig_alg,
             min_wrap_alg: blob.min_wrap_alg,
-            active_seqs: active_seqs.clone(),
+            snapshot_seq: cp_seq,
+            active_from_seq: cp_seq,
+            spine_seqs: spine_seqs_before_cp,
             checkpoint: Some(active_checkpoint.clone()),
         };
         snapshots.insert(cp_seq, cp_snap);
@@ -939,8 +1088,10 @@ impl AuthorityState {
             archived_at_day: BTreeMap::new(),
             superseded_retained: Vec::new(),
             owner_epoch: cur_owner_epoch,
+            genesis_pk_owner,
             pk_owner: cur_pk_owner,
             owner_key_alg: cur_owner_key_alg,
+            owner_rotate_sig: cur_owner_rotate_sig,
             retired_owner_pks,
             last_owner_rot_seq,
             recovery_epoch: cur_recovery_epoch,
@@ -967,11 +1118,13 @@ impl AuthorityState {
             subpen_members: blob.subpen_members.clone(),
             subpen_admins: blob.subpen_admins.clone(),
             subpen_commits: blob.subpen_commits.clone(),
+            subpen_admin_delegations: blob.subpen_admin_delegations.clone(),
             grants: blob.active_grants.clone(),
             revoked_grants: blob.revoked_grants.clone(),
             ever_grants,
             clock_day: 0,
         };
+        state.prune_excess_snapshots();
         state.check_invariants()?;
 
         // 6. Replay all post-checkpoint tail entries cleanly.
@@ -1062,7 +1215,7 @@ impl AuthorityState {
         }
 
         // Strict linear chain seq == head_seq + 1 and prev_hash == head_hash.
-        let expected_seq = self.head_seq + 1;
+        let expected_seq = checked_next(self.head_seq, "head_seq")?;
         if entry.body.seq != expected_seq {
             return Err(DagError::InvalidLog(format!(
                 "linear chain violation: expected seq {expected_seq}, got {}",
@@ -1167,7 +1320,7 @@ impl AuthorityState {
                     ));
                 }
                 op.recovery_wrap.eph_x25519_pk.validate()?;
-                let expected_gmk_epoch = self.max_seen_gmk_epoch + 1;
+                let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
                 if op.gmk_epoch != expected_gmk_epoch {
                     return Err(DagError::InvalidLog(format!(
                         "RevokeDevice gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -1184,6 +1337,8 @@ impl AuthorityState {
                 self.quarantined_pins.insert(dev, self.pk_recovery);
                 remove_from_all_subpens(&mut self.subpen_members, &dev);
                 remove_from_all_subpens(&mut self.subpen_admins, &dev);
+                self.subpen_admin_delegations
+                    .retain(|&(_, pk), _| pk != dev);
                 self.gmk_epoch = gmk_epoch;
                 self.max_seen_gmk_epoch = gmk_epoch;
                 self.key_commit = key_commit;
@@ -1234,7 +1389,7 @@ impl AuthorityState {
                     &op.new_device_ek,
                     &op.new_device_pop,
                 )?;
-                let expected_gmk_epoch = self.max_seen_gmk_epoch + 1;
+                let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
                 if op.gmk_epoch != expected_gmk_epoch {
                     return Err(DagError::InvalidLog(format!(
                         "Relink gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -1257,6 +1412,8 @@ impl AuthorityState {
                 self.quarantined_pins.insert(old_dev, self.pk_recovery);
                 remove_from_all_subpens(&mut self.subpen_members, &old_dev);
                 remove_from_all_subpens(&mut self.subpen_admins, &old_dev);
+                self.subpen_admin_delegations
+                    .retain(|&(_, pk), _| pk != old_dev);
                 self.active_devices.insert(new_rec.device_pubkey, new_rec);
                 self.gmk_epoch = gmk_epoch;
                 self.max_seen_gmk_epoch = gmk_epoch;
@@ -1272,17 +1429,26 @@ impl AuthorityState {
                         "GrantSubPenAdmin target device is not active".to_owned(),
                     ));
                 }
-                if let Some(existing_commit) = self.subpen_commits.get(&op.subpen_id) {
-                    if !existing_commit.ct_eq(&op.dns_scope_commit) {
-                        return Err(DagError::InvalidLog(
-                            "GrantSubPenAdmin cannot alter an established Sub-Pen dns_scope_commit"
-                                .to_owned(),
-                        ));
-                    }
-                } else {
-                    self.subpen_commits
-                        .insert(op.subpen_id, op.dns_scope_commit);
+                if let Some(existing_commit) = self.subpen_commits.get(&op.subpen_id)
+                    && !existing_commit.ct_eq(&op.dns_scope_commit)
+                {
+                    return Err(DagError::InvalidLog(
+                        "GrantSubPenAdmin cannot alter an established Sub-Pen dns_scope_commit"
+                            .to_owned(),
+                    ));
                 }
+                verify_acme_subpen_delegation(
+                    &self.pk_owner,
+                    &self.group_id,
+                    self.owner_epoch,
+                    &op.subpen_id,
+                    &op.device_pubkey,
+                    &op.dns_scope_commit,
+                    &op.ns1_delegation_sig,
+                )?;
+                self.subpen_commits
+                    .entry(op.subpen_id)
+                    .or_insert(op.dns_scope_commit);
                 self.subpen_members
                     .entry(op.subpen_id)
                     .or_default()
@@ -1291,6 +1457,13 @@ impl AuthorityState {
                     .entry(op.subpen_id)
                     .or_default()
                     .insert(op.device_pubkey);
+                self.subpen_admin_delegations.insert(
+                    (op.subpen_id, op.device_pubkey),
+                    SubPenAdminDelegation {
+                        owner_epoch: self.owner_epoch,
+                        ns1_delegation_sig: op.ns1_delegation_sig,
+                    },
+                );
                 self.commit_append(entry, hash, floor_at_write);
             }
             LogOp::RevokeSubPenAdmin(op) => {
@@ -1309,6 +1482,8 @@ impl AuthorityState {
                 if let Some(set) = self.subpen_admins.get_mut(&op.subpen_id) {
                     set.remove(&op.device_pubkey);
                 }
+                self.subpen_admin_delegations
+                    .remove(&(op.subpen_id, op.device_pubkey));
                 self.commit_append(entry, hash, floor_at_write);
             }
             LogOp::SubPenAddMember(op) => {
@@ -1391,6 +1566,14 @@ impl AuthorityState {
                 match &op.scope {
                     CertGrantScope::RootPen => {
                         self.require_owner(&entry)?;
+                        verify_acme_root_grant(
+                            &entry.body.author,
+                            &self.group_id,
+                            self.owner_epoch,
+                            &op.grant_id,
+                            &op.host_pubkey,
+                            &op.ns1_grant_sig,
+                        )?;
                     }
                     CertGrantScope::SubPen {
                         subpen_id,
@@ -1415,6 +1598,15 @@ impl AuthorityState {
                                     .to_owned(),
                             ));
                         }
+                        verify_acme_subpen_grant(
+                            &entry.body.author,
+                            &self.group_id,
+                            self.owner_epoch,
+                            &op.grant_id,
+                            &op.host_pubkey,
+                            dns_scope_commit,
+                            &op.ns1_grant_sig,
+                        )?;
                     }
                 }
                 let grant = CertGrant {
@@ -1422,6 +1614,8 @@ impl AuthorityState {
                     host_pubkey: op.host_pubkey,
                     scope: op.scope.clone(),
                     issuer_pubkey: entry.body.author,
+                    owner_epoch: self.owner_epoch,
+                    ns1_grant_sig: op.ns1_grant_sig,
                 };
                 self.grants.insert(op.grant_id, grant);
                 self.ever_grants.insert(op.grant_id);
@@ -1500,12 +1694,13 @@ impl AuthorityState {
                 self.entry_gmk_epochs.insert(seq, self.gmk_epoch);
                 self.entry_floors.insert(seq, floor_at_write);
                 self.active_seqs.insert(seq);
-                self.checkpoint = Some(ActiveCheckpoint {
+                self.checkpoint = Some(Arc::new(ActiveCheckpoint {
                     entry_hash: hash,
                     blob,
-                });
+                }));
                 let snap = self.take_snapshot();
                 self.snapshots.insert(seq, snap);
+                self.prune_excess_snapshots();
             }
             LogOp::RaiseAlgFloor(op) => {
                 self.require_same_epochs(&entry)?;
@@ -1555,7 +1750,7 @@ impl AuthorityState {
                         self.owner_epoch, entry.body.owner_epoch
                     )));
                 }
-                let expected_rec_epoch = self.recovery_epoch + 1;
+                let expected_rec_epoch = checked_next(self.recovery_epoch, "recovery_epoch")?;
                 if entry.body.recovery_epoch != expected_rec_epoch
                     || op.new_recovery_epoch != expected_rec_epoch
                 {
@@ -1615,7 +1810,7 @@ impl AuthorityState {
                 }
                 op.recovery_wrap.eph_x25519_pk.validate()?;
 
-                let expected_gmk_epoch = self.max_seen_gmk_epoch + 1;
+                let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
                 if op.gmk_epoch != expected_gmk_epoch {
                     return Err(DagError::InvalidLog(format!(
                         "RotateRecoveryKey gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -1667,7 +1862,7 @@ impl AuthorityState {
                 "RotateOwner must be signed by active pk_recovery".to_owned(),
             ));
         }
-        let expected_owner_epoch = self.owner_epoch + 1;
+        let expected_owner_epoch = checked_next(self.owner_epoch, "owner_epoch")?;
         if entry.body.owner_epoch != expected_owner_epoch
             || op.new_owner_epoch != expected_owner_epoch
         {
@@ -1711,6 +1906,13 @@ impl AuthorityState {
                 "RotateOwner EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
             ));
         }
+        verify_acme_owner_rotate(
+            &self.pk_recovery,
+            &self.group_id,
+            op.new_owner_epoch,
+            &op.pk_owner_new,
+            &op.ns1_rotate_sig,
+        )?;
 
         let rb_seq = op.rollback_to_seq;
         if rb_seq < self.last_owner_rot_seq
@@ -1736,41 +1938,38 @@ impl AuthorityState {
         }
 
         // Strict reconstructibility & 30-day retention guard (Quint Edge Case #1).
-        let snap = self.snapshots.get(&rb_seq).cloned().ok_or_else(|| {
+        let base_retained = self.is_seq_retained(rb_seq);
+        if !base_retained {
+            return Err(DagError::RollbackRejected(format!(
+                "rollback_to_seq {rb_seq} snapshot was garbage-collected (> {ROLLBACK_RETENTION_DAYS}d)"
+            )));
+        }
+        let snap = self.reconstruct_snapshot_at(rb_seq).ok_or_else(|| {
             DagError::RollbackRejected(format!(
                 "rollback_to_seq {rb_seq} snapshot was garbage-collected (> {ROLLBACK_RETENTION_DAYS}d)"
             ))
         })?;
-        let base_retained = self.active_seqs.contains(&rb_seq)
-            || self
-                .archived_at_day
-                .get(&rb_seq)
-                .is_some_and(|&day| self.clock_day.saturating_sub(day) <= ROLLBACK_RETENTION_DAYS);
-        let deps_retained = snap
-            .active_seqs
-            .iter()
-            .all(|s| {
-                self.snapshots.contains_key(s)
-                    || (self
-                        .entries
-                        .get(s)
-                        .is_some_and(|e| e.body.op.is_spine_op())
-                        && snap
-                            .checkpoint
-                            .as_ref()
-                            .is_some_and(|cp| *s < cp.blob.seq))
-            })
-            && snap
-                .checkpoint
-                .as_ref()
-                .is_none_or(|cp| self.snapshots.contains_key(&cp.blob.seq));
-        if !base_retained || !deps_retained {
+        let deps_retained = snap.all_active_seqs_match(|s| {
+            self.is_seq_retained(s)
+                || (self
+                    .entries
+                    .get(&s)
+                    .is_some_and(|e| e.body.op.is_spine_op())
+                    && snap
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|cp| s < cp.blob.seq))
+        }) && snap
+            .checkpoint
+            .as_ref()
+            .is_none_or(|cp| self.is_seq_retained(cp.blob.seq));
+        if !deps_retained {
             return Err(DagError::RollbackRejected(format!(
                 "reconstructibility guard rejected rollback_to_seq {rb_seq}: depends on expired/GC'd Checkpoint or history"
             )));
         }
 
-        let new_seq = rb_seq + 1;
+        let new_seq = checked_next(rb_seq, "rollback_to_seq")?;
         if entry.body.seq != new_seq {
             return Err(DagError::RollbackRejected(format!(
                 "RotateOwner seq must be rollback_to_seq + 1 ({new_seq}), got {}",
@@ -1787,7 +1986,7 @@ impl AuthorityState {
         }
 
         // Monotonic GMK epoch across rollback (Quint Edge Case #3).
-        let expected_gmk_epoch = self.max_seen_gmk_epoch + 1;
+        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
         if op.gmk_epoch != expected_gmk_epoch {
             return Err(DagError::RollbackRejected(format!(
                 "RotateOwner gmk_epoch must be max_seen_gmk_epoch + 1 ({expected_gmk_epoch}), got {}",
@@ -1819,16 +2018,24 @@ impl AuthorityState {
 
         let floor_at_write = (self.min_sig_alg, self.min_wrap_alg);
 
+        // Update active_seqs and archived_at_day cleanly.
+        let mut new_active_seqs = snap.active_seqs_set();
+        new_active_seqs.insert(new_seq);
+        self.archived_at_day
+            .retain(|&k, _| k <= rb_seq && !new_active_seqs.contains(&k));
+
         // Restore roster from snapshot, atomically revoking stolen device pubkeys.
         let mut restored_active = snap.active_devices;
         let mut restored_revoked = snap.revoked_pubkeys;
         let mut restored_sp_members = snap.subpen_members;
         let mut restored_sp_admins = snap.subpen_admins;
+        let mut restored_sp_delegations = snap.subpen_admin_delegations;
         for rev_dev in &op.revoked_device_pubkeys {
             restored_active.remove(rev_dev);
             restored_revoked.insert(*rev_dev);
             remove_from_all_subpens(&mut restored_sp_members, rev_dev);
             remove_from_all_subpens(&mut restored_sp_admins, rev_dev);
+            restored_sp_delegations.retain(|&(_, pk), _| pk != *rev_dev);
         }
 
         // Unquarantine restored honest devices; quarantine newly revoked stolen devices.
@@ -1842,22 +2049,18 @@ impl AuthorityState {
         let new_min_sig = self.min_sig_alg.max(snap.min_sig_alg);
         let new_min_wrap = self.min_wrap_alg.max(snap.min_wrap_alg);
 
-        // Update active_seqs and archived_at_day cleanly.
-        let mut new_active_seqs = snap.active_seqs;
-        new_active_seqs.insert(new_seq);
-        self.archived_at_day
-            .retain(|&k, _| k <= rb_seq && !new_active_seqs.contains(&k));
-
         let new_pk_owner = op.pk_owner_new;
         let new_pk_owner_alg = op.pk_owner_new_alg;
         let new_gmk_epoch = op.gmk_epoch;
         let new_key_commit = op.key_commit;
+        let new_owner_rotate_sig = op.ns1_rotate_sig;
 
         // Commit state updates.
         self.retired_owner_pks.insert(self.pk_owner);
         self.owner_epoch = expected_owner_epoch;
         self.pk_owner = new_pk_owner;
         self.owner_key_alg = new_pk_owner_alg;
+        self.owner_rotate_sig = Some(new_owner_rotate_sig);
         self.last_owner_rot_seq = new_seq;
 
         // Unfreeze pen!
@@ -1877,6 +2080,7 @@ impl AuthorityState {
         self.subpen_members = restored_sp_members;
         self.subpen_admins = restored_sp_admins;
         self.subpen_commits = snap.subpen_commits;
+        self.subpen_admin_delegations = restored_sp_delegations;
         self.grants = snap.grants;
         self.revoked_grants = snap.revoked_grants;
         // Note: `self.ever_grants` is intentionally NOT rolled back so rolled-back
@@ -1885,6 +2089,14 @@ impl AuthorityState {
         self.head_seq = new_seq;
         self.active_seqs = new_active_seqs;
         self.checkpoint = snap.checkpoint;
+        if let Some(ref cp) = self.checkpoint {
+            // Re-pin the restored active checkpoint in `self.snapshots` if it had been evicted.
+            if !self.snapshots.contains_key(&cp.blob.seq)
+                && let Some(cp_snap) = self.reconstruct_snapshot_at(cp.blob.seq)
+            {
+                self.snapshots.insert(cp.blob.seq, cp_snap);
+            }
+        }
         if self.anchor_checkpoint_seq.is_some_and(|anchor| rb_seq < anchor) {
             self.anchor_checkpoint_seq = None;
         }
@@ -1895,6 +2107,7 @@ impl AuthorityState {
 
         let new_snap = self.take_snapshot();
         self.snapshots.insert(new_seq, new_snap);
+        self.prune_excess_snapshots();
 
         Ok(hash)
     }
@@ -1945,33 +2158,57 @@ impl AuthorityState {
             return Ok(EquivocationOutcome::Identical);
         }
 
-        // Active-epoch pk_owner equivocation -> FREEZE pen until RotateOwner.
+        // Active-epoch pk_owner equivocation -> FREEZE pen ONLY when BOTH the
+        // existing committed entry at `target_seq` AND the incoming conflicting entry
+        // were authored by the active `pk_owner` in the active `owner_epoch` (`#4322 #8`).
+        // If a SubPenAdmin won a 409 race at `target_seq`, a stale replayed `pk_owner`
+        // entry (or a SubPenAdmin entry colliding with an owner/admin winner) returns
+        // `Err(DagError::SequenceConflict)` WITHOUT freezing!
         if !self.frozen
-            && candidate.body.author == self.pk_owner
             && target_epoch == self.owner_epoch
             && target_seq > self.last_owner_rot_seq
             && target_seq <= self.head_seq
             && candidate.body.sig_alg >= self.min_sig_alg
-            && self
-                .entries
-                .get(&target_seq)
-                .is_some_and(|e| e.body.owner_epoch == self.owner_epoch)
+            && let Some(existing) = self.entries.get(&target_seq)
+            && existing.body.owner_epoch == self.owner_epoch
         {
-            self.frozen = true;
-            self.equiv_seq = Some(target_seq);
-            self.frozen_at_head_seq = Some(self.head_seq);
-            self.active_equiv_seen = true;
-            return Ok(EquivocationOutcome::Frozen {
-                owner_epoch: self.owner_epoch,
-                seq: target_seq,
-            });
+            if candidate.body.author == self.pk_owner {
+                if existing.body.author == self.pk_owner {
+                    self.frozen = true;
+                    self.equiv_seq = Some(target_seq);
+                    self.frozen_at_head_seq = Some(self.head_seq);
+                    self.active_equiv_seen = true;
+                    return Ok(EquivocationOutcome::Frozen {
+                        owner_epoch: self.owner_epoch,
+                        seq: target_seq,
+                    });
+                }
+                return Err(DagError::SequenceConflict {
+                    owner_epoch: target_epoch,
+                    seq: target_seq,
+                });
+            }
+            let is_active_subpen_admin = self
+                .active_devices
+                .get(&candidate.body.author)
+                .is_some_and(|rec| rec.key_alg >= self.min_sig_alg)
+                && self
+                    .subpen_admins
+                    .values()
+                    .any(|admins| admins.contains(&candidate.body.author));
+            if is_active_subpen_admin {
+                return Err(DagError::SequenceConflict {
+                    owner_epoch: target_epoch,
+                    seq: target_seq,
+                });
+            }
         }
 
         // Retired-epoch fork -> safely ignored without changing freeze state!
         if self.retired_owner_pks.contains(&candidate.body.author)
             && target_epoch < self.owner_epoch
         {
-            self.retired_equiv_ignored_count += 1;
+            self.retired_equiv_ignored_count = self.retired_equiv_ignored_count.saturating_add(1);
             return Ok(EquivocationOutcome::IgnoredRetiredEpoch {
                 retired_owner_epoch: target_epoch,
                 seq: target_seq,
@@ -1986,9 +2223,10 @@ impl AuthorityState {
     /// Builds the exact [`CheckpointBlob`] corresponding to the current state for
     /// an `EmitCheckpoint` entry at `seq = head_seq + 1`.
     pub fn build_checkpoint_blob(&self) -> Result<CheckpointBlob> {
+        let next_seq = checked_next(self.head_seq, "head_seq")?;
         Ok(CheckpointBlob {
             group_id: self.group_id,
-            seq: self.head_seq + 1,
+            seq: next_seq,
             prev_hash: self.head_hash(),
             owner_epoch: self.owner_epoch,
             recovery_epoch: self.recovery_epoch,
@@ -2007,6 +2245,7 @@ impl AuthorityState {
             subpen_members: self.subpen_members.clone(),
             subpen_admins: self.subpen_admins.clone(),
             subpen_commits: self.subpen_commits.clone(),
+            subpen_admin_delegations: self.subpen_admin_delegations.clone(),
             active_grants: self.grants.clone(),
             revoked_grants: self.revoked_grants.clone(),
         })
@@ -2072,6 +2311,11 @@ impl AuthorityState {
                 "ACME CertGrant is not active".to_owned(),
             ));
         };
+        if grant.owner_epoch != self.owner_epoch {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+            ));
+        }
         if !self.is_host_active(&req.host_pubkey) {
             return Err(DagError::Unauthorized(
                 "ACME host_pubkey is not an active compliant host".to_owned(),
@@ -2126,13 +2370,28 @@ impl AuthorityState {
                             .to_owned(),
                     ));
                 }
-                if !issuer_is_active_owner
-                    && !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id)
-                {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
-                            .to_owned(),
-                    ));
+                if !issuer_is_active_owner {
+                    if !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id) {
+                        return Err(DagError::Unauthorized(
+                            "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
+                                .to_owned(),
+                        ));
+                    }
+                    let Some(del) = self
+                        .subpen_admin_delegations
+                        .get(&(*subpen_id, grant.issuer_pubkey))
+                    else {
+                        return Err(DagError::Unauthorized(
+                            "Sub-Pen ACME CertGrant issuer is missing ns1 delegation attestation"
+                                .to_owned(),
+                        ));
+                    };
+                    if del.owner_epoch != self.owner_epoch {
+                        return Err(DagError::Unauthorized(
+                            "Sub-Pen Admin delegation was issued in a superseded owner_epoch"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 Ok(grant)
             }
@@ -2143,6 +2402,139 @@ impl AuthorityState {
                 "RootPen CertGrant cannot authorize Sub-Pen share without Sub-Pen scope".to_owned(),
             )),
         }
+    }
+
+    /// Builds the zero-CBOR cryptographic `ns1` proof bundle for an active `CertGrant`
+    /// (`#4322 #3`) so `hogman-registry` can return verifiable Ed25519 attestations to
+    /// Go `challenge-dns` without any CBOR parsing.
+    pub fn acme_grant_proof_bundle(&self, grant_id: &GrantId) -> Result<AcmeGrantProofBundle> {
+        if self.frozen {
+            return Err(DagError::Equivocation {
+                owner_epoch: self.owner_epoch,
+                seq: self.equiv_seq.unwrap_or(self.head_seq),
+            });
+        }
+        if self.revoked_grants.contains(grant_id) {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant has been revoked".to_owned(),
+            ));
+        }
+        let Some(grant) = self.grants.get(grant_id) else {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant is not active".to_owned(),
+            ));
+        };
+        if grant.owner_epoch != self.owner_epoch {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+            ));
+        }
+        if !self.is_host_active(&grant.host_pubkey) {
+            return Err(DagError::Unauthorized(
+                "ACME host_pubkey is not an active compliant host".to_owned(),
+            ));
+        }
+        let issuer_is_active_owner =
+            grant.issuer_pubkey == self.pk_owner && self.owner_key_alg >= self.min_sig_alg;
+
+        let (subpen_id, delegation_sig) = match &grant.scope {
+            CertGrantScope::RootPen => {
+                if !issuer_is_active_owner {
+                    return Err(DagError::Unauthorized(
+                        "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
+                            .to_owned(),
+                    ));
+                }
+                (None, None)
+            }
+            CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            } => {
+                let Some(active_commit) = self.subpen_commits.get(subpen_id) else {
+                    return Err(DagError::Unauthorized(
+                        "Sub-Pen commitment no longer active".to_owned(),
+                    ));
+                };
+                if !active_commit.ct_eq(dns_scope_commit) {
+                    return Err(DagError::Unauthorized(
+                        "Sub-Pen grant commitment does not match active Layer-0 Sub-Pen commitment"
+                            .to_owned(),
+                    ));
+                }
+                if issuer_is_active_owner {
+                    (Some(*subpen_id), None)
+                } else {
+                    if !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id) {
+                        return Err(DagError::Unauthorized(
+                            "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
+                                .to_owned(),
+                        ));
+                    }
+                    let Some(del) = self
+                        .subpen_admin_delegations
+                        .get(&(*subpen_id, grant.issuer_pubkey))
+                    else {
+                        return Err(DagError::Unauthorized(
+                            "missing ns1 delegation signature for active SubPenAdmin".to_owned(),
+                        ));
+                    };
+                    if del.owner_epoch != self.owner_epoch {
+                        return Err(DagError::Unauthorized(
+                            "SubPenAdmin delegation was signed in a superseded owner_epoch"
+                                .to_owned(),
+                        ));
+                    }
+                    (Some(*subpen_id), Some(del.ns1_delegation_sig))
+                }
+            }
+        };
+
+        if self.owner_epoch > 1 && self.owner_rotate_sig.is_none() {
+            return Err(DagError::InvalidLog(
+                "missing ns1 owner rotation attestation signature for owner_epoch > 1".to_owned(),
+            ));
+        }
+
+        Ok(AcmeGrantProofBundle {
+            owner_epoch: self.owner_epoch,
+            pk_owner: self.pk_owner,
+            pk_recovery: self.pk_recovery,
+            issuer_pubkey: grant.issuer_pubkey,
+            grant_sig: grant.ns1_grant_sig,
+            subpen_id,
+            delegation_sig,
+            owner_rotate_sig: self.owner_rotate_sig,
+        })
+    }
+
+    /// Verifies that this pen's Layer-0 authority state matches the pinned
+    /// `(expected_genesis_hash, expected_pk_owner)` from an out-of-band invite or
+    /// persisted client pin (`#4322 #1`), rejecting fake-pen Genesis swaps.
+    pub fn verify_genesis_pin(
+        &self,
+        expected_genesis_hash: &EntryHash,
+        expected_pk_owner: &Ed25519PublicKey,
+    ) -> Result<()> {
+        if *expected_genesis_hash == EntryHash::ZERO {
+            return Err(DagError::Unauthorized(
+                "expected genesis_hash pin must be non-zero".to_owned(),
+            ));
+        }
+        expected_pk_owner.validate()?;
+        if self.genesis_hash() != *expected_genesis_hash {
+            return Err(DagError::Unauthorized(
+                "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
+                    .to_owned(),
+            ));
+        }
+        if self.genesis_pk_owner != *expected_pk_owner && self.pk_owner != *expected_pk_owner {
+            return Err(DagError::Unauthorized(
+                "owner public key mismatch against pinned pk_owner (possible fake-pen swap)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns `true` iff `device` is an active pen member, an admin of `subpen_id`,
@@ -2266,7 +2658,7 @@ impl AuthorityState {
                         "Inv1 failed: epoch monotonicity broken at seq {s}"
                     )));
                 }
-                if s == prev_s + 1 && e.body.prev_hash != prev_h {
+                if prev_s.checked_add(1) == Some(s) && e.body.prev_hash != prev_h {
                     return Err(DagError::InvalidLog(format!(
                         "Inv1 failed: chain link broken at seq {s}"
                     )));
@@ -2333,7 +2725,7 @@ impl AuthorityState {
                     .entry_gmk_epochs
                     .get(&ro.rollback_to_seq)
                     .is_none_or(|&g| ro.gmk_epoch > g);
-                if s != ro.rollback_to_seq + 1
+                if ro.rollback_to_seq.checked_add(1) != Some(s)
                     || !hash_ok
                     || !gmk_ok
                     || !self.active_seqs.contains(&s)
@@ -2348,24 +2740,43 @@ impl AuthorityState {
                 }
             }
         }
+        if self.snapshots.len() > MAX_IN_MEMORY_SNAPSHOTS + 3 {
+            return Err(DagError::InvalidLog(format!(
+                "Inv3 failed: in-memory snapshots ({}) exceeded bound {}",
+                self.snapshots.len(),
+                MAX_IN_MEMORY_SNAPSHOTS + 3
+            )));
+        }
+        if !self.snapshots.contains_key(&self.head_seq) {
+            return Err(DagError::InvalidLog(
+                "Inv3 failed: head_seq missing snapshot".to_owned(),
+            ));
+        }
+        let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
+        if self.anchor_checkpoint_seq.is_none_or(|a| min_floor >= a)
+            && !self.snapshots.contains_key(&min_floor)
+        {
+            return Err(DagError::InvalidLog(format!(
+                "Inv3 failed: rollback floor anchor seq {min_floor} missing snapshot"
+            )));
+        }
         if !self.active_seqs.iter().all(|&s| {
-            self.snapshots.contains_key(&s)
-                || (self.anchor_checkpoint_seq.is_some_and(|a| s < a)
-                    && self
-                        .entries
-                        .get(&s)
-                        .is_some_and(|e| e.body.op.is_spine_op()))
+            s < min_floor
+                || self.snapshots.contains_key(&s)
+                || self.entries.contains_key(&s)
         }) {
             return Err(DagError::InvalidLog(
-                "Inv3 failed: active_seqs missing snapshot".to_owned(),
+                "Inv3 failed: active_seqs entry not reconstructible".to_owned(),
             ));
         }
         for (&k, &day) in &self.archived_at_day {
-            if self.clock_day.saturating_sub(day) <= ROLLBACK_RETENTION_DAYS
+            if k >= min_floor
+                && self.clock_day.saturating_sub(day) <= ROLLBACK_RETENTION_DAYS
                 && !self.snapshots.contains_key(&k)
+                && !self.entries.contains_key(&k)
             {
                 return Err(DagError::InvalidLog(format!(
-                    "Inv3 failed: non-expired archived seq {k} missing snapshot"
+                    "Inv3 failed: non-expired archived seq {k} not reconstructible"
                 )));
             }
         }
@@ -2496,6 +2907,18 @@ impl AuthorityState {
         self.entry_hashes[&self.head_seq]
     }
 
+    /// Returns the canonical `EntryHash` of the pen's `Genesis` entry (`seq = 1`).
+    #[inline]
+    pub fn genesis_hash(&self) -> EntryHash {
+        self.entry_hashes[&1]
+    }
+
+    /// Returns the initial `pk_owner` committed in the pen's `Genesis` entry (`seq = 1`).
+    #[inline]
+    pub const fn genesis_pk_owner(&self) -> Ed25519PublicKey {
+        self.genesis_pk_owner
+    }
+
     #[inline]
     pub const fn owner_epoch(&self) -> u64 {
         self.owner_epoch
@@ -2504,6 +2927,11 @@ impl AuthorityState {
     #[inline]
     pub const fn pk_owner(&self) -> Ed25519PublicKey {
         self.pk_owner
+    }
+
+    #[inline]
+    pub const fn owner_rotate_sig(&self) -> Option<Ed25519Signature> {
+        self.owner_rotate_sig
     }
 
     #[inline]
@@ -2622,6 +3050,13 @@ impl AuthorityState {
     }
 
     #[inline]
+    pub fn subpen_admin_delegations(
+        &self,
+    ) -> &BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation> {
+        &self.subpen_admin_delegations
+    }
+
+    #[inline]
     pub fn active_grants(&self) -> &BTreeMap<GrantId, CertGrant> {
         &self.grants
     }
@@ -2638,7 +3073,7 @@ impl AuthorityState {
 
     #[inline]
     pub fn checkpoint(&self) -> Option<&ActiveCheckpoint> {
-        self.checkpoint.as_ref()
+        self.checkpoint.as_deref()
     }
 
     #[inline]
@@ -2654,6 +3089,13 @@ impl AuthorityState {
     #[inline]
     pub fn has_snapshot(&self, seq: u64) -> bool {
         self.snapshots.contains_key(&seq)
+    }
+
+    /// Returns the number of snapshots currently cached in memory (strictly bounded
+    /// to at most `MAX_IN_MEMORY_SNAPSHOTS + 3`).
+    #[inline]
+    pub fn snapshot_count(&self) -> usize {
+        self.snapshots.len()
     }
 
     #[inline]
@@ -2743,23 +3185,274 @@ impl AuthorityState {
         self.active_seqs.insert(seq);
         let snap = self.take_snapshot();
         self.snapshots.insert(seq, snap);
+        self.prune_excess_snapshots();
     }
 
     fn take_snapshot(&self) -> StateSnapshot {
+        let active_from_seq = self
+            .checkpoint
+            .as_ref()
+            .map_or(1, |cp| cp.blob.seq);
+        let spine_seqs: Vec<u64> = self
+            .active_seqs
+            .iter()
+            .copied()
+            .filter(|&s| s < active_from_seq)
+            .collect();
         StateSnapshot {
             active_devices: self.active_devices.clone(),
             revoked_pubkeys: self.revoked_pubkeys.clone(),
             subpen_members: self.subpen_members.clone(),
             subpen_admins: self.subpen_admins.clone(),
             subpen_commits: self.subpen_commits.clone(),
+            subpen_admin_delegations: self.subpen_admin_delegations.clone(),
             grants: self.grants.clone(),
             revoked_grants: self.revoked_grants.clone(),
             min_sig_alg: self.min_sig_alg,
             min_wrap_alg: self.min_wrap_alg,
-            active_seqs: self.active_seqs.clone(),
+            snapshot_seq: self.head_seq,
+            active_from_seq,
+            spine_seqs,
             checkpoint: self.checkpoint.clone(),
         }
     }
+
+    /// Bounds in-memory rollback snapshots to at most `MAX_IN_MEMORY_SNAPSHOTS` recent
+    /// entries plus the irreversible rollback floor anchor, retained cold-start anchor,
+    /// and active checkpoint (`#4322 #9`).
+    fn prune_excess_snapshots(&mut self) {
+        let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
+        let active_cp_seq = self.checkpoint.as_ref().map(|cp| cp.blob.seq);
+        let retained_anchor_seq = self
+            .anchor_checkpoint_seq
+            .filter(|&seq| seq >= min_floor && self.is_seq_retained(seq));
+
+        self.snapshots.retain(|&seq, _| {
+            seq >= min_floor || Some(seq) == active_cp_seq || Some(seq) == retained_anchor_seq
+        });
+
+        let non_pinned: Vec<u64> = self
+            .snapshots
+            .keys()
+            .copied()
+            .filter(|&seq| {
+                seq != min_floor
+                    && Some(seq) != active_cp_seq
+                    && Some(seq) != retained_anchor_seq
+            })
+            .collect();
+        if non_pinned.len() > MAX_IN_MEMORY_SNAPSHOTS {
+            let excess = non_pinned.len() - MAX_IN_MEMORY_SNAPSHOTS;
+            for seq in non_pinned.into_iter().take(excess) {
+                self.snapshots.remove(&seq);
+            }
+        }
+    }
+
+    fn is_seq_retained(&self, seq: u64) -> bool {
+        self.active_seqs.contains(&seq)
+            || self
+                .archived_at_day
+                .get(&seq)
+                .is_some_and(|&day| self.clock_day.saturating_sub(day) <= ROLLBACK_RETENTION_DAYS)
+    }
+
+    /// Returns the `StateSnapshot` at `target_seq` from the in-memory hot cache or, if
+    /// evicted by [`MAX_IN_MEMORY_SNAPSHOTS`], deterministically replays already-verified
+    /// Layer-0 entries from the nearest earlier cached snapshot up to `target_seq`.
+    fn reconstruct_snapshot_at(&self, target_seq: u64) -> Option<StateSnapshot> {
+        if let Some(snap) = self.snapshots.get(&target_seq) {
+            return Some(snap.clone());
+        }
+        let (&anchor_seq, anchor_snap) = self.snapshots.range(..target_seq).next_back()?;
+        let mut snap = anchor_snap.clone();
+        let mut cur_gmk_epoch = *self.entry_gmk_epochs.get(&anchor_seq)?;
+        let mut cur_max_seen_gmk = snap
+            .checkpoint
+            .as_ref()
+            .map_or(cur_gmk_epoch, |cp| cp.blob.max_seen_gmk_epoch.max(cur_gmk_epoch));
+        let mut cur_key_commit = self.key_commit_at_or_before(anchor_seq)?;
+
+        for s in anchor_seq.checked_add(1)?..=target_seq {
+            let entry = self.entries.get(&s)?;
+            let hash = *self.entry_hashes.get(&s)?;
+            if let Some(&g) = self.entry_gmk_epochs.get(&s) {
+                cur_gmk_epoch = g;
+                cur_max_seen_gmk = cur_max_seen_gmk.max(g);
+            }
+            if let Some((_, kc, _)) = entry.body.op.recovery_wrap_info() {
+                cur_key_commit = *kc;
+            }
+            match &entry.body.op {
+                LogOp::AddDevice(op) => {
+                    snap.active_devices.insert(
+                        op.device_pubkey,
+                        DeviceRecord {
+                            device_pubkey: op.device_pubkey,
+                            key_alg: op.device_key_alg,
+                            ek: op.device_ek.clone(),
+                            is_host: op.is_host,
+                        },
+                    );
+                }
+                LogOp::RevokeDevice(op) => {
+                    snap.active_devices.remove(&op.device_pubkey);
+                    snap.revoked_pubkeys.insert(op.device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_members, &op.device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_admins, &op.device_pubkey);
+                    snap.subpen_admin_delegations
+                        .retain(|&(_, pk), _| pk != op.device_pubkey);
+                }
+                LogOp::Relink(op) => {
+                    snap.active_devices.remove(&op.old_device_pubkey);
+                    snap.revoked_pubkeys.insert(op.old_device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_members, &op.old_device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_admins, &op.old_device_pubkey);
+                    snap.subpen_admin_delegations
+                        .retain(|&(_, pk), _| pk != op.old_device_pubkey);
+                    snap.active_devices.insert(
+                        op.new_device_pubkey,
+                        DeviceRecord {
+                            device_pubkey: op.new_device_pubkey,
+                            key_alg: op.new_device_key_alg,
+                            ek: op.new_device_ek.clone(),
+                            is_host: op.is_host,
+                        },
+                    );
+                }
+                LogOp::GrantSubPenAdmin(op) => {
+                    snap.subpen_commits
+                        .entry(op.subpen_id)
+                        .or_insert(op.dns_scope_commit);
+                    snap.subpen_members
+                        .entry(op.subpen_id)
+                        .or_default()
+                        .insert(op.device_pubkey);
+                    snap.subpen_admins
+                        .entry(op.subpen_id)
+                        .or_default()
+                        .insert(op.device_pubkey);
+                    snap.subpen_admin_delegations.insert(
+                        (op.subpen_id, op.device_pubkey),
+                        SubPenAdminDelegation {
+                            owner_epoch: entry.body.owner_epoch,
+                            ns1_delegation_sig: op.ns1_delegation_sig,
+                        },
+                    );
+                }
+                LogOp::RevokeSubPenAdmin(op) => {
+                    if let Some(set) = snap.subpen_admins.get_mut(&op.subpen_id) {
+                        set.remove(&op.device_pubkey);
+                    }
+                    snap.subpen_admin_delegations
+                        .remove(&(op.subpen_id, op.device_pubkey));
+                }
+                LogOp::SubPenAddMember(op) => {
+                    snap.subpen_members
+                        .entry(op.subpen_id)
+                        .or_default()
+                        .insert(op.device_pubkey);
+                }
+                LogOp::SubPenRemoveMember(op) => {
+                    if let Some(set) = snap.subpen_members.get_mut(&op.subpen_id) {
+                        set.remove(&op.device_pubkey);
+                    }
+                }
+                LogOp::IssueCertGrant(op) => {
+                    snap.grants.insert(
+                        op.grant_id,
+                        CertGrant {
+                            grant_id: op.grant_id,
+                            host_pubkey: op.host_pubkey,
+                            scope: op.scope.clone(),
+                            issuer_pubkey: entry.body.author,
+                            owner_epoch: entry.body.owner_epoch,
+                            ns1_grant_sig: op.ns1_grant_sig,
+                        },
+                    );
+                }
+                LogOp::RevokeGrant(op) => {
+                    snap.grants.remove(&op.grant_id);
+                    snap.revoked_grants.insert(op.grant_id);
+                }
+                LogOp::RaiseAlgFloor(op) => {
+                    snap.min_sig_alg = op.new_min_sig_alg;
+                    snap.min_wrap_alg = op.new_min_wrap_alg;
+                }
+                LogOp::EmitCheckpoint(op) => {
+                    let blob = CheckpointBlob {
+                        group_id: self.group_id,
+                        seq: s,
+                        prev_hash: entry.body.prev_hash,
+                        owner_epoch: self.owner_epoch,
+                        recovery_epoch: self.recovery_epoch,
+                        pk_owner: self.pk_owner,
+                        owner_key_alg: self.owner_key_alg,
+                        pk_recovery: self.pk_recovery,
+                        recovery_key_alg: self.recovery_key_alg,
+                        ek_recovery: self.ek_recovery.clone(),
+                        min_sig_alg: snap.min_sig_alg,
+                        min_wrap_alg: snap.min_wrap_alg,
+                        gmk_epoch: cur_gmk_epoch,
+                        max_seen_gmk_epoch: cur_max_seen_gmk,
+                        key_commit: cur_key_commit,
+                        active_devices: snap.active_devices.clone(),
+                        revoked_pubkeys: snap.revoked_pubkeys.clone(),
+                        subpen_members: snap.subpen_members.clone(),
+                        subpen_admins: snap.subpen_admins.clone(),
+                        subpen_commits: snap.subpen_commits.clone(),
+                        subpen_admin_delegations: snap.subpen_admin_delegations.clone(),
+                        active_grants: snap.grants.clone(),
+                        revoked_grants: snap.revoked_grants.clone(),
+                    };
+                    if blob.blob_hash().ok()? != op.checkpoint_blob_hash {
+                        return None;
+                    }
+                    // Promote any spine ops in the previous uncompacted range into spine_seqs.
+                    if snap.active_from_seq < s {
+                        for k in snap.active_from_seq..s {
+                            if self
+                                .entries
+                                .get(&k)
+                                .is_some_and(|e| e.body.op.is_spine_op())
+                                && !snap.spine_seqs.contains(&k)
+                            {
+                                snap.spine_seqs.push(k);
+                            }
+                        }
+                        snap.spine_seqs.sort_unstable();
+                    }
+                    snap.active_from_seq = s;
+                    snap.checkpoint = Some(Arc::new(ActiveCheckpoint {
+                        entry_hash: hash,
+                        blob,
+                    }));
+                }
+                LogOp::Genesis(_) | LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_) => {
+                    // Spine ops are always pinned at or below `min_floor`, so replay
+                    // after `anchor_seq` never crosses a spine op.
+                    return None;
+                }
+            }
+            snap.snapshot_seq = s;
+        }
+        Some(snap)
+    }
+
+    fn key_commit_at_or_before(&self, seq: u64) -> Option<KeyCommit> {
+        for (&_s, entry) in self.entries.range(..=seq).rev() {
+            if let Some((_, kc, _)) = entry.body.op.recovery_wrap_info() {
+                return Some(*kc);
+            }
+        }
+        self.checkpoint.as_ref().map(|cp| cp.blob.key_commit)
+    }
+}
+
+#[inline]
+fn checked_next(val: u64, label: &str) -> Result<u64> {
+    val.checked_add(1)
+        .ok_or_else(|| DagError::InvalidLog(format!("{label} overflow")))
 }
 
 fn remove_from_all_subpens(
@@ -2768,5 +3461,18 @@ fn remove_from_all_subpens(
 ) {
     for set in map.values_mut() {
         set.remove(dev);
+    }
+}
+
+#[cfg(test)]
+mod checked_arithmetic_tests {
+    use super::*;
+
+    #[test]
+    fn checked_next_rejects_u64_max_overflow() {
+        assert_eq!(checked_next(0, "seq").unwrap(), 1);
+        assert_eq!(checked_next(41, "epoch").unwrap(), 42);
+        let err = checked_next(u64::MAX, "head_seq").expect_err("u64::MAX + 1 must fail");
+        assert!(matches!(err, DagError::InvalidLog(ref m) if m.contains("overflow")));
     }
 }

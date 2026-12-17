@@ -13,7 +13,9 @@ use hogman_dag::{
     Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId,
     GrantSubPenAdminOp, GroupId, HybridKemKeyPair, IssueCertGrantOp, LogOp, RevokeDeviceOp,
     RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, SigAlg, SignedLogEntry, SubPenId,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
+    sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
+    wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
@@ -200,10 +202,13 @@ struct PenHelper {
 }
 
 impl PenHelper {
-    fn new(group_id: GroupId) -> Self {
+    fn new() -> Self {
         let sk_owner = Ed25519SecretKey::generate().unwrap();
-        let recovery =
-            GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+        let (group_id, recovery) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
         let host1 = TestDevice::generate(true);
         let gmk = Gmk::generate().unwrap();
         let kc = compute_key_commit(&group_id, 1, 1, &gmk);
@@ -550,18 +555,21 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
                 admin_base_url: format!("http://{}", relay_a.addr),
                 bearer_token: Some("relay-secret-a".to_owned()),
                 tls_config: None,
+                allow_insecure_http: true,
             },
             RelayTargetConfig {
                 relay_url: relay_b_url.clone(),
                 admin_base_url: format!("http://{}", relay_b.addr),
                 bearer_token: Some("relay-secret-b".to_owned()),
                 tls_config: None,
+                allow_insecure_http: true,
             },
         ],
         Some(Ns1TargetConfig {
             base_url: format!("http://{}", ns1_rx.addr),
             tls_config: None,
             timeout: Duration::from_secs(2),
+            allow_insecure_http: true,
         }),
     ));
 
@@ -583,7 +591,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let clock_clone = clock.clone();
     let internal_state = InternalApiState::with_clock(
         store.clone(),
-        billing_verifier,
+        billing_verifier.clone(),
         relay_sync.clone(),
         pin_registry,
         Arc::new(move || clock_clone.load(Ordering::Relaxed)),
@@ -603,10 +611,11 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let bad_server_pin_tls = pki.client_tls(&pki.ns1_cert, &pki.ns1_key, [0x00; 32]);
 
     // -----------------------------------------------------------------------
-    // 1. Setup pen using the EXACT Go golden GroupID (0102...20)
+    // 1. Setup pen using deterministic Genesis GroupID (BLAKE3(pk_owner, pk_recovery))
+    //    and confirm exact Go golden billing proofs verify byte-for-byte.
     // -----------------------------------------------------------------------
-    let golden_gid = GroupId(decode_lower_hex_fixed::<32>(GOLDEN_GROUP_ID_HEX, "gid").unwrap());
-    let mut fx = PenHelper::new(golden_gid);
+    let mut fx = PenHelper::new();
+    let pen_gid_hex = fx.group_id.to_hex();
     let genesis_outcome = store
         .create_pen(fx.genesis.clone(), &[], 1_700_000_000)
         .unwrap();
@@ -642,6 +651,14 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
 
     let subpen_id = SubPenId([0x55; 16]);
     let dns_commit = DnsScopeCommit([0x77; 32]);
+    let ns1_delegation_sig = sign_acme_subpen_delegation(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &subpen_id,
+        &admin1.pk(),
+        &dns_commit,
+    );
     let e_grant_admin = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -649,6 +666,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             subpen_id,
             device_pubkey: admin1.pk(),
             dns_scope_commit: dns_commit,
+            ns1_delegation_sig,
         }),
     );
     store
@@ -657,6 +675,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     fx.state.apply_entry(e_grant_admin, None).unwrap();
 
     let grant_root = GrantId([0xA1; 16]);
+    let ns1_root_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &grant_root, &fx.host1.pk());
     let e_issue_root = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -664,6 +683,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_root,
             host_pubkey: fx.host1.pk(),
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: ns1_root_sig,
         }),
     );
     store
@@ -672,6 +692,14 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     fx.state.apply_entry(e_issue_root, None).unwrap();
 
     let grant_sub = GrantId([0xB2; 16]);
+    let ns1_sub_sig = sign_acme_subpen_grant(
+        &admin1.sk,
+        &fx.group_id,
+        1,
+        &grant_sub,
+        &fx.host1.pk(),
+        &dns_commit,
+    );
     let e_issue_sub = fx.sign_op(
         &admin1.sk,
         None,
@@ -682,6 +710,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            ns1_grant_sig: ns1_sub_sig,
         }),
     );
     store
@@ -696,7 +725,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let billing_url = format!("{base_https}/internal/v2/set-plan-tier");
 
     let valid_root_req = VerifyAcmeGrantRequest {
-        group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
+        group_id: pen_gid_hex.clone(),
         host_pubkey: fx.host1.pk().to_hex(),
         signer_pubkey: fx.sk_owner.public_key().to_hex(),
         grant_id: grant_root.to_hex(),
@@ -747,7 +776,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         &verify_url,
         Bytes::from(
             serde_json::json!({
-                "group_id": GOLDEN_GROUP_ID_HEX,
+                "group_id": pen_gid_hex,
                 "host_pubkey": fx.host1.pk().to_hex(),
                 "signer_pubkey": fx.sk_owner.public_key().to_hex(),
                 "grant_id": grant_root.to_hex(),
@@ -780,9 +809,17 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let resp_root: VerifyAcmeGrantResponse = serde_json::from_slice(&raw).unwrap();
     assert!(resp_root.allowed);
     assert_eq!(resp_root.tier, "free");
+    assert_eq!(resp_root.owner_epoch, 1);
+    assert_eq!(resp_root.pk_owner.as_deref(), Some(fx.sk_owner.public_key().to_hex().as_str()));
+    assert_eq!(resp_root.pk_recovery.as_deref(), Some(fx.recovery.pk_recovery.to_hex().as_str()));
+    assert_eq!(resp_root.issuer_pubkey.as_deref(), Some(fx.sk_owner.public_key().to_hex().as_str()));
+    assert_eq!(resp_root.grant_sig.as_deref(), Some(hex::encode(ns1_root_sig.as_bytes()).as_str()));
+    assert!(resp_root.subpen_id.is_none());
+    assert!(resp_root.delegation_sig.is_none());
+    assert!(resp_root.owner_rotate_sig.is_none());
 
     let valid_sub_req = VerifyAcmeGrantRequest {
-        group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
+        group_id: pen_gid_hex.clone(),
         host_pubkey: fx.host1.pk().to_hex(),
         signer_pubkey: admin1.pk().to_hex(),
         grant_id: grant_sub.to_hex(),
@@ -802,6 +839,11 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let resp_sub: VerifyAcmeGrantResponse = serde_json::from_slice(&raw).unwrap();
     assert!(resp_sub.allowed);
     assert_eq!(resp_sub.tier, "free");
+    assert_eq!(resp_sub.owner_epoch, 1);
+    assert_eq!(resp_sub.subpen_id.as_deref(), Some(subpen_id.to_hex().as_str()));
+    assert_eq!(resp_sub.delegation_sig.as_deref(), Some(hex::encode(ns1_delegation_sig.as_bytes()).as_str()));
+    assert_eq!(resp_sub.grant_sig.as_deref(), Some(hex::encode(ns1_sub_sig.as_bytes()).as_str()));
+    assert!(resp_sub.owner_rotate_sig.is_none());
 
     // Wrong dns_scope_commit MUST be denied!
     let mut bad_commit_req = valid_sub_req.clone();
@@ -820,9 +862,9 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     assert!(!resp_bad_commit.allowed);
 
     // -----------------------------------------------------------------------
-    // 4. Golden Go->Rust billing proofs over real pinned TLS 1.3 mTLS
+    // 4. Golden Go->Rust billing proofs verified byte-for-byte + live mTLS billing
     // -----------------------------------------------------------------------
-    let golden_pay_req = SetPlanTierRequest {
+    let golden_pay_vector = SetPlanTierRequest {
         group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
         tier: "work".to_owned(),
         proof_type: "payment".to_owned(),
@@ -832,6 +874,37 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         subscription_id: "sub_vector_0001".to_owned(),
         billing_seq: 7,
     };
+    billing_verifier
+        .verify_request(&golden_pay_vector, 1_700_000_100)
+        .unwrap();
+    let golden_cancel_vector = SetPlanTierRequest {
+        group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
+        tier: "free".to_owned(),
+        proof_type: "cancel".to_owned(),
+        proof_payload: GOLDEN_CANCEL_PAYLOAD.to_owned(),
+        signature_hex: GOLDEN_CANCEL_SIG_HEX.to_owned(),
+        event_id: "evt_cancel_vector_0001".to_owned(),
+        subscription_id: "sub_vector_0001".to_owned(),
+        billing_seq: 8,
+    };
+    billing_verifier
+        .verify_request(&golden_cancel_vector, 1_700_000_100)
+        .unwrap();
+
+    let seed = decode_lower_hex_fixed::<32>(GOLDEN_SEED_HEX, "seed").unwrap();
+    let billing_sk = SigningKey::from_bytes(&seed);
+
+    let golden_pay_req = sign_payment_set_plan_tier_request(
+        &billing_sk,
+        &pen_gid_hex,
+        PlanTier::Work,
+        "cs_test_vector_0001",
+        "sub_vector_0001",
+        7,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
 
     // ns1 cert CANNOT call /internal/v2/set-plan-tier -> 403 Forbidden!
     let (st_cross_2, _) = post_json_http1(
@@ -922,18 +995,18 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         .await;
 
     // -----------------------------------------------------------------------
-    // 5. Golden Go->Rust cancel proof -> Paid->Free grandfathering + Free relay pin!
+    // 5. Signed cancel proof -> Paid->Free grandfathering + Free relay pin!
     // -----------------------------------------------------------------------
-    let golden_cancel_req = SetPlanTierRequest {
-        group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
-        tier: "free".to_owned(),
-        proof_type: "cancel".to_owned(),
-        proof_payload: GOLDEN_CANCEL_PAYLOAD.to_owned(),
-        signature_hex: GOLDEN_CANCEL_SIG_HEX.to_owned(),
-        event_id: "evt_cancel_vector_0001".to_owned(),
-        subscription_id: "sub_vector_0001".to_owned(),
-        billing_seq: 8,
-    };
+    let golden_cancel_req = sign_cancel_set_plan_tier_request(
+        &billing_sk,
+        &pen_gid_hex,
+        "evt_cancel_vector_0001",
+        "sub_vector_0001",
+        8,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
     let (st_can, raw_can) = post_json_http1(
         &billing_url,
         Bytes::from(serde_json::to_vec(&golden_cancel_req).unwrap()),
@@ -989,12 +1062,9 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     // -----------------------------------------------------------------------
     // 6. ReplacedSubs & stale billing_seq rejection
     // -----------------------------------------------------------------------
-    let seed = decode_lower_hex_fixed::<32>(GOLDEN_SEED_HEX, "seed").unwrap();
-    let billing_sk = SigningKey::from_bytes(&seed);
-
     let pay_sub2 = sign_payment_set_plan_tier_request(
         &billing_sk,
-        GOLDEN_GROUP_ID_HEX,
+        &pen_gid_hex,
         PlanTier::Paid,
         "evt_sub2_start",
         "sub_replaced_0002",
@@ -1017,7 +1087,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     // Replace sub_replaced_0002 with sub_active_0003 (records sub_replaced_0002 in billing_replaced_subs).
     let pay_sub3 = sign_payment_set_plan_tier_request(
         &billing_sk,
-        GOLDEN_GROUP_ID_HEX,
+        &pen_gid_hex,
         PlanTier::Work,
         "evt_sub3_takeover",
         "sub_active_0003",
@@ -1040,7 +1110,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     // Stale cancel for replaced sub_replaced_0002 MUST be rejected 409 Conflict!
     let stale_cancel = sign_cancel_set_plan_tier_request(
         &billing_sk,
-        GOLDEN_GROUP_ID_HEX,
+        &pen_gid_hex,
         "evt_stale_cancel_sub2",
         "sub_replaced_0002",
         11,
@@ -1062,7 +1132,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     // Stale billing_seq (seq=9 <= current 10) with fresh event_id MUST fail 409 Conflict!
     let stale_seq_req = sign_payment_set_plan_tier_request(
         &billing_sk,
-        GOLDEN_GROUP_ID_HEX,
+        &pen_gid_hex,
         PlanTier::Paid,
         "evt_stale_seq_9",
         "sub_active_0003",
@@ -1178,6 +1248,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let grant_h2 = GrantId([0xC3; 16]);
     let seq_before_h2_grant = fx.state.head_seq();
     let hash_before_h2_grant = fx.state.head_hash();
+    let ns1_h2_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &grant_h2, &host2.pk());
     let e_issue_h2 = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -1185,6 +1256,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_h2,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: ns1_h2_sig,
         }),
     );
     store
@@ -1193,7 +1265,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     fx.state.apply_entry(e_issue_h2, None).unwrap();
 
     let h2_grant_req = VerifyAcmeGrantRequest {
-        group_id: GOLDEN_GROUP_ID_HEX.to_owned(),
+        group_id: pen_gid_hex.clone(),
         host_pubkey: host2.pk().to_hex(),
         signer_pubkey: fx.sk_owner.public_key().to_hex(),
         grant_id: grant_h2.to_hex(),
@@ -1212,6 +1284,8 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     assert!(serde_json::from_slice::<VerifyAcmeGrantResponse>(&raw).unwrap().allowed);
 
     // Equivocate at seq = seq_before_h2_grant + 1 with a conflicting owner-signed entry -> FREEZES pen!
+    let conflict_gid = GrantId([0xD4; 16]);
+    let conflict_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &conflict_gid, &host2.pk());
     let conflicting_grant = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1224,9 +1298,10 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: GrantId([0xD4; 16]),
+            grant_id: conflict_gid,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: conflict_sig,
         }),
     }
     .sign(&fx.sk_owner)
@@ -1274,6 +1349,12 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let ns1_rotate_sig = sign_acme_owner_rotate(
+        &fx.recovery.sk_recovery,
+        &fx.group_id,
+        2,
+        &new_owner.public_key(),
+    );
     let e_unfreeze = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1295,6 +1376,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             key_commit: kc3,
             recovery_wrap: rw3,
             directory: dir3,
+            ns1_rotate_sig,
         })),
     }
     .sign(&fx.recovery.sk_recovery)
@@ -1325,8 +1407,9 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         "RootPen CertGrant issued by retired old pk_owner must be rejected after RotateOwner"
     );
 
-    // Fresh grant issued by NEW owner passes immediately after unfreezing!
+    // Fresh grant issued by NEW owner passes immediately after unfreezing and carries owner_rotate_sig!
     let grant_h2_new = GrantId([0xE5; 16]);
+    let ns1_h2_new_sig = sign_acme_root_grant(&new_owner, &fx.group_id, 2, &grant_h2_new, &host2.pk());
     let e_issue_h2_new = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1342,6 +1425,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_h2_new,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: ns1_h2_new_sig,
         }),
     }
     .sign(&new_owner)
@@ -1364,10 +1448,16 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     )
     .await
     .unwrap();
-    assert!(
-        serde_json::from_slice::<VerifyAcmeGrantResponse>(&raw_unfrozen)
-            .unwrap()
-            .allowed
+    let unfrozen_resp: VerifyAcmeGrantResponse = serde_json::from_slice(&raw_unfrozen).unwrap();
+    assert!(unfrozen_resp.allowed);
+    assert_eq!(unfrozen_resp.owner_epoch, 2);
+    assert_eq!(
+        unfrozen_resp.owner_rotate_sig.as_deref(),
+        Some(hex::encode(ns1_rotate_sig.as_bytes()).as_str())
+    );
+    assert_eq!(
+        unfrozen_resp.grant_sig.as_deref(),
+        Some(hex::encode(ns1_h2_new_sig.as_bytes()).as_str())
     );
 
     srv.shutdown().await;
@@ -1478,12 +1568,13 @@ async fn relay_sync_async_retry_recovers_after_transient_outage() {
             admin_base_url: format!("http://{relay_addr}"),
             bearer_token: Some("retry-token".to_owned()),
             tls_config: None,
+            allow_insecure_http: true,
         }],
         None,
         Duration::from_millis(150),
     ));
 
-    let fx = PenHelper::new(GroupId([0x66; 32]));
+    let fx = PenHelper::new();
     let out = store.create_pen(fx.genesis.clone(), &[], 1_700_000_000).unwrap();
     // Initial sync push fails because relay isn't listening yet, and schedules async retry.
     relay_sync.push_delta(out.relay_delta.as_ref().unwrap()).await;
@@ -1580,6 +1671,7 @@ async fn end_to_end_push_into_real_hogman_relay_binary() {
             &relay_url,
             "--acl-bearer-token",
             bearer,
+            "--allow-insecure-admin-http",
             "--wait-for-acl-ready",
         ])
         .stdout(std::process::Stdio::null())
@@ -1608,12 +1700,13 @@ async fn end_to_end_push_into_real_hogman_relay_binary() {
             admin_base_url: format!("http://{admin_addr}"),
             bearer_token: Some(bearer.to_owned()),
             tls_config: None,
+            allow_insecure_http: true,
         }],
         None,
     ));
 
     // 1. Genesis (seq=1, 1 active peer) -> Snapshot pushed to real hogman-relay!
-    let mut fx = PenHelper::new(GroupId([0x88; 32]));
+    let mut fx = PenHelper::new();
     let out1 = store.create_pen(fx.genesis.clone(), &[], 1_700_000_000).unwrap();
     relay_sync.push_delta(out1.relay_delta.as_ref().unwrap()).await;
 
@@ -1694,7 +1787,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
     let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
     let now = 1_700_000_000_i64;
 
-    let mut fx = PenHelper::new(GroupId([0xA1; 32]));
+    let mut fx = PenHelper::new();
     store.create_pen(fx.genesis.clone(), &[], now).unwrap();
 
     let admin1 = TestDevice::generate(false);
@@ -1706,6 +1799,14 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
 
     let subpen_id = SubPenId([0x61; 16]);
     let dns_commit = DnsScopeCommit([0x71; 32]);
+    let ns1_del_sig = sign_acme_subpen_delegation(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &subpen_id,
+        &admin1.pk(),
+        &dns_commit,
+    );
     let e_grant_admin = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -1713,6 +1814,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
             subpen_id,
             device_pubkey: admin1.pk(),
             dns_scope_commit: dns_commit,
+            ns1_delegation_sig: ns1_del_sig,
         }),
     );
     store
@@ -1722,6 +1824,14 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
 
     // SubPenAdmin issues a Sub-Pen CertGrant for host1.
     let grant_sub = GrantId([0xB9; 16]);
+    let ns1_sub_sig = sign_acme_subpen_grant(
+        &admin1.sk,
+        &fx.group_id,
+        1,
+        &grant_sub,
+        &fx.host1.pk(),
+        &dns_commit,
+    );
     let e_issue_sub = fx.sign_op(
         &admin1.sk,
         None,
@@ -1732,6 +1842,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            ns1_grant_sig: ns1_sub_sig,
         }),
     );
     store
@@ -1825,7 +1936,7 @@ async fn billing_cancel_replay_with_fresh_event_id_rejected_without_side_effects
 
     let seed = decode_lower_hex_fixed::<32>(GOLDEN_SEED_HEX, "seed").unwrap();
     let billing_sk = SigningKey::from_bytes(&seed);
-    let fx = PenHelper::new(GroupId([0xB3; 32]));
+    let fx = PenHelper::new();
     let gid_hex = fx.group_id.to_hex();
     store.create_pen(fx.genesis.clone(), &[], now - 100).unwrap();
 
@@ -1969,11 +2080,13 @@ async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
             admin_base_url: format!("http://{}", relay.addr),
             bearer_token: Some("equiv-relay-secret".to_owned()),
             tls_config: None,
+            allow_insecure_http: true,
         }],
         Some(Ns1TargetConfig {
             base_url: format!("http://{}", ns1_rx.addr),
             tls_config: None,
             timeout: Duration::from_secs(2),
+            allow_insecure_http: true,
         }),
     ));
 
@@ -1992,8 +2105,10 @@ async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
     let nonce_counter = Arc::new(AtomicI64::new(1));
     let send_signed = |sk: &Ed25519SecretKey, method: Method, path: String, body: Vec<u8>| {
         let n = nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let authority = pub_addr.to_string();
         let auth = sign_request_auth(
             sk,
+            &authority,
             method.as_str(),
             &path,
             &body,
@@ -2004,7 +2119,7 @@ async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
             let req = Request::builder()
                 .method(method)
                 .uri(&path)
-                .header(header::HOST, pub_addr.to_string())
+                .header(header::HOST, authority)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(HEADER_PUBKEY, auth.pubkey_hex)
                 .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
@@ -2027,7 +2142,7 @@ async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
     };
 
     // --- Path 1: Conflicting active-pk_owner entry sent to POST /v2/pens/{gid}/entries ---
-    let mut fx1 = PenHelper::new(GroupId([0xE1; 32]));
+    let mut fx1 = PenHelper::new();
     let (st, _) = send_signed(
         &fx1.sk_owner,
         Method::POST,
@@ -2118,7 +2233,7 @@ async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
     assert_eq!(st_locked, StatusCode::LOCKED);
 
     // --- Path 2: Explicit POST /v2/pens/{gid}/equivocation submitted by non-owner member ---
-    let mut fx2 = PenHelper::new(GroupId([0xE2; 32]));
+    let mut fx2 = PenHelper::new();
     let (st, _) = send_signed(
         &fx2.sk_owner,
         Method::POST,

@@ -12,7 +12,7 @@
 //!   *without* deleting its pen identity keypair or `pk_recovery` pin until explicit user
 //!   removal — allowing seamless recovery after `RotateOwner`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,12 +25,156 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::{
-    CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GroupId,
-    SignedLogEntry,
+    AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, Gmk, GroupId, LogOp, SignedLogEntry,
 };
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 
 use crate::{CliError, Result};
+
+/// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`, `ns1_url`),
+/// refusing plaintext `http://` by default unless `allow_insecure_http` is explicitly set
+/// (`#4322 #12`).
+pub fn validate_control_plane_url(
+    label: &str,
+    url: &Url,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    let scheme_ok =
+        url.scheme() == "https" || (allow_insecure_http && url.scheme() == "http");
+    if !scheme_ok {
+        return Err(CliError::Config(format!(
+            "{label} must use https:// (got {}://; pass --allow-insecure-http explicitly for local tests)",
+            url.scheme()
+        )));
+    }
+    if url.host_str().is_none() {
+        return Err(CliError::Config(format!("{label} missing host")));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(CliError::Config(format!(
+            "{label} must not embed username/password credentials"
+        )));
+    }
+    Ok(())
+}
+
+/// Device that was revoked after `rollback_to_seq` and is therefore reactivated when
+/// executing a `RotateOwner(rollback_to_seq)` recovery rollback (`#4322` Low).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactivatedDevice {
+    pub device_pubkey: Ed25519PublicKey,
+    pub revoked_at_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+/// Computes the exact set of devices that were revoked after `rollback_to_seq` (via
+/// `RevokeDevice` or `Relink`) and will be **reactivated** by rolling back `state` to
+/// `rollback_to_seq` (`#4322` Low).
+///
+/// Devices revoked at or before `rollback_to_seq` remain revoked and are excluded.
+/// Devices that were both added AND revoked strictly after `rollback_to_seq` were never
+/// active at `rollback_to_seq` and are likewise excluded.
+pub fn find_reactivated_devices_on_rollback(
+    state: &AuthorityState,
+    rollback_to_seq: u64,
+    directory: Option<&DirectorySnapshot>,
+) -> Result<Vec<ReactivatedDevice>> {
+    if rollback_to_seq == 0 || rollback_to_seq > state.head_seq() {
+        return Err(CliError::Config(format!(
+            "rollback_to_seq {rollback_to_seq} out of range 1..={}",
+            state.head_seq()
+        )));
+    }
+    if rollback_to_seq < state.last_owner_rot_seq() || rollback_to_seq < state.last_rec_rot_seq() {
+        return Err(CliError::Config(format!(
+            "rollback_to_seq {rollback_to_seq} cannot cross prior owner/recovery rotation spine (owner={}, recovery={})",
+            state.last_owner_rot_seq(),
+            state.last_rec_rot_seq()
+        )));
+    }
+
+    let mut active_at_target: BTreeSet<Ed25519PublicKey> =
+        state.active_devices().keys().copied().collect();
+    let mut revoked_after: BTreeMap<Ed25519PublicKey, u64> = BTreeMap::new();
+
+    for seq in ((rollback_to_seq + 1)..=state.head_seq()).rev() {
+        let Some(entry) = state.entry(seq) else {
+            return Err(CliError::Config(format!(
+                "missing authority log entry at seq {seq}; cannot compute rollback reactivation list"
+            )));
+        };
+        match &entry.body.op {
+            LogOp::AddDevice(op) => {
+                active_at_target.remove(&op.device_pubkey);
+            }
+            LogOp::RevokeDevice(op) => {
+                active_at_target.insert(op.device_pubkey);
+                revoked_after.entry(op.device_pubkey).or_insert(seq);
+            }
+            LogOp::Relink(op) => {
+                active_at_target.remove(&op.new_device_pubkey);
+                active_at_target.insert(op.old_device_pubkey);
+                revoked_after.entry(op.old_device_pubkey).or_insert(seq);
+            }
+            _ => {}
+        }
+    }
+
+    let mut reactivated = Vec::new();
+    for pk in active_at_target {
+        if state.revoked_pubkeys().contains(&pk)
+            && let Some(&revoked_at_seq) = revoked_after.get(&pk)
+        {
+            let profile = directory.and_then(|d| d.members.get(&pk));
+            reactivated.push(ReactivatedDevice {
+                device_pubkey: pk,
+                revoked_at_seq,
+                handle: profile.map(|p| p.handle.clone()),
+                device_name: profile.map(|p| p.device_name.clone()),
+            });
+        }
+    }
+    reactivated.sort_by_key(|d| (d.revoked_at_seq, d.device_pubkey));
+    Ok(reactivated)
+}
+
+/// Formats a prominent operator warning banner listing every device reactivated by a
+/// `RotateOwner` rollback, reminding the operator to re-revoke any compromised devices.
+pub fn format_reactivated_devices_warning(
+    devices: &[ReactivatedDevice],
+    rollback_to_seq: u64,
+) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "WARNING: Rolling back to seq {rollback_to_seq} will REACTIVATE {} previously revoked device(s):\n",
+        devices.len()
+    );
+    for dev in devices {
+        let label = match (&dev.handle, &dev.device_name) {
+            (Some(h), Some(n)) => format!(" ({h} / {n})"),
+            (Some(h), None) => format!(" ({h})"),
+            (None, Some(n)) => format!(" ({n})"),
+            (None, None) => String::new(),
+        };
+        out.push_str(&format!(
+            "  - {}{} [was revoked at seq {}]\n",
+            dev.device_pubkey.to_hex(),
+            label,
+            dev.revoked_at_seq
+        ));
+    }
+    out.push_str(
+        "ACTION REQUIRED: Immediately run `hogman kick --pen <pen> --device <pubkey> --confirm` \
+         for any compromised or untrusted device listed above after recovery completes.",
+    );
+    Some(out)
+}
 
 /// Mandatory OS Keychain persistence policy for Hogman V2 secret material.
 ///
@@ -278,6 +422,8 @@ pub enum PenLifecycleStatus {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PenClientRecord {
     pub group_id: GroupId,
+    /// Pinned Layer-0 Genesis entry hash verified fail-closed on join, sync, and cold start (`#4322 #1`).
+    pub genesis_hash: EntryHash,
     pub pen_slug: String,
     pub pen_apex: String,
     pub device_pubkey: Ed25519PublicKey,
@@ -302,6 +448,7 @@ impl fmt::Debug for PenClientRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PenClientRecord")
             .field("group_id", &self.group_id)
+            .field("genesis_hash", &self.genesis_hash)
             .field("pen_slug", &self.pen_slug)
             .field("pen_apex", &self.pen_apex)
             .field("owner_epoch", &self.owner_epoch)
@@ -318,6 +465,7 @@ impl PenClientRecord {
     #[allow(clippy::too_many_arguments)]
     pub fn new_active(
         group_id: GroupId,
+        genesis_hash: EntryHash,
         pen_slug: String,
         pen_apex: String,
         device_pubkey: Ed25519PublicKey,
@@ -334,6 +482,7 @@ impl PenClientRecord {
     ) -> Self {
         Self {
             group_id,
+            genesis_hash,
             pen_slug,
             pen_apex,
             device_pubkey,
@@ -350,6 +499,19 @@ impl PenClientRecord {
             directory,
             gmk: None,
         }
+    }
+
+    /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
+    /// strictly matches this record's `group_id` and pinned `(genesis_hash, pk_owner)`
+    /// (`#4322 #1`), rejecting fake-pen Genesis or cold-start spine swaps fail-closed.
+    pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
+        if state.group_id() != self.group_id {
+            return Err(CliError::Config(
+                "authority state group_id does not match pinned pen record".to_string(),
+            ));
+        }
+        state.verify_genesis_pin(&self.genesis_hash, &self.pk_owner)?;
+        Ok(())
     }
 
     /// Sets the live in-memory `GMK` (rejected while quarantined).
@@ -398,6 +560,13 @@ struct PersistedStoreFile {
     pens: BTreeMap<String, PenClientRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedClientAuthorityLog {
+    entries_cbor_hex: Vec<String>,
+    #[serde(default)]
+    checkpoints_cbor_hex: BTreeMap<u64, String>,
+}
+
 /// Plain-file local client store managing pen records, Quarantined state transitions,
 /// and exact-byte pending signed-op retry persistence.
 #[derive(Debug)]
@@ -411,6 +580,7 @@ impl ClientStore {
     pub fn open(root_dir: PathBuf) -> Result<Self> {
         ensure_private_dir(&root_dir)?;
         ensure_private_dir(&root_dir.join("pending"))?;
+        ensure_private_dir(&root_dir.join("logs"))?;
 
         let state_path = root_dir.join("client_state.json");
         let mut pens = BTreeMap::new();
@@ -435,8 +605,115 @@ impl ClientStore {
     pub fn upsert_pen(&mut self, record: PenClientRecord) -> Result<()> {
         validate_pen_slug(&record.pen_slug)?;
         validate_pen_apex(&record.pen_apex)?;
+        if record.genesis_hash == EntryHash::ZERO {
+            return Err(CliError::Config(
+                "PenClientRecord genesis_hash must be non-zero".to_string(),
+            ));
+        }
+        record.pk_owner.validate()?;
         self.pens.insert(record.group_id, record);
         self.save()
+    }
+
+    /// Reconstructs and verifies a pen's [`AuthorityState`] from a cold-start spine +
+    /// checkpoint returned by `hogman-registry`, enforcing `verify_genesis_pin` against the
+    /// locally pinned `(genesis_hash, pk_owner)` BEFORE accepting any entries (`#4322 #1`).
+    pub fn verify_and_load_cold_start_spine(
+        &self,
+        group_id: &GroupId,
+        genesis: &SignedLogEntry,
+        spine_entries: &[SignedLogEntry],
+        latest_checkpoint_entry: &SignedLogEntry,
+        latest_checkpoint_blob: &CheckpointBlob,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+    ) -> Result<AuthorityState> {
+        let Some(rec) = self.pens.get(group_id) else {
+            return Err(CliError::Config("pen not found in client store".to_string()));
+        };
+        let state = AuthorityState::from_spine_and_checkpoint_strict(
+            genesis,
+            spine_entries,
+            latest_checkpoint_entry,
+            latest_checkpoint_blob,
+            tail_entries,
+        )?;
+        rec.verify_authority_state(&state)?;
+        Ok(state)
+    }
+
+    /// Replays a contiguous list of synced Layer-0 entries from `hogman-registry`, enforcing
+    /// `verify_genesis_pin` against the pinned `(genesis_hash, pk_owner)` BEFORE accepting
+    /// any entries or returning the reduced [`AuthorityState`] (`#4322 #1`).
+    pub fn verify_and_sync_entries(
+        &self,
+        group_id: &GroupId,
+        entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+    ) -> Result<AuthorityState> {
+        let Some(rec) = self.pens.get(group_id) else {
+            return Err(CliError::Config("pen not found in client store".to_string()));
+        };
+        let mut iter = entries.into_iter();
+        let Some((genesis, _)) = iter.next() else {
+            return Err(CliError::Config(
+                "synced entries list is empty (missing Genesis)".to_string(),
+            ));
+        };
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        rec.verify_authority_state(&state)?;
+        for (entry, blob) in iter {
+            state.apply_entry(entry, blob)?;
+        }
+        rec.verify_authority_state(&state)?;
+        Ok(state)
+    }
+
+    /// Atomically persists a verified pen's Layer-0 authority log to `logs/<group_id>.json`
+    /// with `0600` permissions on Unix.
+    pub fn save_pen_authority_log(&self, state: &AuthorityState) -> Result<()> {
+        if let Some(rec) = self.pens.get(&state.group_id()) {
+            rec.verify_authority_state(state)?;
+        }
+        let mut entries_cbor_hex = Vec::new();
+        let mut checkpoints_cbor_hex = BTreeMap::new();
+        let latest_cp = state.checkpoint();
+        for seq in 1..=state.head_seq() {
+            let Some(entry) = state.entry(seq) else {
+                continue;
+            };
+            entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
+            if matches!(entry.body.op, LogOp::EmitCheckpoint(_))
+                && let Some(cp) = latest_cp.filter(|c| c.blob.seq == seq)
+            {
+                checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
+            }
+        }
+        let payload = PersistedClientAuthorityLog {
+            entries_cbor_hex,
+            checkpoints_cbor_hex,
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
+        atomic_write_private(&self.authority_log_path(&state.group_id()), &bytes)
+    }
+
+    /// Loads and cryptographically verifies a persisted pen authority log from disk,
+    /// enforcing `verify_genesis_pin` against the stored `PenClientRecord`.
+    pub fn load_pen_authority_log(&self, group_id: &GroupId) -> Result<Option<AuthorityState>> {
+        let path = self.authority_log_path(group_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let state = load_authority_state_from_file(&path)?;
+        if let Some(rec) = self.pens.get(group_id) {
+            rec.verify_authority_state(&state)?;
+        }
+        Ok(Some(state))
+    }
+
+    fn authority_log_path(&self, group_id: &GroupId) -> PathBuf {
+        self.root_dir
+            .join("logs")
+            .join(format!("{}.json", group_id.to_hex()))
     }
 
     /// Looks up a pen record by `GroupId`.
@@ -659,11 +936,82 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+/// Loads and cryptographically verifies a persisted JSON Layer-0 authority log file
+/// (either contiguous from Genesis or compacted spine + checkpoint + tail).
+pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
+    let raw = std::fs::read_to_string(path)?;
+    let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw)
+        .map_err(|err| CliError::Config(format!("invalid authority log {}: {err}", path.display())))?;
+    if persisted.entries_cbor_hex.is_empty() {
+        return Err(CliError::Config(format!(
+            "authority log {} is empty",
+            path.display()
+        )));
+    }
+    let mut entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
+    for h in &persisted.entries_cbor_hex {
+        let raw = hex::decode(h)
+            .map_err(|err| CliError::Config(format!("invalid entry hex: {err}")))?;
+        entries.push(SignedLogEntry::from_canonical_cbor(&raw)?);
+    }
+    let mut checkpoints = BTreeMap::new();
+    for (&seq, h) in &persisted.checkpoints_cbor_hex {
+        let raw = hex::decode(h)
+            .map_err(|err| CliError::Config(format!("invalid checkpoint hex at seq {seq}: {err}")))?;
+        checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&raw)?);
+    }
+    let contiguous = entries
+        .iter()
+        .enumerate()
+        .all(|(i, e)| e.body.seq == (i as u64) + 1);
+    if contiguous {
+        let mut iter = entries.into_iter();
+        let genesis = iter.next().expect("checked non-empty");
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        for entry in iter {
+            let blob = checkpoints.get(&entry.body.seq).cloned();
+            state.apply_entry(entry, blob)?;
+        }
+        Ok(state)
+    } else {
+        let genesis = entries[0].clone();
+        let cp_idx = entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rfind(|(_, e)| {
+                matches!(e.body.op, LogOp::EmitCheckpoint(_))
+                    && checkpoints.contains_key(&e.body.seq)
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| {
+                CliError::Config("compacted authority log missing checkpoint entry/blob".to_string())
+            })?;
+        let spine = &entries[1..cp_idx];
+        let cp_entry = &entries[cp_idx];
+        let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
+            CliError::Config("missing checkpoint blob for compacted log".to_string())
+        })?;
+        let tail: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = entries[cp_idx + 1..]
+            .iter()
+            .cloned()
+            .map(|e| {
+                let b = checkpoints.get(&e.body.seq).cloned();
+                (e, b)
+            })
+            .collect();
+        Ok(AuthorityState::from_spine_and_checkpoint_strict(
+            &genesis, spine, cp_entry, cp_blob, &tail,
+        )?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hogman_dag::{
-        GenesisOp, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RecoveryPhrase, SigAlg,
+        AddDeviceOp, EmitCheckpointOp, GeneratedRecoveryBundle, GenesisOp, HybridKemKeyPair, LogOp,
+        MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, RelinkOp, RevokeDeviceOp, SigAlg,
         UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key, encrypt_directory,
         encrypt_recovery_dk, sign_device_pop, wrap_gmk,
     };
@@ -691,6 +1039,7 @@ mod tests {
 
         let mut rec = PenClientRecord {
             group_id,
+            genesis_hash: EntryHash([0x11; 32]),
             pen_slug: "myfarm".to_string(),
             pen_apex: "pens.example".to_string(),
             device_pubkey: sk_transport.public_key(),
@@ -885,5 +1234,416 @@ mod tests {
         .expect("store");
         let loaded = kc.load_secret(&slot).expect("load").expect("present");
         assert_eq!(loaded.as_slice(), owner_sk.as_bytes());
+    }
+
+    fn make_genesis_for_test(
+        group_id: GroupId,
+        sk_owner: &Ed25519SecretKey,
+        rec_bundle: &GeneratedRecoveryBundle,
+        sk_dev: &Ed25519SecretKey,
+        dev_kem: &HybridKemKeyPair,
+        gmk: &Gmk,
+    ) -> SignedLogEntry {
+        let dev_ek = dev_kem.public_key().unwrap();
+        let dev_pop = sign_device_pop(sk_dev, &group_id, &dev_ek).unwrap();
+        let dev_wrap = wrap_gmk(gmk, &dev_ek, &group_id, 1, 1, &sk_dev.public_key()).unwrap();
+        let rec_wrap = wrap_gmk(
+            gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let kc = compute_key_commit(&group_id, 1, 1, gmk);
+        let dir = encrypt_directory(
+            gmk,
+            &group_id,
+            1,
+            1,
+            1,
+            &sk_owner.public_key(),
+            &DirectorySnapshot::default(),
+        )
+        .unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: sk_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek,
+                initial_device_pop: dev_pop,
+                initial_device_is_host: false,
+                initial_device_wrap: dev_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit: kc,
+                directory: dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(sk_owner)
+        .unwrap()
+    }
+
+    #[test]
+    fn fake_pen_swap_forged_genesis_and_swapped_spine_rejected_fail_closed() {
+        let dir = temp_dir("fake-pen-swap");
+        let mut store = ClientStore::open(dir.clone()).expect("open store");
+
+        let real_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, real_rec) = GeneratedRecoveryBundle::generate_for_genesis(
+            &real_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let real_dev = derive_pen_transport_key(&[0x11; 32], &group_id);
+        let real_kem = HybridKemKeyPair::generate().unwrap();
+        let real_gmk = Gmk::generate().unwrap();
+        let real_genesis =
+            make_genesis_for_test(group_id, &real_owner, &real_rec, &real_dev, &real_kem, &real_gmk);
+        let mut real_state = AuthorityState::from_genesis(real_genesis.clone()).unwrap();
+        let real_cp_blob = real_state.build_checkpoint_blob().unwrap();
+        let real_cp_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: real_state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: real_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: real_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&real_owner)
+        .unwrap();
+        real_state
+            .apply_entry(real_cp_entry.clone(), Some(real_cp_blob.clone()))
+            .unwrap();
+
+        let rec = PenClientRecord::new_active(
+            group_id,
+            real_state.genesis_hash(),
+            "realpen".to_string(),
+            "pens.example".to_string(),
+            real_dev.public_key(),
+            real_owner.public_key(),
+            real_rec.pk_recovery,
+            1,
+            1,
+            1,
+            real_state.head_seq(),
+            real_state.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        // Legitimate sync and cold-start spine pass pin verification.
+        store
+            .verify_and_sync_entries(&group_id, vec![(real_genesis.clone(), None)])
+            .expect("genuine genesis sync passes");
+        store
+            .verify_and_load_cold_start_spine(
+                &group_id,
+                &real_genesis,
+                &[],
+                &real_cp_entry,
+                &real_cp_blob,
+                &[],
+            )
+            .expect("genuine cold-start spine passes");
+
+        // Attacker forges an alternate Genesis + Checkpoint under the EXACT SAME group_id!
+        let fake_owner = Ed25519SecretKey::generate().unwrap();
+        let fake_rec =
+            GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+        let fake_dev = Ed25519SecretKey::generate().unwrap();
+        let fake_kem = HybridKemKeyPair::generate().unwrap();
+        let fake_gmk = Gmk::generate().unwrap();
+        let fake_genesis =
+            make_genesis_for_test(group_id, &fake_owner, &fake_rec, &fake_dev, &fake_kem, &fake_gmk);
+        let fake_state = AuthorityState::from_genesis(fake_genesis.clone()).unwrap();
+        let fake_cp_blob = fake_state.build_checkpoint_blob().unwrap();
+        let fake_cp_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: fake_state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fake_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: fake_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&fake_owner)
+        .unwrap();
+
+        assert!(
+            store
+                .verify_and_sync_entries(&group_id, vec![(fake_genesis.clone(), None)])
+                .is_err(),
+            "forged Genesis under same group_id MUST be rejected fail-closed"
+        );
+        assert!(
+            store
+                .verify_and_load_cold_start_spine(
+                    &group_id,
+                    &fake_genesis,
+                    &[],
+                    &fake_cp_entry,
+                    &fake_cp_blob,
+                    &[],
+                )
+                .is_err(),
+            "swapped cold-start spine under same group_id MUST be rejected fail-closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_plane_url_refuses_plaintext_http_by_default() {
+        let https_url = Url::parse("https://registry.example").unwrap();
+        let http_url = Url::parse("http://127.0.0.1:8080").unwrap();
+        assert!(validate_control_plane_url("registry", &https_url, false).is_ok());
+        assert!(validate_control_plane_url("registry", &http_url, false).is_err());
+        assert!(validate_control_plane_url("registry", &http_url, true).is_ok());
+    }
+
+    #[test]
+    fn recover_rollback_identifies_and_surfaces_reactivated_devices() {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev = Ed25519SecretKey::generate().unwrap();
+        let owner_kem = HybridKemKeyPair::generate().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        let genesis =
+            make_genesis_for_test(group_id, &sk_owner, &rec, &owner_dev, &owner_kem, &gmk1);
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let add_dev = |state: &mut AuthorityState,
+                       dev_sk: &Ed25519SecretKey,
+                       dev_kem: &HybridKemKeyPair,
+                       gmk: &Gmk| {
+            let ek = dev_kem.public_key().unwrap();
+            let pop = sign_device_pop(dev_sk, &group_id, &ek).unwrap();
+            let wrap = wrap_gmk(
+                gmk,
+                &ek,
+                &group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &dev_sk.public_key(),
+            )
+            .unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: dev_sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek,
+                    device_pop: pop,
+                    is_host: false,
+                    device_wrap: wrap,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(entry, None).unwrap();
+        };
+
+        let revoke_dev = |state: &mut AuthorityState, target: Ed25519PublicKey| -> Gmk {
+            let next_gmk = Gmk::generate().unwrap();
+            let next_epoch = state.max_seen_gmk_epoch() + 1;
+            let kc = compute_key_commit(&group_id, state.owner_epoch(), next_epoch, &next_gmk);
+            let rw = wrap_gmk(
+                &next_gmk,
+                &rec.ek_recovery,
+                &group_id,
+                state.owner_epoch(),
+                next_epoch,
+                &rec.pk_recovery,
+            )
+            .unwrap();
+            let dir = encrypt_directory(
+                &next_gmk,
+                &group_id,
+                state.head_seq() + 1,
+                state.owner_epoch(),
+                next_epoch,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                    device_pubkey: target,
+                    gmk_epoch: next_epoch,
+                    key_commit: kc,
+                    recovery_wrap: rw,
+                    directory: dir,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(entry, None).unwrap();
+            next_gmk
+        };
+
+        // seq 2: add early_kicked
+        let early_sk = Ed25519SecretKey::generate().unwrap();
+        let early_kem = HybridKemKeyPair::generate().unwrap();
+        add_dev(&mut state, &early_sk, &early_kem, &gmk1);
+        // seq 3: revoke early_kicked BEFORE rollback_to_seq (must STAY revoked!)
+        let gmk2 = revoke_dev(&mut state, early_sk.public_key());
+        // seq 4: add alice (active at rollback_to_seq = 5)
+        let alice_sk = Ed25519SecretKey::generate().unwrap();
+        let alice_kem = HybridKemKeyPair::generate().unwrap();
+        add_dev(&mut state, &alice_sk, &alice_kem, &gmk2);
+        // seq 5: add bob_old (active at rollback_to_seq = 5)
+        let bob_old_sk = Ed25519SecretKey::generate().unwrap();
+        let bob_old_kem = HybridKemKeyPair::generate().unwrap();
+        add_dev(&mut state, &bob_old_sk, &bob_old_kem, &gmk2);
+
+        let rollback_to_seq = state.head_seq(); // seq 5
+
+        // seq 6: thief revokes alice (WILL be reactivated by rollback to seq 5!)
+        let gmk3 = revoke_dev(&mut state, alice_sk.public_key());
+
+        // seq 7: relink bob_old -> bob_new (bob_old WILL be reactivated by rollback to seq 5!)
+        let bob_new_sk = Ed25519SecretKey::generate().unwrap();
+        let bob_new_kem = HybridKemKeyPair::generate().unwrap();
+        let bob_new_ek = bob_new_kem.public_key().unwrap();
+        let bob_new_pop = sign_device_pop(&bob_new_sk, &group_id, &bob_new_ek).unwrap();
+        let gmk4 = Gmk::generate().unwrap();
+        let next_epoch = state.max_seen_gmk_epoch() + 1;
+        let kc4 = compute_key_commit(&group_id, state.owner_epoch(), next_epoch, &gmk4);
+        let relink_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Relink(Box::new(RelinkOp {
+                old_device_pubkey: bob_old_sk.public_key(),
+                new_device_pubkey: bob_new_sk.public_key(),
+                new_device_key_alg: SigAlg::Ed25519,
+                new_device_ek: bob_new_ek,
+                new_device_pop: bob_new_pop,
+                is_host: false,
+                gmk_epoch: next_epoch,
+                key_commit: kc4,
+                recovery_wrap: wrap_gmk(
+                    &gmk4,
+                    &rec.ek_recovery,
+                    &group_id,
+                    state.owner_epoch(),
+                    next_epoch,
+                    &rec.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk4,
+                    &group_id,
+                    state.head_seq() + 1,
+                    state.owner_epoch(),
+                    next_epoch,
+                    &sk_owner.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(relink_entry, None).unwrap();
+
+        // seq 8 + seq 9: ephemeral device added AND revoked strictly AFTER rollback_to_seq
+        // (was NOT active at seq 5 -> must NOT be reported as reactivated!).
+        let eph_sk = Ed25519SecretKey::generate().unwrap();
+        let eph_kem = HybridKemKeyPair::generate().unwrap();
+        add_dev(&mut state, &eph_sk, &eph_kem, &gmk4);
+        let _gmk5 = revoke_dev(&mut state, eph_sk.public_key());
+
+        let mut dir_snap = DirectorySnapshot::default();
+        dir_snap.members.insert(
+            alice_sk.public_key(),
+            MemberProfile {
+                handle: "alice".to_string(),
+                device_name: "laptop".to_string(),
+            },
+        );
+        let _ = gmk3;
+
+        let reactivated =
+            find_reactivated_devices_on_rollback(&state, rollback_to_seq, Some(&dir_snap))
+                .expect("compute reactivated");
+        assert_eq!(reactivated.len(), 2);
+        assert_eq!(reactivated[0].device_pubkey, alice_sk.public_key());
+        assert_eq!(reactivated[0].revoked_at_seq, 6);
+        assert_eq!(reactivated[0].handle.as_deref(), Some("alice"));
+        assert_eq!(reactivated[1].device_pubkey, bob_old_sk.public_key());
+        assert_eq!(reactivated[1].revoked_at_seq, 7);
+
+        let warning = format_reactivated_devices_warning(&reactivated, rollback_to_seq)
+            .expect("non-empty warning");
+        assert!(warning.contains(&alice_sk.public_key().to_hex()));
+        assert!(warning.contains("alice / laptop"));
+        assert!(warning.contains(&bob_old_sk.public_key().to_hex()));
+        assert!(warning.contains("hogman kick"));
     }
 }

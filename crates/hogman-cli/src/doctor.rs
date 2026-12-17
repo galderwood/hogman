@@ -15,7 +15,7 @@ use url::Url;
 use hogman_net::endpoint::{CaRootMode, preflight_relay_ping};
 use hogman_net::{PreflightError, redact_url};
 
-use crate::state::{ClientStore, PenLifecycleStatus};
+use crate::state::{ClientStore, PenLifecycleStatus, validate_control_plane_url};
 
 /// Default per-relay preflight `/ping` timeout (5 s).
 pub const DOCTOR_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -159,6 +159,8 @@ pub struct DoctorConfig {
     pub daemon_socket_path: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub private_relay_probe: Arc<dyn PrivateRelayProbe>,
+    /// Explicitly allow plaintext `http://` relay URLs (local dev/tests only; default `false`).
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for DoctorConfig {
@@ -169,6 +171,7 @@ impl fmt::Debug for DoctorConfig {
             .field("proxy_url", &proxy)
             .field("daemon_socket_path", &self.daemon_socket_path)
             .field("state_dir", &self.state_dir)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -183,6 +186,7 @@ impl Default for DoctorConfig {
             daemon_socket_path: None,
             state_dir: None,
             private_relay_probe: Arc::new(SystemPrivateRelayProbe),
+            allow_insecure_http: false,
         }
     }
 }
@@ -203,6 +207,18 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     } else {
         for relay in &config.relay_urls {
             let check_name = format!("relay_preflight({})", redact_url(relay));
+            if let Err(err) = validate_control_plane_url("relay_url", relay, config.allow_insecure_http) {
+                checks.push(DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: err.to_string(),
+                    remediation: Some(
+                        "Use an https:// relay URL (or pass --allow-insecure-http explicitly for local loopback tests)."
+                            .to_string(),
+                    ),
+                });
+                continue;
+            }
             match preflight_relay_ping(
                 relay,
                 config.proxy_url.as_ref(),
@@ -438,5 +454,26 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("Private Relay"));
         assert!(check.remediation.is_some());
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_plaintext_http_relay_by_default() {
+        let cfg = DoctorConfig {
+            relay_urls: vec![Url::parse("http://127.0.0.1:3340").unwrap()],
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        };
+        assert!(!cfg.allow_insecure_http);
+        let report = run_doctor(&cfg).await;
+        assert!(!report.is_healthy());
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name.starts_with("relay_preflight"))
+            .expect("relay check present");
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.detail.contains("https://"));
     }
 }

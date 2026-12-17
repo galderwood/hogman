@@ -22,19 +22,23 @@ use hogman_acme::{
 use hogman_cli::blind_proxy::{
     BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer, ShareHostResolver,
 };
-use hogman_cli::game_client::{GameClientTunnel, GameProtocol as CliGameProtocol, GameTunnelConfig};
+use hogman_cli::game_client::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol as CliGameProtocol,
+    GameTunnelConfig,
+};
 use hogman_cli::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DirectorySnapshot,
     Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
-    GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
+    GrantId, GrantSubPenAdminOp, HybridKemKeyPair, InviteId, InviteSecret,
     InviteSubmission, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RecoveryPhrase, RevocationAck,
     RevokeDeviceOp, RotateOwnerOp, RotateRecoveryKeyOp, ScopeSalt, SigAlg, SubPenAddMemberOp,
     SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, WrapAlg, WrappedGmk,
     compute_dns_scope_commit, compute_key_commit, compute_submit_token_hash, decrypt_directory,
     derive_bind_key, derive_submit_token, encrypt_directory, recover_gmk_from_entries,
-    sign_device_pop, unwrap_gmk, wrap_gmk,
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant, sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::AclScope;
@@ -313,14 +317,28 @@ async fn signed_registry_request(
     base_url: &Url,
     sk: &Ed25519SecretKey,
     method: reqwest::Method,
-    path: &str,
+    path_and_query: &str,
     body: Vec<u8>,
     content_type: Option<&str>,
 ) -> reqwest::Response {
-    let auth = sign_request_auth(sk, method.as_str(), path, &body, unix_now(), next_nonce_hex());
-    let url = format!("{}{path}", base_url.as_str().trim_end_matches('/'));
+    let host = base_url.host_str().expect("base_url host").to_ascii_lowercase();
+    let authority = match base_url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    let auth = sign_request_auth(
+        sk,
+        &authority,
+        method.as_str(),
+        path_and_query,
+        &body,
+        unix_now(),
+        next_nonce_hex(),
+    );
+    let url = format!("{}{path_and_query}", base_url.as_str().trim_end_matches('/'));
     let mut req = http
         .request(method, url)
+        .header(header::HOST, &authority)
         .header(HEADER_PUBKEY, auth.pubkey_hex)
         .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
         .header(HEADER_NONCE, auth.nonce_hex)
@@ -523,6 +541,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
             admin_base_url: relay.admin_url.clone(),
             bearer_token: Some(relay.bearer.clone()),
             tls_config: None,
+            allow_insecure_http: true,
         }],
         None,
     )
@@ -530,11 +549,10 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
     let http = reqwest::Client::new();
 
     // 2. Owner creates pen Genesis with hostd as initial host device (is_host = true).
-    let group_id = GroupId::generate().unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let owner_pk = owner_sk.public_key();
-    let recovery =
-        GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+    let (group_id, recovery) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768).unwrap();
     let hostd_dev = DeviceKeys::generate();
     let bob_dev = DeviceKeys::generate();
 
@@ -643,10 +661,13 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     // Bob submits InviteSubmission authenticated ONLY with submit_token!
+    let genesis_hash = genesis.entry_hash().unwrap();
     let bob_ek = bob_dev.ek();
     let submission = InviteSubmission::create(
         &invite_secret,
         group_id,
+        genesis_hash,
+        owner_pk,
         invite_id,
         &bob_dev.sk,
         SigAlg::Ed25519,
@@ -688,7 +709,9 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         &hex::decode(inv_view.submission_cbor_hex.unwrap()).unwrap(),
     )
     .unwrap();
-    fetched_sub.verify(&bind_key, &group_id, &invite_id).unwrap();
+    fetched_sub
+        .verify(&bind_key, &group_id, &genesis_hash, &owner_pk, &invite_id)
+        .unwrap();
 
     // Maintain Owner's local AuthorityState to sign linear entries cleanly.
     let mut owner_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
@@ -748,6 +771,14 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
     let eng_salt = ScopeSalt::generate().unwrap();
     let eng_commit = compute_dns_scope_commit(&group_id, "eng", &eng_salt).unwrap();
 
+    let eng_delegation_sig = sign_acme_subpen_delegation(
+        &owner_sk,
+        &group_id,
+        1,
+        &eng_subpen_id,
+        &hostd_dev.pk,
+        &eng_commit,
+    );
     let grant_eng = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -763,6 +794,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
             subpen_id: eng_subpen_id,
             device_pubkey: hostd_dev.pk,
             dns_scope_commit: eng_commit,
+            ns1_delegation_sig: eng_delegation_sig,
         }),
     }
     .sign(&owner_sk)
@@ -880,8 +912,12 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         group_id,
         pen_apex: TEST_PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(hostd_dev.sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_pk),
         allowed_relay_urls: vec![relay.relay_url.clone()],
         allow_relay_disabled: false,
+        allow_insecure_http: true,
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -889,6 +925,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
             registry_url: registry.base_url.clone(),
             initial_backoff_ms: 100,
             max_backoff_ms: 500,
+            allow_insecure_http: true,
         }),
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -964,6 +1001,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         *bob_dev.sk.as_bytes(),
         vec![relay.relay_url.clone()],
     );
+    bob_ep_cfg.allow_insecure_http = true;
     bob_ep_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
     bob_ep_cfg.ca_mode = CaRootMode::Embedded {
         extra_roots: Vec::new(),
@@ -1329,10 +1367,12 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
     });
 
     // Build Layer-0 pen authority with hostd + authorized Bob + unauthorized Eve.
-    let group_id = GroupId::generate().unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let recovery =
-        GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+    let (group_id, recovery) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let hostd_dev = DeviceKeys::generate();
     let bob_dev = DeviceKeys::generate();
     let eve_dev = DeviceKeys::generate();
@@ -1423,8 +1463,12 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
         group_id,
         pen_apex: TEST_PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(hostd_dev.sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(owner_sk.public_key()),
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
+        allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -1471,6 +1515,8 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
             local_tcp_port: 0,
             local_udp_port: 0,
             auto_reconnect: false,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
         },
     )
     .await;
@@ -1492,6 +1538,8 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
             local_tcp_port: 0,
             local_udp_port: 0,
             auto_reconnect: false,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
         },
     )
     .await
@@ -1557,10 +1605,11 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
     let registry = LiveRegistry::start(tmp.join("registry.sqlite"), Vec::new(), None).await;
     let http = reqwest::Client::new();
 
-    let group_id = GroupId::generate().unwrap();
     let stolen_owner_sk = Ed25519SecretKey::generate().unwrap();
     let stolen_owner_pk = stolen_owner_sk.public_key();
-    let rec1 = GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+    let (group_id, rec1) =
+        GeneratedRecoveryBundle::generate_for_genesis(&stolen_owner_pk, WrapAlg::X25519MlKem768)
+            .unwrap();
     let phrase1_str = rec1.phrase.to_phrase_string();
 
     let hostd_dev = DeviceKeys::generate();
@@ -1635,12 +1684,17 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
     let entries_path = format!("/v2/pens/{}/entries", group_id.to_hex());
 
     // Start live hogman-hostd watching hogman-registry over SSE!
+    let genesis_hash = genesis.entry_hash().unwrap();
     let hostd_cfg = HostdConfig {
         group_id,
         pen_apex: TEST_PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(hostd_dev.sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(stolen_owner_pk),
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
+        allow_insecure_http: true,
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -1648,6 +1702,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
             registry_url: registry.base_url.clone(),
             initial_backoff_ms: 50,
             max_backoff_ms: 250,
+            allow_insecure_http: true,
         }),
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1720,6 +1775,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
     let mut bob_store = ClientStore::open(tmp.join("bob-cli")).unwrap();
     let mut bob_rec = PenClientRecord::new_active(
         group_id,
+        genesis_hash,
         TEST_PEN_SLUG.to_owned(),
         TEST_PEN_APEX.to_owned(),
         honest_bob.pk,
@@ -1906,6 +1962,12 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
     .unwrap();
 
     // RotateOwner(rollback_to_seq = 2): rolls back seq 3 (Thief) & seq 4 (Thief's kick of Bob)!
+    let ns1_rotate_sig = sign_acme_owner_rotate(
+        &recovered1.sk_recovery,
+        &group_id,
+        new_owner_epoch,
+        &new_owner_pk,
+    );
     let rotate_owner = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -1935,6 +1997,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
             )
             .unwrap(),
             directory: enc_dir3.clone(),
+            ns1_rotate_sig,
         })),
     }
     .sign(&recovered1.sk_recovery)
@@ -2393,6 +2456,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
             base_url: format!("https://{cdns_mtls_addr}"),
             tls_config: Some(ns1_client_tls),
             timeout: Duration::from_secs(5),
+            allow_insecure_http: false,
         }),
     )
     .await;
@@ -2425,10 +2489,10 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
 
     // 3. Create pen on Rust hogman-registry with hostd + Root CertGrant + Sub-Pen `eng` CertGrant!
     let http = reqwest::Client::new();
-    let group_id = GroupId::generate().unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let owner_pk = owner_sk.public_key();
-    let rec = GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+    let (group_id, rec) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768).unwrap();
     let hostd_dev = DeviceKeys::generate();
     let gmk = Gmk::generate().unwrap();
     let host_ek = hostd_dev.ek();
@@ -2499,6 +2563,8 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
 
     // Seq 2: IssueCertGrant(RootPen)
     let root_grant_id = GrantId::generate().unwrap();
+    let root_grant_sig =
+        sign_acme_root_grant(&owner_sk, &group_id, 1, &root_grant_id, &hostd_dev.pk);
     let issue_root = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -2514,6 +2580,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
             grant_id: root_grant_id,
             host_pubkey: hostd_dev.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: root_grant_sig,
         }),
     }
     .sign(&owner_sk)
@@ -2540,6 +2607,14 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
     let eng_subpen_id = SubPenId::generate().unwrap();
     let eng_salt = ScopeSalt::generate().unwrap();
     let eng_commit = compute_dns_scope_commit(&group_id, "eng", &eng_salt).unwrap();
+    let eng_delegation_sig = sign_acme_subpen_delegation(
+        &owner_sk,
+        &group_id,
+        1,
+        &eng_subpen_id,
+        &hostd_dev.pk,
+        &eng_commit,
+    );
     let grant_admin = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -2555,6 +2630,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
             subpen_id: eng_subpen_id,
             device_pubkey: hostd_dev.pk,
             dns_scope_commit: eng_commit,
+            ns1_delegation_sig: eng_delegation_sig,
         }),
     }
     .sign(&owner_sk)
@@ -2579,6 +2655,14 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
 
     // Seq 4: IssueCertGrant(SubPen `eng`, signed by delegated SubPenAdmin hostd_dev!)
     let eng_grant_id = GrantId::generate().unwrap();
+    let eng_grant_sig = sign_acme_subpen_grant(
+        &hostd_dev.sk,
+        &group_id,
+        1,
+        &eng_grant_id,
+        &hostd_dev.pk,
+        &eng_commit,
+    );
     let issue_eng = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -2597,6 +2681,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
                 subpen_id: eng_subpen_id,
                 dns_scope_commit: eng_commit,
             },
+            ns1_grant_sig: eng_grant_sig,
         }),
     }
     .sign(&hostd_dev.sk)

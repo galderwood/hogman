@@ -5,8 +5,8 @@
 //!   Owner registers `BLAKE3(submit_token)` + TTL on `hogman-registry` for Step-2 POST auth.
 //! - `bind_key = BLAKE3("hogman-v2-invite-bind" || invite_secret)`:
 //!   NEVER sent to `hogman-registry`; computes a keyed BLAKE3 MAC over
-//!   `(group_id, invite_id, pk_device, ek_x25519, ek_mlkem, wrap_alg)` alongside an
-//!   invitee Ed25519 Proof-of-Possession signature. Deleted immediately upon countersign.
+//!   `(group_id, genesis_hash, pk_owner, invite_id, pk_device, ek_x25519, ek_mlkem, wrap_alg)`
+//!   alongside an invitee Ed25519 Proof-of-Possession signature. Deleted immediately upon countersign.
 
 use std::fmt;
 
@@ -20,7 +20,7 @@ use crate::cbor::{
     expect_u16,
 };
 use crate::crypto::{
-    DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GroupId,
+    DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId,
     HybridKemPublicKey, SigAlg, random_bytes, sign_device_pop, verify_device_pop,
 };
 use crate::{
@@ -297,16 +297,21 @@ pub fn derive_bind_key(invite_secret: &InviteSecret) -> BindKey {
     }
 }
 
-/// Computes the keyed BLAKE3 MAC over `(group_id, invite_id, pk_device, ek_x25519, ek_mlkem, wrap_alg)`.
+/// Computes the keyed BLAKE3 MAC over
+/// `(group_id, genesis_hash, pk_owner, invite_id, pk_device, ek_x25519, ek_mlkem, wrap_alg)`.
 pub fn compute_bind_mac(
     bind_key: &BindKey,
     group_id: &GroupId,
+    genesis_hash: &EntryHash,
+    pk_owner: &Ed25519PublicKey,
     invite_id: &InviteId,
     pk_device: &Ed25519PublicKey,
     device_ek: &HybridKemPublicKey,
 ) -> InviteBindMac {
     let mut hasher = blake3::Hasher::new_keyed(bind_key.as_bytes());
     hasher.update(group_id.as_bytes());
+    hasher.update(genesis_hash.as_bytes());
+    hasher.update(pk_owner.as_bytes());
     hasher.update(invite_id.as_bytes());
     hasher.update(pk_device.as_bytes());
     hasher.update(device_ek.ek_x25519.as_bytes());
@@ -317,6 +322,8 @@ pub fn compute_bind_mac(
 
 fn invite_pop_digest(
     group_id: &GroupId,
+    genesis_hash: &EntryHash,
+    pk_owner: &Ed25519PublicKey,
     invite_id: &InviteId,
     pk_device: &Ed25519PublicKey,
     device_ek: &HybridKemPublicKey,
@@ -324,6 +331,8 @@ fn invite_pop_digest(
     let mut hasher = blake3::Hasher::new();
     hasher.update(INVITE_POP_DOMAIN);
     hasher.update(group_id.as_bytes());
+    hasher.update(genesis_hash.as_bytes());
+    hasher.update(pk_owner.as_bytes());
     hasher.update(invite_id.as_bytes());
     hasher.update(pk_device.as_bytes());
     hasher.update(device_ek.ek_x25519.as_bytes());
@@ -334,9 +343,14 @@ fn invite_pop_digest(
 
 /// Step-2 invitee submission payload posted to `hogman-registry` and verified by
 /// the Owner with the registry-blind `bind_key` before countersigning `AddDevice`.
+///
+/// Pins `genesis_hash` and `pk_owner` inside both the payload and `bind_mac` / `invitee_pop`
+/// so a malicious registry cannot swap the target pen for a fake Genesis log (`#4322 #1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteSubmission {
     pub group_id: GroupId,
+    pub genesis_hash: EntryHash,
+    pub pk_owner: Ed25519PublicKey,
     pub invite_id: InviteId,
     pub device_pubkey: Ed25519PublicKey,
     pub device_key_alg: SigAlg,
@@ -347,25 +361,52 @@ pub struct InviteSubmission {
 }
 
 impl InviteSubmission {
-    /// Creates a signed, MAC-bound Step-2 invite submission from the invitee's keys.
+    /// Creates a signed, MAC-bound Step-2 invite submission from the invitee's keys,
+    /// pinning `genesis_hash` and `pk_owner` from the out-of-band invite.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         invite_secret: &InviteSecret,
         group_id: GroupId,
+        genesis_hash: EntryHash,
+        pk_owner: Ed25519PublicKey,
         invite_id: InviteId,
         sk_device: &Ed25519SecretKey,
         device_key_alg: SigAlg,
         device_ek: HybridKemPublicKey,
     ) -> Result<Self> {
+        if genesis_hash == EntryHash::ZERO {
+            return Err(DagError::InvalidInvite(
+                "invite submission genesis_hash must be non-zero".to_owned(),
+            ));
+        }
+        pk_owner.validate()?;
         device_ek.validate()?;
         let device_pubkey = sk_device.public_key();
         let bind_key = invite_secret.bind_key();
-        let bind_mac = compute_bind_mac(&bind_key, &group_id, &invite_id, &device_pubkey, &device_ek);
-        let pop_digest = invite_pop_digest(&group_id, &invite_id, &device_pubkey, &device_ek);
+        let bind_mac = compute_bind_mac(
+            &bind_key,
+            &group_id,
+            &genesis_hash,
+            &pk_owner,
+            &invite_id,
+            &device_pubkey,
+            &device_ek,
+        );
+        let pop_digest = invite_pop_digest(
+            &group_id,
+            &genesis_hash,
+            &pk_owner,
+            &invite_id,
+            &device_pubkey,
+            &device_ek,
+        );
         let invitee_pop = sk_device.sign(&pop_digest);
         let device_pop = sign_device_pop(sk_device, &group_id, &device_ek)?;
 
         Ok(Self {
             group_id,
+            genesis_hash,
+            pk_owner,
             invite_id,
             device_pubkey,
             device_key_alg,
@@ -377,16 +418,34 @@ impl InviteSubmission {
     }
 
     /// Owner-side verification of an invitee's Step-2 submission using the local
-    /// registry-blind `bind_key`, rejecting any MITM key substitution or PoP forgery.
+    /// registry-blind `bind_key`, rejecting any MITM key substitution, fake-pen swap,
+    /// or PoP forgery.
     pub fn verify(
         &self,
         bind_key: &BindKey,
         expected_group_id: &GroupId,
+        expected_genesis_hash: &EntryHash,
+        expected_pk_owner: &Ed25519PublicKey,
         expected_invite_id: &InviteId,
     ) -> Result<()> {
+        if *expected_genesis_hash == EntryHash::ZERO || self.genesis_hash == EntryHash::ZERO {
+            return Err(DagError::InvalidInvite(
+                "invite submission genesis_hash must be non-zero".to_owned(),
+            ));
+        }
         if self.group_id != *expected_group_id {
             return Err(DagError::InvalidInvite(
                 "invite submission group_id mismatch".to_owned(),
+            ));
+        }
+        if self.genesis_hash != *expected_genesis_hash {
+            return Err(DagError::InvalidInvite(
+                "invite submission genesis_hash mismatch (possible fake-pen swap)".to_owned(),
+            ));
+        }
+        if self.pk_owner != *expected_pk_owner {
+            return Err(DagError::InvalidInvite(
+                "invite submission pk_owner mismatch (possible fake-pen swap)".to_owned(),
             ));
         }
         if self.invite_id != *expected_invite_id {
@@ -396,13 +455,16 @@ impl InviteSubmission {
         }
 
         // Validate public key material (non-weak Ed25519, non-small-order X25519, FIPS 203 ML-KEM).
+        self.pk_owner.validate()?;
         self.device_pubkey.validate()?;
         self.device_ek.validate()?;
 
-        // Verify keyed BLAKE3 MAC in constant time (kills registry MITM substitution).
+        // Verify keyed BLAKE3 MAC in constant time (kills registry MITM substitution & fake-pen swap).
         let expected_mac = compute_bind_mac(
             bind_key,
             &self.group_id,
+            &self.genesis_hash,
+            &self.pk_owner,
             &self.invite_id,
             &self.device_pubkey,
             &self.device_ek,
@@ -416,6 +478,8 @@ impl InviteSubmission {
         // Verify strict Ed25519 PoP over invite transcript AND Layer-0 device PoP.
         let pop_digest = invite_pop_digest(
             &self.group_id,
+            &self.genesis_hash,
+            &self.pk_owner,
             &self.invite_id,
             &self.device_pubkey,
             &self.device_ek,
@@ -445,7 +509,9 @@ impl CanonicalCbor for InviteSubmission {
             .insert(4, self.device_ek.to_cbor_value()?)
             .insert(5, cbor_bytes(self.bind_mac.as_bytes().as_slice()))
             .insert(6, cbor_bytes(self.invitee_pop.as_bytes().as_slice()))
-            .insert(7, cbor_bytes(self.device_pop.signature.as_bytes().as_slice()));
+            .insert(7, cbor_bytes(self.device_pop.signature.as_bytes().as_slice()))
+            .insert(8, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
+            .insert(9, cbor_bytes(self.pk_owner.as_bytes().as_slice()));
         Ok(map.build())
     }
 
@@ -465,9 +531,14 @@ impl CanonicalCbor for InviteSubmission {
                 r.take_required(7)?,
             )?),
         };
+        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(8)?)?);
+        let pk_owner =
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(9)?)?);
         r.finish()?;
         Ok(Self {
             group_id,
+            genesis_hash,
+            pk_owner,
             invite_id,
             device_pubkey,
             device_key_alg,

@@ -4,18 +4,37 @@
 //! - RFC 3339 timestamp parsing and uniform CSPRNG renewal jitter selection.
 //! - Strict `(CA, account)` eligibility gating for `NewOrder.replaces`.
 
+use std::num::IntErrorKind;
 use std::time::Duration;
 
 use instant_acme::{CertificateIdentifier, Problem};
 use serde::Deserialize;
+use url::Url;
 
 use crate::ns1::random_bytes;
 use crate::storage::CertMetadata;
 use crate::x509::ymdhms_to_unix;
-use crate::{AcmeError, AcmeProvider, Result};
+use crate::{
+    AcmeError, AcmeProvider, MAX_JSON_RESPONSE_BYTES, Result, read_bounded_body,
+    read_bounded_error_text,
+};
+
+/// Minimum clamped ARI `Retry-After` poll interval (60 seconds; prevents tight-loop DoS).
+pub const MIN_ARI_RETRY_AFTER_SECS: u64 = 60;
+
+/// Maximum clamped ARI `Retry-After` poll interval (24 hours; prevents renewal blackout).
+pub const MAX_ARI_RETRY_AFTER_SECS: u64 = 86_400;
 
 /// Default ARI re-check interval when the server omits `Retry-After` (6 hours).
 pub const DEFAULT_ARI_RETRY_AFTER_SECS: u64 = 6 * 3600;
+
+/// Clamps an ARI `Retry-After` duration strictly to `60s..=86400s`.
+pub fn clamp_ari_retry_after(duration: Duration) -> Duration {
+    duration.clamp(
+        Duration::from_secs(MIN_ARI_RETRY_AFTER_SECS),
+        Duration::from_secs(MAX_ARI_RETRY_AFTER_SECS),
+    )
+}
 
 /// Subset of an ACME CA directory JSON relevant for ARI discovery and health checks.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -83,6 +102,7 @@ pub async fn fetch_directory_info(
     http: &reqwest::Client,
     directory_url: &str,
 ) -> Result<AcmeDirectoryInfo> {
+    validate_http_url("ACME directory URL", directory_url)?;
     let resp = http
         .get(directory_url)
         .send()
@@ -94,27 +114,25 @@ pub async fn fetch_directory_info(
 
     let status = resp.status();
     if status.as_u16() == 429 || status.is_server_error() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::CaUnavailable {
             status: Some(status.as_u16()),
             message: format!(
-                "ACME directory {directory_url} returned HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+                "ACME directory {directory_url} returned HTTP {}: {body}",
+                status.as_u16()
             ),
         });
     }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::Protocol(format!(
-            "ACME directory {directory_url} returned HTTP {}: {}",
-            status.as_u16(),
-            body.trim()
+            "ACME directory {directory_url} returned HTTP {}: {body}",
+            status.as_u16()
         )));
     }
 
-    resp.json::<AcmeDirectoryInfo>()
-        .await
+    let body = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<AcmeDirectoryInfo>(&body)
         .map_err(|e| AcmeError::Protocol(format!("invalid ACME directory JSON: {e}")))
 }
 
@@ -126,6 +144,7 @@ pub async fn fetch_renewal_info(
     cert_id: &str,
     now_unix: i64,
 ) -> Result<AriRenewalInfo> {
+    validate_http_url("ARI renewalInfo URL", renewal_info_url)?;
     let url = format!("{}/{cert_id}", renewal_info_url.trim_end_matches('/'));
     let resp = http
         .get(&url)
@@ -138,18 +157,17 @@ pub async fn fetch_renewal_info(
 
     let status = resp.status();
     if status.as_u16() == 429 || status.is_server_error() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::CaUnavailable {
             status: Some(status.as_u16()),
-            message: format!("ARI GET {url} returned HTTP {}: {}", status.as_u16(), body.trim()),
+            message: format!("ARI GET {url} returned HTTP {}: {body}", status.as_u16()),
         });
     }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
         return Err(AcmeError::Protocol(format!(
-            "ARI GET {url} returned HTTP {}: {}",
-            status.as_u16(),
-            body.trim()
+            "ARI GET {url} returned HTTP {}: {body}",
+            status.as_u16()
         )));
     }
 
@@ -160,9 +178,8 @@ pub async fn fetch_renewal_info(
         .and_then(|v| parse_retry_after_header(v, now_unix))
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_ARI_RETRY_AFTER_SECS));
 
-    let raw: RawRenewalInfo = resp
-        .json()
-        .await
+    let body = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES).await?;
+    let raw: RawRenewalInfo = serde_json::from_slice(&body)
         .map_err(|e| AcmeError::Protocol(format!("invalid ARI JSON from {url}: {e}")))?;
 
     let start_unix = parse_rfc3339_unix(&raw.suggested_window.start)?;
@@ -176,6 +193,21 @@ pub async fn fetch_renewal_info(
         explanation_url: raw.explanation_url,
         retry_after,
     })
+}
+
+fn validate_http_url(label: &str, raw: &str) -> Result<()> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|e| AcmeError::Protocol(format!("invalid {label} {raw:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(AcmeError::Protocol(format!(
+            "{label} {raw:?} must be a valid HTTP(S) URL without embedded credentials"
+        )));
+    }
+    Ok(())
 }
 
 /// Selects a uniformly random renewal timestamp within `suggested_window` using
@@ -340,10 +372,16 @@ fn parse_u_digits(s: &str) -> Result<i64> {
 
 fn parse_retry_after_header(value: &str, _now_unix: i64) -> Option<Duration> {
     let trimmed = value.trim();
-    if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    None
+    match trimmed.parse::<u64>() {
+        Ok(secs) => Some(clamp_ari_retry_after(Duration::from_secs(secs))),
+        Err(err) if *err.kind() == IntErrorKind::PosOverflow => {
+            Some(Duration::from_secs(MAX_ARI_RETRY_AFTER_SECS))
+        }
+        Err(_) => None,
+    }
 }
 
 fn uniform_u64_inclusive(max: u64) -> Result<u64> {
@@ -524,5 +562,76 @@ mod tests {
             Some(503),
             Some("urn:ietf:params:acme:error:serverInternal")
         )));
+    }
+
+    #[test]
+    fn ari_retry_after_is_clamped_to_60s_through_86400s() {
+        let now = 1_750_000_000;
+
+        // Lower bound clamping: 0s and 5s clamp up to 60s (prevents tight-loop DoS).
+        assert_eq!(
+            parse_retry_after_header("0", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_retry_after_header("5", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_retry_after_header("59", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_retry_after_header("60", now),
+            Some(Duration::from_secs(60))
+        );
+
+        // In-range values pass through unchanged.
+        assert_eq!(
+            parse_retry_after_header("3600", now),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_retry_after_header("86400", now),
+            Some(Duration::from_secs(86400))
+        );
+
+        // Upper bound clamping: > 86400s (and u64-overflowing digits) clamp down to 86400s.
+        assert_eq!(
+            parse_retry_after_header("86401", now),
+            Some(Duration::from_secs(86400))
+        );
+        assert_eq!(
+            parse_retry_after_header("999999999", now),
+            Some(Duration::from_secs(86400))
+        );
+        assert_eq!(
+            parse_retry_after_header("999999999999999999999999999999", now),
+            Some(Duration::from_secs(86400))
+        );
+
+        // Invalid/negative/empty values return None (triggering safe 6h default).
+        assert_eq!(parse_retry_after_header("", now), None);
+        assert_eq!(parse_retry_after_header("-10", now), None);
+        assert_eq!(parse_retry_after_header("+3600", now), None);
+        assert_eq!(parse_retry_after_header("not-a-number", now), None);
+
+        // Direct clamp helper matches identical bounds.
+        assert_eq!(
+            clamp_ari_retry_after(Duration::from_secs(0)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            clamp_ari_retry_after(Duration::from_secs(5)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            clamp_ari_retry_after(Duration::from_secs(3600)),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            clamp_ari_retry_after(Duration::from_secs(999_999_999)),
+            Duration::from_secs(86400)
+        );
     }
 }

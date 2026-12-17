@@ -82,12 +82,12 @@ jobs:
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
-                Cargo.toml|Cargo.lock|deny.toml|crates/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*|.github/workflows/ci.yml)
                   run_rust=true
                   ;;
               esac
               case "$f" in
-                Cargo.toml|Cargo.lock|crates/hogman-dag/*|crates/hogman-net/*|crates/hogman-mobile/*|mobile/ios/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|crates/hogman-dag/*|crates/hogman-net/*|crates/hogman-mobile/*|mobile/ios/*|.github/workflows/ci.yml)
                   run_ios=true
                   ;;
               esac
@@ -104,7 +104,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                deploy/sidecar/*|.github/workflows/ci.yml)
+                rust-toolchain.toml|deploy/sidecar/*|.github/workflows/ci.yml)
                   run_sidecar=true
                   ;;
               esac
@@ -157,13 +157,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Ensure Rust toolchain and clippy
+      - name: Verify pinned Rust toolchain and clippy
         run: |
           set -euo pipefail
-          rustup default stable
-          rustup component add clippy
+          rustup show active-toolchain
           rustc --version
           cargo --version
+          cargo clippy --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -171,7 +171,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-v2-${{ runner.os }}-${{ runner.arch }}-
       - name: Clippy (workspace, all targets)
@@ -189,10 +189,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Ensure Rust toolchain and aarch64-apple-ios target
+      - name: Ensure pinned Rust toolchain and aarch64-apple-ios target
         run: |
           set -euo pipefail
-          rustup default stable
+          rustup show active-toolchain
           rustup target add aarch64-apple-ios
           rustc --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -202,7 +202,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-
       - name: Check hogman-mobile for aarch64-apple-ios

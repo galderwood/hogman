@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,12 +60,21 @@ struct Cli {
     admin_listen: SocketAddr,
 
     /// Optional PEM certificate chain enabling HTTPS/mTLS on the internal admin server.
+    /// Required unless `--allow-insecure-admin-http` is explicitly set (`#4322 #12`).
     #[arg(long, env = "HOGMAN_RELAY_ADMIN_TLS_CERT")]
     admin_tls_cert: Option<PathBuf>,
 
     /// Optional PEM private key matching `--admin-tls-cert`.
     #[arg(long, env = "HOGMAN_RELAY_ADMIN_TLS_KEY")]
     admin_tls_key: Option<PathBuf>,
+
+    /// Explicitly permit plaintext HTTP on the internal admin server without TLS cert/key.
+    #[arg(
+        long,
+        env = "HOGMAN_RELAY_ALLOW_INSECURE_ADMIN_HTTP",
+        default_value_t = false
+    )]
+    allow_insecure_admin_http: bool,
 
     /// Optional PEM CA certificate bundle requiring client certificates (mTLS) on the admin server.
     #[arg(long, env = "HOGMAN_RELAY_ADMIN_CLIENT_CA")]
@@ -76,8 +85,13 @@ struct Cli {
     admin_client_pins: Vec<String>,
 
     /// Bearer token authenticating `hogman-registry` ACL pushes on `POST /internal/acl`.
+    /// Prefer `--acl-bearer-token-file` in production so secrets do not appear in argv.
     #[arg(long, env = "HOGMAN_RELAY_ACL_BEARER_TOKEN")]
-    acl_bearer_token: String,
+    acl_bearer_token: Option<String>,
+
+    /// Path to a `0600` regular file containing the ACL bearer token (`#4322 #12`).
+    #[arg(long, env = "HOGMAN_RELAY_ACL_BEARER_TOKEN_FILE")]
+    acl_bearer_token_file: Option<PathBuf>,
 
     /// Optional on-disk signed ACL snapshot path for startup fallback.
     #[arg(long, env = "HOGMAN_RELAY_ACL_SNAPSHOT_PATH")]
@@ -140,18 +154,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Start internal admin + Prometheus metrics server FIRST so registry can push initial snapshot.
-    let mut push_auth = AclPushAuth::bearer(cli.acl_bearer_token);
+    validate_admin_tls_args(&cli)?;
+    let acl_bearer_token = load_acl_bearer_token(
+        cli.acl_bearer_token.as_deref(),
+        cli.acl_bearer_token_file.as_deref(),
+    )?;
+    let mut push_auth = AclPushAuth::bearer(acl_bearer_token);
     let admin_tls_config = match (&cli.admin_tls_cert, &cli.admin_tls_key) {
         (Some(cert_path), Some(key_path)) => {
             let (certs, key) = load_tls_pem(cert_path, key_path)?;
             let client_ca_certs = match &cli.admin_client_ca {
                 Some(ca_path) => Some(load_certs_pem(ca_path)?),
-                None => {
-                    if !cli.admin_client_pins.is_empty() {
-                        bail!("--admin-client-pin requires --admin-client-ca for mTLS verification");
-                    }
-                    None
-                }
+                None => None,
             };
             if !cli.admin_client_pins.is_empty() {
                 let pin_auth = PinnedClientCertAuthorizer::from_hex_pins(&cli.admin_client_pins)
@@ -164,12 +178,10 @@ async fn main() -> anyhow::Result<()> {
             )
         }
         (None, None) => {
-            if cli.admin_client_ca.is_some() || !cli.admin_client_pins.is_empty() {
-                bail!("--admin-client-ca and --admin-client-pin require --admin-tls-cert and --admin-tls-key");
-            }
+            warn!("--allow-insecure-admin-http enabled; internal admin server running over plaintext HTTP");
             None
         }
-        _ => bail!("both --admin-tls-cert and --admin-tls-key must be specified together"),
+        _ => unreachable!("validated by validate_admin_tls_args"),
     };
 
     let push_auth = Arc::new(push_auth);
@@ -251,6 +263,121 @@ async fn main() -> anyhow::Result<()> {
     admin_server.shutdown().await;
     info!("hogman-relay stopped cleanly");
     Ok(())
+}
+
+fn validate_admin_tls_args(cli: &Cli) -> anyhow::Result<()> {
+    match (&cli.admin_tls_cert, &cli.admin_tls_key) {
+        (Some(_), Some(_)) => {
+            if cli.admin_client_ca.is_none() && !cli.admin_client_pins.is_empty() {
+                bail!("--admin-client-pin requires --admin-client-ca for mTLS verification");
+            }
+            Ok(())
+        }
+        (None, None) => {
+            if cli.admin_client_ca.is_some() || !cli.admin_client_pins.is_empty() {
+                bail!(
+                    "--admin-client-ca and --admin-client-pin require --admin-tls-cert and --admin-tls-key"
+                );
+            }
+            if !cli.allow_insecure_admin_http {
+                bail!(
+                    "refusing plaintext HTTP on admin server: specify --admin-tls-cert and --admin-tls-key (or pass --allow-insecure-admin-http explicitly)"
+                );
+            }
+            Ok(())
+        }
+        _ => bail!("both --admin-tls-cert and --admin-tls-key must be specified together"),
+    }
+}
+
+fn load_acl_bearer_token(
+    cli_token: Option<&str>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<String> {
+    match (cli_token, token_file) {
+        (Some(_), Some(_)) => {
+            bail!("specify either --acl-bearer-token-file or --acl-bearer-token, not both");
+        }
+        (None, None) => {
+            bail!("one of --acl-bearer-token-file or --acl-bearer-token is required");
+        }
+        (Some(raw), None) => {
+            let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.trim().is_empty() {
+                bail!("--acl-bearer-token must not be empty");
+            }
+            Ok(trimmed.to_owned())
+        }
+        (None, Some(path)) => read_bearer_token_file(path),
+    }
+}
+
+fn read_bearer_token_file(path: &Path) -> anyhow::Result<String> {
+    let lstat = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat ACL bearer token file '{}'", path.display()))?;
+    if !lstat.file_type().is_file() {
+        bail!(
+            "ACL bearer token file '{}' must be a regular file (symlinks and directories refused)",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lstat.permissions().mode() & 0o777;
+        if mode != 0o600 && mode != 0o400 {
+            bail!(
+                "ACL bearer token file '{}' has insecure permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    let mut file = File::open(path)
+        .with_context(|| format!("open ACL bearer token file '{}'", path.display()))?;
+    let fstat = file
+        .metadata()
+        .with_context(|| format!("fstat ACL bearer token file '{}'", path.display()))?;
+    if !fstat.file_type().is_file() {
+        bail!(
+            "ACL bearer token file '{}' is not a regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            bail!(
+                "ACL bearer token file '{}' changed while opening",
+                path.display()
+            );
+        }
+        let mode = fstat.permissions().mode() & 0o777;
+        if mode != 0o600 && mode != 0o400 {
+            bail!(
+                "ACL bearer token file '{}' has insecure permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    let mut buf = String::new();
+    file.by_ref()
+        .take(4096)
+        .read_to_string(&mut buf)
+        .with_context(|| format!("read ACL bearer token file '{}'", path.display()))?;
+    let token = buf.trim_end_matches(&['\r', '\n'][..]);
+    if token.trim().is_empty() {
+        bail!(
+            "ACL bearer token file '{}' must not be empty",
+            path.display()
+        );
+    }
+    Ok(token.to_owned())
 }
 
 fn load_certs_pem(cert_path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
@@ -338,5 +465,91 @@ mod tests {
             Some(Path::new("/etc/hogman/ca.crt"))
         );
         assert_eq!(cli.admin_client_pins, vec![pin]);
+        assert!(validate_admin_tls_args(&cli).is_ok());
+    }
+
+    #[test]
+    fn swinherd_4322_12_admin_plaintext_http_refused_unless_explicitly_opted_in() {
+        let cli_no_tls = Cli::try_parse_from([
+            "hogman-relay",
+            "--relay-url",
+            "https://relay.example.com",
+            "--acl-bearer-token-file",
+            "/etc/hogman/acl.token",
+        ])
+        .expect("CLI parses without admin TLS flags");
+        assert!(!cli_no_tls.allow_insecure_admin_http);
+        let err = validate_admin_tls_args(&cli_no_tls)
+            .expect_err("plaintext admin HTTP must be refused by default");
+        assert!(
+            err.to_string().contains("--allow-insecure-admin-http"),
+            "unexpected error: {err}"
+        );
+
+        let cli_opt_in = Cli::try_parse_from([
+            "hogman-relay",
+            "--relay-url",
+            "https://relay.example.com",
+            "--acl-bearer-token-file",
+            "/etc/hogman/acl.token",
+            "--allow-insecure-admin-http",
+        ])
+        .expect("CLI parses with explicit --allow-insecure-admin-http");
+        assert!(cli_opt_in.allow_insecure_admin_http);
+        assert!(validate_admin_tls_args(&cli_opt_in).is_ok());
+    }
+
+    #[test]
+    fn swinherd_4322_12_acl_bearer_token_file_validates_0600_and_rejects_bad_perms() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hogman-relay-token-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("acl.token");
+        {
+            let mut f = File::create(&path).unwrap();
+            writeln!(f, "super-secret-bearer-token").unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Group/world-readable 0644 must be rejected!
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_acl_bearer_token(None, Some(&path))
+                .expect_err("0644 token file must be rejected");
+            assert!(err.to_string().contains("0600"), "unexpected error: {err}");
+
+            // Executable 0700 must be rejected!
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(load_acl_bearer_token(None, Some(&path)).is_err());
+
+            // Symlink pointing to a 0600 file must also be rejected!
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("acl-link.token");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(
+                load_acl_bearer_token(None, Some(&link)).is_err(),
+                "symlink token file must be rejected"
+            );
+
+            // Exact 0600 regular file succeeds and trims trailing newline.
+            let loaded = load_acl_bearer_token(None, Some(&path))
+                .expect("0600 regular token file should load");
+            assert_eq!(loaded, "super-secret-bearer-token");
+        }
+
+        // Specifying both CLI token and token file is rejected.
+        assert!(load_acl_bearer_token(Some("abc"), Some(&path)).is_err());
+        // Specifying neither is rejected.
+        assert!(load_acl_bearer_token(None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

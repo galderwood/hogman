@@ -15,7 +15,8 @@ use hogman_dag::{
     InviteSubmission, IssueCertGrantOp, LogOp, RevocationAck, RevocationAckBody, RevokeDeviceOp,
     RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedLogEntry, SubPenAddMemberOp, SubPenId,
     UnsignedLogEntry, WrapAlg, WrapBlobKey, WrappedGmk, compute_key_commit, encrypt_directory,
-    sign_device_pop, unwrap_gmk, wrap_gmk,
+    sign_acme_owner_rotate, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
+    unwrap_gmk, wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, CommitResponse, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY,
@@ -64,10 +65,13 @@ struct PenFixture {
 }
 
 impl PenFixture {
-    fn new(group_id: GroupId) -> Self {
+    fn new() -> Self {
         let sk_owner = Ed25519SecretKey::generate().unwrap();
-        let recovery = GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768)
-            .unwrap();
+        let (group_id, recovery) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
         let dev1 = TestDevice::generate(true);
         let gmk = Gmk::generate().unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
@@ -286,14 +290,12 @@ impl LoopbackClient {
         body: Vec<u8>,
         now_unix: i64,
     ) -> (StatusCode, Bytes) {
-        let path_only = path_and_query
-            .split('?')
-            .next()
-            .unwrap_or(path_and_query);
+        let authority = self.addr.to_string();
         let auth = sign_request_auth(
             sk,
+            &authority,
             method.as_str(),
-            path_only,
+            path_and_query,
             &body,
             now_unix,
             self.next_nonce(),
@@ -301,7 +303,7 @@ impl LoopbackClient {
         let mut builder = Request::builder()
             .method(method)
             .uri(path_and_query)
-            .header(header::HOST, self.addr.to_string())
+            .header(header::HOST, authority)
             .header(HEADER_PUBKEY, auth.pubkey_hex)
             .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
             .header(HEADER_NONCE, auth.nonce_hex)
@@ -355,7 +357,7 @@ async fn linear_log_409_conflict_no_conflicting_store_and_owner_priority_lane() 
     let client = LoopbackClient::new(addr);
     let now = clock.load(Ordering::Relaxed);
 
-    let mut fx = PenFixture::new(GroupId([0x11; 32]));
+    let mut fx = PenFixture::new();
     let create_body = serde_json::to_vec(&CreatePenRequest {
         entry_cbor_hex: hex::encode(fx.genesis.to_canonical_cbor().unwrap()),
         wraps: vec![],
@@ -468,6 +470,7 @@ async fn linear_log_409_conflict_no_conflicting_store_and_owner_priority_lane() 
     // Replay nonce rejection: sending exact same signed headers twice fails 401.
     let auth = sign_request_auth(
         &fx.sk_owner,
+        &addr.to_string(),
         "GET",
         &path,
         &[],
@@ -543,7 +546,7 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
     let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
     let client = LoopbackClient::new(addr);
 
-    let mut fx = PenFixture::new(GroupId([0x22; 32]));
+    let mut fx = PenFixture::new();
     let path_entries = format!("/v2/pens/{}/entries", fx.group_id.to_hex());
 
     // 1. Create pen (seq=1, owner_epoch=1, gmk_epoch=1)
@@ -729,6 +732,12 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
 
     let mut revoked_set = BTreeSet::new();
     revoked_set.insert(fx.dev1.pk());
+    let ns1_rotate_sig = sign_acme_owner_rotate(
+        &fx.recovery.sk_recovery,
+        &fx.group_id,
+        2,
+        &new_owner_sk.public_key(),
+    );
     let rotate_entry = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -750,6 +759,7 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
             key_commit: new_key_commit,
             recovery_wrap: new_rec_wrap,
             directory: new_dir,
+            ns1_rotate_sig,
         })),
     }
     .sign(&fx.recovery.sk_recovery)
@@ -912,7 +922,7 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
 
     // 8. Reconstructibility guard test on a fresh pen: compact seq=2 via Checkpoint, advance >30d,
     //    run gc_expired -> RotateOwner(rollback_to_seq = 2) MUST be rejected!
-    let mut fx2 = PenFixture::new(GroupId([0x33; 32]));
+    let mut fx2 = PenFixture::new();
     reloaded.create_pen(fx2.genesis.clone(), &[], base_t).unwrap();
     let d_extra = TestDevice::generate(false);
     let e2_x = fx2.sign_add_device(&d_extra, 2, fx2.state.head_hash());
@@ -955,6 +965,9 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let pk_owner_new_fail = Ed25519SecretKey::generate().unwrap().public_key();
+    let ns1_rotate_sig_fail =
+        sign_acme_owner_rotate(&fx2.recovery.sk_recovery, &fx2.group_id, 2, &pk_owner_new_fail);
     let bad_rot = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx2.group_id,
@@ -968,7 +981,7 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
         wrap_alg: Some(WrapAlg::X25519MlKem768),
         op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
             new_owner_epoch: 2,
-            pk_owner_new: Ed25519SecretKey::generate().unwrap().public_key(),
+            pk_owner_new: pk_owner_new_fail,
             pk_owner_new_alg: SigAlg::Ed25519,
             rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
@@ -976,6 +989,7 @@ async fn retention_30d_rotate_owner_rollback_wrap_non_collision_and_sqlite_reloa
             key_commit: kc_fail,
             recovery_wrap: rw_fail,
             directory: dir_fail,
+            ns1_rotate_sig: ns1_rotate_sig_fail,
         })),
     }
     .sign(&fx2.recovery.sk_recovery)
@@ -1002,7 +1016,7 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
     let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
     let client = LoopbackClient::new(addr);
 
-    let mut fx = PenFixture::new(GroupId([0x44; 32]));
+    let mut fx = PenFixture::new();
     let (st, _) = client
         .request_authed(
             &fx.sk_owner,
@@ -1133,9 +1147,13 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
     assert_eq!(st_reg, StatusCode::CREATED);
 
     let invitee = TestDevice::generate(false);
+    let genesis_hash = fx.state.genesis_hash();
+    let pk_owner = fx.sk_owner.public_key();
     let submission = InviteSubmission::create(
         &invite_secret,
         fx.group_id,
+        genesis_hash,
+        pk_owner,
         invite_id,
         &invitee.sk,
         SigAlg::Ed25519,
@@ -1197,7 +1215,7 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
     )
     .unwrap();
     fetched_sub
-        .verify(&bind_key, &fx.group_id, &invite_id)
+        .verify(&bind_key, &fx.group_id, &genesis_hash, &pk_owner, &invite_id)
         .unwrap();
 
     // 3. Live SSE watch stream pushes committed seq=3 in <1s!
@@ -1205,8 +1223,9 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
     let watch_uri = format!("{watch_path}?since_seq=2");
     let auth = sign_request_auth(
         &fx.dev1.sk,
+        &addr.to_string(),
         "GET",
-        &watch_path,
+        &watch_uri,
         &[],
         now,
         client.next_nonce(),
@@ -1281,7 +1300,7 @@ async fn rotate_recovery_key_spine_survives_checkpoint_compaction_and_30d_gc() {
     let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
     let base_t = 1_700_000_000_i64;
 
-    let mut fx = PenFixture::new(GroupId([0x77; 32]));
+    let mut fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], base_t).unwrap();
 
     // seq=2: AddDevice (non-spine)
@@ -1428,7 +1447,7 @@ async fn cold_start_after_30d_gc_reconstructs_from_spine_and_checkpoint() {
     let store = RegistryStore::open(&db_path, cfg.clone()).unwrap();
 
     // Pen 1: Genesis -> AddDevice(dev2) -> AddDevice(dev3) -> EmitCheckpoint
-    let mut fx = PenFixture::new(GroupId([0xC2; 32]));
+    let mut fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], base_t).unwrap();
 
     let dev2 = TestDevice::generate(false);
@@ -1454,7 +1473,7 @@ async fn cold_start_after_30d_gc_reconstructs_from_spine_and_checkpoint() {
     fx.state.apply_entry(e4_cp, Some(cp_blob.clone())).unwrap();
 
     // Pen 2: Genesis -> AddDevice -> RotateRecoveryKey (spine!) -> EmitCheckpoint -> AddDevice (tail!)
-    let mut fx2 = PenFixture::new(GroupId([0xC3; 32]));
+    let mut fx2 = PenFixture::new();
     store.create_pen(fx2.genesis.clone(), &[], base_t).unwrap();
     let p2_dev2 = TestDevice::generate(false);
     let p2_e2 = fx2.sign_add_device(&p2_dev2, 2, fx2.state.head_hash());
@@ -1616,7 +1635,7 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
     let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
     let client = LoopbackClient::new(addr);
 
-    let mut fx = PenFixture::new(GroupId([0xA3; 32]));
+    let mut fx = PenFixture::new();
     let bogus_gmk = Gmk::generate().unwrap();
     let bogus_dev1_wrap = wrap_gmk(
         &bogus_gmk,
@@ -1701,6 +1720,14 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
 
     let subpen_id = SubPenId([0x42; 16]);
     let dns_commit = DnsScopeCommit([0x43; 32]);
+    let ns1_delegation_sig = sign_acme_subpen_delegation(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &subpen_id,
+        &admin1.pk(),
+        &dns_commit,
+    );
     let e3_grant_admin = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1716,6 +1743,7 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
             subpen_id,
             device_pubkey: admin1.pk(),
             dns_scope_commit: dns_commit,
+            ns1_delegation_sig,
         }),
     }
     .sign(&fx.sk_owner)
@@ -1796,6 +1824,15 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
     assert_eq!(store.get_wrap_blob(dev1_wrap_key).unwrap(), orig_dev1_wrap_bytes);
 
     // Attack path 2b: SubPenAdmin submits IssueCertGrant WITH wraps -> 403!
+    let grant_id_2b = GrantId([0xEE; 16]);
+    let ns1_grant_sig_2b = sign_acme_subpen_grant(
+        &admin1.sk,
+        &fx.group_id,
+        1,
+        &grant_id_2b,
+        &fx.dev1.pk(),
+        &dns_commit,
+    );
     let e4_issue_grant = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1808,12 +1845,13 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: GrantId([0xEE; 16]),
+            grant_id: grant_id_2b,
             host_pubkey: fx.dev1.pk(),
             scope: CertGrantScope::SubPen {
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            ns1_grant_sig: ns1_grant_sig_2b,
         }),
     }
     .sign(&admin1.sk)
@@ -1904,7 +1942,7 @@ async fn timestamp_i64_min_no_panic_and_unauth_nonce_flood_cannot_evict() {
     });
     let client = LoopbackClient::new(addr);
 
-    let mut fx = PenFixture::new(GroupId([0xA4; 32]));
+    let mut fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], now).unwrap();
     let dev2 = TestDevice::generate(false);
     let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
@@ -1929,6 +1967,7 @@ async fn timestamp_i64_min_no_panic_and_unauth_nonce_flood_cannot_evict() {
     // 2. Active member dev1 consumes nonce N1 -> 200 OK.
     let n1_auth = sign_request_auth(
         &fx.dev1.sk,
+        &addr.to_string(),
         "GET",
         &path,
         &[],
@@ -2046,11 +2085,20 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
 
     let send_create = |fx: &PenFixture, bearer: Option<&str>, body_bytes: Vec<u8>, ts: i64| {
         let nonce = client_ref.next_nonce();
-        let auth = sign_request_auth(&fx.sk_owner, "POST", "/v2/pens", &body_bytes, ts, nonce);
+        let authority = addr.to_string();
+        let auth = sign_request_auth(
+            &fx.sk_owner,
+            &authority,
+            "POST",
+            "/v2/pens",
+            &body_bytes,
+            ts,
+            nonce,
+        );
         let mut b = Request::builder()
             .method(Method::POST)
             .uri("/v2/pens")
-            .header(header::HOST, addr.to_string())
+            .header(header::HOST, authority)
             .header(header::CONTENT_TYPE, "application/json")
             .header(HEADER_PUBKEY, auth.pubkey_hex)
             .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
@@ -2063,8 +2111,9 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
         async move { client_ref.send_raw(req).await }
     };
 
-    // 1. Missing or wrong admission Bearer token MUST fail 401 without leaking write_gates!
-    let fx0 = PenFixture::new(GroupId([0x50; 32]));
+    // 1. Missing or wrong admission Bearer token MUST fail 401 without leaking write_gates
+    //    or consuming rate-limit quota!
+    let fx0 = PenFixture::new();
     let body0 = serde_json::to_vec(&CreatePenRequest {
         entry_cbor_hex: hex::encode(fx0.genesis.to_canonical_cbor().unwrap()),
         wraps: vec![],
@@ -2077,7 +2126,7 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
     assert_eq!(store.write_gate_count(), 0);
 
     // 2. Invalid Genesis (corrupted signature) with valid admission token MUST fail 400 and NEVER
-    //    leak into store.write_gates!
+    //    leak into store.write_gates OR consume Genesis rate-limit quota (#4322 #10)!
     let mut bad_genesis = fx0.genesis.clone();
     bad_genesis.signature.0[0] ^= 0xFF;
     let bad_body = serde_json::to_vec(&CreatePenRequest {
@@ -2094,9 +2143,9 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
         "invalid Genesis must not insert into write_gates"
     );
 
-    // 3. Per-IP rate limit (2 per 600s window; 1 already consumed above by bad_sig attempt):
-    //    next valid pen succeeds (2/2), subsequent valid pen from same IP hits 429 Too Many Requests!
-    let fx1 = PenFixture::new(GroupId([0x51; 32]));
+    // 3. Per-IP rate limit (2 per 600s window; 0 consumed by invalid attempts above):
+    //    two valid pens succeed (1/2, 2/2), 3rd valid pen from same IP hits 429 Too Many Requests!
+    let fx1 = PenFixture::new();
     let body1 = serde_json::to_vec(&CreatePenRequest {
         entry_cbor_hex: hex::encode(fx1.genesis.to_canonical_cbor().unwrap()),
         wraps: vec![],
@@ -2106,7 +2155,17 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
     assert_eq!(st_ok1, StatusCode::CREATED);
     assert_eq!(store.write_gate_count(), 1);
 
-    let fx2 = PenFixture::new(GroupId([0x52; 32]));
+    let fx1b = PenFixture::new();
+    let body1b = serde_json::to_vec(&CreatePenRequest {
+        entry_cbor_hex: hex::encode(fx1b.genesis.to_canonical_cbor().unwrap()),
+        wraps: vec![],
+    })
+    .unwrap();
+    let (st_ok1b, _) = send_create(&fx1b, Some("admission-secret-v2-token"), body1b, now).await;
+    assert_eq!(st_ok1b, StatusCode::CREATED);
+    assert_eq!(store.write_gate_count(), 2);
+
+    let fx2 = PenFixture::new();
     let body2 = serde_json::to_vec(&CreatePenRequest {
         entry_cbor_hex: hex::encode(fx2.genesis.to_canonical_cbor().unwrap()),
         wraps: vec![],
@@ -2115,14 +2174,14 @@ async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
     let (st_429, _) = send_create(&fx2, Some("admission-secret-v2-token"), body2.clone(), now).await;
     assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
     assert!(!store.pen_exists(fx2.group_id));
-    assert_eq!(store.write_gate_count(), 1);
+    assert_eq!(store.write_gate_count(), 2);
 
     // Advance clock past window (now + 601s) -> fx2 now succeeds 201 Created!
     let later = now + 601;
     clock.store(later, Ordering::Relaxed);
     let (st_ok2, _) = send_create(&fx2, Some("admission-secret-v2-token"), body2, later).await;
     assert_eq!(st_ok2, StatusCode::CREATED);
-    assert_eq!(store.write_gate_count(), 2);
+    assert_eq!(store.write_gate_count(), 3);
 
     server.abort();
 }
@@ -2136,7 +2195,7 @@ async fn revoked_and_frozen_sse_watch_streams_terminate_immediately() {
     let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
     let client = LoopbackClient::new(addr);
 
-    let mut fx = PenFixture::new(GroupId([0xA6; 32]));
+    let mut fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], now).unwrap();
 
     let dev2 = TestDevice::generate(false);
@@ -2148,7 +2207,16 @@ async fn revoked_and_frozen_sse_watch_streams_terminate_immediately() {
     let watch_uri = format!("{watch_path}?since_seq=2");
 
     let open_sse = |sk: &Ed25519SecretKey| {
-        let auth = sign_request_auth(sk, "GET", &watch_path, &[], now, client.next_nonce());
+        let authority = addr.to_string();
+        let auth = sign_request_auth(
+            sk,
+            &authority,
+            "GET",
+            &watch_uri,
+            &[],
+            now,
+            client.next_nonce(),
+        );
         let uri = watch_uri.clone();
         async move {
             let stream = TcpStream::connect(addr).await.unwrap();
@@ -2159,7 +2227,7 @@ async fn revoked_and_frozen_sse_watch_streams_terminate_immediately() {
             let req = Request::builder()
                 .method(Method::GET)
                 .uri(&uri)
-                .header(header::HOST, addr.to_string())
+                .header(header::HOST, authority)
                 .header(HEADER_PUBKEY, auth.pubkey_hex)
                 .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
                 .header(HEADER_NONCE, auth.nonce_hex)
@@ -2267,7 +2335,7 @@ async fn since_seq_overflow_and_forged_revocation_ack_rejected() {
     let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
     let client = LoopbackClient::new(addr);
 
-    let fx = PenFixture::new(GroupId([0x12; 32]));
+    let fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], now).unwrap();
 
     // 1. since_seq > i64::MAX must be cleanly rejected with 400 (never wrapped negative!).

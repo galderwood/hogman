@@ -33,13 +33,13 @@ use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA25
 use reqwest::Certificate;
 use rustls::sign::CertifiedKey;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use url::Url;
 
 use crate::ari::{
-    AcmeDirectoryInfo, AriRenewalInfo, eligible_replaces_cert_id, fallback_renewal_time_unix,
-    fetch_directory_info, fetch_renewal_info, select_renewal_time_unix,
-    should_retry_without_replaces,
+    AcmeDirectoryInfo, AriRenewalInfo, DEFAULT_ARI_RETRY_AFTER_SECS, clamp_ari_retry_after,
+    eligible_replaces_cert_id, fallback_renewal_time_unix, fetch_directory_info,
+    fetch_renewal_info, select_renewal_time_unix, should_retry_without_replaces,
 };
 use crate::fqdn::{ShareFqdn, validate_pen_apex};
 use crate::ns1::{ClockFn, Dns01Client, TxtRecordGuard, system_unix_secs, validate_contact_mailto};
@@ -50,7 +50,7 @@ use crate::storage::{
 use crate::x509::{
     parse_pem_cert_chain, parse_pem_private_key, verify_csr_single_san, verify_leaf_cert_single_san,
 };
-use crate::{AcmeError, AcmeProvider, Result};
+use crate::{AcmeError, AcmeProvider, MAX_CERT_CHAIN_BYTES, Result};
 
 /// Default Google Trust Services ACME production directory URL.
 pub const DEFAULT_GTS_DIRECTORY_URL: &str = "https://dv.acme-v02.api.pki.goog/directory";
@@ -80,6 +80,8 @@ pub struct AcmeConfig {
     pub stale_lock_timeout: Duration,
     /// Optional clock override for deterministic tests.
     pub clock: Option<ClockFn>,
+    /// Permits plaintext `http://` CA / ARI URLs strictly for local test/dev harnesses (default `false`).
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for AcmeConfig {
@@ -94,6 +96,7 @@ impl fmt::Debug for AcmeConfig {
             .field("propagation_delay", &self.propagation_delay)
             .field("lock_mode", &self.lock_mode)
             .field("stale_lock_timeout", &self.stale_lock_timeout)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -117,6 +120,7 @@ impl AcmeConfig {
             lock_mode: LockMode::Auto,
             stale_lock_timeout: STALE_LOCK_TIMEOUT,
             clock: None,
+            allow_insecure_http: false,
         }
     }
 }
@@ -191,9 +195,13 @@ impl CertManager {
     pub fn new(config: AcmeConfig, dns_client: Arc<dyn Dns01Client>) -> Result<Self> {
         validate_pen_apex(&config.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
-        validate_ca_url("primary_ca_url", &config.primary_ca_url)?;
+        validate_ca_url(
+            "primary_ca_url",
+            &config.primary_ca_url,
+            config.allow_insecure_http,
+        )?;
         if let Some(fallback) = &config.fallback_ca_url {
-            validate_ca_url("fallback_ca_url", fallback)?;
+            validate_ca_url("fallback_ca_url", fallback, config.allow_insecure_http)?;
         }
         if let Some(contact) = &config.primary_contact_mailto {
             validate_contact_mailto(contact)?;
@@ -212,7 +220,10 @@ impl CertManager {
             None,
         )?;
 
-        let http = build_ca_http_client(config.custom_root_pem_path.as_deref())?;
+        let http = build_ca_http_client(
+            config.custom_root_pem_path.as_deref(),
+            config.allow_insecure_http,
+        )?;
 
         Ok(Self {
             config,
@@ -258,7 +269,7 @@ impl CertManager {
                     });
                 }
                 RenewalDecision::RenewNow { reason } => {
-                    info!(fqdn = %canonical, reason = %reason, "certificate due for renewal");
+                    debug!(fqdn = %canonical, reason = %reason, "certificate due for renewal");
                 }
             }
         }
@@ -385,16 +396,28 @@ impl CertManager {
             && let Ok(dir) = self.get_directory_info(&existing.meta.ca_directory_url).await
             && let Some(renewal_info_url) = dir.renewal_info_url()
         {
-            match fetch_renewal_info(&self.http, renewal_info_url, cert_id, now_unix).await {
-                Ok(ari) => {
-                    return self.apply_ari_info(existing, &ari, now_unix);
-                }
-                Err(err) => {
-                    debug!(
-                        fqdn = %existing.meta.fqdn,
-                        error = %err,
-                        "ARI fetch failed; falling back to certificate lifetime schedule"
-                    );
+            if let Err(err) = validate_ca_url(
+                "renewal_info_url",
+                renewal_info_url,
+                self.config.allow_insecure_http,
+            ) {
+                debug!(
+                    fqdn = %existing.meta.fqdn,
+                    error = %err,
+                    "ARI renewalInfo URL rejected; falling back to certificate lifetime schedule"
+                );
+            } else {
+                match fetch_renewal_info(&self.http, renewal_info_url, cert_id, now_unix).await {
+                    Ok(ari) => {
+                        return self.apply_ari_info(existing, &ari, now_unix);
+                    }
+                    Err(err) => {
+                        debug!(
+                            fqdn = %existing.meta.fqdn,
+                            error = %err,
+                            "ARI fetch failed; falling back to certificate lifetime schedule"
+                        );
+                    }
                 }
             }
         }
@@ -430,8 +453,10 @@ impl CertManager {
     ) -> RenewalDecision {
         let selected = select_renewal_time_unix(&ari.suggested_window, now_unix)
             .unwrap_or(ari.suggested_window.start_unix);
-        let next_check = now_unix
-            .saturating_add(i64::try_from(ari.retry_after.as_secs()).unwrap_or(21_600));
+        let clamped_retry = clamp_ari_retry_after(ari.retry_after);
+        let next_check = now_unix.saturating_add(
+            i64::try_from(clamped_retry.as_secs()).unwrap_or(DEFAULT_ARI_RETRY_AFTER_SECS as i64),
+        );
 
         let mut updated_meta = existing.meta.clone();
         updated_meta.ari_window_start_unix = Some(ari.suggested_window.start_unix);
@@ -681,6 +706,12 @@ impl CertManager {
             .poll_certificate(&self.config.order_retry_policy)
             .await
             .map_err(classify_instant_acme_error)?;
+        if cert_pem.len() > MAX_CERT_CHAIN_BYTES {
+            return Err(AcmeError::Protocol(format!(
+                "ACME certificate chain size ({} bytes) exceeds maximum allowed {MAX_CERT_CHAIN_BYTES} bytes",
+                cert_pem.len()
+            )));
+        }
         let key_pem = leaf_key.serialize_pem();
 
         // Parse & strictly verify the issued leaf cert (single-SAN, non-CA, matching key).
@@ -971,25 +1002,36 @@ fn is_non_failover_problem(problem: &Problem) -> bool {
             .any(|s| s.r#type.as_deref().is_some_and(matches_type))
 }
 
-fn validate_ca_url(label: &str, raw: &str) -> Result<()> {
+fn validate_ca_url(label: &str, raw: &str, allow_insecure_http: bool) -> Result<()> {
     let parsed = Url::parse(raw.trim())
         .map_err(|e| AcmeError::Protocol(format!("invalid {label} {raw:?}: {e}")))?;
-    if parsed.scheme() != "https"
+    let scheme_ok =
+        parsed.scheme() == "https" || (allow_insecure_http && parsed.scheme() == "http");
+    if !scheme_ok
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
+        let expected = if allow_insecure_http {
+            "an https:// (or http:// with allow_insecure_http) URL"
+        } else {
+            "an https:// URL"
+        };
         return Err(AcmeError::Protocol(format!(
-            "{label} {raw:?} must be an https:// URL without embedded credentials"
+            "{label} {raw:?} must be {expected} without embedded credentials"
         )));
     }
     Ok(())
 }
 
-fn build_ca_http_client(custom_root_pem_path: Option<&std::path::Path>) -> Result<reqwest::Client> {
+fn build_ca_http_client(
+    custom_root_pem_path: Option<&std::path::Path>,
+    allow_insecure_http: bool,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
-        .https_only(true)
+        .https_only(!allow_insecure_http)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
 
@@ -1163,6 +1205,59 @@ mod tests {
         // Once the lock is released, check_ari_renewal succeeds cleanly.
         let decision = mgr.check_ari_renewal(fqdn).await.unwrap();
         assert!(matches!(decision, RenewalDecision::RenewNow { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_manager_rejects_plaintext_http_urls_by_default_and_allows_explicit_opt_in() {
+        let nonce = hex::encode(crate::ns1::random_bytes(6).unwrap());
+        let dir = std::env::temp_dir().join(format!("hogman-acme-http-gate-{nonce}"));
+
+        // 1. Default AcmeConfig has allow_insecure_http == false and refuses http:// primary CA.
+        let mut primary_http = AcmeConfig::new("hogmanpens.example", &dir);
+        assert!(!primary_http.allow_insecure_http);
+        primary_http.primary_ca_url = "http://127.0.0.1:14000/dir".into();
+        primary_http.fallback_ca_url = None;
+        assert!(matches!(
+            CertManager::new(primary_http, Arc::new(DummyDnsClient)),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        // 2. Default also refuses http:// fallback CA even when primary is https://.
+        let mut fallback_http = AcmeConfig::new("hogmanpens.example", &dir);
+        fallback_http.primary_ca_url = "https://acme.example/directory".into();
+        fallback_http.fallback_ca_url = Some("http://127.0.0.1:14001/dir".into());
+        assert!(matches!(
+            CertManager::new(fallback_http, Arc::new(DummyDnsClient)),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        // 3. Explicit allow_insecure_http = true permits http:// for test/dev harnesses...
+        let mut opt_in = AcmeConfig::new("hogmanpens.example", &dir);
+        opt_in.primary_ca_url = "http://127.0.0.1:14000/dir".into();
+        opt_in.fallback_ca_url = Some("http://127.0.0.1:14001/dir".into());
+        opt_in.allow_insecure_http = true;
+        assert!(CertManager::new(opt_in, Arc::new(DummyDnsClient)).is_ok());
+
+        // 4. ...while still rejecting embedded credentials and non-HTTP(S) schemes.
+        let mut creds_url = AcmeConfig::new("hogmanpens.example", &dir);
+        creds_url.primary_ca_url = "http://user:pass@127.0.0.1:14000/dir".into();
+        creds_url.fallback_ca_url = None;
+        creds_url.allow_insecure_http = true;
+        assert!(matches!(
+            CertManager::new(creds_url, Arc::new(DummyDnsClient)),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        let mut ftp_url = AcmeConfig::new("hogmanpens.example", &dir);
+        ftp_url.primary_ca_url = "ftp://127.0.0.1:14000/dir".into();
+        ftp_url.fallback_ca_url = None;
+        ftp_url.allow_insecure_http = true;
+        assert!(matches!(
+            CertManager::new(ftp_url, Arc::new(DummyDnsClient)),
+            Err(AcmeError::Protocol(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

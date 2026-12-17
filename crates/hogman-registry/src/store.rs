@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use dashmap::DashMap;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CertGrantScope, CheckpointBlob, DnsScopeCommit,
-    Ed25519PublicKey, EntryHash, EquivocationOutcome, GrantId, GroupId, InviteId,
-    InviteSubmission, LogOp, RevocationAck, SignedLogEntry, StrictV2Verifier, SubmitToken,
-    SubmitTokenHash, WrapBlobKey, WrappedGmk, verify_device_pop, verify_submit_token,
+    Ed25519PublicKey, EntryHash, EquivocationOutcome, GrantId, GroupId, INVITE_POP_DOMAIN,
+    InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry, StrictV2Verifier,
+    SubmitToken, SubmitTokenHash, WrapBlobKey, WrappedGmk, verify_device_pop, verify_submit_token,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -218,13 +218,51 @@ pub struct VerifyAcmeGrantRequest {
 }
 
 /// Response payload for live `POST /internal/v2/verify-acme-grant` (`ns1` role ONLY).
+///
+/// Matches Go `challenge-dns` `VerifyACMEGrantResponse` (which enables
+/// `DisallowUnknownFields()`) 100% byte-for-byte, carrying zero-CBOR Ed25519
+/// cryptographic authorization evidence (`#4322 #3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyAcmeGrantResponse {
     pub allowed: bool,
     pub tier: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub owner_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpen_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_rotate_sig: Option<String>,
+}
+
+impl VerifyAcmeGrantResponse {
+    fn denied(tier: String, reason: impl Into<String>) -> Self {
+        Self {
+            allowed: false,
+            tier,
+            reason: Some(reason.into()),
+            owner_epoch: 0,
+            pk_owner: None,
+            pk_recovery: None,
+            issuer_pubkey: None,
+            grant_sig: None,
+            subpen_id: None,
+            delegation_sig: None,
+            owner_rotate_sig: None,
+        }
+    }
 }
 
 /// Result of applying a verified V2 billing proof.
@@ -1528,18 +1566,39 @@ impl RegistryStore {
         submission: &InviteSubmission,
         now_unix: i64,
     ) -> Result<()> {
-        if !self.pens.contains_key(&group_id) {
-            return Err(RegistryError::PenNotFound);
-        }
+        let pen_arc = self
+            .pens
+            .get(&group_id)
+            .map(|r| r.value().clone())
+            .ok_or(RegistryError::PenNotFound)?;
         if submission.group_id != group_id || submission.invite_id != invite_id {
             return Err(RegistryError::BadRequest(
                 "InviteSubmission group_id or invite_id mismatch".to_owned(),
             ));
         }
-        // Validate invitee key material and device PoP (registry cannot verify bind_mac
-        // because it is blind to bind_key; Owner verifies bind_mac before countersigning).
+        // Verify pinned (genesis_hash, pk_owner) against this pen's Genesis state (#4322 #1).
+        {
+            let pen = pen_arc.read().expect("pen rwlock poisoned");
+            if pen.state.is_frozen() {
+                return Err(RegistryError::PenFrozen {
+                    equiv_seq: pen.state.equiv_seq(),
+                });
+            }
+            pen.state
+                .verify_genesis_pin(&submission.genesis_hash, &submission.pk_owner)
+                .map_err(|err| {
+                    RegistryError::BadRequest(format!(
+                        "InviteSubmission genesis pin verification failed: {err}"
+                    ))
+                })?;
+        }
+        // Validate invitee key material, invitee PoP over pinned transcript, and device PoP
+        // (registry cannot verify bind_mac because it is blind to bind_key; Owner verifies
+        // bind_mac before countersigning).
+        submission.pk_owner.validate()?;
         submission.device_pubkey.validate()?;
         submission.device_ek.validate()?;
+        verify_invite_submission_pop(submission)?;
         verify_device_pop(
             &submission.device_pubkey,
             &submission.group_id,
@@ -1670,24 +1729,17 @@ impl RegistryStore {
         };
 
         let Some(pen_arc) = self.pens.get(&group_id).map(|r| r.value().clone()) else {
-            return Ok(VerifyAcmeGrantResponse {
-                allowed: false,
-                tier: PlanTier::Free.as_str().to_owned(),
-                reason: Some("unknown group_id".to_owned()),
-            });
+            return Ok(VerifyAcmeGrantResponse::denied(
+                PlanTier::Free.as_str().to_owned(),
+                "unknown group_id",
+            ));
         };
 
         let pen = pen_arc.read().expect("pen rwlock poisoned");
         let tier = pen.plan_tier.as_str().to_owned();
         let state = &pen.state;
 
-        let deny = |reason: &str| {
-            Ok(VerifyAcmeGrantResponse {
-                allowed: false,
-                tier: tier.clone(),
-                reason: Some(reason.to_owned()),
-            })
-        };
+        let deny = |reason: &str| Ok(VerifyAcmeGrantResponse::denied(tier.clone(), reason));
 
         if state.is_frozen() {
             return deny("pen is frozen due to equivocation");
@@ -1698,6 +1750,9 @@ impl RegistryStore {
         let Some(grant) = state.active_grants().get(&grant_id) else {
             return deny("grant_id is not active");
         };
+        if grant.owner_epoch != state.owner_epoch() {
+            return deny("grant_id was issued in a superseded owner_epoch");
+        }
         if !state.is_host_active(&host_pubkey) {
             return deny("host_pubkey is not an active compliant host");
         }
@@ -1714,13 +1769,10 @@ impl RegistryStore {
         match (req.scope.as_str(), &grant.scope) {
             ("root", CertGrantScope::RootPen) => {
                 if !issuer_is_active_owner {
-                    return deny("root scope CertGrant issuer_pubkey is not active compliant pk_owner");
+                    return deny(
+                        "root scope CertGrant issuer_pubkey is not active compliant pk_owner",
+                    );
                 }
-                Ok(VerifyAcmeGrantResponse {
-                    allowed: true,
-                    tier,
-                    reason: None,
-                })
             }
             (
                 "subpen",
@@ -1746,20 +1798,36 @@ impl RegistryStore {
                         "subpen scope CertGrant issuer_pubkey is no longer active pk_owner or delegated SubPenAdmin",
                     );
                 }
-                Ok(VerifyAcmeGrantResponse {
-                    allowed: true,
-                    tier,
-                    reason: None,
-                })
             }
             ("root", CertGrantScope::SubPen { .. }) => {
-                deny("subpen grant cannot authorize root scope")
+                return deny("subpen grant cannot authorize root scope");
             }
             ("subpen", CertGrantScope::RootPen) => {
-                deny("root grant cannot authorize subpen scope")
+                return deny("root grant cannot authorize subpen scope");
             }
-            _ => deny("invalid scope"),
+            _ => return deny("invalid scope"),
         }
+
+        let proof = match state.acme_grant_proof_bundle(&grant_id) {
+            Ok(bundle) => bundle,
+            Err(err) => return deny(&err.to_string()),
+        };
+
+        Ok(VerifyAcmeGrantResponse {
+            allowed: true,
+            tier,
+            reason: None,
+            owner_epoch: proof.owner_epoch,
+            pk_owner: Some(proof.pk_owner.to_hex()),
+            pk_recovery: Some(proof.pk_recovery.to_hex()),
+            issuer_pubkey: Some(proof.issuer_pubkey.to_hex()),
+            grant_sig: Some(hex::encode(proof.grant_sig.as_bytes())),
+            subpen_id: proof.subpen_id.map(|id| id.to_hex()),
+            delegation_sig: proof.delegation_sig.map(|sig| hex::encode(sig.as_bytes())),
+            owner_rotate_sig: proof
+                .owner_rotate_sig
+                .map(|sig| hex::encode(sig.as_bytes())),
+        })
     }
 
     /// Applies an already-cryptographically-verified V2 billing proof atomically to SQLite
@@ -2607,15 +2675,45 @@ struct ValidatedGenesis {
     validated_wraps: Vec<(WrapBlobKey, Vec<u8>)>,
 }
 
+fn verify_invite_submission_pop(submission: &InviteSubmission) -> Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(INVITE_POP_DOMAIN);
+    hasher.update(submission.group_id.as_bytes());
+    hasher.update(submission.genesis_hash.as_bytes());
+    hasher.update(submission.pk_owner.as_bytes());
+    hasher.update(submission.invite_id.as_bytes());
+    hasher.update(submission.device_pubkey.as_bytes());
+    hasher.update(submission.device_ek.ek_x25519.as_bytes());
+    hasher.update(submission.device_ek.ek_mlkem.as_bytes());
+    hasher.update(&submission.device_ek.wrap_alg.as_u16().to_be_bytes());
+    let pop_digest = *hasher.finalize().as_bytes();
+    submission
+        .device_pubkey
+        .verify_strict(&pop_digest, &submission.invitee_pop)
+        .map_err(|_| {
+            RegistryError::BadRequest("InviteSubmission invitee_pop verification failed".to_owned())
+        })
+}
+
 fn validate_genesis_and_wraps(
     genesis_entry: &SignedLogEntry,
     extra_wraps: &[WrapUpload],
 ) -> Result<ValidatedGenesis> {
     let (initial_dev_pk, initial_dev_wrap_cbor) = match &genesis_entry.body.op {
-        LogOp::Genesis(g) => (
-            g.initial_device_pubkey,
-            g.initial_device_wrap.to_canonical_cbor()?,
-        ),
+        LogOp::Genesis(g) => {
+            // Enforce deterministic GroupId bound to Genesis (pk_owner, pk_recovery) (#4322 #1)
+            // so arbitrary/random GroupIds can never be registered.
+            if genesis_entry.body.group_id != g.expected_group_id() {
+                return Err(RegistryError::BadRequest(
+                    "Genesis group_id must match deterministic BLAKE3(pk_owner, pk_recovery)"
+                        .to_owned(),
+                ));
+            }
+            (
+                g.initial_device_pubkey,
+                g.initial_device_wrap.to_canonical_cbor()?,
+            )
+        }
         _ => {
             return Err(RegistryError::BadRequest(
                 "create_pen requires a Genesis log entry".to_owned(),

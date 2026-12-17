@@ -15,7 +15,10 @@ pub mod x509;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::ari::{AcmeDirectoryInfo, AriRenewalInfo, AriSuggestedWindow};
+pub use crate::ari::{
+    AcmeDirectoryInfo, AriRenewalInfo, AriSuggestedWindow, DEFAULT_ARI_RETRY_AFTER_SECS,
+    MAX_ARI_RETRY_AFTER_SECS, MIN_ARI_RETRY_AFTER_SECS, clamp_ari_retry_after,
+};
 pub use crate::client::{
     AcmeConfig, CertManager, DEFAULT_GTS_DIRECTORY_URL, IssuedCertificate, RenewalDecision,
     build_certified_key, should_failover_to_fallback,
@@ -36,6 +39,68 @@ pub use crate::storage::{
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Maximum HTTP response body size for `ns1` JSON, CA directory JSON, and ARI JSON (256 KiB).
+pub const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum HTTP response body size for ACME orders and PEM certificate chains (1 MiB).
+pub const MAX_CERT_CHAIN_BYTES: usize = 1024 * 1024;
+
+/// Initial pre-allocation ceiling for [`read_bounded_body`] so a spoofed `Content-Length`
+/// cannot force an upfront allocation before bytes actually arrive on the wire.
+const MAX_INITIAL_BODY_CAPACITY: usize = 16 * 1024;
+
+/// Reads an HTTP response body in streaming chunks, failing closed immediately if
+/// `Content-Length` or the streamed byte total exceeds `max_bytes`.
+pub async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(AcmeError::Protocol(format!(
+            "HTTP response Content-Length ({content_len} bytes) exceeds maximum allowed {max_bytes} bytes"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes).min(MAX_INITIAL_BODY_CAPACITY))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AcmeError::Protocol(format!("failed reading HTTP response body: {e}")))?
+    {
+        let new_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
+            AcmeError::Protocol(format!(
+                "HTTP response body size overflowed limit of {max_bytes} bytes"
+            ))
+        })?;
+        if new_len > max_bytes {
+            return Err(AcmeError::Protocol(format!(
+                "HTTP response body exceeds maximum allowed {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Reads an HTTP error response body with strict size bounding, returning a trimmed
+/// UTF-8 lossy diagnostic string (or a concise marker if the error body itself exceeded
+/// `max_bytes` or failed to read).
+pub(crate) async fn read_bounded_error_text(resp: reqwest::Response, max_bytes: usize) -> String {
+    match read_bounded_body(resp, max_bytes).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(err) => format!("<error body rejected: {err}>"),
+    }
+}
 
 /// Supported ACME certificate authorities in failover order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

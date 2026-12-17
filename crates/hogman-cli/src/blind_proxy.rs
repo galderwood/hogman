@@ -52,6 +52,7 @@ use hogman_net::transport::{
 };
 
 use crate::net_bind::bind_exclusive_loopback;
+use crate::peer_uid::verify_loopback_tcp_peer_uid_async;
 
 /// Required destination port for all blind `CONNECT` tunnels.
 pub const BLIND_PROXY_ALLOWED_PORT: u16 = 443;
@@ -582,7 +583,7 @@ impl BlindConnectProxy {
                     biased;
                     _ = accept_cancel.cancelled() => break,
                     accepted = listener.accept() => {
-                        let (stream, _peer) = match accepted {
+                        let (stream, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 debug!(%err, "blind proxy accept error");
@@ -598,8 +599,18 @@ impl BlindConnectProxy {
                         let conn_state = state.clone();
                         let conn_cancel = accept_cancel.clone();
                         let conn_permit = Arc::new(Mutex::new(Some(permit)));
+                        let conn_local_addr = local_addr;
 
                         tokio::spawn(async move {
+                            // Verify local loopback TCP peer UID BEFORE reading any HTTP/CONNECT bytes (#4322 #6).
+                            if let Err(err) =
+                                verify_loopback_tcp_peer_uid_async(peer, conn_local_addr).await
+                            {
+                                debug!(%peer, %err, "blind proxy rejected local TCP peer UID");
+                                drop(stream);
+                                drop(conn_permit);
+                                return;
+                            }
                             let io = TokioIo::new(stream);
                             let svc_permit = conn_permit.clone();
                             let svc_cancel = conn_cancel.clone();

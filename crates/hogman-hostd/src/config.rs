@@ -10,12 +10,14 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hogman_acme::{ShareFqdn, validate_pen_apex};
-use hogman_dag::{GroupId, SubPenId};
+use hogman_dag::{Ed25519PublicKey, EntryHash, GroupId, SubPenId};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -24,6 +26,155 @@ use crate::sidecar::{
 };
 use crate::ssrf::{IdentityHeaderConfig, UpstreamPolicy, validate_upstream_hostname, validate_upstream_ip};
 use crate::{HostdError, Result};
+
+/// Minimum allowed target port for Direct-Only game port shares (V1 D-92: unprivileged only).
+pub const GAME_PORT_MIN: u16 = 1024;
+
+/// V1 D-92 denylist of sensitive administrative, file-sharing, remote-desktop, and database
+/// ports that MUST NEVER be exposed as Direct-Only game shares.
+pub const GAME_PORT_DENYLIST: &[u16] = &[
+    22, 23, 25, 53, 80, 111, 135, 137, 138, 139, 161, 389, 443, 445, 636, 1433, 1521, 2049, 2375,
+    2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211, 27017,
+];
+
+/// Returns `true` if `port` is forbidden for a Direct-Only game share (privileged `< 1024`
+/// or listed in [`GAME_PORT_DENYLIST`]).
+#[inline]
+pub fn is_denied_game_port(port: u16) -> bool {
+    port < GAME_PORT_MIN || GAME_PORT_DENYLIST.contains(&port)
+}
+
+/// Monotonic nonce for atomic `0600` config saves.
+static CONFIG_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Returns the current process's effective Unix UID using zero `unsafe` code.
+///
+/// - On Linux, reads `/proc/self/status` (`Uid:` effective column, falling back to
+///   `metadata("/proc/self").uid()`) with zero external binaries so `FROM scratch`
+///   containers work without `/usr/bin/id`.
+/// - On macOS and other Unix platforms, executes `/usr/bin/id -u` once and caches the result.
+#[cfg(unix)]
+pub fn current_effective_uid() -> Result<u32> {
+    use std::sync::OnceLock;
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+
+    #[cfg(target_os = "linux")]
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(euid) = status.lines().find_map(|line| {
+                let rest = line.strip_prefix("Uid:")?;
+                let mut cols = rest.split_whitespace();
+                let _real = cols.next()?;
+                let eff = cols.next()?;
+                eff.parse::<u32>().ok()
+            })
+        {
+            euid
+        } else {
+            std::fs::metadata("/proc/self")
+                .map_err(|err| HostdError::Config(format!("failed to determine effective UID: {err}")))?
+                .uid()
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let uid = {
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .map_err(|err| HostdError::Config(format!("failed running /usr/bin/id -u: {err}")))?;
+        if !out.status.success() {
+            return Err(HostdError::Config(format!(
+                "/usr/bin/id -u exited with status {}",
+                out.status
+            )));
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.trim()
+            .parse::<u32>()
+            .map_err(|err| HostdError::Config(format!("invalid UID from /usr/bin/id -u: {err}")))?
+    };
+
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
+}
+
+/// Verifies that a sensitive local file (`hostd.json` or `host_secret_key_file`) is a
+/// non-symlink regular file with owner-only permissions (`mode & 0o077 == 0`, e.g. `0600`
+/// or `0400`) owned by the current effective UID (`#4322 #11`).
+pub fn verify_private_secret_file(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to stat sensitive file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(HostdError::Config(format!(
+            "refusing symlink for sensitive file {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(HostdError::Config(format!(
+            "sensitive path {} must be a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o077) != 0 {
+            return Err(HostdError::Config(format!(
+                "sensitive file {} has unsafe permissions {:04o}; must not be group/world-accessible (require 0600 or 0400)",
+                path.display(),
+                mode
+            )));
+        }
+        let expected_uid = current_effective_uid()?;
+        let file_uid = meta.uid();
+        if file_uid != expected_uid {
+            return Err(HostdError::Config(format!(
+                "sensitive file {} is owned by UID {file_uid}, expected current UID {expected_uid}",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`),
+/// refusing plaintext `http://` unless `allow_insecure_http` is explicitly enabled (`#4322 #12`).
+pub fn validate_control_plane_url(
+    label: &str,
+    url: &Url,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    let scheme_ok =
+        url.scheme() == "https" || (allow_insecure_http && url.scheme() == "http");
+    if !scheme_ok {
+        return Err(HostdError::Config(format!(
+            "{label} must use https:// (got {}://; enable allow_insecure_http explicitly for local tests)",
+            url.scheme()
+        )));
+    }
+    if url.host_str().is_none() {
+        return Err(HostdError::Config(format!("{label} missing host")));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HostdError::Config(format!(
+            "{label} must not embed username/password credentials"
+        )));
+    }
+    Ok(())
+}
 
 /// Default per-peer concurrent HTTP/WebSocket stream ceiling.
 pub const DEFAULT_MAX_STREAMS_PER_PEER: usize = 64;
@@ -242,10 +393,16 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
             }
         }
         UpstreamTarget::Game { target, .. } => {
-            if target.port() == 0 {
-                return Err(HostdError::Config(
-                    "Game target port must be 1..=65535".to_owned(),
-                ));
+            let port = target.port();
+            if port < GAME_PORT_MIN {
+                return Err(HostdError::Config(format!(
+                    "Game target port {port} is privileged/invalid; must be in {GAME_PORT_MIN}..=65535"
+                )));
+            }
+            if GAME_PORT_DENYLIST.contains(&port) {
+                return Err(HostdError::Config(format!(
+                    "Game target port {port} is forbidden by the D-92 sensitive-service denylist"
+                )));
             }
             validate_upstream_ip(target.ip(), policy)?;
         }
@@ -302,6 +459,20 @@ pub struct RegistryWatchConfig {
     /// Maximum reconnect backoff in milliseconds.
     #[serde(default = "default_watch_max_backoff_ms")]
     pub max_backoff_ms: u64,
+    /// Explicitly allow plaintext `http://` `registry_url` (strictly for local loopback tests).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl RegistryWatchConfig {
+    /// Validates `registry_url` scheme (`https://` by default unless `allow_insecure_http`).
+    pub fn validate(&self, parent_allow_insecure_http: bool) -> Result<()> {
+        validate_control_plane_url(
+            "registry_watch.registry_url",
+            &self.registry_url,
+            self.allow_insecure_http || parent_allow_insecure_http,
+        )
+    }
 }
 
 const fn default_watch_backoff_ms() -> u64 {
@@ -320,14 +491,29 @@ pub struct HostdConfig {
     /// Dedicated V2 pen apex domain (e.g. `pens.example`).
     pub pen_apex: String,
     /// 32-byte per-pen HKDF transport & host signing key (hex-encoded in local config file;
-    /// NEVER logged or printed in `Debug`).
+    /// NEVER logged or printed in `Debug`). Omit when using `host_secret_key_file`.
+    #[serde(default)]
     pub host_secret_key_hex: String,
+    /// Optional path to a `0400`/`0600` owner-only file containing the 64-hex-char host
+    /// secret key (e.g. Docker secret `/run/secrets/hostd_key` in sealed sidecar mode).
+    #[serde(default)]
+    pub host_secret_key_file: Option<PathBuf>,
+    /// Optional pinned Genesis entry hash verified fail-closed on startup and sync (`#4322 #1`).
+    #[serde(default)]
+    pub pinned_genesis_hash: Option<EntryHash>,
+    /// Optional pinned Genesis `pk_owner` verified alongside `pinned_genesis_hash` (`#4322 #1`).
+    #[serde(default)]
+    pub pinned_pk_owner: Option<Ed25519PublicKey>,
     /// Authoritative list of allowed relay URLs for `hogman-net`.
     #[serde(default)]
     pub allowed_relay_urls: Vec<Url>,
     /// Permit zero relays (direct-only local LAN or loopback test mode).
     #[serde(default)]
     pub allow_relay_disabled: bool,
+    /// Explicitly permit plaintext `http://` control-plane URLs (registry/relay) for local tests.
+    /// Defaults to `false` (`https://` required).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     /// Optional explicit IP socket bind addresses for the pen `iroh::Endpoint`.
     #[serde(default)]
     pub bind_addrs: Vec<SocketAddr>,
@@ -343,7 +529,8 @@ pub struct HostdConfig {
     /// CA bundle resolution and freshness configuration.
     #[serde(default)]
     pub ca_bundle: CaBundleConfig,
-    /// Whether `hostd` is running inside a sealed `FROM scratch` sidecar container.
+    /// Whether `hostd` is running inside a sealed `FROM scratch` sidecar container
+    /// (enforces UnixSocket-only share targets).
     #[serde(default)]
     pub sealed_sidecar: bool,
     /// Local-only SSRF / upstream egress policy.
@@ -388,8 +575,12 @@ impl fmt::Debug for HostdConfig {
             .field("group_id", &self.group_id)
             .field("pen_apex", &self.pen_apex)
             .field("host_secret_key_hex", &"<redacted>")
+            .field("host_secret_key_file", &self.host_secret_key_file)
+            .field("pinned_genesis_hash", &self.pinned_genesis_hash)
+            .field("pinned_pk_owner", &self.pinned_pk_owner)
             .field("allowed_relay_urls", &self.allowed_relay_urls)
             .field("allow_relay_disabled", &self.allow_relay_disabled)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("sealed_sidecar", &self.sealed_sidecar)
             .field("upstream_policy", &self.upstream_policy)
             .field("shares_count", &self.shares.len())
@@ -400,32 +591,120 @@ impl fmt::Debug for HostdConfig {
 }
 
 impl HostdConfig {
-    /// Loads and validates a local JSON `HostdConfig` file from disk.
+    /// Loads and validates a local JSON `HostdConfig` file from disk, enforcing
+    /// non-symlink regular file + `0600`/`0400` + current-UID ownership (`#4322 #11`).
     pub fn load_from_file(path: &Path) -> Result<Self> {
+        let cfg = Self::load_from_file_unvalidated(path)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads a local JSON `HostdConfig` file after verifying `0600`/`0400` + owner UID
+    /// without running `validate()` yet (for CLI flag overrides such as `--key-file` or `sidecar`).
+    pub fn load_from_file_unvalidated(path: &Path) -> Result<Self> {
+        verify_private_secret_file(path)?;
         let raw = std::fs::read_to_string(path).map_err(|err| {
             HostdError::Config(format!(
                 "failed to read hostd config {}: {err}",
                 path.display()
             ))
         })?;
-        let cfg: Self = serde_json::from_str(&raw).map_err(|err| {
+        serde_json::from_str(&raw).map_err(|err| {
             HostdError::Config(format!(
                 "failed to parse hostd config {}: {err}",
                 path.display()
             ))
-        })?;
-        cfg.validate()?;
-        Ok(cfg)
+        })
     }
 
-    /// Parses the 32-byte host secret key seed from `host_secret_key_hex`.
+    /// Atomically writes this `HostdConfig` to `path` with strict `0600` permissions on Unix.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+            HostdError::Config(format!("failed to serialize hostd config: {err}"))
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hostd.json");
+        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
+
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(HostdError::Io(err));
+        }
+        Ok(())
+    }
+
+    /// Returns the configured `(pinned_genesis_hash, pinned_pk_owner)` pair when both are set.
+    pub fn pinned_genesis(&self) -> Option<(EntryHash, Ed25519PublicKey)> {
+        match (self.pinned_genesis_hash, self.pinned_pk_owner) {
+            (Some(hash), Some(pk)) => Some((hash, pk)),
+            _ => None,
+        }
+    }
+
+    /// Parses the 32-byte host secret key seed from `host_secret_key_file` (enforcing
+    /// `0600`/`0400` + owner UID) or inline `host_secret_key_hex`.
     pub fn secret_key_bytes(&self) -> Result<[u8; 32]> {
-        let decoded = hex::decode(self.host_secret_key_hex.trim()).map_err(|err| {
-            HostdError::Config(format!("invalid hex in host_secret_key_hex: {err}"))
+        let inline_trimmed = self.host_secret_key_hex.trim();
+        let hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
+            (Some(key_path), true) => {
+                verify_private_secret_file(key_path)?;
+                std::fs::read_to_string(key_path).map_err(|err| {
+                    HostdError::Config(format!(
+                        "failed to read host_secret_key_file {}: {err}",
+                        key_path.display()
+                    ))
+                })?
+            }
+            (Some(_), false) => {
+                return Err(HostdError::Config(
+                    "configure either host_secret_key_file or host_secret_key_hex, not both"
+                        .to_owned(),
+                ));
+            }
+            (None, false) => inline_trimmed.to_owned(),
+            (None, true) => {
+                return Err(HostdError::Config(
+                    "missing host secret key: configure host_secret_key_file or host_secret_key_hex"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let decoded = hex::decode(hex_source.trim()).map_err(|err| {
+            HostdError::Config(format!("invalid hex in host secret key: {err}"))
         })?;
         if decoded.len() != 32 {
             return Err(HostdError::Config(format!(
-                "host_secret_key_hex must decode to 32 bytes, got {}",
+                "host secret key must decode to 32 bytes, got {}",
                 decoded.len()
             )));
         }
@@ -444,16 +723,43 @@ impl HostdConfig {
         Duration::from_millis(self.http_header_timeout_ms.max(100))
     }
 
-    /// Validates all local config invariants, FQDNs, uniqueness, and SSRF bounds.
+    /// Validates all local config invariants, FQDNs, uniqueness, sealed-mode constraints,
+    /// HTTPS control-plane enforcement, and SSRF bounds.
     pub fn validate(&self) -> Result<()> {
         validate_pen_apex(&self.pen_apex)
             .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
         let _ = self.secret_key_bytes()?;
 
+        match (self.pinned_genesis_hash, self.pinned_pk_owner) {
+            (Some(hash), Some(pk)) => {
+                if hash == EntryHash::ZERO {
+                    return Err(HostdError::Config(
+                        "pinned_genesis_hash must be non-zero".to_owned(),
+                    ));
+                }
+                pk.validate().map_err(|err| {
+                    HostdError::Config(format!("invalid pinned_pk_owner: {err}"))
+                })?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(HostdError::Config(
+                    "pinned_genesis_hash and pinned_pk_owner must either both be set or both omitted"
+                        .to_owned(),
+                ));
+            }
+        }
+
         if self.allowed_relay_urls.is_empty() && !self.allow_relay_disabled {
             return Err(HostdError::Config(
                 "allowed_relay_urls must be non-empty unless allow_relay_disabled=true".to_owned(),
             ));
+        }
+        for relay_url in &self.allowed_relay_urls {
+            validate_control_plane_url("allowed_relay_url", relay_url, self.allow_insecure_http)?;
+        }
+        if let Some(ref watch) = self.registry_watch {
+            watch.validate(self.allow_insecure_http)?;
         }
 
         if self.max_streams_per_peer == 0 || self.max_requests_per_share == 0 {
@@ -464,6 +770,12 @@ impl HostdConfig {
 
         let mut seen_fqdns = HashSet::new();
         for share in &self.shares {
+            if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. }) {
+                return Err(HostdError::Config(format!(
+                    "sealed sidecar mode permits ONLY UnixSocket share targets; share {:?} is forbidden",
+                    share.fqdn
+                )));
+            }
             let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
                 return Err(HostdError::Config(format!(
@@ -601,5 +913,224 @@ mod tests {
             validate_upstream_target(&target_open, &policy),
             Err(HostdError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn enforces_d92_game_port_restrictions_and_loopback_default() {
+        let default_policy = UpstreamPolicy::default();
+        assert!(!default_policy.allow_lan_upstreams);
+
+        // Privileged ports (< 1024) must be rejected.
+        for port in [0u16, 1, 22, 80, 443, 1023] {
+            let target = UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: SocketAddr::from(([127, 0, 0, 1], port)),
+            };
+            assert!(
+                validate_upstream_target(&target, &default_policy).is_err(),
+                "privileged/zero game port {port} must be rejected"
+            );
+        }
+
+        // V1 D-92 sensitive service denylist ports must be rejected.
+        for port in [
+            22u16, 445, 1433, 1521, 2049, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200,
+            11211, 27017,
+        ] {
+            let target = UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: SocketAddr::from(([127, 0, 0, 1], port)),
+            };
+            assert!(
+                validate_upstream_target(&target, &default_policy).is_err(),
+                "D-92 denylisted game port {port} must be rejected"
+            );
+        }
+
+        // Standard game ports on loopback must succeed under default policy.
+        for port in [25565u16, 7777, 2456, 27015] {
+            let target = UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: SocketAddr::from(([127, 0, 0, 1], port)),
+            };
+            assert!(
+                validate_upstream_target(&target, &default_policy).is_ok(),
+                "game port {port} on 127.0.0.1 must succeed"
+            );
+        }
+
+        // LAN game targets are rejected by default (allow_lan_upstreams = false)
+        // and permitted only when explicitly opted in.
+        let lan_game = UpstreamTarget::Game {
+            protocol: GameProtocol::Udp,
+            target: SocketAddr::from(([192, 168, 1, 20], 2456)),
+        };
+        assert!(validate_upstream_target(&lan_game, &default_policy).is_err());
+        let lan_policy = UpstreamPolicy {
+            allow_lan_upstreams: true,
+            allow_public_upstreams: false,
+        };
+        assert!(validate_upstream_target(&lan_game, &lan_policy).is_ok());
+    }
+
+    fn base_test_config(key_hex: &str) -> HostdConfig {
+        HostdConfig {
+            group_id: GroupId([0x11; 32]),
+            pen_apex: "pens.example".to_owned(),
+            host_secret_key_hex: key_hex.to_owned(),
+            host_secret_key_file: None,
+            pinned_genesis_hash: None,
+            pinned_pk_owner: None,
+            allowed_relay_urls: vec![Url::parse("https://relay.example").unwrap()],
+            allow_relay_disabled: false,
+            allow_insecure_http: false,
+            bind_addrs: Vec::new(),
+            authority_log_path: None,
+            acme_storage_dir: None,
+            registry_watch: Some(RegistryWatchConfig {
+                registry_url: Url::parse("https://registry.example").unwrap(),
+                initial_backoff_ms: 1_000,
+                max_backoff_ms: 30_000,
+                allow_insecure_http: false,
+            }),
+            ca_bundle: CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: UpstreamPolicy::default(),
+            shares: Vec::new(),
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
+            max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 10_000,
+        }
+    }
+
+    #[test]
+    fn refuses_plaintext_http_control_plane_urls_by_default() {
+        let key_hex = hex::encode([0x22u8; 32]);
+        let mut cfg = base_test_config(&key_hex);
+        assert!(cfg.validate().is_ok());
+
+        // http:// relay rejected by default.
+        cfg.allowed_relay_urls = vec![Url::parse("http://127.0.0.1:3340").unwrap()];
+        assert!(cfg.validate().is_err());
+
+        // http:// registry rejected by default.
+        let mut cfg_reg = base_test_config(&key_hex);
+        cfg_reg.registry_watch.as_mut().unwrap().registry_url =
+            Url::parse("http://127.0.0.1:8080").unwrap();
+        assert!(cfg_reg.validate().is_err());
+
+        // Explicit opt-in permits http:// for local tests.
+        cfg.allow_insecure_http = true;
+        assert!(cfg.validate().is_ok());
+        cfg_reg.allow_insecure_http = true;
+        assert!(cfg_reg.validate().is_ok());
+    }
+
+    #[test]
+    fn sealed_sidecar_enforces_unix_socket_targets_only() {
+        let key_hex = hex::encode([0x33u8; 32]);
+        let mut cfg = base_test_config(&key_hex);
+        cfg.sealed_sidecar = true;
+
+        // UnixSocket target passes in sealed sidecar mode.
+        cfg.shares = vec![ShareConfig {
+            fqdn: "notes--mypen.pens.example".to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::UnixSocket {
+                path: PathBuf::from("/run/hogman-in/app.sock"),
+                upstream_host: Some("127.0.0.1:8080".to_owned()),
+                access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
+                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }];
+        assert!(cfg.validate().is_ok());
+
+        // TCP Http, Https, StaticFolder, and Game targets MUST all be rejected in sealed mode.
+        for bad_target in [
+            UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            UpstreamTarget::Https {
+                url: Url::parse("https://127.0.0.1:8443").unwrap(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+            },
+            UpstreamTarget::StaticFolder {
+                root_dir: PathBuf::from("/var/www"),
+                allow_directory_listing: false,
+            },
+            UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: SocketAddr::from(([127, 0, 0, 1], 25565)),
+            },
+        ] {
+            cfg.shares = vec![ShareConfig {
+                fqdn: "bad--mypen.pens.example".to_owned(),
+                scope: ShareScope::RootPen,
+                target: bad_target,
+                identity_headers: IdentityHeaderConfig::default(),
+                set_cookie_guard: SetCookieGuardMode::Strip,
+            }];
+            assert!(
+                cfg.validate().is_err(),
+                "non-UnixSocket share must be rejected when sealed_sidecar=true"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_0600_0400_and_no_symlink_on_config_and_key_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hogman-hostd-perms-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_hex = hex::encode([0x44u8; 32]);
+        let key_path = dir.join("hostd_key");
+        std::fs::write(&key_path, format!("{key_hex}\n")).unwrap();
+
+        let mut cfg = base_test_config("");
+        cfg.host_secret_key_file = Some(key_path.clone());
+
+        let cfg_path = dir.join("hostd.json");
+        cfg.save_to_file(&cfg_path).unwrap();
+
+        // 0644 key file must fail closed!
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(HostdConfig::load_from_file(&cfg_path).is_err());
+
+        // 0640 key file must fail closed!
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(HostdConfig::load_from_file(&cfg_path).is_err());
+
+        // 0400 key file with 0600 hostd.json succeeds!
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let loaded = HostdConfig::load_from_file(&cfg_path).expect("0400 key + 0600 config loads");
+        assert_eq!(loaded.secret_key_bytes().unwrap(), [0x44u8; 32]);
+
+        // 0644 hostd.json must fail closed!
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(HostdConfig::load_from_file(&cfg_path).is_err());
+
+        // Restore 0600 on hostd.json; symlink to hostd.json must fail closed!
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let symlink_cfg = dir.join("hostd-link.json");
+        std::os::unix::fs::symlink(&cfg_path, &symlink_cfg).unwrap();
+        assert!(HostdConfig::load_from_file(&symlink_cfg).is_err());
+
+        // Restore writable mode on key_path before cleanup.
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

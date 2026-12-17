@@ -34,15 +34,27 @@ struct Cli {
 enum Command {
     /// Run the Hogman V2 host daemon serving configured web, folder, and game shares.
     Serve {
-        /// Path to local-only JSON hostd configuration file.
+        /// Path to local-only JSON hostd configuration file (must be 0600/0400 owned by current user).
         #[arg(long, env = "HOGMAN_HOSTD_CONFIG")]
         config: PathBuf,
+        /// Optional path to a 0400/0600 owner-only host secret key file (e.g. /run/secrets/hostd_key).
+        #[arg(long, env = "HOGMAN_HOSTD_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Explicitly allow plaintext http:// registry/relay URLs (local dev/tests only).
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
     /// Run in sealed sidecar mode (egress + verified O_NOFOLLOW / SO_PEERCRED Unix socket client).
     Sidecar {
-        /// Path to local-only JSON hostd configuration file.
+        /// Path to local-only JSON hostd configuration file (must be 0600/0400 owned by current user).
         #[arg(long, env = "HOGMAN_HOSTD_CONFIG")]
         config: PathBuf,
+        /// Optional path to a 0400/0600 owner-only host secret key file (e.g. /run/secrets/hostd_key).
+        #[arg(long, env = "HOGMAN_HOSTD_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Explicitly allow plaintext http:// registry/relay URLs (local dev/tests only).
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
     /// Run zero-internet Unix-socket <-> loopback-TCP bridge (or `--check-unix` healthcheck).
     Bridge {
@@ -74,8 +86,16 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { config } => run_hostd(&config, false).await,
-        Command::Sidecar { config } => run_hostd(&config, true).await,
+        Command::Serve {
+            config,
+            key_file,
+            allow_insecure_http,
+        } => run_hostd(&config, false, key_file, allow_insecure_http).await,
+        Command::Sidecar {
+            config,
+            key_file,
+            allow_insecure_http,
+        } => run_hostd(&config, true, key_file, allow_insecure_http).await,
         Command::Bridge {
             listen_unix,
             forward_tcp,
@@ -101,18 +121,37 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-async fn run_hostd(config_path: &Path, force_sealed_sidecar: bool) -> anyhow::Result<()> {
-    let mut cfg = HostdConfig::load_from_file(config_path)
+async fn run_hostd(
+    config_path: &Path,
+    force_sealed_sidecar: bool,
+    key_file: Option<PathBuf>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<()> {
+    let mut cfg = HostdConfig::load_from_file_unvalidated(config_path)
         .with_context(|| format!("failed to load config {}", config_path.display()))?;
     if force_sealed_sidecar {
         cfg.sealed_sidecar = true;
     }
+    if let Some(kf) = key_file {
+        cfg.host_secret_key_hex.clear();
+        cfg.host_secret_key_file = Some(kf);
+    }
+    if allow_insecure_http {
+        cfg.allow_insecure_http = true;
+    }
+    cfg.validate()
+        .with_context(|| format!("invalid hostd config {}", config_path.display()))?;
 
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
     let authority_state = load_authority_state_from_file(&log_path)
         .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
+    if let Some((expected_genesis_hash, expected_pk_owner)) = cfg.pinned_genesis() {
+        authority_state
+            .verify_genesis_pin(&expected_genesis_hash, &expected_pk_owner)
+            .context("loaded authority log failed pinned Genesis verification")?;
+    }
 
     let cert_resolver = ShareCertResolver::new();
     if let Some(acme_dir) = &cfg.acme_storage_dir {

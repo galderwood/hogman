@@ -1,16 +1,19 @@
 //! Local-only upstream SSRF, DNS-rebinding dial guards, and inbound
-//! `X-Hogman-*` / `X_Hogman_*` header sanitization.
+//! `X-Hogman-*` / trusted-proxy auth header sanitization.
 //!
 //! Security contracts (V1 parity + V2 Blueprint Section 4.3.3):
 //! - Cloud metadata services (`169.254.169.254`, `169.254.0.0/16`, `fd00:ec2::/32`,
 //!   `100.100.100.200`, `metadata.google.internal`, etc.) and link-local addresses
 //!   are UNCONDITIONALLY blocked — even when public upstreams are explicitly opted in.
-//! - Publicly routable IPs are rejected by default (`allow_public_upstreams = false`)
-//!   and require an explicit local configuration opt-in.
+//! - By default only loopback (`127.0.0.1`, `::1`) upstreams are allowed
+//!   (`allow_lan_upstreams = false`, `allow_public_upstreams = false`); LAN and
+//!   publicly routable upstreams require explicit local configuration opt-in.
 //! - Every hostname is resolved first and EVERY returned IP is validated *after* DNS
 //!   resolution immediately prior to dialing the validated `SocketAddr` directly,
 //!   defeating TOCTOU / dual-answer DNS rebinding.
-//! - All inbound `X-Hogman-*` and `X_Hogman_*` headers are stripped unconditionally
+//! - All inbound `X-Hogman-*` / `X_Hogman_*` AND trusted-proxy / auth-proxy headers
+//!   (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`,
+//!   `X-WEBAUTH-*`, plus underscore variants) are stripped unconditionally on ingress
 //!   before optional injection of cryptographically verified peer identity headers.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -29,11 +32,11 @@ pub const DEFAULT_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Local-only upstream egress policy enforced on every reverse-proxy and game dial.
 ///
 /// Never configurable from the remote Layer-0/1 authority log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamPolicy {
-    /// Allow dialing RFC 1918 / IPv6 ULA LAN addresses in addition to loopback.
-    /// Defaults to `true` so local homelab LAN services (`192.168.x.x`, `10.x.x.x`) work.
-    #[serde(default = "default_true")]
+    /// Explicitly opt in to dialing RFC 1918 / IPv6 ULA LAN addresses in addition to loopback.
+    /// Defaults to `false` (loopback `127.0.0.1` / `::1` only unless explicitly opted in).
+    #[serde(default)]
     pub allow_lan_upstreams: bool,
 
     /// Explicitly opt in to dialing publicly routable IP addresses.
@@ -41,19 +44,6 @@ pub struct UpstreamPolicy {
     /// link-local addresses remain unconditionally blocked even when `true`.
     #[serde(default)]
     pub allow_public_upstreams: bool,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-impl Default for UpstreamPolicy {
-    fn default() -> Self {
-        Self {
-            allow_lan_upstreams: true,
-            allow_public_upstreams: false,
-        }
-    }
 }
 
 /// Scope of an authenticated share request used when injecting identity headers.
@@ -336,13 +326,32 @@ pub async fn resolve_and_dial_tcp(
 /// namespace that must NEVER be accepted from untrusted inbound peers.
 #[inline]
 pub fn is_hogman_identity_header(name: &HeaderName) -> bool {
-    let lower = name.as_str(); // http::HeaderName is guaranteed lowercase ASCII
-    lower == "x-hogman"
-        || lower == "x_hogman"
-        || lower.starts_with("x-hogman-")
-        || lower.starts_with("x_hogman_")
-        || lower.starts_with("x-hogman_")
-        || lower.starts_with("x_hogman-")
+    let canonical = name.as_str().replace('_', "-");
+    canonical == "x-hogman" || canonical.starts_with("x-hogman-")
+}
+
+/// Returns `true` if a header name is a trusted-proxy / auth-proxy header
+/// (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`,
+/// `X-WEBAUTH-*`, and underscore variants) that must NEVER be forwarded from an
+/// untrusted remote peer (`#4322 #7`).
+#[inline]
+pub fn is_untrusted_proxy_auth_header(name: &HeaderName) -> bool {
+    let canonical = name.as_str().replace('_', "-");
+    canonical == "forwarded"
+        || canonical == "x-forwarded"
+        || canonical.starts_with("x-forwarded-")
+        || canonical == "x-real-ip"
+        || canonical == "remote-user"
+        || canonical == "x-remote-user"
+        || canonical == "x-webauth"
+        || canonical.starts_with("x-webauth-")
+}
+
+/// Returns `true` if a header name must be stripped unconditionally on ingress
+/// (both `X-Hogman-*` and trusted-proxy / auth-proxy headers).
+#[inline]
+pub fn is_untrusted_ingress_header(name: &HeaderName) -> bool {
+    is_hogman_identity_header(name) || is_untrusted_proxy_auth_header(name)
 }
 
 /// Unconditionally strips all inbound `X-Hogman-*` and `X_Hogman_*` headers.
@@ -357,8 +366,63 @@ pub fn strip_hogman_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// Strips all inbound `X-Hogman-*` / `X_Hogman_*` headers unconditionally, and if
-/// `cfg.enabled` is `true`, injects cryptographically authenticated peer identity headers.
+/// Unconditionally strips all inbound `X-Hogman-*`, `X_Hogman_*`, and trusted-proxy /
+/// auth-proxy headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`,
+/// `X-Remote-User`, `X-WEBAUTH-*`, and underscore variants), and removes any matching
+/// tokens from `Connection:` hop-by-hop header lists.
+pub fn strip_untrusted_ingress_headers(headers: &mut HeaderMap) {
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| is_untrusted_ingress_header(name))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
+
+    // Also scrub any untrusted ingress header names listed inside `Connection:` tokens.
+    let conn_vals: Vec<HeaderValue> = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .cloned()
+        .collect();
+    if !conn_vals.is_empty() {
+        let mut kept_tokens: Vec<String> = Vec::new();
+        let mut modified = false;
+        for val in &conn_vals {
+            let Ok(s) = val.to_str() else {
+                modified = true;
+                continue;
+            };
+            for tok in s.split(',') {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let is_untrusted = HeaderName::from_bytes(trimmed.as_bytes())
+                    .map(|hn| is_untrusted_ingress_header(&hn))
+                    .unwrap_or(false);
+                if is_untrusted {
+                    modified = true;
+                } else {
+                    kept_tokens.push(trimmed.to_owned());
+                }
+            }
+        }
+        if modified {
+            headers.remove(http::header::CONNECTION);
+            if !kept_tokens.is_empty()
+                && let Ok(hv) = HeaderValue::from_str(&kept_tokens.join(", "))
+            {
+                headers.insert(http::header::CONNECTION, hv);
+            }
+        }
+    }
+}
+
+/// Strips all inbound `X-Hogman-*` / `X_Hogman_*` and trusted-proxy / auth-proxy
+/// headers unconditionally, and if `cfg.enabled` is `true`, injects cryptographically
+/// authenticated peer identity headers.
 pub fn sanitize_and_inject_identity_headers(
     headers: &mut HeaderMap,
     peer_pubkey: &Ed25519PublicKey,
@@ -366,7 +430,7 @@ pub fn sanitize_and_inject_identity_headers(
     share_fqdn: &str,
     cfg: &IdentityHeaderConfig,
 ) {
-    strip_hogman_headers(headers);
+    strip_untrusted_ingress_headers(headers);
 
     if !cfg.enabled {
         return;
@@ -395,19 +459,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_imds_link_local_and_public_by_default() {
+    fn blocks_imds_link_local_lan_and_public_by_default() {
         let default_policy = UpstreamPolicy::default();
+        assert!(
+            !default_policy.allow_lan_upstreams,
+            "allow_lan_upstreams must default to false (loopback-only)"
+        );
+        assert!(!default_policy.allow_public_upstreams);
+
+        let lan_opt_in = UpstreamPolicy {
+            allow_lan_upstreams: true,
+            allow_public_upstreams: false,
+        };
         let public_opt_in = UpstreamPolicy {
             allow_lan_upstreams: true,
             allow_public_upstreams: true,
         };
 
-        // Loopback & LAN allowed by default.
+        // Loopback allowed by default.
         assert!(validate_upstream_ip("127.0.0.1".parse().unwrap(), &default_policy).is_ok());
         assert!(validate_upstream_ip("::1".parse().unwrap(), &default_policy).is_ok());
-        assert!(validate_upstream_ip("192.168.1.50".parse().unwrap(), &default_policy).is_ok());
-        assert!(validate_upstream_ip("10.0.0.5".parse().unwrap(), &default_policy).is_ok());
-        assert!(validate_upstream_ip("fd12:3456:789a::1".parse().unwrap(), &default_policy).is_ok());
+
+        // RFC 1918 & IPv6 ULA LAN addresses blocked by default, allowed ONLY with opt-in.
+        for raw in ["192.168.1.50", "10.0.0.5", "172.16.0.9", "fd12:3456:789a::1"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                validate_upstream_ip(ip, &default_policy).is_err(),
+                "LAN IP {raw} must be rejected when allow_lan_upstreams=false"
+            );
+            assert!(
+                validate_upstream_ip(ip, &lan_opt_in).is_ok(),
+                "LAN IP {raw} should succeed with allow_lan_upstreams=true"
+            );
+        }
+
+        // JSON deserialization with omitted fields defaults allow_lan_upstreams to false.
+        let deserialized: UpstreamPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!deserialized.allow_lan_upstreams);
+        assert!(!deserialized.allow_public_upstreams);
 
         // Cloud IMDS & link-local ALWAYS blocked — even with allow_public_upstreams = true!
         let always_blocked = [
@@ -532,5 +621,69 @@ mod tests {
             "app--ops--mypen.pens.example"
         );
         assert_eq!(headers.get("x-custom-app").unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn strips_trusted_proxy_auth_headers_unconditionally() {
+        let mut headers = HeaderMap::new();
+        let spoofed = [
+            // Grafana auth proxy
+            ("x-webauth-user", "admin"),
+            ("x_webauth_user", "admin"),
+            ("x-webauth-email", "admin@example.com"),
+            // Home Assistant / reverse proxy client IP & host spoofing
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x_forwarded_for", "127.0.0.1"),
+            ("x-forwarded-host", "internal.local"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-user", "admin"),
+            ("x-forwarded-groups", "wheel,admins"),
+            ("x-forwarded-email", "admin@example.com"),
+            // Nextcloud / RFC 7239 Forwarded & X-Real-IP
+            ("forwarded", "for=127.0.0.1;proto=https"),
+            ("x-real-ip", "127.0.0.1"),
+            ("x_real_ip", "127.0.0.1"),
+            // Standard Remote-User / X-Remote-User
+            ("remote-user", "root"),
+            ("remote_user", "root"),
+            ("x-remote-user", "root"),
+            ("x_remote_user", "root"),
+        ];
+        for (name, val) in spoofed {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(val),
+            );
+        }
+        headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Forwarded-For, X-WEBAUTH-USER, Remote-User"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-app-safe"),
+            HeaderValue::from_static("preserved"),
+        );
+
+        let peer = Ed25519PublicKey([0xCD; 32]);
+        sanitize_and_inject_identity_headers(
+            &mut headers,
+            &peer,
+            IdentityScope::RootPen,
+            "grafana--mypen.pens.example",
+            &IdentityHeaderConfig { enabled: false },
+        );
+
+        for (name, _) in spoofed {
+            assert!(
+                headers.get(name).is_none(),
+                "trusted-proxy auth header '{name}' MUST be stripped on ingress"
+            );
+        }
+        assert_eq!(
+            headers.get(http::header::CONNECTION).unwrap(),
+            "keep-alive",
+            "Connection header must drop untrusted proxy-auth tokens"
+        );
+        assert_eq!(headers.get("x-app-safe").unwrap(), "preserved");
     }
 }

@@ -17,6 +17,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::Connection;
@@ -24,7 +25,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::game::{
@@ -36,9 +37,14 @@ use hogman_net::transport::PeerEndpointAddr;
 use hogman_net::{NetError, Result};
 
 use crate::net_bind::bind_exclusive_loopback;
+use crate::peer_uid::{verify_loopback_tcp_peer_uid_async, verify_loopback_udp_peer_uid_async};
 
 /// Default fallback QUIC `max_datagram_size` if peer does not report one explicitly.
 const FALLBACK_MAX_DATAGRAM_SIZE: usize = 1200;
+
+/// Default idle timeout before the UDP reply-address lock releases for a new verified
+/// same-UID local client (`#4322 #6`).
+pub const DEFAULT_UDP_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Transport protocols forwarded by [`GameClientTunnel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +69,11 @@ pub struct GameTunnelConfig {
     pub local_udp_port: u16,
     /// Automatically call `reconnect_game_direct_only` when the direct path drops.
     pub auto_reconnect: bool,
+    /// Optional explicit loopback UDP client address to lock replies to (if `None`, locks
+    /// to the first verified same-UID local client until idle timeout).
+    pub client_addr: Option<SocketAddr>,
+    /// Idle timeout before the UDP reply lock resets to accept a new verified same-UID client.
+    pub udp_client_idle_timeout: Duration,
 }
 
 /// Atomic telemetry counters for a running [`GameClientTunnel`].
@@ -73,6 +84,7 @@ pub struct GameTunnelStats {
     pub udp_tx_fragments: AtomicU64,
     pub udp_rx_datagrams: AtomicU64,
     pub udp_rx_framing_errors: AtomicU64,
+    pub udp_rejected_senders: AtomicU64,
     pub direct_reconnects: AtomicU64,
 }
 
@@ -84,6 +96,7 @@ pub struct GameTunnelStatsSnapshot {
     pub udp_tx_fragments: u64,
     pub udp_rx_datagrams: u64,
     pub udp_rx_framing_errors: u64,
+    pub udp_rejected_senders: u64,
     pub direct_reconnects: u64,
 }
 
@@ -96,8 +109,98 @@ impl GameTunnelStats {
             udp_tx_fragments: self.udp_tx_fragments.load(Ordering::Relaxed),
             udp_rx_datagrams: self.udp_rx_datagrams.load(Ordering::Relaxed),
             udp_rx_framing_errors: self.udp_rx_framing_errors.load(Ordering::Relaxed),
+            udp_rejected_senders: self.udp_rejected_senders.load(Ordering::Relaxed),
             direct_reconnects: self.direct_reconnects.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Decision returned by [`UdpReplyLock::check_sender`] before forwarding a local UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpLockCheck {
+    /// Sender matches the active locked client address (already UID-verified).
+    AcceptLocked,
+    /// No active lock (or idle timeout elapsed / first packet for explicit client):
+    /// caller MUST verify peer UID via `verify_loopback_udp_peer_uid` before calling
+    /// [`UdpReplyLock::commit_verified_sender`].
+    RequiresUidVerification,
+    /// Sender does not match the currently locked active client (or explicit `client_addr`);
+    /// MUST drop datagram and never overwrite the reply target.
+    DropLocked { locked: SocketAddr },
+}
+
+/// Reply-address lock for the local UDP game forwarder (`#4322 #6`).
+///
+/// Prevents a second local process/port from hijacking inbound game server replies by
+/// locking onto the first verified same-UID client address (or an explicit `client_addr`)
+/// and rejecting packets from other source ports until `idle_timeout` elapses.
+#[derive(Debug, Clone)]
+pub struct UdpReplyLock {
+    explicit_client: Option<SocketAddr>,
+    pinned_client: Option<SocketAddr>,
+    last_activity: Option<Instant>,
+    idle_timeout: Duration,
+}
+
+impl UdpReplyLock {
+    /// Creates a new [`UdpReplyLock`].
+    pub fn new(explicit_client: Option<SocketAddr>, idle_timeout: Duration) -> Self {
+        Self {
+            explicit_client,
+            pinned_client: None,
+            last_activity: None,
+            idle_timeout,
+        }
+    }
+
+    /// Evaluates an incoming datagram from `src` at timestamp `now`.
+    pub fn check_sender(&mut self, src: SocketAddr, now: Instant) -> UdpLockCheck {
+        if let Some(expected) = self.explicit_client {
+            if src != expected {
+                return UdpLockCheck::DropLocked { locked: expected };
+            }
+            if self.pinned_client == Some(expected)
+                && self
+                    .last_activity
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.idle_timeout)
+            {
+                self.last_activity = Some(now);
+                return UdpLockCheck::AcceptLocked;
+            }
+            return UdpLockCheck::RequiresUidVerification;
+        }
+
+        if let Some(pinned) = self.pinned_client {
+            let active = self
+                .last_activity
+                .is_some_and(|t| now.saturating_duration_since(t) < self.idle_timeout);
+            if src == pinned {
+                if active {
+                    self.last_activity = Some(now);
+                    return UdpLockCheck::AcceptLocked;
+                }
+                // Idle timeout elapsed: re-verify peer UID before refreshing lock.
+                return UdpLockCheck::RequiresUidVerification;
+            }
+            if active {
+                return UdpLockCheck::DropLocked { locked: pinned };
+            }
+            // Idle timeout elapsed: allow re-locking ONLY after UID verification passes.
+            return UdpLockCheck::RequiresUidVerification;
+        }
+
+        UdpLockCheck::RequiresUidVerification
+    }
+
+    /// Commits `src` as the locked reply target AFTER `verify_loopback_udp_peer_uid` succeeded.
+    pub fn commit_verified_sender(&mut self, src: SocketAddr, now: Instant) {
+        self.pinned_client = Some(src);
+        self.last_activity = Some(now);
+    }
+
+    /// Returns the currently locked reply destination, if any.
+    pub fn reply_target(&self) -> Option<SocketAddr> {
+        self.pinned_client.or(self.explicit_client)
     }
 }
 
@@ -270,7 +373,7 @@ impl GameClientTunnel {
                             break;
                         }
                         sup_stats.direct_reconnects.fetch_add(1, Ordering::Relaxed);
-                        info!(share = %sup_share, "re-established direct-only ALPN_GAME connection");
+                        debug!(share = %sup_share, "re-established direct-only ALPN_GAME connection");
                         guard = fresh_guard;
                         let _ = conn_tx.send(Some(fresh_conn));
                     }
@@ -297,8 +400,22 @@ impl GameClientTunnel {
             let udp_rx = conn_rx;
             let udp_stats = stats.clone();
             let udp_cancel = cancel.clone();
+            let explicit_client = config.client_addr;
+            let idle_timeout = if config.udp_client_idle_timeout.is_zero() {
+                DEFAULT_UDP_CLIENT_IDLE_TIMEOUT
+            } else {
+                config.udp_client_idle_timeout
+            };
             tasks.push(tokio::spawn(async move {
-                run_udp_game_forwarder(udp_sock, udp_rx, udp_stats, udp_cancel).await;
+                run_udp_game_forwarder(
+                    udp_sock,
+                    udp_rx,
+                    udp_stats,
+                    udp_cancel,
+                    explicit_client,
+                    idle_timeout,
+                )
+                .await;
             }));
         }
 
@@ -348,12 +465,15 @@ async fn run_tcp_game_forwarder(
     stats: Arc<GameTunnelStats>,
     cancel: CancellationToken,
 ) {
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             accepted = listener.accept() => {
-                let (mut local_tcp, _peer) = match accepted {
+                let (mut local_tcp, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
                         debug!(%err, "local TCP game accept error");
@@ -370,6 +490,12 @@ async fn run_tcp_game_forwarder(
                 let task_cancel = cancel.clone();
                 let task_stats = stats.clone();
                 tokio::spawn(async move {
+                    // Verify local loopback TCP peer UID BEFORE forwarding any game traffic (#4322 #6).
+                    if let Err(err) = verify_loopback_tcp_peer_uid_async(peer, local_addr).await {
+                        debug!(%peer, %err, "local TCP game forwarder rejected peer UID");
+                        return;
+                    }
+
                     let (mut send, mut recv) = match conn.open_bi().await {
                         Ok(streams) => streams,
                         Err(err) => {
@@ -399,13 +525,19 @@ async fn run_udp_game_forwarder(
     mut conn_rx: watch::Receiver<Option<Connection>>,
     stats: Arc<GameTunnelStats>,
     cancel: CancellationToken,
+    explicit_client: Option<SocketAddr>,
+    idle_timeout: Duration,
 ) {
-    let last_client_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+    let Ok(local_udp_addr) = socket.local_addr() else {
+        return;
+    };
+    let reply_lock: Arc<RwLock<UdpReplyLock>> =
+        Arc::new(RwLock::new(UdpReplyLock::new(explicit_client, idle_timeout)));
 
-    // Outbound task: local UDP socket -> UdpFragmenter -> QUIC datagrams.
+    // Outbound task: local UDP socket -> peer UID + reply-lock check -> UdpFragmenter -> QUIC datagrams.
     let tx_socket = socket.clone();
     let tx_conn_rx = conn_rx.clone();
-    let tx_last_client = last_client_addr.clone();
+    let tx_reply_lock = reply_lock.clone();
     let tx_stats = stats.clone();
     let tx_cancel = cancel.clone();
     let tx_task = tokio::spawn(async move {
@@ -423,7 +555,31 @@ async fn run_udp_game_forwarder(
                             continue;
                         }
                     };
-                    *tx_last_client.write().await = Some(src);
+
+                    let now = Instant::now();
+                    let check = tx_reply_lock.write().await.check_sender(src, now);
+                    match check {
+                        UdpLockCheck::AcceptLocked => {}
+                        UdpLockCheck::DropLocked { locked } => {
+                            tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
+                            debug!(%src, %locked, "dropped local UDP datagram from non-locked sender");
+                            continue;
+                        }
+                        UdpLockCheck::RequiresUidVerification => {
+                            if let Err(err) =
+                                verify_loopback_udp_peer_uid_async(local_udp_addr, src).await
+                            {
+                                tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
+                                debug!(%src, %err, "dropped local UDP datagram failing peer UID verification");
+                                continue;
+                            }
+                            tx_reply_lock
+                                .write()
+                                .await
+                                .commit_verified_sender(src, Instant::now());
+                        }
+                    }
+
                     let Some(conn) = tx_conn_rx.borrow().clone() else {
                         continue;
                     };
@@ -441,7 +597,7 @@ async fn run_udp_game_forwarder(
         }
     });
 
-    // Inbound loop: QUIC datagrams -> UdpReassembler -> local UDP client socket.
+    // Inbound loop: QUIC datagrams -> UdpReassembler -> locked local UDP client socket.
     let mut reassembler = UdpReassembler::new();
     loop {
         if cancel.is_cancelled() {
@@ -473,7 +629,7 @@ async fn run_udp_game_forwarder(
                 match payload_res {
                     Ok(payload) => {
                         stats.udp_rx_datagrams.fetch_add(1, Ordering::Relaxed);
-                        if let Some(dst) = *last_client_addr.read().await {
+                        if let Some(dst) = reply_lock.read().await.reply_target() {
                             let _ = socket.send_to(&payload, dst).await;
                         }
                     }
@@ -487,4 +643,61 @@ async fn run_udp_game_forwarder(
     }
 
     tx_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_reply_lock_prevents_hijack_while_active_and_re_verifies_after_idle_timeout() {
+        let idle = Duration::from_secs(30);
+        let mut lock = UdpReplyLock::new(None, idle);
+        let client_a = SocketAddr::from((Ipv4Addr::LOCALHOST, 40001));
+        let hijacker_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 40002));
+        let t0 = Instant::now();
+
+        // First packet from client A requires UID verification before locking.
+        assert_eq!(
+            lock.check_sender(client_a, t0),
+            UdpLockCheck::RequiresUidVerification
+        );
+        assert_eq!(lock.reply_target(), None);
+
+        // Once UID verified, client A is locked.
+        lock.commit_verified_sender(client_a, t0);
+        assert_eq!(lock.reply_target(), Some(client_a));
+        assert_eq!(
+            lock.check_sender(client_a, t0 + Duration::from_secs(5)),
+            UdpLockCheck::AcceptLocked
+        );
+
+        // Hijacker B from another local port MUST be dropped while session is active,
+        // and reply_target MUST remain pinned to client A!
+        assert_eq!(
+            lock.check_sender(hijacker_b, t0 + Duration::from_secs(10)),
+            UdpLockCheck::DropLocked { locked: client_a }
+        );
+        assert_eq!(lock.reply_target(), Some(client_a));
+
+        // After idle timeout elapses (30s past last activity at t0+5s -> t0+36s),
+        // a new sender requires fresh UID verification before replacing the lock.
+        assert_eq!(
+            lock.check_sender(hijacker_b, t0 + Duration::from_secs(36)),
+            UdpLockCheck::RequiresUidVerification
+        );
+        // Until commit_verified_sender is called (after UID passes), reply_target does NOT flip!
+        assert_eq!(lock.reply_target(), Some(client_a));
+
+        // Explicit client_addr lock rejects all other ports unconditionally even after idle timeout.
+        let mut explicit_lock = UdpReplyLock::new(Some(client_a), idle);
+        assert_eq!(
+            explicit_lock.check_sender(hijacker_b, t0 + Duration::from_secs(120)),
+            UdpLockCheck::DropLocked { locked: client_a }
+        );
+        assert_eq!(
+            explicit_lock.check_sender(client_a, t0),
+            UdpLockCheck::RequiresUidVerification
+        );
+    }
 }

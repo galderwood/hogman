@@ -453,6 +453,39 @@ impl GeneratedRecoveryBundle {
             enc_dk_recovery,
         })
     }
+
+    /// Generates a fresh 24-word recovery bundle together with the deterministic
+    /// Genesis [`GroupId`] derived from `(pk_owner, pk_recovery)` (`#4322 #1`),
+    /// sealing `enc_dk_recovery` for `(group_id, recovery_epoch = 1)`.
+    pub fn generate_for_genesis(
+        pk_owner: &Ed25519PublicKey,
+        wrap_alg: WrapAlg,
+    ) -> Result<(GroupId, Self)> {
+        let phrase = RecoveryPhrase::generate()?;
+        let derived = phrase.derive_secrets();
+        let pk_recovery = derived.pk_recovery();
+        let group_id = crate::log::GenesisOp::deterministic_group_id(pk_owner, &pk_recovery);
+        let dk_recovery = HybridKemKeyPair::generate_with_alg(wrap_alg)?;
+        let ek_recovery = dk_recovery.public_key()?;
+        let enc_dk_recovery = encrypt_recovery_dk(
+            derived.kek_recovery(),
+            &group_id,
+            1,
+            &pk_recovery,
+            &dk_recovery,
+        )?;
+        Ok((
+            group_id,
+            Self {
+                phrase,
+                sk_recovery: derived.sk_recovery().clone(),
+                pk_recovery,
+                dk_recovery,
+                ek_recovery,
+                enc_dk_recovery,
+            },
+        ))
+    }
 }
 
 /// Authority keys recovered strictly from a 24-word offline phrase plus a `Genesis`

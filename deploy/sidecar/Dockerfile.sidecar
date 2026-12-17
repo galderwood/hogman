@@ -10,7 +10,7 @@
 # Build from the repository root:
 #   docker build -f deploy/sidecar/Dockerfile.sidecar -t hogman-sidecar:v2 .
 
-FROM rust:1.91-alpine AS build
+FROM rust:1.96.0-alpine@sha256:f87aa870663e2b57ec8c69de82c7eedf7383bee987eef7612c0359635eaadb41 AS build
 RUN apk add --no-cache musl-dev cmake make perl clang ca-certificates
 
 WORKDIR /src

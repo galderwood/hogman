@@ -145,6 +145,9 @@ fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
 #[test]
 fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     let group_id = GroupId::generate().unwrap();
+    let genesis_hash = EntryHash([0x42; 32]);
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let pk_owner = owner_sk.public_key();
     let invite_id = InviteId::generate().unwrap();
     let invite_secret = InviteSecret::generate().unwrap();
 
@@ -160,13 +163,16 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     let wrong_secret = InviteSecret::generate().unwrap();
     assert!(verify_submit_token(&wrong_secret.submit_token(), &submit_token_hash).is_err());
 
-    // Step 2: Invitee posts InviteSubmission bound with bind_key + Ed25519 PoP.
+    // Step 2: Invitee posts InviteSubmission bound with bind_key + Ed25519 PoP
+    // pinning BOTH genesis_hash and pk_owner (#4322 #1).
     let invitee_sk = Ed25519SecretKey::generate().unwrap();
     let invitee_kp = HybridKemKeyPair::generate().unwrap();
     let invitee_ek = invitee_kp.public_key().unwrap();
     let submission = InviteSubmission::create(
         &invite_secret,
         group_id,
+        genesis_hash,
+        pk_owner,
         invite_id,
         &invitee_sk,
         SigAlg::Ed25519,
@@ -177,7 +183,7 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     let sub_cbor = submission.to_canonical_cbor().unwrap();
     let decoded = InviteSubmission::from_canonical_cbor(&sub_cbor).unwrap();
     decoded
-        .verify(&bind_key, &group_id, &invite_id)
+        .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
         .expect("honest submission verifies");
 
     // MITM Attack 1: Compromised registry replaces invitee's keypair with attacker's keypair
@@ -187,6 +193,8 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     let forged_submission = InviteSubmission::create(
         &wrong_secret, // attacker guesses/fabricates secret since they don't have bind_key
         group_id,
+        genesis_hash,
+        pk_owner,
         invite_id,
         &attacker_sk,
         SigAlg::Ed25519,
@@ -195,7 +203,7 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     .unwrap();
     assert!(
         forged_submission
-            .verify(&bind_key, &group_id, &invite_id)
+            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
             .is_err()
     );
 
@@ -203,17 +211,55 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     // original bind_mac & device_pubkey.
     let mut swapped_ek = decoded.clone();
     swapped_ek.device_ek = attacker_ek;
-    assert!(swapped_ek.verify(&bind_key, &group_id, &invite_id).is_err());
+    assert!(
+        swapped_ek
+            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
+            .is_err()
+    );
 
-    // MITM Attack 3: Cross-invite replay (wrong invite_id or group_id).
+    // MITM Attack 3: Cross-invite replay or fake-pen swap (wrong invite_id, group_id, genesis_hash, or pk_owner).
     assert!(
         decoded
-            .verify(&bind_key, &group_id, &InviteId::generate().unwrap())
+            .verify(
+                &bind_key,
+                &group_id,
+                &genesis_hash,
+                &pk_owner,
+                &InviteId::generate().unwrap()
+            )
             .is_err()
     );
     assert!(
         decoded
-            .verify(&bind_key, &GroupId::generate().unwrap(), &invite_id)
+            .verify(
+                &bind_key,
+                &GroupId::generate().unwrap(),
+                &genesis_hash,
+                &pk_owner,
+                &invite_id
+            )
+            .is_err()
+    );
+    assert!(
+        decoded
+            .verify(
+                &bind_key,
+                &group_id,
+                &EntryHash([0x99; 32]),
+                &pk_owner,
+                &invite_id
+            )
+            .is_err()
+    );
+    assert!(
+        decoded
+            .verify(
+                &bind_key,
+                &group_id,
+                &genesis_hash,
+                &attacker_sk.public_key(),
+                &invite_id
+            )
             .is_err()
     );
 }

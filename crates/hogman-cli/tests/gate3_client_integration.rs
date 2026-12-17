@@ -37,7 +37,9 @@ use hogman_cli::blind_proxy::{
     BlindConnectProxy, BlindProxyConfig, BlindProxyError, BoxedPenTunnelStream, DialFuture,
     PenTunnelDialer,
 };
-use hogman_cli::game_client::{GameClientTunnel, GameProtocol, GameTunnelConfig};
+use hogman_cli::game_client::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
+};
 use hogman_cli::native_host::{
     NativeErrorResponse, NativeHostSnapshot, NativePenEntry, read_native_frame,
     run_native_host_loop, write_native_frame,
@@ -730,6 +732,7 @@ async fn gate3_admin_ui_security_headers_host_pin_lockout_ws_first_frame_and_own
         pen_slug: "myfarm".to_string(),
         target: "deadbeef".to_string(),
         summary: "revoke stolen laptop".to_string(),
+        reactivated_devices: Vec::new(),
     })
     .unwrap();
     let mutate_req = format!(
@@ -1019,6 +1022,8 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
             local_tcp_port: 0,
             local_udp_port: 0,
             auto_reconnect: false,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
         },
     )
     .await
@@ -1056,7 +1061,33 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
     assert_eq!(rx_len, 1300);
     assert_eq!(&rx_buf[..rx_len], payload_1300.as_slice());
 
+    // 3. Verify UDP reply-address lock (#4322 #6): a second local UDP socket cannot hijack
+    //    the active tunnel's reply address!
+    let hijacker_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind hijacker udp");
+    hijacker_udp
+        .send_to(b"HIJACK-ATTEMPT", udp_addr)
+        .await
+        .expect("send hijack attempt");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut hijack_buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(120),
+            hijacker_udp.recv_from(&mut hijack_buf),
+        )
+        .await
+        .is_err(),
+        "hijacker UDP port must never receive echoed replies from locked session"
+    );
+
+    // Original locked client continues sending and receiving normally!
     let stats = tunnel.stats();
+    assert!(
+        stats.udp_rejected_senders >= 1,
+        "hijacker datagram must be rejected by UDP reply lock"
+    );
     assert_eq!(stats.tcp_streams_opened, 1);
     assert_eq!(stats.udp_tx_datagrams, 1);
     assert!(

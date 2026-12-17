@@ -30,7 +30,10 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fqdn::{ShareFqdn, validate_pen_apex};
-use crate::{AcmeError, Result};
+use crate::{
+    AcmeError, MAX_CERT_CHAIN_BYTES, MAX_JSON_RESPONSE_BYTES, Result, read_bounded_body,
+    read_bounded_error_text,
+};
 
 /// Exact line-0 domain separator for V2 `ns1` `host_pubkey` proof-of-possession signatures.
 pub const NS1_POP_DOMAIN: &str = "hogman-v2-ns1-pop";
@@ -671,7 +674,23 @@ impl fmt::Debug for Ns1HttpClient {
 
 impl Ns1HttpClient {
     /// Creates an HTTPS-only `Ns1HttpClient` backed by `reqwest` + `rustls` (`aws-lc-rs`).
+    ///
+    /// Refuses plaintext `http://` URLs and disables HTTP redirects so signed
+    /// `HostPoP` proofs can never be replayed to another host.
     pub fn new(config: Ns1ClientConfig) -> Result<Self> {
+        Self::new_with_insecure_http(config, false)
+    }
+
+    /// Creates an `Ns1HttpClient` with an explicit `allow_insecure_http` flag.
+    ///
+    /// By default (`allow_insecure_http == false`, matching [`Self::new`]),
+    /// plaintext `http://` URLs are rejected and TLS is enforced. Setting
+    /// `allow_insecure_http = true` is strictly intended for local loopback
+    /// test/dev harnesses. HTTP redirects remain disabled in all modes.
+    pub fn new_with_insecure_http(
+        config: Ns1ClientConfig,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
         validate_pen_apex(&config.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
 
@@ -694,19 +713,27 @@ impl Ns1HttpClient {
 
         let base_url = Url::parse(config.base_url.trim())
             .map_err(|e| AcmeError::DnsChallenge(format!("invalid ns1 URL: {e}")))?;
-        if base_url.scheme() != "https"
+        let scheme_ok =
+            base_url.scheme() == "https" || (allow_insecure_http && base_url.scheme() == "http");
+        if !scheme_ok
             || base_url.host_str().is_none()
             || !base_url.username().is_empty()
             || base_url.password().is_some()
         {
-            return Err(AcmeError::DnsChallenge(
-                "ns1 base_url must be an https:// URL without embedded credentials".into(),
-            ));
+            let expected = if allow_insecure_http {
+                "an https:// (or http:// with allow_insecure_http) URL"
+            } else {
+                "an https:// URL"
+            };
+            return Err(AcmeError::DnsChallenge(format!(
+                "ns1 base_url must be {expected} without embedded credentials"
+            )));
         }
 
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
-            .https_only(true)
+            .https_only(!allow_insecure_http)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(config.request_timeout);
 
@@ -799,12 +826,11 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
             return Err(AcmeError::DnsChallenge(format!(
-                "ns1 {} returned HTTP {}: {}",
+                "ns1 {} returned HTTP {}: {body}",
                 action.as_str(),
-                status.as_u16(),
-                body.trim()
+                status.as_u16()
             )));
         }
         Ok(())
@@ -846,11 +872,10 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
             return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/check returned HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+                "ns1 POST /v1/check returned HTTP {}: {body}",
+                status.as_u16()
             )));
         }
         Ok(())
@@ -861,6 +886,12 @@ impl Ns1HttpClient {
     ///
     /// Accepts either `<share-fqdn>` or `_acme-challenge.<share-fqdn>`.
     pub async fn record_issued(&self, fqdn_or_challenge: &str, chain_pem: &str) -> Result<()> {
+        if chain_pem.len() > MAX_CERT_CHAIN_BYTES {
+            return Err(AcmeError::DnsChallenge(format!(
+                "certificate chain PEM size ({} bytes) exceeds maximum allowed {MAX_CERT_CHAIN_BYTES} bytes",
+                chain_pem.len()
+            )));
+        }
         let norm = normalize_fqdn(fqdn_or_challenge);
         let parsed = if norm.starts_with("_acme-challenge.") {
             ShareFqdn::parse_challenge_fqdn(&norm, &self.pen_apex)
@@ -903,11 +934,10 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
             return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/issued returned HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+                "ns1 POST /v1/issued returned HTTP {}: {body}",
+                status.as_u16()
             )));
         }
         Ok(())
@@ -955,15 +985,19 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, MAX_JSON_RESPONSE_BYTES).await;
             return Err(AcmeError::DnsChallenge(format!(
-                "ns1 POST /v1/eab returned HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+                "ns1 POST /v1/eab returned HTTP {}: {body}",
+                status.as_u16()
             )));
         }
 
-        let parsed: EabResponse = resp.json().await.map_err(|e| {
+        let body = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                AcmeError::DnsChallenge(format!("ns1 POST /v1/eab response body rejected: {e}"))
+            })?;
+        let parsed: EabResponse = serde_json::from_slice(&body).map_err(|e| {
             AcmeError::DnsChallenge(format!("invalid JSON from ns1 POST /v1/eab: {e}"))
         })?;
 
@@ -1361,5 +1395,46 @@ mod tests {
         assert_eq!(events[1].0, "delete");
         assert_eq!(events[0].1, events[1].1);
         assert_eq!(events[0].2, events[1].2);
+    }
+
+    #[test]
+    fn ns1_client_rejects_plaintext_http_by_default_and_allows_explicit_opt_in() {
+        let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+        let mk_cfg = |url: &str| Ns1ClientConfig {
+            base_url: url.to_owned(),
+            pen_apex: "hogmanpens.example".to_owned(),
+            group_id: "11".repeat(32),
+            signer_pubkey: "22".repeat(32),
+            grant_id: "33".repeat(16),
+            scope_salt: None,
+            host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+            custom_root_pem: None,
+            request_timeout: Duration::from_secs(5),
+            clock: None,
+        };
+
+        // Default constructor strictly refuses plaintext http://.
+        assert!(matches!(
+            Ns1HttpClient::new(mk_cfg("http://127.0.0.1:8080")),
+            Err(AcmeError::DnsChallenge(_))
+        ));
+        assert!(matches!(
+            Ns1HttpClient::new_with_insecure_http(mk_cfg("http://127.0.0.1:8080"), false),
+            Err(AcmeError::DnsChallenge(_))
+        ));
+
+        // Explicit opt-in permits plaintext http:// for test/dev harnesses...
+        assert!(Ns1HttpClient::new_with_insecure_http(mk_cfg("http://127.0.0.1:8080"), true).is_ok());
+        // ...while still rejecting embedded credentials and non-HTTP(S) schemes.
+        assert!(matches!(
+            Ns1HttpClient::new_with_insecure_http(mk_cfg("http://user:pass@127.0.0.1:8080"), true),
+            Err(AcmeError::DnsChallenge(_))
+        ));
+        assert!(matches!(
+            Ns1HttpClient::new_with_insecure_http(mk_cfg("ftp://127.0.0.1:8080"), true),
+            Err(AcmeError::DnsChallenge(_))
+        ));
+        // Standard https:// succeeds by default.
+        assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example")).is_ok());
     }
 }

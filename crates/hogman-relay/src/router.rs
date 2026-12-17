@@ -17,8 +17,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::header::{
-    ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
-    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+    ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -220,6 +220,19 @@ impl<T> HogmanWsStream<T> {
         self.pen_window = Some(pen_window);
         self.metrics = Some(metrics);
         self.ws_control_ping_bucket = TokenBucket::new(u64::from(ping_burst.max(1)), ping_per_sec);
+    }
+
+    /// Sends an RFC 6455 WebSocket Close frame (e.g. `1013` Try Again Later) and shuts
+    /// down the WebSocket cleanly without emitting an `Access::Deny` auth rejection.
+    async fn close_with_status(&mut self, code: tokio_websockets::CloseCode, reason: &str)
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let _ = self
+            .io
+            .send(tokio_websockets::Message::close(Some(code), reason))
+            .await;
+        let _ = self.io.close().await;
     }
 }
 
@@ -578,6 +591,26 @@ impl RollingByteWindow {
         st.total = st.total.saturating_add(bytes);
         true
     }
+
+    /// Returns the current rolling byte total after advancing expired sub-buckets.
+    fn current_total(&self, now: Instant) -> u64 {
+        let mut st = self.inner.lock().expect("poisoned");
+        Self::advance(&mut st, now);
+        st.total
+    }
+
+    /// Returns `true` once all sub-buckets have expired and retained zero bytes.
+    fn is_expired(&self, now: Instant) -> bool {
+        self.current_total(now) == 0
+    }
+}
+
+/// Distinguishes ACL authentication rejection (`Access::Deny`) from relay capacity
+/// exhaustion (RFC 6455 `1013 Try Again Later`, NEVER `Access::Deny`) (`#4322 #2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionReject {
+    Unauthorized(&'static str),
+    CapacityFull(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -743,6 +776,39 @@ impl RelayRouter {
         self.sent_to.len()
     }
 
+    /// Returns `true` when global concurrent relay capacity is currently exhausted.
+    /// Used by `handle_ws_upgrade` to return HTTP `503 Service Unavailable` with
+    /// `Retry-After` BEFORE running the V3 relay auth handshake (`#4322 #2`).
+    pub fn is_total_capacity_full(&self) -> bool {
+        let total = self
+            .metrics
+            .connections_active
+            .load(Ordering::Relaxed)
+            .max(0) as usize;
+        total >= self.config.max_total_connections
+    }
+
+    /// Returns the currently accumulated rolling-window byte count for `group_id`
+    /// (persists across empty-group reaps until the rolling window naturally expires).
+    pub fn pen_window_bytes(&self, group_id: &GroupId) -> u64 {
+        self.pen_windows
+            .get(group_id)
+            .map_or(0, |w| w.current_total(Instant::now()))
+    }
+
+    /// Returns the number of retained per-pen rolling byte windows.
+    pub fn pen_window_count(&self) -> usize {
+        self.pen_windows.len()
+    }
+
+    /// Lazily prunes expired rolling byte windows for inactive groups so memory remains
+    /// bounded while active/non-expired byte caps persist across empty-group reaps.
+    pub fn prune_expired_pen_windows(&self) {
+        let now = Instant::now();
+        self.pen_windows
+            .retain(|group_id, window| self.groups.contains_key(group_id) || !window.is_expired(now));
+    }
+
     /// Reconciles ALL currently connected peers in `peer_index` against `table`,
     /// immediately kicking any peer that is no longer active, changed `GroupId`,
     /// or was downgraded from `Paid` to `Free`.
@@ -802,7 +868,8 @@ impl RelayRouter {
             .is_some();
 
         if group_reaped {
-            self.pen_windows.remove(&group_id);
+            // Keep `pen_windows[group_id]` intact across empty-group reaps so disconnect +
+            // reconnect cannot reset the per-pen rolling byte cap (`#4322` Low).
             self.sent_to.retain(|(g, _), _| *g != group_id);
             self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -880,7 +947,7 @@ impl RelayRouter {
         // 2 & 3. Atomically check ACL and admit capacity under per-peer lock + admission lock.
         let (acl, mut ticket) = match self.try_begin_admission(peer_id) {
             Ok(pair) => pair,
-            Err(deny_reason) => {
+            Err(AdmissionReject::Unauthorized(deny_reason)) => {
                 self.metrics.auth_denied_total.fetch_add(1, Ordering::Relaxed);
                 let _ = tokio::time::timeout(
                     AUTHORIZE_RESPONSE_TIMEOUT,
@@ -893,6 +960,19 @@ impl RelayRouter {
                 )
                 .await;
                 return Err(RelayError::UnauthorizedPeer);
+            }
+            Err(AdmissionReject::CapacityFull(reason)) => {
+                // NEVER send `Access::Deny` on capacity exhaustion (`#4322 #2`); close with
+                // RFC 6455 `1013 Try Again Later` so clients treat this as transient capacity.
+                let _ = tokio::time::timeout(
+                    AUTHORIZE_RESPONSE_TIMEOUT,
+                    ws_framed.close_with_status(
+                        tokio_websockets::CloseCode::SERVICE_OVERLOAD,
+                        reason,
+                    ),
+                )
+                .await;
+                return Err(RelayError::CapacityFull(reason.to_owned()));
             }
         };
 
@@ -921,6 +1001,9 @@ impl RelayRouter {
             PlanTier::Free => self.config.free_limits,
             PlanTier::Paid => self.config.paid_limits,
         };
+        if !self.pen_windows.contains_key(&acl.group_id) {
+            self.prune_expired_pen_windows();
+        }
         let pen_window = self
             .pen_windows
             .entry(acl.group_id)
@@ -996,11 +1079,11 @@ impl RelayRouter {
     fn try_begin_admission(
         self: &Arc<Self>,
         peer_id: PeerId,
-    ) -> std::result::Result<(PeerAcl, AdmissionTicket), &'static str> {
+    ) -> std::result::Result<(PeerAcl, AdmissionTicket), AdmissionReject> {
         let _peer_guard = self.lock_peer(&peer_id);
 
         let Some(acl) = self.acl_store.lookup_active(&peer_id) else {
-            return Err("peer revoked or unauthorized");
+            return Err(AdmissionReject::Unauthorized("peer revoked or unauthorized"));
         };
 
         let existing = self.peer_index.get(&peer_id).and_then(|idx| {
@@ -1017,7 +1100,9 @@ impl RelayRouter {
         // Reject duplicate concurrent handshakes for the same PeerId so a burst of
         // concurrent Free reconnects cannot all see `replacing_existing == true`.
         if adm.in_flight.contains_key(&peer_id) {
-            return Err("concurrent handshake already in progress for peer");
+            return Err(AdmissionReject::CapacityFull(
+                "concurrent handshake already in progress for peer",
+            ));
         }
 
         let total = self
@@ -1040,7 +1125,9 @@ impl RelayRouter {
                 // verify Free-pool reserve capacity first!
                 if old_tier == PlanTier::Paid && acl.tier == PlanTier::Free {
                     if effective_free >= self.config.max_free_connections() {
-                        return Err("relay capacity reserved for paid pens");
+                        return Err(AdmissionReject::CapacityFull(
+                            "relay capacity reserved for paid pens",
+                        ));
                     }
                     adm.pending_free_swaps += 1;
                 }
@@ -1052,11 +1139,15 @@ impl RelayRouter {
             }
             None => {
                 if total >= self.config.max_total_connections {
-                    return Err("relay capacity limit reached");
+                    return Err(AdmissionReject::CapacityFull(
+                        "relay capacity limit reached",
+                    ));
                 }
                 if acl.tier == PlanTier::Free && effective_free >= self.config.max_free_connections()
                 {
-                    return Err("relay capacity reserved for paid pens");
+                    return Err(AdmissionReject::CapacityFull(
+                        "relay capacity reserved for paid pens",
+                    ));
                 }
                 self.increment_tier_counters(acl.tier);
                 InFlightMode::Reserved {
@@ -1264,7 +1355,7 @@ impl RelayRouter {
                     })
                     .is_some();
                 if reaped {
-                    self.pen_windows.remove(&old_group);
+                    // Retain `pen_windows[old_group]` until its rolling window naturally expires.
                     self.sent_to.retain(|(g, _), _| *g != old_group);
                     self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
                 } else {
@@ -1337,7 +1428,8 @@ impl RelayRouter {
             .is_some();
 
         if group_reaped {
-            self.pen_windows.remove(&group_id);
+            // Keep `pen_windows[group_id]` intact across empty-group reaps so disconnect +
+            // reconnect cannot reset the per-pen rolling byte cap (`#4322` Low).
             self.sent_to.retain(|(g, _), _| *g != group_id);
             self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1908,6 +2000,18 @@ fn handle_ws_upgrade(
             .expect("valid 426 response");
     };
 
+    // Total capacity exhausted: reject BEFORE WebSocket upgrade & V3 auth handshake
+    // with HTTP `503 Service Unavailable` + `Retry-After` (NEVER `Access::Deny`) (`#4322 #2`).
+    if router.is_total_capacity_full() {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(RETRY_AFTER, "5")
+            .body(Full::new(Bytes::from_static(
+                b"relay capacity limit reached",
+            )))
+            .expect("valid 503 response");
+    }
+
     let accept_key = derive_ws_accept_key(ws_key.as_bytes());
     let client_auth_header = req.headers().get(CLIENT_AUTH_HEADER).cloned();
     let on_upgrade = hyper::upgrade::on(req);
@@ -2201,9 +2305,9 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 80];
-    for chunk in padded.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

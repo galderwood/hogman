@@ -129,6 +129,17 @@ impl HostdServer {
         hogman_net::ensure_crypto_provider();
         config.validate()?;
 
+        if authority_state.group_id() != config.group_id {
+            return Err(HostdError::Config(format!(
+                "authority_state group_id {} does not match hostd config group_id {}",
+                authority_state.group_id().to_hex(),
+                config.group_id.to_hex()
+            )));
+        }
+        if let Some((expected_genesis_hash, expected_pk_owner)) = config.pinned_genesis() {
+            authority_state.verify_genesis_pin(&expected_genesis_hash, &expected_pk_owner)?;
+        }
+
         let secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
         let host_pubkey = host_sk.public_key();
@@ -145,6 +156,7 @@ impl HostdServer {
             config.allowed_relay_urls.clone(),
         );
         ep_cfg.allow_relay_disabled = config.allow_relay_disabled;
+        ep_cfg.allow_insecure_http = config.allow_insecure_http;
         ep_cfg.bind_addrs = config.bind_addrs.clone();
         ep_cfg.alpns = vec![
             ALPN_WEB.to_vec(),
@@ -223,11 +235,43 @@ impl HostdServer {
         &self.ca_report
     }
 
+    /// Checks whether `peer` is a known non-revoked active member/owner/recovery key in the
+    /// pen's `AuthorityState` **BEFORE** acquiring one of the 16 global `ALPN_REVOCATION_PUSH`
+    /// semaphore slots (`#4322` Low). Unknown peers are rejected immediately with zero permit
+    /// consumption.
+    pub async fn try_acquire_revocation_push_permit(
+        &self,
+        peer: &Ed25519PublicKey,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if !self.acl.is_known_push_peer(peer).await {
+            return Err(HostdError::Forbidden(
+                "unknown or revoked peer rejected before revocation-push semaphore".to_owned(),
+            ));
+        }
+        Arc::clone(&self.revocation_push_sem)
+            .try_acquire_owned()
+            .map_err(|_| {
+                HostdError::Protocol(format!(
+                    "ALPN_REVOCATION_PUSH concurrency limit ({MAX_CONCURRENT_REVOCATION_PUSHES}) reached"
+                ))
+            })
+    }
+
+    /// Returns the number of currently available `ALPN_REVOCATION_PUSH` semaphore slots.
+    pub fn available_revocation_push_permits(&self) -> usize {
+        self.revocation_push_sem.available_permits()
+    }
+
     /// Runs the accept loop and optional `hogman-registry` watch loop until `cancel` fires
     /// or this host itself is revoked into Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
-        let watch_handle = if let Some(watch_cfg) = self.config.registry_watch.clone() {
-            let mut client_builder = reqwest::Client::builder();
+        let watch_handle = if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
+            if self.config.allow_insecure_http {
+                watch_cfg.allow_insecure_http = true;
+            }
+            watch_cfg.validate(self.config.allow_insecure_http)?;
+            let mut client_builder =
+                reqwest::Client::builder().https_only(!watch_cfg.allow_insecure_http);
             for cert in &self.ca_report.loaded_pem_certs {
                 if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
                     client_builder = client_builder.add_root_certificate(req_cert);
@@ -334,17 +378,28 @@ impl HostdServer {
                 }
             }
             ALPN_REVOCATION_PUSH => {
-                // Direct Owner->hostd signed Layer-0 log push (zero cloud kill-switch).
-                // Entries are strictly self-verifying against Layer-0 AuthorityState.
-                // Gate unauthenticated push connections behind a bounded 16-permit semaphore.
-                let Ok(_push_permit) = Arc::clone(&self.revocation_push_sem).try_acquire_owned()
-                else {
-                    warn!(
-                        limit = MAX_CONCURRENT_REVOCATION_PUSHES,
-                        "ALPN_REVOCATION_PUSH concurrency limit reached; rejecting excess push"
-                    );
-                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"revocation push busy");
-                    return;
+                // Direct Owner/member->hostd signed Layer-0 log push (zero cloud kill-switch).
+                // Reject unknown/revoked peers BEFORE taking one of the 16 global semaphore slots
+                // so unauthenticated peers cannot exhaust revocation-push capacity (#4322).
+                let peer = Ed25519PublicKey(conn.remote_peer_id());
+                let _push_permit = match self.try_acquire_revocation_push_permit(&peer).await {
+                    Ok(permit) => permit,
+                    Err(HostdError::Forbidden(_)) => {
+                        debug!(
+                            peer = %hex::encode(peer.as_bytes()),
+                            "rejecting ALPN_REVOCATION_PUSH from unknown/revoked peer before semaphore"
+                        );
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown push peer");
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(
+                            limit = MAX_CONCURRENT_REVOCATION_PUSHES,
+                            "ALPN_REVOCATION_PUSH concurrency limit reached; rejecting excess push"
+                        );
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"revocation push busy");
+                        return;
+                    }
                 };
 
                 let accept_res = tokio::time::timeout(

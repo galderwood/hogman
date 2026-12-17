@@ -78,6 +78,14 @@ services:
       - sidecar
       - --config
       - /etc/hogman/hostd.json
+      - --key-file
+      - /run/secrets/hostd_key
+    secrets:
+      - source: hostd_key
+        target: hostd_key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
     # Optional: override the baked Mozilla CA bundle with a fresh host CA bundle
     # or corporate inspection CA (always takes precedence over baked CAs):
     # environment:
@@ -85,8 +93,15 @@ services:
     volumes:
       - hogman_sock:/run/hogman-in
       - hogman_state:/var/lib/hogman
+      # Mount 0400/0600 owner-only hostd.json (UID 65532:65532); keep host secret key
+      # strictly in ./secrets/hostd_key (never inside hostd.json, app, or hogman-bridge).
       - ./hostd.json:/etc/hogman/hostd.json:ro
       # - /etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro
+
+secrets:
+  # 0400 file owned by UID 65532:65532 containing the 64-hex-char per-pen host secret key.
+  hostd_key:
+    file: ./secrets/hostd_key
 
 volumes:
   # Private 0700 Unix-socket directory shared strictly between bridge and sidecar.

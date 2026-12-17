@@ -15,11 +15,11 @@ use url::Url;
 use zeroize::Zeroize;
 
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
-    Gmk, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, LogOp, MemberProfile,
-    PROTOCOL_VERSION, RecoveryPhrase, ScopeSalt, SigAlg, SubPenId, UnsignedLogEntry, WrapAlg,
-    compute_dns_scope_commit, compute_key_commit, derive_pen_transport_key, encrypt_directory,
-    encrypt_recovery_dk, sign_device_pop, wrap_gmk,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
+    InviteSubmission, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, ScopeSalt, SigAlg,
+    SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit,
+    derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_dag::names::{ShareLabel, validate_pen_apex, validate_pen_slug, validate_subpen_slug};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -30,7 +30,9 @@ use crate::admin_ui::{
     DenyAllOwnerConfirmGate,
 };
 use crate::doctor::{DoctorConfig, run_doctor};
-use crate::game_client::{GameClientTunnel, GameProtocol, GameTunnelConfig};
+use crate::game_client::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
+};
 use crate::native_host::{
     NativeHostSnapshot, NativePenEntry, chrome_native_manifest_json, firefox_native_manifest_json,
     run_native_host_loop,
@@ -38,7 +40,8 @@ use crate::native_host::{
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus, assert_owner_transport_key_separation,
+    PenLifecycleStatus, assert_owner_transport_key_separation, find_reactivated_devices_on_rollback,
+    format_reactivated_devices_warning, load_authority_state_from_file, validate_control_plane_url,
 };
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
@@ -62,6 +65,10 @@ pub struct Cli {
     /// Emit machine-readable JSON output where supported.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Explicitly allow plaintext `http://` control-plane URLs (registry/relay/ns1) for local tests.
+    #[arg(long, global = true)]
+    pub allow_insecure_http: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -116,6 +123,14 @@ pub enum Commands {
         /// Hex-encoded `GroupID` (64 hex chars).
         #[arg(long)]
         group_id: String,
+
+        /// Hex-encoded pinned Genesis entry hash (64 hex chars) from the out-of-band invite.
+        #[arg(long)]
+        genesis_hash: String,
+
+        /// Hex-encoded pinned Genesis `pk_owner` (64 hex chars) from the out-of-band invite.
+        #[arg(long)]
+        pk_owner: String,
 
         /// Hex-encoded `InviteId` (32 hex chars).
         #[arg(long)]
@@ -172,6 +187,11 @@ pub enum Commands {
         /// Sequence number to roll back to (`RotateOwner`).
         #[arg(long)]
         rollback_to_seq: u64,
+
+        /// Optional explicit path to a persisted Layer-0 authority log file used to inspect
+        /// devices reactivated by rolling back to `rollback_to_seq`.
+        #[arg(long)]
+        authority_log: Option<PathBuf>,
     },
 
     /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI.
@@ -293,6 +313,10 @@ pub enum GameCommand {
         #[arg(long, default_value_t = 0)]
         local_udp_port: u16,
 
+        /// Optional explicit loopback UDP client address to lock game replies to.
+        #[arg(long)]
+        client_addr: Option<SocketAddr>,
+
         /// Protocol(s) to tunnel locally.
         #[arg(long, value_enum, default_value_t = CliGameProto::TcpAndUdp)]
         proto: CliGameProto,
@@ -387,12 +411,19 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => {
             validate_pen_slug(&pen)?;
             validate_pen_apex(&apex)?;
+            validate_control_plane_url("registry", &registry, cli.allow_insecure_http)?;
+            for relay in &relays {
+                validate_control_plane_url("relay", relay, cli.allow_insecure_http)?;
+            }
 
             let mut store = ClientStore::open(state_dir.clone())?;
             let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
 
-            let group_id = GroupId::generate()?;
             let sk_owner = Ed25519SecretKey::generate()?;
+            let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
             assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
@@ -400,18 +431,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let dev_kem = HybridKemKeyPair::generate()?;
             let dev_ek = dev_kem.public_key()?;
             let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
-
-            let phrase = RecoveryPhrase::generate()?;
-            let rec_secrets = phrase.derive_secrets();
-            let rec_kem = HybridKemKeyPair::generate()?;
-            let rec_ek = rec_kem.public_key()?;
-            let enc_dk = encrypt_recovery_dk(
-                rec_secrets.kek_recovery(),
-                &group_id,
-                1,
-                &rec_secrets.pk_recovery(),
-                &rec_kem,
-            )?;
 
             let gmk = Gmk::generate()?;
             let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
@@ -425,11 +444,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             )?;
             let rec_wrap = wrap_gmk(
                 &gmk,
-                &rec_ek,
+                &rec_bundle.ek_recovery,
                 &group_id,
                 1,
                 1,
-                &rec_secrets.pk_recovery(),
+                &rec_bundle.pk_recovery,
             )?;
 
             let mut dir_snap = DirectorySnapshot {
@@ -468,10 +487,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 op: LogOp::Genesis(Box::new(GenesisOp {
                     pk_owner: sk_owner.public_key(),
                     owner_key_alg: SigAlg::Ed25519,
-                    pk_recovery: rec_secrets.pk_recovery(),
+                    pk_recovery: rec_bundle.pk_recovery,
                     recovery_key_alg: SigAlg::Ed25519,
-                    ek_recovery: rec_ek,
-                    enc_dk_recovery: enc_dk,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
                     initial_device_pubkey: sk_transport.public_key(),
                     initial_device_key_alg: SigAlg::Ed25519,
                     initial_device_ek: dev_ek,
@@ -489,6 +508,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
             // Verify locally against the formal V2 AuthorityState reducer before persisting!
             let state_check = AuthorityState::from_genesis(genesis.clone())?;
+            let genesis_hash = state_check.genesis_hash();
+            state_check.verify_genesis_pin(&genesis_hash, &sk_owner.public_key())?;
             let pending = store.persist_pending_op(&genesis)?;
 
             keychain.store_secret(
@@ -499,11 +520,12 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
             let mut rec = PenClientRecord::new_active(
                 group_id,
+                genesis_hash,
                 pen.clone(),
                 apex.clone(),
                 sk_transport.public_key(),
                 sk_owner.public_key(),
-                rec_secrets.pk_recovery(),
+                rec_bundle.pk_recovery,
                 state_check.owner_epoch(),
                 state_check.recovery_epoch(),
                 state_check.gmk_epoch(),
@@ -515,8 +537,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             );
             rec.set_gmk(gmk)?;
             store.upsert_pen(rec)?;
+            store.save_pen_authority_log(&state_check)?;
 
-            let words = phrase.to_phrase_string();
+            let words = rec_bundle.phrase.to_phrase_string();
             if cli.json {
                 println!(
                     "{}",
@@ -525,8 +548,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         "pen_slug": pen,
                         "pen_apex": apex,
                         "pk_owner": sk_owner.public_key().to_hex(),
-                        "pk_recovery": rec_secrets.pk_recovery().to_hex(),
-                        "genesis_hash": pending.entry_hash.to_hex(),
+                        "pk_recovery": rec_bundle.pk_recovery.to_hex(),
+                        "genesis_hash": genesis_hash.to_hex(),
                         "recovery_phrase": &*words,
                     }))?
                 );
@@ -555,6 +578,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "group_id": rec.group_id.to_hex(),
+                        "genesis_hash": rec.genesis_hash.to_hex(),
+                        "pk_owner": rec.pk_owner.to_hex(),
                         "invite_id": hex::encode(invite_id.as_bytes()),
                         "submit_token_hash_for_registry": hex::encode(submit_hash.as_bytes()),
                         "invite_secret_oob": hex::encode(invite_secret.as_bytes()),
@@ -564,6 +589,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             } else {
                 println!("Created 2-step invite for pen '{pen}' (TTL: {ttl_secs}s)");
                 println!("  GroupID:           {}", rec.group_id.to_hex());
+                println!("  GenesisHash:       {}", rec.genesis_hash.to_hex());
+                println!("  OwnerPubkey:       {}", rec.pk_owner.to_hex());
                 println!("  InviteID:          {}", hex::encode(invite_id.as_bytes()));
                 println!(
                     "  SubmitTokenHash:   {} (register on hogman-registry)",
@@ -579,11 +606,20 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Join {
             group_id,
+            genesis_hash,
+            pk_owner,
             invite_id,
             invite_secret_stdin,
             host,
         } => {
             let gid = GroupId::from_hex(&group_id)?;
+            let pinned_genesis_hash = EntryHash::from_hex(&genesis_hash)?;
+            if pinned_genesis_hash == EntryHash::ZERO {
+                bail!("--genesis-hash must be a non-zero 64-hex Genesis entry hash");
+            }
+            let pinned_pk_owner = Ed25519PublicKey::from_hex(&pk_owner)?;
+            pinned_pk_owner.validate()?;
+
             let id_raw = hex::decode(&invite_id).context("invalid hex invite_id")?;
             let id_arr: [u8; 16] = id_raw
                 .try_into()
@@ -613,6 +649,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let submission = InviteSubmission::create(
                 &invite_secret,
                 gid,
+                pinned_genesis_hash,
+                pinned_pk_owner,
                 inv_id,
                 &sk_transport,
                 SigAlg::Ed25519,
@@ -624,6 +662,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "group_id": gid.to_hex(),
+                    "genesis_hash": pinned_genesis_hash.to_hex(),
+                    "pk_owner": pinned_pk_owner.to_hex(),
                     "invite_id": hex::encode(inv_id.as_bytes()),
                     "submit_token": hex::encode(submit_token.as_bytes()),
                     "device_pubkey": sk_transport.public_key().to_hex(),
@@ -716,6 +756,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 direct_addrs,
                 local_tcp_port,
                 local_udp_port,
+                client_addr,
                 proto,
             } => {
                 let store = ClientStore::open(state_dir.clone())?;
@@ -724,6 +765,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 };
                 if rec.is_quarantined() {
                     bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
+                }
+                for relay in &rec.allowed_relay_urls {
+                    validate_control_plane_url("relay", relay, cli.allow_insecure_http)?;
                 }
                 let peer_pk = Ed25519PublicKey::from_hex(&peer)?;
                 let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
@@ -735,6 +779,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     *sk_transport.as_bytes(),
                     rec.allowed_relay_urls.clone(),
                 );
+                ep_cfg.allow_insecure_http = cli.allow_insecure_http;
                 if ep_cfg.allowed_relay_urls.is_empty() {
                     ep_cfg.allow_relay_disabled = true;
                 }
@@ -757,6 +802,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         local_tcp_port,
                         local_udp_port,
                         auto_reconnect: true,
+                        client_addr,
+                        udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
                     },
                 )
                 .await?;
@@ -778,6 +825,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Recover {
             pen,
             rollback_to_seq,
+            authority_log,
         } => {
             let store = ClientStore::open(state_dir)?;
             let Some(rec) = store.find_by_slug(&pen) else {
@@ -795,12 +843,49 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     "derived recovery public key does not match pinned pk_recovery for pen '{pen}'"
                 );
             }
-            println!(
-                "Verified pinned pk_recovery for pen '{}' (owner_epoch={} -> {}, rollback_to_seq={rollback_to_seq}).",
-                rec.pen_slug,
-                rec.owner_epoch,
-                rec.owner_epoch + 1
-            );
+
+            let loaded_state = match authority_log {
+                Some(ref path) => {
+                    let st = load_authority_state_from_file(path)?;
+                    rec.verify_authority_state(&st)?;
+                    Some(st)
+                }
+                None => store.load_pen_authority_log(&rec.group_id)?,
+            };
+            let reactivated = match loaded_state {
+                Some(ref st) => find_reactivated_devices_on_rollback(
+                    st,
+                    rollback_to_seq,
+                    rec.directory.as_ref(),
+                )?,
+                None => Vec::new(),
+            };
+            let warning = format_reactivated_devices_warning(&reactivated, rollback_to_seq);
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pen_slug": rec.pen_slug,
+                        "group_id": rec.group_id.to_hex(),
+                        "owner_epoch": rec.owner_epoch,
+                        "next_owner_epoch": rec.owner_epoch + 1,
+                        "rollback_to_seq": rollback_to_seq,
+                        "reactivated_devices": reactivated,
+                        "warning": warning,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Verified pinned pk_recovery for pen '{}' (owner_epoch={} -> {}, rollback_to_seq={rollback_to_seq}).",
+                    rec.pen_slug,
+                    rec.owner_epoch,
+                    rec.owner_epoch + 1
+                );
+                if let Some(msg) = warning {
+                    println!("\n{msg}");
+                }
+            }
             Ok(())
         }
 
@@ -837,6 +922,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 proxy_url: proxy,
                 daemon_socket_path: Some(socket.unwrap_or(default_sock)),
                 state_dir: Some(state_dir),
+                allow_insecure_http: cli.allow_insecure_http,
                 ..DoctorConfig::default()
             })
             .await;
@@ -1003,6 +1089,10 @@ mod tests {
                 "join",
                 "--group-id",
                 "0000000000000000000000000000000000000000000000000000000000000000",
+                "--genesis-hash",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                "--pk-owner",
+                "2222222222222222222222222222222222222222222222222222222222222222",
                 "--invite-id",
                 "00000000000000000000000000000000",
                 "--invite-secret-stdin",
@@ -1099,5 +1189,89 @@ mod tests {
         let err_empty = resolve_default_state_dir(Some(OsStr::new("")), Some(OsStr::new("")))
             .expect_err("must fail closed when XDG_STATE_HOME and HOME are empty");
         assert!(err_empty.to_string().contains("HOGMAN_STATE_DIR"));
+    }
+
+    #[tokio::test]
+    async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesis_hash() {
+        let mut r = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r)
+            .expect("rng");
+        let dir = std::env::temp_dir().join(format!("hogman-cli-init-test-{}", hex::encode(r)));
+
+        // Plaintext http:// registry rejected by default.
+        let cli_http_denied = Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "init",
+            "--pen",
+            "myfarm",
+            "--name",
+            "My Farm",
+            "--registry",
+            "http://127.0.0.1:8080",
+        ])
+        .unwrap();
+        assert!(
+            run_cli(cli_http_denied).await.is_err(),
+            "http:// registry must be refused without --allow-insecure-http"
+        );
+
+        // Plaintext http:// relay also rejected by default.
+        let cli_relay_denied = Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "init",
+            "--pen",
+            "myfarm",
+            "--name",
+            "My Farm",
+            "--relay",
+            "http://127.0.0.1:3340",
+        ])
+        .unwrap();
+        assert!(
+            run_cli(cli_relay_denied).await.is_err(),
+            "http:// relay must be refused without --allow-insecure-http"
+        );
+
+        // Explicit --allow-insecure-http succeeds and pins deterministic GroupId + genesis_hash.
+        let cli_ok = Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "myfarm",
+            "--name",
+            "My Farm",
+            "--registry",
+            "http://127.0.0.1:8080",
+            "--relay",
+            "http://127.0.0.1:3340",
+        ])
+        .unwrap();
+        run_cli(cli_ok).await.expect("init with opt-in succeeds");
+
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let rec = store.find_by_slug("myfarm").expect("pen stored");
+        assert_eq!(
+            rec.group_id,
+            GenesisOp::deterministic_group_id(&rec.pk_owner, &rec.pk_recovery),
+            "hogman init must derive deterministic GroupId bound to (pk_owner, pk_recovery)"
+        );
+        assert_ne!(rec.genesis_hash, EntryHash::ZERO);
+
+        let loaded = store
+            .load_pen_authority_log(&rec.group_id)
+            .unwrap()
+            .expect("genesis log saved");
+        loaded
+            .verify_genesis_pin(&rec.genesis_hash, &rec.pk_owner)
+            .expect("saved genesis passes pin check");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

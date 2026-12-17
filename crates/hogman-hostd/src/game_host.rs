@@ -31,7 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
 use crate::config::{GameProtocol, ShareConfig, UpstreamTarget};
@@ -200,7 +200,7 @@ impl GameHostServer {
         ack_send.write_all(&[0x00]).await?;
         let _ = ack_send.finish();
 
-        info!(
+        debug!(
             peer = %hex::encode(peer.as_bytes()),
             share = %route.fqdn,
             protocol = ?route.protocol,

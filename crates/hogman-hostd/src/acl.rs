@@ -71,12 +71,28 @@ pub struct PersistedAuthorityLog {
     pub entries_cbor_hex: Vec<String>,
     #[serde(default)]
     pub checkpoints_cbor_hex: BTreeMap<u64, String>,
+    /// Pinned Genesis entry hash (`#4322 #1`) verified fail-closed on reload.
+    #[serde(default)]
+    pub pinned_genesis_hash: Option<EntryHash>,
+    /// Pinned Genesis `pk_owner` (`#4322 #1`) verified fail-closed on reload.
+    #[serde(default)]
+    pub pinned_pk_owner: Option<Ed25519PublicKey>,
 }
 
 /// Loads a verified [`AuthorityState`] and any persisted checkpoint blobs from a JSON
 /// [`PersistedAuthorityLog`] file on disk.
 pub fn load_authority_log_from_file(
     path: &Path,
+) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>)> {
+    load_authority_log_from_file_with_pin(path, None)
+}
+
+/// Loads a verified [`AuthorityState`] and any persisted checkpoint blobs from disk,
+/// enforcing both any persisted `(pinned_genesis_hash, pinned_pk_owner)` AND an optional
+/// caller-supplied `expected_pin` fail-closed against fake-pen Genesis/spine swaps (`#4322 #1`).
+pub fn load_authority_log_from_file_with_pin(
+    path: &Path,
+    expected_pin: Option<(EntryHash, Ed25519PublicKey)>,
 ) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>)> {
     let raw = std::fs::read_to_string(path).map_err(|err| {
         HostdError::Config(format!(
@@ -172,6 +188,22 @@ pub fn load_authority_log_from_file(
         )?
     };
 
+    match (persisted.pinned_genesis_hash, persisted.pinned_pk_owner) {
+        (Some(hash), Some(pk)) => {
+            state.verify_genesis_pin(&hash, &pk)?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(HostdError::Config(format!(
+                "authority log {} has incomplete Genesis pin metadata",
+                path.display()
+            )));
+        }
+    }
+    if let Some((expected_hash, expected_pk)) = expected_pin {
+        state.verify_genesis_pin(&expected_hash, &expected_pk)?;
+    }
+
     Ok((state, checkpoints))
 }
 
@@ -209,6 +241,8 @@ fn build_persisted_authority_log(
     Ok(PersistedAuthorityLog {
         entries_cbor_hex,
         checkpoints_cbor_hex,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
     })
 }
 
@@ -462,6 +496,8 @@ struct AuthorityRuntimeState {
 /// Thread-safe Layer-0 authority & instant revocation controller for one pen.
 pub struct AclController {
     group_id: GroupId,
+    pinned_genesis_hash: EntryHash,
+    pinned_pk_owner: Ed25519PublicKey,
     host_pubkey: Ed25519PublicKey,
     host_sk: Option<Ed25519SecretKey>,
     state: RwLock<AuthorityRuntimeState>,
@@ -540,6 +576,8 @@ impl AclController {
         }
 
         let group_id = state.group_id();
+        let pinned_genesis_hash = state.genesis_hash();
+        let pinned_pk_owner = state.genesis_pk_owner();
         let initial_self_revoked = state.revoked_pubkeys().contains(&host_pubkey);
         let self_revoked_cancel = CancellationToken::new();
         if initial_self_revoked {
@@ -549,6 +587,8 @@ impl AclController {
 
         Ok(Arc::new(Self {
             group_id,
+            pinned_genesis_hash,
+            pinned_pk_owner,
             host_pubkey,
             host_sk,
             state: RwLock::new(AuthorityRuntimeState {
@@ -575,6 +615,64 @@ impl AclController {
     /// Returns this pen's `GroupId`.
     pub const fn group_id(&self) -> GroupId {
         self.group_id
+    }
+
+    /// Returns this pen's pinned Genesis entry hash (`#4322 #1`).
+    pub const fn pinned_genesis_hash(&self) -> EntryHash {
+        self.pinned_genesis_hash
+    }
+
+    /// Returns this pen's pinned Genesis `pk_owner` (`#4322 #1`).
+    pub const fn pinned_pk_owner(&self) -> Ed25519PublicKey {
+        self.pinned_pk_owner
+    }
+
+    /// Verifies that the current `AuthorityState` matches an expected `(genesis_hash, pk_owner)` pin.
+    pub async fn verify_genesis_pin(
+        &self,
+        expected_genesis_hash: &EntryHash,
+        expected_pk_owner: &Ed25519PublicKey,
+    ) -> Result<()> {
+        let runtime = self.state.read().await;
+        runtime
+            .state
+            .verify_genesis_pin(expected_genesis_hash, expected_pk_owner)?;
+        Ok(())
+    }
+
+    /// Verifies that a remote `seq = 1` Genesis entry matches this pen's pinned
+    /// `(genesis_hash, pk_owner)` before accepting any synced entries (`#4322 #1`).
+    pub fn verify_genesis_entry_matches_pin(&self, genesis_entry: &SignedLogEntry) -> Result<()> {
+        let candidate = AuthorityState::from_genesis(genesis_entry.clone())?;
+        if candidate.group_id() != self.group_id {
+            return Err(HostdError::Forbidden(
+                "synced Genesis group_id does not match hosted pen".to_owned(),
+            ));
+        }
+        candidate.verify_genesis_pin(&self.pinned_genesis_hash, &self.pinned_pk_owner)?;
+        Ok(())
+    }
+
+    /// Returns `true` iff `peer` is a known non-revoked active device, active `pk_owner`,
+    /// or active `pk_recovery` in this pen's Layer-0 `AuthorityState`.
+    ///
+    /// Used to reject unknown peers BEFORE consuming a global `ALPN_REVOCATION_PUSH`
+    /// semaphore permit (`#4322` Low).
+    pub async fn is_known_push_peer(&self, peer: &Ed25519PublicKey) -> bool {
+        let runtime = self.state.read().await;
+        let state = &runtime.state;
+        if state.revoked_pubkeys().contains(peer) {
+            return false;
+        }
+        state.active_devices().contains_key(peer)
+            || *peer == state.pk_owner()
+            || *peer == state.pk_recovery()
+    }
+
+    /// Returns the current applied Layer-0 `(head_seq, head_hash)`.
+    pub async fn head_seq_and_hash(&self) -> (u64, EntryHash) {
+        let runtime = self.state.read().await;
+        (runtime.state.head_seq(), runtime.state.head_hash())
     }
 
     /// Returns this host's Ed25519 public key.
@@ -1367,15 +1465,60 @@ where
 }
 
 /// Domain prefix for `hogman-registry` Ed25519 HTTP request proofs.
-const REGISTRY_REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
+pub const REGISTRY_REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
+
+/// Maximum response body size accepted from `GET /v2/pens/{group_id}/entries` (8 MiB,
+/// matching `hogman-registry` `MAX_ENTRY_BODY_BYTES`). Oversized responses fail closed.
+const MAX_REGISTRY_ENTRIES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Normalizes a target `url::Url` into its canonical lowercase ASCII `host[:port]` authority
+/// (omitting default `:443` for `https` and `:80` for `http`).
+pub fn normalized_url_authority(url: &url::Url) -> Result<String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| HostdError::Config("registry URL missing host".to_owned()))?
+        .to_ascii_lowercase();
+    match url.port() {
+        Some(port) => Ok(format!("{host}:{port}")),
+        None => Ok(host),
+    }
+}
+
+/// Builds the canonical 7-line `\n`-terminated `hogman-registry` HTTP request-proof
+/// signing message (Wave-2 contract):
+///
+/// ```text
+/// hogman-registry-auth-v2\n
+/// {authority}\n
+/// {method}\n
+/// {path_and_query}\n
+/// {timestamp_unix}\n
+/// {nonce_hex}\n
+/// {body_hash_hex}\n
+/// ```
+pub fn canonical_request_auth_message(
+    authority: &str,
+    method: &str,
+    path_and_query: &str,
+    timestamp_unix: i64,
+    nonce_hex: &str,
+    body: &[u8],
+) -> String {
+    let body_hash_hex = hex::encode(blake3::hash(body).as_bytes());
+    format!(
+        "{REGISTRY_REQUEST_AUTH_DOMAIN}\n{authority}\n{method}\n{path_and_query}\n{timestamp_unix}\n{nonce_hex}\n{body_hash_hex}\n"
+    )
+}
 
 fn attach_registry_auth_headers(
     req: reqwest::RequestBuilder,
     host_sk: Option<&Ed25519SecretKey>,
+    authority: &str,
     method: &str,
-    path: &str,
+    path_and_query: &str,
     body: &[u8],
 ) -> reqwest::RequestBuilder {
+    let req = req.header(http::header::HOST, authority);
     let Some(sk) = host_sk else {
         return req;
     };
@@ -1388,10 +1531,7 @@ fn attach_registry_auth_headers(
         .secure_random
         .fill(&mut nonce_bytes);
     let nonce_hex = hex::encode(nonce_bytes);
-    let body_hash_hex = hex::encode(blake3::hash(body).as_bytes());
-    let msg = format!(
-        "{REGISTRY_REQUEST_AUTH_DOMAIN}\n{method}\n{path}\n{ts}\n{nonce_hex}\n{body_hash_hex}\n"
-    );
+    let msg = canonical_request_auth_message(authority, method, path_and_query, ts, &nonce_hex, body);
     let sig = sk.sign(msg.as_bytes());
     req.header("x-hogman-pubkey", sk.public_key().to_hex())
         .header("x-hogman-timestamp", ts.to_string())
@@ -1399,12 +1539,378 @@ fn attach_registry_auth_headers(
         .header("x-hogman-signature", hex::encode(sig.as_bytes()))
 }
 
+/// One parsed Server-Sent Events (SSE) message frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseMessage {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Bounded streaming SSE parser enforcing a hard `max_frame_bytes` ceiling (default 4 MiB).
+///
+/// Never silently truncates or drops bytes past the limit (`#4322` Low): any line or event
+/// payload exceeding `max_frame_bytes` immediately fails closed with [`HostdError::Protocol`].
+#[derive(Debug, Clone)]
+pub struct SseStreamParser {
+    line_buf: Vec<u8>,
+    event_type: Option<String>,
+    data_buf: String,
+    max_frame_bytes: usize,
+}
+
+impl Default for SseStreamParser {
+    fn default() -> Self {
+        Self::new(MAX_LOG_PUSH_FRAME_BYTES)
+    }
+}
+
+impl SseStreamParser {
+    /// Creates a new bounded SSE parser with `max_frame_bytes` limit.
+    pub fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            event_type: None,
+            data_buf: String::new(),
+            max_frame_bytes,
+        }
+    }
+
+    /// Feeds raw bytes from the SSE response stream, returning all complete [`SseMessage`]s
+    /// dispatched by blank-line event boundaries or failing closed if any line/event exceeds
+    /// `max_frame_bytes` or contains invalid UTF-8.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseMessage>> {
+        let mut messages = Vec::new();
+        for &b in chunk {
+            if b == b'\n' {
+                if let Some(msg) = self.process_line_buf()? {
+                    messages.push(msg);
+                }
+            } else {
+                if self.line_buf.len() >= self.max_frame_bytes {
+                    return Err(HostdError::Protocol(format!(
+                        "SSE watch line exceeded maximum {} byte frame limit",
+                        self.max_frame_bytes
+                    )));
+                }
+                self.line_buf.push(b);
+            }
+        }
+        Ok(messages)
+    }
+
+    /// Flushes any trailing partial line and buffered event upon clean stream EOF.
+    pub fn finish(&mut self) -> Result<Vec<SseMessage>> {
+        let mut messages = Vec::new();
+        if !self.line_buf.is_empty()
+            && let Some(msg) = self.process_line_buf()?
+        {
+            messages.push(msg);
+        }
+        if let Some(msg) = self.flush_event() {
+            messages.push(msg);
+        }
+        Ok(messages)
+    }
+
+    fn process_line_buf(&mut self) -> Result<Option<SseMessage>> {
+        if self.line_buf.last() == Some(&b'\r') {
+            self.line_buf.pop();
+        }
+        let line = match std::str::from_utf8(&self.line_buf) {
+            Ok(s) => s,
+            Err(err) => {
+                self.line_buf.clear();
+                return Err(HostdError::Protocol(format!(
+                    "invalid UTF-8 in SSE watch line: {err}"
+                )));
+            }
+        };
+
+        let dispatched = if line.is_empty() {
+            self.flush_event()
+        } else if line.starts_with(':') {
+            // SSE comment / keepalive.
+            None
+        } else if let Some(ev) = line.strip_prefix("event:") {
+            self.event_type = Some(ev.trim().to_owned());
+            None
+        } else if let Some(raw_data) = line.strip_prefix("data:") {
+            let piece = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+            let extra = if self.data_buf.is_empty() {
+                piece.len()
+            } else {
+                piece.len().saturating_add(1)
+            };
+            if self.data_buf.len().saturating_add(extra) > self.max_frame_bytes {
+                self.line_buf.clear();
+                return Err(HostdError::Protocol(format!(
+                    "SSE event data exceeded maximum {} byte frame limit",
+                    self.max_frame_bytes
+                )));
+            }
+            if !self.data_buf.is_empty() {
+                self.data_buf.push('\n');
+            }
+            self.data_buf.push_str(piece);
+            None
+        } else {
+            // Ignore `id:` / `retry:` / unrecognized SSE fields per WHATWG SSE spec.
+            None
+        };
+
+        self.line_buf.clear();
+        Ok(dispatched)
+    }
+
+    fn flush_event(&mut self) -> Option<SseMessage> {
+        if self.event_type.is_none() && self.data_buf.is_empty() {
+            return None;
+        }
+        let event = self.event_type.take();
+        let data = std::mem::take(&mut self.data_buf);
+        Some(SseMessage { event, data })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistryEntriesResponse {
+    entries: Vec<RegistryFetchedEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistryFetchedEntry {
+    seq: u64,
+    entry_cbor_hex: String,
+    #[serde(default)]
+    checkpoint_blob_cbor_hex: Option<String>,
+}
+
+async fn read_bounded_http_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        HostdError::Upstream(format!("failed reading registry response chunk: {err}"))
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HostdError::Protocol(format!(
+                "registry HTTP response exceeded maximum {max_bytes} byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn send_revocation_ack_to_registry(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    ack: &RevocationAck,
+) {
+    let Ok(ack_cbor) = ack.to_canonical_cbor() else {
+        return;
+    };
+    let ack_path = format!("/v2/pens/{group_hex}/revocation-ack");
+    let ack_url = format!(
+        "{}{ack_path}",
+        config.registry_url.as_str().trim_end_matches('/')
+    );
+    let req = attach_registry_auth_headers(
+        http_client
+            .put(&ack_url)
+            .header(http::header::CONTENT_TYPE, "application/cbor"),
+        acl.host_sk.as_ref(),
+        authority,
+        "PUT",
+        &ack_path,
+        &ack_cbor,
+    );
+    let _ = req.body(ack_cbor).send().await;
+}
+
+async fn fetch_checkpoint_blob_from_registry(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    blob_hash: &EntryHash,
+) -> Result<CheckpointBlob> {
+    let path_and_query = format!("/v2/pens/{group_hex}/checkpoints/{}", blob_hash.to_hex());
+    let url = format!(
+        "{}{path_and_query}",
+        config.registry_url.as_str().trim_end_matches('/')
+    );
+    let req = attach_registry_auth_headers(
+        http_client.get(&url),
+        acl.host_sk.as_ref(),
+        authority,
+        "GET",
+        &path_and_query,
+        &[],
+    );
+    let resp = req.send().await.map_err(|err| {
+        HostdError::Upstream(format!("failed fetching checkpoint blob from registry: {err}"))
+    })?;
+    if !resp.status().is_success() {
+        return Err(HostdError::Upstream(format!(
+            "registry checkpoint fetch returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let bytes = read_bounded_http_body(resp, MAX_LOG_PUSH_FRAME_BYTES).await?;
+    Ok(CheckpointBlob::from_canonical_cbor(&bytes)?)
+}
+
+/// Performs a full catch-up refetch via `GET /v2/pens/{group_id}/entries?since_seq=<head_seq>`
+/// and applies every fetched entry in strict sequence order (`#4322 #4`).
+///
+/// Verifies Genesis pin fail-closed if `seq == 1` is returned, fetches out-of-line checkpoint
+/// blobs when needed, and posts the resulting signed [`RevocationAck`].
+pub async fn refetch_entries_from_registry(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    since_seq: u64,
+) -> Result<usize> {
+    let path_and_query = format!("/v2/pens/{group_hex}/entries?since_seq={since_seq}");
+    let url = format!(
+        "{}{path_and_query}",
+        config.registry_url.as_str().trim_end_matches('/')
+    );
+    let req = attach_registry_auth_headers(
+        http_client.get(&url),
+        acl.host_sk.as_ref(),
+        authority,
+        "GET",
+        &path_and_query,
+        &[],
+    );
+    let resp = req.send().await.map_err(|err| {
+        HostdError::Upstream(format!("registry resync /entries fetch failed: {err}"))
+    })?;
+    if !resp.status().is_success() {
+        return Err(HostdError::Upstream(format!(
+            "registry resync /entries returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let body = read_bounded_http_body(resp, MAX_REGISTRY_ENTRIES_RESPONSE_BYTES).await?;
+    let mut parsed: RegistryEntriesResponse = serde_json::from_slice(&body).map_err(|err| {
+        HostdError::Protocol(format!("invalid registry /entries JSON response: {err}"))
+    })?;
+    parsed.entries.sort_by_key(|e| e.seq);
+
+    let mut batch: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
+        Vec::with_capacity(parsed.entries.len());
+    for item in parsed.entries {
+        let raw_entry = hex::decode(&item.entry_cbor_hex).map_err(|err| {
+            HostdError::Protocol(format!("invalid entry_cbor_hex at seq {}: {err}", item.seq))
+        })?;
+        let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
+        if entry.body.seq == 1 {
+            acl.verify_genesis_entry_matches_pin(&entry)?;
+        }
+        let blob = if let Some(ref bhex) = item.checkpoint_blob_cbor_hex {
+            let raw_blob = hex::decode(bhex).map_err(|err| {
+                HostdError::Protocol(format!(
+                    "invalid checkpoint_blob_cbor_hex at seq {}: {err}",
+                    item.seq
+                ))
+            })?;
+            Some(CheckpointBlob::from_canonical_cbor(&raw_blob)?)
+        } else if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
+            Some(
+                fetch_checkpoint_blob_from_registry(
+                    acl,
+                    config,
+                    http_client,
+                    group_hex,
+                    authority,
+                    &cp_op.checkpoint_blob_hash,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        batch.push((entry, blob));
+    }
+
+    if batch.is_empty() {
+        return Ok(0);
+    }
+
+    let (outcomes, ack) = acl.ingest_log_batch(batch).await?;
+    if !outcomes.is_empty()
+        && let Some(ref ack) = ack
+    {
+        send_revocation_ack_to_registry(acl, config, http_client, group_hex, authority, ack).await;
+    }
+    Ok(outcomes.len())
+}
+
+async fn trigger_catchup_resync(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    reason: &str,
+) {
+    let head_seq = acl.head_seq().await;
+    warn!(
+        head_seq,
+        reason,
+        "triggering catch-up refetch via GET /v2/pens/.../entries?since_seq"
+    );
+    match refetch_entries_from_registry(acl, config, http_client, group_hex, authority, head_seq)
+        .await
+    {
+        Ok(applied) if applied > 0 => {
+            debug!(applied, "registry resync catch-up applied missed entries");
+        }
+        Ok(_) if head_seq > 0 => {
+            // Possible RotateOwner rollback to seq <= old head_seq; retry full since_seq=0 fetch.
+            if let Err(err) =
+                refetch_entries_from_registry(acl, config, http_client, group_hex, authority, 0)
+                    .await
+            {
+                warn!(%err, "full since_seq=0 resync fallback failed");
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(%err, head_seq, "catch-up resync failed; attempting since_seq=0 fallback");
+            if head_seq > 0
+                && let Err(fallback_err) = refetch_entries_from_registry(
+                    acl,
+                    config,
+                    http_client,
+                    group_hex,
+                    authority,
+                    0,
+                )
+                .await
+            {
+                warn!(%fallback_err, "full since_seq=0 resync fallback failed");
+            }
+        }
+    }
+}
+
 /// Persistent `hogman-registry` SSE watch loop (local-first: zero cloud kill-switch).
 ///
 /// Connects to `{registry_url}/v2/pens/{group_id_hex}/watch?since_seq={head_seq}` with
-/// Ed25519 request-proof headers signed by `host_sk`, consumes SSE `data: <WatchEvent JSON>`
-/// frames, applies them through [`AclController`], and sends signed [`RevocationAck`] CBOR
-/// receipts back via `PUT {registry_url}/v2/pens/{group_id_hex}/revocation-ack`.
+/// 7-line Ed25519 request-proof headers signed by `host_sk` and matching `Host` header,
+/// consumes SSE `event:` / `data:` frames (failing closed if any frame exceeds 4 MiB),
+/// automatically catches up via `GET /v2/pens/{group_id_hex}/entries?since_seq={head_seq}`
+/// on `event: resync` or any seq/`prev_hash` gap, applies entries through [`AclController`],
+/// and sends signed [`RevocationAck`] CBOR receipts back via
+/// `PUT {registry_url}/v2/pens/{group_id_hex}/revocation-ack`.
 ///
 /// If the registry is unreachable, logs a warning and retries with bounded exponential
 /// backoff while `hostd` continues serving local peers uninterrupted.
@@ -1415,6 +1921,18 @@ pub fn spawn_registry_watch_loop(
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if let Err(err) = config.validate(false) {
+            warn!(%err, "refusing to start registry watch loop with invalid registry_url");
+            return;
+        }
+        let authority = match normalized_url_authority(&config.registry_url) {
+            Ok(a) => a,
+            Err(err) => {
+                warn!(%err, "refusing to start registry watch loop: missing URL authority");
+                return;
+            }
+        };
+
         let group_hex = hex::encode(acl.group_id().as_bytes());
         let min_backoff = Duration::from_millis(config.initial_backoff_ms.max(100));
         let max_backoff = Duration::from_millis(config.max_backoff_ms.max(1_000));
@@ -1426,9 +1944,9 @@ pub fn spawn_registry_watch_loop(
             }
 
             let since_seq = acl.head_seq().await;
-            let watch_path = format!("/v2/pens/{group_hex}/watch");
+            let watch_path_and_query = format!("/v2/pens/{group_hex}/watch?since_seq={since_seq}");
             let watch_url = format!(
-                "{}{watch_path}?since_seq={since_seq}",
+                "{}{watch_path_and_query}",
                 config.registry_url.as_str().trim_end_matches('/')
             );
 
@@ -1439,8 +1957,9 @@ pub fn spawn_registry_watch_loop(
                     .get(&watch_url)
                     .header(http::header::ACCEPT, "text/event-stream"),
                 acl.host_sk.as_ref(),
+                &authority,
                 "GET",
-                &watch_path,
+                &watch_path_and_query,
                 &[],
             );
             let resp_fut = req.send();
@@ -1453,7 +1972,7 @@ pub fn spawn_registry_watch_loop(
             match resp {
                 Ok(mut r) if r.status().is_success() => {
                     backoff = min_backoff;
-                    let mut line_buf: Vec<u8> = Vec::new();
+                    let mut parser = SseStreamParser::new(MAX_LOG_PUSH_FRAME_BYTES);
 
                     loop {
                         let next_chunk = tokio::select! {
@@ -1462,36 +1981,46 @@ pub fn spawn_registry_watch_loop(
                             c = r.chunk() => c,
                         };
                         match next_chunk {
-                            Ok(Some(bytes)) => {
-                                for &b in &bytes {
-                                    if b == b'\n' {
-                                        if !line_buf.is_empty() {
-                                            process_watch_line(
+                            Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
+                                Ok(messages) => {
+                                    for msg in messages {
+                                        handle_sse_message(
+                                            &acl,
+                                            &config,
+                                            &http_client,
+                                            &group_hex,
+                                            &authority,
+                                            msg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        %err,
+                                        "registry watch SSE frame failed validation (e.g. > 4 MiB); closing stream fail-closed and reconnecting"
+                                    );
+                                    break;
+                                }
+                            },
+                            Ok(None) => {
+                                match parser.finish() {
+                                    Ok(messages) => {
+                                        for msg in messages {
+                                            handle_sse_message(
                                                 &acl,
                                                 &config,
                                                 &http_client,
                                                 &group_hex,
-                                                &line_buf,
+                                                &authority,
+                                                msg,
                                             )
                                             .await;
-                                            line_buf.clear();
                                         }
-                                    } else if line_buf.len() < MAX_LOG_PUSH_FRAME_BYTES {
-                                        line_buf.push(b);
                                     }
-                                }
-                            }
-                            Ok(None) => {
-                                if !line_buf.is_empty() {
-                                    process_watch_line(
-                                        &acl,
-                                        &config,
-                                        &http_client,
-                                        &group_hex,
-                                        &line_buf,
-                                    )
-                                    .await;
-                                    line_buf.clear();
+                                    Err(err) => {
+                                        warn!(%err, "registry watch trailing SSE frame failed validation");
+                                    }
                                 }
                                 break;
                             }
@@ -1526,29 +2055,28 @@ pub fn spawn_registry_watch_loop(
     })
 }
 
-async fn process_watch_line(
+async fn handle_sse_message(
     acl: &AclController,
     config: &RegistryWatchConfig,
     http_client: &reqwest::Client,
     group_hex: &str,
-    line: &[u8],
+    authority: &str,
+    msg: SseMessage,
 ) {
-    let trimmed = match std::str::from_utf8(line) {
-        Ok(s) => s.trim(),
-        Err(_) => return,
-    };
-    if trimmed.is_empty()
-        || trimmed.starts_with(':')
-        || trimmed.starts_with("event:")
-        || trimmed.starts_with("id:")
-        || trimmed.starts_with("retry:")
-    {
+    if msg.event.as_deref() == Some("resync") {
+        trigger_catchup_resync(
+            acl,
+            config,
+            http_client,
+            group_hex,
+            authority,
+            "SSE event: resync",
+        )
+        .await;
         return;
     }
-    let json_payload = trimmed
-        .strip_prefix("data:")
-        .map(str::trim)
-        .unwrap_or(trimmed);
+
+    let json_payload = msg.data.trim();
     if json_payload.is_empty() {
         return;
     }
@@ -1559,7 +2087,7 @@ async fn process_watch_line(
             return;
         }
     };
-    let decoded = match item.decode() {
+    let (entry, blob) = match item.decode() {
         Ok(pair) => pair,
         Err(err) => {
             warn!(%err, "ignoring invalid CBOR entry from registry watch");
@@ -1567,29 +2095,148 @@ async fn process_watch_line(
         }
     };
 
-    match acl.ingest_log_batch(vec![decoded]).await {
-        Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
-            if let Ok(ack_cbor) = ack.to_canonical_cbor() {
-                let ack_path = format!("/v2/pens/{group_hex}/revocation-ack");
-                let ack_url = format!(
-                    "{}{ack_path}",
-                    config.registry_url.as_str().trim_end_matches('/')
-                );
-                let req = attach_registry_auth_headers(
-                    http_client
-                        .put(&ack_url)
-                        .header(http::header::CONTENT_TYPE, "application/cbor"),
-                    acl.host_sk.as_ref(),
-                    "PUT",
-                    &ack_path,
-                    &ack_cbor,
-                );
-                let _ = req.body(ack_cbor).send().await;
+    if entry.body.seq == 1
+        && let Err(err) = acl.verify_genesis_entry_matches_pin(&entry)
+    {
+        warn!(%err, "rejecting forged Genesis entry from registry watch");
+        return;
+    }
+
+    let (head_seq, head_hash) = acl.head_seq_and_hash().await;
+    let expected_next_seq = head_seq.saturating_add(1);
+    let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
+
+    let has_seq_gap = entry.body.seq > expected_next_seq;
+    let has_prev_hash_mismatch =
+        entry.body.seq > head_seq && !is_rotate_owner && entry.body.prev_hash != head_hash;
+
+    if has_seq_gap || has_prev_hash_mismatch {
+        let reason = if has_seq_gap {
+            "SSE entry seq gap detected"
+        } else {
+            "SSE entry prev_hash mismatch detected"
+        };
+        trigger_catchup_resync(acl, config, http_client, group_hex, authority, reason).await;
+
+        // If the refetch did not already advance past this entry, apply it now if contiguous.
+        let post_head = acl.head_seq().await;
+        if entry.body.seq > post_head || is_rotate_owner {
+            match acl.ingest_log_batch(vec![(entry, blob)]).await {
+                Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
+                    send_revocation_ack_to_registry(
+                        acl,
+                        config,
+                        http_client,
+                        group_hex,
+                        authority,
+                        &ack,
+                    )
+                    .await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(%err, "failed applying SSE entry after catch-up resync");
+                }
             }
         }
+        return;
+    }
+
+    match acl.ingest_log_batch(vec![(entry, blob)]).await {
+        Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
+            send_revocation_ack_to_registry(acl, config, http_client, group_hex, authority, &ack)
+                .await;
+        }
         Ok(_) => {}
+        Err(HostdError::Dag(DagError::InvalidLog(msg))) => {
+            warn!(%msg, "SSE entry failed log linkage; triggering catch-up resync");
+            trigger_catchup_resync(
+                acl,
+                config,
+                http_client,
+                group_hex,
+                authority,
+                "SSE entry InvalidLog linkage failure",
+            )
+            .await;
+        }
         Err(err) => {
             warn!(%err, "failed to apply Layer-0 entry from registry watch");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_rejects_oversized_frame_fail_closed_without_dropping_bytes() {
+        let mut parser = SseStreamParser::new(64);
+        let oversized = format!("data: {}\n\n", "a".repeat(80));
+        let err = parser
+            .push_bytes(oversized.as_bytes())
+            .expect_err("line exceeding max_frame_bytes MUST fail closed");
+        assert!(
+            err.to_string().contains("exceeded maximum"),
+            "unexpected error: {err}"
+        );
+
+        // Also test multi-line event whose combined data exceeds max_frame_bytes.
+        let mut multi_parser = SseStreamParser::new(32);
+        let part1 = format!("data: {}\n", "b".repeat(20));
+        let part2 = format!("data: {}\n\n", "c".repeat(20));
+        assert!(multi_parser.push_bytes(part1.as_bytes()).unwrap().is_empty());
+        assert!(
+            multi_parser.push_bytes(part2.as_bytes()).is_err(),
+            "multi-line event exceeding max_frame_bytes MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn sse_parser_parses_event_resync_and_log_entry_frames() {
+        let mut parser = SseStreamParser::default();
+        let raw = b"event: resync\ndata: {\"reason\":\"lagged\"}\n\nevent: log_entry\ndata: {\"entry_cbor_hex\":\"aa\"}\n\n";
+        let msgs = parser.push_bytes(raw).expect("valid SSE frames");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].event.as_deref(), Some("resync"));
+        assert_eq!(msgs[0].data, "{\"reason\":\"lagged\"}");
+        assert_eq!(msgs[1].event.as_deref(), Some("log_entry"));
+        assert_eq!(msgs[1].data, "{\"entry_cbor_hex\":\"aa\"}");
+
+        // Also test event: resync with empty data line.
+        let msgs2 = parser.push_bytes(b"event: resync\n\n").expect("resync without data");
+        assert_eq!(msgs2.len(), 1);
+        assert_eq!(msgs2[0].event.as_deref(), Some("resync"));
+        assert!(msgs2[0].data.is_empty());
+    }
+
+    #[test]
+    fn canonical_auth_message_matches_exact_7_line_contract() {
+        let authority =
+            normalized_url_authority(&url::Url::parse("https://Registry.Example:443/v2").unwrap())
+                .unwrap();
+        assert_eq!(authority, "registry.example");
+
+        let authority_port =
+            normalized_url_authority(&url::Url::parse("http://127.0.0.1:8080/v2").unwrap())
+                .unwrap();
+        assert_eq!(authority_port, "127.0.0.1:8080");
+
+        let msg = canonical_request_auth_message(
+            "127.0.0.1:8080",
+            "GET",
+            "/v2/pens/abcd/entries?since_seq=5",
+            1_750_000_000,
+            "00112233",
+            b"",
+        );
+        let body_hash = hex::encode(blake3::hash(b"").as_bytes());
+        assert_eq!(
+            msg,
+            format!(
+                "hogman-registry-auth-v2\n127.0.0.1:8080\nGET\n/v2/pens/abcd/entries?since_seq=5\n1750000000\n00112233\n{body_hash}\n"
+            )
+        );
     }
 }

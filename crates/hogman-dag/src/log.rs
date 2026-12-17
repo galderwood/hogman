@@ -21,8 +21,8 @@ use crate::crypto::{
 };
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{
-    CHECKPOINT_BLOB_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
-    PROTOCOL_VERSION, REVOCATION_ACK_DOMAIN, Result, SUBPEN_ID_LEN,
+    CHECKPOINT_BLOB_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN,
+    GROUP_ID_DOMAIN, GROUP_ID_LEN, PROTOCOL_VERSION, REVOCATION_ACK_DOMAIN, Result, SUBPEN_ID_LEN,
 };
 
 /// Canonical out-of-line wrap blob storage key on `hogman-registry` (Quint fix #3).
@@ -156,13 +156,16 @@ impl CanonicalCbor for CertGrantScope {
     }
 }
 
-/// Long-lived Layer-0-revocable ACME certificate issuance grant.
+/// Long-lived Layer-0-revocable ACME certificate issuance grant with zero-CBOR `ns1`
+/// cryptographic attestation (`#4322 #3`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CertGrant {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
     pub scope: CertGrantScope,
     pub issuer_pubkey: Ed25519PublicKey,
+    pub owner_epoch: u64,
+    pub ns1_grant_sig: Ed25519Signature,
 }
 
 impl CanonicalCbor for CertGrant {
@@ -171,7 +174,9 @@ impl CanonicalCbor for CertGrant {
         map.insert(0, cbor_bytes(self.grant_id.as_bytes().as_slice()))
             .insert(1, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
             .insert(2, self.scope.to_cbor_value()?)
-            .insert(3, cbor_bytes(self.issuer_pubkey.as_bytes().as_slice()));
+            .insert(3, cbor_bytes(self.issuer_pubkey.as_bytes().as_slice()))
+            .insert(4, cbor_u64(self.owner_epoch))
+            .insert(5, cbor_bytes(self.ns1_grant_sig.as_bytes().as_slice()));
         Ok(map.build())
     }
 
@@ -183,12 +188,45 @@ impl CanonicalCbor for CertGrant {
         let scope = CertGrantScope::from_cbor_value(r.take_required(2)?)?;
         let issuer_pubkey =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
+        let owner_epoch = expect_u64(r.take_required(4)?)?;
+        let ns1_grant_sig =
+            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(5)?)?);
         r.finish()?;
         Ok(Self {
             grant_id,
             host_pubkey,
             scope,
             issuer_pubkey,
+            owner_epoch,
+            ns1_grant_sig,
+        })
+    }
+}
+
+/// Persisted Owner -> `SubPenAdmin` zero-CBOR `ns1` delegation attestation record (`#4322 #3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubPenAdminDelegation {
+    pub owner_epoch: u64,
+    pub ns1_delegation_sig: Ed25519Signature,
+}
+
+impl CanonicalCbor for SubPenAdminDelegation {
+    fn to_cbor_value(&self) -> Result<Value> {
+        let mut map = CborMapBuilder::new();
+        map.insert(0, cbor_u64(self.owner_epoch))
+            .insert(1, cbor_bytes(self.ns1_delegation_sig.as_bytes().as_slice()));
+        Ok(map.build())
+    }
+
+    fn from_cbor_value(value: &Value) -> Result<Self> {
+        let mut r = CborMapReader::new(value)?;
+        let owner_epoch = expect_u64(r.take_required(0)?)?;
+        let ns1_delegation_sig =
+            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
+        r.finish()?;
+        Ok(Self {
+            owner_epoch,
+            ns1_delegation_sig,
         })
     }
 }
@@ -251,6 +289,32 @@ pub struct GenesisOp {
     pub min_wrap_alg: WrapAlg,
 }
 
+impl GenesisOp {
+    /// Derives a deterministic `GroupId` cryptographically bound to the pen's Genesis
+    /// root authority keys (`pk_owner`, `pk_recovery`):
+    ///
+    /// `group_id = BLAKE3("hogman-v2-group-id" || pk_owner || pk_recovery)`
+    ///
+    /// Using a deterministic Genesis-bound `GroupId` alongside pinned `(genesis_hash, pk_owner)`
+    /// eliminates fake-pen swap attacks where a malicious registry substitutes a forged
+    /// Genesis under an unpinned random `GroupId` (`#4322 #1`).
+    pub fn deterministic_group_id(
+        pk_owner: &Ed25519PublicKey,
+        pk_recovery: &Ed25519PublicKey,
+    ) -> GroupId {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(GROUP_ID_DOMAIN);
+        hasher.update(pk_owner.as_bytes());
+        hasher.update(pk_recovery.as_bytes());
+        GroupId(*hasher.finalize().as_bytes())
+    }
+
+    /// Computes [`Self::deterministic_group_id`] for this `GenesisOp`'s `pk_owner` and `pk_recovery`.
+    pub fn expected_group_id(&self) -> GroupId {
+        Self::deterministic_group_id(&self.pk_owner, &self.pk_recovery)
+    }
+}
+
 /// `AddDevice` operation payload (Owner-only; wraps current `GMK` for the new device).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddDeviceOp {
@@ -289,12 +353,13 @@ pub struct RelinkOp {
 }
 
 /// `GrantSubPenAdmin` operation payload (Owner-only; binds opaque `subpen_id` to
-/// salted `dns_scope_commit`).
+/// salted `dns_scope_commit` and carries a mandatory zero-CBOR `ns1` delegation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantSubPenAdminOp {
     pub subpen_id: SubPenId,
     pub device_pubkey: Ed25519PublicKey,
     pub dns_scope_commit: DnsScopeCommit,
+    pub ns1_delegation_sig: Ed25519Signature,
 }
 
 /// `RevokeSubPenAdmin` operation payload (Owner-only).
@@ -319,12 +384,14 @@ pub struct SubPenRemoveMemberOp {
     pub device_pubkey: Ed25519PublicKey,
 }
 
-/// `IssueCertGrant` operation payload (RootPen = Owner-only; SubPen = Owner or SubPenAdmin).
+/// `IssueCertGrant` operation payload (RootPen = Owner-only; SubPen = Owner or SubPenAdmin;
+/// carries mandatory zero-CBOR `ns1` grant attestation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCertGrantOp {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
     pub scope: CertGrantScope,
+    pub ns1_grant_sig: Ed25519Signature,
 }
 
 /// `RevokeGrant` operation payload (Owner or authorized `SubPenAdmin`).
@@ -347,7 +414,8 @@ pub struct RaiseAlgFloorOp {
     pub new_min_wrap_alg: WrapAlg,
 }
 
-/// `RotateOwner` operation payload (signed by `pk_recovery`; spine op, never compacted).
+/// `RotateOwner` operation payload (signed by `pk_recovery`; spine op, never compacted;
+/// carries mandatory zero-CBOR `ns1` owner rotation attestation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateOwnerOp {
     pub new_owner_epoch: u64,
@@ -359,6 +427,7 @@ pub struct RotateOwnerOp {
     pub key_commit: KeyCommit,
     pub recovery_wrap: WrappedGmk,
     pub directory: EncryptedDirectory,
+    pub ns1_rotate_sig: Ed25519Signature,
 }
 
 /// `RotateRecoveryKey` operation payload (co-signed by BOTH `pk_owner` AND `pk_recovery`;
@@ -515,7 +584,8 @@ impl CanonicalCbor for LogOp {
                 map.insert(0, cbor_u64(5))
                     .insert(1, cbor_bytes(g.subpen_id.as_bytes().as_slice()))
                     .insert(2, cbor_bytes(g.device_pubkey.as_bytes().as_slice()))
-                    .insert(3, cbor_bytes(g.dns_scope_commit.as_bytes().as_slice()));
+                    .insert(3, cbor_bytes(g.dns_scope_commit.as_bytes().as_slice()))
+                    .insert(4, cbor_bytes(g.ns1_delegation_sig.as_bytes().as_slice()));
             }
             Self::RevokeSubPenAdmin(r) => {
                 map.insert(0, cbor_u64(6))
@@ -536,7 +606,8 @@ impl CanonicalCbor for LogOp {
                 map.insert(0, cbor_u64(9))
                     .insert(1, cbor_bytes(i.grant_id.as_bytes().as_slice()))
                     .insert(2, cbor_bytes(i.host_pubkey.as_bytes().as_slice()))
-                    .insert(3, i.scope.to_cbor_value()?);
+                    .insert(3, i.scope.to_cbor_value()?)
+                    .insert(4, cbor_bytes(i.ns1_grant_sig.as_bytes().as_slice()));
             }
             Self::RevokeGrant(r) => {
                 map.insert(0, cbor_u64(10))
@@ -566,7 +637,8 @@ impl CanonicalCbor for LogOp {
                     .insert(6, cbor_u64(r.gmk_epoch))
                     .insert(7, cbor_bytes(r.key_commit.as_bytes().as_slice()))
                     .insert(8, r.recovery_wrap.to_cbor_value()?)
-                    .insert(9, r.directory.to_cbor_value()?);
+                    .insert(9, r.directory.to_cbor_value()?)
+                    .insert(10, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()));
             }
             Self::RotateRecoveryKey(r) => {
                 map.insert(0, cbor_u64(14))
@@ -678,6 +750,9 @@ impl CanonicalCbor for LogOp {
                     r.take_required(2)?,
                 )?),
                 dns_scope_commit: DnsScopeCommit(expect_fixed_bytes::<32>(r.take_required(3)?)?),
+                ns1_delegation_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
+                    r.take_required(4)?,
+                )?),
             }),
             6 => Self::RevokeSubPenAdmin(RevokeSubPenAdminOp {
                 subpen_id: SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?),
@@ -703,6 +778,9 @@ impl CanonicalCbor for LogOp {
                     r.take_required(2)?,
                 )?),
                 scope: CertGrantScope::from_cbor_value(r.take_required(3)?)?,
+                ns1_grant_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
+                    r.take_required(4)?,
+                )?),
             }),
             10 => Self::RevokeGrant(RevokeGrantOp {
                 grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
@@ -741,6 +819,9 @@ impl CanonicalCbor for LogOp {
                     key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(7)?)?),
                     recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(8)?)?,
                     directory: EncryptedDirectory::from_cbor_value(r.take_required(9)?)?,
+                    ns1_rotate_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
+                        r.take_required(10)?,
+                    )?),
                 };
                 Self::RotateOwner(Box::new(op))
             }
@@ -1043,8 +1124,53 @@ pub struct CheckpointBlob {
     pub subpen_members: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     pub subpen_admins: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
     pub subpen_commits: BTreeMap<SubPenId, DnsScopeCommit>,
+    #[serde(with = "serde_subpen_delegations")]
+    pub subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     pub active_grants: BTreeMap<GrantId, CertGrant>,
     pub revoked_grants: BTreeSet<GrantId>,
+}
+
+mod serde_subpen_delegations {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::SubPenAdminDelegation;
+    use crate::crypto::{Ed25519PublicKey, SubPenId};
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        subpen_id: SubPenId,
+        device_pubkey: Ed25519PublicKey,
+        delegation: SubPenAdminDelegation,
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let entries: Vec<Entry> = map
+            .iter()
+            .map(|(&(subpen_id, device_pubkey), &delegation)| Entry {
+                subpen_id,
+                device_pubkey,
+                delegation,
+            })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>, D::Error>
+    {
+        let entries: Vec<Entry> = Vec::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for e in entries {
+            out.insert((e.subpen_id, e.device_pubkey), e.delegation);
+        }
+        Ok(out)
+    }
 }
 
 impl CheckpointBlob {
@@ -1114,6 +1240,15 @@ impl CanonicalCbor for CheckpointBlob {
             .map(|gid| cbor_bytes(gid.as_bytes().as_slice()))
             .collect();
 
+        let mut sp_delegations_arr = Vec::with_capacity(self.subpen_admin_delegations.len());
+        for (&(sp_id, dev_pk), delegation) in &self.subpen_admin_delegations {
+            let mut item = CborMapBuilder::new();
+            item.insert(0, cbor_bytes(sp_id.as_bytes().as_slice()))
+                .insert(1, cbor_bytes(dev_pk.as_bytes().as_slice()))
+                .insert(2, delegation.to_cbor_value()?);
+            sp_delegations_arr.push(item.build());
+        }
+
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
             .insert(1, cbor_u64(self.seq))
@@ -1136,7 +1271,8 @@ impl CanonicalCbor for CheckpointBlob {
             .insert(18, Value::Array(sp_admins_arr))
             .insert(19, Value::Array(sp_commits_arr))
             .insert(20, Value::Array(active_grants_arr))
-            .insert(21, Value::Array(revoked_grants_arr));
+            .insert(21, Value::Array(revoked_grants_arr))
+            .insert(22, Value::Array(sp_delegations_arr));
         Ok(map.build())
     }
 
@@ -1304,6 +1440,27 @@ impl CanonicalCbor for CheckpointBlob {
             revoked_grants.insert(gid);
         }
 
+        let mut subpen_admin_delegations = BTreeMap::new();
+        let mut prev_del_key: Option<(SubPenId, Ed25519PublicKey)> = None;
+        for item in expect_array(r.take_required(22)?)? {
+            let mut ir = CborMapReader::new(item)?;
+            let sp_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
+            let dev_pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(ir.take_required(1)?)?);
+            let delegation = SubPenAdminDelegation::from_cbor_value(ir.take_required(2)?)?;
+            ir.finish()?;
+            let key = (sp_id, dev_pk);
+            if let Some(prev) = prev_del_key
+                && key <= prev
+            {
+                return Err(DagError::CanonicalCbor(
+                    "CheckpointBlob subpen_admin_delegations must be strictly sorted and unique"
+                        .to_owned(),
+                ));
+            }
+            prev_del_key = Some(key);
+            subpen_admin_delegations.insert(key, delegation);
+        }
+
         r.finish()?;
         Ok(Self {
             group_id,
@@ -1326,6 +1483,7 @@ impl CanonicalCbor for CheckpointBlob {
             subpen_members,
             subpen_admins,
             subpen_commits,
+            subpen_admin_delegations,
             active_grants,
             revoked_grants,
         })

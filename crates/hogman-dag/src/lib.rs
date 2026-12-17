@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acme_proof;
 pub mod cbor;
 pub mod crypto;
 pub mod invite;
@@ -29,6 +30,9 @@ pub const ALPN_GAME: &[u8] = b"hogman-game/2";
 
 /// Domain separator for unsigned Layer-0 authority log entry hashes.
 pub const ENTRY_HASH_DOMAIN: &[u8] = b"hogman-v2-entry-hash";
+
+/// Domain separator for deterministic `GroupId` derivation bound to Genesis root keys.
+pub const GROUP_ID_DOMAIN: &[u8] = b"hogman-v2-group-id";
 
 /// Domain separator for the X-Wing-style hybrid `X25519 + ML-KEM-768` KEM combiner.
 pub const HYBRID_KEM_DOMAIN: &[u8] = b"hogman-v2-hybrid-kem";
@@ -142,6 +146,9 @@ pub enum DagError {
     #[error("equivocation detected at seq {seq} in owner_epoch {owner_epoch}")]
     Equivocation { owner_epoch: u64, seq: u64 },
 
+    #[error("sequence conflict at seq {seq} in owner_epoch {owner_epoch} (not owner equivocation)")]
+    SequenceConflict { owner_epoch: u64, seq: u64 },
+
     #[error("unauthorized authority operation: {0}")]
     Unauthorized(String),
 
@@ -164,6 +171,14 @@ pub enum DagError {
 pub type Result<T> = std::result::Result<T, DagError>;
 
 // Ergonomic top-level re-exports for downstream crates (`hogman-registry`, `hogman-hostd`, `hogman-cli`, `hogman-mobile`).
+pub use crate::acme_proof::{
+    ACME_GRANT_ATTESTATION_DOMAIN, ACME_OWNER_ROTATE_ATTESTATION_DOMAIN,
+    ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN, AcmeGrantProofBundle, acme_owner_rotate_payload,
+    acme_root_grant_payload, acme_subpen_delegation_payload, acme_subpen_grant_payload,
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant, verify_acme_owner_rotate, verify_acme_root_grant,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant,
+};
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
     DeviceKeyPop, DirectorySnapshot, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey,
@@ -183,8 +198,8 @@ pub use crate::log::{
     AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, EmitCheckpointOp,
     GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp,
     RevocationAck, RevocationAckBody, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp,
-    RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp, SubPenRemoveMemberOp,
-    UnsignedLogEntry, WrapBlobKey,
+    RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp, SubPenAdminDelegation,
+    SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
 };
 pub use crate::names::{
     DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
@@ -197,5 +212,5 @@ pub use crate::recovery::{
 };
 pub use crate::state::{
     AcmeGrantCheck, ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome,
-    StateSnapshot, StrictV2Verifier, SupersededRecord,
+    MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, StrictV2Verifier, SupersededRecord,
 };

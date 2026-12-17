@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
+use hogman_acme::ari::{fetch_directory_info, fetch_renewal_info};
 use hogman_acme::ns1::{
     CheckTxtRequest, EabRequest, EabResponse, IssuedCertRequest, TxtRecordRequest,
 };
 use hogman_acme::{
-    AcmeConfig, AcmeError, AcmeProvider, CertManager, Ed25519HostSigner, HostKeySigner, HostPoP,
-    LockMode, Ns1Action, Ns1ClientConfig, Ns1HttpClient, RenewalDecision, compute_chain_pem_digest,
-    verify_host_pop,
+    AcmeConfig, AcmeError, AcmeProvider, CertManager, Dns01Client, Ed25519HostSigner,
+    HostKeySigner, HostPoP, LockMode, MAX_JSON_RESPONSE_BYTES, Ns1Action, Ns1ClientConfig,
+    Ns1HttpClient, RenewalDecision, compute_chain_pem_digest, verify_host_pop,
 };
 use instant_acme::RetryPolicy;
 use rcgen::{
@@ -1503,4 +1504,487 @@ async fn e2e_ns1_check_txt_and_record_issued_routes() {
     let st = ns1.state.lock().unwrap();
     assert_eq!(st.check_count, 2);
     assert_eq!(st.issued_count, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Security Hardening Regression Tests (Redirects, Bounded Reads, ARI Clamp, HTTP Opt-in)
+// ---------------------------------------------------------------------------
+
+async fn spawn_chunked_https_server(
+    tls_cfg: Arc<ServerConfig>,
+    status_line: &'static str,
+    content_type: &'static str,
+    chunk_size: usize,
+    total_chunks: usize,
+    chunks_sent: Arc<AtomicUsize>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let chunks_sent = Arc::clone(&chunks_sent);
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                if read_http_request(&mut stream).await.is_none() {
+                    return;
+                }
+                let headers = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(headers.as_bytes()).await.is_err() {
+                    return;
+                }
+                let payload = vec![b'A'; chunk_size];
+                let chunk_header = format!("{chunk_size:x}\r\n");
+                for _ in 0..total_chunks {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                        || stream.write_all(&payload).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                        || stream.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    chunks_sent.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (addr, handle)
+}
+
+fn build_test_ca_reqwest_client(pki: &TestPki) -> reqwest::Client {
+    let certs = reqwest::Certificate::from_pem_bundle(pki.ca_pem.as_bytes()).unwrap();
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_certs_only(certs)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn e2e_ns1_307_redirect_fails_closed_without_replaying_pop() {
+    let pki = Arc::new(TestPki::new("ns1_redirect"));
+    let now = Arc::new(AtomicI64::new(1_750_000_000));
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+
+    // Redirect sink server: MUST receive zero requests (no replayed HostPoP!).
+    let sink_hits = Arc::new(AtomicUsize::new(0));
+    let sink_hits_clone = Arc::clone(&sink_hits);
+    let (sink_addr, _sink_task) =
+        spawn_https_server(Arc::clone(&pki.server_tls_config), move |_req| {
+            sink_hits_clone.fetch_add(1, Ordering::SeqCst);
+            HttpResp::json(200, "OK", &json!({"ok": true}))
+        })
+        .await;
+
+    // Malicious/misconfigured ns1 returning 307 Temporary Redirect to sink.
+    let (redir_addr, _redir_task) =
+        spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+            HttpResp::json(307, "Temporary Redirect", &json!({"redirect": true}))
+                .with_header("Location", format!("https://{sink_addr}{}", req.path))
+        })
+        .await;
+
+    let clock = Arc::clone(&now);
+    let client = Ns1HttpClient::new(Ns1ClientConfig {
+        base_url: format!("https://{redir_addr}"),
+        pen_apex: TEST_APEX.to_owned(),
+        group_id: TEST_GROUP_ID.to_owned(),
+        signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
+        grant_id: TEST_GRANT_ID.to_owned(),
+        scope_salt: Some(TEST_SCOPE_SALT.to_owned()),
+        host_signer: signer,
+        custom_root_pem: Some(pki.ca_pem.as_bytes().to_vec()),
+        request_timeout: Duration::from_secs(5),
+        clock: Some(Arc::new(move || clock.load(Ordering::SeqCst))),
+    })
+    .unwrap();
+
+    let challenge = "_acme-challenge.app--pen.hogmanpens.example";
+    let txt_val = "RedirectTestToken0123456789abcdefghijklmno";
+
+    for res in [
+        client.present_txt(challenge, txt_val).await,
+        client.delete_txt(challenge, txt_val).await,
+        client.check_txt(challenge).await,
+        client
+            .record_issued(
+                "app--pen.hogmanpens.example",
+                "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            )
+            .await,
+        client.request_gts_eab_for(Some(challenge)).await.map(|_| ()),
+    ] {
+        let err = res.expect_err("307 redirect from ns1 must fail closed");
+        match err {
+            AcmeError::DnsChallenge(msg) => {
+                assert!(
+                    msg.contains("HTTP 307"),
+                    "expected HTTP 307 failure, got: {msg}"
+                );
+            }
+            other => panic!("expected AcmeError::DnsChallenge for 307 redirect, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        sink_hits.load(Ordering::SeqCst),
+        0,
+        "Ns1HttpClient must NEVER follow HTTP 307 redirects or replay signed HostPoP to another host"
+    );
+}
+
+#[tokio::test]
+async fn e2e_acme_directory_and_ari_redirects_fail_closed_without_following() {
+    let pki = Arc::new(TestPki::new("ca_redirect"));
+    let now = Arc::new(AtomicI64::new(1_750_000_000));
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+
+    let sink_hits = Arc::new(AtomicUsize::new(0));
+    let sink_hits_clone = Arc::clone(&sink_hits);
+    let (sink_addr, _sink_task) =
+        spawn_https_server(Arc::clone(&pki.server_tls_config), move |_req| {
+            sink_hits_clone.fetch_add(1, Ordering::SeqCst);
+            HttpResp::json(200, "OK", &json!({"ok": true}))
+        })
+        .await;
+
+    let (redir_addr, _redir_task) =
+        spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+            let (status, reason) = if req.path.starts_with("/ari/") {
+                (302, "Found")
+            } else {
+                (307, "Temporary Redirect")
+            };
+            HttpResp::json(status, reason, &json!({"redirect": true}))
+                .with_header("Location", format!("https://{sink_addr}{}", req.path))
+        })
+        .await;
+
+    let ns1 = MockNs1Server::start(
+        &pki,
+        signer.public_key_bytes(),
+        TEST_GRANT_ID,
+        Some(TEST_SCOPE_SALT),
+        Arc::clone(&now),
+    )
+    .await;
+
+    let mgr = build_test_manager(
+        &pki,
+        pki.temp_dir.join("storage"),
+        &format!("https://{redir_addr}/directory"),
+        None,
+        &ns1.base_url,
+        signer,
+        now,
+        LockMode::Auto,
+    );
+
+    let err = mgr
+        .ensure_certificate("redir--pen.hogmanpens.example")
+        .await
+        .expect_err("307 redirect on CA directory must fail closed");
+    match err {
+        AcmeError::Protocol(msg) => {
+            assert!(msg.contains("HTTP 307"), "expected HTTP 307, got {msg}");
+        }
+        other => panic!("expected AcmeError::Protocol on CA directory redirect, got {other:?}"),
+    }
+
+    let http = build_test_ca_reqwest_client(&pki);
+    let ari_err = fetch_renewal_info(
+        &http,
+        &format!("https://{redir_addr}/ari"),
+        "wP_u.AMr-",
+        1_750_000_000,
+    )
+    .await
+    .expect_err("302 redirect on ARI must fail closed");
+    match ari_err {
+        AcmeError::Protocol(msg) => {
+            assert!(msg.contains("HTTP 302"), "expected HTTP 302, got {msg}");
+        }
+        other => panic!("expected AcmeError::Protocol on ARI redirect, got {other:?}"),
+    }
+
+    assert_eq!(
+        sink_hits.load(Ordering::SeqCst),
+        0,
+        "ACME directory and ARI clients must NEVER follow redirects"
+    );
+}
+
+#[tokio::test]
+async fn e2e_oversized_http_response_bodies_fail_closed_without_oom() {
+    let pki = Arc::new(TestPki::new("oversized_body"));
+    let now = Arc::new(AtomicI64::new(1_750_000_000));
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+
+    // 1. Server sending Content-Length = 256 KiB + 1 byte (and exact 256 KiB control on /exact).
+    let (cl_addr, _cl_task) =
+        spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+            match req.path.as_str() {
+                "/v1/eab" | "/directory" | "/ari/oversized" => HttpResp {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: vec![b'x'; MAX_JSON_RESPONSE_BYTES + 1],
+                },
+                "/v1/check" => HttpResp {
+                    status: 500,
+                    reason: "Internal Server Error",
+                    headers: vec![("Content-Type".into(), "text/plain".into())],
+                    body: vec![b'E'; MAX_JSON_RESPONSE_BYTES + 1024],
+                },
+                "/exact-directory" => {
+                    let prefix = br#"{"newNonce":"https://127.0.0.1/n","newAccount":"https://127.0.0.1/a","newOrder":"https://127.0.0.1/o"}"#;
+                    let mut body = Vec::with_capacity(MAX_JSON_RESPONSE_BYTES);
+                    body.extend_from_slice(prefix);
+                    body.resize(MAX_JSON_RESPONSE_BYTES, b' ');
+                    HttpResp {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![("Content-Type".into(), "application/json".into())],
+                        body,
+                    }
+                }
+                _ => HttpResp::json(404, "Not Found", &json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+    // 2. Chunked server (NO Content-Length header) attempting to stream 1 MiB (32 x 32 KiB chunks).
+    let chunks_sent = Arc::new(AtomicUsize::new(0));
+    let (chunked_addr, _chunked_task) = spawn_chunked_https_server(
+        Arc::clone(&pki.server_tls_config),
+        "200 OK",
+        "application/json",
+        32 * 1024,
+        32,
+        Arc::clone(&chunks_sent),
+    )
+    .await;
+
+    let clock_cl = Arc::clone(&now);
+    let ns1_cl = Ns1HttpClient::new(Ns1ClientConfig {
+        base_url: format!("https://{cl_addr}"),
+        pen_apex: TEST_APEX.to_owned(),
+        group_id: TEST_GROUP_ID.to_owned(),
+        signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
+        grant_id: TEST_GRANT_ID.to_owned(),
+        scope_salt: None,
+        host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+        custom_root_pem: Some(pki.ca_pem.as_bytes().to_vec()),
+        request_timeout: Duration::from_secs(5),
+        clock: Some(Arc::new(move || clock_cl.load(Ordering::SeqCst))),
+    })
+    .unwrap();
+
+    // Content-Length > 256 KiB fails closed on ns1 POST /v1/eab.
+    let eab_err = ns1_cl
+        .request_gts_eab_for(None)
+        .await
+        .expect_err("oversized Content-Length on /v1/eab must fail closed");
+    assert!(
+        matches!(&eab_err, AcmeError::DnsChallenge(msg) if msg.contains("exceeds maximum allowed")),
+        "unexpected error for oversized /v1/eab: {eab_err:?}"
+    );
+
+    // Oversized HTTP 500 error body on /v1/check is safely bounded without OOM.
+    let check_err = ns1_cl
+        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
+        .await
+        .expect_err("HTTP 500 with oversized body must fail closed cleanly");
+    assert!(
+        matches!(&check_err, AcmeError::DnsChallenge(msg) if msg.contains("HTTP 500") && msg.contains("exceeds maximum allowed")),
+        "unexpected error for oversized 500 body: {check_err:?}"
+    );
+
+    // Streaming Transfer-Encoding: chunked (> 256 KiB, no Content-Length) fails closed on ns1 POST /v1/eab.
+    let clock_chunked = Arc::clone(&now);
+    let ns1_chunked = Ns1HttpClient::new(Ns1ClientConfig {
+        base_url: format!("https://{chunked_addr}"),
+        pen_apex: TEST_APEX.to_owned(),
+        group_id: TEST_GROUP_ID.to_owned(),
+        signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
+        grant_id: TEST_GRANT_ID.to_owned(),
+        scope_salt: None,
+        host_signer: signer,
+        custom_root_pem: Some(pki.ca_pem.as_bytes().to_vec()),
+        request_timeout: Duration::from_secs(5),
+        clock: Some(Arc::new(move || clock_chunked.load(Ordering::SeqCst))),
+    })
+    .unwrap();
+
+    let chunked_eab_err = ns1_chunked
+        .request_gts_eab_for(None)
+        .await
+        .expect_err("chunked body > 256 KiB on /v1/eab must fail closed");
+    assert!(
+        matches!(&chunked_eab_err, AcmeError::DnsChallenge(msg) if msg.contains("exceeds maximum allowed")),
+        "unexpected error for chunked /v1/eab: {chunked_eab_err:?}"
+    );
+
+    // Oversized CA directory JSON (both Content-Length and chunked) & ARI JSON fail closed.
+    let http = build_test_ca_reqwest_client(&pki);
+    let dir_cl_err = fetch_directory_info(&http, &format!("https://{cl_addr}/directory"))
+        .await
+        .expect_err("oversized CA directory Content-Length must fail closed");
+    assert!(matches!(dir_cl_err, AcmeError::Protocol(_)));
+
+    let dir_chunked_err = fetch_directory_info(&http, &format!("https://{chunked_addr}/directory"))
+        .await
+        .expect_err("oversized chunked CA directory must fail closed");
+    assert!(matches!(dir_chunked_err, AcmeError::Protocol(_)));
+
+    let ari_cl_err = fetch_renewal_info(
+        &http,
+        &format!("https://{cl_addr}/ari"),
+        "oversized",
+        1_750_000_000,
+    )
+    .await
+    .expect_err("oversized ARI Content-Length must fail closed");
+    assert!(matches!(ari_cl_err, AcmeError::Protocol(_)));
+
+    let ari_chunked_err = fetch_renewal_info(
+        &http,
+        &format!("https://{chunked_addr}/ari"),
+        "chunked",
+        1_750_000_000,
+    )
+    .await
+    .expect_err("oversized chunked ARI body must fail closed");
+    assert!(matches!(ari_chunked_err, AcmeError::Protocol(_)));
+
+    // Control: response at exact 256 KiB limit succeeds.
+    let exact_dir = fetch_directory_info(&http, &format!("https://{cl_addr}/exact-directory"))
+        .await
+        .expect("exact 256 KiB directory JSON must succeed");
+    assert_eq!(exact_dir.new_order, "https://127.0.0.1/o");
+}
+
+#[tokio::test]
+async fn e2e_ari_retry_after_header_clamped_over_https() {
+    let pki = Arc::new(TestPki::new("ari_clamp"));
+    let (addr, _task) = spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+        let retry_header = match req.path.as_str() {
+            "/ari/zero" => "0",
+            "/ari/short" => "5",
+            "/ari/normal" => "3600",
+            "/ari/huge" => "999999999",
+            _ => "3600",
+        };
+        HttpResp::json(
+            200,
+            "OK",
+            &json!({
+                "suggestedWindow": {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-02T00:00:00Z",
+                }
+            }),
+        )
+        .with_header("Retry-After", retry_header)
+    })
+    .await;
+
+    let http = build_test_ca_reqwest_client(&pki);
+    let base = format!("https://{addr}/ari");
+    let now = 1_750_000_000;
+
+    let r0 = fetch_renewal_info(&http, &base, "zero", now).await.unwrap();
+    assert_eq!(r0.retry_after, Duration::from_secs(60));
+
+    let r5 = fetch_renewal_info(&http, &base, "short", now).await.unwrap();
+    assert_eq!(r5.retry_after, Duration::from_secs(60));
+
+    let r3600 = fetch_renewal_info(&http, &base, "normal", now).await.unwrap();
+    assert_eq!(r3600.retry_after, Duration::from_secs(3600));
+
+    let rhuge = fetch_renewal_info(&http, &base, "huge", now).await.unwrap();
+    assert_eq!(rhuge.retry_after, Duration::from_secs(86_400));
+}
+
+#[tokio::test]
+async fn e2e_ns1_plaintext_http_refused_by_default_and_allowed_with_explicit_opt_in() {
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+    let now = Arc::new(AtomicI64::new(1_750_000_000));
+
+    // Plaintext loopback HTTP server (no TLS): /v1/check -> 200 OK, /v1/txt -> 307 redirect.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Some(req) = read_http_request(&mut tcp).await else {
+                    return;
+                };
+                let resp = if req.path == "/v1/check" {
+                    HttpResp::json(200, "OK", &json!({"ok": true}))
+                } else {
+                    HttpResp::json(307, "Temporary Redirect", &json!({}))
+                        .with_header("Location", format!("http://{http_addr}/v1/check"))
+                };
+                let _ = write_http_response(&mut tcp, &resp).await;
+            });
+        }
+    });
+
+    let mk_cfg = || {
+        let clock = Arc::clone(&now);
+        Ns1ClientConfig {
+            base_url: format!("http://{http_addr}"),
+            pen_apex: TEST_APEX.to_owned(),
+            group_id: TEST_GROUP_ID.to_owned(),
+            signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
+            grant_id: TEST_GRANT_ID.to_owned(),
+            scope_salt: None,
+            host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+            custom_root_pem: None,
+            request_timeout: Duration::from_secs(5),
+            clock: Some(Arc::new(move || clock.load(Ordering::SeqCst))),
+        }
+    };
+
+    // Default Ns1HttpClient::new refuses plaintext http://.
+    assert!(matches!(
+        Ns1HttpClient::new(mk_cfg()),
+        Err(AcmeError::DnsChallenge(_))
+    ));
+
+    // Explicit opt-in succeeds against loopback plaintext HTTP...
+    let client = Ns1HttpClient::new_with_insecure_http(mk_cfg(), true).unwrap();
+    client
+        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
+        .await
+        .unwrap();
+
+    // ...and still disables HTTP redirects!
+    let redir_err = client
+        .present_txt(
+            "_acme-challenge.app--pen.hogmanpens.example",
+            "PlaintextRedirectToken0123456789abcdefghijk",
+        )
+        .await
+        .expect_err("307 redirect must fail closed even with allow_insecure_http=true");
+    assert!(matches!(redir_err, AcmeError::DnsChallenge(msg) if msg.contains("HTTP 307")));
 }

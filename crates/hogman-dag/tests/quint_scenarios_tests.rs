@@ -5,6 +5,10 @@
 
 use std::collections::BTreeSet;
 
+use hogman_dag::acme_proof::{
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant,
+};
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
@@ -354,6 +358,14 @@ fn quint_01_happy_path_and_recovery_rotation() {
             subpen_id: sub1,
             device_pubkey: d2.pk,
             dns_scope_commit: commit1,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &sub1,
+                &d2.pk,
+                &commit1,
+            ),
         }),
     );
     fx.state.apply_entry(e4, None).unwrap();
@@ -371,6 +383,14 @@ fn quint_01_happy_path_and_recovery_rotation() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &d2.sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g1,
+                &h1.pk,
+                &commit1,
+            ),
         }),
     );
     fx.state.apply_entry(e5, None).unwrap();
@@ -611,6 +631,12 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
             key_commit: kc4,
             recovery_wrap: rec_wrap4,
             directory: dir4,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &recovered.sk_recovery,
+                &fx.group_id,
+                new_owner_epoch,
+                &own2_pk,
+            ),
         })),
     }
     .sign(&recovered.sk_recovery)
@@ -744,6 +770,12 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
             key_commit: kc2,
             recovery_wrap: rec_wrap2,
             directory: dir2,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -900,6 +932,12 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             key_commit: kc3,
             recovery_wrap: rec2_wrap3.clone(),
             directory: dir3.clone(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec2.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -932,6 +970,12 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             key_commit: kc3,
             recovery_wrap: rec2_wrap3,
             directory: dir3,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec2.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -975,6 +1019,14 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sp,
                 device_pubkey: dev,
                 dns_scope_commit: commit,
+                ns1_delegation_sig: sign_acme_subpen_delegation(
+                    &fx.owner_sk,
+                    &fx.group_id,
+                    fx.state.owner_epoch(),
+                    &sp,
+                    &dev,
+                    &commit,
+                ),
             }),
         );
         fx.state.apply_entry(e, None).unwrap();
@@ -1044,6 +1096,13 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
             grant_id: g1,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: sign_acme_root_grant(
+                &d2.sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g1,
+                &h1.pk,
+            ),
         }),
     );
     assert!(fx.state.apply_entry(bad_root, None).is_err());
@@ -1060,6 +1119,14 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub2,
                 dns_scope_commit: commit2,
             },
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &d2.sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g1,
+                &h1.pk,
+                &commit2,
+            ),
         }),
     );
     assert!(fx.state.apply_entry(bad_sub2, None).is_err());
@@ -1076,6 +1143,14 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub1,
                 dns_scope_commit: commit2,
             },
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &d2.sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g1,
+                &h1.pk,
+                &commit2,
+            ),
         }),
     );
     assert!(fx.state.apply_entry(bad_commit, None).is_err());
@@ -1092,6 +1167,14 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &d2.sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g1,
+                &h1.pk,
+                &commit1,
+            ),
         }),
     );
     fx.state.apply_entry(good_grant, None).unwrap();
@@ -1327,6 +1410,12 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
             key_commit: kc3,
             recovery_wrap: rec_wrap3.clone(),
             directory: dir3,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1383,6 +1472,12 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
             key_commit: kc3,
             recovery_wrap: rec_wrap3,
             directory: dir_at_6,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1525,6 +1620,12 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             key_commit: kc3,
             recovery_wrap: rec2_wrap3.clone(),
             directory: dir3,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec2.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1567,6 +1668,12 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             key_commit: kc3,
             recovery_wrap: rec2_wrap3,
             directory: dir5,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec2.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1602,6 +1709,13 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &root_g,
+                &h1.pk,
+            ),
         }),
     );
     fx.state.apply_entry(e4, None).unwrap();
@@ -1729,6 +1843,14 @@ fn quint_09_neg_strict_v2_alg_floor_duplicate_ek_and_commit_immutability() {
             subpen_id: sub1,
             device_pubkey: d2.pk,
             dns_scope_commit: c1,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &sub1,
+                &d2.pk,
+                &c1,
+            ),
         }),
     );
     fx.state.apply_entry(g_first, None).unwrap();
@@ -1741,6 +1863,14 @@ fn quint_09_neg_strict_v2_alg_floor_duplicate_ek_and_commit_immutability() {
             subpen_id: sub1,
             device_pubkey: fx.d1.pk,
             dns_scope_commit: c2,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &sub1,
+                &fx.d1.pk,
+                &c2,
+            ),
         }),
     );
     assert!(fx.state.apply_entry(g_overwrite, None).is_err());
@@ -1841,6 +1971,12 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             key_commit: kc_bad,
             recovery_wrap: rec_wrap_bad.clone(),
             directory: dir_bad.clone(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1872,6 +2008,12 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             key_commit: kc_bad,
             recovery_wrap: rec_wrap_bad.clone(),
             directory: dir_bad.clone(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.owner_sk,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.owner_sk)
@@ -1903,6 +2045,12 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             key_commit: kc_bad,
             recovery_wrap: rec_wrap_bad,
             directory: dir_bad,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1964,6 +2112,13 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &root_g,
+                &h1.pk,
+            ),
         }),
     );
     fx.state.apply_entry(e3, None).unwrap();
@@ -2022,6 +2177,12 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             key_commit: kc2,
             recovery_wrap: rec_wrap2,
             directory: dir2,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
+                2,
+                &own2_sk.public_key(),
+            ),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2037,6 +2198,13 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: sign_acme_root_grant(
+                &own2_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &root_g,
+                &h1.pk,
+            ),
         }),
     );
     assert!(fx.state.apply_entry(replay_grant, None).is_err());
@@ -2051,6 +2219,13 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: fresh_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            ns1_grant_sig: sign_acme_root_grant(
+                &own2_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &fresh_g,
+                &h1.pk,
+            ),
         }),
     );
     fx.state.apply_entry(issue_fresh, None).unwrap();

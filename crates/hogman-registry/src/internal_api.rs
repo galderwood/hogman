@@ -35,7 +35,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::api::ClockFn;
 use crate::billing::{BillingProofVerifier, SetPlanTierRequest};
@@ -50,7 +50,13 @@ use crate::{
 const MAX_INTERNAL_BODY_BYTES: usize = 64 * 1024;
 
 /// Maximum concurrent internal mTLS connections (matches Go `defaultMTLSMaxConns`).
-const MAX_INTERNAL_CONNS: usize = 64;
+pub const MAX_INTERNAL_CONNS: usize = 64;
+
+/// Default maximum duration allowed for a single internal mTLS TLS handshake (`#4322 #10`).
+pub const DEFAULT_INTERNAL_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum duration allowed to read a 64 KiB JSON request body on an internal mTLS connection.
+const INTERNAL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Distinct internal mTLS peer roles enforced at both handshake and HTTP route level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,18 +345,43 @@ impl Drop for InternalMtlsServer {
 }
 
 impl InternalMtlsServer {
-    /// Spawns the pinned TLS 1.3 mTLS internal server on `bind_addr`.
+    /// Spawns the pinned TLS 1.3 mTLS internal server on `bind_addr` with default limits
+    /// (`64` concurrent connections, `5s` TLS handshake timeout).
     pub async fn spawn(
         bind_addr: SocketAddr,
         tls_config: Arc<rustls::ServerConfig>,
         state: InternalApiState,
+    ) -> Result<Self> {
+        Self::spawn_with_limits(
+            bind_addr,
+            tls_config,
+            state,
+            MAX_INTERNAL_CONNS,
+            DEFAULT_INTERNAL_TLS_HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Spawns the pinned TLS 1.3 mTLS internal server with explicit concurrency and TLS
+    /// handshake timeout bounds (`#4322 #10`).
+    pub async fn spawn_with_limits(
+        bind_addr: SocketAddr,
+        tls_config: Arc<rustls::ServerConfig>,
+        state: InternalApiState,
+        max_conns: usize,
+        tls_handshake_timeout: Duration,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
         let acceptor = TlsAcceptor::from(tls_config);
-        let conn_sem = Arc::new(Semaphore::new(MAX_INTERNAL_CONNS));
+        let conn_sem = Arc::new(Semaphore::new(max_conns.max(1)));
+        let handshake_timeout = if tls_handshake_timeout.is_zero() {
+            DEFAULT_INTERNAL_TLS_HANDSHAKE_TIMEOUT
+        } else {
+            tls_handshake_timeout
+        };
 
         info!(%local_addr, "hogman-registry internal pinned TLS 1.3 mTLS API listening");
 
@@ -380,9 +411,7 @@ impl InternalMtlsServer {
                 let c = loop_cancel.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let tls = match tokio::time::timeout(Duration::from_secs(5), acc.accept(tcp))
-                        .await
-                    {
+                    let tls = match tokio::time::timeout(handshake_timeout, acc.accept(tcp)).await {
                         Ok(Ok(stream)) => stream,
                         Ok(Err(err)) => {
                             debug!(%peer_addr, %err, "internal mTLS handshake rejected");
@@ -481,10 +510,13 @@ pub async fn handle_internal_request(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({ "error": msg }),
                 ),
-                Err(err) => json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": err.to_string() }),
-                ),
+                Err(err) => {
+                    error!(error = %err, "internal verify-acme-grant server error");
+                    json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "error": "internal server error" }),
+                    )
+                }
             }
         }
         (&Method::POST, "/internal/v2/set-plan-tier") => {
@@ -526,9 +558,10 @@ pub async fn handle_internal_request(
             {
                 Ok(g) => g,
                 Err(err) => {
+                    warn!(error = %err, "internal set-plan-tier write lane unavailable");
                     return json_no_store(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        serde_json::json!({ "error": err.to_string() }),
+                        serde_json::json!({ "error": "service temporarily unavailable" }),
                     );
                 }
             };
@@ -548,10 +581,13 @@ pub async fn handle_internal_request(
                     StatusCode::CONFLICT,
                     serde_json::json!({ "error": msg }),
                 ),
-                Err(err) => json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": err.to_string() }),
-                ),
+                Err(err) => {
+                    error!(error = %err, "internal set-plan-tier server error");
+                    json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "error": "internal server error" }),
+                    )
+                }
             }
         }
         _ => json_no_store(
@@ -564,10 +600,21 @@ pub async fn handle_internal_request(
 async fn read_strict_json<T: DeserializeOwned>(
     req: Request<Incoming>,
 ) -> std::result::Result<T, Response<Full<Bytes>>> {
-    let bytes = match Limited::new(req.into_body(), MAX_INTERNAL_BODY_BYTES)
-        .collect()
-        .await
+    let collected = match tokio::time::timeout(
+        INTERNAL_BODY_READ_TIMEOUT,
+        Limited::new(req.into_body(), MAX_INTERNAL_BODY_BYTES).collect(),
+    )
+    .await
     {
+        Ok(res) => res,
+        Err(_) => {
+            return Err(json_no_store(
+                StatusCode::REQUEST_TIMEOUT,
+                serde_json::json!({ "error": "request body read timed out" }),
+            ));
+        }
+    };
+    let bytes = match collected {
         Ok(c) => c.to_bytes(),
         Err(_) => {
             return Err(json_no_store(

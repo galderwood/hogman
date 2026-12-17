@@ -54,6 +54,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::cookie_filter::CookieDiscardStream;
 use crate::net_bind::bind_exclusive_loopback;
+use crate::peer_uid::verify_loopback_tcp_peer_uid_async;
 
 /// Hard maximum concurrent connections for the Local Admin UI (`<= 32`).
 pub const MAX_ADMIN_CONNECTIONS: usize = 32;
@@ -119,6 +120,10 @@ pub struct OwnerMutationRequest {
     pub target: String,
     #[serde(default)]
     pub summary: String,
+    /// Optional list of previously revoked devices that will be reactivated by a
+    /// `RotateOwner(rollback_to_seq)` rollback (`#4322` Low).
+    #[serde(default)]
+    pub reactivated_devices: Vec<crate::state::ReactivatedDevice>,
 }
 
 /// Outcome of an [`OwnerConfirmGate`] confirmation check.
@@ -549,7 +554,7 @@ impl AdminUiServer {
                     biased;
                     _ = accept_cancel.cancelled() => break,
                     accepted = listener.accept() => {
-                        let (stream, _peer) = match accepted {
+                        let (stream, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 debug!(%err, "admin UI accept error");
@@ -566,8 +571,18 @@ impl AdminUiServer {
                         let conn_state = accept_state.clone();
                         let conn_cancel = accept_cancel.clone();
                         let conn_permit = Arc::new(Mutex::new(Some(permit)));
+                        let conn_local_addr = local_addr;
 
                         tokio::spawn(async move {
+                            // Verify local loopback TCP peer UID BEFORE reading any HTTP bytes (#4322 #6).
+                            if let Err(err) =
+                                verify_loopback_tcp_peer_uid_async(peer, conn_local_addr).await
+                            {
+                                debug!(%peer, %err, "admin UI rejected local TCP peer UID");
+                                drop(stream);
+                                drop(conn_permit);
+                                return;
+                            }
                             // Pre-hyper streaming O(1) RAM Cookie: discard filter.
                             let filtered = CookieDiscardStream::new(stream);
                             let io = TokioIo::new(filtered);
@@ -1163,15 +1178,24 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
                 .await
                 .applied_mutations
                 .push(record.clone());
-            json_response(
-                StatusCode::OK,
-                state,
-                &serde_json::json!({
-                    "ok": true,
-                    "approved": true,
-                    "mutation": record,
-                }),
-            )
+            let mut body = serde_json::json!({
+                "ok": true,
+                "approved": true,
+                "mutation": record,
+            });
+            if mutation.kind == OwnerMutationKind::RotateOwner
+                && !mutation.reactivated_devices.is_empty()
+            {
+                let rollback_seq = mutation.target.parse::<u64>().unwrap_or(0);
+                let warning = crate::state::format_reactivated_devices_warning(
+                    &mutation.reactivated_devices,
+                    rollback_seq,
+                );
+                body["reactivated_devices"] =
+                    serde_json::to_value(&mutation.reactivated_devices).unwrap_or_default();
+                body["warning"] = serde_json::to_value(warning).unwrap_or_default();
+            }
+            json_response(StatusCode::OK, state, &body)
         }
         OwnerConfirmDecision::Denied(reason) => json_response(
             StatusCode::FORBIDDEN,
@@ -1896,6 +1920,7 @@ mod tests {
             pen_slug: "myfarm".to_string(),
             target: "deadbeef".to_string(),
             summary: "revoke device".to_string(),
+            reactivated_devices: Vec::new(),
         })
         .unwrap();
         let mutate_req = format!(

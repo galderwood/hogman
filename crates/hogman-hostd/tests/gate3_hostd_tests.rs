@@ -52,7 +52,8 @@ use hogman_dag::{
     Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp,
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, ScopeSalt, SigAlg,
     SignedLogEntry, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, WrapAlg,
-    compute_dns_scope_commit, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    compute_dns_scope_commit, compute_key_commit, encrypt_directory, sign_acme_subpen_delegation,
+    sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{
@@ -107,11 +108,11 @@ struct TestPen {
 impl TestPen {
     fn new() -> Self {
         hogman_net::ensure_crypto_provider();
-        let group_id = GroupId::generate().unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let owner_pk = owner_sk.public_key();
-        let rec_bundle =
-            GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+        let (group_id, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
 
         let host_sk = Ed25519SecretKey::generate().unwrap();
         let host_pk = host_sk.public_key();
@@ -205,12 +206,21 @@ impl TestPen {
 
         let scope_salt = ScopeSalt([0x11; 32]);
         let commit = compute_dns_scope_commit(&pen.group_id, "ops", &scope_salt).unwrap();
+        let ns1_delegation_sig = sign_acme_subpen_delegation(
+            &pen.owner_sk,
+            &pen.group_id,
+            pen.state.owner_epoch(),
+            &pen.ops_subpen_id,
+            &pen.host_pk,
+            &commit,
+        );
         let e4 = pen.sign_owner_op(
             None,
             LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
                 subpen_id: pen.ops_subpen_id,
                 device_pubkey: pen.host_pk,
                 dns_scope_commit: commit,
+                ns1_delegation_sig,
             }),
         );
         pen.state.apply_entry(e4, None).unwrap();
@@ -837,8 +847,12 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
         group_id: pen.group_id,
         pen_apex: PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pen.state.genesis_hash()),
+        pinned_pk_owner: Some(pen.owner_sk.public_key()),
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
+        allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -1312,8 +1326,12 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         group_id: pen.group_id,
         pen_apex: PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pen.state.genesis_hash()),
+        pinned_pk_owner: Some(pen.owner_sk.public_key()),
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
+        allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -1530,6 +1548,7 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
             registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
             initial_backoff_ms: 100,
             max_backoff_ms: 500,
+            allow_insecure_http: true,
         },
         reqwest::Client::new(),
         watch_cancel.clone(),
@@ -2449,8 +2468,12 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         group_id: pen.group_id,
         pen_apex: PEN_APEX.to_owned(),
         host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pen.state.genesis_hash()),
+        pinned_pk_owner: Some(pen.owner_sk.public_key()),
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
+        allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
         authority_log_path: None,
         acme_storage_dir: None,
@@ -2910,4 +2933,623 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
 
     ws_cancel.cancel();
     stream_up_cancel.cancel();
+}
+
+#[tokio::test]
+async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
+    use hogman_dag::{EmitCheckpointOp, Ed25519SecretKey};
+    use hogman_hostd::acl::{
+        load_authority_log_from_file_with_pin, save_authority_state_to_file,
+    };
+
+    let pen = TestPen::new();
+    let real_genesis_hash = pen.state.genesis_hash();
+    let real_pk_owner = pen.owner_sk.public_key();
+
+    // Attacker forges an alternate Genesis under the EXACT SAME group_id.
+    let fake_owner = Ed25519SecretKey::generate().unwrap();
+    let fake_rec =
+        GeneratedRecoveryBundle::generate(&pen.group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+    let fake_host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+    let fake_host_ek = fake_host_kp.public_key().unwrap();
+    let fake_host_pop = sign_device_pop(&pen.host_sk, &pen.group_id, &fake_host_ek).unwrap();
+    let fake_gmk = Gmk::generate().unwrap();
+    let fake_kc = compute_key_commit(&pen.group_id, 1, 1, &fake_gmk);
+    let fake_genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fake_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: fake_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: fake_rec.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: fake_rec.ek_recovery.clone(),
+            enc_dk_recovery: fake_rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: pen.host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: fake_host_ek.clone(),
+            initial_device_pop: fake_host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(
+                &fake_gmk,
+                &fake_host_ek,
+                &pen.group_id,
+                1,
+                1,
+                &pen.host_pk,
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &fake_gmk,
+                &fake_rec.ek_recovery,
+                &pen.group_id,
+                1,
+                1,
+                &fake_rec.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: fake_kc,
+            directory: encrypt_directory(
+                &fake_gmk,
+                &pen.group_id,
+                1,
+                1,
+                1,
+                &fake_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&fake_owner)
+    .unwrap();
+    let mut fake_state = AuthorityState::from_genesis(fake_genesis.clone()).unwrap();
+
+    // 1. HostdServer::start rejects swapped Genesis when configured with real pin!
+    let host_cfg = HostdConfig {
+        group_id: pen.group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(real_genesis_hash),
+        pinned_pk_owner: Some(real_pk_owner),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+    assert!(
+        HostdServer::start(host_cfg, fake_state.clone(), ShareCertResolver::new())
+            .await
+            .is_err(),
+        "HostdServer::start MUST fail closed when AuthorityState violates pinned (genesis_hash, pk_owner)"
+    );
+
+    // 2. Persisted cold-start compacted spine with swapped Genesis fails pin check!
+    let fake_cp_blob = fake_state.build_checkpoint_blob().unwrap();
+    let fake_cp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: 2,
+        prev_hash: fake_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fake_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: fake_cp_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&fake_owner)
+    .unwrap();
+    fake_state
+        .apply_entry(fake_cp, Some(fake_cp_blob))
+        .unwrap();
+
+    let log_path = std::env::temp_dir().join(format!(
+        "hogman-hostd-fake-pin-{}.json",
+        hex::encode(&pen.group_id.as_bytes()[..6])
+    ));
+    save_authority_state_to_file(&log_path, &fake_state).unwrap();
+    assert!(
+        load_authority_log_from_file_with_pin(&log_path, Some((real_genesis_hash, real_pk_owner)))
+            .is_err(),
+        "swapped persisted spine MUST fail closed against expected Genesis pin"
+    );
+    let _ = fs::remove_file(&log_path);
+}
+
+#[tokio::test]
+async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
+    use hogman_dag::Ed25519Signature;
+    use hogman_hostd::acl::{
+        AclScope, canonical_request_auth_message, spawn_registry_watch_loop,
+    };
+    use hogman_hostd::config::RegistryWatchConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Helper: cryptographically verify the 7-line Wave-2 request-proof signature + Host header.
+    fn verify_7line_auth(req: &Request<Incoming>, expected_pk: &Ed25519PublicKey, expected_host: &str) {
+        let host_hdr = req
+            .headers()
+            .get(header::HOST)
+            .expect("Host header present")
+            .to_str()
+            .unwrap();
+        assert_eq!(host_hdr, expected_host);
+        let pk_hex = req.headers().get("x-hogman-pubkey").unwrap().to_str().unwrap();
+        assert_eq!(pk_hex, expected_pk.to_hex());
+        let ts: i64 = req
+            .headers()
+            .get("x-hogman-timestamp")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let nonce = req.headers().get("x-hogman-nonce").unwrap().to_str().unwrap();
+        let sig_hex = req.headers().get("x-hogman-signature").unwrap().to_str().unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        let msg = canonical_request_auth_message(
+            host_hdr,
+            req.method().as_str(),
+            path_and_query,
+            ts,
+            nonce,
+            &[],
+        );
+        expected_pk
+            .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
+            .expect("7-line Ed25519 request-proof signature must verify strictly");
+    }
+
+    // --- Scenario A: SSE `event: resync` causes catch-up refetch of missed RevokeDevice ---
+    {
+        let mut pen = TestPen::new();
+        let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+        let root_guard = acl
+            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .await
+            .unwrap();
+
+        // Owner commits RevokeDevice(peer_pk) while SSE lagged; registry sends `event: resync`.
+        let revoke_entry = pen.sign_root_kick(pen.peer_pk);
+        let entries_json = serde_json::json!({
+            "entries": [{
+                "seq": revoke_entry.body.seq,
+                "entry_cbor_hex": hex::encode(revoke_entry.to_canonical_cbor().unwrap()),
+            }]
+        })
+        .to_string();
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let expected_host = reg_addr.to_string();
+        let host_pk = pen.host_pk;
+        let refetch_hits = Arc::new(AtomicUsize::new(0));
+        let refetch_hits_srv = Arc::clone(&refetch_hits);
+        let reg_cancel = CancellationToken::new();
+        let reg_c = reg_cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = reg_c.cancelled() => break,
+                    r = reg_listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else {
+                    break;
+                };
+                let entries_json = entries_json.clone();
+                let expected_host = expected_host.clone();
+                let hits = Arc::clone(&refetch_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let entries_json = entries_json.clone();
+                        let expected_host = expected_host.clone();
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
+                                verify_7line_auth(&req, &host_pk, &expected_host);
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                        .body(Full::new(Bytes::from(
+                                            "event: resync\ndata: {\"reason\":\"lagged\"}\n\n",
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries") {
+                                verify_7line_auth(&req, &host_pk, &expected_host);
+                                assert!(
+                                    req.uri().query().is_some_and(|q| q.starts_with("since_seq=")),
+                                    "/entries refetch must include since_seq query"
+                                );
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(entries_json)))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let watch_cancel = CancellationToken::new();
+        let watch_handle = spawn_registry_watch_loop(
+            Arc::clone(&acl),
+            RegistryWatchConfig {
+                registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
+                initial_backoff_ms: 100,
+                max_backoff_ms: 500,
+                allow_insecure_http: true,
+            },
+            reqwest::Client::new(),
+            watch_cancel.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
+            .await
+            .expect("SSE event: resync MUST refetch missed RevokeDevice and evict kicked device");
+        assert!(refetch_hits.load(Ordering::SeqCst) >= 1);
+
+        watch_cancel.cancel();
+        reg_cancel.cancel();
+        let _ = watch_handle.await;
+    }
+
+    // --- Scenario B: Silent seq gap on SSE (skipping RevokeDevice at seq=N+1, delivering seq=N+2) ---
+    {
+        let mut pen = TestPen::new();
+        let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+        let root_guard = acl
+            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .await
+            .unwrap();
+
+        // Commit seq N+1 = RevokeDevice(peer_pk) AND seq N+2 = AddDevice(extra_dev).
+        let missed_revoke = pen.sign_root_kick(pen.peer_pk);
+        let extra_sk = Ed25519SecretKey::generate().unwrap();
+        let later_add = pen.sign_add_device(&extra_sk, false);
+        pen.state.apply_entry(later_add.clone(), None).unwrap();
+
+        // SSE stream SILENTLY SKIPS missed_revoke and delivers ONLY later_add (gap of +2)!
+        let gap_sse = format!(
+            "event: log_entry\ndata: {}\n\n",
+            serde_json::to_string(&LogPushItem::from_entry(&later_add, None).unwrap()).unwrap()
+        );
+        let catchup_entries_json = serde_json::json!({
+            "entries": [
+                {
+                    "seq": missed_revoke.body.seq,
+                    "entry_cbor_hex": hex::encode(missed_revoke.to_canonical_cbor().unwrap()),
+                },
+                {
+                    "seq": later_add.body.seq,
+                    "entry_cbor_hex": hex::encode(later_add.to_canonical_cbor().unwrap()),
+                }
+            ]
+        })
+        .to_string();
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let expected_host = reg_addr.to_string();
+        let host_pk = pen.host_pk;
+        let refetch_hits = Arc::new(AtomicUsize::new(0));
+        let refetch_hits_srv = Arc::clone(&refetch_hits);
+        let reg_cancel = CancellationToken::new();
+        let reg_c = reg_cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = reg_c.cancelled() => break,
+                    r = reg_listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else {
+                    break;
+                };
+                let gap_sse = gap_sse.clone();
+                let catchup_entries_json = catchup_entries_json.clone();
+                let expected_host = expected_host.clone();
+                let hits = Arc::clone(&refetch_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let gap_sse = gap_sse.clone();
+                        let catchup_entries_json = catchup_entries_json.clone();
+                        let expected_host = expected_host.clone();
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
+                                verify_7line_auth(&req, &host_pk, &expected_host);
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                        .body(Full::new(Bytes::from(gap_sse)))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries") {
+                                verify_7line_auth(&req, &host_pk, &expected_host);
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(catchup_entries_json)))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let watch_cancel = CancellationToken::new();
+        let watch_handle = spawn_registry_watch_loop(
+            Arc::clone(&acl),
+            RegistryWatchConfig {
+                registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
+                initial_backoff_ms: 100,
+                max_backoff_ms: 500,
+                allow_insecure_http: true,
+            },
+            reqwest::Client::new(),
+            watch_cancel.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
+            .await
+            .expect("silent SSE seq gap MUST trigger refetch and evict kicked device");
+        assert!(refetch_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(acl.head_seq().await, later_add.body.seq);
+
+        watch_cancel.cancel();
+        reg_cancel.cancel();
+        let _ = watch_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
+    let pen = TestPen::new();
+    let ca = TestCa::new();
+    let app_fqdn = format!("grafana--mypen.{PEN_APEX}");
+    let (up_addr, seen_headers, up_cancel) = spawn_echo_http_upstream(Vec::new(), None).await;
+
+    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
+    let proxy = HttpProxyServer::new(
+        acl,
+        resolver,
+        HttpProxyConfig::default(),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: app_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(up_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig { enabled: false },
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/dashboard")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &app_fqdn)
+        .header("x-webauth-user", "admin")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-user", "admin")
+        .header("forwarded", "for=127.0.0.1;proto=https")
+        .header("x-real-ip", "127.0.0.1")
+        .header("remote-user", "root")
+        .header("x-remote-user", "root")
+        .header("x-legit-header", "preserved")
+        .body(Empty::new())
+        .unwrap();
+    let resp = send_http1_over_tls(&proxy, &ca, pen.peer_pk, &app_fqdn, &app_fqdn, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let captured = seen_headers.lock().await.clone();
+    let last = captured.last().expect("upstream received request");
+    for forbidden in [
+        "x-webauth-user",
+        "x-forwarded-for",
+        "x-forwarded-user",
+        "forwarded",
+        "x-real-ip",
+        "remote-user",
+        "x-remote-user",
+    ] {
+        assert!(
+            !last.contains_key(forbidden),
+            "trusted-proxy auth header '{forbidden}' MUST be stripped before reaching upstream"
+        );
+    }
+    assert_eq!(last.get("x-legit-header").map(String::as_str), Some("preserved"));
+
+    up_cancel.cancel();
+}
+
+#[tokio::test]
+async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore() {
+    use hogman_hostd::acl::MAX_CONCURRENT_REVOCATION_PUSHES;
+
+    let mut pen = TestPen::new();
+    let host_cfg = HostdConfig {
+        group_id: pen.group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pen.state.genesis_hash()),
+        pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 32,
+        max_requests_per_share: 32,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+    let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let host_addr = hostd.local_addr();
+    let host_cancel = CancellationToken::new();
+    let host_run = Arc::clone(&hostd);
+    let host_c = host_cancel.clone();
+    let host_task = tokio::spawn(async move {
+        let _ = host_run.run(host_c).await;
+    });
+
+    // 1. Direct permit-gate check: 32 distinct unknown peers are all rejected with Forbidden
+    //    and ZERO semaphore slots are consumed!
+    assert_eq!(
+        hostd.available_revocation_push_permits(),
+        MAX_CONCURRENT_REVOCATION_PUSHES
+    );
+    for _ in 0..32 {
+        let unknown_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        assert!(hostd.try_acquire_revocation_push_permit(&unknown_pk).await.is_err());
+    }
+    assert_eq!(
+        hostd.available_revocation_push_permits(),
+        MAX_CONCURRENT_REVOCATION_PUSHES
+    );
+
+    // 2. Live QUIC check: 32 concurrent unknown peers dialing ALPN_REVOCATION_PUSH and
+    //    stalling without writing cannot exhaust the 16-slot semaphore for a legitimate owner push!
+    let mut rogue_eps = Vec::new();
+    let mut rogue_conns = Vec::new();
+    for _ in 0..32 {
+        let rogue_sk = Ed25519SecretKey::generate().unwrap();
+        let mut rogue_cfg =
+            PenEndpointConfig::new(*pen.group_id.as_bytes(), *rogue_sk.as_bytes(), Vec::new());
+        rogue_cfg.allow_relay_disabled = true;
+        rogue_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+        rogue_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        let ep = ManagedPenEndpoint::bind(rogue_cfg).await.unwrap();
+        if let Ok(conn) = ep.connect(host_addr.clone(), ALPN_REVOCATION_PUSH).await {
+            rogue_conns.push(conn);
+        }
+        rogue_eps.push(ep);
+    }
+
+    // Give hostd accept loop a brief moment to drop all 32 unknown peers.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hostd.available_revocation_push_permits(),
+        MAX_CONCURRENT_REVOCATION_PUSHES,
+        "unknown ALPN_REVOCATION_PUSH peers MUST consume zero semaphore permits"
+    );
+
+    // Legitimate Owner pushes a real RevokeDevice over ALPN_REVOCATION_PUSH and gets a verified Ack!
+    let mut owner_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.owner_sk.as_bytes(),
+        Vec::new(),
+    );
+    owner_cfg.allow_relay_disabled = true;
+    owner_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    owner_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    let owner_ep = ManagedPenEndpoint::bind(owner_cfg).await.unwrap();
+    let owner_conn = owner_ep
+        .connect(host_addr, ALPN_REVOCATION_PUSH)
+        .await
+        .expect("owner connects to ALPN_REVOCATION_PUSH");
+    let (send, recv) = owner_conn.open_bi().await.unwrap();
+    let stream = hogman_hostd::http_proxy::CancellableIrohBiStream::new(
+        send,
+        recv,
+        CancellationToken::new(),
+        0,
+    );
+    let kick_entry = pen.sign_root_kick(pen.peer_pk);
+    let (resp, ack) = send_direct_log_push(
+        stream,
+        vec![LogPushItem::from_entry(&kick_entry, None).unwrap()],
+    )
+    .await
+    .expect("legitimate owner revocation push MUST succeed despite 32 rogue peers");
+    assert_eq!(resp.applied_count, 1);
+    assert_eq!(resp.head_seq, kick_entry.body.seq);
+    assert!(ack.is_some());
+
+    drop(rogue_conns);
+    for ep in rogue_eps {
+        ep.shutdown().await;
+    }
+    owner_ep.shutdown().await;
+    host_cancel.cancel();
+    let _ = host_task.await;
 }

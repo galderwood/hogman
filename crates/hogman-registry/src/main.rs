@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
+use std::fs::File;
+use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use hogman_registry::api::{
-    DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW, DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW,
-    DEFAULT_GENESIS_RATE_WINDOW_SECS, PublicApiConfig, PublicApiState, build_public_router,
+    BoundedTcpListener, DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW,
+    DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW, DEFAULT_GENESIS_RATE_WINDOW_SECS,
+    DEFAULT_MAX_PUBLIC_CONNECTIONS, DEFAULT_MAX_SSE_GLOBAL, DEFAULT_MAX_SSE_PER_PEN,
+    PublicApiConfig, PublicApiState, PublicConnectInfo, build_public_router, normalize_authority,
 };
 use hogman_registry::billing::BillingProofVerifier;
 use hogman_registry::internal_api::{
@@ -18,7 +22,7 @@ use hogman_registry::internal_api::{
 };
 use hogman_registry::relay_sync::{
     DEFAULT_RECONCILE_INTERVAL, DEFAULT_SYNC_PUSH_TIMEOUT, Ns1TargetConfig, RelaySyncService,
-    RelayTargetConfig, build_pinned_mtls_client_config,
+    RelayTargetConfig, build_pinned_mtls_client_config, validate_target_url,
 };
 use hogman_registry::store::{RegistryStore, StoreConfig};
 use hogman_registry::{DEFAULT_FREE_MAX_DEVICES, ensure_crypto_provider, unix_now_secs};
@@ -50,9 +54,20 @@ struct Cli {
     #[arg(long, env = "HOGMAN_REGISTRY_FREE_MAX_DEVICES", default_value_t = DEFAULT_FREE_MAX_DEVICES)]
     free_max_devices: usize,
 
-    /// Optional internal relay ACL push target spec: `<public_relay_url>|<admin_base_url>|<bearer_token>` (repeatable).
+    /// Optional internal relay ACL push target spec: `<public_relay_url>|<admin_base_url>[|<bearer_token>]` (repeatable).
+    /// Prefer `--acl-bearer-token-file` over inline `|<bearer_token>` so secrets do not appear in argv.
     #[arg(long = "relay-target", env = "HOGMAN_REGISTRY_RELAY_TARGETS", value_delimiter = ',')]
     relay_targets: Vec<String>,
+
+    /// Path to a `0600`/`0400` regular file containing the Bearer token sent to `--relay-target`
+    /// admin endpoints (mutually exclusive with inline `|<bearer_token>` in `--relay-target`; `#4322 #12`).
+    #[arg(long = "acl-bearer-token-file", env = "HOGMAN_REGISTRY_ACL_BEARER_TOKEN_FILE")]
+    acl_bearer_token_file: Option<PathBuf>,
+
+    /// Explicitly permit plaintext `http://` URLs for `--relay-target` admin endpoints and
+    /// `--ns1-revoke-url` (refused by default; `#4322 #12`).
+    #[arg(long = "allow-insecure-http", env = "HOGMAN_REGISTRY_ALLOW_INSECURE_HTTP", default_value_t = false)]
+    allow_insecure_http: bool,
 
     /// Optional client certificate PEM used by registry when calling `https://` relay admin endpoints.
     #[arg(long = "relay-mtls-cert", env = "HOGMAN_REGISTRY_RELAY_MTLS_CERT")]
@@ -71,8 +86,54 @@ struct Cli {
     relay_pins: Vec<String>,
 
     /// Optional shared Bearer admission token required on `POST /v2/pens`.
+    /// Prefer `--genesis-admission-token-file` in production so secrets do not appear in argv.
     #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_ADMISSION_TOKEN")]
     genesis_admission_token: Option<String>,
+
+    /// Path to a `0600`/`0400` regular file containing the shared Bearer admission token for
+    /// `POST /v2/pens` (mutually exclusive with `--genesis-admission-token`; `#4322 #12`).
+    #[arg(
+        long = "genesis-admission-token-file",
+        env = "HOGMAN_REGISTRY_GENESIS_ADMISSION_TOKEN_FILE"
+    )]
+    genesis_admission_token_file: Option<PathBuf>,
+
+    /// Optional canonical public registry authority (`host` or `host:port`) enforced in Ed25519
+    /// request-proof signatures to prevent staging↔prod replay (`#4322`).
+    #[arg(long = "public-authority", env = "HOGMAN_REGISTRY_PUBLIC_AUTHORITY")]
+    public_authority: Option<String>,
+
+    /// Maximum concurrent public TCP connections accepted on `--listen` (`#4322 #10`).
+    #[arg(
+        long = "max-public-connections",
+        env = "HOGMAN_REGISTRY_MAX_PUBLIC_CONNECTIONS",
+        default_value_t = DEFAULT_MAX_PUBLIC_CONNECTIONS
+    )]
+    max_public_connections: usize,
+
+    /// Maximum concurrent SSE `/watch` streams allowed per pen (`#4322 #10`).
+    #[arg(
+        long = "max-sse-per-pen",
+        env = "HOGMAN_REGISTRY_MAX_SSE_PER_PEN",
+        default_value_t = DEFAULT_MAX_SSE_PER_PEN
+    )]
+    max_sse_per_pen: usize,
+
+    /// Maximum concurrent SSE `/watch` streams allowed globally (`#4322 #10`).
+    #[arg(
+        long = "max-sse-global",
+        env = "HOGMAN_REGISTRY_MAX_SSE_GLOBAL",
+        default_value_t = DEFAULT_MAX_SSE_GLOBAL
+    )]
+    max_sse_global: usize,
+
+    /// Per-request handler timeout in seconds for non-SSE public routes (`#4322 #10`).
+    #[arg(
+        long = "public-request-timeout-secs",
+        env = "HOGMAN_REGISTRY_PUBLIC_REQUEST_TIMEOUT_SECS",
+        default_value_t = 30
+    )]
+    public_request_timeout_secs: u64,
 
     /// Maximum `POST /v2/pens` Genesis creations allowed per source IP per window (`0` disables).
     #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_MAX_PER_IP", default_value_t = DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW)]
@@ -243,12 +304,29 @@ async fn main() -> anyhow::Result<()> {
         bg_cancel.clone(),
     );
 
-    // Start public HTTP listener with peer ConnectInfo for per-IP Genesis rate limiting.
+    let genesis_admission_token = load_genesis_admission_token(
+        cli.genesis_admission_token.as_deref(),
+        cli.genesis_admission_token_file.as_deref(),
+    )?;
+    let public_authority = match cli.public_authority.as_deref() {
+        Some(raw) => Some(
+            normalize_authority(raw)
+                .with_context(|| format!("invalid --public-authority {raw:?}"))?,
+        ),
+        None => None,
+    };
+
+    // Start public HTTP listener with bounded concurrent connections and peer ConnectInfo
+    // for per-IP (`/32` IPv4, `/64` IPv6) Genesis rate limiting.
     let public_cfg = PublicApiConfig {
         genesis_rate_window_secs: cli.genesis_rate_window_secs,
         genesis_max_per_ip_per_window: cli.genesis_max_per_ip,
         genesis_max_global_per_window: cli.genesis_max_global,
-        genesis_admission_token: cli.genesis_admission_token.clone(),
+        genesis_admission_token,
+        max_sse_per_pen: cli.max_sse_per_pen,
+        max_sse_global: cli.max_sse_global,
+        request_timeout: Duration::from_secs(cli.public_request_timeout_secs.max(1)),
+        public_authority,
         ..PublicApiConfig::default()
     };
     let public_router = build_public_router(PublicApiState::with_config(
@@ -260,14 +338,15 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind public registry listener {}", cli.listen))?;
     info!(listen = %public_listener.local_addr()?, "hogman-registry public API listening");
+    let bounded_listener = BoundedTcpListener::new(public_listener, cli.max_public_connections);
 
     if notify_systemd_ready().unwrap_or(false) {
         info!("sent systemd READY=1 notification");
     }
 
     axum::serve(
-        public_listener,
-        public_router.into_make_service_with_connect_info::<SocketAddr>(),
+        bounded_listener,
+        public_router.into_make_service_with_connect_info::<PublicConnectInfo>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
@@ -284,8 +363,100 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<String> {
+    let lstat = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat {label} file '{}'", path.display()))?;
+    if !lstat.file_type().is_file() {
+        bail!(
+            "{label} file '{}' must be a regular file (symlinks and directories refused)",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lstat.permissions().mode() & 0o777;
+        if mode != 0o600 && mode != 0o400 {
+            bail!(
+                "{label} file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    let mut file =
+        File::open(path).with_context(|| format!("open {label} file '{}'", path.display()))?;
+    let fstat = file
+        .metadata()
+        .with_context(|| format!("fstat {label} file '{}'", path.display()))?;
+    if !fstat.file_type().is_file() {
+        bail!("{label} file '{}' is not a regular file", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            bail!("{label} file '{}' changed while opening", path.display());
+        }
+        let mode = fstat.permissions().mode() & 0o777;
+        if mode != 0o600 && mode != 0o400 {
+            bail!(
+                "{label} file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    let mut buf = String::new();
+    file.by_ref()
+        .take(4096)
+        .read_to_string(&mut buf)
+        .with_context(|| format!("read {label} file '{}'", path.display()))?;
+    let token = buf.trim_end_matches(&['\r', '\n'][..]);
+    if token.trim().is_empty() {
+        bail!("{label} file '{}' must not be empty", path.display());
+    }
+    Ok(token.to_owned())
+}
+
+fn load_genesis_admission_token(
+    cli_token: Option<&str>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<Option<String>> {
+    match (cli_token, token_file) {
+        (Some(_), Some(_)) => {
+            bail!(
+                "specify either --genesis-admission-token-file or --genesis-admission-token, not both"
+            );
+        }
+        (None, None) => Ok(None),
+        (Some(raw), None) => {
+            let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.trim().is_empty() {
+                bail!("--genesis-admission-token must not be empty");
+            }
+            warn!(
+                "Genesis admission token passed via CLI/env; prefer --genesis-admission-token-file"
+            );
+            Ok(Some(trimmed.to_owned()))
+        }
+        (None, Some(path)) => Ok(Some(read_secret_file(path, "Genesis admission token")?)),
+    }
+}
+
 fn parse_relay_targets(cli: &Cli) -> anyhow::Result<Vec<RelayTargetConfig>> {
+    let file_bearer_token = match cli.acl_bearer_token_file.as_deref() {
+        Some(path) => Some(read_secret_file(path, "ACL bearer token")?),
+        None => None,
+    };
+
     let mut parsed_targets = Vec::with_capacity(cli.relay_targets.len());
+    let mut saw_inline_bearer = false;
+    let mut saw_http_target = false;
     for raw in &cli.relay_targets {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -297,16 +468,42 @@ fn parse_relay_targets(cli: &Cli) -> anyhow::Result<Vec<RelayTargetConfig>> {
                 "invalid --relay-target {trimmed:?} (expected <relay_url>|<admin_base_url>[|<bearer_token>])"
             );
         }
-        let bearer = parts
+        let relay_url = parts[0].trim().to_owned();
+        let admin_base_url = parts[1].trim().to_owned();
+        let parsed_admin = validate_target_url(
+            &admin_base_url,
+            cli.allow_insecure_http,
+            "relay admin_base_url",
+        )
+        .context("validate --relay-target admin URL")?;
+        if parsed_admin.scheme() == "http" {
+            saw_http_target = true;
+        }
+
+        let inline_bearer = parts
             .get(2)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        parsed_targets.push((
-            parts[0].trim().to_owned(),
-            parts[1].trim().to_owned(),
-            bearer,
-        ));
+        if inline_bearer.is_some() && file_bearer_token.is_some() {
+            bail!(
+                "specify either --acl-bearer-token-file or an inline bearer token in --relay-target, not both"
+            );
+        }
+        if inline_bearer.is_some() {
+            saw_inline_bearer = true;
+        }
+        let bearer = file_bearer_token.clone().or(inline_bearer);
+        parsed_targets.push((relay_url, admin_base_url, bearer));
+    }
+
+    if saw_inline_bearer {
+        warn!(
+            "relay ACL bearer token passed inline via --relay-target; prefer --acl-bearer-token-file"
+        );
+    }
+    if saw_http_target {
+        warn!("--allow-insecure-http enabled; relay ACL pushes configured over plaintext http://");
     }
 
     let mut pins = Vec::new();
@@ -351,22 +548,23 @@ fn parse_relay_targets(cli: &Cli) -> anyhow::Result<Vec<RelayTargetConfig>> {
         None
     };
 
-    let out = parsed_targets
-        .into_iter()
-        .map(|(relay_url, admin_base_url, bearer_token)| {
-            let tls_config = if admin_base_url.starts_with("https://") {
-                relay_tls_cfg.clone()
-            } else {
-                None
-            };
-            RelayTargetConfig {
-                relay_url,
-                admin_base_url,
-                bearer_token,
-                tls_config,
-            }
-        })
-        .collect();
+    let mut out = Vec::with_capacity(parsed_targets.len());
+    for (relay_url, admin_base_url, bearer_token) in parsed_targets {
+        let tls_config = if admin_base_url.starts_with("https://") {
+            relay_tls_cfg.clone()
+        } else {
+            None
+        };
+        let cfg = RelayTargetConfig {
+            relay_url,
+            admin_base_url,
+            bearer_token,
+            tls_config,
+            allow_insecure_http: cli.allow_insecure_http,
+        };
+        cfg.validate().context("validate relay target config")?;
+        out.push(cfg);
+    }
     Ok(out)
 }
 
@@ -374,7 +572,9 @@ fn build_ns1_target(cli: &Cli) -> anyhow::Result<Option<Ns1TargetConfig>> {
     let Some(ref base_url) = cli.ns1_revoke_url else {
         return Ok(None);
     };
-    let tls_config = if base_url.starts_with("https://") {
+    let parsed = validate_target_url(base_url, cli.allow_insecure_http, "ns1 revoke URL")
+        .context("validate --ns1-revoke-url")?;
+    let tls_config = if parsed.scheme() == "https" {
         let cert = cli
             .ns1_client_cert
             .as_deref()
@@ -399,14 +599,18 @@ fn build_ns1_target(cli: &Cli) -> anyhow::Result<Option<Ns1TargetConfig>> {
             pins,
         )?)
     } else {
+        warn!("--allow-insecure-http enabled; ns1 revoke-host configured over plaintext http://");
         None
     };
 
-    Ok(Some(Ns1TargetConfig {
+    let cfg = Ns1TargetConfig {
         base_url: base_url.clone(),
         tls_config,
         timeout: Duration::from_secs(3),
-    }))
+        allow_insecure_http: cli.allow_insecure_http,
+    };
+    cfg.validate().context("validate ns1 target config")?;
+    Ok(Some(cfg))
 }
 
 fn spawn_reconcile_task(
@@ -618,6 +822,140 @@ mod tests {
         ])
         .unwrap();
         assert!(parse_relay_targets(&cli_partial).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn swinherd_4322_12_refuses_plaintext_http_by_default_and_validates_token_files() {
+        use std::io::Write;
+
+        // 1. Plaintext http:// relay target & ns1 revoke URL refused by default.
+        let cli_http_relay = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--relay-target",
+            "https://relay-1.example|http://127.0.0.1:9090",
+        ])
+        .unwrap();
+        assert!(!cli_http_relay.allow_insecure_http);
+        assert!(parse_relay_targets(&cli_http_relay).is_err());
+
+        let cli_http_ns1 = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--ns1-revoke-url",
+            "http://127.0.0.1:9091",
+        ])
+        .unwrap();
+        assert!(build_ns1_target(&cli_http_ns1).is_err());
+
+        // 2. Explicit --allow-insecure-http permits loopback plaintext http:// targets.
+        let cli_http_opt_in = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--relay-target",
+            "https://relay-1.example|http://127.0.0.1:9090",
+            "--ns1-revoke-url",
+            "http://127.0.0.1:9091",
+            "--allow-insecure-http",
+        ])
+        .unwrap();
+        let targets = parse_relay_targets(&cli_http_opt_in).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].allow_insecure_http);
+        let ns1 = build_ns1_target(&cli_http_opt_in).unwrap().unwrap();
+        assert!(ns1.allow_insecure_http);
+
+        // 3. Token file validation (0600/0400 accepted; 0644/0700/symlink/empty/both rejected).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hogman-reg-token-files-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let acl_path = tmp_dir.join("acl.token");
+        let gen_path = tmp_dir.join("genesis.token");
+        let empty_path = tmp_dir.join("empty.token");
+        {
+            let mut f = File::create(&acl_path).unwrap();
+            writeln!(f, "acl-secret-from-file").unwrap();
+            let mut g = File::create(&gen_path).unwrap();
+            writeln!(g, "genesis-secret-from-file").unwrap();
+            let mut e = File::create(&empty_path).unwrap();
+            writeln!(e, "   ").unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Insecure 0644 / 0700 must be rejected.
+            std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_secret_file(&acl_path, "ACL bearer token").is_err());
+            std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(read_secret_file(&acl_path, "ACL bearer token").is_err());
+
+            // Symlink pointing to 0600 file must be rejected.
+            std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&gen_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+            std::fs::set_permissions(&empty_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link_path = tmp_dir.join("acl-link.token");
+            std::os::unix::fs::symlink(&acl_path, &link_path).unwrap();
+            assert!(read_secret_file(&link_path, "ACL bearer token").is_err());
+            assert!(read_secret_file(&empty_path, "ACL bearer token").is_err());
+
+            // 0600 ACL token file applied to --relay-target cleanly.
+            let cli_file = Cli::try_parse_from([
+                "hogman-registry",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+                "--relay-target",
+                "https://relay-1.example|http://127.0.0.1:9090",
+                "--acl-bearer-token-file",
+                acl_path.to_str().unwrap(),
+                "--genesis-admission-token-file",
+                gen_path.to_str().unwrap(),
+                "--allow-insecure-http",
+            ])
+            .unwrap();
+            let t = parse_relay_targets(&cli_file).unwrap();
+            assert_eq!(t[0].bearer_token.as_deref(), Some("acl-secret-from-file"));
+            assert_eq!(
+                load_genesis_admission_token(
+                    cli_file.genesis_admission_token.as_deref(),
+                    cli_file.genesis_admission_token_file.as_deref(),
+                )
+                .unwrap()
+                .as_deref(),
+                Some("genesis-secret-from-file")
+            );
+
+            // Mutually exclusive: inline bearer + --acl-bearer-token-file rejected!
+            let cli_both_acl = Cli::try_parse_from([
+                "hogman-registry",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+                "--relay-target",
+                "https://relay-1.example|http://127.0.0.1:9090|inline-tok",
+                "--acl-bearer-token-file",
+                acl_path.to_str().unwrap(),
+                "--allow-insecure-http",
+            ])
+            .unwrap();
+            assert!(parse_relay_targets(&cli_both_acl).is_err());
+
+            // Mutually exclusive: --genesis-admission-token + --genesis-admission-token-file rejected!
+            assert!(
+                load_genesis_admission_token(Some("inline-gen"), Some(&gen_path)).is_err()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

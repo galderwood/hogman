@@ -147,9 +147,9 @@ pub fn build_ca_tls_config(mode: &CaRootMode) -> Result<CaTlsConfig> {
 /// Action returned by [`RevocationVerifier`] when a home relay denies authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevocationAction {
-    /// Revocation confirmed (or fail-closed): immediately shut down the pen endpoint.
+    /// Layer-0 DAG revocation confirmed: immediately shut down the pen endpoint.
     ShutdownEndpoint,
-    /// Transient / non-revocation denial: keep the endpoint running.
+    /// Transient / unconfirmed / non-revocation denial: keep the endpoint running.
     KeepRunning,
 }
 
@@ -174,6 +174,8 @@ pub struct PenEndpointConfig {
     pub allowed_relay_urls: Vec<Url>,
     /// Allow binding with zero relays (only for direct-only local LAN/unit tests).
     pub allow_relay_disabled: bool,
+    /// Allow plaintext `http://` relay URLs (defaults to `false`; set `true` only in local tests).
+    pub allow_insecure_http: bool,
     /// ALPN protocols accepted by this endpoint (defaults to `[ALPN_WEB, ALPN_GAME]`).
     pub alpns: Vec<Vec<u8>>,
     /// Explicit loopback proxy URL (`http://hogman:<hex64>@127.0.0.1:<ephemeral>`).
@@ -201,6 +203,7 @@ impl fmt::Debug for PenEndpointConfig {
             .field("secret_key_bytes", &"<redacted>")
             .field("allowed_relay_urls", &self.allowed_relay_urls)
             .field("allow_relay_disabled", &self.allow_relay_disabled)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("alpns_count", &self.alpns.len())
             .field("proxy_url", &redacted_proxy)
             .field("ca_mode", &self.ca_mode)
@@ -221,6 +224,7 @@ impl PenEndpointConfig {
             secret_key_bytes,
             allowed_relay_urls,
             allow_relay_disabled: false,
+            allow_insecure_http: false,
             alpns: vec![ALPN_WEB.to_vec(), ALPN_GAME.to_vec()],
             proxy_url: None,
             ca_mode: CaRootMode::default(),
@@ -233,12 +237,19 @@ impl PenEndpointConfig {
     }
 }
 
-fn validate_relay_url(url: &Url) -> Result<RelayUrl> {
+fn validate_relay_url(url: &Url, allow_insecure_http: bool) -> Result<RelayUrl> {
     match url.scheme() {
-        "https" | "http" => {}
+        "https" => {}
+        "http" if allow_insecure_http => {}
+        "http" => {
+            return Err(NetError::RelayPolicy(
+                "plaintext http:// relay URL refused (enable allow_insecure_http explicitly for local tests)"
+                    .to_string(),
+            ));
+        }
         other => {
             return Err(NetError::RelayPolicy(format!(
-                "relay URL scheme '{other}' not permitted (expected https or http)"
+                "relay URL scheme '{other}' not permitted (expected https)"
             )));
         }
     }
@@ -262,6 +273,7 @@ pub struct ManagedPenEndpoint {
     pen_id: PenId,
     endpoint: Endpoint,
     allowed_relays: Arc<RwLock<BTreeSet<RelayUrl>>>,
+    allow_insecure_http: bool,
     relay_quic_port: Option<u16>,
     revoked: Arc<AtomicBool>,
     revocation_reason: Arc<RwLock<Option<String>>>,
@@ -304,7 +316,7 @@ impl ManagedPenEndpoint {
 
         let mut relay_set = BTreeSet::new();
         for url in &config.allowed_relay_urls {
-            relay_set.insert(validate_relay_url(url)?);
+            relay_set.insert(validate_relay_url(url, config.allow_insecure_http)?);
         }
         if relay_set.is_empty() && !config.allow_relay_disabled {
             return Err(NetError::RelayPolicy(
@@ -383,6 +395,7 @@ impl ManagedPenEndpoint {
             pen_id: config.pen_id,
             endpoint,
             allowed_relays,
+            allow_insecure_http: config.allow_insecure_http,
             relay_quic_port: config.relay_quic_port,
             revoked,
             revocation_reason,
@@ -431,7 +444,7 @@ impl ManagedPenEndpoint {
         }
         let mut desired = BTreeSet::new();
         for url in allowed_urls {
-            desired.insert(validate_relay_url(&url)?);
+            desired.insert(validate_relay_url(&url, self.allow_insecure_http)?);
         }
         if desired.is_empty() {
             return Err(NetError::RelayPolicy(
@@ -546,6 +559,31 @@ impl PenTransport for ManagedPenEndpoint {
     }
 }
 
+/// Resolves what to do when a home relay reports `Access::Deny` (`#4322 #2`).
+///
+/// Only an explicit Layer-0 DAG [`RevocationVerifier`] returning
+/// [`RevocationAction::ShutdownEndpoint`] may tear down the endpoint. When no verifier is
+/// configured (`None`), this ALWAYS returns [`RevocationAction::KeepRunning`] so a relay
+/// cannot act as a cloud kill-switch against live pens.
+async fn resolve_revocation_action(
+    verifier: Option<&dyn RevocationVerifier>,
+    pen_id: PenId,
+    relay_url: Url,
+    reason: String,
+) -> RevocationAction {
+    match verifier {
+        Some(cb) => cb.verify_revocation(pen_id, relay_url, reason).await,
+        None => {
+            warn!(
+                relay = %relay_url,
+                reason = %reason,
+                "home relay denied authentication with no Layer-0 RevocationVerifier configured; keeping endpoint running"
+            );
+            RevocationAction::KeepRunning
+        }
+    }
+}
+
 fn spawn_revocation_monitor(
     pen_id: PenId,
     endpoint: Endpoint,
@@ -584,13 +622,13 @@ fn spawn_revocation_monitor(
                                 reason = %reason_owned,
                                 "home relay denied authentication; verifying revocation"
                             );
-                            let action = match &verifier {
-                                Some(cb) => {
-                                    cb.verify_revocation(pen_id, relay_url, reason_owned.clone())
-                                        .await
-                                }
-                                None => RevocationAction::ShutdownEndpoint,
-                            };
+                            let action = resolve_revocation_action(
+                                verifier.as_deref(),
+                                pen_id,
+                                relay_url,
+                                reason_owned.clone(),
+                            )
+                            .await;
                             if action == RevocationAction::ShutdownEndpoint {
                                 *revocation_reason.write().expect("poisoned") = Some(reason_owned);
                                 revoked.store(true, Ordering::Release);
@@ -1215,5 +1253,105 @@ mod tests {
             !err.to_string().contains("supersecret"),
             "preflight error leaked proxy password!"
         );
+    }
+
+    #[derive(Debug)]
+    struct FixedRevocationVerifier(RevocationAction);
+
+    impl RevocationVerifier for FixedRevocationVerifier {
+        fn verify_revocation(
+            &self,
+            _pen_id: PenId,
+            _relay_url: Url,
+            _reason: String,
+        ) -> BoxFuture<'_, RevocationAction> {
+            let action = self.0;
+            Box::pin(async move { action })
+        }
+    }
+
+    #[tokio::test]
+    async fn swinherd_4322_2_none_revocation_verifier_keeps_endpoint_running() {
+        let pen_id = [0x42u8; 32];
+        let relay = Url::parse("https://relay-1.example.com").unwrap();
+
+        // Without an explicit Layer-0 RevocationVerifier, relay Access::Deny MUST NOT kill-switch.
+        let action =
+            resolve_revocation_action(None, pen_id, relay.clone(), "capacity full".to_string())
+                .await;
+        assert_eq!(action, RevocationAction::KeepRunning);
+
+        // With an explicit verifier confirming Layer-0 revocation, endpoint shuts down.
+        let confirm = FixedRevocationVerifier(RevocationAction::ShutdownEndpoint);
+        let action = resolve_revocation_action(
+            Some(&confirm),
+            pen_id,
+            relay.clone(),
+            "revoked in Layer-0".to_string(),
+        )
+        .await;
+        assert_eq!(action, RevocationAction::ShutdownEndpoint);
+
+        // With an explicit verifier reporting non-revocation, endpoint keeps running.
+        let keep = FixedRevocationVerifier(RevocationAction::KeepRunning);
+        let action =
+            resolve_revocation_action(Some(&keep), pen_id, relay, "transient".to_string()).await;
+        assert_eq!(action, RevocationAction::KeepRunning);
+    }
+
+    #[tokio::test]
+    async fn swinherd_4322_12_plaintext_http_relay_urls_refused_by_default() {
+        ensure_crypto_provider();
+        let mgr = PenEndpointManager::new();
+        let pen_id = [0x77u8; 32];
+        let http_relay = Url::parse("http://127.0.0.1:8080").unwrap();
+        let https_relay = Url::parse("https://relay-1.example.com").unwrap();
+
+        // Default config (`allow_insecure_http = false`) rejects http:// on bind/activate.
+        let mut cfg = PenEndpointConfig::new(pen_id, [3u8; 32], vec![http_relay.clone()]);
+        assert!(!cfg.allow_insecure_http);
+        cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let err = mgr
+            .activate_pen(cfg)
+            .await
+            .expect_err("http:// relay URL must be rejected by default");
+        assert!(matches!(err, NetError::RelayPolicy(_)), "got {err:?}");
+
+        // Binding with https:// succeeds, and sync_allowed_relays STILL rejects http://.
+        let mut https_cfg = PenEndpointConfig::new(pen_id, [3u8; 32], vec![https_relay.clone()]);
+        https_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        https_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let ep = mgr.activate_pen(https_cfg).await.expect("bind https relay");
+        let sync_err = ep
+            .sync_allowed_relays(vec![http_relay.clone()])
+            .await
+            .expect_err("sync_allowed_relays must reject http:// by default");
+        assert!(matches!(sync_err, NetError::RelayPolicy(_)));
+        assert_eq!(ep.allowed_relay_urls(), vec![https_relay]);
+        mgr.deactivate_pen(&pen_id).await;
+
+        // Explicit opt-in (`allow_insecure_http = true`) permits http:// on bind and sync.
+        let mut opt_in_cfg = PenEndpointConfig::new(pen_id, [4u8; 32], vec![http_relay.clone()]);
+        opt_in_cfg.allow_insecure_http = true;
+        opt_in_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        opt_in_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let ep2 = mgr
+            .activate_pen(opt_in_cfg)
+            .await
+            .expect("allow_insecure_http opt-in should succeed");
+        assert_eq!(ep2.allowed_relay_urls(), vec![http_relay]);
+        let http_relay2 = Url::parse("http://127.0.0.1:8081").unwrap();
+        ep2.sync_allowed_relays(vec![http_relay2.clone()])
+            .await
+            .expect("sync with allow_insecure_http opt-in should succeed");
+        assert_eq!(ep2.allowed_relay_urls(), vec![http_relay2]);
+        mgr.deactivate_pen(&pen_id).await;
     }
 }

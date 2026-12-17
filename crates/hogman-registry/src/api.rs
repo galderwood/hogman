@@ -10,15 +10,22 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, OriginalUri, Path, Query, Request, State,
+};
+use axum::handler::Handler;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -30,7 +37,11 @@ use hogman_dag::{
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::error;
 
 use crate::relay_sync::RelaySyncService;
 use crate::store::{RegistryStore, WrapUpload, WritePriority};
@@ -60,8 +71,23 @@ pub const HEADER_SUBMIT_TOKEN: &str = "x-hogman-submit-token";
 /// Maximum allowed clock skew for signed public HTTP requests (`±120` seconds).
 pub const MAX_REQUEST_CLOCK_SKEW_SECS: i64 = 120;
 
-/// Maximum request body size on `/v2/pens/{group_id}/entries` (8 MiB).
-const MAX_ENTRY_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum request body size on small JSON/auth/invite/ack/GET routes (64 KiB).
+pub const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum request body size on Genesis, entry append, and equivocation upload routes (2 MiB).
+pub const MAX_LARGE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum concurrent public TCP connections accepted by the HTTP listener.
+pub const DEFAULT_MAX_PUBLIC_CONNECTIONS: usize = 2_048;
+
+/// Default per-request handler timeout on non-SSE public HTTP routes (30 s).
+pub const DEFAULT_PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default maximum concurrent SSE watch streams per pen (`503` when exceeded).
+pub const DEFAULT_MAX_SSE_PER_PEN: usize = 64;
+
+/// Default maximum concurrent SSE watch streams globally (`503` when exceeded).
+pub const DEFAULT_MAX_SSE_GLOBAL: usize = 2_048;
 
 /// Default maximum tracked unexpired auth nonces globally (fail-closed 503 when full).
 pub const DEFAULT_MAX_NONCE_CACHE_ENTRIES: usize = 65_536;
@@ -81,7 +107,8 @@ pub const DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW: usize = 1_000;
 /// Clock provider function type (defaults to wall-clock Unix seconds; injectable in tests).
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// Public HTTP API hardening configuration (nonce quotas, Genesis rate limits, admission gate).
+/// Public HTTP API hardening configuration (nonce quotas, Genesis rate limits, admission gate,
+/// SSE concurrency caps, per-request timeout, and optional canonical authority pinning).
 #[derive(Clone)]
 pub struct PublicApiConfig {
     /// Maximum unexpired auth nonces tracked globally (fails closed with 503 when full).
@@ -90,13 +117,23 @@ pub struct PublicApiConfig {
     pub max_nonces_per_caller: usize,
     /// Sliding window length (seconds) for `POST /v2/pens` Genesis rate limiting.
     pub genesis_rate_window_secs: i64,
-    /// Maximum `POST /v2/pens` Genesis requests per source IP per window (`0` disables per-IP cap).
+    /// Maximum `POST /v2/pens` Genesis requests per source IP (`/32` IPv4, `/64` IPv6) per window (`0` disables per-IP cap).
     pub genesis_max_per_ip_per_window: usize,
     /// Maximum `POST /v2/pens` Genesis requests globally per window (`0` disables global cap).
     pub genesis_max_global_per_window: usize,
     /// Optional shared Bearer admission token required on `POST /v2/pens` via
     /// `Authorization: Bearer <token>` (compared in constant time).
     pub genesis_admission_token: Option<String>,
+    /// Maximum concurrent SSE watch streams per pen (`503` when exceeded).
+    pub max_sse_per_pen: usize,
+    /// Maximum concurrent SSE watch streams globally (`503` when exceeded).
+    pub max_sse_global: usize,
+    /// Per-request handler timeout for non-SSE public routes (never applied to SSE `/watch`).
+    pub request_timeout: Duration,
+    /// Optional canonical public registry authority (`host` or `host:port`, normalized lowercase
+    /// without default `:443`/`:80`). When `Some`, incoming `Host` MUST match and request
+    /// signatures are verified strictly against this authority to prevent staging↔prod replay.
+    pub public_authority: Option<String>,
 }
 
 impl Default for PublicApiConfig {
@@ -108,6 +145,10 @@ impl Default for PublicApiConfig {
             genesis_max_per_ip_per_window: DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW,
             genesis_max_global_per_window: DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW,
             genesis_admission_token: None,
+            max_sse_per_pen: DEFAULT_MAX_SSE_PER_PEN,
+            max_sse_global: DEFAULT_MAX_SSE_GLOBAL,
+            request_timeout: DEFAULT_PUBLIC_REQUEST_TIMEOUT,
+            public_authority: None,
         }
     }
 }
@@ -130,6 +171,10 @@ impl fmt::Debug for PublicApiConfig {
                 "has_genesis_admission_token",
                 &self.genesis_admission_token.is_some(),
             )
+            .field("max_sse_per_pen", &self.max_sse_per_pen)
+            .field("max_sse_global", &self.max_sse_global)
+            .field("request_timeout", &self.request_timeout)
+            .field("public_authority", &self.public_authority)
             .finish()
     }
 }
@@ -142,6 +187,9 @@ pub struct PublicApiState {
     nonce_cache: Arc<NonceCache>,
     genesis_rate_limiter: Arc<GenesisRateLimiter>,
     genesis_admission_token_sha256: Option<[u8; 32]>,
+    sse_tracker: Arc<SseConnectionTracker>,
+    request_timeout: Duration,
+    public_authority: Option<std::result::Result<String, String>>,
     clock: ClockFn,
 }
 
@@ -154,6 +202,8 @@ impl fmt::Debug for PublicApiState {
                 "has_genesis_admission_token",
                 &self.genesis_admission_token_sha256.is_some(),
             )
+            .field("request_timeout", &self.request_timeout)
+            .field("has_public_authority", &self.public_authority.is_some())
             .finish()
     }
 }
@@ -194,6 +244,10 @@ impl PublicApiState {
             .as_deref()
             .filter(|t| !t.is_empty())
             .map(|t| sha256_bytes(t.as_bytes()));
+        let public_authority = config
+            .public_authority
+            .as_deref()
+            .map(|raw| normalize_authority(raw).map_err(|e| e.to_string()));
         Self {
             store,
             relay_sync,
@@ -207,6 +261,16 @@ impl PublicApiState {
                 config.genesis_max_global_per_window,
             )),
             genesis_admission_token_sha256,
+            sse_tracker: Arc::new(SseConnectionTracker::new(
+                config.max_sse_per_pen,
+                config.max_sse_global,
+            )),
+            request_timeout: if config.request_timeout.is_zero() {
+                DEFAULT_PUBLIC_REQUEST_TIMEOUT
+            } else {
+                config.request_timeout
+            },
+            public_authority,
             clock,
         }
     }
@@ -216,18 +280,158 @@ impl PublicApiState {
     }
 }
 
-/// Builds the complete public client / `hostd` HTTP [`Router`].
+/// TCP stream holding a bounded connection semaphore permit released immediately on drop.
+pub struct PermittedTcpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl fmt::Debug for PermittedTcpStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PermittedTcpStream")
+            .field("peer_addr", &self.inner.peer_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for PermittedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermittedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Connection info extractor for [`BoundedTcpListener`] with `axum::serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicConnectInfo(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedTcpListener>>
+    for PublicConnectInfo
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, BoundedTcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+/// Bounded concurrent-connection TCP listener implementing [`axum::serve::Listener`] (`#4322 #10`).
+pub struct BoundedTcpListener {
+    listener: TcpListener,
+    conn_sem: Arc<Semaphore>,
+}
+
+impl fmt::Debug for BoundedTcpListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundedTcpListener")
+            .field("local_addr", &self.listener.local_addr().ok())
+            .field("available_permits", &self.conn_sem.available_permits())
+            .finish()
+    }
+}
+
+impl BoundedTcpListener {
+    /// Wraps `listener` with a hard concurrency cap of `max_connections` (at least `1`).
+    pub fn new(listener: TcpListener, max_connections: usize) -> Self {
+        Self {
+            listener,
+            conn_sem: Arc::new(Semaphore::new(max_connections.max(1))),
+        }
+    }
+
+    /// Returns the currently available connection permits (useful in tests/metrics).
+    pub fn available_permits(&self) -> usize {
+        self.conn_sem.available_permits()
+    }
+}
+
+impl axum::serve::Listener for BoundedTcpListener {
+    type Io = PermittedTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let permit = self
+                .conn_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("public connection semaphore is never closed");
+            match self.listener.accept().await {
+                Ok((tcp, addr)) => {
+                    let _ = tcp.set_nodelay(true);
+                    return (
+                        PermittedTcpStream {
+                            inner: tcp,
+                            _permit: permit,
+                        },
+                        addr,
+                    );
+                }
+                Err(_) => {
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+async fn request_timeout_middleware(
+    State(state): State<PublicApiState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match tokio::time::timeout(state.request_timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => json_no_store(
+            StatusCode::REQUEST_TIMEOUT,
+            serde_json::json!({ "error": "request timed out" }),
+        ),
+    }
+}
+
+/// Builds the complete public client / `hostd` HTTP [`Router`] with tight per-route body caps
+/// (`64 KiB` small JSON/auth/invite/ack/GET routes, `2 MiB` Genesis/entries/equivocation routes)
+/// and bounded per-request handler timeouts on non-SSE routes (`#4322 #10`).
 pub fn build_public_router(state: PublicApiState) -> Router {
-    Router::new()
+    let non_sse_routes = Router::new()
         .route("/healthz", get(handle_healthz))
-        .route("/v2/pens", post(handle_create_pen))
+        .route(
+            "/v2/pens",
+            post(handle_create_pen.layer(DefaultBodyLimit::max(MAX_LARGE_BODY_BYTES))),
+        )
         .route(
             "/v2/pens/{group_id}/entries",
-            post(handle_append_entry).get(handle_get_entries),
+            post(handle_append_entry.layer(DefaultBodyLimit::max(MAX_LARGE_BODY_BYTES)))
+                .get(handle_get_entries),
         )
         .route(
             "/v2/pens/{group_id}/equivocation",
-            post(handle_submit_equivocation),
+            post(handle_submit_equivocation.layer(DefaultBodyLimit::max(MAX_LARGE_BODY_BYTES))),
         )
         .route(
             "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey}",
@@ -254,9 +458,127 @@ pub fn build_public_router(state: PublicApiState) -> Router {
             "/v2/pens/{group_id}/invites/{invite_id}/submit",
             post(handle_submit_invite),
         )
+        .layer(DefaultBodyLimit::max(MAX_SMALL_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_timeout_middleware,
+        ));
+
+    // Long-lived SSE watch stream intentionally omits the non-SSE request timeout middleware.
+    let sse_routes = Router::new()
         .route("/v2/pens/{group_id}/watch", get(handle_watch_sse))
-        .layer(DefaultBodyLimit::max(MAX_ENTRY_BODY_BYTES))
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_SMALL_BODY_BYTES));
+
+    non_sse_routes.merge(sse_routes).with_state(state)
+}
+
+/// Normalizes a registry HTTP authority (`host` or `host:port`):
+/// - Rejects CR/LF, internal whitespace, control characters, path/query/userinfo chars, and empty strings
+/// - Trims surrounding ASCII spaces and lowercases ASCII
+/// - Strips default HTTP/HTTPS ports (`:80` and `:443`)
+pub fn normalize_authority(raw: &str) -> Result<String> {
+    if raw.contains('\r') || raw.contains('\n') {
+        return Err(RegistryError::Unauthorized(
+            "authority must not contain newlines".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RegistryError::Unauthorized(
+            "authority must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.bytes().any(|b| {
+        !b.is_ascii()
+            || b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
+    }) {
+        return Err(RegistryError::Unauthorized(
+            "authority contains invalid characters".to_owned(),
+        ));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('[') {
+        let Some(end_bracket) = lower.find(']') else {
+            return Err(RegistryError::Unauthorized(
+                "unterminated IPv6 bracket in authority".to_owned(),
+            ));
+        };
+        let host_part = &lower[..=end_bracket];
+        let inner_v6 = &lower[1..end_bracket];
+        if inner_v6.parse::<Ipv6Addr>().is_err() {
+            return Err(RegistryError::Unauthorized(
+                "invalid IPv6 literal in authority".to_owned(),
+            ));
+        }
+        let rest = &lower[end_bracket + 1..];
+        if rest.is_empty() {
+            return Ok(host_part.to_owned());
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(RegistryError::Unauthorized(
+                "invalid suffix after IPv6 literal in authority".to_owned(),
+            ));
+        };
+        let port = parse_authority_port(port_str)?;
+        if port == 443 || port == 80 {
+            return Ok(host_part.to_owned());
+        }
+        return Ok(format!("{host_part}:{port}"));
+    }
+
+    if lower.contains('[') || lower.contains(']') {
+        return Err(RegistryError::Unauthorized(
+            "unexpected bracket in authority".to_owned(),
+        ));
+    }
+
+    let mut parts = lower.split(':');
+    let host = parts.next().unwrap_or("");
+    let port_opt = parts.next();
+    if parts.next().is_some() {
+        return Err(RegistryError::Unauthorized(
+            "invalid multiple colons in authority".to_owned(),
+        ));
+    }
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return Err(RegistryError::Unauthorized(
+            "invalid host in authority".to_owned(),
+        ));
+    }
+
+    if let Some(port_str) = port_opt {
+        let port = parse_authority_port(port_str)?;
+        if port == 443 || port == 80 {
+            return Ok(host.to_owned());
+        }
+        Ok(format!("{host}:{port}"))
+    } else {
+        Ok(host.to_owned())
+    }
+}
+
+fn parse_authority_port(port_str: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RegistryError::Unauthorized(
+            "invalid port in authority".to_owned(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| RegistryError::Unauthorized("invalid port number in authority".to_owned()))?;
+    if port == 0 {
+        return Err(RegistryError::Unauthorized(
+            "port 0 is invalid in authority".to_owned(),
+        ));
+    }
+    Ok(port)
 }
 
 /// Signed request proof headers attached to authenticated public HTTP requests.
@@ -268,38 +590,133 @@ pub struct RequestAuthHeaders {
     pub signature_hex: String,
 }
 
-/// Computes the canonical signing transcript for a public HTTP request proof.
+/// Computes the canonical signing transcript for a public HTTP request proof,
+/// covering the normalized registry authority AND full path+query string (`#4322`).
 pub fn canonical_request_auth_message(
+    authority: &str,
     method: &str,
-    path: &str,
+    path_and_query: &str,
     timestamp_unix: i64,
     nonce_hex: &str,
     body: &[u8],
 ) -> Vec<u8> {
     let body_hash_hex = hex::encode(blake3::hash(body).as_bytes());
     format!(
-        "{REQUEST_AUTH_DOMAIN}\n{method}\n{path}\n{timestamp_unix}\n{nonce_hex}\n{body_hash_hex}\n"
+        "{REQUEST_AUTH_DOMAIN}\n{authority}\n{method}\n{path_and_query}\n{timestamp_unix}\n{nonce_hex}\n{body_hash_hex}\n"
     )
     .into_bytes()
 }
 
-/// Signs a public HTTP request with `sk`, returning the headers to attach.
+/// Signs a public HTTP request with `sk` covering `authority` and full `path_and_query`,
+/// returning the headers to attach.
 pub fn sign_request_auth(
     sk: &Ed25519SecretKey,
+    authority: &str,
     method: &str,
-    path: &str,
+    path_and_query: &str,
     body: &[u8],
     timestamp_unix: i64,
     nonce_hex: impl Into<String>,
 ) -> RequestAuthHeaders {
     let nonce_hex = nonce_hex.into();
-    let msg = canonical_request_auth_message(method, path, timestamp_unix, &nonce_hex, body);
+    let normalized_authority =
+        normalize_authority(authority).unwrap_or_else(|_| authority.to_owned());
+    let msg = canonical_request_auth_message(
+        &normalized_authority,
+        method,
+        path_and_query,
+        timestamp_unix,
+        &nonce_hex,
+        body,
+    );
     let sig = sk.sign(&msg);
     RequestAuthHeaders {
         pubkey_hex: sk.public_key().to_hex(),
         timestamp: timestamp_unix,
         nonce_hex,
         signature_hex: hex::encode(sig.as_bytes()),
+    }
+}
+
+/// Normalizes a client IP for per-IP Genesis rate-limit bucketing (`#4322 #10`):
+/// - IPv4 -> exact `/32`
+/// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> IPv4 `/32`
+/// - IPv6 -> `/64` prefix mask (prevents trivial `/64` host-ID rotation bypass)
+pub fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(mapped);
+            }
+            let segs = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// Concurrent SSE `/watch` stream cap tracker (per-pen and global) with RAII slot release (`#4322 #10`).
+struct SseConnectionTracker {
+    max_per_pen: usize,
+    max_global: usize,
+    inner: Mutex<SseTrackerState>,
+}
+
+struct SseTrackerState {
+    global: usize,
+    per_pen: HashMap<GroupId, usize>,
+}
+
+struct SseConnectionGuard {
+    tracker: Arc<SseConnectionTracker>,
+    group_id: GroupId,
+}
+
+impl Drop for SseConnectionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.tracker.inner.lock().expect("sse tracker lock poisoned");
+        guard.global = guard.global.saturating_sub(1);
+        if let Some(cnt) = guard.per_pen.get_mut(&self.group_id) {
+            if *cnt <= 1 {
+                guard.per_pen.remove(&self.group_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+impl SseConnectionTracker {
+    fn new(max_per_pen: usize, max_global: usize) -> Self {
+        Self {
+            max_per_pen: max_per_pen.max(1),
+            max_global: max_global.max(1),
+            inner: Mutex::new(SseTrackerState {
+                global: 0,
+                per_pen: HashMap::new(),
+            }),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, group_id: GroupId) -> Result<SseConnectionGuard> {
+        let mut guard = self.inner.lock().expect("sse tracker lock poisoned");
+        if guard.global >= self.max_global {
+            return Err(RegistryError::ServiceUnavailable(
+                "global SSE watch stream limit reached; retry shortly".to_owned(),
+            ));
+        }
+        let pen_cnt = guard.per_pen.get(&group_id).copied().unwrap_or(0);
+        if pen_cnt >= self.max_per_pen {
+            return Err(RegistryError::ServiceUnavailable(
+                "per-pen SSE watch stream limit reached; retry shortly".to_owned(),
+            ));
+        }
+        guard.global += 1;
+        *guard.per_pen.entry(group_id).or_insert(0) += 1;
+        Ok(SseConnectionGuard {
+            tracker: Arc::clone(self),
+            group_id,
+        })
     }
 }
 
@@ -438,6 +855,7 @@ impl GenesisRateLimiter {
         if self.max_per_ip == 0 && self.max_global == 0 {
             return Ok(());
         }
+        let ip = normalize_rate_limit_ip(ip);
         let mut guard = self.inner.lock().expect("genesis rate limiter lock poisoned");
         let cutoff = now_unix.saturating_sub(self.window_secs);
 
@@ -501,8 +919,14 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> std::result::Result<Self, Self::Rejection> {
         let ip = parts
             .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip())
+            .get::<ConnectInfo<PublicConnectInfo>>()
+            .map(|ci| ci.0.0.ip())
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ci| ci.0.ip())
+            })
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         Ok(Self(ip))
     }
@@ -517,13 +941,75 @@ struct VerifiedRequestAuth {
     now_unix: i64,
 }
 
+fn extract_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<String> {
+    let mut host_values = headers.get_all(header::HOST).iter();
+    let host_from_header = match (host_values.next(), host_values.next()) {
+        (Some(val), None) => {
+            let s = val.to_str().map_err(|_| {
+                RegistryError::Unauthorized("invalid UTF-8 in Host header".to_owned())
+            })?;
+            Some(normalize_authority(s)?)
+        }
+        (Some(_), Some(_)) => {
+            return Err(RegistryError::Unauthorized(
+                "duplicate Host headers are not permitted".to_owned(),
+            ));
+        }
+        (None, _) => None,
+    };
+
+    let host_from_uri = match uri.authority() {
+        Some(auth) => Some(normalize_authority(auth.as_str())?),
+        None => None,
+    };
+
+    match (host_from_header, host_from_uri) {
+        (Some(hdr), Some(u)) => {
+            if hdr != u {
+                return Err(RegistryError::Unauthorized(
+                    "Host header does not match request URI authority".to_owned(),
+                ));
+            }
+            Ok(hdr)
+        }
+        (Some(hdr), None) => Ok(hdr),
+        (None, Some(u)) => Ok(u),
+        (None, None) => Err(RegistryError::Unauthorized(
+            "missing Host header / request authority".to_owned(),
+        )),
+    }
+}
+
 fn verify_request_signature(
     state: &PublicApiState,
     headers: &HeaderMap,
     method: &Method,
-    path: &str,
+    uri: &Uri,
     body: &[u8],
 ) -> Result<VerifiedRequestAuth> {
+    let req_authority = extract_request_authority(headers, uri)?;
+    let signed_authority = match &state.public_authority {
+        Some(Ok(expected)) => {
+            if req_authority != *expected {
+                return Err(RegistryError::Unauthorized(
+                    "request Host does not match configured registry authority".to_owned(),
+                ));
+            }
+            expected.as_str()
+        }
+        Some(Err(_)) => {
+            return Err(RegistryError::Unauthorized(
+                "registry public_authority is misconfigured".to_owned(),
+            ));
+        }
+        None => req_authority.as_str(),
+    };
+
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+
     let pk_hex = header_str(headers, HEADER_PUBKEY)?;
     let ts_str = header_str(headers, HEADER_TIMESTAMP)?;
     let nonce_hex = header_str(headers, HEADER_NONCE)?;
@@ -547,7 +1033,14 @@ fn verify_request_signature(
 
     let pubkey = Ed25519PublicKey(pk_bytes);
     let sig = Ed25519Signature(sig_bytes);
-    let msg = canonical_request_auth_message(method.as_str(), path, ts, nonce_hex, body);
+    let msg = canonical_request_auth_message(
+        signed_authority,
+        method.as_str(),
+        path_and_query,
+        ts,
+        nonce_hex,
+        body,
+    );
     pubkey
         .verify_strict(&msg, &sig)
         .map_err(|_| RegistryError::Unauthorized("invalid Ed25519 request proof signature".to_owned()))?;
@@ -713,20 +1206,15 @@ async fn handle_healthz() -> Response {
 async fn handle_create_pen(
     State(state): State<PublicApiState>,
     PeerIp(peer_ip): PeerIp,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if let Err(err) = verify_genesis_admission_token(&state, &headers) {
         return error_response(err);
     }
-    if let Err(err) = state
-        .genesis_rate_limiter
-        .check_and_record(peer_ip, state.now_unix())
-    {
-        return error_response(err);
-    }
 
-    let auth = match verify_request_signature(&state, &headers, &Method::POST, "/v2/pens", &body) {
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &uri, &body) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -761,9 +1249,16 @@ async fn handle_create_pen(
         }
     }
 
-    // Validate Genesis & wraps with StrictV2Verifier BEFORE touching write_gates or NonceCache
-    // so invalid Genesis requests can never leak write_gates entries or pollute nonces.
+    // Validate Genesis & wraps with StrictV2Verifier BEFORE rate-limit accounting, write_gates,
+    // or NonceCache so unauthenticated junk or invalid Genesis requests can NEVER consume the
+    // global/per-IP Genesis rate-limit cap, leak write_gates entries, or pollute nonces (#4322 #10).
     if let Err(err) = state.store.validate_genesis_submission(&entry, &req.wraps) {
+        return error_response(err);
+    }
+    if let Err(err) = state
+        .genesis_rate_limiter
+        .check_and_record(peer_ip, state.now_unix())
+    {
         return error_response(err);
     }
     if let Err(err) = record_request_nonce(&state, &auth) {
@@ -808,15 +1303,15 @@ async fn handle_create_pen(
 async fn handle_append_entry(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/entries");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &uri, &body) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -954,15 +1449,15 @@ async fn handle_append_entry(
 async fn handle_submit_equivocation(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/equivocation");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &uri, &body) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1052,9 +1547,9 @@ async fn handle_get_entries(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
     Query(query): Query<SinceSeqQuery>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/entries");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
@@ -1063,7 +1558,7 @@ async fn handle_get_entries(
         Ok(s) => s.unwrap_or(0),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1094,11 +1589,9 @@ async fn handle_get_wrap(
         u64,
         String,
     )>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!(
-        "/v2/pens/{group_id_hex}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey_hex}"
-    );
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
@@ -1107,7 +1600,7 @@ async fn handle_get_wrap(
         Ok(b) => Ed25519PublicKey(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1135,9 +1628,9 @@ async fn handle_get_wrap(
 async fn handle_get_checkpoint(
     State(state): State<PublicApiState>,
     Path((group_id_hex, blob_hash_hex)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/checkpoints/{blob_hash_hex}");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
@@ -1146,7 +1639,7 @@ async fn handle_get_checkpoint(
         Ok(b) => EntryHash(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1173,15 +1666,15 @@ async fn handle_put_revocation_ack(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
     method: Method,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/revocation-ack");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &method, &path, &body) {
+    let auth = match verify_request_signature(&state, &headers, &method, &uri, &body) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1234,14 +1727,14 @@ async fn handle_put_revocation_ack(
 async fn handle_list_revocation_acks(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/revocation-acks");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1267,15 +1760,15 @@ async fn handle_list_revocation_acks(
 async fn handle_register_invite(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/invites");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &uri, &body) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1325,9 +1818,9 @@ async fn handle_register_invite(
 async fn handle_get_invite(
     State(state): State<PublicApiState>,
     Path((group_id_hex, invite_id_hex)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/invites/{invite_id_hex}");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
@@ -1336,7 +1829,7 @@ async fn handle_get_invite(
         Ok(b) => InviteId(b),
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1406,13 +1899,24 @@ async fn handle_submit_invite(
     }
 }
 
+struct SseWatchStreamState {
+    store: Arc<RegistryStore>,
+    group_id: GroupId,
+    caller: Ed25519PublicKey,
+    backlog_q: VecDeque<crate::store::WatchEvent>,
+    rx: tokio::sync::broadcast::Receiver<crate::store::WatchEvent>,
+    auth_rx: tokio::sync::watch::Receiver<u64>,
+    _sse_guard: SseConnectionGuard,
+    closing: bool,
+}
+
 async fn handle_watch_sse(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
     Query(query): Query<SinceSeqQuery>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let path = format!("/v2/pens/{group_id_hex}/watch");
     let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
@@ -1421,7 +1925,7 @@ async fn handle_watch_sse(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
     };
@@ -1438,73 +1942,97 @@ async fn handle_watch_sse(
         return error_response(err);
     }
 
+    let sse_guard = match state.sse_tracker.try_acquire(group_id) {
+        Ok(g) => g,
+        Err(err) => return error_response(err),
+    };
+
     let (backlog, rx, auth_rx) = match state.store.subscribe_watch_with_auth(group_id, since_seq) {
         Ok(triple) => triple,
         Err(err) => return error_response(err),
     };
 
-    let caller = auth.caller;
-    let store = state.store.clone();
-    let backlog_q: VecDeque<_> = backlog.into_iter().collect();
+    let initial = SseWatchStreamState {
+        store: state.store.clone(),
+        group_id,
+        caller: auth.caller,
+        backlog_q: backlog.into_iter().collect(),
+        rx,
+        auth_rx,
+        _sse_guard: sse_guard,
+        closing: false,
+    };
 
-    let live_stream = stream::unfold(
-        (store, group_id, caller, backlog_q, rx, auth_rx),
-        |(store, group_id, caller, mut backlog_q, mut rx, mut auth_rx)| async move {
-            let is_still_authorized = || {
-                store
-                    .inspect_caller_role(group_id, &caller)
-                    .is_ok_and(|r| r.can_read_pen())
-            };
+    let live_stream = stream::unfold(initial, |mut st| async move {
+        if st.closing {
+            return None;
+        }
+        let is_still_authorized = |s: &SseWatchStreamState| {
+            s.store
+                .inspect_caller_role(s.group_id, &s.caller)
+                .is_ok_and(|r| r.can_read_pen())
+        };
 
-            while let Some(ev) = backlog_q.pop_front() {
-                if !is_still_authorized() {
-                    return None;
-                }
-                if let Ok(data) = serde_json::to_string(&ev) {
-                    return Some((
-                        Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
-                        (store, group_id, caller, backlog_q, rx, auth_rx),
-                    ));
-                }
+        while let Some(ev) = st.backlog_q.pop_front() {
+            if !is_still_authorized(&st) {
+                return None;
             }
+            if let Ok(data) = serde_json::to_string(&ev) {
+                return Some((
+                    Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
+                    st,
+                ));
+            }
+        }
 
-            loop {
-                if !is_still_authorized() {
-                    return None;
-                }
-                tokio::select! {
-                    biased;
-                    changed = auth_rx.changed() => {
-                        if changed.is_err() || !is_still_authorized() {
-                            return None;
-                        }
-                    }
-                    recv = rx.recv() => {
-                        match recv {
-                            Ok(ev) => {
-                                if !is_still_authorized() {
-                                    return None;
-                                }
-                                if let Ok(data) = serde_json::to_string(&ev) {
-                                    return Some((
-                                        Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
-                                        (store, group_id, caller, backlog_q, rx, auth_rx),
-                                    ));
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                if !is_still_authorized() {
-                                    return None;
-                                }
-                                continue;
-                            }
-                            Err(RecvError::Closed) => return None,
-                        }
+        loop {
+            if !is_still_authorized(&st) {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                changed = st.auth_rx.changed() => {
+                    if changed.is_err() || !is_still_authorized(&st) {
+                        return None;
                     }
                 }
+                recv = st.rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if !is_still_authorized(&st) {
+                                return None;
+                            }
+                            if let Ok(data) = serde_json::to_string(&ev) {
+                                return Some((
+                                    Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
+                                    st,
+                                ));
+                            }
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            if !is_still_authorized(&st) {
+                                return None;
+                            }
+                            // NEVER silently drop missed entries (#4322 #4): emit an explicit
+                            // `resync` event and immediately terminate the SSE stream so any
+                            // subscriber reconnects and refetches via `GET /entries?since_seq=...`.
+                            let data = serde_json::json!({
+                                "missed": skipped,
+                                "reason": "lagged",
+                            })
+                            .to_string();
+                            st.closing = true;
+                            return Some((
+                                Ok::<Event, Infallible>(Event::default().event("resync").data(data)),
+                                st,
+                            ));
+                        }
+                        Err(RecvError::Closed) => return None,
+                    }
+                }
             }
-        },
-    );
+        }
+    });
 
     let boxed: std::pin::Pin<Box<dyn Stream<Item = std::result::Result<Event, Infallible>> + Send>> =
         Box::pin(live_stream);
@@ -1669,18 +2197,144 @@ fn error_response(err: RegistryError) -> Response {
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": msg }),
         ),
-        RegistryError::Dag(dag_err) => {
-            let status = match dag_err {
-                hogman_dag::DagError::Unauthorized(_) => StatusCode::FORBIDDEN,
-                hogman_dag::DagError::Equivocation { .. }
-                | hogman_dag::DagError::RollbackRejected(_) => StatusCode::CONFLICT,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            json_no_store(status, serde_json::json!({ "error": dag_err.to_string() }))
+        RegistryError::Dag(dag_err) => match dag_err {
+            hogman_dag::DagError::SequenceConflict { owner_epoch, seq } => json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": dag_err.to_string(),
+                    "frozen": false,
+                    "owner_epoch": owner_epoch,
+                    "seq": seq,
+                }),
+            ),
+            hogman_dag::DagError::Unauthorized(_) => json_no_store(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": dag_err.to_string() }),
+            ),
+            hogman_dag::DagError::Equivocation { .. }
+            | hogman_dag::DagError::RollbackRejected(_) => json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": dag_err.to_string() }),
+            ),
+            other_dag => json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": other_dag.to_string() }),
+            ),
+        },
+        other => {
+            error!(error = %other, "public API internal server error");
+            json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal server error" }),
+            )
         }
-        other => json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "error": other.to_string() }),
-        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn normalize_authority_and_rate_limit_ip_rules() {
+        assert_eq!(
+            normalize_authority("Registry.Hogman.Network:443").unwrap(),
+            "registry.hogman.network"
+        );
+        assert_eq!(
+            normalize_authority("registry.hogman.network:80").unwrap(),
+            "registry.hogman.network"
+        );
+        assert_eq!(
+            normalize_authority("  127.0.0.1:8080  ").unwrap(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(normalize_authority("[::1]:443").unwrap(), "[::1]");
+        assert_eq!(normalize_authority("[::1]:8443").unwrap(), "[::1]:8443");
+
+        for bad in [
+            "",
+            "   ",
+            "registry.example/path",
+            "registry.example?q=1",
+            "registry.example#frag",
+            "user@registry.example",
+            "registry.example\nEvil: 1",
+            "registry.example\r\nEvil: 1",
+            "registry.example:0",
+            "registry.example:abc",
+            "registry.example:99999",
+            "bad host",
+        ] {
+            assert!(
+                normalize_authority(bad).is_err(),
+                "expected authority {bad:?} to be rejected"
+            );
+        }
+
+        // IPv6 /64 bucketing and IPv4-mapped IPv6 normalization (#4322 #10).
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234:dead:beef:cafe:9999".parse().unwrap();
+        let v6_other_net: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(v6_a), normalize_rate_limit_ip(v6_b));
+        assert_ne!(
+            normalize_rate_limit_ip(v6_a),
+            normalize_rate_limit_ip(v6_other_net)
+        );
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(mapped), v4);
+
+        // GenesisRateLimiter must bucket IPv6 host addresses within the same /64 together
+        // while isolating distinct /64 prefixes, and fold IPv4-mapped IPv6 into IPv4.
+        let limiter = GenesisRateLimiter::new(600, 1, 100);
+        let now = 1_700_000_000;
+        assert!(limiter.check_and_record(v6_a, now).is_ok());
+        assert!(
+            matches!(
+                limiter.check_and_record(v6_b, now),
+                Err(RegistryError::TooManyRequests(_))
+            ),
+            "second IPv6 host in same /64 must share rate-limit bucket"
+        );
+        assert!(
+            limiter.check_and_record(v6_other_net, now).is_ok(),
+            "different IPv6 /64 prefix must have independent bucket"
+        );
+        assert!(limiter.check_and_record(v4, now).is_ok());
+        assert!(
+            matches!(
+                limiter.check_and_record(mapped, now),
+                Err(RegistryError::TooManyRequests(_))
+            ),
+            "IPv4-mapped IPv6 must share bucket with IPv4 /32"
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_500_responses_never_leak_db_or_io_error_details() {
+        let db_err = RegistryError::Database(rusqlite::Error::InvalidPath(
+            "/secret/internal/sqlite/path.db".into(),
+        ));
+        let resp = error_response(db_err);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(text, r#"{"error":"internal server error"}"#);
+        assert!(!text.contains("sqlite"));
+        assert!(!text.contains("secret"));
+
+        let io_err = RegistryError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "/var/lib/hogman-registry/private.sqlite permission denied",
+        ));
+        let resp2 = error_response(io_err);
+        assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            String::from_utf8(body2.to_vec()).unwrap(),
+            r#"{"error":"internal server error"}"#
+        );
     }
 }

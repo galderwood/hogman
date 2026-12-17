@@ -1252,14 +1252,27 @@ mod tests {
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         }
 
-        // Start loopback echo app.
+        // Start loopback echo app (accept multiple connections because the
+        // client-side wrong-UID probe connects before closing locally).
         let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let app_addr = app_listener.local_addr().unwrap();
+        let app_cancel = CancellationToken::new();
+        let app_cancel_task = app_cancel.clone();
         let app_task = tokio::spawn(async move {
-            if let Ok((mut s, _)) = app_listener.accept().await {
-                let mut buf = [0u8; 64];
-                if let Ok(n) = s.read(&mut buf).await {
-                    let _ = s.write_all(&buf[..n]).await;
+            loop {
+                tokio::select! {
+                    _ = app_cancel_task.cancelled() => break,
+                    res = app_listener.accept() => {
+                        let Ok((mut s, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 64];
+                            if let Ok(n) = s.read(&mut buf).await
+                                && n > 0
+                            {
+                                let _ = s.write_all(&buf[..n]).await;
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -1323,6 +1336,7 @@ mod tests {
         assert_eq!(&reply, b"ping-bridge");
 
         cancel.cancel();
+        app_cancel.cancel();
         let _ = bridge_task.await;
         let _ = app_task.await;
         let _ = fs::remove_dir_all(&base);

@@ -109,12 +109,34 @@ struct RelayAclAckResponse {
 pub struct RelayTargetConfig {
     /// Canonical public relay URL (matched against `pens.pinned_relay_url` for Free pens).
     pub relay_url: String,
-    /// Internal admin endpoint base URL (`http://host:port` or `https://host:port`).
+    /// Internal admin endpoint base URL (`https://host:port` by default; `http://host:port`
+    /// ONLY when `allow_insecure_http == true`).
     pub admin_base_url: String,
     /// Optional Bearer token sent in `Authorization: Bearer <token>`.
     pub bearer_token: Option<String>,
     /// Optional TLS 1.3 pinned mTLS client config (required for `https://` targets).
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Explicitly allow plaintext `http://` admin targets (defaults to `false`; `#4322 #12`).
+    pub allow_insecure_http: bool,
+}
+
+impl RelayTargetConfig {
+    /// Validates scheme policy (`https://` required unless `allow_insecure_http == true`)
+    /// and pinned mTLS requirement for `https://` targets.
+    pub fn validate(&self) -> Result<()> {
+        let parsed = validate_target_url(
+            &self.admin_base_url,
+            self.allow_insecure_http,
+            "relay admin_base_url",
+        )?;
+        if parsed.scheme() == "https" && self.tls_config.is_none() {
+            return Err(RegistryError::Tls(format!(
+                "https relay target {:?} requires pinned TLS 1.3 client config",
+                self.admin_base_url
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for RelayTargetConfig {
@@ -124,6 +146,7 @@ impl fmt::Debug for RelayTargetConfig {
             .field("admin_base_url", &self.admin_base_url)
             .field("has_bearer", &self.bearer_token.is_some())
             .field("has_tls", &self.tls_config.is_some())
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -131,12 +154,31 @@ impl fmt::Debug for RelayTargetConfig {
 /// Configuration for the `ns1` `POST /v1/revoke-host` internal endpoint.
 #[derive(Clone)]
 pub struct Ns1TargetConfig {
-    /// Base URL of `ns1`'s internal revocation listener (`https://host:port` or `http://host:port`).
+    /// Base URL of `ns1`'s internal revocation listener (`https://host:port` by default;
+    /// `http://host:port` ONLY when `allow_insecure_http == true`).
     pub base_url: String,
     /// Optional TLS 1.3 pinned mTLS client config (required for `https://` targets).
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// Explicitly allow plaintext `http://` revocation URLs (defaults to `false`; `#4322 #12`).
+    pub allow_insecure_http: bool,
+}
+
+impl Ns1TargetConfig {
+    /// Validates scheme policy (`https://` required unless `allow_insecure_http == true`)
+    /// and pinned mTLS requirement for `https://` targets.
+    pub fn validate(&self) -> Result<()> {
+        let parsed =
+            validate_target_url(&self.base_url, self.allow_insecure_http, "ns1 revoke URL")?;
+        if parsed.scheme() == "https" && self.tls_config.is_none() {
+            return Err(RegistryError::Tls(format!(
+                "https ns1 target {:?} requires pinned TLS 1.3 client config",
+                self.base_url
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for Ns1TargetConfig {
@@ -145,8 +187,42 @@ impl fmt::Debug for Ns1TargetConfig {
             .field("base_url", &self.base_url)
             .field("has_tls", &self.tls_config.is_some())
             .field("timeout", &self.timeout)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
+}
+
+/// Parses and validates an outbound internal target URL (`relay` admin or `ns1` revoke).
+/// Refuses plaintext `http://` by default unless `allow_insecure_http == true` (`#4322 #12`).
+pub fn validate_target_url(raw_url: &str, allow_insecure_http: bool, label: &str) -> Result<Url> {
+    let parsed = Url::parse(raw_url)
+        .map_err(|err| RegistryError::Sync(format!("invalid {label} {raw_url:?}: {err}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !allow_insecure_http {
+                return Err(RegistryError::Tls(format!(
+                    "refusing plaintext http:// {label} {raw_url:?}: configure https:// with pinned mTLS or pass --allow-insecure-http explicitly"
+                )));
+            }
+        }
+        other => {
+            return Err(RegistryError::Sync(format!(
+                "unsupported URL scheme {other:?} in {label} {raw_url:?}"
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(RegistryError::Sync(format!(
+            "missing host in {label} {raw_url:?}"
+        )));
+    }
+    if parsed.port_or_known_default().is_none() {
+        return Err(RegistryError::Sync(format!(
+            "missing port in {label} {raw_url:?}"
+        )));
+    }
+    Ok(parsed)
 }
 
 struct RelayTargetState {
@@ -479,29 +555,33 @@ async fn post_acl_update(
     update: &RelayAclUpdate,
     timeout: Duration,
 ) -> Result<(StatusCode, Bytes)> {
+    target.validate()?;
     let url = format!("{}/internal/acl", target.admin_base_url.trim_end_matches('/'));
     let payload = serde_json::to_vec(update)
         .map_err(|err| RegistryError::Sync(format!("serialize ACL update: {err}")))?;
-    post_json_http1(
+    post_json_http1_with_policy(
         &url,
         Bytes::from(payload),
         target.bearer_token.as_deref(),
         target.tls_config.as_ref(),
         timeout,
+        target.allow_insecure_http,
     )
     .await
 }
 
 async fn send_ns1_revoke(target: &Ns1TargetConfig, notice: &Ns1RevokeNotice) -> Result<()> {
+    target.validate()?;
     let url = format!("{}/v1/revoke-host", target.base_url.trim_end_matches('/'));
     let payload = serde_json::to_vec(notice)
         .map_err(|err| RegistryError::Sync(format!("serialize ns1 revoke-host: {err}")))?;
-    let (status, body) = post_json_http1(
+    let (status, body) = post_json_http1_with_policy(
         &url,
         Bytes::from(payload),
         None,
         target.tls_config.as_ref(),
         target.timeout,
+        target.allow_insecure_http,
     )
     .await?;
     if !status.is_success() {
@@ -514,8 +594,8 @@ async fn send_ns1_revoke(target: &Ns1TargetConfig, notice: &Ns1RevokeNotice) -> 
     Ok(())
 }
 
-/// Sends a single HTTP/1.1 JSON `POST` over plain TCP (`http://`) or TLS 1.3 mTLS (`https://`)
-/// using `hyper` + `tokio-rustls` (`aws-lc-rs`, zero `ring`).
+/// Sends a single HTTP/1.1 JSON `POST` over TLS 1.3 mTLS (`https://`) using `hyper` +
+/// `tokio-rustls` (`aws-lc-rs`, zero `ring`). Refuses plaintext `http://` by default (`#4322 #12`).
 pub async fn post_json_http1(
     raw_url: &str,
     body: Bytes,
@@ -523,14 +603,21 @@ pub async fn post_json_http1(
     tls_config: Option<&Arc<rustls::ClientConfig>>,
     timeout: Duration,
 ) -> Result<(StatusCode, Bytes)> {
-    let parsed = Url::parse(raw_url)
-        .map_err(|err| RegistryError::Sync(format!("invalid URL {raw_url:?}: {err}")))?;
+    post_json_http1_with_policy(raw_url, body, bearer_token, tls_config, timeout, false).await
+}
+
+/// Sends a single HTTP/1.1 JSON `POST` over TLS 1.3 mTLS (`https://`) or, ONLY when
+/// `allow_insecure_http == true`, plain TCP (`http://`).
+pub async fn post_json_http1_with_policy(
+    raw_url: &str,
+    body: Bytes,
+    bearer_token: Option<&str>,
+    tls_config: Option<&Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+    allow_insecure_http: bool,
+) -> Result<(StatusCode, Bytes)> {
+    let parsed = validate_target_url(raw_url, allow_insecure_http, "internal target URL")?;
     let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(RegistryError::Sync(format!(
-            "unsupported URL scheme {scheme:?} in {raw_url:?}"
-        )));
-    }
     let host = parsed
         .host_str()
         .ok_or_else(|| RegistryError::Sync(format!("missing host in {raw_url:?}")))?
@@ -731,4 +818,61 @@ pub fn build_pinned_mtls_client_config(
 
 fn short_prefix(s: &str) -> &str {
     if s.len() >= 12 { &s[..12] } else { s }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refuses_plaintext_http_by_default_and_allows_explicit_opt_in() {
+        assert!(validate_target_url("http://127.0.0.1:9090", false, "relay").is_err());
+        assert!(validate_target_url("http://127.0.0.1:9090", true, "relay").is_ok());
+        assert!(validate_target_url("https://127.0.0.1:9443", false, "relay").is_ok());
+        assert!(validate_target_url("ftp://127.0.0.1:21", true, "relay").is_err());
+
+        let relay_http_default = RelayTargetConfig {
+            relay_url: "https://relay-1.example".to_owned(),
+            admin_base_url: "http://127.0.0.1:9090".to_owned(),
+            bearer_token: None,
+            tls_config: None,
+            allow_insecure_http: false,
+        };
+        assert!(relay_http_default.validate().is_err());
+
+        let relay_http_opt_in = RelayTargetConfig {
+            allow_insecure_http: true,
+            ..relay_http_default
+        };
+        assert!(relay_http_opt_in.validate().is_ok());
+
+        let ns1_http_default = Ns1TargetConfig {
+            base_url: "http://127.0.0.1:9091".to_owned(),
+            tls_config: None,
+            timeout: Duration::from_secs(1),
+            allow_insecure_http: false,
+        };
+        assert!(ns1_http_default.validate().is_err());
+
+        let ns1_http_opt_in = Ns1TargetConfig {
+            allow_insecure_http: true,
+            ..ns1_http_default
+        };
+        assert!(ns1_http_opt_in.validate().is_ok());
+
+        // post_json_http1 refuses plaintext http:// before attempting any network I/O.
+        let err = post_json_http1(
+            "http://127.0.0.1:1/internal/acl",
+            Bytes::from_static(b"{}"),
+            None,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("post_json_http1 must refuse plaintext http:// by default");
+        assert!(
+            err.to_string().contains("allow-insecure-http"),
+            "unexpected error: {err}"
+        );
+    }
 }

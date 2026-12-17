@@ -57,7 +57,7 @@ jobs:
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
-                Cargo.toml|Cargo.lock|deny.toml|crates/*/Cargo.toml|.github/workflows/security.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*/Cargo.toml|.github/workflows/security.yml)
                   run_deny=true
                   run_zizmor=true
                   ;;

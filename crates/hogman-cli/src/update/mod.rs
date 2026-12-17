@@ -20,13 +20,14 @@ pub use download::{
 pub use verifier::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SIG_LEN, MAX_BINARY_BYTES, MAX_MANIFEST_BYTES,
     MAX_PROMOTION_BYTES, MAX_SIG_BYTES, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIG_LEN,
-    PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64, PROMOTE_ED25519_PREFIX, PROMOTE_SIG_CONTEXT,
-    RELEASE_ED25519_PREFIX, RELEASE_SIG_CONTEXT, ReleaseKeyring, VerifiedPromotionStatement,
-    VerifiedReleaseManifest, build_v2_ed25519_message, build_v2_promote_ed25519_message,
-    parse_ed25519_spki_b64, parse_mldsa87_pub_b64, parse_mldsa87_raw_pubkey,
-    parse_mldsa87_sig_envelope, parse_mldsa87_sig_envelope_with_context, parse_signed_manifest,
-    validate_release_version, verify_promotion_statement, verify_release_manifest_dual_sig,
-    verify_sha256_bytes,
+    PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64, PINNED_PROMOTION_ED25519_SPKI_B64,
+    PINNED_PROMOTION_MLDSA87_PUB_B64, PROMOTE_ED25519_PREFIX, PROMOTE_SIG_CONTEXT,
+    PromotionKeyring, RELEASE_ED25519_PREFIX, RELEASE_SIG_CONTEXT, ReleaseKeyring,
+    VerifiedPromotionStatement, VerifiedReleaseManifest, build_v2_ed25519_message,
+    build_v2_promote_ed25519_message, parse_ed25519_spki_b64, parse_mldsa87_pub_b64,
+    parse_mldsa87_raw_pubkey, parse_mldsa87_sig_envelope, parse_mldsa87_sig_envelope_with_context,
+    parse_signed_manifest, validate_release_version, verify_promotion_statement,
+    verify_release_manifest_dual_sig, verify_sha256_bytes,
 };
 
 /// Filename of the `0600` monotonic release serial watermark inside `<state_dir>`.

@@ -32,8 +32,7 @@ pub trait EntryVerifier {
     /// Validates whether `wrap_alg` is supported by this verifier.
     fn check_wrap_alg_supported(&self, wrap_alg: WrapAlg) -> Result<()>;
 
-    /// Returns the current Unix timestamp (seconds) used for validating
-    /// `FreshnessAttestation.issued_at_unix <= now + FRESHNESS_MAX_FUTURE_SKEW_SECS`.
+    /// Returns the current Unix timestamp (seconds) for time-aware verification hooks.
     fn current_unix_secs(&self) -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -20,13 +20,14 @@ use url::Url;
 use super::download::{
     apply_update, check_for_update, cleanup_stale_windows_backups, platform_asset_name,
     refresh_windows_native_host_copy_if_present, validate_redirect_target,
-    validate_releases_base_url,
+    validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
-    PROMOTE_SIG_CONTEXT, RELEASE_SIG_CONTEXT, ReleaseKeyring, build_v2_ed25519_message,
-    build_v2_promote_ed25519_message, parse_ed25519_spki_b64, parse_mldsa87_pub_b64,
-    parse_semver, validate_release_version, verify_promotion_statement, verify_sha256_bytes,
+    PROMOTE_SIG_CONTEXT, PromotionKeyring, RELEASE_SIG_CONTEXT, ReleaseKeyring,
+    build_v2_ed25519_message, build_v2_promote_ed25519_message, parse_ed25519_spki_b64,
+    parse_mldsa87_pub_b64, parse_semver, validate_release_version, verify_promotion_statement,
+    verify_sha256_bytes,
 };
 use super::{read_update_serial, write_update_serial};
 
@@ -52,6 +53,7 @@ struct EphemeralSigner {
     ed: Ed25519KeyPair,
     pq: PqdsaKeyPair,
     keyring: ReleaseKeyring,
+    promotion_keyring: PromotionKeyring,
 }
 
 impl EphemeralSigner {
@@ -64,7 +66,14 @@ impl EphemeralSigner {
         let ed_pub: [u8; 32] = ed.public_key().as_ref().try_into().unwrap();
         let keyring =
             ReleaseKeyring::from_raw_keys(&[ed_pub], &[pq.public_key().as_ref()]).unwrap();
-        Self { ed, pq, keyring }
+        let promotion_keyring =
+            PromotionKeyring::from_raw_keys(&[ed_pub], &[pq.public_key().as_ref()]).unwrap();
+        Self {
+            ed,
+            pq,
+            keyring,
+            promotion_keyring,
+        }
     }
 
     fn sign_ed25519_v2(&self, manifest: &[u8]) -> Vec<u8> {
@@ -391,6 +400,11 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
     assert!(format!("{prod:?}").contains("ed25519_keys_count: 1"));
     assert!(format!("{prod:?}").contains("mldsa87_verifiers_count: 1"));
 
+    let prod_promo =
+        PromotionKeyring::production().expect("production promotion keyring must parse cleanly");
+    assert!(format!("{prod_promo:?}").contains("ed25519_keys_count: 1"));
+    assert!(format!("{prod_promo:?}").contains("mldsa87_verifiers_count: 1"));
+
     for spki in PINNED_ED25519_SPKI_B64 {
         parse_ed25519_spki_b64(spki).expect("pinned Ed25519 SPKI parses");
     }
@@ -580,9 +594,16 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     let base_url = spawn_mock_release_server(MockReleaseServerState { files, redirects }).await;
 
     // 1. `--check-only` verifies dual sig + serial without modifying binary or serial file.
-    let chk = check_for_update(&state_dir, Some(&base_url), None, "2.0.0", &signer.keyring)
-        .await
-        .expect("check_for_update must succeed");
+    let chk = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        None,
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("check_for_update must succeed");
     assert_eq!(chk.available_version, "2.0.1");
     assert_eq!(chk.release_serial, 500);
     assert!(!chk.up_to_date);
@@ -598,6 +619,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         None,
         "2.0.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect("apply_update must succeed");
@@ -615,6 +637,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         Some("v2.0.0"),
         "2.0.1",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect_err("rollback to serial 400 <= 500 must fail closed");
@@ -631,6 +654,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
             Some("v2.0.1"),
             "2.0.0",
             &signer.keyring,
+            &signer.promotion_keyring,
         )
         .await
         .is_err()
@@ -644,6 +668,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         Some("v2.0.2"),
         "2.0.1",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect_err("binary SHA-256 mismatch must fail closed");
@@ -659,6 +684,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         Some("v2.0.3"),
         "2.0.1",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect_err("redirect to untrusted host must be blocked");
@@ -770,9 +796,16 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // 2a. Cold-start (update_serial absent => 0): v2.1.0 MUST refuse signed v2.0.0!
     assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
-    let chk_dg = check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "2.1.0", &signer.keyring)
-        .await
-        .expect_err("cold-start check_for_update must reject v2.1.0 -> v2.0.0 downgrade");
+    let chk_dg = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        Some("v2.0.0"),
+        "2.1.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("cold-start check_for_update must reject v2.1.0 -> v2.0.0 downgrade");
     assert!(
         chk_dg.to_string().contains("downgrade") || chk_dg.to_string().contains("rollback"),
         "unexpected error: {chk_dg}"
@@ -784,6 +817,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         Some("v2.0.0"),
         "2.1.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect_err("cold-start apply_update must reject v2.1.0 -> v2.0.0 downgrade");
@@ -796,9 +830,16 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // 2b. Cold-start (update_serial absent => 0): v2.0.0 with signed v2.0.0 reports up_to_date
     //     without overwriting binary, AND `apply_update` pins the serial watermark (400)!
-    let chk_eq = check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "2.0.0", &signer.keyring)
-        .await
-        .expect("cold-start same-version check_for_update must succeed");
+    let chk_eq = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        Some("v2.0.0"),
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("cold-start same-version check_for_update must succeed");
     assert!(chk_eq.up_to_date);
     assert!(!chk_eq.updated);
     assert_eq!(
@@ -809,9 +850,16 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // Malformed installed version MUST return an error (never silently skip downgrade check!).
     assert!(
-        check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "not-a-semver", &signer.keyring)
-            .await
-            .is_err(),
+        check_for_update(
+            &state_dir,
+            Some(&base_url),
+            Some("v2.0.0"),
+            "not-a-semver",
+            &signer.keyring,
+            &signer.promotion_keyring,
+        )
+        .await
+        .is_err(),
         "malformed current_version must fail closed"
     );
 
@@ -822,6 +870,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         Some("v2.0.0"),
         "v2.0.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect("cold-start same-version apply_update must report up_to_date");
@@ -842,6 +891,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         Some("v2.2.0"),
         "2.1.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect("upgrade v2.1.0 -> v2.2.0 must succeed");
@@ -927,6 +977,8 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     let ed_pub: [u8; 32] = signer.ed.public_key().as_ref().try_into().unwrap();
     let keyring_slow =
         ReleaseKeyring::from_raw_keys(&[ed_pub], &[signer.pq.public_key().as_ref()]).unwrap();
+    let promo_keyring_slow =
+        PromotionKeyring::from_raw_keys(&[ed_pub], &[signer.pq.public_key().as_ref()]).unwrap();
     let state_dir_slow = state_dir.clone();
     let target_bin_slow = target_bin.clone();
     let race_url_slow = race_url.clone();
@@ -940,6 +992,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
             Some("v2.3.0"),
             "2.2.0",
             &keyring_slow,
+            &promo_keyring_slow,
         )
         .await
     });
@@ -953,6 +1006,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         Some("v2.4.0"),
         "2.2.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect("higher-serial concurrent update must succeed");
@@ -998,7 +1052,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
         &manifest,
         "v2.0.5",
         900,
-        &signer.keyring,
+        &signer.promotion_keyring,
     )
     .expect("valid signed promotion statement must verify");
     assert_eq!(verified.version, "v2.0.5");
@@ -1006,6 +1060,22 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     assert_eq!(verified.decision_ref, "D-90");
     assert_eq!(verified.staging_signoff_ref, "#4064");
     assert_eq!(verified.cutover_decision_ref, "D-99");
+
+    // R2-C1: Distinct PromotionKeyring rejects promotion statements signed only by ReleaseKeyring!
+    let separate_promo_signer = EphemeralSigner::generate();
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &valid_ed,
+            &valid_pq,
+            &manifest,
+            "v2.0.5",
+            900,
+            &separate_promo_signer.promotion_keyring,
+        )
+        .is_err(),
+        "dedicated PromotionKeyring MUST reject release-key-only promotion signatures"
+    );
 
     // 2. Release-context signature (`hogman-client-release-v2`) replayed as promotion MUST fail closed!
     let rel_ed = signer.sign_ed25519_v2(&valid_promo);
@@ -1018,7 +1088,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             &manifest,
             "v2.0.5",
             900,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "release-context Ed25519 sig replayed as promotion MUST fail closed"
@@ -1031,7 +1101,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             &manifest,
             "v2.0.5",
             900,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "release-context ML-DSA-87 sig replayed as promotion MUST fail closed"
@@ -1046,7 +1116,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             b"other manifest bytes",
             "v2.0.5",
             900,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "mismatched manifest SHA-256 MUST fail closed"
@@ -1059,7 +1129,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             &manifest,
             "v2.0.5",
             901,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "mismatched serial MUST fail closed"
@@ -1072,7 +1142,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             &manifest,
             "v2.0.6",
             900,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "mismatched version MUST fail closed"
@@ -1089,7 +1159,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
         &manifest,
         "v2.0.5",
         900,
-        &signer.keyring,
+        &signer.promotion_keyring,
     )
     .expect_err("decision_ref == cutover_decision_ref MUST fail closed");
     assert!(eq_err.to_string().contains("must differ"), "{eq_err}");
@@ -1107,7 +1177,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
             &manifest,
             "v2.0.5",
             900,
-            &signer.keyring,
+            &signer.promotion_keyring,
         )
         .is_err(),
         "CRLF promotion statement MUST fail closed"
@@ -1144,9 +1214,16 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     })
     .await;
 
-    let chk_err = check_for_update(&state_dir, Some(&base_url), None, "2.0.0", &signer.keyring)
-        .await
-        .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail check_for_update");
+    let chk_err = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        None,
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail check_for_update");
     assert!(chk_err.to_string().contains("hogman-PROMOTION"), "{chk_err}");
 
     let app_err = apply_update(
@@ -1156,6 +1233,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
         None,
         "2.0.0",
         &signer.keyring,
+        &signer.promotion_keyring,
     )
     .await
     .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail apply_update");
@@ -1229,19 +1307,31 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
 
     let base_url = spawn_mock_release_server(MockReleaseServerState { files, redirects }).await;
 
-    let lookalike_err =
-        check_for_update(&state_dir, Some(&base_url), Some("v2.1.0"), "2.0.0", &signer.keyring)
-            .await
-            .expect_err("lookalike host redirect must fail closed");
+    let lookalike_err = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        Some("v2.1.0"),
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("lookalike host redirect must fail closed");
     assert!(
         lookalike_err.to_string().contains("hogman-SHA256SUMS"),
         "{lookalike_err}"
     );
 
-    let oversize_err =
-        check_for_update(&state_dir, Some(&base_url), Some("v2.1.1"), "2.0.0", &signer.keyring)
-            .await
-            .expect_err("oversized manifest response body must fail closed");
+    let oversize_err = check_for_update(
+        &state_dir,
+        Some(&base_url),
+        Some("v2.1.1"),
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("oversized manifest response body must fail closed");
     assert!(
         oversize_err.to_string().contains("exceeds limit")
             || oversize_err.to_string().contains("exceeded maximum limit"),
@@ -1272,8 +1362,14 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
     tokio::spawn(async move {
         let _ = axum::serve(listener, hop_app).await;
     });
-    let hop_err =
-        check_for_update(&state_dir, Some(&hop_base), Some("v2.1.2"), "2.0.0", &signer.keyring)
+    let hop_err = check_for_update(
+        &state_dir,
+        Some(&hop_base),
+        Some("v2.1.2"),
+        "2.0.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
             .await
             .expect_err(">5 redirect hops must fail closed");
     assert!(
@@ -1308,5 +1404,52 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
     assert_eq!(std::fs::read(&nh_copy).unwrap(), updated_bytes);
     let _ = asset;
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_staged_fd_rehash_rewinds_and_rejects_unix_inode_swap() {
+    use std::io::Write as _;
+
+    let dir = temp_dir("open-fd-rehash");
+    let staged = dir.join(".hogman-update-fd.tmp");
+    let payload = b"#!/bin/sh\necho verified-binary\n";
+    let expected_sha: [u8; 32] = digest(&SHA256, payload).as_ref().try_into().unwrap();
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .unwrap();
+    file.write_all(payload).unwrap();
+    file.sync_all().unwrap();
+
+    // Cursor is at EOF right after write; verify_open_staged_file_sha256 MUST rewind and pass.
+    verify_open_staged_file_sha256(&mut file, &staged, &expected_sha)
+        .expect("open staged fd matching dev/ino and sha256 must pass");
+
+    // Wrong digest MUST fail closed.
+    let bad_sha = [0xAA; 32];
+    assert!(
+        verify_open_staged_file_sha256(&mut file, &staged, &bad_sha).is_err(),
+        "wrong digest must fail closed"
+    );
+
+    // On Unix, replacing the staged path with a different inode while our fd stays open
+    // MUST be detected via (dev, ino) mismatch before rename!
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&staged).unwrap();
+        std::fs::write(&staged, payload).unwrap();
+        let err = verify_open_staged_file_sha256(&mut file, &staged, &expected_sha)
+            .expect_err("path-swapped staged file with new inode MUST fail closed");
+        assert!(
+            err.to_string().contains("dev/ino"),
+            "expected dev/ino mismatch error, got: {err}"
+        );
+    }
+
+    drop(file);
     let _ = std::fs::remove_dir_all(&dir);
 }

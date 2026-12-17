@@ -3,7 +3,7 @@
 use anyhow::Context;
 use url::Url;
 
-use crate::update::{ReleaseKeyring, apply_update, check_for_update};
+use crate::update::{PromotionKeyring, ReleaseKeyring, apply_update, check_for_update};
 
 use super::CliContext;
 
@@ -14,6 +14,7 @@ pub(super) async fn run_update(
     releases_base_url: Option<Url>,
 ) -> anyhow::Result<()> {
     let keyring = ReleaseKeyring::production()?;
+    let promotion_keyring = PromotionKeyring::production()?;
     let outcome = if check_only {
         check_for_update(
             &ctx.state_dir,
@@ -21,6 +22,7 @@ pub(super) async fn run_update(
             version.as_deref(),
             crate::CRATE_VERSION,
             &keyring,
+            &promotion_keyring,
         )
         .await?
     } else {
@@ -33,6 +35,7 @@ pub(super) async fn run_update(
             version.as_deref(),
             crate::CRATE_VERSION,
             &keyring,
+            &promotion_keyring,
         )
         .await?
     };

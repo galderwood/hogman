@@ -578,7 +578,6 @@ impl AuthorityState {
             self.head_seq,
             entry.body.prev_hash.as_bytes(),
             &op.freshness_attestation,
-            verifier.current_unix_secs(),
         )?;
 
         let new_rec_epoch = op.new_recovery_epoch;

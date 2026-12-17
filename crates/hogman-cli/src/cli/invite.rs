@@ -20,7 +20,7 @@ use crate::ops::{create_invite, parse_invite_id_hex, unix_now_secs};
 use crate::registry_client::{RegistryClient, redact_invite_tokens};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus, validate_control_plane_url,
+    PenLifecycleStatus, PendingInviteOwnerPin, validate_control_plane_url,
 };
 
 use super::terminal::{default_device_name, read_secret_line_no_echo, sanitize_cli_display};
@@ -190,11 +190,18 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     };
     let effective_registry = bundle_registry_url.unwrap_or(args.registry);
     let validated_relays = parse_and_validate_relays(&bundle.relay_urls, ctx.allow_insecure_http)?;
-    let relays_owner_verified = bundle.has_verified_owner_signature();
-    if !validated_relays.is_empty() && !relays_owner_verified {
+    let owner_sig_verified = bundle.has_verified_owner_signature(&invite_id);
+    let active_pk_owner = bundle.effective_active_pk_owner();
+    let bundle_owner_epoch = bundle.owner_epoch.max(1);
+    let bundle_owner_dir_seq = if owner_sig_verified {
+        bundle.owner_dir_seq
+    } else {
+        0
+    };
+    if !validated_relays.is_empty() && !owner_sig_verified {
         tracing::warn!(
             group_id = %bundle.group_id.to_hex(),
-            "InviteBundle relay_urls are not signed by pk_owner; treating as advisory bootstrap relays only"
+            "InviteBundle relay_urls are not signed by active pk_owner for this invite_id; treating as advisory bootstrap relays only"
         );
     }
 
@@ -235,13 +242,16 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         bundle.group_id,
         bundle.genesis_hash,
         bundle.pk_owner,
+        active_pk_owner,
+        bundle_owner_epoch,
+        bundle_owner_dir_seq,
         invite_id,
         &secret,
         &bind_key,
         &meta,
         effective_registry.clone(),
         validated_relays.clone(),
-        relays_owner_verified,
+        owner_sig_verified,
         bundle.pen_slug.clone(),
         bundle.pen_apex.clone(),
         false,
@@ -273,17 +283,21 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     let no_service = args.no_service;
     let no_browser_setup = args.no_browser_setup;
 
-    // Step 5: Persist pending pen record (head_seq = 0, expires_at from bundle) ONLY after Step-2 submit succeeded!
+    // Step 5: Persist pending pen record (head_seq = 0, expires_at + owner_epoch/owner_dir_seq pins
+    // from bundle) ONLY after Step-2 submit succeeded!
     persist_joined_pen_record(
         &ctx.state_dir,
         prepared.group_id,
         prepared.genesis_hash,
         prepared.pk_owner,
+        active_pk_owner,
+        bundle_owner_epoch,
+        bundle_owner_dir_seq,
         prepared.device_pubkey,
         prepared.requested_server,
         submit_client.base_url().clone(),
         validated_relays,
-        relays_owner_verified,
+        owner_sig_verified,
         bundle.pen_slug,
         bundle.pen_apex,
         Some(bundle.expires_at_unix),
@@ -356,6 +370,9 @@ fn run_join_offline(
         gid,
         pinned_genesis_hash,
         pinned_pk_owner,
+        pinned_pk_owner,
+        1,
+        0,
         invite_id,
         secret,
         &bind_key,
@@ -517,13 +534,16 @@ fn prepare_join_submission(
     gid: GroupId,
     pinned_genesis_hash: EntryHash,
     pinned_pk_owner: Ed25519PublicKey,
+    active_pk_owner: Ed25519PublicKey,
+    bundle_owner_epoch: u64,
+    bundle_owner_dir_seq: u64,
     inv_id: InviteId,
     invite_secret: &InviteSecret,
     bind_key: &hogman_dag::BindKey,
     meta: &InviteSubmissionMeta,
     registry: Url,
     relays: Vec<Url>,
-    relays_owner_verified: bool,
+    owner_sig_verified: bool,
     pen_slug: String,
     apex: String,
     persist_record_immediately: bool,
@@ -570,17 +590,20 @@ fn prepare_join_submission(
             gid,
             pinned_genesis_hash,
             pinned_pk_owner,
+            active_pk_owner,
+            bundle_owner_epoch,
+            bundle_owner_dir_seq,
             device_pubkey,
             meta.requested_server,
             registry,
             relays,
-            relays_owner_verified,
+            owner_sig_verified,
             pen_slug.clone(),
             apex,
             None,
         )?
     } else {
-        1
+        bundle_owner_epoch.max(1)
     };
 
     Ok(PreparedJoin {
@@ -607,11 +630,14 @@ fn persist_joined_pen_record(
     gid: GroupId,
     pinned_genesis_hash: EntryHash,
     pinned_pk_owner: Ed25519PublicKey,
+    active_pk_owner: Ed25519PublicKey,
+    bundle_owner_epoch: u64,
+    bundle_owner_dir_seq: u64,
     device_pubkey: Ed25519PublicKey,
     requested_server: bool,
     registry: Url,
     relays: Vec<Url>,
-    relays_owner_verified: bool,
+    owner_sig_verified: bool,
     pen_slug: String,
     apex: String,
     pending_invite_expires_at_unix: Option<i64>,
@@ -624,9 +650,22 @@ fn persist_joined_pen_record(
         pinned_pk_owner,
         device_pubkey,
     );
+    let pinned_owner_epoch = bundle_owner_epoch.max(1);
+    rec.owner_epoch = pinned_owner_epoch;
+    rec.min_owner_epoch = pinned_owner_epoch;
+    rec.max_attestation_owner_epoch = pinned_owner_epoch;
+    rec.pk_owner = active_pk_owner;
     rec.registry_url = registry;
-    if relays_owner_verified && !relays.is_empty() {
-        rec.owner_signed_relay_urls = relays.clone();
+    if owner_sig_verified {
+        rec.directory_seq = bundle_owner_dir_seq;
+        rec.pending_invite_owner_pin = Some(PendingInviteOwnerPin {
+            owner_epoch: pinned_owner_epoch,
+            active_pk_owner,
+            owner_dir_seq: bundle_owner_dir_seq,
+        });
+        if !relays.is_empty() {
+            rec.owner_signed_relay_urls = relays.clone();
+        }
     }
     rec.allowed_relay_urls = relays;
     rec.pen_slug = pen_slug;
@@ -672,6 +711,9 @@ pub fn execute_join_with_secret(
         gid,
         pinned_genesis_hash,
         pinned_pk_owner,
+        pinned_pk_owner,
+        1,
+        0,
         inv_id,
         invite_secret,
         &bind_key,

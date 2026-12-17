@@ -276,6 +276,20 @@ impl MockRegistry {
         }
     }
 
+    /// Test-only rogue-registry fault injection: overwrites (or clears) the stored
+    /// `SignedDirectorySnapshot` for `group_id` bypassing monotonic `dir_seq` checks.
+    #[allow(dead_code)]
+    pub fn force_directory_snapshot(
+        &self,
+        group_id: &GroupId,
+        snapshot: Option<(u64, u64, u64, Vec<u8>)>,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(pen) = guard.pens.get_mut(group_id) {
+            pen.directory = snapshot;
+        }
+    }
+
     /// Returns a stored `WrappedGmk` CBOR blob by [`WrapBlobKey`].
     pub fn get_wrap_blob(&self, key: WrapBlobKey) -> Option<Vec<u8>> {
         self.inner

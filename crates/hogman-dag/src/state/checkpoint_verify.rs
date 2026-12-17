@@ -385,11 +385,10 @@ pub(super) fn validate_and_hydrate_checkpoint(
         .insert(cp_seq, (blob.min_sig_alg, blob.min_wrap_alg));
     spine.active_seqs.insert(cp_seq);
 
-    let anchor_checkpoint_seq = if spine.entries.len() as u64 == cp_seq {
-        None
-    } else {
-        Some(cp_seq)
-    };
+    // Cold-start hydration builds snapshots starting at `cp_seq` (not for intermediate spine ops
+    // `2..cp_seq`), so `cp_seq` is always the checkpoint anchor even when no non-spine entries
+    // preceded the checkpoint.
+    let anchor_checkpoint_seq = Some(cp_seq);
 
     let active_checkpoint = Arc::new(ActiveCheckpoint {
         entry_hash: cp_hash,

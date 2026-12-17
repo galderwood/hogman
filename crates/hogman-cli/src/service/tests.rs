@@ -289,7 +289,12 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     assert!(xml_escape_plist_string("test", "bad\nline").is_err());
     assert!(xml_escape_plist_string("test", "bad\rline").is_err());
     assert!(xml_escape_plist_string("test", "bad\0nul").is_err());
-    assert!(render_launchd_plist("network.hogman.daemon", &["/a\nb".to_owned()]).is_err());
+    assert!(render_launchd_plist(ServiceKind::Daemon, &["/a\nb".to_owned()]).is_err());
+    assert!(
+        render_launchd_plist(ServiceKind::Hostd, &["/usr/local/bin/hogman-hostd".to_owned()])
+            .is_err(),
+        "Hostd plist without --config MUST fail closed"
+    );
 
     let env = ServiceEnv {
         platform: ServicePlatform::Launchd,
@@ -382,9 +387,41 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         }
     ));
     let hostd_plist = std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
+    let expected_hostd_cfg =
+        super::resolve_clean_absolute_path(&state_dir.join("hostd.json")).unwrap();
+    let expected_keepalive_xml = format!(
+        "    <key>KeepAlive</key>\n    <dict>\n        <key>PathState</key>\n        <dict>\n            <key>{}</key>\n            <true/>\n        </dict>\n    </dict>",
+        xml_escape_plist_string("expected hostd.json", expected_hostd_cfg.to_str().unwrap())
+            .unwrap()
+    );
     assert!(hostd_plist.contains("<string>network.hogman.hostd</string>"));
     assert!(hostd_plist.contains("<string>serve</string>"));
     assert!(hostd_plist.contains("<string>--config</string>"));
+    assert!(
+        hostd_plist.contains(&expected_keepalive_xml),
+        "Hostd launchd plist MUST gate KeepAlive on PathState of hostd.json:\n{hostd_plist}"
+    );
+    assert!(
+        !hostd_plist.contains("<key>KeepAlive</key>\n    <true/>"),
+        "Hostd launchd plist MUST NOT use unconditional KeepAlive=true:\n{hostd_plist}"
+    );
+    assert!(
+        !hostd_plist.contains("<key>RunAtLoad</key>"),
+        "Hostd launchd plist MUST NOT crash-loop via RunAtLoad before hostd.json exists:\n{hostd_plist}"
+    );
+
+    // Also verify XML escaping inside Hostd PathState key when path contains special XML chars.
+    let escaped_hostd = render_launchd_plist(
+        ServiceKind::Hostd,
+        &[
+            "/opt/hogman-hostd".to_owned(),
+            "serve".to_owned(),
+            "--config".to_owned(),
+            "/opt/a&b<c>/hostd.json".to_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(escaped_hostd.contains("<key>/opt/a&amp;b&lt;c&gt;/hostd.json</key>\n            <true/>"));
 
     // Refuse overwriting a symlink at plist target.
     #[cfg(unix)]
@@ -801,7 +838,7 @@ fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
     let wd_sid = format!("O:{me}D:P(A;;FA;;;{me})(A;;0x00080000;;;S-1-1-0)");
     assert!(verify_windows_sddl_security(&wd_sid, me, false).is_err());
 
-    // 6. Users (BU / S-1-5-32-545) with FW / WD / WO / SD / CC / DC / 0x00000002 / 0x00000004 rejected!
+    // 6. Users (BU / S-1-5-32-545) with FW / WD / WO / SD / CC / DC / LC / RP / LCRC / RPRC / WP / SW / hex write bits rejected!
     for bad_right in [
         "FW",
         "WD",
@@ -809,6 +846,12 @@ fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
         "SD",
         "CC",
         "DC",
+        "LC",
+        "RP",
+        "LCRC",
+        "RPRC",
+        "DT",
+        "CR",
         "WP",
         "SW",
         "0x00000002",
@@ -824,6 +867,33 @@ fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
             "Users (BU) with {bad_right} must be rejected"
         );
     }
+
+    // 6b. Callback object allow ACE (`ZA`) MUST be enforced as an Allow ACE!
+    let za_write = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;FW;;;BU)");
+    assert!(
+        verify_windows_sddl_security(&za_write, me, false).is_err(),
+        "ZA callback object allow ACE with write rights MUST be rejected"
+    );
+    let za_lcrc = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;LCRC;;;WD)");
+    assert!(
+        verify_windows_sddl_security(&za_lcrc, me, false).is_err(),
+        "ZA callback object allow ACE with LCRC MUST be rejected"
+    );
+    let za_ro = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;FRFX;;;BU)");
+    verify_windows_sddl_security(&za_ro, me, false)
+        .expect("ZA callback object allow ACE with read/execute only passes");
+
+    // 6c. Creator Owner (`CO`) `IO` flag MUST be parsed in exact 2-char chunks (no substring false-positive)!
+    let co_fake_io = format!("O:{me}D:P(A;;FA;;;{me})(A;XIOY;GA;;;CO)");
+    assert!(
+        verify_windows_sddl_security(&co_fake_io, me, false).is_err(),
+        "CO ACE with 'IO' straddling 2-char flag boundary ('XIOY') MUST be rejected"
+    );
+    let co_no_io = format!("O:{me}D:P(A;;FA;;;{me})(A;OICI;GA;;;CO)");
+    assert!(
+        verify_windows_sddl_security(&co_no_io, me, false).is_err(),
+        "CO ACE without IO flag MUST be rejected"
+    );
 
     // 7. Authenticated Users (AU / S-1-5-11) with GA / modify rejected!
     for bad_sddl in [

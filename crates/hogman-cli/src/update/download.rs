@@ -1,7 +1,7 @@
 //! Safe HTTPS download, host-allowlisted redirects, streaming SHA-256 verification,
 //! and atomic self-binary replacement for `hogman update` (`M3`, `#4330`).
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,8 +15,9 @@ use url::Url;
 use crate::service::{verify_executable_binary, verify_windows_staging_dir_acl};
 
 use super::verifier::{
-    MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_PROMOTION_BYTES, MAX_SIG_BYTES, ReleaseKeyring,
-    VerifiedReleaseManifest, parse_semver, validate_release_version, verify_promotion_statement,
+    MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_PROMOTION_BYTES, MAX_SIG_BYTES, PromotionKeyring,
+    ReleaseKeyring, VerifiedReleaseManifest, parse_semver, validate_release_version,
+    verify_promotion_statement,
 };
 use super::{
     ensure_update_serial_not_symlink, read_update_serial, read_update_serial_unlocked,
@@ -264,6 +265,7 @@ async fn fetch_and_verify_manifest(
     base_url: &Url,
     requested_version: Option<&str>,
     keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<(String, VerifiedReleaseManifest)> {
     let (tag, expected_ver) = match requested_version {
         Some(raw) => normalize_requested_version(raw)?,
@@ -337,7 +339,7 @@ async fn fetch_and_verify_manifest(
         &manifest_bytes,
         &tag,
         verified.serial,
-        keyring,
+        promotion_keyring,
     )?;
 
     Ok((tag, verified))
@@ -351,14 +353,21 @@ pub async fn check_for_update(
     requested_version: Option<&str>,
     current_version: &str,
     keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
     let base_url = match releases_base_url {
         Some(u) => u.clone(),
         None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
     };
     let client = build_update_http_client(&base_url)?;
-    let (_tag, verified) =
-        fetch_and_verify_manifest(&client, &base_url, requested_version, keyring).await?;
+    let (_tag, verified) = fetch_and_verify_manifest(
+        &client,
+        &base_url,
+        requested_version,
+        keyring,
+        promotion_keyring,
+    )
+    .await?;
 
     let last_seen_serial = read_update_serial(state_dir)?;
     let asset_name = platform_asset_name()?;
@@ -399,6 +408,7 @@ pub async fn apply_update(
     requested_version: Option<&str>,
     current_version: &str,
     keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
     let verified_target = verify_executable_binary(target_binary_path)?;
     let base_url = match releases_base_url {
@@ -406,8 +416,14 @@ pub async fn apply_update(
         None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
     };
     let client = build_update_http_client(&base_url)?;
-    let (tag, verified) =
-        fetch_and_verify_manifest(&client, &base_url, requested_version, keyring).await?;
+    let (tag, verified) = fetch_and_verify_manifest(
+        &client,
+        &base_url,
+        requested_version,
+        keyring,
+        promotion_keyring,
+    )
+    .await?;
 
     let last_seen_serial = read_update_serial(state_dir)?;
     let asset_name = platform_asset_name()?;
@@ -521,7 +537,7 @@ async fn download_verify_and_commit_binary(
 
     let stage_res: anyhow::Result<u64> = async {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -569,11 +585,10 @@ async fn download_verify_and_commit_binary(
         }
 
         file.sync_all()?;
-        drop(file);
 
-        // Hold ONE exclusive `.state.lock` across the final serial re-check, atomic binary
-        // replacement, and serial watermark persistence so concurrent `hogman update` runs
-        // can never race a lower serial over a higher serial.
+        // Hold ONE exclusive `.state.lock` across the final serial re-check, open-fd re-hash,
+        // atomic binary replacement, and serial watermark persistence so concurrent
+        // `hogman update` runs can never race a lower serial over a higher serial.
         crate::state::ensure_private_dir(state_dir)?;
         let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
         ensure_update_serial_not_symlink(state_dir)?;
@@ -584,8 +599,9 @@ async fn download_verify_and_commit_binary(
             );
         }
 
-        // Re-verify target is still not a symlink and re-hash the staged temp binary under
-        // `.state.lock` immediately before atomic rename (defeats TOCTOU staging tamper).
+        // Re-verify target is still not a symlink and re-hash the open staged File fd under
+        // `.state.lock` (binding fstat `(dev, ino)` to `tmp_path` on Unix) immediately before
+        // atomic rename (defeats TOCTOU path-swap / staging tamper).
         let target_lmeta = std::fs::symlink_metadata(verified_target)?;
         if target_lmeta.file_type().is_symlink() || !target_lmeta.file_type().is_file() {
             bail!(
@@ -593,7 +609,8 @@ async fn download_verify_and_commit_binary(
                 verified_target.display()
             );
         }
-        verify_staged_file_sha256(&tmp_path, expected_sha256)?;
+        verify_open_staged_file_sha256(&mut file, &tmp_path, expected_sha256)?;
+        drop(file);
 
         replace_binary_atomic(&tmp_path, verified_target, parent)?;
         #[cfg(windows)]
@@ -623,24 +640,39 @@ async fn download_verify_and_commit_binary(
     }
 }
 
-fn verify_staged_file_sha256(path: &Path, expected_sha256: &[u8; 32]) -> anyhow::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("failed opening staged binary '{}' for re-hash", path.display()))?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+pub(super) fn verify_open_staged_file_sha256(
+    file: &mut std::fs::File,
+    path: &Path,
+    expected_sha256: &[u8; 32],
+) -> anyhow::Result<()> {
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
         bail!(
             "refusing non-regular staged binary '{}'",
             path.display()
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pmeta = std::fs::symlink_metadata(path).with_context(|| {
+            format!("failed stating staged binary '{}' before commit", path.display())
+        })?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_file() {
+            bail!(
+                "refusing symlink or non-regular staged binary '{}'",
+                path.display()
+            );
+        }
+        if fmeta.dev() != pmeta.dev() || fmeta.ino() != pmeta.ino() {
+            bail!(
+                "staged binary '{}' changed on disk (dev/ino mismatch) before commit",
+                path.display()
+            );
+        }
+    }
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("failed rewinding staged binary '{}' for re-hash", path.display()))?;
     let mut hasher = DigestContext::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -725,8 +757,21 @@ pub(super) fn refresh_windows_native_host_copy_if_present(
         hex::encode(rand_suffix)
     ));
     let copy_res: anyhow::Result<()> = (|| {
-        std::fs::copy(updated_binary, &tmp_copy)?;
-        verify_staged_file_sha256(&tmp_copy, expected_sha256)?;
+        let mut src = std::fs::File::open(updated_binary)?;
+        let mut dst_opts = std::fs::OpenOptions::new();
+        dst_opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts
+                .mode(0o755)
+                .custom_flags(crate::state::unix_o_nofollow());
+        }
+        let mut dst = dst_opts.open(&tmp_copy)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        verify_open_staged_file_sha256(&mut dst, &tmp_copy, expected_sha256)?;
+        drop(dst);
         replace_binary_atomic(&tmp_copy, &native_host, &bin_dir)?;
         cleanup_stale_windows_backups(&bin_dir);
         Ok(())

@@ -37,7 +37,8 @@ pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
     KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
-    PenClientRecord, PenLifecycleStatus, PendingSignedOp, ReactivatedDevice,
+    PenClientRecord, PenLifecycleStatus, PendingInviteOwnerPin, PendingSignedOp,
+    ReactivatedDevice,
     assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
     encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
 };

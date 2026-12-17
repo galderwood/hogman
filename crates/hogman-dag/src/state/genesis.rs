@@ -151,7 +151,6 @@ impl AuthorityState {
             0,
             &[0u8; 32],
             &g.freshness_attestation,
-            verifier.current_unix_secs(),
         )?;
 
         let mut active_devices = BTreeMap::new();

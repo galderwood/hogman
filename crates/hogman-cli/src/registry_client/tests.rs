@@ -639,6 +639,9 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
         pinned_handle: None,
         expires_at_unix: now + 3600,
         owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 0,
+        active_pk_owner: None,
     };
     let enc_bundle = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
     let fth = hash_fetch_token(&secret.fetch_token());

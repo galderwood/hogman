@@ -182,8 +182,8 @@ pub use crate::acme_proof::{
     verify_acme_grant_proof_bundle_with_freshness, verify_acme_owner_rotate,
     verify_acme_recovery_rotate, verify_acme_root_grant, verify_acme_subpen_delegation,
     verify_acme_subpen_grant, verify_freshness_attestation, verify_freshness_attestation_pinned,
-    verify_freshness_attestation_with_expiry, verify_pen_slug_binding,
-    verify_pen_slug_binding_status,
+    verify_freshness_attestation_with_expiry, verify_freshness_attestation_with_ttl,
+    verify_pen_slug_binding, verify_pen_slug_binding_status,
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{

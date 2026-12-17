@@ -26,7 +26,8 @@ use hogman_dag::{
     sign_epoch_freshness_attestation, sign_freshness_attestation,
     sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_relay_url,
     verify_acme_grant_proof_bundle_with_freshness, verify_freshness_attestation,
-    verify_freshness_attestation_pinned, verify_pen_slug_binding, wrap_gmk,
+    verify_freshness_attestation_pinned, verify_freshness_attestation_with_ttl,
+    verify_pen_slug_binding, wrap_gmk,
 };
 
 fn test_now_unix() -> i64 {
@@ -1316,17 +1317,46 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
     pen.state.apply_entry(renewed_grant_entry, None).unwrap();
     let ep2_bundle = pen.state.acme_grant_proof_bundle(&grant_ep2).unwrap();
 
-    // Day-91+ steady-state renewal: unpinned verify rejects expired attestation,
-    // while pinned verify succeeds without requiring the offline recovery phrase!
-    assert!(
-        ep2_bundle
-            .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
-            .is_err(),
-        "unpinned verify MUST reject expired attestation at Day 91+"
-    );
+    // R2-C2: Day-91+ steady-state renewal MUST keep working through BOTH `verify` and
+    // `verify_pinned` without rotating or bringing the offline 24-word recovery phrase online,
+    // while explicit short-lived TTL helpers (`verify_with_freshness` /
+    // `verify_freshness_attestation_with_ttl`) still reject expired attestations!
+    ep2_bundle
+        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
+        .expect("R2-C2: AcmeGrantProofBundle::verify MUST succeed past Day 90 without rotation");
     ep2_bundle
         .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, None, day_91, 2, 2)
         .expect("pinned steady-state verify MUST succeed past Day 90 without offline recovery");
+    assert!(
+        ep2_bundle
+            .verify_with_freshness(&pen.group_id, &grant_ep2, &host_pk, None, day_91)
+            .is_err(),
+        "explicit short-lived verify_with_freshness MUST reject expired attestation at Day 91+"
+    );
+    assert!(
+        verify_freshness_attestation_with_ttl(
+            &pen.state.genesis_pk_owner(),
+            &pen.state.genesis_pk_recovery(),
+            pen.state.key_rotations(),
+            &ep2_bundle.freshness_attestation,
+            day_91,
+        )
+        .is_err(),
+        "explicit verify_freshness_attestation_with_ttl MUST reject expired attestation at Day 91+"
+    );
+    // Grant expiry ITSELF is still strictly enforced past Day 90!
+    assert!(
+        ep2_bundle
+            .verify(
+                &pen.group_id,
+                &grant_ep2,
+                &host_pk,
+                None,
+                Some(day_91 + 7 * 86_400),
+            )
+            .is_err(),
+        "AcmeGrantProofBundle::verify MUST still reject expired CertGrant"
+    );
     // Pinned verifier at high-water mark (2, 1) MUST reject old epoch-1 bundle even before expiry!
     assert!(matches!(
         ep1_bundle.verify_pinned(&pen.group_id, &grant_ep1, &host_pk, None, now_unix, 2, 1),
@@ -1488,4 +1518,64 @@ fn lower_directory_snapshot_legacy_cbor_without_key_6_decodes_cleanly() {
         encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &bad_decoded).is_err(),
         "invalid relay URL present in key 6 MUST fail closed"
     );
+}
+
+#[test]
+fn slow_clock_device_can_apply_fresh_genesis_rotate_owner_and_rotate_recovery() {
+    use hogman_dag::{EntryVerifier, StrictV2Verifier};
+
+    struct SlowClockVerifier(i64);
+    impl EntryVerifier for SlowClockVerifier {
+        fn verify_entry_signatures(&self, entry: &SignedLogEntry) -> hogman_dag::Result<EntryHash> {
+            StrictV2Verifier.verify_entry_signatures(entry)
+        }
+        fn check_sig_alg_supported(&self, sig_alg: SigAlg) -> hogman_dag::Result<()> {
+            StrictV2Verifier.check_sig_alg_supported(sig_alg)
+        }
+        fn check_wrap_alg_supported(&self, wrap_alg: WrapAlg) -> hogman_dag::Result<()> {
+            StrictV2Verifier.check_wrap_alg_supported(wrap_alg)
+        }
+        fn current_unix_secs(&self) -> i64 {
+            self.0
+        }
+    }
+
+    // Build Genesis + RotateOwner + RotateRecoveryKey with real current wall clock, then
+    // replay all three on a device whose clock is 1 hour (3600s > 120s) behind!
+    let mut pen = TestPen::new();
+    let genesis_entry = pen.state.entry(1).unwrap().clone();
+    let (_old_owner_sk, rot_owner_entry) = pen.rotate_owner();
+    let rot_rec_entry = pen.rotate_recovery();
+
+    let slow_now = test_now_unix() - 3_600;
+    let slow_verifier = SlowClockVerifier(slow_now);
+
+    let mut replayed =
+        AuthorityState::from_genesis_with_verifier(genesis_entry.clone(), &slow_verifier)
+            .expect("slow-clock device MUST apply fresh Genesis embedded attestation");
+    replayed
+        .apply_entry_with_verifier(rot_owner_entry.clone(), None, &slow_verifier)
+        .expect("slow-clock device MUST apply fresh RotateOwner embedded attestation");
+    replayed
+        .apply_entry_with_verifier(rot_rec_entry.clone(), None, &slow_verifier)
+        .expect("slow-clock device MUST apply fresh RotateRecoveryKey embedded attestation");
+    replayed
+        .verify_latest_freshness_attestation_pinned(slow_now, 2, 2)
+        .expect("pinned steady-state attestation verification MUST tolerate slow clock");
+
+    // Cold-start checkpoint replay on the slow-clock device must also succeed cleanly.
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin_and_verifier(
+        &[genesis_entry, rot_owner_entry, rot_rec_entry],
+        Some(&cp_entry),
+        Some(&cp_blob),
+        &pen.genesis_hash,
+        &pen.state.genesis_pk_owner(),
+        2,
+        &[],
+        &slow_verifier,
+    )
+    .expect("slow-clock cold-start replay MUST succeed");
+    assert_eq!(cold.owner_epoch(), 2);
+    assert_eq!(cold.recovery_epoch(), 2);
 }

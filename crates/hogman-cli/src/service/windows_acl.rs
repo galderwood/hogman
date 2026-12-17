@@ -67,6 +67,20 @@ fn is_trusted_windows_owner(owner: &str, current_user_sid: &str) -> bool {
         || owner.eq_ignore_ascii_case(WINDOWS_TRUSTED_INSTALLER_SID)
 }
 
+fn ace_flags_contains_flag(ace_flags: &str, want: &str) -> bool {
+    if ace_flags.is_empty()
+        || !ace_flags.len().is_multiple_of(2)
+        || !ace_flags.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let upper = ace_flags.to_ascii_uppercase();
+    upper
+        .as_bytes()
+        .chunks_exact(2)
+        .any(|chunk| chunk == want.as_bytes())
+}
+
 fn is_trusted_write_trustee(trustee: &str, current_user_sid: &str, ace_flags: &str) -> bool {
     if is_trusted_windows_owner(trustee, current_user_sid) {
         return true;
@@ -75,21 +89,50 @@ fn is_trusted_write_trustee(trustee: &str, current_user_sid: &str, ace_flags: &s
     if trustee.eq_ignore_ascii_case("OW") || trustee.eq_ignore_ascii_case("S-1-3-4") {
         return true;
     }
-    // `CO` (Creator Owner) with `IO` (Inherit-Only) is standard on `C:\Program Files` and
-    // applies only to newly created child objects, never to existing binaries/directories.
+    // `CO` (Creator Owner) with exact `IO` (Inherit-Only) flag is standard on
+    // `C:\Program Files` and applies only to newly created child objects, never to
+    // existing binaries/directories.
     if (trustee.eq_ignore_ascii_case("CO") || trustee.eq_ignore_ascii_case("S-1-3-0"))
-        && ace_flags.to_ascii_uppercase().contains("IO")
+        && ace_flags_contains_flag(ace_flags, "IO")
     {
         return true;
     }
     false
 }
 
-fn is_safe_read_only_sddl_code(code: &str) -> bool {
-    matches!(
-        code,
-        "FR" | "FX" | "GR" | "GX" | "RC" | "LC" | "LO" | "RP"
-    )
+/// Maps standard MS-DTYP §2.5.1.1 2-character SDDL rights codes to their exact Windows
+/// file/directory/generic/standard access-mask bits.
+///
+/// Crucially, `LC` (`0x0000_0004` = `FILE_APPEND_DATA` / `FILE_ADD_SUBDIRECTORY`) and
+/// `RP` (`0x0000_0010` = `FILE_WRITE_EA`) map directly to forbidden write bits in
+/// [`WINDOWS_FORBIDDEN_WRITE_MASK`] and are rejected. Non-file write codes (`CC`, `SW`, `WP`,
+/// registry codes, or unrecognized codes) return `None` and fail closed.
+fn sddl_right_code_to_mask(code: &str) -> Option<u32> {
+    match code {
+        // Generic rights
+        "GA" => Some(0x1000_0000), // GENERIC_ALL
+        "GR" => Some(0x8000_0000), // GENERIC_READ
+        "GW" => Some(0x4000_0000), // GENERIC_WRITE
+        "GX" => Some(0x2000_0000), // GENERIC_EXECUTE
+        // Standard rights
+        "SD" => Some(0x0001_0000), // DELETE
+        "RC" => Some(0x0002_0000), // READ_CONTROL
+        "WD" => Some(0x0004_0000), // WRITE_DAC
+        "WO" => Some(0x0008_0000), // WRITE_OWNER
+        // File access rights
+        "FA" => Some(0x001F_01FF), // FILE_ALL_ACCESS
+        "FR" => Some(0x0012_0089), // FILE_GENERIC_READ
+        "FW" => Some(0x0012_0116), // FILE_GENERIC_WRITE
+        "FX" => Some(0x0012_00A0), // FILE_GENERIC_EXECUTE
+        // Specific file/directory bit-level SDDL codes (bits 0..=8)
+        "DC" => Some(0x0000_0002), // FILE_WRITE_DATA / FILE_ADD_FILE
+        "LC" => Some(0x0000_0004), // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY (forbidden!)
+        "RP" => Some(0x0000_0010), // FILE_WRITE_EA (forbidden!)
+        "DT" => Some(0x0000_0040), // FILE_DELETE_CHILD (forbidden!)
+        "LO" => Some(0x0000_0080), // FILE_READ_ATTRIBUTES (read-only)
+        "CR" => Some(0x0000_0100), // FILE_WRITE_ATTRIBUTES (forbidden!)
+        _ => None,
+    }
 }
 
 fn verify_read_only_rights(rights: &str, trustee: &str) -> anyhow::Result<()> {
@@ -97,36 +140,39 @@ fn verify_read_only_rights(rights: &str, trustee: &str) -> anyhow::Result<()> {
     if trimmed.is_empty() {
         bail!("refusing Windows Allow ACE with empty rights field for trustee '{trustee}'");
     }
-    if let Some(hex_part) = trimmed
+    let mask = if let Some(hex_part) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        let mask = u32::from_str_radix(hex_part, 16).map_err(|_| {
+        u32::from_str_radix(hex_part, 16).map_err(|_| {
             anyhow::anyhow!(
                 "refusing Windows Allow ACE with malformed hex rights '{trimmed}' for trustee '{trustee}'"
             )
-        })?;
-        if (mask & WINDOWS_FORBIDDEN_WRITE_MASK) != 0 {
+        })?
+    } else {
+        if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
             bail!(
-                "refusing Windows Allow ACE granting write/modify/DACL/owner rights ({trimmed}) to '{trustee}'"
+                "refusing Windows Allow ACE with unrecognized rights token '{trimmed}' for trustee '{trustee}'"
             );
         }
-        return Ok(());
-    }
+        let upper = trimmed.to_ascii_uppercase();
+        let mut combined_mask = 0u32;
+        for chunk in upper.as_bytes().chunks_exact(2) {
+            let code = std::str::from_utf8(chunk).expect("ASCII letters");
+            let Some(bits) = sddl_right_code_to_mask(code) else {
+                bail!(
+                    "refusing Windows Allow ACE with disallowed or unrecognized right '{code}' ({trimmed}) for trustee '{trustee}'"
+                );
+            };
+            combined_mask |= bits;
+        }
+        combined_mask
+    };
 
-    if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if (mask & WINDOWS_FORBIDDEN_WRITE_MASK) != 0 {
         bail!(
-            "refusing Windows Allow ACE with unrecognized rights token '{trimmed}' for trustee '{trustee}'"
+            "refusing Windows Allow ACE granting write/append/modify/DACL/owner rights ({trimmed}, mask=0x{mask:08x}) to '{trustee}'"
         );
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    for chunk in upper.as_bytes().chunks_exact(2) {
-        let code = std::str::from_utf8(chunk).expect("ASCII letters");
-        if !is_safe_read_only_sddl_code(code) {
-            bail!(
-                "refusing Windows Allow ACE granting write/modify/DACL/owner right '{code}' ({trimmed}) to '{trustee}'"
-            );
-        }
     }
     Ok(())
 }
@@ -267,9 +313,9 @@ fn parse_dacl_flags_and_aces(dacl: &str) -> anyhow::Result<(&str, Vec<&str>)> {
 ///   `allow_missing_owner` is `true` and `O:` is absent.
 /// - DACL (`D:`) must be present, must not declare `NO_DACL`, and must contain at least one ACE
 ///   (null/empty DACLs allow Everyone full control).
-/// - Every Allow ACE (`A`, `OA`, `XA`) whose trustee is Everyone (`WD`/`S-1-1-0`), Authenticated
-///   Users (`AU`/`S-1-5-11`), Users (`BU`/`S-1-5-32-545`), or any other untrusted SID must NOT
-///   grant any write, append, create-child, delete, WRITE_DAC, WRITE_OWNER, or generic-write bit.
+/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) whose trustee is Everyone (`WD`/`S-1-1-0`),
+///   Authenticated Users (`AU`/`S-1-5-11`), Users (`BU`/`S-1-5-32-545`), or any other untrusted SID
+///   must NOT grant any write, append, create-child, delete, WRITE_DAC, WRITE_OWNER, or generic-write bit.
 pub fn verify_windows_sddl_security(
     sddl: &str,
     current_user_sid: &str,
@@ -316,9 +362,9 @@ pub fn verify_windows_sddl_security(
             bail!("malformed Windows ACE '{ace}' with empty trustee SID");
         }
         let is_allow = match ace_type.as_str() {
-            "A" | "OA" | "XA" => true,
-            "D" | "OD" | "XD" | "AU" | "AL" | "OU" | "OL" | "ML" | "RA" | "SP" | "XU" | "ZA"
-            | "TL" | "FL" => false,
+            "A" | "OA" | "XA" | "ZA" => true,
+            "D" | "OD" | "XD" | "AU" | "AL" | "OU" | "OL" | "ML" | "RA" | "SP" | "XU" | "TL"
+            | "FL" => false,
             other => bail!("malformed Windows ACE with unrecognized type '{other}'"),
         };
         if is_allow && !is_trusted_write_trustee(trustee, trimmed_sid, ace_flags) {

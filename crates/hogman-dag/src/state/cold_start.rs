@@ -358,7 +358,6 @@ impl AuthorityState {
                         op.rollback_to_seq,
                         entry.body.prev_hash.as_bytes(),
                         &op.freshness_attestation,
-                        verifier.current_unix_secs(),
                     )?;
 
                     retired_owner_pks.insert(cur_pk_owner);
@@ -471,7 +470,6 @@ impl AuthorityState {
                         entry.body.seq.saturating_sub(1),
                         entry.body.prev_hash.as_bytes(),
                         &op.freshness_attestation,
-                        verifier.current_unix_secs(),
                     )?;
 
                     retired_rec_pks.insert(cur_pk_recovery);

@@ -156,7 +156,6 @@ impl AuthorityState {
             rb_seq,
             expected_prev.as_bytes(),
             &op.freshness_attestation,
-            verifier.current_unix_secs(),
         )?;
 
         // Monotonic GMK epoch across rollback (Quint Edge Case #3).

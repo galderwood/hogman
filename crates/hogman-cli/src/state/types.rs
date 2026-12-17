@@ -349,6 +349,19 @@ pub struct AutoRenewAuditEntry {
     pub expires_at_unix: i64,
 }
 
+/// Pending owner-authenticated invite pin recorded on `hogman join` when an
+/// `InviteBundle`'s `owner_sig` verified against `active_pk_owner` and `invite_id` (`R2-1`).
+///
+/// Cross-checked against the verified Layer-0 [`AuthorityState`] on the joiner's first sync
+/// (rejecting epoch downgrades or mismatched `active_pk_owner` at `owner_epoch`) and cleared
+/// once reconciled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInviteOwnerPin {
+    pub owner_epoch: u64,
+    pub active_pk_owner: Ed25519PublicKey,
+    pub owner_dir_seq: u64,
+}
+
 /// Persisted metadata and runtime key state for one joined/owned pen.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PenClientRecord {
@@ -434,6 +447,11 @@ pub struct PenClientRecord {
     /// used by `DaemonRuntime` to clean up expired pending joins automatically (`#4392`, `#4395`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_invite_expires_at_unix: Option<i64>,
+    /// Pending owner-authenticated invite pin recorded on `hogman join` (`R2-1`),
+    /// cross-checked against Layer-0 `AuthorityState` on the first verified sync and cleared
+    /// once reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_invite_owner_pin: Option<PendingInviteOwnerPin>,
     /// Monotonic `(gmk_epoch, shares_seq)` rollback pin per active host (`SignedHostShares`).
     #[serde(default)]
     pub host_shares_pins: BTreeMap<Ed25519PublicKey, (u64, u64)>,
@@ -559,6 +577,7 @@ impl PenClientRecord {
             directory,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            pending_invite_owner_pin: None,
             host_shares_pins: BTreeMap::new(),
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,
@@ -614,6 +633,7 @@ impl PenClientRecord {
             directory: None,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            pending_invite_owner_pin: None,
             host_shares_pins: BTreeMap::new(),
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,

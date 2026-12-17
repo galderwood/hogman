@@ -465,15 +465,17 @@ impl AcmeGrantProofBundle {
     ///
     /// Pass `dns_scope_commit = None` for RootPen grants and `Some(&commit)` for Sub-Pen grants.
     /// Requires `now_unix = Some(now)` and enforces:
-    /// - `self.expires_at_unix > now`
-    /// - Mandatory recovery-signed [`FreshnessAttestation`] with strict
-    ///   `(owner_epoch, recovery_epoch)` equality and `now < attestation.expires_at_unix`
-    ///   (unpinned first-pin verifier policy).
+    /// - Grant expiry: `self.expires_at_unix > now`
+    /// - Contiguous `key_rotations` replay from Genesis `(1, 1)` to `(owner_epoch, recovery_epoch)`
+    /// - Mandatory recovery-signed embedded [`FreshnessAttestation`] with strict
+    ///   `(owner_epoch, recovery_epoch)` equality, structural TTL bounds (`0 < TTL <= 90d`),
+    ///   and strict Ed25519 verification under active `pk_recovery` — without failing on
+    ///   `now >= attestation.expires_at_unix` so Day-91+ steady-state ACME renewals keep working
+    ///   without rotating or bringing the offline 24-word recovery phrase online (`R2-C2`).
     ///
-    /// Already-pinned steady-state verifiers that persist `(max_attestation_owner_epoch,
-    /// max_attestation_recovery_epoch)` should use [`Self::verify_pinned`] so Day-91
-    /// steady-state certificate renewal never requires pulling an offline 24-word recovery
-    /// phrase out of cold storage.
+    /// Verifiers persisting monotonic `(max_attestation_owner_epoch, max_attestation_recovery_epoch)`
+    /// high-water marks should use [`Self::verify_pinned`]; callers explicitly requiring a
+    /// short-lived unexpired freshness attestation should use [`Self::verify_with_freshness`].
     pub fn verify(
         &self,
         group_id: &GroupId,
@@ -484,11 +486,11 @@ impl AcmeGrantProofBundle {
     ) -> Result<()> {
         let now = now_unix.ok_or_else(|| {
             DagError::Unauthorized(
-                "AcmeGrantProofBundle verification requires explicit now_unix for mandatory freshness_attestation"
+                "AcmeGrantProofBundle verification requires explicit now_unix for grant expiry"
                     .to_owned(),
             )
         })?;
-        self.verify_inner(group_id, grant_id, host_pubkey, dns_scope_commit, now, true, 1, 1)
+        self.verify_inner(group_id, grant_id, host_pubkey, dns_scope_commit, now, false, 1, 1)
     }
 
     /// End-to-end zero-CBOR verification for an already-pinned verifier (`ns1`, `hostd`,
@@ -578,7 +580,7 @@ impl AcmeGrantProofBundle {
             ));
         }
         if enforce_freshness_expiry {
-            verify_freshness_attestation(
+            verify_freshness_attestation_with_ttl(
                 &self.genesis_pk_owner,
                 &self.genesis_pk_recovery,
                 &self.key_rotations,
@@ -663,7 +665,7 @@ impl AcmeGrantProofBundle {
     }
 
     /// Strictly verifies this proof bundle AND enforces `now_unix < freshness_attestation.expires_at_unix`
-    /// (`M1`, unpinned first-pin policy).
+    /// and future clock skew bounds for explicit short-lived freshness attestations.
     pub fn verify_with_freshness(
         &self,
         group_id: &GroupId,
@@ -672,12 +674,15 @@ impl AcmeGrantProofBundle {
         dns_scope_commit: Option<&DnsScopeCommit>,
         now_unix: i64,
     ) -> Result<()> {
-        self.verify(
+        self.verify_inner(
             group_id,
             grant_id,
             host_pubkey,
             dns_scope_commit,
-            Some(now_unix),
+            now_unix,
+            true,
+            1,
+            1,
         )
     }
 }
@@ -745,17 +750,33 @@ fn validate_freshness_shape(
     Ok(())
 }
 
+fn validate_freshness_structural(issued_at_unix: i64, expires_at_unix: i64) -> Result<()> {
+    if issued_at_unix <= 0 {
+        return Err(DagError::Unauthorized(
+            "freshness attestation issued_at_unix must be positive".to_owned(),
+        ));
+    }
+    if expires_at_unix <= issued_at_unix {
+        return Err(DagError::Unauthorized(
+            "freshness attestation expires_at_unix must be > issued_at_unix".to_owned(),
+        ));
+    }
+    let ttl = i128::from(expires_at_unix) - i128::from(issued_at_unix);
+    if ttl > i128::from(FRESHNESS_MAX_TTL_SECS) {
+        return Err(DagError::Unauthorized(format!(
+            "freshness attestation TTL {ttl}s exceeds maximum {FRESHNESS_MAX_TTL_SECS}s (90d)"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_freshness_window(
     issued_at_unix: i64,
     expires_at_unix: i64,
     now_unix: i64,
     enforce_expiry: bool,
 ) -> Result<()> {
-    if issued_at_unix <= 0 {
-        return Err(DagError::Unauthorized(
-            "freshness attestation issued_at_unix must be positive".to_owned(),
-        ));
-    }
+    validate_freshness_structural(issued_at_unix, expires_at_unix)?;
     if i128::from(issued_at_unix)
         > i128::from(now_unix) + i128::from(FRESHNESS_MAX_FUTURE_SKEW_SECS)
     {
@@ -763,20 +784,9 @@ fn validate_freshness_window(
             "freshness attestation issued_at_unix {issued_at_unix} exceeds now_unix {now_unix} + {FRESHNESS_MAX_FUTURE_SKEW_SECS}s skew"
         )));
     }
-    if expires_at_unix <= issued_at_unix {
-        return Err(DagError::Unauthorized(
-            "freshness attestation expires_at_unix must be > issued_at_unix".to_owned(),
-        ));
-    }
     if enforce_expiry && now_unix >= expires_at_unix {
         return Err(DagError::Unauthorized(format!(
             "freshness attestation expired at {expires_at_unix} (now {now_unix})"
-        )));
-    }
-    let ttl = i128::from(expires_at_unix) - i128::from(issued_at_unix);
-    if ttl > i128::from(FRESHNESS_MAX_TTL_SECS) {
-        return Err(DagError::Unauthorized(format!(
-            "freshness attestation TTL {ttl}s exceeds maximum {FRESHNESS_MAX_TTL_SECS}s (90d)"
         )));
     }
     Ok(())
@@ -890,9 +900,11 @@ pub fn sign_epoch_freshness_attestation(
 /// `RotateOwner`, and `RotateRecoveryKey` log entries.
 ///
 /// Enforces exact `(group_id, owner_epoch, recovery_epoch, head_seq, head_hash)` equality,
-/// bounded issuance window (`issued_at_unix <= now_unix + 120`, `0 < TTL <= 90d`), and strict
-/// Ed25519 verification under `expected_pk_recovery`. Does NOT reject expired attestations so
-/// historical Layer-0 logs remain deterministically replayable past Day 90.
+/// structural bounds (`issued_at_unix > 0`, `expires_at_unix > issued_at_unix`, `TTL <= 90d`),
+/// and strict Ed25519 verification under `expected_pk_recovery`. Intentionally skips wall-clock
+/// expiry and future clock-skew checks (`issued_at > now + 120s`) so historical Layer-0 logs
+/// remain deterministically replayable past Day 90 and devices with a slow clock can always
+/// apply fresh rotations.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_embedded_freshness_attestation(
     expected_pk_recovery: &Ed25519PublicKey,
@@ -902,7 +914,6 @@ pub(crate) fn verify_embedded_freshness_attestation(
     expected_head_seq: u64,
     expected_head_hash: &[u8; 32],
     attestation: &FreshnessAttestation,
-    now_unix: i64,
 ) -> Result<()> {
     if attestation.sig_alg != SigAlg::Ed25519 {
         return Err(DagError::Crypto(format!(
@@ -939,12 +950,7 @@ pub(crate) fn verify_embedded_freshness_attestation(
         attestation.head_seq,
         &attestation.head_hash,
     )?;
-    validate_freshness_window(
-        attestation.issued_at_unix,
-        attestation.expires_at_unix,
-        now_unix,
-        false,
-    )?;
+    validate_freshness_structural(attestation.issued_at_unix, attestation.expires_at_unix)?;
     let sig = Ed25519Signature::from_slice(&attestation.signature)?;
     let payload = freshness_attestation_payload(
         &attestation.group_id,
@@ -962,26 +968,11 @@ pub(crate) fn verify_embedded_freshness_attestation(
         })
 }
 
-/// Strictly verifies a recovery-signed [`FreshnessAttestation`] anchored to
-/// `(genesis_pk_owner, genesis_pk_recovery)` and contiguous `key_rotations` at `now_unix` (`M1`).
-///
-/// Enforces:
-/// - Deterministic `group_id == BLAKE3("hogman-v2-group-id" || genesis_pk_owner || genesis_pk_recovery)`
-/// - Contiguous key rotation replay from Genesis `(1, 1)`
-/// - Strict epoch equality: `chain.owner_epoch == attestation.owner_epoch` AND
-///   `chain.recovery_epoch == attestation.recovery_epoch` (refuses both truncated retired-owner
-///   chains AND old-epoch attestation replays!)
-/// - Bounded clock window (`issued_at_unix > 0`, `issued_at_unix <= now_unix + 120`,
-///   `expires_at_unix > issued_at_unix`, TTL `<= 90d`, and `now_unix < expires_at_unix`
-///   whenever `enforce_expiry == true`)
-/// - Strict Ed25519 verification under active `pk_recovery` (rejecting weak/small-order keys).
-pub fn verify_freshness_attestation_with_expiry(
+fn verify_freshness_attestation_core(
     genesis_pk_owner: &Ed25519PublicKey,
     genesis_pk_recovery: &Ed25519PublicKey,
     key_rotations: &[KeyRotationProof],
     attestation: &FreshnessAttestation,
-    now_unix: i64,
-    enforce_expiry: bool,
 ) -> Result<()> {
     if attestation.sig_alg != SigAlg::Ed25519 {
         return Err(DagError::Crypto(format!(
@@ -994,12 +985,6 @@ pub fn verify_freshness_attestation_with_expiry(
         attestation.recovery_epoch,
         attestation.head_seq,
         &attestation.head_hash,
-    )?;
-    validate_freshness_window(
-        attestation.issued_at_unix,
-        attestation.expires_at_unix,
-        now_unix,
-        enforce_expiry,
     )?;
 
     let chain = replay_key_rotations(
@@ -1037,9 +1022,45 @@ pub fn verify_freshness_attestation_with_expiry(
     })
 }
 
-/// Strictly verifies a recovery-signed [`FreshnessAttestation`] at `now_unix` with expiry
-/// enforcement (`now_unix < expires_at_unix`, suitable for unpinned first-pin verifiers).
-pub fn verify_freshness_attestation(
+/// Strictly verifies a recovery-signed [`FreshnessAttestation`] anchored to
+/// `(genesis_pk_owner, genesis_pk_recovery)` and contiguous `key_rotations` at `now_unix`.
+///
+/// Enforces:
+/// - Deterministic `group_id == BLAKE3("hogman-v2-group-id" || genesis_pk_owner || genesis_pk_recovery)`
+/// - Contiguous key rotation replay from Genesis `(1, 1)`
+/// - Strict epoch equality: `chain.owner_epoch == attestation.owner_epoch` AND
+///   `chain.recovery_epoch == attestation.recovery_epoch` (refuses both truncated retired-owner
+///   chains AND old-epoch attestation replays!)
+/// - Bounded clock window (`issued_at_unix > 0`, `issued_at_unix <= now_unix + 120`,
+///   `expires_at_unix > issued_at_unix`, TTL `<= 90d`, and `now_unix < expires_at_unix`
+///   whenever `enforce_expiry == true`)
+/// - Strict Ed25519 verification under active `pk_recovery` (rejecting weak/small-order keys).
+pub fn verify_freshness_attestation_with_expiry(
+    genesis_pk_owner: &Ed25519PublicKey,
+    genesis_pk_recovery: &Ed25519PublicKey,
+    key_rotations: &[KeyRotationProof],
+    attestation: &FreshnessAttestation,
+    now_unix: i64,
+    enforce_expiry: bool,
+) -> Result<()> {
+    validate_freshness_window(
+        attestation.issued_at_unix,
+        attestation.expires_at_unix,
+        now_unix,
+        enforce_expiry,
+    )?;
+    verify_freshness_attestation_core(
+        genesis_pk_owner,
+        genesis_pk_recovery,
+        key_rotations,
+        attestation,
+    )
+}
+
+/// Strictly verifies an explicit short-lived recovery-signed [`FreshnessAttestation`] at
+/// `now_unix`, enforcing BOTH forward clock skew (`issued_at_unix <= now_unix + 120`) and
+/// wall-clock TTL expiry (`now_unix < expires_at_unix`).
+pub fn verify_freshness_attestation_with_ttl(
     genesis_pk_owner: &Ed25519PublicKey,
     genesis_pk_recovery: &Ed25519PublicKey,
     key_rotations: &[KeyRotationProof],
@@ -1056,32 +1077,50 @@ pub fn verify_freshness_attestation(
     )
 }
 
-/// Strictly verifies a recovery-signed [`FreshnessAttestation`] for an already-pinned verifier
-/// (`hostd`, `hogman-cli`, `hogman-mobile`, or pinned `ns1`):
+/// Strictly verifies a recovery-signed [`FreshnessAttestation`] at `now_unix` with TTL expiry
+/// enforcement (`now_unix < expires_at_unix`); delegates to [`verify_freshness_attestation_with_ttl`].
+pub fn verify_freshness_attestation(
+    genesis_pk_owner: &Ed25519PublicKey,
+    genesis_pk_recovery: &Ed25519PublicKey,
+    key_rotations: &[KeyRotationProof],
+    attestation: &FreshnessAttestation,
+    now_unix: i64,
+) -> Result<()> {
+    verify_freshness_attestation_with_ttl(
+        genesis_pk_owner,
+        genesis_pk_recovery,
+        key_rotations,
+        attestation,
+        now_unix,
+    )
+}
+
+/// Strictly verifies a recovery-signed [`FreshnessAttestation`] using epoch-bound / pinned
+/// verification semantics (`hostd`, `hogman-cli`, `hogman-mobile`, `ns1`):
 /// - Enforces strict `(owner_epoch, recovery_epoch)` equality against `key_rotations`,
 /// - Enforces persisted monotonic high-water marks
 ///   `attestation.owner_epoch >= min_att_owner_epoch` and
 ///   `attestation.recovery_epoch >= min_att_recovery_epoch`,
-/// - Enforces valid signature and issuance window (`issued_at_unix <= now_unix + 120`, `0 < TTL <= 90d`),
-/// - Does NOT reject expired steady-state attestations past Day 90 so offline 24-word recovery
-///   phrases are never needed for normal renewals.
+/// - Enforces valid signature and structural TTL bounds (`issued_at_unix > 0`,
+///   `expires_at_unix > issued_at_unix`, `0 < TTL <= 90d`),
+/// - Does NOT reject expired steady-state attestations past Day 90 or slow device clocks so
+///   offline 24-word recovery phrases are never needed for normal renewals (`R2-C2`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_freshness_attestation_pinned(
     genesis_pk_owner: &Ed25519PublicKey,
     genesis_pk_recovery: &Ed25519PublicKey,
     key_rotations: &[KeyRotationProof],
     attestation: &FreshnessAttestation,
-    now_unix: i64,
+    _now_unix: i64,
     min_att_owner_epoch: u64,
     min_att_recovery_epoch: u64,
 ) -> Result<()> {
-    verify_freshness_attestation_with_expiry(
+    validate_freshness_structural(attestation.issued_at_unix, attestation.expires_at_unix)?;
+    verify_freshness_attestation_core(
         genesis_pk_owner,
         genesis_pk_recovery,
         key_rotations,
         attestation,
-        now_unix,
-        false,
     )?;
     if attestation.owner_epoch < min_att_owner_epoch {
         return Err(DagError::RollbackRejected(format!(

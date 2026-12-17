@@ -226,9 +226,10 @@ impl AclBackedNs1Client {
             }
         };
 
-        let active_binding = match self.pen_slug_binding.load().as_deref().cloned() {
-            Some(binding) => match self.acl.verify_pen_slug_binding_status(&binding).await {
-                Ok(PenSlugBindingStatus::Active) => Some(binding),
+        let current_binding = self.pen_slug_binding.load_full();
+        let active_binding = match current_binding.as_deref() {
+            Some(binding) => match self.acl.verify_pen_slug_binding_status(binding).await {
+                Ok(PenSlugBindingStatus::Active) => Some(binding.clone()),
                 Ok(PenSlugBindingStatus::Stale {
                     binding_owner_epoch,
                     active_owner_epoch,
@@ -238,7 +239,8 @@ impl AclBackedNs1Client {
                         active_owner_epoch,
                         "dropping stale pen_slug_binding in ACME worker after RotateOwner; waiting for SIGHUP reload of current-epoch binding"
                     );
-                    self.pen_slug_binding.store(None);
+                    self.pen_slug_binding
+                        .compare_and_swap(&current_binding, None);
                     None
                 }
                 Err(err) => {
@@ -991,5 +993,38 @@ fn clamp_earlier_wakeup(next_wakeup_unix: &mut i64, candidate_unix: i64, now_uni
     let clamped = candidate_unix.max(now_unix.saturating_add(1));
     if clamped < *next_wakeup_unix {
         *next_wakeup_unix = clamped;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_dag::{Ed25519SecretKey, GroupId, sign_pen_slug_binding};
+
+    #[test]
+    fn stale_pen_slug_binding_cas_does_not_overwrite_concurrent_sighup_reload() {
+        let sk1 = Ed25519SecretKey::generate().unwrap();
+        let sk2 = Ed25519SecretKey::generate().unwrap();
+        let gid = GroupId::generate().unwrap();
+        let stale = sign_pen_slug_binding(&sk1, gid, 1, "mypen").unwrap();
+        let fresh = sign_pen_slug_binding(&sk2, gid, 2, "mypen").unwrap();
+
+        let slot = new_pen_slug_binding_slot(Some(stale.clone()));
+        let observed = slot.load_full();
+        assert_eq!(observed.as_deref(), Some(&stale));
+
+        // Simulate concurrent SIGHUP reload swapping in a fresh epoch-2 binding before CAS runs.
+        slot.store(Some(Arc::new(fresh.clone())));
+        slot.compare_and_swap(&observed, None);
+        assert_eq!(
+            slot.load().as_deref(),
+            Some(&fresh),
+            "CAS against stale Arc pointer MUST NOT overwrite concurrently reloaded fresh binding"
+        );
+
+        // When no concurrent reload happened, CAS against the observed Arc cleanly clears to None.
+        let current = slot.load_full();
+        slot.compare_and_swap(&current, None);
+        assert!(slot.load().is_none());
     }
 }

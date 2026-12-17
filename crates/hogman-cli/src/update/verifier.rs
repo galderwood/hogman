@@ -137,6 +137,20 @@ pub const PINNED_MLDSA87_PUB_B64: &[&str] = &[concat!(
     "yAgVe9KxLsphffRJnIdn//IJgbya3nBPWgh+8DuWz1oUonrWTdon+nyU0N1h7yyh",
 )];
 
+/// Pinned production Ed25519 promotion-statement signing public keys (`R2-C1`).
+///
+/// Prepared for dedicated `promote`-environment keypair separation at production cutover;
+/// defaults to the shared production release Ed25519 keyring until the dedicated `promote`
+/// keypair is provisioned and pinned here.
+pub const PINNED_PROMOTION_ED25519_SPKI_B64: &[&str] = PINNED_ED25519_SPKI_B64;
+
+/// Pinned production FIPS 204 ML-DSA-87 promotion-statement signing public keys (`R2-C1`).
+///
+/// Prepared for dedicated `promote`-environment keypair separation at production cutover;
+/// defaults to the shared production release ML-DSA-87 keyring until the dedicated `promote`
+/// keypair is provisioned and pinned here.
+pub const PINNED_PROMOTION_MLDSA87_PUB_B64: &[&str] = PINNED_MLDSA87_PUB_B64;
+
 /// Parsed, dual-signature-verified Hogman V2 release manifest (`hogman-SHA256SUMS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedReleaseManifest {
@@ -310,6 +324,170 @@ pub(super) fn parse_semver(raw: &str) -> anyhow::Result<SemVer> {
     })
 }
 
+/// Dedicated pinned production (or test) dual-signature keyring for verifying
+/// `hogman-PROMOTION` promotion attestations (`R2-C1`, `C1`).
+///
+/// Prepared for separating the `promote` environment's signing keypair from the
+/// prerelease `release.yml` signing keypair at production cutover. Currently defaults
+/// to the shared production pinned keys ([`PINNED_PROMOTION_ED25519_SPKI_B64`] /
+/// [`PINNED_PROMOTION_MLDSA87_PUB_B64`]).
+pub struct PromotionKeyring {
+    ed25519_keys: Vec<[u8; ED25519_PUBLIC_KEY_LEN]>,
+    mldsa87_verifiers: Vec<PqdsaVerifier>,
+}
+
+impl fmt::Debug for PromotionKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PromotionKeyring")
+            .field("ed25519_keys_count", &self.ed25519_keys.len())
+            .field("mldsa87_verifiers_count", &self.mldsa87_verifiers.len())
+            .finish()
+    }
+}
+
+impl PromotionKeyring {
+    /// Constructs the pinned production Hogman V2 promotion keyring (`R2-C1`).
+    pub fn production() -> anyhow::Result<Self> {
+        let mut ed25519_keys = Vec::with_capacity(PINNED_PROMOTION_ED25519_SPKI_B64.len());
+        for spki_b64 in PINNED_PROMOTION_ED25519_SPKI_B64 {
+            ed25519_keys.push(parse_ed25519_spki_b64(spki_b64)?);
+        }
+        let mut mldsa87_verifiers = Vec::with_capacity(PINNED_PROMOTION_MLDSA87_PUB_B64.len());
+        for pq_b64 in PINNED_PROMOTION_MLDSA87_PUB_B64 {
+            mldsa87_verifiers.push(parse_mldsa87_pub_b64(pq_b64)?);
+        }
+        if ed25519_keys.is_empty() || mldsa87_verifiers.is_empty() {
+            bail!(
+                "pinned promotion keyring must contain at least one Ed25519 and one ML-DSA-87 key"
+            );
+        }
+        Ok(Self {
+            ed25519_keys,
+            mldsa87_verifiers,
+        })
+    }
+
+    /// Constructs a promotion keyring from raw Ed25519 (32-byte) and ML-DSA-87 (2592-byte) keys.
+    pub fn from_raw_keys(
+        ed25519_raw: &[[u8; ED25519_PUBLIC_KEY_LEN]],
+        mldsa87_raw: &[&[u8]],
+    ) -> anyhow::Result<Self> {
+        if ed25519_raw.is_empty() || mldsa87_raw.is_empty() {
+            bail!("promotion keyring requires at least one Ed25519 key and one ML-DSA-87 key");
+        }
+        let mut ed25519_keys = Vec::with_capacity(ed25519_raw.len());
+        for raw in ed25519_raw {
+            validate_ed25519_raw_pubkey(raw)?;
+            ed25519_keys.push(*raw);
+        }
+        let mut mldsa87_verifiers = Vec::with_capacity(mldsa87_raw.len());
+        for raw in mldsa87_raw {
+            mldsa87_verifiers.push(parse_mldsa87_raw_pubkey(raw)?);
+        }
+        Ok(Self {
+            ed25519_keys,
+            mldsa87_verifiers,
+        })
+    }
+
+    /// Verifies BOTH the domain-separated V2 promotion Ed25519 signature
+    /// (`b"hogman-client-promote-v2\n" || promo_bytes`) AND the FIPS 204 ML-DSA-87 signature
+    /// (`ctx = "hogman-client-promote-v2"`) in strict AND mode, then strictly parses and binds
+    /// `hogman-PROMOTION` to `(expected_manifest_bytes, expected_version, expected_serial)`.
+    pub fn verify_promotion_statement(
+        &self,
+        promo_bytes: &[u8],
+        ed_sig: &[u8],
+        mldsa_sig: &[u8],
+        expected_manifest_bytes: &[u8],
+        expected_version: &str,
+        expected_serial: u64,
+    ) -> anyhow::Result<VerifiedPromotionStatement> {
+        verify_promotion_statement_inner(
+            &self.ed25519_keys,
+            &self.mldsa87_verifiers,
+            promo_bytes,
+            ed_sig,
+            mldsa_sig,
+            expected_manifest_bytes,
+            expected_version,
+            expected_serial,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_promotion_statement_inner(
+    ed25519_keys: &[[u8; ED25519_PUBLIC_KEY_LEN]],
+    mldsa87_verifiers: &[PqdsaVerifier],
+    promo_bytes: &[u8],
+    ed_sig: &[u8],
+    mldsa_sig: &[u8],
+    expected_manifest_bytes: &[u8],
+    expected_version: &str,
+    expected_serial: u64,
+) -> anyhow::Result<VerifiedPromotionStatement> {
+    if promo_bytes.is_empty() {
+        bail!("promotion statement is empty");
+    }
+    if promo_bytes.len() > MAX_PROMOTION_BYTES {
+        bail!(
+            "promotion statement exceeds maximum size of {MAX_PROMOTION_BYTES} bytes (got {})",
+            promo_bytes.len()
+        );
+    }
+    if ed_sig.len() != ED25519_SIG_LEN {
+        bail!(
+            "invalid Ed25519 promotion signature length {} (expected {ED25519_SIG_LEN})",
+            ed_sig.len()
+        );
+    }
+    if mldsa_sig.len() > MAX_SIG_BYTES {
+        bail!(
+            "ML-DSA-87 promotion signature envelope exceeds maximum size of {MAX_SIG_BYTES} bytes (got {})",
+            mldsa_sig.len()
+        );
+    }
+
+    // 1. Ed25519 domain-separated verification (`b"hogman-client-promote-v2\n" || promo_bytes`).
+    let ed_msg = build_v2_promote_ed25519_message(promo_bytes);
+    let mut ed_ok = false;
+    for raw_pk in ed25519_keys {
+        let pk = UnparsedPublicKey::new(&ED25519, raw_pk);
+        if pk.verify(&ed_msg, ed_sig).is_ok() {
+            ed_ok = true;
+            break;
+        }
+    }
+    if !ed_ok {
+        bail!("Ed25519 V2 promotion signature verification failed against pinned promotion keyring");
+    }
+
+    // 2. ML-DSA-87 FIPS 204 verification (`ctx = "hogman-client-promote-v2"`).
+    let pq_sig = parse_mldsa87_sig_envelope_with_context(mldsa_sig, PROMOTE_SIG_CONTEXT)?;
+    let mut pq_ok = false;
+    for verifier in mldsa87_verifiers {
+        if verifier
+            .verify_with_context(promo_bytes, PROMOTE_SIG_CONTEXT.as_bytes(), &pq_sig)
+            .is_ok()
+        {
+            pq_ok = true;
+            break;
+        }
+    }
+    if !pq_ok {
+        bail!("ML-DSA-87 V2 promotion signature verification failed against pinned promotion keyring");
+    }
+
+    // 3. Parse and strictly bind every canonical LF line.
+    parse_and_validate_promotion_statement(
+        promo_bytes,
+        expected_manifest_bytes,
+        expected_version,
+        expected_serial,
+    )
+}
+
 /// Pinned production (or test) dual-signature release verification keyring.
 pub struct ReleaseKeyring {
     ed25519_keys: Vec<[u8; ED25519_PUBLIC_KEY_LEN]>,
@@ -444,80 +622,6 @@ impl ReleaseKeyring {
         }
         Ok(parsed)
     }
-
-    /// Verifies BOTH the domain-separated V2 promotion Ed25519 signature
-    /// (`b"hogman-client-promote-v2\n" || promo_bytes`) AND the FIPS 204 ML-DSA-87 signature
-    /// (`ctx = "hogman-client-promote-v2"`) in strict AND mode, then strictly parses and binds
-    /// `hogman-PROMOTION` to `(expected_manifest_bytes, expected_version, expected_serial)`.
-    pub fn verify_promotion_statement(
-        &self,
-        promo_bytes: &[u8],
-        ed_sig: &[u8],
-        mldsa_sig: &[u8],
-        expected_manifest_bytes: &[u8],
-        expected_version: &str,
-        expected_serial: u64,
-    ) -> anyhow::Result<VerifiedPromotionStatement> {
-        if promo_bytes.is_empty() {
-            bail!("promotion statement is empty");
-        }
-        if promo_bytes.len() > MAX_PROMOTION_BYTES {
-            bail!(
-                "promotion statement exceeds maximum size of {MAX_PROMOTION_BYTES} bytes (got {})",
-                promo_bytes.len()
-            );
-        }
-        if ed_sig.len() != ED25519_SIG_LEN {
-            bail!(
-                "invalid Ed25519 promotion signature length {} (expected {ED25519_SIG_LEN})",
-                ed_sig.len()
-            );
-        }
-        if mldsa_sig.len() > MAX_SIG_BYTES {
-            bail!(
-                "ML-DSA-87 promotion signature envelope exceeds maximum size of {MAX_SIG_BYTES} bytes (got {})",
-                mldsa_sig.len()
-            );
-        }
-
-        // 1. Ed25519 domain-separated verification (`b"hogman-client-promote-v2\n" || promo_bytes`).
-        let ed_msg = build_v2_promote_ed25519_message(promo_bytes);
-        let mut ed_ok = false;
-        for raw_pk in &self.ed25519_keys {
-            let pk = UnparsedPublicKey::new(&ED25519, raw_pk);
-            if pk.verify(&ed_msg, ed_sig).is_ok() {
-                ed_ok = true;
-                break;
-            }
-        }
-        if !ed_ok {
-            bail!("Ed25519 V2 promotion signature verification failed against pinned keyring");
-        }
-
-        // 2. ML-DSA-87 FIPS 204 verification (`ctx = "hogman-client-promote-v2"`).
-        let pq_sig = parse_mldsa87_sig_envelope_with_context(mldsa_sig, PROMOTE_SIG_CONTEXT)?;
-        let mut pq_ok = false;
-        for verifier in &self.mldsa87_verifiers {
-            if verifier
-                .verify_with_context(promo_bytes, PROMOTE_SIG_CONTEXT.as_bytes(), &pq_sig)
-                .is_ok()
-            {
-                pq_ok = true;
-                break;
-            }
-        }
-        if !pq_ok {
-            bail!("ML-DSA-87 V2 promotion signature verification failed against pinned keyring");
-        }
-
-        // 3. Parse and strictly bind every canonical LF line.
-        parse_and_validate_promotion_statement(
-            promo_bytes,
-            expected_manifest_bytes,
-            expected_version,
-            expected_serial,
-        )
-    }
 }
 
 /// Builds the domain-separated V2 Ed25519 message `b"hogman-client-release-v2\n" || manifest`.
@@ -538,7 +642,7 @@ pub fn build_v2_promote_ed25519_message(promo_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Verifies a signed `hogman-PROMOTION` statement against `keyring` and binds it strictly to
-/// `(expected_manifest_bytes, expected_version, expected_serial)` (`C1`).
+/// `(expected_manifest_bytes, expected_version, expected_serial)` (`C1`, `R2-C1`).
 pub fn verify_promotion_statement(
     promo_bytes: &[u8],
     ed_sig: &[u8],
@@ -546,7 +650,7 @@ pub fn verify_promotion_statement(
     expected_manifest_bytes: &[u8],
     expected_version: &str,
     expected_serial: u64,
-    keyring: &ReleaseKeyring,
+    keyring: &PromotionKeyring,
 ) -> anyhow::Result<VerifiedPromotionStatement> {
     keyring.verify_promotion_statement(
         promo_bytes,

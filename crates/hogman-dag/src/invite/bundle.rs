@@ -28,8 +28,9 @@ use crate::{
 
 const MAX_BUNDLE_URL_LEN: usize = 512;
 
-/// Domain-separation prefix for optional Pen Owner Ed25519 signature over [`InviteBundle`].
-pub const INVITE_BUNDLE_OWNER_SIG_DOMAIN: &[u8] = b"hogman-v2-invite-bundle-owner-sig\x01";
+/// Domain-separation prefix for optional Pen Owner Ed25519 signature over [`InviteBundle`]
+/// bound strictly to `invite_id` and active `(owner_epoch, active_pk_owner, owner_dir_seq)`.
+pub const INVITE_BUNDLE_OWNER_SIG_DOMAIN: &[u8] = b"hogman-v2-invite-bundle-owner-sig\x02";
 
 /// Plaintext pen bootstrap bundle encrypted end-to-end under `invite_meta_key`
 /// and fetched read-only from `hogman-registry` using `fetch_token`.
@@ -37,6 +38,7 @@ pub const INVITE_BUNDLE_OWNER_SIG_DOMAIN: &[u8] = b"hogman-v2-invite-bundle-owne
 pub struct InviteBundle {
     pub group_id: GroupId,
     pub genesis_hash: EntryHash,
+    /// Immutable Genesis `pk_owner` (epoch 1) committed in `group_id` and `InviteSubmission`.
     pub pk_owner: Ed25519PublicKey,
     pub pen_slug: String,
     pub pen_apex: String,
@@ -48,50 +50,101 @@ pub struct InviteBundle {
     /// Optional canonical normalized handle pinned by `hogman invite --for <handle>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_handle: Option<String>,
-    /// Optional Pen Owner (`sk_owner`) Ed25519 signature authenticating the unsigned bundle
-    /// fields (including owner-signed `relay_urls`) against `pk_owner`.
+    /// Optional Pen Owner (`sk_owner`) Ed25519 signature authenticating `invite_id` plus all
+    /// unsigned bundle fields (including `owner_epoch`, `owner_dir_seq`, `active_pk_owner`,
+    /// and owner-signed `relay_urls`) against [`Self::effective_active_pk_owner`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_sig: Option<Ed25519Signature>,
+    /// Current active `owner_epoch` at invite creation (`>= 1`, CBOR key 10).
+    /// Used by `hogman join` to initialize `PenClientRecord.{owner_epoch, min_owner_epoch}`.
+    pub owner_epoch: u64,
+    /// Owner's current out-of-log `DirectorySnapshot.dir_seq` at invite creation (CBOR key 11).
+    /// Covered by `owner_sig`; blocks directory-rollback clearing of owner-signed relays (`R2-1`).
+    pub owner_dir_seq: u64,
+    /// Current active `pk_owner` at `owner_epoch` (CBOR key 12).
+    /// `None` is allowed only when `owner_epoch == 1` (meaning `pk_owner`); when `owner_epoch > 1`
+    /// this MUST be `Some(active)` with `active != pk_owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pk_owner: Option<Ed25519PublicKey>,
 }
 
 impl InviteBundle {
-    /// Returns the domain-separated canonical signing bytes authenticated by [`Self::owner_sig`].
-    pub fn owner_signing_bytes(&self) -> Result<Vec<u8>> {
+    /// Returns the active `pk_owner` for [`Self::owner_epoch`] (`active_pk_owner` if present,
+    /// otherwise Genesis `pk_owner` at epoch 1).
+    pub fn effective_active_pk_owner(&self) -> Ed25519PublicKey {
+        self.active_pk_owner.unwrap_or(self.pk_owner)
+    }
+
+    /// Returns the domain-separated canonical signing bytes authenticated by [`Self::owner_sig`],
+    /// strictly binding `invite_id` so a signed bundle can never be re-wrapped under another
+    /// invite ID.
+    pub fn owner_signing_bytes(&self, invite_id: &InviteId) -> Result<Vec<u8>> {
         let mut unsigned = self.clone();
         unsigned.owner_sig = None;
         let cbor = unsigned.to_canonical_cbor()?;
-        let mut out = Vec::with_capacity(INVITE_BUNDLE_OWNER_SIG_DOMAIN.len() + cbor.len());
+        let mut out =
+            Vec::with_capacity(INVITE_BUNDLE_OWNER_SIG_DOMAIN.len() + INVITE_ID_LEN + cbor.len());
         out.extend_from_slice(INVITE_BUNDLE_OWNER_SIG_DOMAIN);
+        out.extend_from_slice(invite_id.as_bytes());
         out.extend_from_slice(&cbor);
         Ok(out)
     }
 
-    /// Signs this [`InviteBundle`] with the Pen Owner's Ed25519 secret key (`sk_owner`),
-    /// failing closed if `sk_owner.public_key() != self.pk_owner`.
-    pub fn sign_by_owner(&mut self, sk_owner: &Ed25519SecretKey) -> Result<()> {
-        if sk_owner.public_key() != self.pk_owner {
+    /// Signs this [`InviteBundle`] with the current active Pen Owner's Ed25519 secret key
+    /// (`sk_owner`), binding `invite_id` and failing closed if `sk_owner.public_key() !=
+    /// self.effective_active_pk_owner()`.
+    pub fn sign_by_owner(
+        &mut self,
+        sk_owner: &Ed25519SecretKey,
+        invite_id: &InviteId,
+    ) -> Result<()> {
+        self.validate()?;
+        let expected_pk = self.effective_active_pk_owner();
+        if sk_owner.public_key() != expected_pk {
             return Err(DagError::InvalidInvite(
-                "cannot sign InviteBundle as owner: sk_owner does not match bundle.pk_owner"
+                "cannot sign InviteBundle as owner: sk_owner does not match bundle active_pk_owner"
                     .to_owned(),
             ));
         }
-        let msg = self.owner_signing_bytes()?;
+        let msg = self.owner_signing_bytes(invite_id)?;
         self.owner_sig = Some(sk_owner.sign(&msg));
         Ok(())
     }
 
-    /// Returns `true` ONLY when `self.owner_sig` is present and strictly verifies against
-    /// `self.pk_owner` over [`Self::owner_signing_bytes`].
-    pub fn has_verified_owner_signature(&self) -> bool {
+    /// Strictly verifies [`Self::owner_sig`] against `expected_pk_owner` and exact `invite_id`,
+    /// failing closed on missing signature, active key mismatch, re-wrapped `invite_id`, or
+    /// invalid signature.
+    pub fn verify_owner_signature(
+        &self,
+        expected_pk_owner: &Ed25519PublicKey,
+        invite_id: &InviteId,
+    ) -> Result<()> {
+        self.validate()?;
+        expected_pk_owner.validate()?;
+        if self.effective_active_pk_owner() != *expected_pk_owner {
+            return Err(DagError::Unauthorized(
+                "InviteBundle active_pk_owner does not match expected active pk_owner".to_owned(),
+            ));
+        }
         let Some(ref sig) = self.owner_sig else {
-            return false;
+            return Err(DagError::Unauthorized(
+                "InviteBundle is missing owner_sig".to_owned(),
+            ));
         };
-        let Ok(msg) = self.owner_signing_bytes() else {
-            return false;
-        };
-        self.pk_owner.verify_strict(&msg, sig).is_ok()
+        let msg = self.owner_signing_bytes(invite_id)?;
+        expected_pk_owner.verify_strict(&msg, sig).map_err(|_| {
+            DagError::Unauthorized("invalid InviteBundle owner_sig signature".to_owned())
+        })
     }
-    /// Strictly validates all bundle fields, names, keys, and pinned handle.
+
+    /// Returns `true` ONLY when `self.owner_sig` is present and strictly verifies against
+    /// [`Self::effective_active_pk_owner`] and exact `invite_id`.
+    pub fn has_verified_owner_signature(&self, invite_id: &InviteId) -> bool {
+        self.verify_owner_signature(&self.effective_active_pk_owner(), invite_id)
+            .is_ok()
+    }
+
+    /// Strictly validates all bundle fields, names, keys, epoch bindings, and pinned handle.
     pub fn validate(&self) -> Result<()> {
         if self.genesis_hash == EntryHash::ZERO {
             return Err(DagError::InvalidInvite(
@@ -99,6 +152,34 @@ impl InviteBundle {
             ));
         }
         self.pk_owner.validate()?;
+        if self.owner_epoch < 1 {
+            return Err(DagError::InvalidInvite(
+                "InviteBundle owner_epoch must be >= 1".to_owned(),
+            ));
+        }
+        match self.active_pk_owner {
+            Some(ref active) => {
+                active.validate()?;
+                if self.owner_epoch == 1 && *active != self.pk_owner {
+                    return Err(DagError::InvalidInvite(
+                        "InviteBundle active_pk_owner must equal genesis pk_owner at owner_epoch 1"
+                            .to_owned(),
+                    ));
+                }
+                if self.owner_epoch > 1 && *active == self.pk_owner {
+                    return Err(DagError::InvalidInvite(
+                        "InviteBundle active_pk_owner must differ from retired genesis pk_owner when owner_epoch > 1"
+                            .to_owned(),
+                    ));
+                }
+            }
+            None if self.owner_epoch > 1 => {
+                return Err(DagError::InvalidInvite(
+                    "InviteBundle active_pk_owner is required when owner_epoch > 1".to_owned(),
+                ));
+            }
+            None => {}
+        }
         validate_pen_slug(&self.pen_slug)?;
         validate_pen_apex(&self.pen_apex)?;
         if self.expires_at_unix <= 0 {
@@ -134,7 +215,20 @@ impl CanonicalCbor for InviteBundle {
             .insert_opt(6, self.registry_url.as_deref().map(cbor_text))
             .insert(7, Value::Array(relay_arr))
             .insert_opt(8, self.pinned_handle.as_deref().map(cbor_text))
-            .insert_opt(9, self.owner_sig.as_ref().map(|s| cbor_bytes(s.as_bytes().as_slice())));
+            .insert_opt(
+                9,
+                self.owner_sig
+                    .as_ref()
+                    .map(|s| cbor_bytes(s.as_bytes().as_slice())),
+            )
+            .insert(10, cbor_u64(self.owner_epoch))
+            .insert(11, cbor_u64(self.owner_dir_seq))
+            .insert_opt(
+                12,
+                self.active_pk_owner
+                    .as_ref()
+                    .map(|k| cbor_bytes(k.as_bytes().as_slice())),
+            );
         Ok(map.build())
     }
 
@@ -164,6 +258,12 @@ impl CanonicalCbor for InviteBundle {
             Some(v) => Some(Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(v)?)),
             None => None,
         };
+        let owner_epoch = expect_u64(r.take_required(10)?)?;
+        let owner_dir_seq = expect_u64(r.take_required(11)?)?;
+        let active_pk_owner = match r.take_optional(12) {
+            Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
+            None => None,
+        };
         r.finish()?;
 
         let bundle = Self {
@@ -177,6 +277,9 @@ impl CanonicalCbor for InviteBundle {
             relay_urls,
             pinned_handle,
             owner_sig,
+            owner_epoch,
+            owner_dir_seq,
+            active_pk_owner,
         };
         bundle.validate()?;
         Ok(bundle)

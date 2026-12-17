@@ -1409,8 +1409,8 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "InviteBundle must NOT copy unsigned registry relays when owner_signed_relay_urls is empty"
     );
     assert!(
-        dec_bundle.has_verified_owner_signature(),
-        "owner-created InviteBundle carries verified pk_owner signature"
+        dec_bundle.has_verified_owner_signature(&inv_secret.invite_id()),
+        "owner-created InviteBundle carries verified pk_owner signature bound to invite_id"
     );
 
     // 3. `hogman pen set-relays` validates, signs, and publishes explicit HTTPS relays, and rejects >8 or invalid URLs!

@@ -535,11 +535,11 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
         format_schtasks_command(&[
             r"C:\Program Files\hogman\hogman.exe".to_owned(),
             "--state-dir".to_owned(),
-            r"C:\Users\alice\state\".to_owned(),
+            r"C:\ProgramData\hogman\state\".to_owned(),
             "daemon".to_owned(),
         ])
         .unwrap(),
-        r#""C:\Program Files\hogman\hogman.exe" --state-dir "C:\Users\alice\state\\" daemon"#
+        r#""C:\Program Files\hogman\hogman.exe" --state-dir "C:\ProgramData\hogman\state\\" daemon"#
     );
     assert_eq!(
         format_schtasks_command(&[

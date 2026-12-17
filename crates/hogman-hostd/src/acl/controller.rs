@@ -15,11 +15,15 @@ use tokio_util::sync::CancellationToken;
 use super::persistence::{
     build_persisted_authority_log, load_authority_log_from_file_with_pin, save_authority_log_atomic,
 };
+use super::pin::{
+    load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin,
+};
 use super::session::{
     AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession,
     SessionCancellationGuard,
 };
 use crate::config::ShareScope;
+use crate::http_proxy::ShareCertResolver;
 use crate::{HostdError, Result};
 
 pub(super) struct AuthorityRuntimeState {
@@ -44,6 +48,7 @@ pub struct AclController {
     next_id: AtomicU64,
     pub(super) self_revoked: AtomicBool,
     pub(super) self_revoked_cancel: CancellationToken,
+    cert_resolver: std::sync::RwLock<Option<Arc<ShareCertResolver>>>,
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
     pub(super) state_rev_tx: watch::Sender<u64>,
@@ -129,22 +134,32 @@ impl AclController {
 
         let mut effective_min_owner_epoch = min_owner_epoch;
         let mut checkpoint_blobs = BTreeMap::new();
-        if let Some(ref path) = authority_log_path
-            && path.exists()
-        {
-            let (_, disk_cps, disk_min_epoch) = load_authority_log_from_file_with_pin(
-                path,
-                &pinned_genesis_hash,
-                &pinned_pk_owner,
-                effective_min_owner_epoch,
-            )?;
-            effective_min_owner_epoch = effective_min_owner_epoch.max(disk_min_epoch);
-            for (seq, blob) in disk_cps {
-                if state
-                    .entry(seq)
-                    .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
-                {
-                    checkpoint_blobs.insert(seq, blob);
+        if let Some(ref path) = authority_log_path {
+            if let Some(pin) = load_authority_pin_file(path)? {
+                verify_pin_matches_genesis(
+                    &pin,
+                    state.group_id(),
+                    &pinned_genesis_hash,
+                    &pinned_pk_owner,
+                )?;
+                effective_min_owner_epoch = effective_min_owner_epoch.max(pin.min_owner_epoch);
+                verify_state_against_pin(&state, &pin)?;
+            }
+            if path.exists() {
+                let (_, disk_cps, disk_min_epoch) = load_authority_log_from_file_with_pin(
+                    path,
+                    &pinned_genesis_hash,
+                    &pinned_pk_owner,
+                    effective_min_owner_epoch,
+                )?;
+                effective_min_owner_epoch = effective_min_owner_epoch.max(disk_min_epoch);
+                for (seq, blob) in disk_cps {
+                    if state
+                        .entry(seq)
+                        .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+                    {
+                        checkpoint_blobs.insert(seq, blob);
+                    }
                 }
             }
         }
@@ -162,7 +177,7 @@ impl AclController {
 
         let group_id = state.group_id();
         let initial_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
-        let initial_self_revoked = state.revoked_pubkeys().contains(&host_pubkey);
+        let initial_self_revoked = !state.is_host_active(&host_pubkey);
         let self_revoked_cancel = CancellationToken::new();
         if initial_self_revoked {
             self_revoked_cancel.cancel();
@@ -188,10 +203,26 @@ impl AclController {
             next_id: AtomicU64::new(1),
             self_revoked: AtomicBool::new(initial_self_revoked),
             self_revoked_cancel,
+            cert_resolver: std::sync::RwLock::new(None),
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
             state_rev_tx,
         }))
+    }
+
+    /// Attaches a [`ShareCertResolver`] so any live Layer-0 update that leaves this host
+    /// inactive (`!is_host_active`) immediately clears all cached TLS certificates atomically.
+    pub fn attach_cert_resolver(&self, resolver: Arc<ShareCertResolver>) {
+        if self.is_self_revoked() {
+            resolver.clear();
+        }
+        *self.cert_resolver.write().expect("poisoned") = Some(resolver);
+    }
+
+    pub(super) fn clear_attached_cert_resolver(&self) {
+        if let Some(resolver) = self.cert_resolver.read().expect("poisoned").as_ref() {
+            resolver.clear();
+        }
     }
 
     /// Returns the configured durable persistence path, if any.
@@ -325,62 +356,11 @@ impl AclController {
         scope: &ShareScope,
         now_unix: i64,
     ) -> Option<CertGrant> {
-        if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
-            return None;
-        }
         if self.is_self_revoked() {
             return None;
         }
         let runtime = self.state.read().await;
-        let state = &runtime.state;
-        if state.is_frozen() || !state.is_host_active(&self.host_pubkey) {
-            return None;
-        }
-
-        let expected_subpen_commit = match scope {
-            ShareScope::RootPen => None,
-            ShareScope::SubPen {
-                subpen_slug,
-                scope_salt: Some(salt),
-                ..
-            } => Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?),
-            ShareScope::SubPen {
-                scope_salt: None, ..
-            } => return None,
-        };
-
-        state
-            .active_grants()
-            .values()
-            .filter(|grant| {
-                if grant.host_pubkey != self.host_pubkey {
-                    return false;
-                }
-                if grant.expires_at_unix <= now_unix {
-                    return false;
-                }
-                let scope_matches = match (scope, &grant.scope) {
-                    (ShareScope::RootPen, CertGrantScope::RootPen) => true,
-                    (
-                        ShareScope::SubPen { subpen_id, .. },
-                        CertGrantScope::SubPen {
-                            subpen_id: grant_subpen_id,
-                            dns_scope_commit,
-                        },
-                    ) => {
-                        if grant_subpen_id != subpen_id {
-                            return false;
-                        }
-                        expected_subpen_commit
-                            .as_ref()
-                            .is_some_and(|expected| expected.ct_eq(dns_scope_commit))
-                    }
-                    _ => false,
-                };
-                scope_matches && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
-            })
-            .max_by_key(|grant| (grant.expires_at_unix, grant.grant_id))
-            .cloned()
+        find_active_cert_grant_in_state(&runtime.state, &self.host_pubkey, scope, now_unix)
     }
 
     /// Returns the most recently signed [`RevocationAck`], if any.
@@ -405,9 +385,9 @@ impl AclController {
         peer: &Ed25519PublicKey,
         scope: AclScope,
     ) -> Result<()> {
-        if self.is_self_revoked() {
+        if self.is_self_revoked() || !state.is_host_active(&self.host_pubkey) {
             return Err(HostdError::Forbidden(
-                "hostd is quarantined (self revoked)".to_owned(),
+                "hostd is quarantined (not an active server)".to_owned(),
             ));
         }
         if state.is_frozen() {
@@ -570,4 +550,66 @@ impl AclController {
             .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
         Ok(())
     }
+}
+
+/// Pure Layer-0 preflight helper returning the active, non-expired, proof-verified
+/// [`CertGrant`] authorizing `host_pubkey` for `scope` at `now_unix` (with the largest
+/// `expires_at_unix`).
+pub fn find_active_cert_grant_in_state(
+    state: &AuthorityState,
+    host_pubkey: &Ed25519PublicKey,
+    scope: &ShareScope,
+    now_unix: i64,
+) -> Option<CertGrant> {
+    if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
+        return None;
+    }
+    if state.is_frozen() || !state.is_host_active(host_pubkey) {
+        return None;
+    }
+
+    let expected_subpen_commit = match scope {
+        ShareScope::RootPen => None,
+        ShareScope::SubPen {
+            subpen_slug,
+            scope_salt: Some(salt),
+            ..
+        } => Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?),
+        ShareScope::SubPen {
+            scope_salt: None, ..
+        } => return None,
+    };
+
+    state
+        .active_grants()
+        .values()
+        .filter(|grant| {
+            if grant.host_pubkey != *host_pubkey {
+                return false;
+            }
+            if grant.expires_at_unix <= now_unix {
+                return false;
+            }
+            let scope_matches = match (scope, &grant.scope) {
+                (ShareScope::RootPen, CertGrantScope::RootPen) => true,
+                (
+                    ShareScope::SubPen { subpen_id, .. },
+                    CertGrantScope::SubPen {
+                        subpen_id: grant_subpen_id,
+                        dns_scope_commit,
+                    },
+                ) => {
+                    if grant_subpen_id != subpen_id {
+                        return false;
+                    }
+                    expected_subpen_commit
+                        .as_ref()
+                        .is_some_and(|expected| expected.ct_eq(dns_scope_commit))
+                }
+                _ => false,
+            };
+            scope_matches && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
+        })
+        .max_by_key(|grant| (grant.expires_at_unix, grant.grant_id))
+        .cloned()
 }

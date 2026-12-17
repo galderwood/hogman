@@ -124,6 +124,17 @@ pub struct OwnerMutationRequest {
     /// `RotateOwner(rollback_to_seq)` rollback (`#4322` Low).
     #[serde(default)]
     pub reactivated_devices: Vec<crate::state::ReactivatedDevice>,
+    /// Server-derived flag set strictly by `prepare_action_prompt` when approving a
+    /// `SERVER` (`is_host=true`) device, requiring the operator to type `SERVER`
+    /// instead of `yes` in [`TerminalOwnerConfirmGate`]. Never accepted from browser JSON.
+    #[serde(skip)]
+    pub requires_server_confirm: bool,
+    /// Server-derived expected 6-digit SAS verify code set strictly by `prepare_action_prompt`
+    /// for [`OwnerMutationKind::ApproveDevice`]. Never serialized to/from browser JSON and
+    /// NEVER displayed in terminal confirmation prompts; [`TerminalOwnerConfirmGate`] requires
+    /// the operator to type this code out-of-band before confirming.
+    #[serde(skip)]
+    pub expected_verify_code: Option<u32>,
 }
 
 /// Outcome of an [`OwnerConfirmGate`] confirmation check.

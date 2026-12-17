@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **1-key `hoginv_` invites and 6-digit SAS verification (`hogman-dag`, `hogman-registry`, `hogman-cli`):** added single-token `hoginv_` invites with read-only owner-encrypted `InviteBundle` fetching (`POST /v2/invites/{invite_id}/bundle`), end-to-end encrypted `InviteSubmissionMeta` (`{handle, device_name, requested_server}`) keeping `hogman-registry` payload-blind, deterministic 6-digit out-of-band SAS verify codes, required `--handle` on `hogman init`/`join`, `--for <handle>` multi-device pinning with owner-side handle collision resolution, hidden no-echo interactive join token prompting, and automatic pending-join activation and invite TTL cleanup in `hogman daemon`.
+
+### Security
+- **`--server` mutual consent and runtime `is_host_active` enforcement (`hogman-hostd`, `hogman-cli`):** enforced active server authority (`is_host=true`) at `hogman-hostd` startup and live on demotion/revocation, enforced verified Layer-0 `is_host_active` routing on client `ALPN_WEB` and `ALPN_GAME` dials, required explicit `SERVER` interactive confirmation (or `--confirm-server` with `--yes`) to grant server access, restricted Admin UI approval strictly to downgrade-only (`SERVER` -> personal), and prevented `hogman join` from overwriting existing `DeviceHybridKemKey` or `PenClientRecord` state for already-joined, quarantined, or frozen pens.
+- **ACME certificate revocation cleanup and companion authority pins (`hogman-hostd`):** unloaded cached single-SAN TLS certificates from both `ShareCertResolver` and disk `certs/` storage on `CertGrant` revocation/expiry and live host demotion/revocation while preserving CA account keys; added atomic `0600` sibling `<log>.pin.json` companion pin files (with startup backfill for pre-existing logs) requiring explicit `--rebootstrap` after authority log deletion and blocking epoch/head rollbacks.
+- **Lock-free daemon sync and deny cooldown (`hogman-cli`):** decoupled `hogman daemon` registry sync from `store_lock` across async HTTP I/O, added per-pen cooldown throttling on relay `Access::Deny` verification, redacted `fetch_token_hex` from `Debug` output with automatic zeroization, and hardened interactive `hogman approve` to require typing the out-of-band 6-digit verify code without displaying it first.
+
 ## [2.0.0-alpha.0] - Unreleased
 
 Hogman V2 replaces the V1 Go/`tsnet`/`tka`/gVisor stack (preserved on branch `v1` and tag `v1-final`) with an 8-crate Rust workspace built on direct-first post-quantum QUIC (`iroh` + `aws-lc-rs`) and a payload-blind authority registry.

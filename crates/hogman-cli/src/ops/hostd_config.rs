@@ -152,7 +152,7 @@ pub fn init_hostd_config(
     if !host_active_verified {
         if !req.force {
             bail!(
-                "device {} is not yet verified as an active host (is_host=true) in synced Layer-0 authority log for pen '{}'; run `hogman sync --pen {}` after owner approval (`hogman approve --is-host`), or pass --force",
+                "device {} is not yet verified as an active host (is_host=true) in synced Layer-0 authority log for pen '{}'; run `hogman sync --pen {}` after joining with `--server` and owner approval, or pass --force",
                 rec.device_pubkey.to_hex(),
                 rec.pen_slug,
                 rec.pen_slug

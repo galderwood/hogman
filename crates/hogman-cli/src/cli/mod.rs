@@ -1,11 +1,13 @@
 //! `clap` command-line interface definition and command execution for `hogman` V2.
 
+mod approve;
 mod args;
 mod invite;
 mod pen;
 mod runtime;
 mod share;
 mod sync;
+mod terminal;
 
 #[cfg(test)]
 mod tests;
@@ -20,11 +22,13 @@ use crate::ops::{
     load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
 };
 
+pub use approve::{ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io};
 pub use args::{
     BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ShareCommand,
     SubpenCommand,
 };
-pub use invite::execute_join_with_secret;
+pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
+pub use terminal::default_device_name;
 #[cfg(test)]
 pub(crate) use runtime::spawn_native_snapshot_watcher;
 
@@ -112,7 +116,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             device_name,
             registry,
             relays,
-            is_host,
+            server,
             offline,
         } => {
             let display_name = name.unwrap_or_else(|| pen.clone());
@@ -125,52 +129,75 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 device_name,
                 registry,
                 relays,
-                is_host,
+                server,
                 offline,
             )
             .await
         }
         Commands::Invite {
             pen,
+            for_handle,
             ttl_secs,
             offline,
-        } => invite::run_invite(&ctx, pen, ttl_secs, offline).await,
+        } => invite::run_invite(&ctx, pen, for_handle, ttl_secs, offline).await,
         Commands::Join {
+            invite_token,
+            handle,
+            device_name,
+            server,
+            stdin,
+            registry,
+            offline,
             group_id,
             genesis_hash,
             pk_owner,
             invite_id,
-            registry,
             relays,
             pen,
             apex,
-            invite_secret_stdin,
-            host,
-            offline,
         } => {
             invite::run_join(
                 &ctx,
-                group_id,
-                genesis_hash,
-                pk_owner,
-                invite_id,
-                registry,
-                relays,
-                pen,
-                apex,
-                invite_secret_stdin,
-                host,
-                offline,
+                invite::JoinCommandArgs {
+                    invite_token,
+                    handle,
+                    device_name,
+                    server,
+                    stdin,
+                    registry,
+                    offline,
+                    group_id,
+                    genesis_hash,
+                    pk_owner,
+                    invite_id,
+                    relays,
+                    pen,
+                    apex,
+                },
             )
             .await
         }
         Commands::Approve {
             pen,
+            verify_code,
             invite_id,
-            is_host,
+            device,
             handle,
-            device_name,
-        } => invite::run_approve(&ctx, pen, invite_id, is_host, handle, device_name).await,
+            yes,
+            confirm_server,
+        } => {
+            approve::run_approve(
+                &ctx,
+                pen,
+                verify_code,
+                invite_id,
+                device,
+                handle,
+                yes,
+                confirm_server,
+            )
+            .await
+        }
         Commands::Sync {
             group_id,
             pen,

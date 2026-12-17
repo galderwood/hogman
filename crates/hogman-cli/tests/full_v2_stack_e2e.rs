@@ -653,6 +653,8 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
             invite_id: invite_id_hex.clone(),
             submit_token_hash: submit_token_hash_hex,
             ttl_secs: 300,
+            fetch_token_hash_hex: None,
+            enc_bundle_cbor_hex: None,
         })
         .unwrap(),
         Some("application/json"),
@@ -663,6 +665,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
     // Bob submits InviteSubmission authenticated ONLY with submit_token!
     let genesis_hash = genesis.entry_hash().unwrap();
     let bob_ek = bob_dev.ek();
+    let bob_meta = hogman_dag::InviteSubmissionMeta::new("bob", "bob-desktop", false).unwrap();
     let submission = InviteSubmission::create(
         &invite_secret,
         group_id,
@@ -672,6 +675,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         &bob_dev.sk,
         SigAlg::Ed25519,
         bob_ek.clone(),
+        &bob_meta,
     )
     .unwrap();
     let submit_url = format!(

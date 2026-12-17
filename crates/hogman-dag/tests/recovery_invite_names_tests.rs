@@ -7,8 +7,8 @@ use hogman_dag::crypto::{
     SigAlg, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_dag::invite::{
-    InviteId, InviteSecret, InviteSubmission, compute_submit_token_hash, derive_bind_key,
-    derive_submit_token, verify_submit_token,
+    InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, compute_submit_token_hash,
+    derive_bind_key, derive_submit_token, verify_submit_token,
 };
 use hogman_dag::log::{GenesisOp, LogOp, UnsignedLogEntry};
 use hogman_dag::names::{
@@ -164,10 +164,11 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     assert!(verify_submit_token(&wrong_secret.submit_token(), &submit_token_hash).is_err());
 
     // Step 2: Invitee posts InviteSubmission bound with bind_key + Ed25519 PoP
-    // pinning BOTH genesis_hash and pk_owner (#4322 #1).
+    // pinning BOTH genesis_hash and pk_owner (#4322 #1) with encrypted metadata (#4391).
     let invitee_sk = Ed25519SecretKey::generate().unwrap();
     let invitee_kp = HybridKemKeyPair::generate().unwrap();
     let invitee_ek = invitee_kp.public_key().unwrap();
+    let meta = InviteSubmissionMeta::new("alice", "Laptop", false).unwrap();
     let submission = InviteSubmission::create(
         &invite_secret,
         group_id,
@@ -177,6 +178,7 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
         &invitee_sk,
         SigAlg::Ed25519,
         invitee_ek,
+        &meta,
     )
     .expect("create submission");
 
@@ -185,6 +187,12 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
     decoded
         .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
         .expect("honest submission verifies");
+    assert_eq!(
+        decoded
+            .verify_and_decrypt(&invite_secret, &group_id, &genesis_hash, &pk_owner, &invite_id)
+            .unwrap(),
+        meta
+    );
 
     // MITM Attack 1: Compromised registry replaces invitee's keypair with attacker's keypair
     // (attacker knows submit_token but NEVER knows bind_key!).
@@ -199,6 +207,7 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
         &attacker_sk,
         SigAlg::Ed25519,
         attacker_ek.clone(),
+        &meta,
     )
     .unwrap();
     assert!(

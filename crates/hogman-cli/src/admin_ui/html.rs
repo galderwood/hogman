@@ -258,56 +258,68 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
     const sec = el("div", "section");
     const head = el("div", "row");
     head.appendChild(el("h3", "", "Invites"));
+    const genForm = el("form", "inline-form");
+    const forIn = textInput("for handle (opt, existing member)", "for_handle", false);
     const genBtn = el("button", "", "Create Invite");
-    genBtn.type = "button";
+    genBtn.type = "submit";
+    genForm.append(forIn, genBtn);
     const outBox = el("div", "invite-box");
     const renderInvite = (inv) => {
       outBox.textContent = "";
       if (!inv) { outBox.hidden = true; return; }
       outBox.hidden = false;
-      const summary = [
-        `group_id: ${inv.group_id}`,
-        `genesis_hash: ${inv.genesis_hash}`,
-        `pk_owner: ${inv.pk_owner}`,
+      const lines = [
+        `invite_token_oob: ${inv.invite_token_oob}`,
         `invite_id: ${inv.invite_id}`,
-        `invite_secret_oob: ${inv.invite_secret_oob}`,
+        `expires_at_unix: ${inv.expires_at_unix}`,
         `registry_synced: ${inv.registry_synced}`,
-      ].join("\n");
-      outBox.appendChild(el("strong", "", "One-time Invite Details (share out-of-band):"));
+      ];
+      if (inv.pinned_handle) lines.push(`pinned_handle: ${inv.pinned_handle}`);
+      const summary = lines.join("\n");
+      outBox.appendChild(el("strong", "", "One-time 1-Key Invite (share out-of-band):"));
       outBox.appendChild(el("pre", "mono", summary));
-      const copyBtn = el("button", "secondary", "Copy Join Details");
+      const copyBtn = el("button", "secondary", "Copy Invite Key");
       copyBtn.type = "button";
       copyBtn.addEventListener("click", () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(summary).catch(() => {});
+        if (navigator.clipboard) navigator.clipboard.writeText(inv.invite_token_oob || summary).catch(() => {});
       });
       outBox.appendChild(copyBtn);
     };
     renderInvite(inviteOutputByPen.get(pen.pen_slug));
-    genBtn.addEventListener("click", async () => {
+    genForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
       try {
         setBanner("Waiting for terminal confirmation...", false);
-        const inv = await apiPost("/api/actions/invite", { pen: pen.pen_slug });
+        const inv = await apiPost("/api/actions/invite", {
+          pen: pen.pen_slug,
+          for_handle: forIn.value.trim() || null,
+        });
         inviteOutputByPen.set(pen.pen_slug, inv);
         renderInvite(inv);
-        setBanner("Invite created. Share invite_secret_oob out-of-band.", false);
+        genForm.reset();
+        setBanner("1-key invite created. Share invite_token_oob out-of-band.", false);
       } catch (err) { setBanner(err.message, true); }
     });
-    head.appendChild(genBtn);
+    head.appendChild(genForm);
     sec.appendChild(head);
     sec.appendChild(outBox);
 
+    sec.appendChild(el(
+      "p",
+      "muted",
+      "Ask the joiner to read you the code shown on their screen. Don't approve on a code you got any other way."
+    ));
     const appForm = el("form", "inline-form");
     const invIdIn = textInput("invite_id (32 hex)", "invite_id", true);
-    const handleIn = textInput("handle", "handle", false);
-    const devIn = textInput("device name", "device_name", false);
-    const hostLbl = document.createElement("label");
-    const hostChk = document.createElement("input");
-    hostChk.type = "checkbox";
-    hostChk.name = "is_host";
-    hostLbl.append(hostChk, document.createTextNode("Host"));
+    const overrideHandleIn = textInput("override handle (opt, collision)", "override_handle", false);
+    const downgradeLbl = document.createElement("label");
+    const downgradeChk = document.createElement("input");
+    downgradeChk.type = "checkbox";
+    downgradeChk.name = "downgrade_to_personal";
+    downgradeLbl.append(downgradeChk, document.createTextNode("Downgrade SERVER to Personal Device"));
     const appBtn = el("button", "", "Approve Invite");
     appBtn.type = "submit";
-    appForm.append(invIdIn, handleIn, devIn, hostLbl, appBtn);
+    appForm.append(invIdIn, overrideHandleIn, downgradeLbl, appBtn);
     appForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
@@ -315,9 +327,8 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
         await apiPost("/api/actions/approve", {
           pen: pen.pen_slug,
           invite_id: invIdIn.value.trim(),
-          handle: handleIn.value.trim() || null,
-          device_name: devIn.value.trim() || null,
-          is_host: hostChk.checked,
+          override_handle: overrideHandleIn.value.trim() || null,
+          downgrade_to_personal: downgradeChk.checked,
         });
         appForm.reset();
         setBanner("Invite approved.", false);

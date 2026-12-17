@@ -1004,7 +1004,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     let (app_addr, app_task) = spawn_hello_app(infra_cancel.clone()).await;
     let pki = Arc::new(MockAcmePki::new(work.path()));
 
-    // 2. Owner runs `init`, Host runs `join --host`, Owner runs `approve --is-host`,
+    // 2. Owner runs `init`, Host runs `join --server`, Owner runs `approve <code > --yes --confirm-server`,
     //    Owner runs `issue-grant`, Owner runs `share add`, Host runs `sync` + `ops::init_hostd_config`.
     let reg_url_str = registry.base_url.to_string();
     let relay_url_str = relay.relay_url.to_string();
@@ -1033,19 +1033,17 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     )
     .await;
     let group_id_hex = init_out["group_id"].as_str().unwrap().to_owned();
-    let genesis_hash_hex = init_out["genesis_hash"].as_str().unwrap().to_owned();
-    let pk_owner_hex = init_out["pk_owner"].as_str().unwrap().to_owned();
     let group_id = GroupId::from_hex(&group_id_hex).unwrap();
 
-    // Invite & join Host (`--host`).
+    // Invite & join Host (`--server`) via 1-key `hoginv_` invite + 6-digit verify code.
     let host_inv = run_hogman_json(
         &owner_dir,
         &["--allow-insecure-http", "--json", "invite", "--pen", TEST_PEN_SLUG],
         None,
     )
     .await;
-    let host_inv_id = host_inv["invite_id"].as_str().unwrap().to_owned();
-    let host_inv_secret = host_inv["invite_secret_oob"].as_str().unwrap().to_owned();
+    let host_inv_token = host_inv["invite_token_oob"].as_str().unwrap().to_owned();
+    assert!(host_inv_token.starts_with("hoginv_"));
 
     let host_join = run_hogman_json(
         &host_dir,
@@ -1053,27 +1051,20 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "--allow-insecure-http",
             "--json",
             "join",
-            "--group-id",
-            &group_id_hex,
-            "--genesis-hash",
-            &genesis_hash_hex,
-            "--pk-owner",
-            &pk_owner_hex,
-            "--invite-id",
-            &host_inv_id,
             "--registry",
             &reg_url_str,
-            "--relay",
-            &relay_url_str,
-            "--apex",
-            TEST_PEN_APEX,
-            "--invite-secret-stdin",
-            "--host",
+            "--handle",
+            "nas",
+            "--device-name",
+            "hostd-box",
+            "--server",
+            "--stdin",
         ],
-        Some(&format!("{host_inv_secret}\n")),
+        Some(&format!("{host_inv_token}\n")),
     )
     .await;
     let host_pk_hex = host_join["device_pubkey"].as_str().unwrap().to_owned();
+    let host_verify_code = host_join["verify_code"].as_str().unwrap().to_owned();
     let host_pk = Ed25519PublicKey::from_hex(&host_pk_hex).unwrap();
 
     let approve_host = run_hogman_json(
@@ -1084,13 +1075,9 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "approve",
             "--pen",
             TEST_PEN_SLUG,
-            "--invite-id",
-            &host_inv_id,
-            "--is-host",
-            "--handle",
-            "nas",
-            "--device-name",
-            "hostd-box",
+            &host_verify_code,
+            "--yes",
+            "--confirm-server",
         ],
         None,
     )
@@ -1250,8 +1237,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         None,
     )
     .await;
-    let mem_inv_id = mem_inv["invite_id"].as_str().unwrap().to_owned();
-    let mem_inv_secret = mem_inv["invite_secret_oob"].as_str().unwrap().to_owned();
+    let mem_inv_token = mem_inv["invite_token_oob"].as_str().unwrap().to_owned();
 
     let mem_join = run_hogman_json(
         &member_dir,
@@ -1259,26 +1245,19 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "--allow-insecure-http",
             "--json",
             "join",
-            "--group-id",
-            &group_id_hex,
-            "--genesis-hash",
-            &genesis_hash_hex,
-            "--pk-owner",
-            &pk_owner_hex,
-            "--invite-id",
-            &mem_inv_id,
             "--registry",
             &reg_url_str,
-            "--relay",
-            &relay_url_str,
-            "--apex",
-            TEST_PEN_APEX,
-            "--invite-secret-stdin",
+            "--handle",
+            "bob",
+            "--device-name",
+            "member-desktop",
+            "--stdin",
         ],
-        Some(&format!("{mem_inv_secret}\n")),
+        Some(&format!("{mem_inv_token}\n")),
     )
     .await;
     let member_pk_hex = mem_join["device_pubkey"].as_str().unwrap().to_owned();
+    let mem_verify_code = mem_join["verify_code"].as_str().unwrap().to_owned();
     let member_pk = Ed25519PublicKey::from_hex(&member_pk_hex).unwrap();
 
     run_hogman_json(
@@ -1289,12 +1268,8 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
             "approve",
             "--pen",
             TEST_PEN_SLUG,
-            "--invite-id",
-            &mem_inv_id,
-            "--handle",
-            "bob",
-            "--device-name",
-            "member-desktop",
+            &mem_verify_code,
+            "--yes",
         ],
         None,
     )
@@ -1450,6 +1425,8 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         target: member_pk_hex.clone(),
         summary: "kick member bob".to_owned(),
         reactivated_devices: Vec::new(),
+        requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let kick_req = format!(
@@ -1609,6 +1586,8 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails
             "init",
             "--pen",
             TEST_PEN_SLUG,
+            "--handle",
+            "alice",
             "--name",
             "Offline Resilient Farm",
             "--apex",
@@ -1699,6 +1678,8 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails
         target: owner_pk_hex,
         summary: "test revoke".to_owned(),
         reactivated_devices: Vec::new(),
+        requires_server_confirm: false,
+        expected_verify_code: None,
     };
     let decision = non_tty_gate.confirm(&revoke_req).await;
     match decision {

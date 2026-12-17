@@ -6,7 +6,12 @@ use hogman_dag::{AuthorityState, CanonicalCbor, CheckpointBlob, EntryHash, LogOp
 use serde::Deserialize;
 
 use super::persistence::{
-    build_persisted_authority_log, reconstruct_authority_state_with_pin, save_authority_log_atomic,
+    build_persisted_authority_log, load_authority_log_from_file_with_pin,
+    reconstruct_authority_state_with_pin, save_authority_log_atomic,
+};
+use super::pin::{
+    AUTHORITY_PIN_VERSION, AuthorityPinRecord, load_authority_pin_file, save_authority_pin_atomic,
+    verify_pin_matches_genesis, verify_state_against_pin,
 };
 use super::registry_watch::{DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT, fetch_checkpoint_blob_with_sk};
 use super::sse::{attach_registry_auth_headers, normalized_url_authority};
@@ -277,6 +282,16 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
         ));
     }
 
+    let existing_pin = load_authority_pin_file(log_path)?;
+    if let Some(ref pin) = existing_pin {
+        verify_pin_matches_genesis(pin, cfg.group_id, &expected_genesis_hash, &expected_pk_owner)?;
+    }
+    let effective_min_owner_epoch = existing_pin
+        .as_ref()
+        .map_or(cfg.min_owner_epoch, |pin| {
+            cfg.min_owner_epoch.max(pin.min_owner_epoch)
+        });
+
     let Some(mut watch_cfg) = cfg.registry_watch.clone() else {
         return Err(HostdError::Config(
             "registry_watch must be configured for cold-start authority log bootstrap".to_owned(),
@@ -453,7 +468,7 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
         &checkpoints,
         &expected_genesis_hash,
         &expected_pk_owner,
-        cfg.min_owner_epoch,
+        effective_min_owner_epoch,
         "registry bootstrap",
     )?;
     if state.group_id() != cfg.group_id {
@@ -461,8 +476,11 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
             "bootstrapped authority state group_id does not match hostd config".to_owned(),
         ));
     }
+    if let Some(ref pin) = existing_pin {
+        verify_state_against_pin(&state, pin)?;
+    }
 
-    let observed_min_owner_epoch = cfg.min_owner_epoch.max(state.owner_epoch());
+    let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
     let persisted = build_persisted_authority_log(&state, &checkpoints, observed_min_owner_epoch)?;
     let target_path = log_path.to_path_buf();
     tokio::task::spawn_blocking(move || save_authority_log_atomic(&target_path, &persisted))
@@ -470,4 +488,93 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
         .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
 
     Ok((state, observed_min_owner_epoch))
+}
+
+/// Loads the persisted Layer-0 authority log or performs a guarded cold-start bootstrap from
+/// `hogman-registry`, strictly enforcing the sibling companion pin file (`<log>.pin.json`)
+/// and requiring explicit `rebootstrap = true` (`--rebootstrap`) if the log file was deleted
+/// while a companion pin exists (`#4388`).
+pub async fn load_or_bootstrap_authority_state(
+    cfg: &mut HostdConfig,
+    log_path: &Path,
+    rebootstrap: bool,
+) -> Result<(AuthorityState, u64)> {
+    let (expected_genesis_hash, expected_pk_owner) = cfg.pinned_genesis()?;
+    let existing_pin = load_authority_pin_file(log_path)?;
+    if let Some(ref pin) = existing_pin {
+        verify_pin_matches_genesis(pin, cfg.group_id, &expected_genesis_hash, &expected_pk_owner)?;
+        cfg.min_owner_epoch = cfg.min_owner_epoch.max(pin.min_owner_epoch);
+    }
+
+    let log_exists = match std::fs::symlink_metadata(log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HostdError::Config(format!(
+                    "authority log path {} must not be a symlink",
+                    log_path.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(HostdError::Io(err)),
+    };
+
+    let (authority_state, observed_min_owner_epoch) = if log_exists {
+        let (state, _, min_epoch) = load_authority_log_from_file_with_pin(
+            log_path,
+            &expected_genesis_hash,
+            &expected_pk_owner,
+            cfg.min_owner_epoch,
+        )?;
+        if state.group_id() != cfg.group_id {
+            return Err(HostdError::Forbidden(
+                "loaded authority log group_id does not match hostd config".to_owned(),
+            ));
+        }
+        if let Some(ref pin) = existing_pin {
+            verify_state_against_pin(&state, pin)?;
+        } else {
+            let backfill_pin = AuthorityPinRecord {
+                version: AUTHORITY_PIN_VERSION,
+                group_id: state.group_id(),
+                pinned_genesis_hash: state.genesis_hash(),
+                pinned_pk_owner: state.genesis_pk_owner(),
+                min_owner_epoch: min_epoch.max(state.owner_epoch()).max(1),
+                head_seq: state.head_seq(),
+                head_hash: state.head_hash(),
+            };
+            let target_path = log_path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                save_authority_pin_atomic(&target_path, &backfill_pin)
+            })
+            .await
+            .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
+        }
+        (state, min_epoch)
+    } else if let Some(ref pin) = existing_pin
+        && !rebootstrap
+    {
+        return Err(HostdError::Forbidden(format!(
+            "authority log {} is missing while companion pin exists (min_owner_epoch={}, head_seq={}); refusing silent rebootstrap without --rebootstrap",
+            log_path.display(),
+            pin.min_owner_epoch,
+            pin.head_seq
+        )));
+    } else if cfg.registry_watch.is_some() {
+        tracing::info!(
+            path = %log_path.display(),
+            rebootstrap,
+            "authority log not found on disk; bootstrapping pinned Layer-0 authority log from registry"
+        );
+        bootstrap_authority_log_from_registry(cfg, log_path).await?
+    } else {
+        return Err(HostdError::Config(format!(
+            "authority log {} does not exist and registry_watch is not configured for cold-start bootstrap",
+            log_path.display()
+        )));
+    };
+
+    cfg.min_owner_epoch = cfg.min_owner_epoch.max(observed_min_owner_epoch);
+    Ok((authority_state, observed_min_owner_epoch))
 }

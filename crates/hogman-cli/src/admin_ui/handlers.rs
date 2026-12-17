@@ -556,6 +556,8 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
                 target: exec_target,
                 summary: prepared.prompt.summary.clone(),
                 reactivated_devices: Vec::new(),
+                requires_server_confirm: prepared.prompt.requires_server_confirm,
+                expected_verify_code: None,
             };
             let record = format!(
                 "{:?}:{}:{}",

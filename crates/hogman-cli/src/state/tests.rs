@@ -59,6 +59,8 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
             ..Default::default()
         }),
         directory_seq: 0,
+        is_host: false,
+        pending_invite_expires_at_unix: None,
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");
@@ -958,27 +960,52 @@ fn hybrid_kem_gmk_and_pending_invite_bind_key_roundtrip_and_wipe() {
     kc.delete_secret(&gmk_slot).expect("wipe gmk");
     assert!(kc.load_secret(&gmk_slot).expect("after wipe").is_none());
 
-    // Pending invite bind_key save/load/delete.
-    let inv_id = InviteId::generate().expect("inv");
+    // Pending invite 0600 record save/load/list/delete (never stores invite_secret/fetch_token/submit_token).
     let inv_secret = InviteSecret::generate().expect("secret");
+    let inv_id = inv_secret.invite_id();
     let bind_key = inv_secret.bind_key();
+    let meta_key = inv_secret.meta_key();
+    let pending_rec = PendingInviteRecord::new(
+        bind_key.clone(),
+        meta_key,
+        Some("alice".to_owned()),
+        1_900_000_000,
+    )
+    .expect("pending record");
     store
-        .save_pending_invite_bind_key(&gid, &inv_id, &bind_key)
-        .expect("save bind_key");
-    let loaded_bk = store
-        .load_pending_invite_bind_key(&gid, &inv_id)
-        .expect("load bind_key")
+        .save_pending_invite(&gid, &inv_id, &pending_rec)
+        .expect("save pending invite");
+    let raw_json = std::fs::read_to_string(store.pending_invite_record_path(&gid, &inv_id))
+        .expect("read pending json");
+    assert!(!raw_json.contains("invite_secret"));
+    assert!(!raw_json.contains("fetch_token"));
+    assert!(!raw_json.contains("submit_token"));
+    assert!(!raw_json.contains(&inv_secret.to_token_string()));
+
+    let loaded = store
+        .load_pending_invite(&gid, &inv_id)
+        .expect("load pending invite")
         .expect("present");
-    assert_eq!(loaded_bk.as_bytes(), bind_key.as_bytes());
+    assert_eq!(loaded.bind_key.as_bytes(), bind_key.as_bytes());
+    assert_eq!(loaded.invite_meta_key, meta_key);
+    assert_eq!(loaded.pinned_handle.as_deref(), Some("alice"));
+    assert_eq!(loaded.expires_at_unix, 1_900_000_000);
+
+    let listed = store.list_pending_invites(&gid).expect("list pending invites");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, inv_id);
+    assert_eq!(listed[0].1.pinned_handle.as_deref(), Some("alice"));
+
     store
-        .delete_pending_invite_bind_key(&gid, &inv_id)
-        .expect("delete bind_key");
+        .delete_pending_invite(&gid, &inv_id)
+        .expect("delete pending invite");
     assert!(
         store
-            .load_pending_invite_bind_key(&gid, &inv_id)
+            .load_pending_invite(&gid, &inv_id)
             .expect("after delete")
             .is_none()
     );
+    assert!(store.list_pending_invites(&gid).expect("empty after delete").is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1342,57 +1369,63 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
 }
 
 #[test]
-fn pending_invite_bind_key_and_wipe_enforce_nofollow_mode_and_size_bounds() {
+fn pending_invite_record_and_wipe_enforce_nofollow_mode_and_size_bounds() {
     let dir = temp_dir("l5-nofollow");
     let store = ClientStore::open(dir.clone()).expect("open store");
     let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
     let gid = GroupId::generate().expect("gid");
     let inv_id = InviteId::generate().expect("inv");
-    let bind_path = store.pending_invite_bind_key_path(&gid, &inv_id);
+    let inv_path = store.pending_invite_record_path(&gid, &inv_id);
 
-    // 1. Oversized bind_key file (> 32 bytes) fails closed via bounded .take(33).
-    atomic_write_private(&bind_path, &[0xAAu8; 64]).unwrap();
+    // 1. Oversized pending invite file (> 4096 bytes) fails closed via bounded .take(4097).
+    atomic_write_private(&inv_path, &[b'a'; 5000]).unwrap();
     let err_big = store
-        .load_pending_invite_bind_key(&gid, &inv_id)
-        .expect_err("oversized bind_key must fail closed");
-    assert!(err_big.to_string().contains("expected 32, got 33"), "got: {err_big}");
+        .load_pending_invite(&gid, &inv_id)
+        .expect_err("oversized pending invite must fail closed");
+    assert!(
+        err_big.to_string().contains("exceeds maximum 4096 bytes"),
+        "got: {err_big}"
+    );
 
-    // 2. Undersized bind_key file (< 32 bytes) fails closed.
-    atomic_write_private(&bind_path, &[0xBBu8; 16]).unwrap();
-    assert!(store.load_pending_invite_bind_key(&gid, &inv_id).is_err());
+    // 2. Corrupt JSON fails closed.
+    atomic_write_private(&inv_path, b"{not json").unwrap();
+    assert!(store.load_pending_invite(&gid, &inv_id).is_err());
 
     // Clean up normal file via hardened wipe.
-    store.delete_pending_invite_bind_key(&gid, &inv_id).unwrap();
-    assert!(!bind_path.exists());
+    store.delete_pending_invite(&gid, &inv_id).unwrap();
+    assert!(!inv_path.exists());
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         // 3. Overly permissive mode (0644) fails closed.
-        atomic_write_private(&bind_path, &[0xCCu8; 32]).unwrap();
-        std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let secret = hogman_dag::InviteSecret::generate().expect("secret");
+        let rec = PendingInviteRecord::new(secret.bind_key(), secret.meta_key(), None, 1_900_000_000)
+            .expect("pending record");
+        store.save_pending_invite(&gid, &inv_id, &rec).unwrap();
+        std::fs::set_permissions(&inv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err_mode = store
-            .load_pending_invite_bind_key(&gid, &inv_id)
-            .expect_err("0644 bind_key must fail closed");
+            .load_pending_invite(&gid, &inv_id)
+            .expect_err("0644 pending invite must fail closed");
         assert!(err_mode.to_string().contains("permissive mode"), "got: {err_mode}");
-        std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        store.delete_pending_invite_bind_key(&gid, &inv_id).unwrap();
+        std::fs::set_permissions(&inv_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        store.delete_pending_invite(&gid, &inv_id).unwrap();
 
-        // 4. Symlink pointing to a valid 0600 32-byte victim file fails closed on BOTH
-        //    load_pending_invite_bind_key AND delete_pending_invite_bind_key without
+        // 4. Symlink pointing to a valid 0600 victim file fails closed on BOTH
+        //    load_pending_invite AND delete_pending_invite without
         //    overwriting or removing the victim!
         let victim = dir.join("victim.dat");
         let victim_bytes = [0x42u8; 32];
         atomic_write_private(&victim, &victim_bytes).unwrap();
-        symlink(&victim, &bind_path).unwrap();
+        symlink(&victim, &inv_path).unwrap();
 
         assert!(
-            store.load_pending_invite_bind_key(&gid, &inv_id).is_err(),
-            "symlink bind_key must fail closed via O_NOFOLLOW"
+            store.load_pending_invite(&gid, &inv_id).is_err(),
+            "symlink pending invite must fail closed via O_NOFOLLOW"
         );
         assert!(
-            store.delete_pending_invite_bind_key(&gid, &inv_id).is_err(),
+            store.delete_pending_invite(&gid, &inv_id).is_err(),
             "wipe_and_remove_private_file must refuse symlink via O_NOFOLLOW"
         );
         assert_eq!(
@@ -1400,7 +1433,7 @@ fn pending_invite_bind_key_and_wipe_enforce_nofollow_mode_and_size_bounds() {
             victim_bytes,
             "victim file behind symlink MUST NOT be wiped or modified"
         );
-        std::fs::remove_file(&bind_path).unwrap();
+        std::fs::remove_file(&inv_path).unwrap();
 
         // 5. Same O_NOFOLLOW guarantee for LocalFileKeychain::delete_secret.
         let slot = KeychainSlot::pen_gmk(gid);
@@ -1417,11 +1450,253 @@ fn pending_invite_bind_key_and_wipe_enforce_nofollow_mode_and_size_bounds() {
         );
         std::fs::remove_file(&slot_path).unwrap();
 
-        // 6. Directory placed at bind_key path fails closed on both load and delete.
-        std::fs::create_dir(&bind_path).unwrap();
-        assert!(store.load_pending_invite_bind_key(&gid, &inv_id).is_err());
-        assert!(store.delete_pending_invite_bind_key(&gid, &inv_id).is_err());
-        std::fs::remove_dir(&bind_path).unwrap();
+        // 6. Directory placed at pending invite path fails closed on both load and delete.
+        std::fs::create_dir(&inv_path).unwrap();
+        assert!(store.load_pending_invite(&gid, &inv_id).is_err());
+        assert!(store.delete_pending_invite(&gid, &inv_id).is_err());
+        std::fs::remove_dir(&inv_path).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_client_store_reload_merge_preserves_disjoint_updates_and_blocks_pin_regressions() {
+    let dir = temp_dir("m3-dual-handle");
+    let make_pen = |slug: &str, head_seq: u64, head_hash_byte: u8| {
+        let gid = GroupId::generate().unwrap();
+        let owner = Ed25519SecretKey::generate().unwrap().public_key();
+        let dev = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        PenClientRecord::new_active(
+            gid,
+            EntryHash([head_hash_byte.wrapping_add(1).max(1); 32]),
+            slug.to_owned(),
+            "pens.example".to_owned(),
+            dev,
+            owner,
+            rec_pk,
+            1,
+            1,
+            1,
+            head_seq,
+            EntryHash([head_hash_byte; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            None,
+        )
+    };
+
+    let pen1 = make_pen("penone", 1, 0x11);
+    let pen2 = make_pen("pentwo", 1, 0x22);
+    let gid1 = pen1.group_id;
+    let gid2 = pen2.group_id;
+
+    // Seed both pens on disk.
+    {
+        let mut init_store = ClientStore::open(dir.clone()).unwrap();
+        init_store.upsert_pen(pen1.clone()).unwrap();
+        init_store.upsert_pen(pen2.clone()).unwrap();
+    }
+
+    // 1. Disjoint concurrent writers:
+    //    Store A opens with Pen 1 (head_seq=1) & Pen 2 (head_seq=1).
+    //    Store B opens, advances Pen 2 to head_seq=5, directory_seq=3, and saves.
+    //    Store A updates Pen 1 to head_seq=2 and saves.
+    //    Reloading from disk MUST preserve Pen 1 (head_seq=2) AND Pen 2 (head_seq=5, dir_seq=3)!
+    let mut store_a = ClientStore::open(dir.clone()).unwrap();
+    let mut store_b = ClientStore::open(dir.clone()).unwrap();
+
+    let mut pen2_b = store_b.get_pen(&gid2).unwrap().clone();
+    pen2_b.head_seq = 5;
+    pen2_b.head_hash = EntryHash([0x55; 32]);
+    pen2_b.directory_seq = 3;
+    store_b.upsert_pen(pen2_b).unwrap();
+
+    let mut pen1_a = store_a.get_pen(&gid1).unwrap().clone();
+    pen1_a.head_seq = 2;
+    pen1_a.head_hash = EntryHash([0x21; 32]);
+    store_a.upsert_pen(pen1_a).unwrap();
+
+    let reloaded = ClientStore::open(dir.clone()).unwrap();
+    assert_eq!(reloaded.get_pen(&gid1).unwrap().head_seq, 2);
+    assert_eq!(reloaded.get_pen(&gid1).unwrap().head_hash, EntryHash([0x21; 32]));
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().head_seq, 5);
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().head_hash, EntryHash([0x55; 32]));
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().directory_seq, 3);
+
+    // 2. Conflicting same-pen rollback:
+    //    Store A (stale view: Pen 1 head_seq=2) vs Store B (advances Pen 1 to head_seq=5, dir_seq=4).
+    //    Store A trying to upsert Pen 1 at head_seq=3 MUST FAIL CLOSED without clobbering disk!
+    let mut stale_a = ClientStore::open(dir.clone()).unwrap();
+    let mut writer_b = ClientStore::open(dir.clone()).unwrap();
+
+    let mut pen1_b = writer_b.get_pen(&gid1).unwrap().clone();
+    pen1_b.head_seq = 5;
+    pen1_b.head_hash = EntryHash([0x51; 32]);
+    pen1_b.directory_seq = 4;
+    writer_b.upsert_pen(pen1_b).unwrap();
+
+    let mut pen1_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_stale.head_seq = 3;
+    pen1_stale.head_hash = EntryHash([0x31; 32]);
+    let rollback_err = stale_a
+        .upsert_pen(pen1_stale)
+        .expect_err("M3: stale writer attempting head_seq rollback MUST fail closed");
+    assert!(
+        rollback_err.to_string().contains("rollback"),
+        "expected rollback diagnostic, got: {rollback_err}"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone()).unwrap().get_pen(&gid1).unwrap().head_seq,
+        5,
+        "on-disk head_seq must remain 5 after rejected rollback"
+    );
+
+    // Also refuse directory_seq regression at matching head_seq=5!
+    let mut pen1_dir_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_dir_stale.head_seq = 5;
+    pen1_dir_stale.head_hash = EntryHash([0x51; 32]);
+    pen1_dir_stale.directory_seq = 2;
+    let dir_err = stale_a
+        .upsert_pen(pen1_dir_stale)
+        .expect_err("M3: stale writer attempting directory_seq rollback MUST fail closed");
+    assert!(
+        dir_err.to_string().contains("directory rollback"),
+        "expected directory rollback diagnostic, got: {dir_err}"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid1)
+            .unwrap()
+            .directory_seq,
+        4
+    );
+
+    // Also refuse stale Active overwrite after another process Quarantined the pen!
+    writer_b
+        .quarantine_pen(&gid1, "revoked", Some(6))
+        .expect("quarantine pen1");
+    let mut pen1_active_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_active_stale.head_seq = 6;
+    pen1_active_stale.head_hash = EntryHash([0x61; 32]);
+    pen1_active_stale.status = PenLifecycleStatus::Active;
+    let q_err = stale_a
+        .upsert_pen(pen1_active_stale)
+        .expect_err("M3: stale Active upsert MUST NOT clear concurrent Quarantine");
+    assert!(
+        q_err.to_string().contains("Quarantined/Frozen"),
+        "got: {q_err}"
+    );
+    assert!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid1)
+            .unwrap()
+            .is_quarantined()
+    );
+
+    // 3. Pending-pen TTL cleanup race:
+    //    If another process activates a pending pen (head_seq 0 -> 2),
+    //    remove_pending_pen_if_still_pending MUST NOT delete it!
+    let mut pending_pen = make_pen("pendpen", 0, 0x00);
+    pending_pen.head_hash = EntryHash::ZERO;
+    pending_pen.pending_invite_expires_at_unix = Some(100);
+    let gid_pend = pending_pen.group_id;
+    let mut cleaner = ClientStore::open(dir.clone()).unwrap();
+    cleaner.upsert_pen(pending_pen).unwrap();
+
+    let mut activator = ClientStore::open(dir.clone()).unwrap();
+    let mut activated = activator.get_pen(&gid_pend).unwrap().clone();
+    activated.head_seq = 2;
+    activated.head_hash = EntryHash([0x77; 32]);
+    activated.pending_invite_expires_at_unix = None;
+    activator.upsert_pen(activated).unwrap();
+
+    let removed = cleaner
+        .remove_pending_pen_if_still_pending(&gid_pend, 200)
+        .expect("conditional cleanup should succeed without error");
+    assert!(
+        !removed,
+        "M3: remove_pending_pen_if_still_pending MUST NOT delete a pen activated concurrently"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid_pend)
+            .expect("activated pen must survive")
+            .head_seq,
+        2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_concurrent_threads_hammering_client_store_preserve_monotonicity_and_zero_corruption() {
+    use std::sync::Arc;
+
+    let dir = temp_dir("m3-thread-hammer");
+    let worker_count = 6usize;
+    let steps_per_worker = 15u64;
+
+    let mut pen_ids = Vec::with_capacity(worker_count);
+    {
+        let mut init = ClientStore::open(dir.clone()).unwrap();
+        for idx in 0..worker_count {
+            let gid = GroupId::generate().unwrap();
+            let owner = Ed25519SecretKey::generate().unwrap().public_key();
+            let dev = Ed25519SecretKey::generate().unwrap().public_key();
+            let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+            let rec = PenClientRecord::new_active(
+                gid,
+                EntryHash([(idx as u8) + 1; 32]),
+                format!("tpen{idx}"),
+                "pens.example".to_owned(),
+                dev,
+                owner,
+                rec_pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash([0x10; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![Url::parse("https://relay.example").unwrap()],
+                None,
+            );
+            init.upsert_pen(rec).unwrap();
+            pen_ids.push(gid);
+        }
+    }
+
+    let shared_dir = Arc::new(dir.clone());
+    let mut threads = Vec::with_capacity(worker_count);
+    for (idx, gid) in pen_ids.iter().copied().enumerate() {
+        let d = Arc::clone(&shared_dir);
+        threads.push(std::thread::spawn(move || {
+            let mut store = ClientStore::open((*d).clone()).expect("thread open");
+            for step in 2..=steps_per_worker {
+                let mut rec = store.get_pen(&gid).expect("pen present").clone();
+                rec.head_seq = step;
+                rec.head_hash = EntryHash([(idx as u8).wrapping_mul(17).wrapping_add(step as u8); 32]);
+                rec.directory_seq = step - 1;
+                store.upsert_pen(rec).expect("monotonic upsert");
+            }
+        }));
+    }
+
+    for t in threads {
+        t.join().expect("worker thread panicked");
+    }
+
+    let final_store = ClientStore::open(dir.clone()).expect("final open");
+    assert_eq!(final_store.list_pens().len(), worker_count);
+    for gid in pen_ids {
+        let rec = final_store.get_pen(&gid).expect("pen survived");
+        assert_eq!(rec.head_seq, steps_per_worker);
+        assert_eq!(rec.directory_seq, steps_per_worker - 1);
     }
 
     let _ = std::fs::remove_dir_all(&dir);

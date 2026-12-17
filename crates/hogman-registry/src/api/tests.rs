@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use http_body_util::BodyExt;
 
 use super::handlers::error_response;
-use super::rate_limit::GenesisRateLimiter;
+use super::rate_limit::{GenesisRateLimiter, InviteBundleRateLimiter};
 use super::server::IdleTimeoutStream;
 use super::{normalize_authority, normalize_rate_limit_ip};
 use crate::RegistryError;
@@ -85,6 +85,30 @@ fn normalize_authority_and_rate_limit_ip_rules() {
         ),
         "IPv4-mapped IPv6 must share bucket with IPv4 /32"
     );
+
+    // InviteBundleRateLimiter enforces BOTH normalized IPv6 /64 per-IP cap AND per-invite_id cap.
+    let bundle_lim = InviteBundleRateLimiter::new(600, 3, 2);
+    let invite_a = hogman_dag::InviteId([0x11; 16]);
+    let invite_b = hogman_dag::InviteId([0x22; 16]);
+    // Per-invite cap (2) triggers even across different source IPs!
+    assert!(bundle_lim.check_and_record(v4, Some(invite_a), now).is_ok());
+    assert!(
+        bundle_lim
+            .check_and_record(v6_other_net, Some(invite_a), now)
+            .is_ok()
+    );
+    assert!(matches!(
+        bundle_lim.check_and_record("198.51.100.5".parse().unwrap(), Some(invite_a), now),
+        Err(RegistryError::TooManyRequests(_))
+    ));
+    // Per-IP cap (3) shares bucket across IPv6 /64 hosts even across distinct invite_ids!
+    assert!(bundle_lim.check_and_record(v6_a, Some(invite_b), now).is_ok());
+    assert!(bundle_lim.check_and_record(v6_b, Some(invite_b), now).is_ok());
+    assert!(bundle_lim.check_and_record(v6_a, None, now).is_ok());
+    assert!(matches!(
+        bundle_lim.check_and_record(v6_b, None, now),
+        Err(RegistryError::TooManyRequests(_))
+    ));
 }
 
 #[tokio::test]
@@ -137,4 +161,81 @@ async fn idle_timeout_stream_resets_on_writes_and_times_out_when_stalled() {
         .await
         .expect_err("stalled IdleTimeoutStream must fail with TimedOut");
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn fetch_invite_bundle_request_debug_redacts_fetch_token() {
+    let secret_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let req = super::FetchInviteBundleRequest {
+        fetch_token_hex: secret_hex.to_owned(),
+    };
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
+    assert!(
+        !dbg.contains(secret_hex),
+        "Debug output MUST NOT leak fetch_token_hex: {dbg}"
+    );
+}
+
+#[test]
+fn invite_bundle_rate_limiter_enforces_hard_cap_on_tracked_ips_and_invites() {
+    let lim = InviteBundleRateLimiter::with_max_entries(600, 10, 10, 4);
+    let now = 1_700_000_000i64;
+    let base_ip: IpAddr = "198.51.100.1".parse().unwrap();
+
+    // 1. Single-window flood of distinct invite_ids MUST cap per_invite at max_entries=4 and return 429!
+    for i in 0..4u8 {
+        let iid = hogman_dag::InviteId([i + 1; 16]);
+        lim.check_and_record(base_ip, Some(iid), now)
+            .expect("within max_entries cap");
+    }
+    assert_eq!(lim.tracked_counts(), (1, 4));
+
+    let overflow_iid = hogman_dag::InviteId([0x99; 16]);
+    assert!(
+        matches!(
+            lim.check_and_record(base_ip, Some(overflow_iid), now),
+            Err(RegistryError::TooManyRequests(_))
+        ),
+        "85a-L1: 5th distinct invite_id in same window must fail closed with 429"
+    );
+    assert_eq!(
+        lim.tracked_counts(),
+        (1, 4),
+        "per_invite map must stay strictly capped at 4"
+    );
+
+    // Existing tracked invite_id still allowed within its per-invite limit without growing the map!
+    let existing_iid = hogman_dag::InviteId([1; 16]);
+    lim.check_and_record(base_ip, Some(existing_iid), now)
+        .expect("existing tracked invite_id stays allowed within per-invite limit");
+    assert_eq!(lim.tracked_counts(), (1, 4));
+
+    // 2. Single-window flood of distinct IPv6 /64 prefixes MUST cap per_ip at max_entries=4 and return 429!
+    for seg in 1..=3u16 {
+        let v6: IpAddr = format!("2001:db8:abcd:{seg:04x}::1").parse().unwrap();
+        lim.check_and_record(v6, None, now)
+            .expect("distinct /64 within max_entries cap");
+    }
+    assert_eq!(lim.tracked_counts(), (4, 4));
+
+    let overflow_v6: IpAddr = "2001:db8:abcd:0099::1".parse().unwrap();
+    assert!(
+        matches!(
+            lim.check_and_record(overflow_v6, None, now),
+            Err(RegistryError::TooManyRequests(_))
+        ),
+        "85a-L1: 5th distinct IPv6 /64 in same window must fail closed with 429"
+    );
+    assert_eq!(
+        lim.tracked_counts(),
+        (4, 4),
+        "per_ip map must stay strictly capped at 4"
+    );
+
+    // 3. Once the sliding window expires, expired buckets are pruned and new IPs/invites succeed!
+    let after_window = now + 601;
+    lim.check_and_record(overflow_v6, Some(overflow_iid), after_window)
+        .expect("after window expiry, expired buckets are pruned and new keys succeed");
+    assert_eq!(lim.tracked_counts(), (1, 1));
 }

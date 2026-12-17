@@ -4,15 +4,13 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use hogman_acme::AcmeStorage;
 use hogman_hostd::HostdServer;
-use hogman_hostd::acl::{
-    bootstrap_authority_log_from_registry, load_authority_log_from_file_with_pin,
-};
+use hogman_hostd::acl::{find_active_cert_grant_in_state, load_or_bootstrap_authority_state};
 use hogman_hostd::config::{HostdConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{
@@ -45,6 +43,9 @@ enum Command {
         /// Explicitly allow plaintext http:// registry/relay URLs (local dev/tests only).
         #[arg(long)]
         allow_insecure_http: bool,
+        /// Explicitly allow re-bootstrapping a missing authority log from registry when a companion pin file exists.
+        #[arg(long)]
+        rebootstrap: bool,
     },
     /// Run in sealed sidecar mode (egress + verified O_NOFOLLOW / SO_PEERCRED Unix socket client).
     Sidecar {
@@ -57,6 +58,9 @@ enum Command {
         /// Explicitly allow plaintext http:// registry/relay URLs (local dev/tests only).
         #[arg(long)]
         allow_insecure_http: bool,
+        /// Explicitly allow re-bootstrapping a missing authority log from registry when a companion pin file exists.
+        #[arg(long)]
+        rebootstrap: bool,
     },
     /// Run zero-internet Unix-socket <-> loopback-TCP bridge (or `--check-unix` healthcheck).
     Bridge {
@@ -92,12 +96,14 @@ async fn main() -> anyhow::Result<()> {
             config,
             key_file,
             allow_insecure_http,
-        } => run_hostd(&config, false, key_file, allow_insecure_http).await,
+            rebootstrap,
+        } => run_hostd(&config, false, key_file, allow_insecure_http, rebootstrap).await,
         Command::Sidecar {
             config,
             key_file,
             allow_insecure_http,
-        } => run_hostd(&config, true, key_file, allow_insecure_http).await,
+            rebootstrap,
+        } => run_hostd(&config, true, key_file, allow_insecure_http, rebootstrap).await,
         Command::Bridge {
             listen_unix,
             forward_tcp,
@@ -128,6 +134,7 @@ async fn run_hostd(
     force_sealed_sidecar: bool,
     key_file: Option<PathBuf>,
     allow_insecure_http: bool,
+    rebootstrap: bool,
 ) -> anyhow::Result<()> {
     let mut cfg = HostdConfig::load_from_file_unvalidated(config_path)
         .with_context(|| format!("failed to load config {}", config_path.display()))?;
@@ -147,48 +154,58 @@ async fn run_hostd(
     cfg.validate()
         .with_context(|| format!("invalid hostd config {}", config_path.display()))?;
 
-    let (expected_genesis_hash, expected_pk_owner) = cfg
+    let _ = cfg
         .pinned_genesis()
         .context("hostd config missing mandatory Genesis pin")?;
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
-    let (authority_state, disk_min_owner_epoch) = if log_path.exists() {
-        let (state, _, min_epoch) = load_authority_log_from_file_with_pin(
-            &log_path,
-            &expected_genesis_hash,
-            &expected_pk_owner,
-            cfg.min_owner_epoch,
-        )
-        .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
-        (state, min_epoch)
-    } else if cfg.registry_watch.is_some() {
-        info!(
-            path = %log_path.display(),
-            "authority log not found on disk; bootstrapping pinned Layer-0 authority log from registry"
-        );
-        bootstrap_authority_log_from_registry(&cfg, &log_path)
+    let (authority_state, _disk_min_owner_epoch) =
+        load_or_bootstrap_authority_state(&mut cfg, &log_path, rebootstrap)
             .await
-            .with_context(|| {
-                format!(
-                    "failed to bootstrap authority log {} from registry",
-                    log_path.display()
-                )
-            })?
-    } else {
-        bail!(
-            "authority log {} does not exist and registry_watch is not configured for cold-start bootstrap",
-            log_path.display()
-        );
-    };
-    cfg.min_owner_epoch = cfg.min_owner_epoch.max(disk_min_owner_epoch);
+            .with_context(|| format!("failed to initialize authority state from {}", log_path.display()))?;
 
+    let host_pubkey = cfg
+        .load_host_secret_key()
+        .context("failed to load host secret key")?
+        .public_key();
+    if !authority_state.is_host_active(&host_pubkey) {
+        bail!(
+            "device is not an active server (`is_host=false` or revoked); enroll with `hogman join --server` to run hogman-hostd"
+        );
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     let cert_resolver = ShareCertResolver::new();
     if let Some(acme_dir) = &cfg.acme_storage_dir {
         let storage = AcmeStorage::open(acme_dir)
             .with_context(|| format!("failed to open ACME storage {}", acme_dir.display()))?;
         for share in &cfg.shares {
             if matches!(share.target, UpstreamTarget::Game { .. }) {
+                continue;
+            }
+            if cfg.acme.is_some()
+                && find_active_cert_grant_in_state(
+                    &authority_state,
+                    &host_pubkey,
+                    &share.scope,
+                    now_unix,
+                )
+                .is_none()
+            {
+                if storage.load_cert(&share.fqdn)?.is_some() {
+                    warn!(
+                        fqdn = %share.fqdn,
+                        "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
+                    );
+                } else {
+                    info!(
+                        fqdn = %share.fqdn,
+                        "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
+                    );
+                }
                 continue;
             }
             if let Some(stored) = storage.load_cert(&share.fqdn)? {
@@ -305,5 +322,54 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_rebootstrap_flag_on_serve_and_sidecar() {
+        let serve_default =
+            Cli::try_parse_from(["hogman-hostd", "serve", "--config", "/tmp/hostd.json"]).unwrap();
+        match serve_default.command {
+            Command::Serve { rebootstrap, .. } => assert!(!rebootstrap),
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let serve_rebootstrap = Cli::try_parse_from([
+            "hogman-hostd",
+            "serve",
+            "--config",
+            "/tmp/hostd.json",
+            "--rebootstrap",
+        ])
+        .unwrap();
+        match serve_rebootstrap.command {
+            Command::Serve { rebootstrap, .. } => assert!(rebootstrap),
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let sidecar_default =
+            Cli::try_parse_from(["hogman-hostd", "sidecar", "--config", "/tmp/hostd.json"])
+                .unwrap();
+        match sidecar_default.command {
+            Command::Sidecar { rebootstrap, .. } => assert!(!rebootstrap),
+            other => panic!("expected Sidecar, got {other:?}"),
+        }
+
+        let sidecar_rebootstrap = Cli::try_parse_from([
+            "hogman-hostd",
+            "sidecar",
+            "--config",
+            "/tmp/hostd.json",
+            "--rebootstrap",
+        ])
+        .unwrap();
+        match sidecar_rebootstrap.command {
+            Command::Sidecar { rebootstrap, .. } => assert!(rebootstrap),
+            other => panic!("expected Sidecar, got {other:?}"),
+        }
     }
 }

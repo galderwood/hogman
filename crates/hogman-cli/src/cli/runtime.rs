@@ -14,7 +14,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_dag::{Ed25519PublicKey, derive_pen_transport_key};
+use hogman_dag::{AuthorityState, Ed25519PublicKey, derive_pen_transport_key};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -25,17 +25,44 @@ use crate::daemon::{
     DaemonConfig, DaemonRuntime, LiveAdminActionExecutor, build_admin_dashboard_snapshot,
 };
 use crate::doctor::{DoctorConfig, run_doctor};
-use crate::game_client::{DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameTunnelConfig};
+use crate::game_client::{
+    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
+    GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
+};
 use crate::native_host::{
     DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
     firefox_native_manifest_json, run_native_host_loop,
 };
-use crate::state::{ClientStore, LocalFileKeychain, validate_control_plane_url};
+use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
 
 use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
 
 /// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
 const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
+/// from `store` and enforces `state.is_host_active(peer_pk)` fail-closed before dialing `ALPN_GAME` (`C4`).
+pub(crate) fn verify_pen_game_host(
+    store: &mut ClientStore,
+    pen: &str,
+    peer_pk: &Ed25519PublicKey,
+) -> anyhow::Result<(PenClientRecord, AuthorityState)> {
+    let Some(rec) = store.find_by_slug(pen).cloned() else {
+        bail!("pen '{pen}' not found");
+    };
+    if rec.is_quarantined() {
+        bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
+    }
+    let state = store
+        .load_pen_authority_log(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no verified local Layer-0 authority log found for pen '{pen}'; run `hogman sync --pen {pen}` first"
+            )
+        })?;
+    verify_game_host_active(&state, peer_pk)?;
+    Ok((rec, state))
+}
 
 pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::Result<()> {
     match action {
@@ -49,17 +76,13 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             client_addr,
             proto,
         } => {
-            let store = ClientStore::open(ctx.state_dir.clone())?;
-            let Some(rec) = store.find_by_slug(&pen) else {
-                bail!("pen '{pen}' not found");
-            };
-            if rec.is_quarantined() {
-                bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
-            }
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let peer_pk = Ed25519PublicKey::from_hex(&peer)?;
+            peer_pk.validate()?;
+            let (rec, state) = verify_pen_game_host(&mut store, &pen, &peer_pk)?;
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
-            let peer_pk = Ed25519PublicKey::from_hex(&peer)?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -83,7 +106,19 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 host_addr = host_addr.with_relay_url(relay.clone());
             }
 
-            let tunnel = GameClientTunnel::start(
+            let monitor_state_dir = ctx.state_dir.clone();
+            let monitor_pen = pen.clone();
+            let monitor_peer_pk = peer_pk;
+            let host_monitor = LiveHostActivityMonitor {
+                check_host_active: Arc::new(move || {
+                    let mut live_store = ClientStore::open(monitor_state_dir.clone())
+                        .map_err(|err| err.to_string())?;
+                    Ok(verify_pen_game_host(&mut live_store, &monitor_pen, &monitor_peer_pk).is_ok())
+                }),
+                check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
+            };
+
+            let tunnel = GameClientTunnel::start_verified(
                 endpoint.clone(),
                 GameTunnelConfig {
                     share_fqdn,
@@ -95,6 +130,8 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                     client_addr,
                     udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
                 },
+                &state,
+                Some(host_monitor),
             )
             .await?;
 
@@ -105,7 +142,12 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 println!("Direct-Only Game UDP listening on {udp}");
             }
             println!("Press Ctrl-C to stop.");
-            wait_for_shutdown_signal().await;
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {}
+                _ = tunnel.closed() => {
+                    eprintln!("Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended).");
+                }
+            }
             tunnel.shutdown().await;
             endpoint.shutdown().await;
             Ok(())

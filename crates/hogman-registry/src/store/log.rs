@@ -548,6 +548,28 @@ impl RegistryStore {
                 insert_wrap_blob_strict(&tx, key, wrap_bytes)?;
             }
 
+            // Delete stored encrypted invite bundle & fetch token hash when AddDevice/Relink
+            // admits a device that submitted via a pending invite (#4369 #4).
+            match &entry.body.op {
+                LogOp::AddDevice(add_op) => {
+                    let _ = super::invites::consume_invite_for_device(
+                        &tx,
+                        group_id,
+                        &add_op.device_pubkey,
+                        now_unix,
+                    )?;
+                }
+                LogOp::Relink(relink_op) => {
+                    let _ = super::invites::consume_invite_for_device(
+                        &tx,
+                        group_id,
+                        &relink_op.new_device_pubkey,
+                        now_unix,
+                    )?;
+                }
+                _ => {}
+            }
+
             // Update pen head metadata (unfreezing on RotateOwner).
             tx.execute(
                 "UPDATE pens

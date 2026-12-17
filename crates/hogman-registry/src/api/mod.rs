@@ -19,6 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::relay_sync::RelaySyncService;
 pub use crate::store::{
@@ -50,10 +51,10 @@ use handlers::{
     handle_append_entry, handle_create_pen, handle_get_entries, handle_healthz,
     handle_submit_equivocation, json_no_store,
 };
-use rate_limit::{GenesisRateLimiter, NonceCache, SseConnectionTracker};
+use rate_limit::{GenesisRateLimiter, InviteBundleRateLimiter, NonceCache, SseConnectionTracker};
 use resources::{
-    handle_get_checkpoint, handle_get_directory, handle_get_invite, handle_get_wrap,
-    handle_list_revocation_acks, handle_put_directory, handle_put_revocation_ack,
+    handle_fetch_invite_bundle, handle_get_checkpoint, handle_get_directory, handle_get_invite,
+    handle_get_wrap, handle_list_revocation_acks, handle_put_directory, handle_put_revocation_ack,
     handle_register_invite, handle_submit_invite,
 };
 use watch::handle_watch_sse;
@@ -126,6 +127,15 @@ pub const DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW: usize = 20;
 /// Default maximum `POST /v2/pens` Genesis creations allowed globally per window.
 pub const DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW: usize = 1_000;
 
+/// Default sliding window duration (seconds) for `POST /v2/invites/{invite_id}/bundle` rate limiting.
+pub const DEFAULT_INVITE_BUNDLE_RATE_WINDOW_SECS: i64 = 3_600;
+
+/// Default maximum `POST /v2/invites/{invite_id}/bundle` fetches per source IP (`/32` IPv4, `/64` IPv6) per window.
+pub const DEFAULT_INVITE_BUNDLE_MAX_PER_IP_PER_WINDOW: usize = 60;
+
+/// Default maximum `POST /v2/invites/{invite_id}/bundle` attempts per `invite_id` per window.
+pub const DEFAULT_INVITE_BUNDLE_MAX_PER_INVITE_PER_WINDOW: usize = 16;
+
 /// Clock provider function type (defaults to wall-clock Unix seconds; injectable in tests).
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -158,6 +168,12 @@ pub struct PublicApiConfig {
     /// without default `:443`/`:80`). When `Some`, incoming `Host` MUST match and request
     /// signatures are verified strictly against this authority to prevent staging↔prod replay.
     pub public_authority: Option<String>,
+    /// Sliding window length (seconds) for `POST /v2/invites/{invite_id}/bundle` rate limiting.
+    pub invite_bundle_rate_window_secs: i64,
+    /// Maximum `POST /v2/invites/{invite_id}/bundle` fetches per source IP (`/32` IPv4, `/64` IPv6) per window (`0` disables).
+    pub invite_bundle_max_per_ip_per_window: usize,
+    /// Maximum `POST /v2/invites/{invite_id}/bundle` attempts per `invite_id` per window (`0` disables).
+    pub invite_bundle_max_per_invite_per_window: usize,
 }
 
 impl Default for PublicApiConfig {
@@ -174,6 +190,10 @@ impl Default for PublicApiConfig {
             max_sse_global: DEFAULT_MAX_SSE_GLOBAL,
             request_timeout: DEFAULT_PUBLIC_REQUEST_TIMEOUT,
             public_authority: None,
+            invite_bundle_rate_window_secs: DEFAULT_INVITE_BUNDLE_RATE_WINDOW_SECS,
+            invite_bundle_max_per_ip_per_window: DEFAULT_INVITE_BUNDLE_MAX_PER_IP_PER_WINDOW,
+            invite_bundle_max_per_invite_per_window:
+                DEFAULT_INVITE_BUNDLE_MAX_PER_INVITE_PER_WINDOW,
         }
     }
 }
@@ -201,6 +221,18 @@ impl fmt::Debug for PublicApiConfig {
             .field("max_sse_global", &self.max_sse_global)
             .field("request_timeout", &self.request_timeout)
             .field("public_authority", &self.public_authority)
+            .field(
+                "invite_bundle_rate_window_secs",
+                &self.invite_bundle_rate_window_secs,
+            )
+            .field(
+                "invite_bundle_max_per_ip_per_window",
+                &self.invite_bundle_max_per_ip_per_window,
+            )
+            .field(
+                "invite_bundle_max_per_invite_per_window",
+                &self.invite_bundle_max_per_invite_per_window,
+            )
             .finish()
     }
 }
@@ -212,6 +244,7 @@ pub struct PublicApiState {
     pub relay_sync: Arc<RelaySyncService>,
     nonce_cache: Arc<NonceCache>,
     genesis_rate_limiter: Arc<GenesisRateLimiter>,
+    invite_bundle_rate_limiter: Arc<InviteBundleRateLimiter>,
     genesis_admission_token_sha256: Option<[u8; 32]>,
     sse_tracker: Arc<SseConnectionTracker>,
     request_timeout: Duration,
@@ -285,6 +318,11 @@ impl PublicApiState {
                 config.genesis_rate_window_secs,
                 config.genesis_max_per_ip_per_window,
                 config.genesis_max_global_per_window,
+            )),
+            invite_bundle_rate_limiter: Arc::new(InviteBundleRateLimiter::new(
+                config.invite_bundle_rate_window_secs,
+                config.invite_bundle_max_per_ip_per_window,
+                config.invite_bundle_max_per_invite_per_window,
             )),
             genesis_admission_token_sha256,
             sse_tracker: Arc::new(SseConnectionTracker::new(
@@ -360,6 +398,10 @@ pub fn build_public_router(state: PublicApiState) -> Router {
         .route(
             "/v2/pens/{group_id}/revocation-acks",
             get(handle_list_revocation_acks),
+        )
+        .route(
+            "/v2/invites/{invite_id}/bundle",
+            post(handle_fetch_invite_bundle),
         )
         .route("/v2/pens/{group_id}/invites", post(handle_register_invite))
         .route(
@@ -450,6 +492,31 @@ pub struct RegisterInviteRequest {
     pub invite_id: String,
     pub submit_token_hash: String,
     pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_token_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_bundle_cbor_hex: Option<String>,
+}
+
+/// Request body for `POST /v2/invites/{invite_id}/bundle`.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct FetchInviteBundleRequest {
+    pub fetch_token_hex: String,
+}
+
+impl fmt::Debug for FetchInviteBundleRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchInviteBundleRequest")
+            .field("fetch_token_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Success response body for `POST /v2/invites/{invite_id}/bundle`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchInviteBundleResponse {
+    pub enc_bundle_cbor_hex: String,
 }
 
 /// Optional JSON wrapper accepted on `PUT /v2/pens/{group_id}/revocation-ack`.

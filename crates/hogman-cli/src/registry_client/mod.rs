@@ -10,6 +10,7 @@
 //!   single-use hex nonce, and BLAKE3 body hash.
 
 mod client;
+mod invites;
 mod types;
 mod wire;
 
@@ -23,7 +24,7 @@ pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
     RegisterInviteResponse, RegistryClientError, Result, StoredEntry, WrapUpload,
 };
-pub use wire::{canonical_request_auth_message, normalized_url_authority};
+pub use wire::{canonical_request_auth_message, normalized_url_authority, redact_invite_tokens};
 
 /// Domain prefix signed by clients for `hogman-registry` Ed25519 HTTP request proofs.
 pub const REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
@@ -42,6 +43,9 @@ pub const HEADER_SIGNATURE: &str = "x-hogman-signature";
 
 /// Hard upper bound on any HTTP response body read from `hogman-registry` (8 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Hard upper bound on small JSON/invite HTTP responses from `hogman-registry` (64 KiB).
+pub const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
 
 /// Hard upper bound on out-of-log `SignedDirectorySnapshot` CBOR payloads (256 KiB).
 pub const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;

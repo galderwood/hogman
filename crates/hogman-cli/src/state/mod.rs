@@ -14,6 +14,7 @@
 
 mod authority;
 mod fs_security;
+mod invites;
 mod storage;
 mod types;
 
@@ -26,6 +27,7 @@ pub use authority::{
 };
 #[cfg(unix)]
 pub(crate) use fs_security::unix_o_nofollow;
+pub use invites::{PendingInviteRecord, list_pending_invites};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     ENCODED_HYBRID_KEM_KEYPAIR_LEN, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,

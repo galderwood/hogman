@@ -148,6 +148,12 @@ impl HostdServer {
         let secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
         let host_pubkey = host_sk.public_key();
+        if !authority_state.is_host_active(&host_pubkey) {
+            return Err(HostdError::Forbidden(
+                "device is not an active server (`is_host=false` or revoked); enroll with `hogman join --server` to run hogman-hostd"
+                    .to_owned(),
+            ));
+        }
 
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -180,6 +186,7 @@ impl HostdServer {
             config.min_owner_epoch,
             config.authority_log_path.clone(),
         )?;
+        acl.attach_cert_resolver(Arc::clone(&cert_resolver));
 
         let proxy_cfg = HttpProxyConfig {
             upstream_policy: config.upstream_policy,
@@ -326,14 +333,19 @@ impl HostdServer {
             "hogman-hostd serving pen endpoint"
         );
 
+        let mut quarantined = false;
         loop {
             let incoming_opt = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break,
                 _ = self_revoked.cancelled() => {
-                    warn!("hogman-hostd quarantined by Layer-0 revocation; shutting down endpoint");
+                    quarantined = true;
+                    self.http_proxy.cert_resolver().clear();
+                    warn!(
+                        "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and shutting down endpoint"
+                    );
                     break;
                 }
+                _ = cancel.cancelled() => break,
                 inc = self.endpoint.endpoint().accept() => inc,
             };
 
@@ -342,7 +354,7 @@ impl HostdServer {
             };
 
             let server = Arc::clone(self);
-            let conn_cancel = cancel.child_token();
+            let conn_cancel = worker_cancel.child_token();
             tokio::spawn(async move {
                 let conn = match incoming.await {
                     Ok(c) => IrohPeerConnection::new(c),
@@ -355,12 +367,32 @@ impl HostdServer {
             });
         }
 
+        let was_self_revoked = quarantined || self_revoked.is_cancelled();
+        if was_self_revoked {
+            self.http_proxy.cert_resolver().clear();
+        }
         worker_cancel.cancel();
         if let Some(h) = watch_handle {
             h.abort();
         }
-        if let Some(h) = acme_handle {
-            h.abort();
+        if let Some(mut h) = acme_handle {
+            if was_self_revoked {
+                if tokio::time::timeout(Duration::from_secs(2), &mut h)
+                    .await
+                    .is_err()
+                {
+                    h.abort();
+                    let _ = h.await;
+                }
+            } else {
+                h.abort();
+            }
+        }
+        if was_self_revoked {
+            self.http_proxy.cert_resolver().clear();
+            if let Some(storage_dir) = self.config.acme_storage_dir.clone() {
+                clear_acme_disk_certs_on_quarantine(storage_dir).await;
+            }
         }
         self.endpoint.shutdown().await;
         Ok(())
@@ -509,4 +541,36 @@ pub(crate) fn build_registry_watch_http_client(
     client_builder
         .build()
         .map_err(|err| HostdError::Tls(format!("failed to build registry HTTP client: {err}")))
+}
+
+async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
+    let res = tokio::task::spawn_blocking(move || {
+        if std::fs::symlink_metadata(&storage_dir).is_err() {
+            return Ok(Vec::new());
+        }
+        let storage = hogman_acme::AcmeStorage::open(&storage_dir)?;
+        storage.gc_deleted_shares(&std::collections::HashSet::new())
+    })
+    .await;
+    match res {
+        Ok(Ok(removed)) if !removed.is_empty() => {
+            warn!(
+                removed_count = removed.len(),
+                "cleared cached ACME certificates from disk on host demotion/revocation"
+            );
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            warn!(
+                %err,
+                "failed clearing cached ACME certificates from disk on host demotion/revocation"
+            );
+        }
+        Err(err) => {
+            warn!(
+                %err,
+                "ACME disk certificate cleanup task panicked on host demotion/revocation"
+            );
+        }
+    }
 }

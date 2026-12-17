@@ -2100,3 +2100,489 @@ async fn registry_watch_http_client_refuses_redirects_without_forwarding_auth_he
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use hogman_dag::{
+        DirectorySnapshot, Gmk, PROTOCOL_VERSION, RotateOwnerOp, SigAlg, UnsignedLogEntry, WrapAlg,
+        compute_key_commit, encrypt_directory, sign_acme_owner_rotate, wrap_gmk,
+    };
+    use http::{Method, Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    use crate::config::HostdConfig;
+    use crate::sidecar::CaBundleConfig;
+    use crate::ssrf::UpstreamPolicy;
+
+    let owner1_sk = Ed25519SecretKey::generate().unwrap();
+    let owner2_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec, gmk1, genesis) = make_unit_test_genesis(&owner1_sk, &host_sk);
+
+    // Build epoch-1 log (seq 1..=2).
+    let mut state_ep1 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let genesis_hash = state_ep1.genesis_hash();
+    let genesis_pk_owner = state_ep1.genesis_pk_owner();
+    let peer1_sk = Ed25519SecretKey::generate().unwrap();
+    let e2_ep1 = make_unit_test_add_device(&state_ep1, &owner1_sk, &gmk1, &peer1_sk);
+    state_ep1.apply_entry(e2_ep1.clone(), None).unwrap();
+    let ep1_entries = vec![genesis.clone(), e2_ep1];
+
+    // Build epoch-2 log via RotateOwner (seq 1 -> seq 2 RotateOwner -> seq 3 AddDevice -> seq 4 AddDevice).
+    let mut state_ep2_seq2 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let rec_secrets = rec.phrase.derive_secrets();
+    let rec_sk = rec_secrets.sk_recovery();
+    let gmk2 = Gmk::generate().unwrap();
+    let rotate_e2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state_ep2_seq2.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rec.ek_recovery, &group_id, 2, 2, &rec.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                2,
+                2,
+                2,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(rec_sk, &group_id, 2, &owner2_sk.public_key()),
+        })),
+    }
+    .sign(rec_sk)
+    .unwrap();
+    state_ep2_seq2.apply_entry(rotate_e2.clone(), None).unwrap();
+
+    let mut state_ep2_seq3 = state_ep2_seq2.clone();
+    let peer2_sk = Ed25519SecretKey::generate().unwrap();
+    let e3_ep2 = make_unit_test_add_device(&state_ep2_seq3, &owner2_sk, &gmk2, &peer2_sk);
+    state_ep2_seq3.apply_entry(e3_ep2.clone(), None).unwrap();
+
+    // Also build a divergent fork at epoch 2, seq 3 (different peer added at seq 3).
+    let mut state_ep2_fork3 = state_ep2_seq2.clone();
+    let peer_fork_sk = Ed25519SecretKey::generate().unwrap();
+    let e3_fork = make_unit_test_add_device(&state_ep2_fork3, &owner2_sk, &gmk2, &peer_fork_sk);
+    state_ep2_fork3.apply_entry(e3_fork.clone(), None).unwrap();
+    assert_ne!(state_ep2_fork3.head_hash(), state_ep2_seq3.head_hash());
+
+    // Valid up-to-date epoch 2 extending to seq 4.
+    let mut state_ep2_seq4 = state_ep2_seq3.clone();
+    let peer3_sk = Ed25519SecretKey::generate().unwrap();
+    let e4_ep2 = make_unit_test_add_device(&state_ep2_seq4, &owner2_sk, &gmk2, &peer3_sk);
+    state_ep2_seq4.apply_entry(e4_ep2.clone(), None).unwrap();
+
+    let ep2_truncated = vec![genesis.clone(), rotate_e2.clone()];
+    let ep2_fork = vec![genesis.clone(), rotate_e2.clone(), e3_fork];
+    let ep2_full_seq4 = vec![genesis.clone(), rotate_e2, e3_ep2, e4_ep2];
+
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-a3-pin-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let log_path = tmp_dir.join("authority.json");
+    let pin_path = authority_pin_path_for_log(&log_path);
+
+    // 1. Persisting authority log creates 0600 companion pin file with exact metadata.
+    save_authority_state_to_file(&log_path, &state_ep2_seq3).unwrap();
+    assert!(log_path.exists());
+    assert!(pin_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pin_mode = std::fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(pin_mode, 0o600, "companion pin file must be 0600 on Unix");
+    }
+    let loaded_pin = load_authority_pin_file(&log_path)
+        .unwrap()
+        .expect("companion pin must exist after save");
+    assert_eq!(loaded_pin.version, AUTHORITY_PIN_VERSION);
+    assert_eq!(loaded_pin.group_id, group_id);
+    assert_eq!(loaded_pin.pinned_genesis_hash, genesis_hash);
+    assert_eq!(loaded_pin.pinned_pk_owner, genesis_pk_owner);
+    assert_eq!(loaded_pin.min_owner_epoch, 2);
+    assert_eq!(loaded_pin.head_seq, 3);
+    assert_eq!(loaded_pin.head_hash, state_ep2_seq3.head_hash());
+
+    // 2. Pin file security checks (bad mode, symlink, >64 KiB, bad schema version).
+    {
+        let sec_log = tmp_dir.join("sec-check.json");
+        let sec_pin = authority_pin_path_for_log(&sec_log);
+        save_authority_state_to_file(&sec_log, &state_ep1).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sec_pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                load_authority_pin_file(&sec_log).is_err(),
+                "0644 companion pin file MUST be rejected"
+            );
+            std::fs::set_permissions(&sec_pin, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let sym_log = tmp_dir.join("sym-check.json");
+            let sym_pin = authority_pin_path_for_log(&sym_log);
+            std::os::unix::fs::symlink(&sec_pin, &sym_pin).unwrap();
+            assert!(
+                load_authority_pin_file(&sym_log).is_err(),
+                "symlink companion pin file MUST be rejected via O_NOFOLLOW"
+            );
+            let _ = std::fs::remove_file(&sym_pin);
+        }
+
+        // Oversized (> 64 KiB) pin file rejected.
+        let big_log = tmp_dir.join("big-check.json");
+        let big_pin = authority_pin_path_for_log(&big_log);
+        std::fs::write(&big_pin, vec![b' '; (MAX_AUTHORITY_PIN_FILE_BYTES + 128) as usize])
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big_pin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            load_authority_pin_file(&big_log).is_err(),
+            "oversized (>64 KiB) companion pin file MUST fail closed"
+        );
+
+        // Wrong schema version rejected.
+        let mut bad_ver = loaded_pin.clone();
+        bad_ver.version = 99;
+        let ver_log = tmp_dir.join("ver-check.json");
+        let ver_pin = authority_pin_path_for_log(&ver_log);
+        std::fs::write(&ver_pin, serde_json::to_vec(&bad_ver).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ver_pin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            load_authority_pin_file(&ver_log).is_err(),
+            "unsupported companion pin version MUST fail closed"
+        );
+    }
+
+    // Helper to serve a fixed entries slice over HTTP for rebootstrap tests.
+    let spawn_registry = |entries: Vec<SignedLogEntry>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entries = Arc::new(entries);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let cancel = CancellationToken::new();
+        let cancel_t = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = cancel_t.cancelled() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else { break };
+                let entries = Arc::clone(&entries);
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let entries = Arc::clone(&entries);
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
+                            {
+                                let json_entries: Vec<serde_json::Value> = entries
+                                    .iter()
+                                    .map(|e| {
+                                        serde_json::json!({
+                                            "seq": e.body.seq,
+                                            "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+                                        })
+                                    })
+                                    .collect();
+                                let body = serde_json::json!({
+                                    "entries": json_entries,
+                                    "has_more": false,
+                                    "next_since_seq": entries.last().map_or(0, |e| e.body.seq),
+                                })
+                                .to_string();
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, hits, cancel)
+    };
+
+    let make_cfg = |addr: std::net::SocketAddr| HostdConfig {
+        group_id,
+        pen_apex: "pens.example".to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(genesis_pk_owner),
+        // Intentionally low config min_owner_epoch=1 to prove companion pin raises it to 2!
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: Vec::new(),
+        authority_log_path: Some(log_path.clone()),
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: Some(RegistryWatchConfig {
+            registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        }),
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    // 3. Delete authority_log_path while companion pin exists -> refuse silent rebootstrap!
+    std::fs::remove_file(&log_path).unwrap();
+    assert!(!log_path.exists());
+    assert!(pin_path.exists());
+
+    let (valid_addr, valid_hits, valid_cancel) = spawn_registry(ep2_full_seq4).await;
+    let mut silent_cfg = make_cfg(valid_addr);
+    let silent_err = load_or_bootstrap_authority_state(&mut silent_cfg, &log_path, false)
+        .await
+        .expect_err("missing log with existing companion pin MUST refuse cold-start without --rebootstrap");
+    assert!(
+        silent_err
+            .to_string()
+            .contains("refusing silent rebootstrap without --rebootstrap"),
+        "unexpected silent rebootstrap error: {silent_err}"
+    );
+    assert_eq!(
+        valid_hits.load(Ordering::SeqCst),
+        0,
+        "refused silent rebootstrap MUST NOT contact registry"
+    );
+    assert!(!log_path.exists());
+
+    // 4. With --rebootstrap: rogue registry serving older owner_epoch (1 < pin 2) MUST fail closed!
+    let (old_epoch_addr, _, old_epoch_cancel) = spawn_registry(ep1_entries).await;
+    let mut old_epoch_cfg = make_cfg(old_epoch_addr);
+    assert!(
+        load_or_bootstrap_authority_state(&mut old_epoch_cfg, &log_path, true)
+            .await
+            .is_err(),
+        "rebootstrap against rogue registry serving older owner_epoch < pin.min_owner_epoch MUST fail closed"
+    );
+    assert!(!log_path.exists());
+    old_epoch_cancel.cancel();
+
+    // 5. With --rebootstrap: rogue registry serving truncated same-epoch log (seq 2 < pin seq 3) MUST fail closed!
+    let (trunc_addr, _, trunc_cancel) = spawn_registry(ep2_truncated).await;
+    let mut trunc_cfg = make_cfg(trunc_addr);
+    assert!(
+        load_or_bootstrap_authority_state(&mut trunc_cfg, &log_path, true)
+            .await
+            .is_err(),
+        "rebootstrap against rogue registry serving truncated same-epoch log MUST fail closed"
+    );
+    assert!(!log_path.exists());
+    trunc_cancel.cancel();
+
+    // 6. With --rebootstrap: rogue registry serving forked same-epoch log (seq 3, different hash) MUST fail closed!
+    let (fork_addr, _, fork_cancel) = spawn_registry(ep2_fork).await;
+    let mut fork_cfg = make_cfg(fork_addr);
+    assert!(
+        load_or_bootstrap_authority_state(&mut fork_cfg, &log_path, true)
+            .await
+            .is_err(),
+        "rebootstrap against rogue registry serving divergent same-epoch head_hash MUST fail closed"
+    );
+    assert!(!log_path.exists());
+    fork_cancel.cancel();
+
+    // 7. With --rebootstrap: valid up-to-date registry (epoch 2, seq 4 extending seq 3) SUCCEEDS!
+    let mut rebootstrap_cfg = make_cfg(valid_addr);
+    let (rebootstrapped, observed_epoch) =
+        load_or_bootstrap_authority_state(&mut rebootstrap_cfg, &log_path, true)
+            .await
+            .expect("rebootstrap against valid up-to-date registry must succeed");
+    assert_eq!(rebootstrapped.owner_epoch(), 2);
+    assert_eq!(rebootstrapped.head_seq(), 4);
+    assert_eq!(rebootstrapped.head_hash(), state_ep2_seq4.head_hash());
+    assert_eq!(observed_epoch, 2);
+    assert_eq!(rebootstrap_cfg.min_owner_epoch, 2);
+    assert!(log_path.exists());
+
+    let updated_pin = load_authority_pin_file(&log_path).unwrap().unwrap();
+    assert_eq!(updated_pin.min_owner_epoch, 2);
+    assert_eq!(updated_pin.head_seq, 4);
+    assert_eq!(updated_pin.head_hash, state_ep2_seq4.head_hash());
+
+    // 8. Swapping existing authority_log_path with an older backup while pin is at (epoch=2, seq=4) MUST fail closed!
+    let backup_log = tmp_dir.join("older-backup.json");
+    save_authority_state_to_file(&backup_log, &state_ep2_seq3).unwrap();
+    std::fs::copy(&backup_log, &log_path).unwrap();
+    let mut reload_cfg = make_cfg(valid_addr);
+    assert!(
+        load_or_bootstrap_authority_state(&mut reload_cfg, &log_path, false)
+            .await
+            .is_err(),
+        "reloading truncated backup authority log behind newer companion pin MUST fail closed"
+    );
+    assert_eq!(
+        reload_cfg.min_owner_epoch, 2,
+        "cfg.min_owner_epoch must be raised from companion pin even before loading log"
+    );
+
+    valid_cancel.cancel();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guards_deletion() {
+    use crate::config::HostdConfig;
+    use crate::sidecar::CaBundleConfig;
+    use crate::ssrf::UpstreamPolicy;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let e2 = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
+    state.apply_entry(e2, None).unwrap();
+    assert_eq!(state.head_seq(), 2);
+
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-m3-backfill-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let log_path = tmp_dir.join("authority.json");
+    let pin_path = authority_pin_path_for_log(&log_path);
+
+    // Save a valid verified authority log, then delete its companion pin to simulate a
+    // pre-existing authority log created before companion pin files existed.
+    save_authority_state_to_file(&log_path, &state).unwrap();
+    assert!(pin_path.exists());
+    std::fs::remove_file(&pin_path).unwrap();
+    assert!(log_path.exists());
+    assert!(!pin_path.exists());
+
+    let mut cfg = HostdConfig {
+        group_id,
+        pen_apex: "pens.example".to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: Vec::new(),
+        authority_log_path: Some(log_path.clone()),
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: Some(RegistryWatchConfig {
+            registry_url: url::Url::parse("http://127.0.0.1:9").unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        }),
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    // Startup loads the pre-existing verified authority log and atomically backfills <log>.pin.json (0600)!
+    let (loaded, observed_epoch) = load_or_bootstrap_authority_state(&mut cfg, &log_path, false)
+        .await
+        .expect("loading pre-existing verified authority log must succeed");
+    assert_eq!(loaded.head_seq(), 2);
+    assert_eq!(loaded.head_hash(), state.head_hash());
+    assert_eq!(observed_epoch, 1);
+    assert!(
+        pin_path.exists(),
+        "M3: startup MUST backfill companion <log>.pin.json for pre-existing verified authority log"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backfilled companion pin file must be 0600");
+    }
+    let backfilled = load_authority_pin_file(&log_path)
+        .unwrap()
+        .expect("backfilled companion pin must parse cleanly");
+    assert_eq!(backfilled.group_id, group_id);
+    assert_eq!(backfilled.pinned_genesis_hash, state.genesis_hash());
+    assert_eq!(backfilled.pinned_pk_owner, state.genesis_pk_owner());
+    assert_eq!(backfilled.min_owner_epoch, 1);
+    assert_eq!(backfilled.head_seq, 2);
+    assert_eq!(backfilled.head_hash, state.head_hash());
+
+    // Deleting the log afterward without --rebootstrap MUST fail closed!
+    std::fs::remove_file(&log_path).unwrap();
+    let err = load_or_bootstrap_authority_state(&mut cfg, &log_path, false)
+        .await
+        .expect_err("deleting authority log after pin backfill without --rebootstrap MUST fail closed");
+    assert!(
+        err.to_string()
+            .contains("refusing silent rebootstrap without --rebootstrap"),
+        "unexpected error after deleting log: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -9,6 +9,7 @@
 //!   publishing + [`LiveAdminActionExecutor`] for the Local Admin UI.
 
 mod executor;
+mod pending;
 mod prompt_prep;
 mod reconcile;
 mod resolver;
@@ -30,9 +31,9 @@ use hogman_dag::{Ed25519PublicKey, GroupId};
 pub use executor::LiveAdminActionExecutor;
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
-    extract_recent_gossip_cbor,
+    VerifiedAuthorityRoutes, extract_recent_gossip_cbor,
 };
-pub use revocation::Layer0RevocationVerifier;
+pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
 pub use snapshots::{build_admin_dashboard_snapshot, build_native_host_snapshot};
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};

@@ -165,8 +165,82 @@ pub(super) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     std::fs::rename(&tmp_path, target)?;
+    #[cfg(unix)]
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut dir_opts = std::fs::OpenOptions::new();
+        dir_opts.read(true).custom_flags(unix_o_nofollow());
+        if let Ok(dir) = dir_opts.open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     rand_suffix.zeroize();
     Ok(())
+}
+
+/// Opens `<root_dir>/.state.lock` safely (`0700` parent dir, `0600` + `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, verified regular file owned by current UID with no group/other permission bits).
+fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
+    ensure_private_dir(root_dir)?;
+    let lock_path = root_dir.join(".state.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = opts.open(&lock_path).map_err(|err| {
+        CliError::Config(format!(
+            "failed opening client state lock file {} (O_NOFOLLOW): {err}",
+            lock_path.display()
+        ))
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing non-regular client state lock file {}",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+        if meta.uid() != expected_uid {
+            return Err(CliError::Config(format!(
+                "refusing client state lock file {} owned by UID {} (expected UID {expected_uid})",
+                lock_path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing client state lock file {} with overly permissive mode {:04o} (must be 0600)",
+                lock_path.display(),
+                mode
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// Acquires an exclusive cross-process advisory file lock (`std::fs::File::lock`, zero `unsafe`)
+/// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
+pub(super) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::File> {
+    let file = open_state_lock_file(root_dir)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Acquires a shared cross-process advisory file lock (`std::fs::File::lock_shared`, zero `unsafe`)
+/// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
+pub(super) fn acquire_state_lock_shared(root_dir: &Path) -> Result<std::fs::File> {
+    let file = open_state_lock_file(root_dir)?;
+    file.lock_shared()?;
+    Ok(file)
 }
 
 fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {

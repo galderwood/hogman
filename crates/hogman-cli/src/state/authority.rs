@@ -13,8 +13,8 @@ use hogman_dag::{
 
 use crate::{CliError, Result};
 
-use super::fs_security::atomic_write_private;
-use super::storage::ClientStore;
+use super::fs_security::{acquire_state_lock_shared, atomic_write_private};
+use super::storage::{ClientStore, read_persisted_pens};
 use super::types::{PenClientRecord, ReactivatedDevice};
 
 /// Computes the exact set of devices that were revoked after `rollback_to_seq` (via
@@ -238,59 +238,75 @@ struct PersistedClientAuthorityLog {
     min_owner_epoch: u64,
 }
 
+fn apply_verified_state_progress_to_record(
+    rec: &mut PenClientRecord,
+    state: &AuthorityState,
+) -> bool {
+    let mut dirty = false;
+    let observed_epoch = state.owner_epoch();
+    let observed_seq = state.head_seq();
+    let observed_hash = state.head_hash();
+    if observed_epoch > rec.min_owner_epoch {
+        rec.min_owner_epoch = observed_epoch;
+        rec.owner_epoch = observed_epoch;
+        rec.pk_owner = state.pk_owner();
+        rec.recovery_epoch = state.recovery_epoch();
+        rec.pk_recovery = state.pk_recovery();
+        rec.gmk_epoch = state.gmk_epoch();
+        rec.head_seq = observed_seq;
+        rec.head_hash = observed_hash;
+        rec.directory_seq = 0;
+        dirty = true;
+    } else if observed_epoch == rec.min_owner_epoch {
+        if observed_epoch > rec.owner_epoch {
+            rec.owner_epoch = observed_epoch;
+            rec.pk_owner = state.pk_owner();
+            rec.directory_seq = 0;
+            dirty = true;
+        }
+        if observed_seq > rec.head_seq
+            || (observed_seq == rec.head_seq
+                && observed_seq > 0
+                && rec.head_hash == EntryHash::ZERO)
+        {
+            if state.gmk_epoch() != rec.gmk_epoch {
+                rec.directory_seq = 0;
+            }
+            rec.head_seq = observed_seq;
+            rec.head_hash = observed_hash;
+            rec.recovery_epoch = state.recovery_epoch();
+            rec.pk_recovery = state.pk_recovery();
+            rec.gmk_epoch = state.gmk_epoch();
+            dirty = true;
+        }
+    }
+    if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
+        rec.pk_recovery = state.pk_recovery();
+        dirty = true;
+    }
+    dirty
+}
+
 impl ClientStore {
     /// Monotonically advances a pinned pen record's `min_owner_epoch` and intra-epoch
     /// `(head_seq, head_hash)` prefix pin whenever verified authority state progresses
     /// (or transitions to a higher verified `owner_epoch` via `RotateOwner`).
     fn record_verified_state_progress(&mut self, state: &AuthorityState) -> Result<()> {
-        let mut dirty = false;
-        if let Some(rec) = self.pens.get_mut(&state.group_id()) {
-            let observed_epoch = state.owner_epoch();
-            let observed_seq = state.head_seq();
-            let observed_hash = state.head_hash();
-            if observed_epoch > rec.min_owner_epoch {
-                rec.min_owner_epoch = observed_epoch;
-                rec.owner_epoch = observed_epoch;
-                rec.pk_owner = state.pk_owner();
-                rec.recovery_epoch = state.recovery_epoch();
-                rec.pk_recovery = state.pk_recovery();
-                rec.gmk_epoch = state.gmk_epoch();
-                rec.head_seq = observed_seq;
-                rec.head_hash = observed_hash;
-                rec.directory_seq = 0;
-                dirty = true;
-            } else if observed_epoch == rec.min_owner_epoch {
-                if observed_epoch > rec.owner_epoch {
-                    rec.owner_epoch = observed_epoch;
-                    rec.pk_owner = state.pk_owner();
-                    rec.directory_seq = 0;
-                    dirty = true;
-                }
-                if observed_seq > rec.head_seq
-                    || (observed_seq == rec.head_seq
-                        && observed_seq > 0
-                        && rec.head_hash == EntryHash::ZERO)
-                {
-                    if state.gmk_epoch() != rec.gmk_epoch {
-                        rec.directory_seq = 0;
-                    }
-                    rec.head_seq = observed_seq;
-                    rec.head_hash = observed_hash;
-                    rec.recovery_epoch = state.recovery_epoch();
-                    rec.pk_recovery = state.pk_recovery();
-                    rec.gmk_epoch = state.gmk_epoch();
-                    dirty = true;
-                }
-            }
-            if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
-                rec.pk_recovery = state.pk_recovery();
-                dirty = true;
-            }
+        let gid = state.group_id();
+        let needs_update = self.pens.get(&gid).is_some_and(|rec| {
+            let mut probe = rec.clone();
+            apply_verified_state_progress_to_record(&mut probe, state)
+        });
+        if !needs_update {
+            return Ok(());
         }
-        if dirty {
-            self.save()?;
-        }
-        Ok(())
+        self.with_exclusive_pen_tx(|merged| {
+            if let Some(rec) = merged.get_mut(&gid) {
+                Ok(apply_verified_state_progress_to_record(rec, state))
+            } else {
+                Ok(false)
+            }
+        })
     }
 
     /// Reconstructs and verifies a pen's [`AuthorityState`] from a cold-start spine +
@@ -380,12 +396,14 @@ impl ClientStore {
     /// enforces `verify_genesis_and_epoch_pin`, and monotonically bumps `min_owner_epoch`
     /// when a higher verified `owner_epoch` is observed (`#4324 #2c, #3`).
     pub fn save_pen_authority_log(&mut self, state: &AuthorityState) -> Result<()> {
-        let Some(rec) = self.pens.get(&state.group_id()) else {
+        let gid = state.group_id();
+        let Some(rec) = self.pens.get(&gid) else {
             return Err(CliError::Config(
                 "cannot save authority log for unpinned pen; init or join pen first".to_string(),
             ));
         };
         rec.verify_authority_state(state)?;
+
         let mut entries_cbor_hex = Vec::new();
         let mut checkpoints_cbor_hex = BTreeMap::new();
         let latest_cp = state.checkpoint();
@@ -400,19 +418,33 @@ impl ClientStore {
                 checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
             }
         }
-        let effective_min_owner_epoch = rec.min_owner_epoch.max(state.owner_epoch()).max(1);
-        let payload = PersistedClientAuthorityLog {
-            entries_cbor_hex,
-            checkpoints_cbor_hex,
-            pinned_genesis_hash: Some(state.genesis_hash()),
-            pinned_pk_owner: Some(state.genesis_pk_owner()),
-            min_owner_epoch: effective_min_owner_epoch,
-        };
-        let bytes = serde_json::to_vec_pretty(&payload)
-            .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
-        atomic_write_private(&self.authority_log_path(&state.group_id()), &bytes)?;
-        self.record_verified_state_progress(state)?;
-        Ok(())
+
+        let log_path = self.authority_log_path(&gid);
+        self.with_exclusive_pen_tx(move |merged| {
+            let Some(disk_rec) = merged.get_mut(&gid) else {
+                return Err(CliError::Config(
+                    "cannot save authority log for unpinned pen; init or join pen first"
+                        .to_string(),
+                ));
+            };
+            // Re-verify against the latest on-disk pin under the exclusive state lock so a
+            // concurrent writer's advanced head_seq/owner_epoch can never be rolled back.
+            disk_rec.verify_authority_state(state)?;
+            let effective_min_owner_epoch =
+                disk_rec.min_owner_epoch.max(state.owner_epoch()).max(1);
+            let payload = PersistedClientAuthorityLog {
+                entries_cbor_hex,
+                checkpoints_cbor_hex,
+                pinned_genesis_hash: Some(state.genesis_hash()),
+                pinned_pk_owner: Some(state.genesis_pk_owner()),
+                min_owner_epoch: effective_min_owner_epoch,
+            };
+            let bytes = serde_json::to_vec_pretty(&payload).map_err(|err| {
+                CliError::Config(format!("failed serializing authority log: {err}"))
+            })?;
+            atomic_write_private(&log_path, &bytes)?;
+            Ok(apply_verified_state_progress_to_record(disk_rec, state))
+        })
     }
 
     /// Loads and cryptographically verifies a persisted pen authority log from disk.
@@ -422,28 +454,43 @@ impl ClientStore {
     /// monotonically bumps `min_owner_epoch` when a higher verified `owner_epoch` is observed
     /// (`#4324 #2c, #3`).
     pub fn load_pen_authority_log(&mut self, group_id: &GroupId) -> Result<Option<AuthorityState>> {
-        let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
-            let Some(rec) = self.pens.get(group_id) else {
+        let path = self.authority_log_path(group_id);
+        let (state_opt, disk_rec_opt) = {
+            let _lock = acquire_state_lock_shared(&self.root_dir)?;
+            let disk_pens = read_persisted_pens(&self.root_dir)?;
+            let disk_rec = disk_pens.get(group_id).cloned();
+            let mem_rec = self.pens.get(group_id);
+            let Some(pin_rec) = disk_rec.as_ref().or(mem_rec) else {
                 return Err(CliError::Config(
-                    "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+                    "cannot load authority log for unpinned pen; init or join pen first"
+                        .to_string(),
                 ));
             };
-            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
+            let min_owner_epoch = match (disk_rec.as_ref(), mem_rec) {
+                (Some(d), Some(m)) => d.min_owner_epoch.max(m.min_owner_epoch).max(1),
+                _ => pin_rec.min_owner_epoch.max(1),
+            };
+            if !path.exists() {
+                (None, disk_rec)
+            } else {
+                let state = load_authority_state_from_file_with_pin(
+                    &path,
+                    &pin_rec.genesis_hash,
+                    &pin_rec.genesis_pk_owner,
+                    min_owner_epoch,
+                )?;
+                (Some(state), disk_rec)
+            }
         };
-        let path = self.authority_log_path(group_id);
-        if !path.exists() {
+        let Some(state) = state_opt else {
             return Ok(None);
+        };
+        if let Some(ref disk_rec) = disk_rec_opt {
+            disk_rec.verify_authority_state(&state)?;
         }
-        let state = load_authority_state_from_file_with_pin(
-            &path,
-            &genesis_hash,
-            &genesis_pk_owner,
-            min_owner_epoch,
-        )?;
-        self.pens
-            .get(group_id)
-            .expect("checked present")
-            .verify_authority_state(&state)?;
+        if let Some(mem_rec) = self.pens.get(group_id) {
+            mem_rec.verify_authority_state(&state)?;
+        }
         self.record_verified_state_progress(&state)?;
         Ok(Some(state))
     }

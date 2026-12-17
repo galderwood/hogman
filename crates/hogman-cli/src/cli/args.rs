@@ -50,13 +50,13 @@ pub enum Commands {
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
 
-        /// Member handle for the founding owner device.
-        #[arg(long, default_value = "owner")]
+        /// Member handle for the founding owner device (required; normalized to `[a-z0-9_-]`).
+        #[arg(long)]
         handle: String,
 
-        /// Device display name for the founding device.
-        #[arg(long, default_value = "primary")]
-        device_name: String,
+        /// Device display name for the founding device (defaults to this machine's hostname).
+        #[arg(long)]
+        device_name: Option<String>,
 
         /// Registry base URL.
         #[arg(long, default_value = DEFAULT_REGISTRY_URL)]
@@ -66,22 +66,26 @@ pub enum Commands {
         #[arg(long = "relay")]
         relays: Vec<Url>,
 
-        /// Mark the founding device as a `hostd` server.
+        /// Mark the founding device as a `hostd` server (grants hosting & ACME certificate rights).
         #[arg(long)]
-        is_host: bool,
+        server: bool,
 
         /// Create Genesis locally without POSTing to `hogman-registry`.
         #[arg(long)]
         offline: bool,
     },
 
-    /// Create a domain-separated 2-step invite (`submit_token` hash for registry + local `bind_key`).
+    /// Create a 1-key `hoginv_` invite (encrypted bundle + registry-blind local `0600` record).
     Invite {
         /// Pen slug to invite a device into.
         #[arg(long)]
         pen: String,
 
-        /// Invite TTL in seconds (default 24 hours).
+        /// Pin this invite to an existing active member handle (e.g. adding a second device or server).
+        #[arg(long = "for")]
+        for_handle: Option<String>,
+
+        /// Invite TTL in seconds (default 24 hours, max 7 days).
         #[arg(long, default_value_t = 86_400)]
         ttl_secs: u64,
 
@@ -90,74 +94,93 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Join a pen using an out-of-band V2 invite payload (produces and submits Step-2 `InviteSubmission`).
+    /// Join a pen using a 1-key `hoginv_` invite token (submits Step-2 `InviteSubmission` and prints 6-digit verify code).
     Join {
-        /// Hex-encoded `GroupID` (64 hex chars).
-        #[arg(long)]
-        group_id: String,
+        /// Optional positional 1-key invite token (`hoginv_...`). Omit for interactive no-echo prompt or use `--stdin`.
+        invite_token: Option<String>,
 
-        /// Hex-encoded pinned Genesis entry hash (64 hex chars) from the out-of-band invite.
+        /// Member handle to claim in this pen (required unless the invite was created with `--for <handle>`).
         #[arg(long)]
-        genesis_hash: String,
+        handle: Option<String>,
 
-        /// Hex-encoded pinned Genesis `pk_owner` (64 hex chars) from the out-of-band invite.
+        /// Device display name (defaults to this machine's hostname).
         #[arg(long)]
-        pk_owner: String,
+        device_name: Option<String>,
 
-        /// Hex-encoded `InviteId` (32 hex chars).
+        /// Request `hogman-hostd` server authority (grants hosting & ACME rights; requires owner confirmation).
         #[arg(long)]
-        invite_id: String,
+        server: bool,
+
+        /// Read the `hoginv_...` invite token from stdin.
+        #[arg(long)]
+        stdin: bool,
 
         /// Registry base URL.
         #[arg(long, default_value = DEFAULT_REGISTRY_URL)]
         registry: Url,
 
-        /// Authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay")]
-        relays: Vec<Url>,
-
-        /// Optional pen slug hint (overwritten from decrypted Layer-1 directory on sync).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Dedicated pen apex domain (default: `p.hogpen.network`).
-        #[arg(long, default_value = DEFAULT_PEN_APEX)]
-        apex: String,
-
-        /// Read hex-encoded 32-byte `invite_secret` from stdin (never put secrets in argv).
-        #[arg(long)]
-        invite_secret_stdin: bool,
-
-        /// Whether this device acts as a `hostd` server.
-        #[arg(long, alias = "is-host")]
-        host: bool,
-
-        /// Persist Genesis pin locally without POSTing Step-2 submission to `hogman-registry`.
+        /// Persist Genesis pin locally without fetching/submitting against `hogman-registry`.
         #[arg(long)]
         offline: bool,
+
+        /// Offline-only: hex-encoded `GroupID` (64 hex chars).
+        #[arg(long, requires = "offline")]
+        group_id: Option<String>,
+
+        /// Offline-only: hex-encoded pinned Genesis entry hash (64 hex chars).
+        #[arg(long, requires = "offline")]
+        genesis_hash: Option<String>,
+
+        /// Offline-only: hex-encoded pinned Genesis `pk_owner` (64 hex chars).
+        #[arg(long, requires = "offline")]
+        pk_owner: Option<String>,
+
+        /// Offline-only: hex-encoded `InviteId` (32 hex chars).
+        #[arg(long, requires = "offline")]
+        invite_id: Option<String>,
+
+        /// Offline-only: authoritative allowed relay URL(s) for this pen.
+        #[arg(long = "relay", requires = "offline")]
+        relays: Vec<Url>,
+
+        /// Offline-only: optional pen slug hint (overwritten from decrypted Layer-1 directory on sync).
+        #[arg(long, requires = "offline")]
+        pen: Option<String>,
+
+        /// Offline-only: dedicated pen apex domain (default: `p.hogpen.network`).
+        #[arg(long, default_value = DEFAULT_PEN_APEX)]
+        apex: String,
     },
 
-    /// Owner Step 3: verify a submitted Step-2 invite with local `bind_key` and countersign `AddDevice`.
+    /// Owner Step 3: verify a submitted join request via 6-digit verify code and countersign `AddDevice`.
     Approve {
         /// Pen slug.
         #[arg(long)]
         pen: String,
 
-        /// Hex-encoded `InviteId` (32 hex chars).
+        /// 6-digit verification code read back by the joiner (`DDD-DDD` or `DDDDDD`).
+        verify_code: Option<String>,
+
+        /// Optional hex-encoded `InviteId` (32 hex chars) to target or disambiguate a specific invite.
         #[arg(long)]
-        invite_id: String,
+        invite_id: Option<String>,
 
-        /// Authorize the approved device as a `hostd` server (`is_host = true`).
-        #[arg(long, alias = "host")]
-        is_host: bool,
+        /// Optional Ed25519 device public key (64 hex chars) or prefix fingerprint (`16..=64` hex chars)
+        /// verifying the joining device (required in `--yes` mode if no 6-digit verify code is given).
+        #[arg(long)]
+        device: Option<String>,
 
-        /// Optional member handle recorded in the GMK-encrypted directory snapshot.
+        /// Optional alternate handle assigned by the Owner to resolve a new-member handle collision (`#4395`).
         #[arg(long)]
         handle: Option<String>,
 
-        /// Optional device display name recorded in the GMK-encrypted directory snapshot.
+        /// Confirm approval non-interactively (skip interactive `[y/N]` prompt).
         #[arg(long)]
-        device_name: Option<String>,
+        yes: bool,
+
+        /// Required in non-interactive (`--yes` / non-TTY) mode when approving a SERVER (`--server`) request.
+        #[arg(long)]
+        confirm_server: bool,
     },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.

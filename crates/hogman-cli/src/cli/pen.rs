@@ -12,7 +12,8 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
     SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_directory, sign_device_pop, validate_directory_display_str, wrap_gmk,
+    encrypt_directory, normalize_member_handle, sign_device_pop, validate_directory_display_str,
+    wrap_gmk,
 };
 
 use crate::ops::kick_device;
@@ -24,6 +25,7 @@ use crate::state::{
     validate_control_plane_url,
 };
 
+use super::terminal::default_device_name;
 use super::{
     CliContext, load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem,
     store_pen_gmk,
@@ -36,16 +38,17 @@ pub(super) async fn run_init(
     name: String,
     apex: String,
     handle: String,
-    device_name: String,
+    device_name: Option<String>,
     registry: Url,
     relays: Vec<Url>,
-    is_host: bool,
+    server: bool,
     offline: bool,
 ) -> anyhow::Result<()> {
     validate_pen_slug(&pen)?;
     validate_pen_apex(&apex)?;
     validate_directory_display_str("pen_name", &name)?;
-    validate_directory_display_str("handle", &handle)?;
+    let handle = normalize_member_handle(&handle)?;
+    let device_name = device_name.unwrap_or_else(default_device_name);
     validate_directory_display_str("device_name", &device_name)?;
     validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
     for relay in &relays {
@@ -95,8 +98,8 @@ pub(super) async fn run_init(
     dir_snap.members.insert(
         sk_transport.public_key(),
         MemberProfile {
-            handle,
-            device_name,
+            handle: handle.clone(),
+            device_name: device_name.clone(),
         },
     );
     let enc_dir = encrypt_directory(
@@ -131,7 +134,7 @@ pub(super) async fn run_init(
             initial_device_key_alg: SigAlg::Ed25519,
             initial_device_ek: dev_ek,
             initial_device_pop: dev_pop,
-            initial_device_is_host: is_host,
+            initial_device_is_host: server,
             initial_device_wrap: dev_wrap,
             recovery_wrap: rec_wrap,
             key_commit,
@@ -190,6 +193,7 @@ pub(super) async fn run_init(
         effective_relays,
         Some(dir_snap),
     );
+    rec.is_host = server;
     rec.set_gmk(gmk)?;
     store.upsert_pen(rec)?;
     store.save_pen_authority_log(&state_check)?;
@@ -206,6 +210,9 @@ pub(super) async fn run_init(
                 "pk_recovery": rec_bundle.pk_recovery.to_hex(),
                 "pen_slug": pen,
                 "pen_apex": apex,
+                "handle": handle,
+                "device_name": device_name,
+                "is_host": server,
                 "recovery_phrase": &*words,
                 "registry_url": registry.to_string(),
                 "relay_url": relay_url_out,

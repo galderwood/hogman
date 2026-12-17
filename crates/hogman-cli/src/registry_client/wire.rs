@@ -73,6 +73,32 @@ pub(super) fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens from diagnostic or error text
+/// so invite secrets can never leak into stderr, logs, or surfaced errors (`#4369` #5).
+pub fn redact_invite_tokens(input: &str) -> String {
+    const PREFIX: &str = "hoginv_";
+    const REPLACEMENT: &str = "[REDACTED_INVITE_TOKEN]";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        let token_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if token_len > 0 {
+            out.push_str(REPLACEMENT);
+            rest = &after_prefix[token_len..];
+        } else {
+            out.push_str(PREFIX);
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_safe_printable_ascii(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
@@ -89,7 +115,7 @@ pub(super) fn ensure_success_status(status: StatusCode, body: &[u8]) -> Result<(
         && let Ok(parsed) = serde_json::from_slice::<WireErrorBody>(body)
         && is_safe_printable_ascii(&parsed.error)
     {
-        parsed.error
+        redact_invite_tokens(&parsed.error)
     } else {
         canonical
     };

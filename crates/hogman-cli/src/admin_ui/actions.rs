@@ -65,6 +65,8 @@ impl std::error::Error for AdminActionError {}
 pub struct CreateInviteActionRequest {
     #[serde(alias = "pen_slug")]
     pub pen: String,
+    #[serde(default, alias = "for")]
+    pub for_handle: Option<String>,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default)]
@@ -73,15 +75,18 @@ pub struct CreateInviteActionRequest {
 
 /// Response payload for `POST /api/actions/invite`.
 ///
-/// Strictly omits `submit_token` and `bind_key` — the browser only receives the
-/// out-of-band join bundle needed for the invitee to run `hogman join`.
+/// Strictly omits `submit_token`, `bind_key`, `fetch_token`, and `invite_meta_key` —
+/// the browser only receives the single out-of-band `hoginv_` invite key and public metadata.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CreateInviteActionResponse {
     pub group_id: String,
     pub genesis_hash: String,
     pub pk_owner: String,
     pub invite_id: String,
-    pub invite_secret_oob: String,
+    pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_handle: Option<String>,
+    pub invite_token_oob: String,
     pub registry_synced: bool,
 }
 
@@ -92,24 +97,32 @@ impl fmt::Debug for CreateInviteActionResponse {
             .field("genesis_hash", &self.genesis_hash)
             .field("pk_owner", &self.pk_owner)
             .field("invite_id", &self.invite_id)
-            .field("invite_secret_oob", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("pinned_handle", &self.pinned_handle)
+            .field("invite_token_oob", &"<redacted>")
             .field("registry_synced", &self.registry_synced)
             .finish()
     }
 }
 
 /// Request payload for `POST /api/actions/approve`.
+///
+/// Security contract (`#4388`, `#4395`):
+/// - Browser cannot supply `is_host` or upgrade a `PERSONAL DEVICE` request into a `SERVER`.
+/// - `downgrade_to_personal` can ONLY downgrade `SERVER` -> `PERSONAL DEVICE`
+///   (`approved_is_host = verified_meta.requested_server && !downgrade_to_personal`).
+/// - `override_handle` may resolve a new-member handle collision; for `--for` pinned invites,
+///   the pinned handle is always enforced server-side.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApproveInviteActionRequest {
     #[serde(alias = "pen_slug")]
     pub pen: String,
     pub invite_id: String,
     #[serde(default)]
-    pub is_host: Option<bool>,
+    pub downgrade_to_personal: bool,
     #[serde(default)]
-    pub handle: Option<String>,
-    #[serde(default)]
-    pub device_name: Option<String>,
+    pub override_handle: Option<String>,
     /// Server-pinned verified submitter device public key (64-hex) populated strictly
     /// by `prepare_action_prompt` before operator confirmation; never accepted from JSON.
     #[serde(skip)]
@@ -214,22 +227,31 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
     match input {
         AdminActionPromptInput::CreateInvite(req) => {
             let ttl = req.ttl_secs.unwrap_or(86_400);
+            let for_desc = match req.for_handle.as_deref().filter(|s| !s.is_empty()) {
+                Some(h) => format!(" for={h}"),
+                None => String::new(),
+            };
             PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::CreateInvite,
                     pen_slug: req.pen.clone(),
-                    target: format!("ttl={ttl}s"),
-                    summary: format!("Create 2-step invite (ttl={ttl}s) in pen {}", req.pen),
+                    target: format!("ttl={ttl}s{for_desc}"),
+                    summary: format!(
+                        "Create 1-key invite (ttl={ttl}s{for_desc}) in pen {}",
+                        req.pen
+                    ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
         }
         AdminActionPromptInput::ApproveInvite(req) => {
-            let role = if req.is_host.unwrap_or(false) {
-                "SERVER"
+            let downgrade_note = if req.downgrade_to_personal {
+                " (downgrade to PERSONAL DEVICE)"
             } else {
-                "PERSONAL DEVICE"
+                ""
             };
             PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
@@ -237,10 +259,12 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     pen_slug: req.pen.clone(),
                     target: req.invite_id.clone(),
                     summary: format!(
-                        "Approve {role} for invite {} in pen {}",
+                        "Approve pending invite {}{downgrade_note} in pen {}",
                         req.invite_id, req.pen
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -262,6 +286,8 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                         req.subpen
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -281,6 +307,8 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                         req.host_pubkey, req.pen
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -297,6 +325,8 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     target: share_desc.clone(),
                     summary: format!("Remove share {share_desc} from pen {}", req.pen),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -317,6 +347,8 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                         req.host_pubkey, req.pen
                     ),
                     reactivated_devices: Vec::new(),
+                    requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -331,6 +363,8 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     req.kind, req.target, req.pen_slug
                 ),
                 reactivated_devices: Vec::new(),
+                requires_server_confirm: false,
+                expected_verify_code: None,
             },
             pinned_target: Some(req.target.clone()),
         },

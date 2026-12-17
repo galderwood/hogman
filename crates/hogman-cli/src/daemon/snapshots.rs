@@ -162,9 +162,10 @@ fn build_admin_pen_view(
     }
     shares.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
 
+    let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq == 0;
     let effective_port = match &rec.status {
-        PenLifecycleStatus::Active => proxy_port,
-        PenLifecycleStatus::Frozen { .. } | PenLifecycleStatus::Quarantined { .. } => None,
+        PenLifecycleStatus::Active if !is_pending => proxy_port,
+        _ => None,
     };
 
     AdminPenView {
@@ -174,6 +175,7 @@ fn build_admin_pen_view(
             .map(|d| d.pen_name.clone())
             .unwrap_or_else(|| rec.pen_slug.clone()),
         status: match &rec.status {
+            PenLifecycleStatus::Active if is_pending => "pending".to_owned(),
             PenLifecycleStatus::Active => "active".to_owned(),
             PenLifecycleStatus::Frozen { equiv_seq } => format!("frozen(seq={equiv_seq})"),
             PenLifecycleStatus::Quarantined { reason, .. } => format!("quarantined({reason})"),
@@ -205,8 +207,11 @@ pub fn build_native_host_snapshot(
             rec.status,
             PenLifecycleStatus::Quarantined { .. } | PenLifecycleStatus::Frozen { .. }
         );
+        let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq == 0;
         let (port, up, quarantined) = if is_quarantined_or_frozen {
             (0, false, true)
+        } else if is_pending {
+            (0, false, false)
         } else if let Some(&p) = active_ports.get(&rec.group_id).filter(|&&p| p >= 1024) {
             (p, true, false)
         } else {

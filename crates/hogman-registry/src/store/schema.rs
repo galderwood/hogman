@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, EntryHash, GroupId, LogOp, SignedLogEntry,
-    StrictV2Verifier,
+    AuthorityState, CanonicalCbor, CheckpointBlob, EntryHash, GroupId, InviteSubmission, LogOp,
+    SignedLogEntry, StrictV2Verifier,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::{broadcast, watch};
@@ -342,11 +342,15 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
         );
 
         CREATE TABLE IF NOT EXISTS pending_invites (
-            group_id              BLOB NOT NULL,
-            invite_id             BLOB NOT NULL,
-            submit_token_hash     BLOB NOT NULL,
-            step2_submission_cbor BLOB,
-            expires_at            INTEGER NOT NULL,
+            group_id                BLOB NOT NULL,
+            invite_id               BLOB NOT NULL,
+            submit_token_hash       BLOB NOT NULL,
+            fetch_token_hash        BLOB,
+            enc_bundle_cbor         BLOB,
+            step2_submission_cbor   BLOB,
+            submitted_device_pubkey BLOB,
+            consumed_at             INTEGER,
+            expires_at              INTEGER NOT NULL,
             PRIMARY KEY (group_id, invite_id)
         );
         CREATE INDEX IF NOT EXISTS idx_pending_invites_exp
@@ -373,6 +377,60 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO relay_acl_seq (id, seq) VALUES (1, 0);
         ",
     )?;
+    migrate_pending_invites_schema(conn)?;
+    Ok(())
+}
+
+/// Idempotently upgrades existing SQLite databases with 1-key invite bundle columns and indexes.
+fn migrate_pending_invites_schema(conn: &Connection) -> Result<()> {
+    let existing_cols: std::collections::BTreeSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(pending_invites)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (col, ty) in [
+        ("fetch_token_hash", "BLOB"),
+        ("enc_bundle_cbor", "BLOB"),
+        ("submitted_device_pubkey", "BLOB"),
+        ("consumed_at", "INTEGER"),
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE pending_invites ADD COLUMN {col} {ty};"
+            ))?;
+        }
+    }
+    conn.execute_batch(
+        "
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_invites_by_id
+            ON pending_invites (invite_id);
+        CREATE INDEX IF NOT EXISTS idx_pending_invites_by_device
+            ON pending_invites (group_id, submitted_device_pubkey)
+            WHERE submitted_device_pubkey IS NOT NULL;
+        ",
+    )?;
+
+    // Backfill submitted_device_pubkey for any pre-migration rows carrying a Step-2 submission.
+    let rows_to_backfill: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT group_id, invite_id, step2_submission_cbor
+             FROM pending_invites
+             WHERE step2_submission_cbor IS NOT NULL
+               AND submitted_device_pubkey IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (gid, iid, sub_cbor) in rows_to_backfill {
+        if let Ok(sub) = InviteSubmission::from_canonical_cbor(&sub_cbor) {
+            conn.execute(
+                "UPDATE pending_invites
+                 SET submitted_device_pubkey = ?1
+                 WHERE group_id = ?2 AND invite_id = ?3 AND submitted_device_pubkey IS NULL",
+                params![sub.device_pubkey.as_bytes().as_slice(), gid, iid],
+            )?;
+        }
+    }
     Ok(())
 }
 

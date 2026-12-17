@@ -12,7 +12,8 @@ use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, CheckpointBlob, DirectorySnapshot,
     DnsScopeCommit, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, IssueCertGrantOp, LogOp, RevocationAck, RevocationAckBody, RevokeDeviceOp,
+    InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, LogOp, RevocationAck,
+    RevocationAckBody, RevokeDeviceOp,
     RotateOwnerOp, RotateRecoveryKeyOp, ShareDefinition, SigAlg, SignedDirectorySnapshot,
     SignedLogEntry, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, WrapBlobKey,
     WrappedGmk, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
@@ -1140,6 +1141,8 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
                 invite_id: hex::encode(invite_id.as_bytes()),
                 submit_token_hash: hex::encode(submit_token_hash.as_bytes()),
                 ttl_secs: 600,
+                fetch_token_hash_hex: None,
+                enc_bundle_cbor_hex: None,
             })
             .unwrap(),
             now,
@@ -1150,6 +1153,7 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
     let invitee = TestDevice::generate(false);
     let genesis_hash = fx.state.genesis_hash();
     let pk_owner = fx.sk_owner.public_key();
+    let meta = InviteSubmissionMeta::new("invitee1", "Laptop", false).unwrap();
     let submission = InviteSubmission::create(
         &invite_secret,
         fx.group_id,
@@ -1159,6 +1163,7 @@ async fn revocation_ack_overwrite_two_step_invite_and_live_sse_watch() {
         &invitee.sk,
         SigAlg::Ed25519,
         invitee.kem.public_key().unwrap(),
+        &meta,
     )
     .unwrap();
     let sub_cbor = submission.to_canonical_cbor().unwrap();

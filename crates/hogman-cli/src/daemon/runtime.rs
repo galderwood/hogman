@@ -47,6 +47,8 @@ pub(crate) struct DaemonInner {
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) endpoint_mgr: Arc<PenEndpointManager>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
+    pub(super) pending_join_tasks: std::sync::Mutex<HashMap<GroupId, JoinHandle<()>>>,
+    pub(super) store_watcher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
     #[cfg(unix)]
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
@@ -97,6 +99,8 @@ impl DaemonRuntime {
             reconcile_lock: Mutex::new(()),
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             active_pens: Mutex::new(HashMap::new()),
+            pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
+            store_watcher_task: Mutex::new(None),
             direct_hints: RwLock::new(direct_hints),
             #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
@@ -104,52 +108,66 @@ impl DaemonRuntime {
             cancel: CancellationToken::new(),
         });
 
-        // Best-effort initial sync per non-quarantined/non-frozen pen.
-        let initial_pen_ids: Vec<GroupId> = {
+        // Best-effort initial lock-free sync per non-quarantined/non-frozen pen.
+        // Expired pending joins are cleaned up locally before any network calls (#4395).
+        let initial_pens: Vec<(GroupId, bool, Option<i64>)> = {
             let _guard = inner.store_lock.lock().await;
             let store = ClientStore::open(inner.config.state_dir.clone())?;
             store
                 .list_pens()
                 .into_iter()
                 .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                .map(|p| p.group_id)
+                .map(|p| (p.group_id, p.head_seq == 0, p.pending_invite_expires_at_unix))
                 .collect()
         };
-        for group_id in initial_pen_ids {
-            let _guard = inner.store_lock.lock().await;
-            let mut store = ClientStore::open(inner.config.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(inner.config.state_dir.join("keys"))?;
-            match ops::sync_pen_once(
-                &mut store,
-                &keychain,
-                &group_id.to_hex(),
-                None,
-                false,
-                inner.config.allow_insecure_http,
-            )
-            .await
+        let now_unix = ops::unix_now_secs();
+        for (group_id, is_pending, expires_at_opt) in initial_pens {
+            if is_pending
+                && let Some(exp) = expires_at_opt
+                && now_unix >= exp
             {
-                Ok(out) => {
-                    debug!(
-                        pen = %out.pen_slug,
-                        head_seq = out.head_seq,
-                        revoked = out.revoked,
-                        frozen = out.frozen,
-                        "daemon initial pen sync finished"
-                    );
+                inner.cleanup_expired_pending_pen(&group_id).await;
+                continue;
+            }
+            match inner.sync_pen_lock_free(group_id, is_pending).await {
+                Ok((out, _, _, _)) => {
+                    if is_pending && out.registry_access_denied && !out.revoked {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            "daemon initial sync: pending join awaiting owner approval"
+                        );
+                    } else {
+                        debug!(
+                            pen = %out.pen_slug,
+                            head_seq = out.head_seq,
+                            revoked = out.revoked,
+                            frozen = out.frozen,
+                            "daemon initial pen sync finished"
+                        );
+                    }
                 }
                 Err(err) => {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        %err,
-                        "daemon initial pen sync unreachable/failed; serving offline from persisted state"
-                    );
+                    if is_pending {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "daemon initial pending-join sync deferred; background poller will retry"
+                        );
+                    } else {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "daemon initial pen sync unreachable/failed; serving offline from persisted state"
+                        );
+                    }
                 }
             }
         }
 
         let runtime = Self { inner };
         runtime.refresh_from_store().await?;
+        let watcher = runtime.inner.spawn_store_watcher();
+        *runtime.inner.store_watcher_task.lock().await = Some(watcher);
         Ok(runtime)
     }
 
@@ -356,6 +374,19 @@ impl DaemonInner {
 
     async fn shutdown_all(&self) {
         self.cancel.cancel();
+
+        if let Some(watcher) = self.store_watcher_task.lock().await.take() {
+            watcher.abort();
+        }
+        {
+            let mut pending = self
+                .pending_join_tasks
+                .lock()
+                .expect("pending_join_tasks lock poisoned");
+            for (_, handle) in pending.drain() {
+                handle.abort();
+            }
+        }
 
         let drained: Vec<RunningPen> = {
             let mut pens = self.active_pens.lock().await;

@@ -66,11 +66,34 @@ impl AuthorityState {
         if genesis.body.prev_hash != EntryHash::ZERO
             || genesis.body.group_id != g.expected_group_id()
             || self.group_id != g.expected_group_id()
+            || self.genesis_hash != self.entry_hashes[&1]
             || self.genesis_pk_owner != g.pk_owner
             || self.genesis_pk_recovery != g.pk_recovery
         {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: seq 1 Genesis group_id or root keys invariant broken".to_owned(),
+            ));
+        }
+        if self.prefix_chain_hash == EntryHash::ZERO {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: prefix_chain_hash is zero".to_owned(),
+            ));
+        }
+        if self.entry_hashes.get(&self.last_spine_seq) != Some(&self.last_spine_hash)
+            || !self
+                .entries
+                .get(&self.last_spine_seq)
+                .is_some_and(|e| e.body.op.is_spine_op())
+        {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: last_spine_seq/last_spine_hash invariant broken".to_owned(),
+            ));
+        }
+        if self.last_checkpoint_seq != self.checkpoint.as_ref().map(|cp| cp.blob.seq)
+            || self.last_checkpoint_hash != self.checkpoint.as_ref().map(|cp| cp.entry_hash)
+        {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: last_checkpoint_seq/hash diverges from active checkpoint".to_owned(),
             ));
         }
         let expected_rot_len = (self.owner_epoch.saturating_sub(1))
@@ -239,6 +262,9 @@ impl AuthorityState {
         if let Some(ref cp) = self.checkpoint
             && (cp.blob.seq > self.head_seq
                 || cp.blob.owner_epoch > self.owner_epoch
+                || cp.blob.genesis_hash != self.genesis_hash
+                || cp.blob.last_spine_seq >= cp.blob.seq
+                || cp.blob.prefix_chain_hash == EntryHash::ZERO
                 || !self.snapshots.contains_key(&cp.blob.seq)
                 || self.entry_hashes.get(&cp.blob.seq) != Some(&cp.entry_hash))
         {

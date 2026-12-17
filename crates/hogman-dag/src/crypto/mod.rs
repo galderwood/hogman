@@ -18,9 +18,9 @@ use crate::{DagError, Result};
 
 pub use directory::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, EncryptedDirectory,
-    MAX_DIRECTORY_DISPLAY_LEN, MemberProfile, ShareDefinition, SubPenProfile, decrypt_directory,
-    decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
-    validate_directory_display_str,
+    MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS,
+    MemberProfile, ShareDefinition, SubPenProfile, decrypt_directory, decrypt_directory_bytes,
+    encrypt_directory, encrypt_directory_bytes, validate_directory_display_str, validate_relay_url,
 };
 pub use host_shares::{
     GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
@@ -55,7 +55,7 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 
 /// Helper to serialize fixed byte arrays as hex for human-readable formats (JSON)
 /// and raw byte strings for binary formats (CBOR).
-pub(super) fn serialize_fixed_bytes<const N: usize, S: Serializer>(
+pub(crate) fn serialize_fixed_bytes<const N: usize, S: Serializer>(
     bytes: &[u8; N],
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -66,7 +66,7 @@ pub(super) fn serialize_fixed_bytes<const N: usize, S: Serializer>(
     }
 }
 
-pub(super) fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>(
+pub(crate) fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<[u8; N], D::Error> {
     if deserializer.is_human_readable() {
@@ -79,5 +79,30 @@ pub(super) fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>
         raw.into_vec()
             .try_into()
             .map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str()))
+    }
+}
+
+/// Helper to serialize variable-length byte slices as lowercase hex for human-readable
+/// formats (JSON) and raw byte strings for binary formats (CBOR).
+pub(crate) fn serialize_hex_bytes<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.serialize_str(&hex::encode(bytes))
+    } else {
+        serde_bytes::serialize(bytes, serializer)
+    }
+}
+
+pub(crate) fn deserialize_hex_bytes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<u8>, D::Error> {
+    if deserializer.is_human_readable() {
+        let s = String::deserialize(deserializer)?;
+        hex::decode(&s).map_err(serde::de::Error::custom)
+    } else {
+        let raw: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
+        Ok(raw.into_vec())
     }
 }

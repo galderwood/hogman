@@ -37,6 +37,9 @@ pub struct PersistedAuthorityLog {
     /// Monotonic high-water `owner_epoch` floor (`>= 1`, never lowered, `#4324 #3`).
     #[serde(default = "default_persisted_min_owner_epoch")]
     pub min_owner_epoch: u64,
+    /// Cumulative rolling BLAKE3 prefix commitment at the persisted head entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_chain_hash: Option<EntryHash>,
 }
 
 /// Loads a verified [`AuthorityState`], retained checkpoint blobs, and the effective
@@ -339,6 +342,7 @@ pub(super) fn build_persisted_authority_log(
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: min_owner_epoch.max(state.owner_epoch()).max(1),
+        prefix_chain_hash: Some(state.prefix_chain_hash()),
     })
 }
 
@@ -369,6 +373,8 @@ fn extract_pin_record(persisted: &PersistedAuthorityLog) -> Result<AuthorityPinR
             .max(1),
         head_seq: head_entry.body.seq,
         head_hash,
+        head_is_checkpoint: matches!(head_entry.body.op, LogOp::EmitCheckpoint(_)),
+        prefix_chain_hash: persisted.prefix_chain_hash,
     };
     candidate.validate()?;
     Ok(candidate)

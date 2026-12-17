@@ -87,6 +87,8 @@ pub struct TxtRecordRequest {
     pub fqdn: String,
     pub value: String,
     pub auth: HostPoP,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }
 
 /// Wire request body for `POST /v1/check`.
@@ -95,6 +97,8 @@ pub struct TxtRecordRequest {
 pub struct CheckTxtRequest {
     pub fqdn: String,
     pub auth: HostPoP,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }
 
 /// Wire request body for `POST /v1/issued`.

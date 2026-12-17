@@ -20,7 +20,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey, EntryHash, GroupId};
+use hogman_dag::{AuthorityState, Ed25519PublicKey, EntryHash, FreshnessAttestation, GroupId};
 use serde::{Deserialize, Serialize};
 
 use super::persistence::PERSIST_TMP_NONCE;
@@ -46,6 +46,12 @@ pub struct AuthorityPinRecord {
     pub min_owner_epoch: u64,
     pub head_seq: u64,
     pub head_hash: EntryHash,
+    /// Whether `head_seq` itself was an `EmitCheckpoint` entry.
+    #[serde(default)]
+    pub head_is_checkpoint: bool,
+    /// Rolling prefix-chain commitment at `head_seq`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_chain_hash: Option<EntryHash>,
 }
 
 impl AuthorityPinRecord {
@@ -78,6 +84,11 @@ impl AuthorityPinRecord {
         if self.head_hash == EntryHash::ZERO {
             return Err(HostdError::Config(
                 "authority pin head_hash must be non-zero".to_owned(),
+            ));
+        }
+        if self.prefix_chain_hash == Some(EntryHash::ZERO) {
+            return Err(HostdError::Config(
+                "authority pin prefix_chain_hash must be non-zero when present".to_owned(),
             ));
         }
         Ok(())
@@ -206,8 +217,21 @@ pub fn verify_pin_matches_genesis(
 /// - `group_id`, `genesis_hash`, `genesis_pk_owner` match fail-closed,
 /// - `state.owner_epoch() >= pin.min_owner_epoch`,
 /// - and when at the same `owner_epoch == pin.min_owner_epoch`, `head_seq >= pin.head_seq`
-///   with hash continuity at `pin.head_seq` (blocking silent truncation or same-epoch forks).
+///   with cryptographic prefix/checkpoint continuity at `pin.head_seq` (blocking silent
+///   truncation, same-epoch forks, and same-epoch fork-then-compact attacks).
 pub fn verify_state_against_pin(state: &AuthorityState, pin: &AuthorityPinRecord) -> Result<()> {
+    verify_state_against_pin_with_freshness(state, pin, None)
+}
+
+/// Same as [`verify_state_against_pin`], additionally accepting an optional recovery-signed
+/// [`FreshnessAttestation`] `(attestation, now_unix)` to authorize same-epoch compacted
+/// checkpoint jumps (`cp.seq >= pin.head_seq + 2` without a direct `prev_hash` /
+/// `prev_checkpoint_hash` link to `pin.head_hash`).
+pub fn verify_state_against_pin_with_freshness(
+    state: &AuthorityState,
+    pin: &AuthorityPinRecord,
+    freshness: Option<(&FreshnessAttestation, i64)>,
+) -> Result<()> {
     pin.validate()?;
     if state.group_id() != pin.group_id {
         return Err(HostdError::Forbidden(format!(
@@ -230,26 +254,105 @@ pub fn verify_state_against_pin(state: &AuthorityState, pin: &AuthorityPinRecord
                 pin.head_seq
             )));
         }
-        if state.head_seq() == pin.head_seq && state.head_hash() != pin.head_hash {
-            return Err(HostdError::Forbidden(format!(
-                "authority state head_hash mismatch at pinned (owner_epoch={}, seq={}): expected {}, got {}",
-                pin.min_owner_epoch,
-                pin.head_seq,
-                pin.head_hash.to_hex(),
-                state.head_hash().to_hex()
-            )));
-        }
-        if state.head_seq() > pin.head_seq
-            && let Some(observed_hash) = state.entry_hash(pin.head_seq)
-            && observed_hash != pin.head_hash
-        {
-            return Err(HostdError::Forbidden(format!(
-                "authority state diverged from companion pin at (owner_epoch={}, seq={}): expected {}, got {}",
-                pin.min_owner_epoch,
-                pin.head_seq,
-                pin.head_hash.to_hex(),
-                observed_hash.to_hex()
-            )));
+        if state.head_seq() == pin.head_seq {
+            if state.head_hash() != pin.head_hash {
+                return Err(HostdError::Forbidden(format!(
+                    "authority state head_hash mismatch at pinned (owner_epoch={}, seq={}): expected {}, got {}",
+                    pin.min_owner_epoch,
+                    pin.head_seq,
+                    pin.head_hash.to_hex(),
+                    state.head_hash().to_hex()
+                )));
+            }
+            if let Some(pin_pch) = pin.prefix_chain_hash
+                && state.prefix_chain_hash() != pin_pch
+            {
+                return Err(HostdError::Forbidden(format!(
+                    "authority state prefix_chain_hash mismatch at pinned (owner_epoch={}, seq={}): expected {}, got {}",
+                    pin.min_owner_epoch,
+                    pin.head_seq,
+                    pin_pch.to_hex(),
+                    state.prefix_chain_hash().to_hex()
+                )));
+            }
+        } else if let Some(observed_hash) = state.entry_hash(pin.head_seq) {
+            if observed_hash != pin.head_hash {
+                return Err(HostdError::Forbidden(format!(
+                    "authority state diverged from companion pin at (owner_epoch={}, seq={}): expected {}, got {}",
+                    pin.min_owner_epoch,
+                    pin.head_seq,
+                    pin.head_hash.to_hex(),
+                    observed_hash.to_hex()
+                )));
+            }
+        } else {
+            // `pin.head_seq` was compacted away behind a checkpoint `cp` with `cp.blob.seq > pin.head_seq`.
+            let Some(cp) = state.checkpoint() else {
+                return Err(HostdError::Forbidden(format!(
+                    "authority state is missing pinned entry seq {} at owner_epoch {} without a covering checkpoint",
+                    pin.head_seq, pin.min_owner_epoch
+                )));
+            };
+            if cp.blob.seq <= pin.head_seq {
+                return Err(HostdError::Forbidden(format!(
+                    "authority state is missing pinned entry seq {} despite checkpoint seq {} <= pinned seq",
+                    pin.head_seq, cp.blob.seq
+                )));
+            }
+            if cp.blob.genesis_hash != pin.pinned_genesis_hash {
+                return Err(HostdError::Forbidden(format!(
+                    "checkpoint blob genesis_hash {} does not match pinned genesis_hash {}",
+                    cp.blob.genesis_hash.to_hex(),
+                    pin.pinned_genesis_hash.to_hex()
+                )));
+            }
+            if cp.blob.last_spine_seq == pin.head_seq && cp.blob.last_spine_hash != pin.head_hash {
+                return Err(HostdError::Forbidden(format!(
+                    "checkpoint blob last_spine_hash diverges from companion pin at seq {}",
+                    pin.head_seq
+                )));
+            }
+            if cp.blob.seq == pin.head_seq.saturating_add(1) {
+                if cp.blob.prev_hash != pin.head_hash {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} prev_hash {} does not link to pinned head_hash {} at seq {}",
+                        cp.blob.seq,
+                        cp.blob.prev_hash.to_hex(),
+                        pin.head_hash.to_hex(),
+                        pin.head_seq
+                    )));
+                }
+                if let Some(pin_pch) = pin.prefix_chain_hash
+                    && cp.blob.prefix_chain_hash != pin_pch
+                {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} prefix_chain_hash {} does not match pinned prefix_chain_hash {}",
+                        cp.blob.seq,
+                        cp.blob.prefix_chain_hash.to_hex(),
+                        pin_pch.to_hex()
+                    )));
+                }
+            } else if cp.blob.prev_checkpoint_seq == Some(pin.head_seq) {
+                if cp.blob.prev_checkpoint_hash != Some(pin.head_hash) {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} prev_checkpoint_hash diverges from pinned checkpoint hash at seq {}",
+                        cp.blob.seq, pin.head_seq
+                    )));
+                }
+            } else if let Some((att, now_unix)) = freshness {
+                state.verify_freshness_attestation(att, now_unix)?;
+                if att.head_seq < cp.blob.seq {
+                    return Err(HostdError::Forbidden(format!(
+                        "recovery freshness attestation head_seq {} does not cover compacted checkpoint seq {}",
+                        att.head_seq, cp.blob.seq
+                    )));
+                }
+            } else {
+                return Err(HostdError::Forbidden(format!(
+                    "pinned seq {} was compacted behind checkpoint seq {} on the same owner_epoch {} without a direct prev_hash/prev_checkpoint link or recovery freshness attestation (possible same-epoch fork-then-compact)",
+                    pin.head_seq, cp.blob.seq, pin.min_owner_epoch
+                )));
+            }
         }
     }
     Ok(())
@@ -292,7 +395,24 @@ pub(super) fn merge_pin_record(
                 prev.min_owner_epoch, prev.head_seq
             )));
         }
+        if candidate.head_seq == prev.head_seq
+            && let (Some(prev_pch), Some(cand_pch)) =
+                (prev.prefix_chain_hash, candidate.prefix_chain_hash)
+            && prev_pch != cand_pch
+        {
+            return Err(HostdError::Forbidden(format!(
+                "refusing to overwrite authority pin with conflicting prefix_chain_hash at (owner_epoch={}, seq={})",
+                prev.min_owner_epoch, prev.head_seq
+            )));
+        }
     }
+    let merged_pch = if candidate.min_owner_epoch == prev.min_owner_epoch
+        && candidate.head_seq == prev.head_seq
+    {
+        candidate.prefix_chain_hash.or(prev.prefix_chain_hash)
+    } else {
+        candidate.prefix_chain_hash
+    };
     Ok(AuthorityPinRecord {
         version: AUTHORITY_PIN_VERSION,
         group_id: candidate.group_id,
@@ -301,6 +421,8 @@ pub(super) fn merge_pin_record(
         min_owner_epoch: prev.min_owner_epoch.max(candidate.min_owner_epoch),
         head_seq: candidate.head_seq,
         head_hash: candidate.head_hash,
+        head_is_checkpoint: candidate.head_is_checkpoint,
+        prefix_chain_hash: merged_pch,
     })
 }
 

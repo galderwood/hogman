@@ -69,11 +69,11 @@ impl fmt::Debug for AclController {
 }
 
 impl AclController {
-    /// Creates a new [`AclController`] initialized with a verified [`AuthorityState`].
-    ///
-    /// Pass `host_sk = Some(sk)` so the controller automatically emits signed
-    /// [`RevocationAck`] receipts on every applied log update.
-    pub fn new(
+    /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis.
+    /// Production callers MUST use [`Self::with_pin_and_persistence`] with an explicit
+    /// out-of-band `(pinned_genesis_hash, pinned_pk_owner, min_owner_epoch)` pin (`#4330 L`).
+    #[cfg(test)]
+    pub(crate) fn new(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
@@ -81,10 +81,10 @@ impl AclController {
         Self::with_persistence_path(state, host_pubkey, host_sk, None)
     }
 
-    /// Creates a new [`AclController`] with an optional durable `authority_log_path`,
-    /// pinning `state`'s Genesis `(genesis_hash, genesis_pk_owner, owner_epoch)` (and
-    /// verifying against any existing persisted log at `authority_log_path` fail-closed).
-    pub fn with_persistence_path(
+    /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis
+    /// with an optional durable `authority_log_path` (`#4330 L`).
+    #[cfg(test)]
+    pub(crate) fn with_persistence_path(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,

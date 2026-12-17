@@ -402,14 +402,17 @@ fn quint_01_happy_path_and_recovery_rotation() {
 
     // Live ns1/registry ACME verification succeeds.
     fx.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app1--sub1--pen1",
-            grant_id: g1,
-            host_pubkey: h1.pk,
-            scope_salt: Some(salt1),
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app1--sub1--pen1",
+                grant_id: g1,
+                host_pubkey: h1.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .expect("valid Sub-Pen ACME grant");
 
     // Prepare recovery key #2.
@@ -1224,14 +1227,17 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
     ] {
         assert!(
             fx.state
-                .verify_acme_grant(&AcmeGrantCheck {
-                    group_id: fx.group_id,
-                    bound_pen_slug: "pen1",
-                    share_label: label,
-                    grant_id: g1,
-                    host_pubkey: h1.pk,
-                    scope_salt: salt,
-                })
+                .verify_acme_grant_at(
+                    &AcmeGrantCheck {
+                        group_id: fx.group_id,
+                        bound_pen_slug: "pen1",
+                        share_label: label,
+                        grant_id: g1,
+                        host_pubkey: h1.pk,
+                        scope_salt: salt,
+                    },
+                    TEST_GRANT_EXPIRY_UNIX - 1,
+                )
                 .is_err(),
             "expected ACME check to reject {label:?}"
         );
@@ -1248,14 +1254,17 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
     assert!(fx.state.revoked_grants().contains(&g1));
     assert!(
         fx.state
-            .verify_acme_grant(&AcmeGrantCheck {
-                group_id: fx.group_id,
-                bound_pen_slug: "pen1",
-                share_label: "app1--sub1--pen1",
-                grant_id: g1,
-                host_pubkey: h1.pk,
-                scope_salt: Some(salt1),
-            })
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: fx.group_id,
+                    bound_pen_slug: "pen1",
+                    share_label: "app1--sub1--pen1",
+                    grant_id: g1,
+                    host_pubkey: h1.pk,
+                    scope_salt: Some(salt1),
+                },
+                TEST_GRANT_EXPIRY_UNIX - 1,
+            )
             .is_err()
     );
     fx.state.check_invariants().unwrap();
@@ -1811,14 +1820,17 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
         }
     );
     assert!(matches!(
-        fx.state.verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app1--pen1",
-            grant_id: root_g,
-            host_pubkey: h1.pk,
-            scope_salt: None,
-        }),
+        fx.state.verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app1--pen1",
+                grant_id: root_g,
+                host_pubkey: h1.pk,
+                scope_salt: None,
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        ),
         Err(DagError::Equivocation {
             owner_epoch: 1,
             seq: 4
@@ -2169,14 +2181,17 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
     );
     fx.state.apply_entry(e3, None).unwrap();
     fx.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app1--pen1",
-            grant_id: root_g,
-            host_pubkey: h1.pk,
-            scope_salt: None,
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app1--pen1",
+                grant_id: root_g,
+                host_pubkey: h1.pk,
+                scope_salt: None,
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .expect("active root grant succeeds");
 
     // Roll back before e3 (to seq 2) via RotateOwner.
@@ -2283,14 +2298,17 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
     fx.state.apply_entry(rev_h1, None).unwrap();
     assert!(
         fx.state
-            .verify_acme_grant(&AcmeGrantCheck {
-                group_id: fx.group_id,
-                bound_pen_slug: "pen1",
-                share_label: "app1--pen1",
-                grant_id: fresh_g,
-                host_pubkey: h1.pk,
-                scope_salt: None,
-            })
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: fx.group_id,
+                    bound_pen_slug: "pen1",
+                    share_label: "app1--pen1",
+                    grant_id: fresh_g,
+                    host_pubkey: h1.pk,
+                    scope_salt: None,
+                },
+                TEST_GRANT_EXPIRY_UNIX - 1,
+            )
             .is_err()
     );
     fx.state.check_invariants().unwrap();

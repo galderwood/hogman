@@ -38,7 +38,7 @@ pub use persistence::{
 pub use pin::{
     AUTHORITY_PIN_VERSION, AuthorityPinRecord, MAX_AUTHORITY_PIN_FILE_BYTES,
     authority_pin_path_for_log, load_authority_pin_file, verify_pin_matches_genesis,
-    verify_state_against_pin,
+    verify_state_against_pin, verify_state_against_pin_with_freshness,
 };
 pub use push::{
     ALPN_REVOCATION_PUSH, DEFAULT_LOG_PUSH_READ_TIMEOUT, LogPushItem, LogPushRequest,

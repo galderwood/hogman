@@ -4,7 +4,7 @@ use super::{
 };
 use crate::acme_proof::{KeyRotationProof, verify_acme_owner_rotate};
 use crate::crypto::EntryHash;
-use crate::log::{LogOp, SignedLogEntry};
+use crate::log::{LogOp, SignedLogEntry, next_prefix_chain_hash};
 use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
@@ -254,8 +254,13 @@ impl AuthorityState {
         // grant IDs can never be replayed.
 
         self.head_seq = new_seq;
+        self.last_spine_seq = new_seq;
+        self.last_spine_hash = hash;
+        self.prefix_chain_hash = next_prefix_chain_hash(&snap.prefix_chain_hash, &hash);
         self.active_seqs = new_active_seqs;
         self.checkpoint = snap.checkpoint;
+        self.last_checkpoint_seq = self.checkpoint.as_ref().map(|cp| cp.blob.seq);
+        self.last_checkpoint_hash = self.checkpoint.as_ref().map(|cp| cp.entry_hash);
         if let Some(ref cp) = self.checkpoint {
             // Re-pin the restored active checkpoint in `self.snapshots` if it had been evicted.
             if !self.snapshots.contains_key(&cp.blob.seq)

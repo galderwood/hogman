@@ -18,82 +18,14 @@ const MAX_ADMIN_LOGOUT_EPOCH_BYTES: u64 = 64;
 #[cfg(unix)]
 #[inline]
 pub(crate) const fn unix_o_nonblock() -> i32 {
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        0x0080
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0x4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    {
-        0o4000
-    }
+    libc::O_NONBLOCK
 }
 
 /// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
 #[cfg(unix)]
 #[inline]
 pub(crate) const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400_000
-    }
+    libc::O_NOFOLLOW
 }
 
 pub(super) fn ensure_private_dir(dir: &Path) -> Result<()> {

@@ -420,24 +420,30 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
 
     // All three grants succeed before revocation.
     fx.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app--eng--pen1",
-            grant_id: g_admin,
-            host_pubkey: host.pk,
-            scope_salt: Some(salt1),
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app--eng--pen1",
+                grant_id: g_admin,
+                host_pubkey: host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .expect("admin grant active");
     fx.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app--eng--pen1",
-            grant_id: g_owner_sub,
-            host_pubkey: host.pk,
-            scope_salt: Some(salt1),
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app--eng--pen1",
+                grant_id: g_owner_sub,
+                host_pubkey: host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .expect("owner subpen grant active");
 
     // Revoke SubPenAdmin `admin`: g_admin MUST immediately fail, while g_owner_sub stays valid!
@@ -452,25 +458,31 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
     fx.state.apply_entry(e_rev_admin.clone(), None).unwrap();
 
     assert!(matches!(
-        fx.state.verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app--eng--pen1",
-            grant_id: g_admin,
-            host_pubkey: host.pk,
-            scope_salt: Some(salt1),
-        }),
+        fx.state.verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app--eng--pen1",
+                grant_id: g_admin,
+                host_pubkey: host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        ),
         Err(DagError::Unauthorized(_))
     ));
     fx.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app--eng--pen1",
-            grant_id: g_owner_sub,
-            host_pubkey: host.pk,
-            scope_salt: Some(salt1),
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app--eng--pen1",
+                grant_id: g_owner_sub,
+                host_pubkey: host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .expect("owner-issued subpen grant remains valid");
 
     // RotateOwner pinning at current head invalidates grants issued by retired pk_owner!
@@ -531,14 +543,17 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
     fx.state.apply_entry(ro, None).unwrap();
 
     assert!(matches!(
-        fx.state.verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "app--pen1",
-            grant_id: g_root,
-            host_pubkey: host.pk,
-            scope_salt: None,
-        }),
+        fx.state.verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "app--pen1",
+                grant_id: g_root,
+                host_pubkey: host.pk,
+                scope_salt: None,
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        ),
         Err(DagError::Unauthorized(_))
     ));
 }
@@ -797,27 +812,22 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let e12 = fx.make_revoke_device(&own2_sk, d4.pk);
     fx.state.apply_entry(e12.clone(), None).unwrap();
 
+    let genesis_hash = fx.state.genesis_hash();
+    let genesis_pk_owner = fx.state.genesis_pk_owner();
+    let full_spine = vec![fx.genesis.clone(), e6_rot_rec.clone(), e8_rot_own.clone()];
     // Simulate >30d GC: reconstruct strictly from Genesis + spine [seq 6, seq 8] + checkpoint + tail!
-    let mut cold = AuthorityState::from_spine_and_checkpoint_strict(
-        &fx.genesis,
-        &[e6_rot_rec.clone(), e8_rot_own.clone()],
-        &e10_cp,
-        &cp10_blob,
+    let mut cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &full_spine,
+        Some(&e10_cp),
+        Some(&cp10_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
         &[(e11.clone(), None), (e12.clone(), None)],
     )
     .expect("cold-start reconstruction must succeed");
     cold.check_invariants().unwrap();
-
-    // Also accept passing Genesis at the start of spine_entries idempotently.
-    let cold_with_gen = AuthorityState::from_spine_and_checkpoint_strict(
-        &fx.genesis,
-        &[fx.genesis.clone(), e6_rot_rec.clone(), e8_rot_own.clone()],
-        &e10_cp,
-        &cp10_blob,
-        &[(e11.clone(), None), (e12.clone(), None)],
-    )
-    .expect("cold-start with genesis in spine must succeed");
-    assert_eq!(cold_with_gen.head_hash(), cold.head_hash());
+    assert_eq!(cold.prefix_chain_hash(), fx.state.prefix_chain_hash());
 
     // Exact state parity with full replay!
     assert_eq!(cold.head_seq(), fx.state.head_seq());
@@ -842,26 +852,32 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
 
     // Pre-rotation epoch-1 grant g1 is rejected under owner_epoch=2 (#4322 #3).
     assert!(matches!(
-        cold.verify_acme_grant(&AcmeGrantCheck {
-            group_id: fx.group_id,
-            bound_pen_slug: "pen1",
-            share_label: "svc--ops--pen1",
-            grant_id: g1,
-            host_pubkey: host.pk,
-            scope_salt: Some(salt1),
-        }),
+        cold.verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: fx.group_id,
+                bound_pen_slug: "pen1",
+                share_label: "svc--ops--pen1",
+                grant_id: g1,
+                host_pubkey: host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        ),
         Err(DagError::Unauthorized(_))
     ));
 
     // Epoch-2 grant g2 succeeds on cold-started state AND yields a verifiable zero-CBOR ns1 proof bundle!
-    cold.verify_acme_grant(&AcmeGrantCheck {
-        group_id: fx.group_id,
-        bound_pen_slug: "pen1",
-        share_label: "svc--ops--pen1",
-        grant_id: g2,
-        host_pubkey: host.pk,
-        scope_salt: Some(salt1),
-    })
+    cold.verify_acme_grant_at(
+        &AcmeGrantCheck {
+            group_id: fx.group_id,
+            bound_pen_slug: "pen1",
+            share_label: "svc--ops--pen1",
+            grant_id: g2,
+            host_pubkey: host.pk,
+            scope_salt: Some(salt1),
+        },
+        TEST_GRANT_EXPIRY_UNIX - 1,
+    )
     .expect("reconstructed epoch-2 ACME grant valid");
     let proof = cold.acme_grant_proof_bundle(&g2).expect("proof bundle");
     assert_eq!(proof.owner_epoch, 2);
@@ -980,11 +996,13 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let mut tampered_blob = cp10_blob.clone();
     tampered_blob.revoked_pubkeys.clear();
     assert!(
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &fx.genesis,
-            &[e6_rot_rec.clone(), e8_rot_own.clone()],
-            &e10_cp,
-            &tampered_blob,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(&e10_cp),
+            Some(&tampered_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
             &[],
         )
         .is_err()
@@ -992,11 +1010,13 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
 
     // 2. Omitting spine RotateOwner -> EmitCheckpoint epoch/author mismatch -> rejected!
     assert!(
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &fx.genesis,
-            std::slice::from_ref(&e6_rot_rec),
-            &e10_cp,
-            &cp10_blob,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &[fx.genesis.clone(), e6_rot_rec.clone()],
+            Some(&e10_cp),
+            Some(&cp10_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
             &[],
         )
         .is_err()
@@ -1019,11 +1039,13 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     .sign(&fx.owner_sk)
     .unwrap();
     assert!(
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &fx.genesis,
-            &[e6_rot_rec.clone(), e8_rot_own.clone()],
-            &forged_cp,
-            &cp10_blob,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(&forged_cp),
+            Some(&cp10_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
             &[],
         )
         .is_err()
@@ -1031,11 +1053,13 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
 
     // 4. Non-spine entry passed inside spine_entries -> rejected!
     assert!(
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &fx.genesis,
-            std::slice::from_ref(&e11),
-            &e10_cp,
-            &cp10_blob,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &[fx.genesis.clone(), e11],
+            Some(&e10_cp),
+            Some(&cp10_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
             &[],
         )
         .is_err()
@@ -1043,11 +1067,13 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
 
     // 5. Tail entry with seq <= cp_seq -> rejected!
     assert!(
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &fx.genesis,
-            &[e6_rot_rec, e8_rot_own],
-            &e10_cp,
-            &cp10_blob,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(&e10_cp),
+            Some(&cp10_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
             &[(e10_cp.clone(), Some(cp10_blob.clone()))],
         )
         .is_err()
@@ -1388,6 +1414,8 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         members,
         subpens,
         shares,
+        pen_slug_binding: None,
+        allowed_relay_urls: Vec::new(),
     };
     let canon_bytes = snap.to_canonical_cbor().unwrap();
     assert_eq!(

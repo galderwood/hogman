@@ -201,6 +201,7 @@ fn make_hostd_config(
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,

@@ -543,6 +543,8 @@ pub async fn load_or_bootstrap_authority_state(
                 min_owner_epoch: min_epoch.max(state.owner_epoch()).max(1),
                 head_seq: state.head_seq(),
                 head_hash: state.head_hash(),
+                head_is_checkpoint: state.last_checkpoint_seq() == Some(state.head_seq()),
+                prefix_chain_hash: Some(state.prefix_chain_hash()),
             };
             let target_path = log_path.to_path_buf();
             tokio::task::spawn_blocking(move || {

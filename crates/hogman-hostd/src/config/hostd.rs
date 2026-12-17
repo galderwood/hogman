@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use hogman_acme::ns1::validate_contact_mailto;
 use hogman_acme::{DEFAULT_GTS_DIRECTORY_URL, validate_pen_apex};
-use hogman_dag::{Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId};
+use hogman_dag::{
+    ED25519_SIG_LEN, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId, PenSlugBinding,
+    SigAlg, validate_pen_slug,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use url::Url;
@@ -237,6 +240,9 @@ pub struct HostdConfig {
     /// Optional automatic ACME DNS-01 issuance and ARI renewal configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme: Option<AcmeHostdConfig>,
+    /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<PenSlugBinding>,
     /// Optional `hogman-registry` watch stream configuration.
     #[serde(default)]
     pub registry_watch: Option<RegistryWatchConfig>,
@@ -317,6 +323,7 @@ impl fmt::Debug for HostdConfig {
             .field("allow_relay_disabled", &self.allow_relay_disabled)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("acme", &self.acme)
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("sealed_sidecar", &self.sealed_sidecar)
             .field("upstream_policy", &self.upstream_policy)
             .field("shares_count", &self.shares.len())
@@ -649,6 +656,35 @@ impl HostdConfig {
                 ));
             }
             acme.validate(self.allow_insecure_http)?;
+        }
+        if let Some(ref binding) = self.pen_slug_binding {
+            if binding.group_id != self.group_id {
+                return Err(HostdError::Config(format!(
+                    "pen_slug_binding group_id {} does not match hostd config group_id {}",
+                    binding.group_id.to_hex(),
+                    self.group_id.to_hex()
+                )));
+            }
+            validate_pen_slug(&binding.pen_slug).map_err(|err| {
+                HostdError::Config(format!("invalid pen_slug_binding pen_slug: {err}"))
+            })?;
+            if binding.owner_epoch < 1 {
+                return Err(HostdError::Config(
+                    "pen_slug_binding owner_epoch must be >= 1".to_owned(),
+                ));
+            }
+            if binding.sig_alg != SigAlg::Ed25519 {
+                return Err(HostdError::Config(format!(
+                    "unsupported pen_slug_binding sig_alg {:?}",
+                    binding.sig_alg
+                )));
+            }
+            if binding.signature.len() != ED25519_SIG_LEN {
+                return Err(HostdError::Config(format!(
+                    "pen_slug_binding signature must be {ED25519_SIG_LEN} bytes, got {}",
+                    binding.signature.len()
+                )));
+            }
         }
 
         if self.max_streams_per_peer == 0 || self.max_requests_per_share == 0 {

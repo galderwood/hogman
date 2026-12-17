@@ -1310,6 +1310,7 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -1770,6 +1771,7 @@ async fn bootstrap_and_refetch_reject_forged_checkpoint_bad_blob_hash_and_cumula
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -2375,6 +2377,7 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
         authority_log_path: Some(log_path.clone()),
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -2539,6 +2542,7 @@ async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guard
         authority_log_path: Some(log_path.clone()),
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse("http://127.0.0.1:9").unwrap(),
             initial_backoff_ms: 100,
@@ -2597,4 +2601,272 @@ async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guard
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fork_rejection() {
+    use hogman_dag::{
+        CheckpointBlob, DirectorySnapshot, EmitCheckpointOp, Gmk, PROTOCOL_VERSION, RotateOwnerOp,
+        SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_owner_rotate, sign_freshness_attestation, wrap_gmk,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let genesis_pk_owner = owner_sk.public_key();
+
+    let base_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+    // Branch A (legitimate): seq 2 adds peer A.
+    let mut state_a = base_state.clone();
+    let peer_a = Ed25519SecretKey::generate().unwrap();
+    let e2_a = make_unit_test_add_device(&state_a, &owner_sk, &gmk, &peer_a);
+    state_a.apply_entry(e2_a, None).unwrap();
+
+    // Pin captured at seq 2 on branch A.
+    let pin_seq2 = AuthorityPinRecord {
+        version: AUTHORITY_PIN_VERSION,
+        group_id,
+        pinned_genesis_hash: genesis_hash,
+        pinned_pk_owner: genesis_pk_owner,
+        min_owner_epoch: 1,
+        head_seq: state_a.head_seq(),
+        head_hash: state_a.head_hash(),
+        head_is_checkpoint: false,
+        prefix_chain_hash: Some(state_a.prefix_chain_hash()),
+    };
+
+    let emit_cp = |st: &AuthorityState, signer: &Ed25519SecretKey| -> (SignedLogEntry, CheckpointBlob) {
+        let blob = st.build_checkpoint_blob().unwrap();
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: signer.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(signer)
+        .unwrap();
+        (entry, blob)
+    };
+
+    // 1. Direct checkpoint at seq 3 (cp.seq == pin.head_seq + 1) extending branch A -> ACCEPTED.
+    let (cp3_a, blob3_a) = emit_cp(&state_a, &owner_sk);
+    let cold_cp3_a = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp3_a),
+        Some(&blob3_a),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    verify_state_against_pin(&cold_cp3_a, &pin_seq2)
+        .expect("cp at pin.head_seq + 1 matching prev_hash & prefix_chain_hash must verify");
+
+    // 2. Forked branch B at seq 2 + checkpoint at seq 3 -> REJECTED!
+    let mut state_b = base_state.clone();
+    let peer_b = Ed25519SecretKey::generate().unwrap();
+    let e2_b = make_unit_test_add_device(&state_b, &owner_sk, &gmk, &peer_b);
+    state_b.apply_entry(e2_b, None).unwrap();
+    let (cp3_b, blob3_b) = emit_cp(&state_b, &owner_sk);
+    let cold_cp3_b = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp3_b),
+        Some(&blob3_b),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        verify_state_against_pin(&cold_cp3_b, &pin_seq2).is_err(),
+        "forked checkpoint at seq 3 MUST fail pin verification"
+    );
+
+    // 3. Chained checkpoint: pin at cp3_a (seq 3, head_is_checkpoint=true), add seq 4, emit cp5_a -> ACCEPTED.
+    let mut state_a_after_cp3 = state_a.clone();
+    state_a_after_cp3
+        .apply_entry(cp3_a, Some(blob3_a))
+        .unwrap();
+    let pin_cp3 = AuthorityPinRecord {
+        version: AUTHORITY_PIN_VERSION,
+        group_id,
+        pinned_genesis_hash: genesis_hash,
+        pinned_pk_owner: genesis_pk_owner,
+        min_owner_epoch: 1,
+        head_seq: state_a_after_cp3.head_seq(),
+        head_hash: state_a_after_cp3.head_hash(),
+        head_is_checkpoint: true,
+        prefix_chain_hash: Some(state_a_after_cp3.prefix_chain_hash()),
+    };
+    let peer_a4 = Ed25519SecretKey::generate().unwrap();
+    let e4_a = make_unit_test_add_device(&state_a_after_cp3, &owner_sk, &gmk, &peer_a4);
+    state_a_after_cp3.apply_entry(e4_a, None).unwrap();
+    let (cp5_a, blob5_a) = emit_cp(&state_a_after_cp3, &owner_sk);
+    let cold_cp5_a = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp5_a),
+        Some(&blob5_a),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    verify_state_against_pin(&cold_cp5_a, &pin_cp3)
+        .expect("checkpoint chaining prev_checkpoint_seq == Some(3) & matching hash must verify");
+
+    // 4. Forked checkpoint chain from cp3_b -> cp5_b against pin_cp3 -> REJECTED!
+    let mut state_b_after_cp3 = state_b.clone();
+    state_b_after_cp3
+        .apply_entry(cp3_b, Some(blob3_b))
+        .unwrap();
+    let peer_b4 = Ed25519SecretKey::generate().unwrap();
+    let e4_b = make_unit_test_add_device(&state_b_after_cp3, &owner_sk, &gmk, &peer_b4);
+    state_b_after_cp3.apply_entry(e4_b, None).unwrap();
+    let (cp5_b, blob5_b) = emit_cp(&state_b_after_cp3, &owner_sk);
+    let cold_cp5_b = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp5_b),
+        Some(&blob5_b),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        verify_state_against_pin(&cold_cp5_b, &pin_cp3).is_err(),
+        "forked checkpoint chain with mismatched prev_checkpoint_hash MUST fail pin verification"
+    );
+
+    // 5. Same-epoch unlinked compacted jump (pin at seq 2, checkpoint at seq 4 with no direct link):
+    //    MUST fail without recovery FreshnessAttestation, and SUCCEED with valid FreshnessAttestation!
+    let mut state_a_skip = state_a.clone();
+    let peer_a3 = Ed25519SecretKey::generate().unwrap();
+    let e3_a = make_unit_test_add_device(&state_a_skip, &owner_sk, &gmk, &peer_a3);
+    state_a_skip.apply_entry(e3_a, None).unwrap();
+    let (cp4_a, blob4_a) = emit_cp(&state_a_skip, &owner_sk);
+    let cold_cp4_a = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp4_a),
+        Some(&blob4_a),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        verify_state_against_pin(&cold_cp4_a, &pin_seq2).is_err(),
+        "unlinked same-epoch compacted jump (cp.seq >= pin.head_seq + 2) MUST fail closed without freshness attestation"
+    );
+
+    let now_unix = 1_750_000_000i64;
+    let valid_att = sign_freshness_attestation(
+        &rec.sk_recovery,
+        group_id,
+        1,
+        1,
+        cold_cp4_a.head_seq(),
+        *cold_cp4_a.head_hash().as_bytes(),
+        now_unix - 10,
+        now_unix + 3_600,
+    )
+    .unwrap();
+    verify_state_against_pin_with_freshness(&cold_cp4_a, &pin_seq2, Some((&valid_att, now_unix)))
+        .expect("recovery-signed FreshnessAttestation covering compacted checkpoint must verify");
+
+    // Expired freshness attestation MUST fail closed.
+    assert!(
+        verify_state_against_pin_with_freshness(
+            &cold_cp4_a,
+            &pin_seq2,
+            Some((&valid_att, now_unix + 3_600)),
+        )
+        .is_err()
+    );
+
+    // 6. Recovery-anchored RotateOwner (owner_epoch 1 -> 2) followed by checkpoint at seq 4:
+    //    spine carries RotateOwner, so higher owner_epoch succeeds without FreshnessAttestation.
+    let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let new_gmk = Gmk::generate().unwrap();
+    let next_gmk_epoch = state_a.max_seen_gmk_epoch() + 1;
+    let rot_seq = state_a.head_seq() + 1;
+    let rot = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: rot_seq,
+        prev_hash: state_a.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: new_owner_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: state_a.head_seq(),
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &new_gmk),
+            recovery_wrap: wrap_gmk(
+                &new_gmk,
+                &rec.ek_recovery,
+                &group_id,
+                2,
+                next_gmk_epoch,
+                &rec.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &new_gmk,
+                &group_id,
+                rot_seq,
+                2,
+                next_gmk_epoch,
+                &new_owner_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec.sk_recovery,
+                &group_id,
+                2,
+                &new_owner_sk.public_key(),
+            ),
+        })),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+    let mut state_rot = state_a.clone();
+    state_rot.apply_entry(rot.clone(), None).unwrap();
+    let (cp_rot, blob_rot) = emit_cp(&state_rot, &new_owner_sk);
+    let cold_rot = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[genesis, rot],
+        Some(&cp_rot),
+        Some(&blob_rot),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    verify_state_against_pin(&cold_rot, &pin_seq2)
+        .expect("compacted checkpoint after recovery-anchored RotateOwner (owner_epoch 2 > 1) must verify");
 }

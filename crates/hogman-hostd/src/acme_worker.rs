@@ -27,6 +27,7 @@ use hogman_acme::{
     AcmeConfig, AcmeError, CertManager, Dns01Client, Ed25519HostSigner, GtsEabCredentials,
     HostKeySigner, Ns1ClientConfig, Ns1HttpClient, RenewalDecision, ShareFqdn,
 };
+use hogman_dag::PenSlugBinding;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -52,6 +53,7 @@ pub struct AclBackedNs1Client {
     host_signer: Arc<Ed25519HostSigner>,
     share_scopes: ArcSwap<HashMap<String, ShareScope>>,
     acme_config: AcmeHostdConfig,
+    pen_slug_binding: Option<PenSlugBinding>,
     allow_insecure_http: bool,
     custom_root_pem: Option<Vec<u8>>,
     clock: Option<ClockFn>,
@@ -65,6 +67,7 @@ impl fmt::Debug for AclBackedNs1Client {
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .field("shares_count", &self.share_scopes.load().len())
             .field("ns1_url", &self.acme_config.ns1_url.as_str())
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .finish()
@@ -81,6 +84,7 @@ impl AclBackedNs1Client {
         host_signer: Arc<Ed25519HostSigner>,
         share_scopes: HashMap<String, ShareScope>,
         acme_config: AcmeHostdConfig,
+        pen_slug_binding: Option<PenSlugBinding>,
         allow_insecure_http: bool,
         custom_root_pem: Option<Vec<u8>>,
         clock: Option<ClockFn>,
@@ -97,6 +101,7 @@ impl AclBackedNs1Client {
             host_signer,
             share_scopes: ArcSwap::from_pointee(normalized_scopes),
             acme_config,
+            pen_slug_binding,
             allow_insecure_http,
             custom_root_pem,
             clock,
@@ -207,6 +212,7 @@ impl AclBackedNs1Client {
             signer_pubkey: grant.issuer_pubkey.to_hex(),
             grant_id: grant.grant_id.to_hex(),
             scope_salt,
+            pen_slug_binding: self.pen_slug_binding.clone(),
             host_signer: Arc::clone(&self.host_signer) as Arc<dyn HostKeySigner>,
             custom_root_pem: self.custom_root_pem.clone(),
             request_timeout: DEFAULT_NS1_REQUEST_TIMEOUT,
@@ -281,6 +287,8 @@ pub struct AcmeWorkerParams {
     /// When `None`, defaults to `<storage_dir>/cert_status.json`.
     pub cert_status_file: Option<PathBuf>,
     pub acme_config: AcmeHostdConfig,
+    /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
+    pub pen_slug_binding: Option<PenSlugBinding>,
     pub shares: Vec<ShareConfig>,
     /// Optional watch channel publishing dynamically reloaded share tables from `HostdServer`
     /// (`SIGHUP` / `reload_shares`). When `Some`, the worker stays alive even with 0 initial
@@ -299,6 +307,7 @@ impl fmt::Debug for AcmeWorkerParams {
             .field("storage_dir", &self.storage_dir)
             .field("cert_status_file", &self.cert_status_file)
             .field("acme_config", &self.acme_config)
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("shares_count", &self.shares.len())
             .field("has_shares_watch", &self.shares_watch.is_some())
             .field("host_secret_key_bytes", &"<redacted>")
@@ -340,6 +349,7 @@ pub fn spawn_acme_worker(
         host_signer,
         share_scopes,
         params.acme_config.clone(),
+        params.pen_slug_binding.clone(),
         params.allow_insecure_http,
         custom_root_pem.clone(),
         params.clock.clone(),

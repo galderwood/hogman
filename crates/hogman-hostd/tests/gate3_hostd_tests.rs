@@ -59,6 +59,27 @@ use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{
     ALPN_REVOCATION_PUSH, AclController, LogPushItem, send_direct_log_push,
 };
+
+fn test_pinned_acl(
+    state: AuthorityState,
+    host_pk: Ed25519PublicKey,
+    host_sk: Option<Ed25519SecretKey>,
+    authority_log_path: Option<PathBuf>,
+) -> Arc<AclController> {
+    let genesis_hash = state.genesis_hash();
+    let genesis_pk_owner = state.genesis_pk_owner();
+    let min_owner_epoch = state.owner_epoch().max(1);
+    AclController::with_pin_and_persistence(
+        state,
+        host_pk,
+        host_sk,
+        genesis_hash,
+        genesis_pk_owner,
+        min_owner_epoch,
+        authority_log_path,
+    )
+    .unwrap()
+}
 use hogman_hostd::config::{
     GameProtocol, HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
 };
@@ -597,7 +618,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     resolver.insert_cert(&imds_fqdn, ca.issue_single_san(&imds_fqdn));
     resolver.insert_cert(&pub_fqdn, ca.issue_single_san(&pub_fqdn));
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         Arc::clone(&resolver),
@@ -858,6 +879,7 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1344,6 +1366,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1465,7 +1488,7 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     use hogman_hostd::config::RegistryWatchConfig;
 
     let mut pen = TestPen::new();
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
 
     // Register an active Sub-Pen session BEFORE revocation arrives via registry watch stream.
     let subpen_guard = acl
@@ -1636,7 +1659,7 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
 
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         acl,
         resolver,
@@ -1760,7 +1783,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     resolver.insert_cert(&bad_fqdn, ca.issue_single_san(&bad_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2021,7 +2044,7 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
         resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
     }
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2251,7 +2274,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2364,7 +2387,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     // valid trailing entries when an earlier entry is concurrently applied!
     let mut pen2 = TestPen::new();
     let acl2 =
-        AclController::new(pen2.state.clone(), pen2.host_pk, Some(pen2.host_sk.clone())).unwrap();
+        test_pinned_acl(pen2.state.clone(), pen2.host_pk, Some(pen2.host_sk.clone()), None);
     let e6 = pen2.sign_owner_op(
         None,
         LogOp::SubPenAddMember(SubPenAddMemberOp {
@@ -2397,7 +2420,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
     };
 
     let pen = TestPen::new();
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
 
     // 1. Stalled 4 MiB length header: MUST time out promptly AND never allocate 4 MiB!
     let (mut client_a, mut server_a) = tokio::io::duplex(256);
@@ -2493,6 +2516,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -2594,13 +2618,12 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
         load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
             .unwrap();
     assert_eq!(min_epoch, 1);
-    let acl = AclController::with_persistence_path(
+    let acl = test_pinned_acl(
         initial_state,
         pen.host_pk,
         Some(pen.host_sk.clone()),
         Some(log_path.clone()),
-    )
-    .unwrap();
+    );
 
     // Peer is initially authorized.
     assert!(acl.register_and_authorize(pen.peer_pk, AclScope::RootPen).await.is_ok());
@@ -2633,13 +2656,12 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
         load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
             .unwrap();
     assert_eq!(reloaded_state.head_seq(), 6);
-    let reloaded_acl = AclController::with_persistence_path(
+    let reloaded_acl = test_pinned_acl(
         reloaded_state,
         pen.host_pk,
         Some(pen.host_sk.clone()),
         Some(log_path.clone()),
-    )
-    .unwrap();
+    );
 
     // Revoked peer MUST still be rejected offline after reload!
     let denied = reloaded_acl
@@ -2720,7 +2742,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     resolver.insert_cert(&stream_fqdn, ca.issue_single_san(&stream_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -3123,6 +3145,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -3241,7 +3264,7 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     // --- Scenario A: SSE `event: resync` causes catch-up refetch of missed RevokeDevice ---
     {
         let mut pen = TestPen::new();
-        let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+        let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
         let root_guard = acl
             .register_and_authorize(pen.peer_pk, AclScope::RootPen)
             .await
@@ -3349,7 +3372,7 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     // --- Scenario B: Silent seq gap on SSE (skipping RevokeDevice at seq=N+1, delivering seq=N+2) ---
     {
         let mut pen = TestPen::new();
-        let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+        let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
         let root_guard = acl
             .register_and_authorize(pen.peer_pk, AclScope::RootPen)
             .await
@@ -3474,7 +3497,7 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
     let app_fqdn = format!("grafana--mypen.{PEN_APEX}");
     let (up_addr, seen_headers, up_cancel) = spawn_echo_http_upstream(Vec::new(), None).await;
 
-    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
     let proxy = HttpProxyServer::new(
@@ -3556,6 +3579,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -3690,6 +3714,7 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -3791,6 +3816,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -4025,6 +4051,7 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
         authority_log_path: None,
         acme_storage_dir: Some(acme_dir.clone()),
         acme: None,
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,

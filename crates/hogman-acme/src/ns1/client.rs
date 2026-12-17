@@ -39,6 +39,8 @@ pub struct Ns1ClientConfig {
     pub grant_id: String,
     /// Optional 64 lowercase hex characters (32-byte Sub-Pen `scope_salt` matching `dns_scope_commit`).
     pub scope_salt: Option<String>,
+    /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
+    pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
     /// Ed25519 host identity signer (`host_pubkey`).
     pub host_signer: Arc<dyn HostKeySigner>,
     /// Optional custom root CA PEM bytes (for local/staging PKI or tests).
@@ -58,6 +60,7 @@ impl fmt::Debug for Ns1ClientConfig {
             .field("signer_pubkey", &self.signer_pubkey)
             .field("grant_id", &self.grant_id)
             .field("has_scope_salt", &self.scope_salt.is_some())
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .field("request_timeout", &self.request_timeout)
@@ -75,6 +78,7 @@ pub struct Ns1HttpClient {
     signer_pubkey: String,
     grant_id: String,
     scope_salt: Option<String>,
+    pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
     host_signer: Arc<dyn HostKeySigner>,
     clock: ClockFn,
 }
@@ -88,6 +92,7 @@ impl fmt::Debug for Ns1HttpClient {
             .field("signer_pubkey", &self.signer_pubkey)
             .field("grant_id", &self.grant_id)
             .field("has_scope_salt", &self.scope_salt.is_some())
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .finish()
     }
@@ -125,6 +130,34 @@ impl Ns1HttpClient {
         let _ = decode_lower_hex_fixed::<16>(&config.grant_id, "grant_id")?;
         if let Some(salt) = config.scope_salt.as_deref() {
             let _ = decode_lower_hex_fixed::<32>(salt, "scope_salt")?;
+        }
+        if let Some(ref binding) = config.pen_slug_binding {
+            if binding.group_id.to_hex() != config.group_id {
+                return Err(AcmeError::DnsChallenge(
+                    "pen_slug_binding group_id does not match Ns1ClientConfig group_id".into(),
+                ));
+            }
+            hogman_dag::validate_pen_slug(&binding.pen_slug).map_err(|err| {
+                AcmeError::DnsChallenge(format!("invalid pen_slug_binding pen_slug: {err}"))
+            })?;
+            if binding.owner_epoch < 1 {
+                return Err(AcmeError::DnsChallenge(
+                    "pen_slug_binding owner_epoch must be >= 1".into(),
+                ));
+            }
+            if binding.sig_alg != hogman_dag::SigAlg::Ed25519 {
+                return Err(AcmeError::DnsChallenge(format!(
+                    "unsupported pen_slug_binding sig_alg {:?}",
+                    binding.sig_alg
+                )));
+            }
+            if binding.signature.len() != hogman_dag::ED25519_SIG_LEN {
+                return Err(AcmeError::DnsChallenge(format!(
+                    "pen_slug_binding signature must be {} bytes, got {}",
+                    hogman_dag::ED25519_SIG_LEN,
+                    binding.signature.len()
+                )));
+            }
         }
         if is_all_zero(&config.host_signer.public_key_bytes()) {
             return Err(AcmeError::DnsChallenge(
@@ -177,6 +210,7 @@ impl Ns1HttpClient {
             signer_pubkey: config.signer_pubkey,
             grant_id: config.grant_id,
             scope_salt: config.scope_salt,
+            pen_slug_binding: config.pen_slug_binding,
             host_signer: config.host_signer,
             clock: config.clock.unwrap_or_else(|| Arc::new(system_unix_secs)),
         })
@@ -216,6 +250,16 @@ impl Ns1HttpClient {
         let canonical_challenge = parsed.challenge_fqdn();
         validate_txt_value(txt_value)?;
         let scope_salt = self.scope_salt_for_share(&parsed)?;
+        if matches!(action, Ns1Action::PutTxt)
+            && let Some(ref binding) = self.pen_slug_binding
+            && parsed.pen() != binding.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
+                parsed.pen(),
+                binding.pen_slug
+            )));
+        }
 
         let ts = (self.clock)();
         let auth = sign_host_pop(
@@ -235,6 +279,11 @@ impl Ns1HttpClient {
             fqdn: canonical_challenge,
             value: txt_value.to_owned(),
             auth,
+            pen_slug_binding: if matches!(action, Ns1Action::PutTxt) {
+                self.pen_slug_binding.clone()
+            } else {
+                None
+            },
         };
 
         let resp = self
@@ -258,6 +307,15 @@ impl Ns1HttpClient {
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical_challenge = parsed.challenge_fqdn();
         let scope_salt = self.scope_salt_for_share(&parsed)?;
+        if let Some(ref binding) = self.pen_slug_binding
+            && parsed.pen() != binding.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
+                parsed.pen(),
+                binding.pen_slug
+            )));
+        }
 
         let ts = (self.clock)();
         let auth = sign_host_pop(
@@ -276,6 +334,7 @@ impl Ns1HttpClient {
         let req_body = CheckTxtRequest {
             fqdn: canonical_challenge,
             auth,
+            pen_slug_binding: self.pen_slug_binding.clone(),
         };
 
         let resp = self

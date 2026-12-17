@@ -23,6 +23,8 @@ struct TestLayer0Pen {
     rec_bundle: GeneratedRecoveryBundle,
     mobile_sk: Ed25519SecretKey,
     gmk: Gmk,
+    genesis_entry: SignedLogEntry,
+    add_mobile_entry: SignedLogEntry,
     state: AuthorityState,
 }
 
@@ -97,7 +99,7 @@ impl TestLayer0Pen {
         .sign(&sk_owner)
         .expect("sign genesis");
 
-        let mut state = AuthorityState::from_genesis(genesis).expect("from_genesis");
+        let mut state = AuthorityState::from_genesis(genesis.clone()).expect("from_genesis");
 
         // Add the mobile device as an active member (seq = 2).
         let mobile_sk = Ed25519SecretKey::generate().expect("mobile_sk");
@@ -129,7 +131,9 @@ impl TestLayer0Pen {
         }
         .sign(&sk_owner)
         .expect("sign add_device");
-        state.apply_entry(add_entry, None).expect("apply add_device");
+        state
+            .apply_entry(add_entry.clone(), None)
+            .expect("apply add_device");
 
         Self {
             pen_id,
@@ -137,6 +141,8 @@ impl TestLayer0Pen {
             rec_bundle,
             mobile_sk,
             gmk,
+            genesis_entry: genesis,
+            add_mobile_entry: add_entry,
             state,
         }
     }
@@ -480,4 +486,261 @@ fn mobile_runtime_drop_drains_in_flight_background_callback() {
         exited.load(Ordering::SeqCst),
         "MobileRuntime::drop returned before in-flight background callback completed"
     );
+}
+
+#[test]
+fn i127_m2_absent_device_is_not_revoked_and_preserves_gmk_until_revoked_or_frozen() {
+    let runtime = Arc::new(MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt"));
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+
+    // Build a Genesis-only AuthorityState (seq = 1) where `mobile_sk` is NOT yet in
+    // `active_devices()`, NOT in `revoked_pubkeys()`, and the pen is NOT frozen.
+    let genesis_entry = pen.genesis_entry.clone();
+    let genesis_only_state =
+        AuthorityState::from_genesis(genesis_entry).expect("genesis-only state");
+    assert!(
+        !genesis_only_state
+            .active_devices()
+            .contains_key(&pen.mobile_sk.public_key())
+    );
+    assert!(
+        !genesis_only_state
+            .revoked_pubkeys()
+            .contains(&pen.mobile_sk.public_key())
+    );
+    assert!(!genesis_only_state.is_frozen());
+
+    runtime
+        .start_scope(pen.scope_config("absentpen"))
+        .expect("start scope");
+
+    // M2: Installing Genesis-only state where device is merely absent MUST NOT report self_revoked.
+    let outcome = runtime
+        .set_pen_authority_state(pen_id, genesis_only_state.clone())
+        .expect("set genesis-only authority state");
+    assert!(
+        !outcome.self_revoked,
+        "M2: device absent from active_devices (not revoked, not frozen) MUST NOT mark self_revoked"
+    );
+
+    // M2: Relay Access::Deny while device is absent MUST return KeepRunning and preserve GMK!
+    let verifier = MobileRevocationVerifier {
+        runtime: Arc::downgrade(&runtime.inner),
+    };
+    let handle = runtime.runtime_handle().expect("handle").clone();
+    let relay = Url::parse("https://relay.example.invalid").expect("url");
+    let relay_clone = relay.clone();
+    let action = runtime.rt.as_ref().expect("rt").block_on(async move {
+        handle
+            .spawn(async move {
+                verifier
+                    .verify_revocation(*pen_id.as_bytes(), relay_clone, "absent-deny".into())
+                    .await
+            })
+            .await
+            .expect("verifier task")
+    });
+    assert_eq!(
+        action,
+        RevocationAction::KeepRunning,
+        "M2: absent device + relay Access::Deny MUST return KeepRunning"
+    );
+    let snap = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap.pen_quarantined, "M2: absent device MUST NOT quarantine pen");
+    assert!(snap.has_gmk_in_memory, "M2: absent device MUST preserve GMK in RAM");
+    assert!(snap.endpoint_active, "M2: absent device MUST keep endpoint active");
+
+    // Now advance to seq 2 (AddDevice) and seq 3 (RevokeDevice) -> MUST wipe GMK and ShutdownEndpoint!
+    let add_entry = pen.add_mobile_entry.clone();
+    let add_out = runtime
+        .apply_pen_authority_entry(pen_id, add_entry, None)
+        .expect("apply AddDevice");
+    assert!(!add_out.self_revoked);
+
+    let revoke_entry = pen.sign_revoke_mobile();
+    let rev_out = runtime
+        .apply_pen_authority_entry(pen_id, revoke_entry, None)
+        .expect("apply RevokeDevice");
+    assert!(rev_out.self_revoked);
+
+    let verifier = MobileRevocationVerifier {
+        runtime: Arc::downgrade(&runtime.inner),
+    };
+    let handle = runtime.runtime_handle().expect("handle").clone();
+    let action_after = runtime.rt.as_ref().expect("rt").block_on(async move {
+        handle
+            .spawn(async move {
+                verifier
+                    .verify_revocation(*pen_id.as_bytes(), relay, "revoked-deny".into())
+                    .await
+            })
+            .await
+            .expect("verifier task")
+    });
+    assert_eq!(action_after, RevocationAction::ShutdownEndpoint);
+    let snap_after = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(snap_after.pen_quarantined);
+    assert!(!snap_after.has_gmk_in_memory);
+}
+
+#[test]
+fn i127_verify_monotonic_replacement_rejects_forks_and_unlinked_same_epoch_compaction() {
+    use hogman_dag::{CheckpointBlob, EmitCheckpointOp};
+
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    let genesis = pen.genesis_entry.clone();
+    let genesis_hash = genesis.entry_hash().expect("genesis hash");
+    let genesis_pk_owner = pen.sk_owner.public_key();
+
+    runtime
+        .start_scope(pen.scope_config("forkcheck"))
+        .expect("start scope");
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("install seq 2 state");
+
+    let add_peer = |st: &AuthorityState| -> SignedLogEntry {
+        let sk = Ed25519SecretKey::generate().unwrap();
+        let pk = sk.public_key();
+        let kem = HybridKemKeyPair::generate().unwrap();
+        let ek = kem.public_key().unwrap();
+        let pop = sign_device_pop(&sk, &pen_id, &ek).unwrap();
+        let wrap = wrap_gmk(&pen.gmk, &ek, &pen_id, st.owner_epoch(), st.gmk_epoch(), &pk).unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: genesis_pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek,
+                device_pop: pop,
+                is_host: false,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&pen.sk_owner)
+        .unwrap()
+    };
+
+    let emit_cp = |st: &AuthorityState| -> (SignedLogEntry, CheckpointBlob) {
+        let blob = st.build_checkpoint_blob().unwrap();
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: genesis_pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&pen.sk_owner)
+        .unwrap();
+        (entry, blob)
+    };
+
+    // 1. Fork diverging at seq 2 and extending to seq 3 (candidate.head_seq > existing.head_seq):
+    //    MUST be rejected because candidate.entry_hash(2) != existing.head_hash()!
+    let mut forked = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let f2 = add_peer(&forked);
+    forked.apply_entry(f2, None).unwrap();
+    let f3 = add_peer(&forked);
+    forked.apply_entry(f3, None).unwrap();
+    assert_eq!(forked.head_seq(), 3);
+    assert!(
+        runtime.set_pen_authority_state(pen_id, forked).is_err(),
+        "fork with candidate.head_seq > existing.head_seq MUST be rejected"
+    );
+
+    // 2. Forked checkpoint at seq 3 (cp.seq == existing.head_seq + 1, wrong prev_hash) -> REJECTED!
+    let mut forked_seq2 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let f2b = add_peer(&forked_seq2);
+    forked_seq2.apply_entry(f2b, None).unwrap();
+    let (forked_cp3, forked_blob3) = emit_cp(&forked_seq2);
+    let cold_forked_cp3 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&forked_cp3),
+        Some(&forked_blob3),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime.set_pen_authority_state(pen_id, cold_forked_cp3).is_err(),
+        "compacted checkpoint at seq 3 with forked prev_hash MUST be rejected"
+    );
+
+    // 3. Unlinked same-epoch compacted jump (cp at seq 4, skipping seq 2..3 with prev_checkpoint_seq == None) -> REJECTED!
+    let mut legit_skip = pen.state.clone();
+    let l3 = add_peer(&legit_skip);
+    legit_skip.apply_entry(l3, None).unwrap();
+    let (cp4_unlinked, blob4_unlinked) = emit_cp(&legit_skip);
+    let cold_cp4_unlinked = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp4_unlinked),
+        Some(&blob4_unlinked),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        runtime.set_pen_authority_state(pen_id, cold_cp4_unlinked).is_err(),
+        "unlinked same-epoch compacted jump (cp.seq >= existing.head_seq + 2) MUST be rejected"
+    );
+
+    // 4. Legitimate checkpoint at seq 3 (cp.seq == existing.head_seq + 1) -> ACCEPTED!
+    let (cp3, blob3) = emit_cp(&pen.state);
+    let cold_cp3 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp3),
+        Some(&blob3),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    runtime
+        .set_pen_authority_state(pen_id, cold_cp3)
+        .expect("direct checkpoint at existing.head_seq + 1 must be accepted");
+
+    // 5. Legitimate chained checkpoint at seq 5 (prev_checkpoint_seq == Some(3)) -> ACCEPTED!
+    let mut after_cp3 = pen.state.clone();
+    after_cp3.apply_entry(cp3, Some(blob3)).unwrap();
+    let e4 = add_peer(&after_cp3);
+    after_cp3.apply_entry(e4, None).unwrap();
+    let (cp5, blob5) = emit_cp(&after_cp3);
+    let cold_cp5 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp5),
+        Some(&blob5),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    runtime
+        .set_pen_authority_state(pen_id, cold_cp5)
+        .expect("chained checkpoint matching prev_checkpoint_hash must be accepted");
 }

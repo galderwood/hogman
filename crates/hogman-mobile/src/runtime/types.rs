@@ -130,8 +130,7 @@ pub enum AuthoritySyncBatch {
     Entries(Vec<(SignedLogEntry, Option<CheckpointBlob>)>),
 
     /// Compacted cold-start spine + checkpoint bundle verified via
-    /// [`AuthorityState::from_spine_and_checkpoint_with_pin`] /
-    /// [`AuthorityState::from_spine_and_checkpoint_strict`].
+    /// [`AuthorityState::from_spine_and_checkpoint_with_pin`].
     ColdStartSpine {
         genesis: Box<SignedLogEntry>,
         spine_entries: Vec<SignedLogEntry>,

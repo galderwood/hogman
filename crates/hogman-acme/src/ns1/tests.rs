@@ -114,6 +114,7 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
         fqdn: fqdn.to_owned(),
         value: value.to_owned(),
         auth: pop,
+        pen_slug_binding: None,
     })
     .unwrap();
     assert_eq!(req_json["fqdn"], fqdn);
@@ -270,6 +271,7 @@ fn ns1_client_rejects_plaintext_http_by_default_and_allows_explicit_opt_in() {
         signer_pubkey: "22".repeat(32),
         grant_id: "33".repeat(16),
         scope_salt: None,
+        pen_slug_binding: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
         custom_root_pem: None,
         request_timeout: Duration::from_secs(5),
@@ -336,6 +338,7 @@ async fn ns1_429_json_retry_after_unix_is_clamped_to_30_days() {
                 signer_pubkey: "22".repeat(32),
                 grant_id: "33".repeat(16),
                 scope_salt: None,
+                pen_slug_binding: None,
                 host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
                 custom_root_pem: None,
                 request_timeout: Duration::from_secs(5),
@@ -395,4 +398,260 @@ async fn ns1_429_json_retry_after_unix_is_clamped_to_30_days() {
         }
         other => panic!("expected RateLimited, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
+    use hogman_dag::{
+        Ed25519SecretKey, FreshnessAttestation, GeneratedRecoveryBundle, GroupId, PenSlugBinding,
+        SigAlg, WrapAlg, sign_freshness_attestation, sign_pen_slug_binding,
+        verify_freshness_attestation, verify_pen_slug_binding,
+    };
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let binding = sign_pen_slug_binding(&owner_sk, group_id, 1, "myfarm").unwrap();
+
+    // 1. Verify PenSlugBinding & FreshnessAttestation JSON wire format (Go challenge-dns contract).
+    let b_json = serde_json::to_value(&binding).unwrap();
+    assert_eq!(b_json["group_id"], group_id.to_hex());
+    assert_eq!(b_json["owner_epoch"], 1);
+    assert_eq!(b_json["pen_slug"], "myfarm");
+    assert_eq!(b_json["signature"], hex::encode(&binding.signature));
+    let decoded_binding: PenSlugBinding = serde_json::from_value(b_json).unwrap();
+    assert_eq!(decoded_binding, binding);
+    verify_pen_slug_binding(
+        &owner_sk.public_key(),
+        &rec.pk_recovery,
+        &[],
+        &decoded_binding,
+    )
+    .expect("round-tripped PenSlugBinding verifies");
+
+    let head_hash = [0xABu8; 32];
+    let att = sign_freshness_attestation(
+        &rec.sk_recovery,
+        group_id,
+        1,
+        1,
+        15,
+        head_hash,
+        1_750_000_000,
+        1_750_086_400,
+    )
+    .unwrap();
+    let att_json = serde_json::to_value(&att).unwrap();
+    assert_eq!(att_json["group_id"], group_id.to_hex());
+    assert_eq!(att_json["head_hash"], hex::encode(head_hash));
+    assert_eq!(att_json["signature"], hex::encode(&att.signature));
+    let decoded_att: FreshnessAttestation = serde_json::from_value(att_json).unwrap();
+    assert_eq!(decoded_att, att);
+    verify_freshness_attestation(
+        &owner_sk.public_key(),
+        &rec.pk_recovery,
+        &[],
+        &decoded_att,
+        1_750_000_010,
+    )
+    .expect("round-tripped FreshnessAttestation verifies");
+
+    // 2. Verify TxtRecordRequest / CheckTxtRequest omit pen_slug_binding when None and include when Some.
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+    let pop = sign_host_pop(
+        signer.as_ref(),
+        Ns1Action::PutTxt,
+        "_acme-challenge.app--myfarm.hogmanpens.example",
+        "0123456789abcdef0123456789abcdef",
+        &group_id.to_hex(),
+        &hex::encode(owner_sk.public_key().as_bytes()),
+        &"33".repeat(16),
+        None,
+        1_750_000_000,
+    )
+    .unwrap();
+    let req_without = serde_json::to_value(TxtRecordRequest {
+        fqdn: "_acme-challenge.app--myfarm.hogmanpens.example".to_owned(),
+        value: "0123456789abcdef0123456789abcdef".to_owned(),
+        auth: pop.clone(),
+        pen_slug_binding: None,
+    })
+    .unwrap();
+    assert!(req_without.get("pen_slug_binding").is_none());
+
+    let req_with = serde_json::to_value(TxtRecordRequest {
+        fqdn: "_acme-challenge.app--myfarm.hogmanpens.example".to_owned(),
+        value: "0123456789abcdef0123456789abcdef".to_owned(),
+        auth: pop,
+        pen_slug_binding: Some(binding.clone()),
+    })
+    .unwrap();
+    assert_eq!(req_with["pen_slug_binding"]["pen_slug"], "myfarm");
+
+    // 3. Verify Ns1HttpClient constructor rejects malformed or wrong-group_id bindings.
+    let mk_cfg = |base_url: String, b: Option<PenSlugBinding>| Ns1ClientConfig {
+        base_url,
+        pen_apex: "hogmanpens.example".to_owned(),
+        group_id: group_id.to_hex(),
+        signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
+        grant_id: "33".repeat(16),
+        scope_salt: None,
+        pen_slug_binding: b,
+        host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+        custom_root_pem: None,
+        request_timeout: Duration::from_secs(5),
+        clock: Some(Arc::new(|| 1_750_000_000)),
+    };
+
+    let mut wrong_gid = binding.clone();
+    wrong_gid.group_id = GroupId([0x99; 32]);
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(wrong_gid))).is_err());
+
+    let mut zero_epoch = binding.clone();
+    zero_epoch.owner_epoch = 0;
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(zero_epoch))).is_err());
+
+    let mut bad_slug = binding.clone();
+    bad_slug.pen_slug = "bad\nslug".to_owned();
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(bad_slug))).is_err());
+
+    let mut short_sig = binding.clone();
+    short_sig.sig_alg = SigAlg::Ed25519;
+    short_sig.signature.truncate(32);
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(short_sig))).is_err());
+
+    // 4. Local mock ns1 HTTP server capturing POST /v1/txt, POST /v1/check, DELETE /v1/txt.
+    let captured: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let first_line = header_str.lines().next().unwrap();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap().to_owned();
+            let path = parts.next().unwrap().to_owned();
+            let content_len = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_len);
+            let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            captured_srv
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone(), json_body));
+
+            let (status, resp_body) = if path == "/v1/check" {
+                ("200 OK", r#"{"ok":true}"#)
+            } else if method == "DELETE" {
+                ("204 No Content", "")
+            } else {
+                ("201 Created", r#"{"ok":true}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = Ns1HttpClient::new_with_insecure_http(
+        mk_cfg(format!("http://{addr}"), Some(binding.clone())),
+        true,
+    )
+    .unwrap();
+
+    // Mismatched pen slug in FQDN MUST fail closed before hitting the network!
+    assert!(
+        client
+            .present_txt(
+                "_acme-challenge.app--otherfarm.hogmanpens.example",
+                "0123456789abcdef0123456789abcdef"
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .check_txt("_acme-challenge.app--otherfarm.hogmanpens.example")
+            .await
+            .is_err()
+    );
+    assert!(captured.lock().unwrap().is_empty());
+
+    // Matching pen slug sends binding on POST /v1/txt and POST /v1/check, omits it on DELETE /v1/txt.
+    client
+        .present_txt(
+            "_acme-challenge.app--myfarm.hogmanpens.example",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .await
+        .unwrap();
+    client
+        .check_txt("_acme-challenge.app--myfarm.hogmanpens.example")
+        .await
+        .unwrap();
+    client
+        .delete_txt(
+            "_acme-challenge.app--myfarm.hogmanpens.example",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let recorded = captured.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[0].1, "/v1/txt");
+    assert_eq!(
+        serde_json::from_value::<PenSlugBinding>(recorded[0].2["pen_slug_binding"].clone())
+            .unwrap(),
+        binding
+    );
+    assert_eq!(recorded[1].0, "POST");
+    assert_eq!(recorded[1].1, "/v1/check");
+    assert_eq!(
+        serde_json::from_value::<PenSlugBinding>(recorded[1].2["pen_slug_binding"].clone())
+            .unwrap(),
+        binding
+    );
+    assert_eq!(recorded[2].0, "DELETE");
+    assert_eq!(recorded[2].1, "/v1/txt");
+    assert!(recorded[2].2.get("pen_slug_binding").is_none());
 }

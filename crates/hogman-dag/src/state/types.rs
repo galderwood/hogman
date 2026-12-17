@@ -99,6 +99,9 @@ pub struct StateSnapshot {
     pub active_from_seq: u64,
     pub spine_seqs: Vec<u64>,
     pub checkpoint: Option<Arc<ActiveCheckpoint>>,
+    pub last_spine_seq: u64,
+    pub last_spine_hash: EntryHash,
+    pub prefix_chain_hash: EntryHash,
 }
 
 impl StateSnapshot {

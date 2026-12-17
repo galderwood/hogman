@@ -6,7 +6,7 @@ use super::{
 };
 use crate::acme_proof::{KeyRotationProof, verify_acme_recovery_rotate};
 use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
-use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry};
+use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry, next_prefix_chain_hash};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
@@ -404,6 +404,9 @@ impl AuthorityState {
 
         let seq = entry.body.seq;
         self.head_seq = seq;
+        self.prefix_chain_hash = next_prefix_chain_hash(&self.prefix_chain_hash, &hash);
+        self.last_checkpoint_seq = Some(seq);
+        self.last_checkpoint_hash = Some(hash);
         self.entries.insert(seq, entry);
         self.entry_hashes.insert(seq, hash);
         self.entry_hash_set.insert(hash);

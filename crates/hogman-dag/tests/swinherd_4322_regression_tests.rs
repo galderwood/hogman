@@ -914,16 +914,19 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     )
     .unwrap();
 
-    // Also verify verify_acme_grant succeeds for the epoch-2 SubPen grant.
+    // Also verify verify_acme_grant_at succeeds for the epoch-2 SubPen grant.
     pen.state
-        .verify_acme_grant(&AcmeGrantCheck {
-            group_id: pen.group_id,
-            grant_id: grant2_id,
-            host_pubkey: host_pk,
-            share_label: "web--ops--acme",
-            bound_pen_slug: "acme",
-            scope_salt: Some(salt),
-        })
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: pen.group_id,
+                grant_id: grant2_id,
+                host_pubkey: host_pk,
+                share_label: "web--ops--acme",
+                bound_pen_slug: "acme",
+                scope_salt: Some(salt),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
         .unwrap();
     pen.state.check_invariants().unwrap();
 }

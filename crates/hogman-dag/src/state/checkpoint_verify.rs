@@ -10,12 +10,16 @@ use crate::crypto::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, HybridKemPublicKey, SigAlg,
     WrapAlg,
 };
-use crate::log::{CertGrantScope, CheckpointBlob, SignedLogEntry};
+use crate::log::{
+    CertGrantScope, CheckpointBlob, SignedLogEntry, genesis_prefix_chain_hash,
+    next_prefix_chain_hash,
+};
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{DagError, Result};
 
 pub(super) struct VerifiedSpineState {
     pub group_id: GroupId,
+    pub genesis_hash: EntryHash,
     pub genesis_min_sig: SigAlg,
     pub genesis_min_wrap: WrapAlg,
     pub genesis_pk_owner: Ed25519PublicKey,
@@ -98,11 +102,78 @@ pub(super) fn validate_and_hydrate_checkpoint(
         || blob.genesis_pk_owner != spine.genesis_pk_owner
         || blob.genesis_pk_recovery != spine.genesis_pk_recovery
         || blob.key_rotations != spine.key_rotations
+        || blob.genesis_hash != spine.genesis_hash
+        || blob.last_spine_seq != spine.last_spine_seq
+        || blob.last_spine_hash != spine.last_spine_hash
     {
         return Err(DagError::InvalidLog(
-            "latest_checkpoint_blob header/authority fields do not match verified spine or EmitCheckpoint entry"
+            "latest_checkpoint_blob header/authority/prefix-binding fields do not match verified spine or EmitCheckpoint entry"
                 .to_owned(),
         ));
+    }
+
+    if blob.prefix_chain_hash == EntryHash::ZERO {
+        return Err(DagError::InvalidLog(
+            "latest_checkpoint_blob prefix_chain_hash must be non-zero".to_owned(),
+        ));
+    }
+    match (blob.prev_checkpoint_seq, blob.prev_checkpoint_hash) {
+        (Some(prev_cp_seq), Some(prev_cp_hash)) => {
+            if prev_cp_seq <= 1 || prev_cp_seq >= cp_seq {
+                return Err(DagError::InvalidLog(format!(
+                    "latest_checkpoint_blob prev_checkpoint_seq {prev_cp_seq} must be in (1, {cp_seq})"
+                )));
+            }
+            if prev_cp_hash == EntryHash::ZERO {
+                return Err(DagError::InvalidLog(
+                    "latest_checkpoint_blob prev_checkpoint_hash must be non-zero".to_owned(),
+                ));
+            }
+            if spine.entries.contains_key(&prev_cp_seq) {
+                return Err(DagError::InvalidLog(format!(
+                    "latest_checkpoint_blob prev_checkpoint_seq {prev_cp_seq} collides with spine op"
+                )));
+            }
+            if prev_cp_seq.checked_add(1) == Some(cp_seq) && blob.prev_hash != prev_cp_hash {
+                return Err(DagError::InvalidLog(
+                    "latest_checkpoint_blob prev_hash does not match immediately preceding prev_checkpoint_hash"
+                        .to_owned(),
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob prev_checkpoint_seq and prev_checkpoint_hash must both be Some or both be None"
+                    .to_owned(),
+            ));
+        }
+    }
+    // When every sequence number in 1..cp_seq is present in the spine (no compacted non-spine
+    // entries precede cp_seq), deterministically verify both absence of prev_checkpoint and exact
+    // prefix_chain_hash!
+    if (spine.entries.len() as u64) + 1 == cp_seq {
+        if blob.prev_checkpoint_seq.is_some() || blob.prev_checkpoint_hash.is_some() {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob claims a prev_checkpoint despite contiguous spine-only prefix"
+                    .to_owned(),
+            ));
+        }
+        let mut expected_pch = genesis_prefix_chain_hash(&spine.genesis_hash);
+        for s in 2..cp_seq {
+            let Some(&h) = spine.entry_hashes.get(&s) else {
+                return Err(DagError::InvalidLog(format!(
+                    "missing contiguous spine entry hash at seq {s}"
+                )));
+            };
+            expected_pch = next_prefix_chain_hash(&expected_pch, &h);
+        }
+        if blob.prefix_chain_hash != expected_pch {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob prefix_chain_hash does not match verified contiguous prefix"
+                    .to_owned(),
+            ));
+        }
     }
 
     verifier.check_sig_alg_supported(blob.min_sig_alg)?;
@@ -320,6 +391,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         .copied()
         .filter(|&s| s < cp_seq)
         .collect();
+    let cp_prefix_chain_hash = next_prefix_chain_hash(&blob.prefix_chain_hash, &cp_hash);
     let cp_snap = StateSnapshot {
         active_devices: blob.active_devices.clone(),
         revoked_pubkeys: blob.revoked_pubkeys.clone(),
@@ -335,12 +407,21 @@ pub(super) fn validate_and_hydrate_checkpoint(
         active_from_seq: cp_seq,
         spine_seqs: spine_seqs_before_cp,
         checkpoint: Some(active_checkpoint.clone()),
+        last_spine_seq: spine.last_spine_seq,
+        last_spine_hash: spine.last_spine_hash,
+        prefix_chain_hash: cp_prefix_chain_hash,
     };
     spine.snapshots.insert(cp_seq, cp_snap);
 
     let mut state = AuthorityState {
         group_id: spine.group_id,
+        genesis_hash: spine.genesis_hash,
         head_seq: cp_seq,
+        last_spine_seq: spine.last_spine_seq,
+        last_spine_hash: spine.last_spine_hash,
+        last_checkpoint_seq: Some(cp_seq),
+        last_checkpoint_hash: Some(cp_hash),
+        prefix_chain_hash: cp_prefix_chain_hash,
         entries: spine.entries,
         entry_hashes: spine.entry_hashes,
         entry_hash_set: spine.entry_hash_set,

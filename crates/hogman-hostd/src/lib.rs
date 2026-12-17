@@ -153,6 +153,9 @@ impl HostdServer {
             &expected_pk_owner,
             config.min_owner_epoch,
         )?;
+        if let Some(ref binding) = config.pen_slug_binding {
+            authority_state.verify_pen_slug_binding(binding)?;
+        }
 
         let secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
@@ -416,6 +419,7 @@ impl HostdServer {
                     storage_dir: storage_dir.clone(),
                     cert_status_file: self.config.effective_cert_status_file(),
                     acme_config: acme_cfg.clone(),
+                    pen_slug_binding: self.config.pen_slug_binding.clone(),
                     shares: initial_shares.clone(),
                     shares_watch: Some(self.shares_tx.subscribe()),
                     host_secret_key_bytes,

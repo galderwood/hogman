@@ -30,7 +30,10 @@ use crate::crypto::{
     DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId,
     HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
 };
-use crate::log::{CertGrant, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey};
+use crate::log::{
+    CertGrant, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
+    next_prefix_chain_hash,
+};
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{DagError, Result};
 
@@ -43,7 +46,13 @@ pub use types::{
 #[derive(Debug, Clone)]
 pub struct AuthorityState {
     group_id: GroupId,
+    genesis_hash: EntryHash,
     head_seq: u64,
+    last_spine_seq: u64,
+    last_spine_hash: EntryHash,
+    last_checkpoint_seq: Option<u64>,
+    last_checkpoint_hash: Option<EntryHash>,
+    prefix_chain_hash: EntryHash,
     entries: BTreeMap<u64, SignedLogEntry>,
     entry_hashes: BTreeMap<u64, EntryHash>,
     entry_hash_set: HashSet<EntryHash>,
@@ -160,8 +169,39 @@ impl AuthorityState {
 
     /// Returns the canonical `EntryHash` of the pen's `Genesis` entry (`seq = 1`).
     #[inline]
-    pub fn genesis_hash(&self) -> EntryHash {
-        self.entry_hashes[&1]
+    pub const fn genesis_hash(&self) -> EntryHash {
+        self.genesis_hash
+    }
+
+    /// Returns the sequence number of the latest spine entry (`Genesis`, `RotateOwner`,
+    /// or `RotateRecoveryKey`) applied to this state.
+    #[inline]
+    pub const fn last_spine_seq(&self) -> u64 {
+        self.last_spine_seq
+    }
+
+    /// Returns the canonical `EntryHash` of the spine entry at [`Self::last_spine_seq`].
+    #[inline]
+    pub const fn last_spine_hash(&self) -> EntryHash {
+        self.last_spine_hash
+    }
+
+    /// Returns the sequence number of the latest active `EmitCheckpoint` entry, if any.
+    #[inline]
+    pub const fn last_checkpoint_seq(&self) -> Option<u64> {
+        self.last_checkpoint_seq
+    }
+
+    /// Returns the canonical `EntryHash` of the latest active `EmitCheckpoint` entry, if any.
+    #[inline]
+    pub const fn last_checkpoint_hash(&self) -> Option<EntryHash> {
+        self.last_checkpoint_hash
+    }
+
+    /// Returns the cumulative rolling BLAKE3 prefix-chain commitment through `head_seq`.
+    #[inline]
+    pub const fn prefix_chain_hash(&self) -> EntryHash {
+        self.prefix_chain_hash
     }
 
     /// Returns the initial `pk_owner` committed in the pen's `Genesis` entry (`seq = 1`).
@@ -441,6 +481,11 @@ impl AuthorityState {
         floor_at_write: (SigAlg, WrapAlg),
     ) {
         let seq = entry.body.seq;
+        if entry.body.op.is_spine_op() {
+            self.last_spine_seq = seq;
+            self.last_spine_hash = hash;
+        }
+        self.prefix_chain_hash = next_prefix_chain_hash(&self.prefix_chain_hash, &hash);
         self.head_seq = seq;
         self.entries.insert(seq, entry);
         self.entry_hashes.insert(seq, hash);

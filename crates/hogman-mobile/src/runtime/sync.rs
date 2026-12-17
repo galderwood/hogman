@@ -25,7 +25,11 @@ use crate::{MobileError, Result};
 enum Layer0RevocationVerdict {
     /// Device remains an active, eligible member (or active owner) and pen is not frozen.
     StillActive,
-    /// Verified Layer-0 `AuthorityState` confirms this device is revoked or pen is frozen.
+    /// Device is absent from `active_devices` without an explicit Layer-0 `RevokeDevice`
+    /// record or pen freeze (e.g., stale pre-enrollment log snapshot); MUST NOT wipe GMK (`M2`).
+    NotInActiveLog,
+    /// Verified Layer-0 `AuthorityState` confirms this device is revoked, below `min_sig_alg`,
+    /// or the pen is frozen.
     ConfirmedRevoked(String),
 }
 
@@ -54,9 +58,7 @@ fn evaluate_layer0_revocation(
     if *device_pubkey == state.pk_owner() && state.owner_key_alg() >= state.min_sig_alg() {
         return Layer0RevocationVerdict::StillActive;
     }
-    Layer0RevocationVerdict::ConfirmedRevoked(
-        "device is no longer an active member in Layer-0 authority log".to_owned(),
-    )
+    Layer0RevocationVerdict::NotInActiveLog
 }
 
 fn verify_monotonic_replacement(
@@ -89,12 +91,80 @@ fn verify_monotonic_replacement(
                 existing.owner_epoch()
             ))));
         }
-        if candidate.head_seq() == existing.head_seq()
-            && candidate.head_hash() != existing.head_hash()
-        {
-            return Err(MobileError::Dag(DagError::InvalidLog(
-                "conflicting authority head_hash at identical (owner_epoch, head_seq)".to_owned(),
-            )));
+        if candidate.head_seq() == existing.head_seq() {
+            if candidate.head_hash() != existing.head_hash() {
+                return Err(MobileError::Dag(DagError::InvalidLog(
+                    "conflicting authority head_hash at identical (owner_epoch, head_seq)"
+                        .to_owned(),
+                )));
+            }
+            if candidate.prefix_chain_hash() != existing.prefix_chain_hash() {
+                return Err(MobileError::Dag(DagError::InvalidLog(
+                    "conflicting authority prefix_chain_hash at identical (owner_epoch, head_seq)"
+                        .to_owned(),
+                )));
+            }
+        } else if let Some(observed_hash) = candidate.entry_hash(existing.head_seq()) {
+            if observed_hash != existing.head_hash() {
+                return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                    "candidate authority state diverged from existing head_hash at (owner_epoch={}, seq={})",
+                    existing.owner_epoch(),
+                    existing.head_seq()
+                ))));
+            }
+        } else {
+            // `existing.head_seq()` was compacted behind a checkpoint in `candidate`.
+            let Some(cp) = candidate.checkpoint() else {
+                return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                    "candidate authority state omits existing head_seq {} without a covering checkpoint",
+                    existing.head_seq()
+                ))));
+            };
+            if cp.blob.seq <= existing.head_seq() {
+                return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                    "candidate authority state omits existing head_seq {} despite checkpoint seq {}",
+                    existing.head_seq(),
+                    cp.blob.seq
+                ))));
+            }
+            if cp.blob.genesis_hash != existing.genesis_hash() {
+                return Err(MobileError::Dag(DagError::Unauthorized(
+                    "candidate checkpoint blob genesis_hash mismatch against existing state"
+                        .to_owned(),
+                )));
+            }
+            if cp.blob.last_spine_seq == existing.head_seq()
+                && cp.blob.last_spine_hash != existing.head_hash()
+            {
+                return Err(MobileError::Dag(DagError::InvalidLog(
+                    "candidate checkpoint last_spine_hash diverges from existing head_hash"
+                        .to_owned(),
+                )));
+            }
+            if cp.blob.seq == existing.head_seq().saturating_add(1) {
+                if cp.blob.prev_hash != existing.head_hash()
+                    || cp.blob.prefix_chain_hash != existing.prefix_chain_hash()
+                {
+                    return Err(MobileError::Dag(DagError::InvalidLog(
+                        "candidate checkpoint prev_hash/prefix_chain_hash does not link to existing head"
+                            .to_owned(),
+                    )));
+                }
+            } else if cp.blob.prev_checkpoint_seq == Some(existing.head_seq()) {
+                if cp.blob.prev_checkpoint_hash != Some(existing.head_hash()) {
+                    return Err(MobileError::Dag(DagError::InvalidLog(
+                        "candidate checkpoint prev_checkpoint_hash diverges from existing checkpoint head_hash"
+                            .to_owned(),
+                    )));
+                }
+            } else {
+                return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                    "candidate compacted existing head_seq {} behind checkpoint seq {} on the same owner_epoch {} without a direct prev_hash/prev_checkpoint link",
+                    existing.head_seq(),
+                    cp.blob.seq,
+                    existing.owner_epoch()
+                ))));
+            }
         }
     }
     Ok(())
@@ -183,33 +253,33 @@ fn verify_and_stage_batch(
             latest_checkpoint_blob,
             tail_entries,
         } => {
-            let candidate = if let Some(pin) = existing_pin {
+            let effective_pin = if let Some(pin) = existing_pin {
                 pin.validate()?;
-                let mut full_spine = Vec::with_capacity(spine_entries.len() + 1);
-                full_spine.push((*genesis).clone());
-                if spine_entries.first() == Some(genesis.as_ref()) {
-                    full_spine.extend_from_slice(&spine_entries[1..]);
-                } else {
-                    full_spine.extend_from_slice(&spine_entries);
-                }
-                AuthorityState::from_spine_and_checkpoint_with_pin(
-                    &full_spine,
-                    Some(latest_checkpoint_entry.as_ref()),
-                    Some(latest_checkpoint_blob.as_ref()),
-                    &pin.genesis_hash,
-                    &pin.pk_owner,
-                    pin.min_owner_epoch,
-                    &tail_entries,
-                )?
+                pin.clone()
+            } else if let Some(existing) = existing_state {
+                PenGenesisPin::from_authority_state(existing)
             } else {
-                AuthorityState::from_spine_and_checkpoint_strict(
-                    genesis.as_ref(),
-                    &spine_entries,
-                    latest_checkpoint_entry.as_ref(),
-                    latest_checkpoint_blob.as_ref(),
-                    &tail_entries,
-                )?
+                return Err(MobileError::Dag(DagError::Unauthorized(
+                    "ColdStartSpine requires a pinned PenGenesisPin or verified local AuthorityState"
+                        .to_owned(),
+                )));
             };
+            let mut full_spine = Vec::with_capacity(spine_entries.len() + 1);
+            full_spine.push((*genesis).clone());
+            if spine_entries.first() == Some(genesis.as_ref()) {
+                full_spine.extend_from_slice(&spine_entries[1..]);
+            } else {
+                full_spine.extend_from_slice(&spine_entries);
+            }
+            let candidate = AuthorityState::from_spine_and_checkpoint_with_pin(
+                &full_spine,
+                Some(latest_checkpoint_entry.as_ref()),
+                Some(latest_checkpoint_blob.as_ref()),
+                &effective_pin.genesis_hash,
+                &effective_pin.pk_owner,
+                effective_pin.min_owner_epoch,
+                &tail_entries,
+            )?;
             if candidate.group_id() != pen_id {
                 return Err(MobileError::Dag(DagError::InvalidLog(
                     "cold-start authority state group_id does not match pen_id".to_owned(),
@@ -339,22 +409,14 @@ impl RuntimeInner {
                 }
                 if staged.state.owner_epoch() > live.owner_epoch() {
                     true
-                } else if staged.state.owner_epoch() < live.owner_epoch() {
-                    false
-                } else if (staged.state.is_frozen() && !live.is_frozen())
-                    || staged.state.head_seq() > live.head_seq()
+                } else if staged.state.owner_epoch() < live.owner_epoch()
+                    || staged.state.head_seq() < live.head_seq()
                 {
-                    true
-                } else if staged.state.head_seq() == live.head_seq() {
-                    if staged.state.head_hash() != live.head_hash() {
-                        return Err(MobileError::Dag(DagError::InvalidLog(
-                            "conflicting authority head_hash at identical (owner_epoch, head_seq)"
-                                .to_owned(),
-                        )));
-                    }
                     false
                 } else {
-                    false
+                    verify_monotonic_replacement(live, &staged.state)?;
+                    (staged.state.is_frozen() && !live.is_frozen())
+                        || staged.state.head_seq() > live.head_seq()
                 }
             }
             None => {
@@ -579,6 +641,7 @@ impl RuntimeInner {
             AlreadyQuarantined,
             ConfirmedRevoked(String),
             StillActive,
+            NotInActiveLog,
             NoVerifiedState,
         }
 
@@ -606,6 +669,7 @@ impl RuntimeInner {
                             LocalCheck::ConfirmedRevoked(dag_reason)
                         }
                         Layer0RevocationVerdict::StillActive => LocalCheck::StillActive,
+                        Layer0RevocationVerdict::NotInActiveLog => LocalCheck::NotInActiveLog,
                     }
                 }
             } else {
@@ -634,6 +698,15 @@ impl RuntimeInner {
                     %relay_url,
                     relay_reason = %reason,
                     "ignoring unverified relay Access::Deny; device remains active in Layer-0 authority log"
+                );
+                RevocationAction::KeepRunning
+            }
+            LocalCheck::NotInActiveLog => {
+                warn!(
+                    %pen_id,
+                    %relay_url,
+                    relay_reason = %reason,
+                    "ignoring unverified relay Access::Deny; device is absent from local Layer-0 active_devices without explicit RevokeDevice or pen freeze (preserving GMK)"
                 );
                 RevocationAction::KeepRunning
             }

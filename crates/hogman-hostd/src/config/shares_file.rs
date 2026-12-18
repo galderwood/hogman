@@ -39,6 +39,10 @@ const fn default_true() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Local share kind in [`LocalShareSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,8 +122,14 @@ pub struct LocalShareSpec {
     pub allow_directory_listing: bool,
     /// Strict download-only drop mode (Folder shares only): disables `index.html` auto-serving
     /// and enforces `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
-    #[serde(default)]
+    /// Defaults to `true` when omitted during deserialization so legacy pre-v0.2.1 `shares.json`
+    /// entries keep their original strict download-only posture on upgrade.
+    #[serde(default = "default_true")]
     pub download_only: bool,
+    /// Opt-in flag disabling `STATIC_SITE_SANDBOX_CSP` for fully trusted static sites
+    /// (Folder shares only; conflicts with `download_only`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted_site: bool,
 
     /// Game transport protocol (`"tcp"`, `"udp"`, or `"tcp_udp"`; Game shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +164,7 @@ impl LocalShareSpec {
             root_dir: None,
             allow_directory_listing: false,
             download_only: false,
+            trusted_site: false,
             game_proto: None,
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
@@ -182,6 +193,7 @@ impl LocalShareSpec {
             root_dir: Some(root_dir.into()),
             allow_directory_listing,
             download_only: false,
+            trusted_site: false,
             game_proto: None,
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
@@ -210,6 +222,7 @@ impl LocalShareSpec {
             root_dir: None,
             allow_directory_listing: false,
             download_only: false,
+            trusted_site: false,
             game_proto: Some(game_proto.into()),
             backend_addr: Some(backend_addr.into()),
             identity_headers: IdentityHeaderConfig::default(),
@@ -220,6 +233,12 @@ impl LocalShareSpec {
     /// Enables or disables strict download-only drop mode on a folder share spec.
     pub fn with_download_only(mut self, download_only: bool) -> Self {
         self.download_only = download_only;
+        self
+    }
+
+    /// Enables or disables trusted-site mode (omits `STATIC_SITE_SANDBOX_CSP`) on a folder share spec.
+    pub fn with_trusted_site(mut self, trusted_site: bool) -> Self {
+        self.trusted_site = trusted_site;
         self
     }
 
@@ -377,6 +396,12 @@ impl LocalShareSpec {
                         self.slug
                     )));
                 }
+                if self.download_only && self.trusted_site {
+                    return Err(HostdError::Config(format!(
+                        "folder share {:?} cannot enable both download_only and trusted_site",
+                        self.slug
+                    )));
+                }
                 let root_dir = self.root_dir.as_deref().ok_or_else(|| {
                     HostdError::Config(format!("folder share {:?} missing root_dir", self.slug))
                 })?;
@@ -385,6 +410,7 @@ impl LocalShareSpec {
                     root_dir: validated_dir,
                     allow_directory_listing: self.allow_directory_listing,
                     download_only: self.download_only,
+                    trusted_site: self.trusted_site,
                 }
             }
             LocalShareKind::Game => {

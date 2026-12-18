@@ -81,7 +81,7 @@ fn test_pinned_acl(
 use hogman_hostd::config::{
     GameProtocol, HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
 };
-use hogman_hostd::folder::{ConfinedFolderServer, FOLDER_SANDBOX_CSP};
+use hogman_hostd::folder::{ConfinedFolderServer, FOLDER_SANDBOX_CSP, STATIC_SITE_SANDBOX_CSP};
 use hogman_hostd::game_host::send_game_bind_control;
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
@@ -1227,7 +1227,9 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"0123456789abcdef");
 
-    // 1b. Static-site mode serves `/` -> `index.html` and active web assets inline.
+    // 1b. Static-site mode (`download_only = false`, `trusted_site = false`) serves `/` ->
+    //     `index.html` and active web assets inline WITH opaque-origin `STATIC_SITE_SANDBOX_CSP`
+    //     (strictly without `allow-same-origin`).
     for inline_path in ["/", "/index.html", "/vector.svg", "/app.js"] {
         let resp = server
             .serve_request(&Method::GET, inline_path, &empty_headers, cancel.clone())
@@ -1241,10 +1243,50 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
             resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
             "default static-site mode must serve {inline_path} inline"
         );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("default static-site active web asset must emit STATIC_SITE_SANDBOX_CSP")
+            .to_str()
+            .unwrap();
+        assert_eq!(csp, STATIC_SITE_SANDBOX_CSP);
+        assert!(
+            !csp.contains("allow-same-origin"),
+            "STATIC_SITE_SANDBOX_CSP must never include allow-same-origin"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+        assert_eq!(
+            resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "same-origin"
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    // 1c. Opt-in `trusted_site = true` drops the sandbox CSP while keeping baseline headers.
+    let trusted_server = ConfinedFolderServer::open_with_options(
+        &root,
+        true,
+        false,
+        true,
+        &hogman_hostd::config::TargetValidationPolicy::default(),
+    )
+    .unwrap();
+    for trusted_path in ["/", "/index.html", "/vector.svg", "/app.js"] {
+        let resp = trusted_server
+            .serve_request(&Method::GET, trusted_path, &empty_headers, cancel.clone())
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
         assert!(
             resp.headers()
                 .get(header::CONTENT_SECURITY_POLICY)
-                .is_none()
+                .is_none(),
+            "trusted_site must omit sandbox CSP on {trusted_path}"
         );
         assert_eq!(
             resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
@@ -1265,6 +1307,7 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         &root,
         true,
         true,
+        false,
         &hogman_hostd::config::TargetValidationPolicy::default(),
     )
     .unwrap();

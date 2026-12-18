@@ -406,3 +406,178 @@ test("home strictly rejects malicious URLs, escapes display_name via textContent
   assert.equal(byId["paused-row"].hidden, false);
   assert.equal(collectMatching(byId.directory, (e) => e.className === "share-card").length, 0);
 });
+
+test("home hides all share cards and renders fail-closed notice for every blocking state in linksAllowed(st)", async () => {
+  const entries = [
+    {
+      pen: "myfarm",
+      apex: "p.hogpen.network",
+      zone: "myfarm.p.hogpen.network",
+      port: 54321,
+      up: true,
+      allowedByProfile: true,
+      routeStatus: "active",
+      shares: [
+        { name: "photos", display_name: "Photos", url: "https://photos--myfarm.p.hogpen.network/" },
+        { name: "docs", display_name: "Docs", url: "https://docs--eng--myfarm.p.hogpen.network/", subpen: "eng" },
+      ],
+    },
+  ];
+  const baseState = {
+    browser: "chrome",
+    paused: false,
+    nativeError: "",
+    proxyError: "",
+    conflict: "",
+    conflictDetail: "",
+    missingHostPermission: false,
+    entries,
+  };
+
+  let current = baseState;
+  const { doc, byId, win } = makeFakeHomeDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return { state: current };
+      },
+    },
+  };
+  const ctrl = createHomeController(doc, api, win);
+
+  // Baseline healthy state renders 2 cards.
+  await ctrl.load();
+  assert.equal(collectMatching(byId.directory, (e) => e.className === "share-card").length, 2);
+
+  const blockingCases = [
+    ["paused", { ...baseState, paused: true }, "paused-row", null],
+    ["nativeError", { ...baseState, nativeError: "disconnected" }, "banner", /hogman-native-host.*disabled/i],
+    ["proxyError", { ...baseState, proxyError: "denied" }, "banner", /proxy settings.*disabled/i],
+    ["conflict:other_extension", { ...baseState, conflict: "other_extension", conflictDetail: "Another VPN controls proxy." }, "banner", /Another VPN controls proxy.*disabled/i],
+    ["conflict:policy", { ...baseState, conflict: "policy", conflictDetail: "Locked by org policy." }, "banner", /Locked by org policy.*disabled/i],
+    ["conflict:os_proxy", { ...baseState, conflict: "os_proxy", conflictDetail: "Corporate PAC" }, "banner", /Corporate PAC.*disabled/i],
+    ["missingHostPermission (Firefox)", { ...baseState, browser: "firefox", missingHostPermission: true }, "banner", /host permission.*disabled/i],
+  ];
+
+  for (const [label, blockedState, noticeElId, pattern] of blockingCases) {
+    // Pure helper must also fail closed for every blocking state.
+    const grouped = groupAndFilterShares(entries, { state: blockedState });
+    assert.deepEqual(grouped.activePens, [], `groupAndFilterShares activePens must be [] for ${label}`);
+    assert.deepEqual(grouped.penSections, [], `groupAndFilterShares penSections must be [] for ${label}`);
+    assert.equal(grouped.totalShareCount, 0, `totalShareCount must be 0 for ${label}`);
+
+    current = blockedState;
+    await ctrl.load();
+    assert.equal(
+      collectMatching(byId.directory, (e) => e.tag === "a").length,
+      0,
+      `home must render ZERO <a> links for ${label}`,
+    );
+    assert.equal(
+      collectMatching(byId.directory, (e) => e.className === "share-card").length,
+      0,
+      `home must render ZERO share cards for ${label}`,
+    );
+    assert.equal(
+      byId["pen-switcher"].children.length,
+      0,
+      `home must clear pen switcher tabs for ${label}`,
+    );
+    assert.equal(byId[noticeElId].hidden, false, `${noticeElId} must be visible for ${label}`);
+    if (pattern) {
+      assert.match(byId[noticeElId].textContent, pattern, `${noticeElId} text mismatch for ${label}`);
+    }
+  }
+});
+
+test("home renders explicit non-clickable notice for omitted (>64) share lists without partial truncation or fake counts", async () => {
+  const overCapShares = Array.from({ length: 65 }, (_, i) => ({
+    name: `app${String(i).padStart(3, "0")}`,
+    display_name: `App ${i}`,
+    url: `https://app${String(i).padStart(3, "0")}--overpen.p.hogpen.network/`,
+  }));
+  const entries = [
+    {
+      pen: "bigpen",
+      apex: "p.hogpen.network",
+      zone: "bigpen.p.hogpen.network",
+      port: 54321,
+      up: true,
+      allowedByProfile: true,
+      routeStatus: "active",
+      shares: [],
+      sharesOmitted: true,
+      shareCount: 72,
+    },
+    {
+      pen: "overpen",
+      apex: "p.hogpen.network",
+      zone: "overpen.p.hogpen.network",
+      port: 54322,
+      up: true,
+      allowedByProfile: true,
+      routeStatus: "active",
+      shares: overCapShares,
+    },
+    {
+      pen: "smallpen",
+      apex: "p.hogpen.network",
+      zone: "smallpen.p.hogpen.network",
+      port: 54323,
+      up: true,
+      allowedByProfile: true,
+      routeStatus: "active",
+      shares: [
+        { name: "wiki", display_name: "Wiki", url: "https://wiki--smallpen.p.hogpen.network/" },
+      ],
+    },
+  ];
+  const { doc, byId, win } = makeFakeHomeDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            missingHostPermission: false,
+            entries,
+          },
+        };
+      },
+    },
+  };
+  const ctrl = createHomeController(doc, api, win);
+  await ctrl.load();
+
+  // Only smallpen renders a clickable card; bigpen and overpen render non-clickable notices.
+  const cards = collectMatching(byId.directory, (e) => e.className === "share-card");
+  assert.deepEqual(
+    cards.map((c) => c.href),
+    ["https://wiki--smallpen.p.hogpen.network/"],
+  );
+
+  const notices = collectMatching(byId.directory, (e) => e.className === "share-omitted-notice");
+  assert.deepEqual(
+    notices.map((n) => n.textContent),
+    [
+      "Too many shares to list (72); run hogman share list.",
+      "Too many shares to list (65); run hogman share list.",
+    ],
+  );
+  for (const n of notices) {
+    assert.equal(collectMatching(n, (e) => e.tag === "a").length, 0);
+  }
+
+  // Tab counts reflect true counts (72 + 65 + 1 = 138), never fake 0 or 64.
+  const tabCounts = collectMatching(byId["pen-switcher"], (e) => e.className === "pen-tab-count");
+  assert.deepEqual(
+    tabCounts.map((el) => el.textContent),
+    ["138", "72", "65", "1"],
+  );
+  assert.equal(byId.empty.hidden, true);
+});

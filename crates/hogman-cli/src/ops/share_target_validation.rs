@@ -78,7 +78,7 @@ pub struct LocalSharesFile {
     pub shares: Vec<LocalShareSpec>,
 }
 
-fn default_allow_directory_listing() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -114,10 +114,12 @@ pub struct LocalShareSpec {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_dir: Option<PathBuf>,
-    #[serde(default = "default_allow_directory_listing")]
+    #[serde(default = "default_true")]
     pub allow_directory_listing: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default = "default_true")]
     pub download_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted_site: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_proto: Option<String>,

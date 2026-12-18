@@ -1,5 +1,11 @@
+import { ZONE_SUFFIX } from "./constants.js";
 import { isValidV2PenSlug, normalizeHost } from "./pac.js";
-import { getRenderablePenShares, isPenActiveForLinks } from "./state.js";
+import {
+  formatSharesOmittedNotice,
+  getRenderablePenShareState,
+  isPenActiveForLinks,
+  linksAllowed,
+} from "./state.js";
 
 // parsePenHash extracts a strictly validated pen slug from window.location.hash
 // (e.g. "#pen=myfarm" -> "myfarm"), returning "" for missing or invalid values.
@@ -33,21 +39,48 @@ function shareMatchesQuery(share, penEntry, normQuery) {
 }
 
 // groupAndFilterShares collects strictly verified shares from enabled active
-// pens only, applies optional pen selection and instant text search, and groups
-// shares by Pen and Sub-Pen ("Main" first, then sorted Sub-Pens).
+// pens only (gated on `linksAllowed`), applies optional pen selection and
+// instant text search, preserves whole-pen D-56 `sharesOmitted` notices, and
+// groups shares by Pen and Sub-Pen ("Main" first, then sorted Sub-Pens).
 export function groupAndFilterShares(
   entries,
-  { paused = false, selectedPen = "", query = "" } = {},
+  {
+    state,
+    paused = false,
+    nativeError = "",
+    proxyError = "",
+    conflict = "",
+    missingHostPermission = false,
+    selectedPen = "",
+    query = "",
+  } = {},
 ) {
+  const gateState =
+    state !== undefined
+      ? state
+      : { paused, nativeError, proxyError, conflict, missingHostPermission };
+  if (!linksAllowed(gateState)) {
+    return {
+      activePens: [],
+      effectiveSelectedPen: "",
+      missingRequestedPen: "",
+      totalShareCount: 0,
+      matchedShareCount: 0,
+      penSections: [],
+    };
+  }
+
   const safeEntries = Array.isArray(entries) ? entries : [];
   const activePens = [];
   for (const entry of safeEntries) {
-    if (!isPenActiveForLinks(entry, { paused })) continue;
-    const shares = getRenderablePenShares(entry, { paused });
+    if (!isPenActiveForLinks(entry, gateState)) continue;
+    const shareState = getRenderablePenShareState(entry, gateState);
     activePens.push({
       pen: normalizeHost(entry.pen),
       zone: entry.zone,
-      shares,
+      shares: shareState.shares,
+      sharesOmitted: shareState.sharesOmitted,
+      shareCount: shareState.shareCount,
     });
   }
   activePens.sort((a, b) => a.pen.localeCompare(b.pen));
@@ -67,7 +100,7 @@ export function groupAndFilterShares(
 
   let totalShareCount = 0;
   for (const p of activePens) {
-    totalShareCount += p.shares.length;
+    totalShareCount += p.shareCount;
   }
 
   const visiblePens = effectiveSelectedPen
@@ -79,6 +112,17 @@ export function groupAndFilterShares(
   let matchedShareCount = 0;
 
   for (const penEntry of visiblePens) {
+    if (penEntry.sharesOmitted) {
+      penSections.push({
+        pen: penEntry.pen,
+        zone: penEntry.zone,
+        shareCount: penEntry.shareCount,
+        sharesOmitted: true,
+        groups: [],
+      });
+      continue;
+    }
+
     const matched = penEntry.shares.filter((share) =>
       shareMatchesQuery(share, penEntry, normQuery),
     );
@@ -121,6 +165,7 @@ export function groupAndFilterShares(
       pen: penEntry.pen,
       zone: penEntry.zone,
       shareCount: matched.length,
+      sharesOmitted: false,
       groups,
     });
   }
@@ -202,28 +247,38 @@ export function createHomeController(doc, api, win = null) {
     const directory = doc.getElementById("directory");
     const empty = doc.getElementById("empty");
 
-    const isPaused = Boolean(st.paused);
+    const allowLinks = linksAllowed(st);
+    const isPaused = Boolean(st && st.paused);
     banner.hidden = true;
     pausedRow.hidden = !isPaused;
     notice.hidden = true;
 
-    let fatalBanner = false;
-    if (st.nativeError) {
-      banner.textContent = `Could not reach hogman-native-host (${st.nativeError}). Run "hogman browser-setup" in a terminal.`;
+    if (!st || typeof st !== "object") {
+      banner.textContent =
+        "Share links are disabled because Hogman extension state is unavailable. Click Refresh.";
       banner.hidden = false;
-      fatalBanner = true;
+    } else if (st.nativeError) {
+      banner.textContent = `Could not reach hogman-native-host (${st.nativeError}). Share links are disabled until reconnected; run "hogman browser-setup" in a terminal.`;
+      banner.hidden = false;
     } else if (st.proxyError) {
-      banner.textContent = `Could not update browser proxy settings (${st.proxyError}).`;
+      banner.textContent = `Could not update browser proxy settings (${st.proxyError}). Share links are disabled until proxy routing is active.`;
       banner.hidden = false;
-      fatalBanner = true;
     } else if (st.conflict === "other_extension" || st.conflict === "policy") {
-      banner.textContent = st.conflictDetail;
+      const detail = st.conflictDetail || "Another extension or browser policy controls proxy settings.";
+      banner.textContent = `${detail} Share links are disabled because Hogman proxy routing is inactive.`;
       banner.hidden = false;
-      fatalBanner = true;
     } else if (st.conflict === "os_proxy") {
-      banner.textContent = `A non-Hogman system proxy is active (${st.conflictDetail}). Open the Hogman popup to review proxy override settings.`;
+      const detail = st.conflictDetail || "non-Hogman OS proxy";
+      banner.textContent = `A non-Hogman system proxy is active (${detail}). Share links are disabled while Hogman is stepped aside; open the Hogman popup to review proxy override settings.`;
       banner.hidden = false;
-      fatalBanner = true;
+    } else if (st.conflict) {
+      const detail = st.conflictDetail ? ` (${st.conflictDetail})` : "";
+      banner.textContent = `Proxy conflict active${detail}. Share links are disabled because Hogman proxy routing is inactive.`;
+      banner.hidden = false;
+    } else if (st.missingHostPermission) {
+      banner.textContent =
+        `Firefox has not granted host permission for *.${ZONE_SUFFIX}. Share links are disabled until you grant host permission in the Hogman popup.`;
+      banner.hidden = false;
     }
 
     switcher.textContent = "";
@@ -231,12 +286,12 @@ export function createHomeController(doc, api, win = null) {
     directory.textContent = "";
     empty.hidden = true;
 
-    if (isPaused || fatalBanner) {
+    if (!allowLinks) {
       return;
     }
 
     const view = groupAndFilterShares(st.entries, {
-      paused: isPaused,
+      state: st,
       selectedPen,
       query: searchQuery,
     });
@@ -256,9 +311,15 @@ export function createHomeController(doc, api, win = null) {
       allLabel.textContent = "All Pens";
       allBtn.appendChild(allLabel);
 
+      const anyOmittedWithoutCount = view.activePens.some(
+        (p) => p.sharesOmitted && p.shareCount === 0,
+      );
       const allCount = doc.createElement("span");
       allCount.className = "pen-tab-count";
-      allCount.textContent = String(view.totalShareCount);
+      allCount.textContent =
+        anyOmittedWithoutCount && view.totalShareCount === 0
+          ? "\u2014"
+          : String(view.totalShareCount);
       allBtn.appendChild(allCount);
 
       allBtn.onclick = () => {
@@ -281,7 +342,10 @@ export function createHomeController(doc, api, win = null) {
 
         const count = doc.createElement("span");
         count.className = "pen-tab-count";
-        count.textContent = String(penItem.shares.length);
+        count.textContent =
+          penItem.sharesOmitted && penItem.shareCount === 0
+            ? "\u2014"
+            : String(penItem.shareCount);
         btn.appendChild(count);
 
         btn.onclick = () => {
@@ -313,11 +377,23 @@ export function createHomeController(doc, api, win = null) {
       return;
     }
 
-    const shareWord = view.matchedShareCount === 1 ? "share" : "shares";
-    const penWord = view.penSections.length === 1 ? "pen" : "pens";
-    summary.textContent = trimmedQuery
-      ? `${view.matchedShareCount} matching ${shareWord} across ${view.penSections.length} ${penWord}`
-      : `${view.matchedShareCount} ${shareWord} across ${view.penSections.length} ${penWord}`;
+    const omittedSections = view.penSections.filter((s) => s.sharesOmitted);
+    const listedSections = view.penSections.filter((s) => !s.sharesOmitted);
+    if (omittedSections.length === 0) {
+      const shareWord = view.matchedShareCount === 1 ? "share" : "shares";
+      const penWord = view.penSections.length === 1 ? "pen" : "pens";
+      summary.textContent = trimmedQuery
+        ? `${view.matchedShareCount} matching ${shareWord} across ${view.penSections.length} ${penWord}`
+        : `${view.matchedShareCount} ${shareWord} across ${view.penSections.length} ${penWord}`;
+    } else if (listedSections.length === 0) {
+      const penWord = omittedSections.length === 1 ? "pen" : "pens";
+      summary.textContent = `Share lists omitted for ${omittedSections.length} ${penWord}; run hogman share list.`;
+    } else {
+      const shareWord = view.matchedShareCount === 1 ? "share" : "shares";
+      const listedWord = listedSections.length === 1 ? "pen" : "pens";
+      const omittedWord = omittedSections.length === 1 ? "pen" : "pens";
+      summary.textContent = `${view.matchedShareCount} listed ${shareWord} across ${listedSections.length} ${listedWord} (${omittedSections.length} ${omittedWord} omitted)`;
+    }
 
     for (const section of view.penSections) {
       const secEl = doc.createElement("section");
@@ -340,11 +416,25 @@ export function createHomeController(doc, api, win = null) {
       meta.appendChild(pill);
 
       const countSpan = doc.createElement("span");
-      countSpan.textContent = `${section.shareCount} ${section.shareCount === 1 ? "share" : "shares"}`;
+      if (section.sharesOmitted) {
+        countSpan.textContent =
+          section.shareCount > 0 ? `${section.shareCount} shares (omitted)` : "shares omitted";
+      } else {
+        countSpan.textContent = `${section.shareCount} ${section.shareCount === 1 ? "share" : "shares"}`;
+      }
       meta.appendChild(countSpan);
 
       hdr.appendChild(meta);
       secEl.appendChild(hdr);
+
+      if (section.sharesOmitted) {
+        const omittedNotice = doc.createElement("p");
+        omittedNotice.className = "share-omitted-notice";
+        omittedNotice.textContent = formatSharesOmittedNotice(section.shareCount);
+        secEl.appendChild(omittedNotice);
+        directory.appendChild(secEl);
+        continue;
+      }
 
       for (const group of section.groups) {
         const groupEl = doc.createElement("div");

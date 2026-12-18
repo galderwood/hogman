@@ -86,6 +86,10 @@ const fn default_true() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Strictly local-only upstream backend definition for a Hogman share.
 ///
 /// Never accepted from remote Layer-0 or Layer-1 authority payloads.
@@ -136,8 +140,14 @@ pub enum UpstreamTarget {
         allow_directory_listing: bool,
         /// Strict download-only drop mode: disables `index.html` auto-serving and enforces
         /// `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
-        #[serde(default)]
+        /// Defaults to `true` when omitted during deserialization so legacy configs preserve
+        /// their pre-v0.2.1 sandboxed-download posture on upgrade.
+        #[serde(default = "default_true")]
         download_only: bool,
+        /// Opt-in flag disabling `STATIC_SITE_SANDBOX_CSP` for fully trusted static sites.
+        /// Conflicts with `download_only`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        trusted_site: bool,
     },
     /// Direct-Only `ALPN_GAME` port share forwarding strictly to a local game server socket.
     Game {
@@ -238,10 +248,20 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
             validate_unix_socket_path(raw)?;
             peer_cred_policy.validate()?;
         }
-        UpstreamTarget::StaticFolder { root_dir, .. } => {
+        UpstreamTarget::StaticFolder {
+            root_dir,
+            download_only,
+            trusted_site,
+            ..
+        } => {
             if root_dir.as_os_str().is_empty() {
                 return Err(HostdError::Config(
                     "StaticFolder root_dir must not be empty".to_owned(),
+                ));
+            }
+            if *download_only && *trusted_site {
+                return Err(HostdError::Config(
+                    "StaticFolder cannot enable both download_only and trusted_site".to_owned(),
                 ));
             }
         }

@@ -3007,34 +3007,38 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     );
     assert!(game_line.contains("[game (direct-only)]"));
 
-    // Folder share defaults to `allow_directory_listing: true`, `download_only: false`.
-    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false)
+    // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
+    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false, false)
         .expect("folder target inferred");
     match folder {
         PublishShareTarget::Folder {
             allow_directory_listing,
             download_only,
+            trusted_site,
             ..
         } => {
             assert!(allow_directory_listing);
             assert!(!download_only);
+            assert!(!trusted_site);
         }
         other => panic!("expected Folder target, got {other:?}"),
     }
 
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
-    let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, false, true)
-        .expect("download-only folder target inferred");
+    let drop_folder =
+        super::share::infer_publish_target("/srv/drop", None, None, false, true, false)
+            .expect("download-only folder target inferred");
     assert!(matches!(
         drop_folder,
         PublishShareTarget::Folder {
             allow_directory_listing: true,
             download_only: true,
+            trusted_site: false,
             ..
         }
     ));
     assert!(
-        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true)
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true, false)
             .is_err()
     );
     assert!(
@@ -3043,24 +3047,83 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             Some(CliGameProto::Tcp),
             None,
             false,
-            true
+            true,
+            false
         )
         .is_err()
     );
 
-    // LocalShareSpec deserialization defaults `allow_directory_listing` to `true` and `download_only` to `false`.
-    let minimal_json = r#"{"slug":"videos","kind":"folder","root_dir":"/srv/videos"}"#;
-    let parsed: LocalShareSpec = serde_json::from_str(minimal_json).unwrap();
-    assert_eq!(parsed.kind, LocalShareKind::Folder);
-    assert!(parsed.allow_directory_listing);
-    assert!(!parsed.download_only);
-    let ser_default = serde_json::to_string(&parsed).unwrap();
-    assert!(!ser_default.contains("download_only"));
+    // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
+    // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
+    let trusted_folder =
+        super::share::infer_publish_target("/srv/app", None, None, false, false, true)
+            .expect("trusted-site folder target inferred");
+    assert!(matches!(
+        trusted_folder,
+        PublishShareTarget::Folder {
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: true,
+            ..
+        }
+    ));
+    assert!(
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, false, true)
+            .is_err()
+    );
+    assert!(
+        super::share::infer_publish_target(
+            "127.0.0.1:25565",
+            Some(CliGameProto::Tcp),
+            None,
+            false,
+            false,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        super::share::infer_publish_target("/srv/app", None, None, false, true, true).is_err(),
+        "--download-only and --trusted-site must conflict"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "share",
+            "site",
+            "/srv/site",
+            "--download-only",
+            "--trusted-site",
+        ])
+        .is_err(),
+        "clap must reject --download-only combined with --trusted-site"
+    );
 
-    let mut dl_spec = parsed;
-    dl_spec.download_only = true;
-    let ser_dl = serde_json::to_string(&dl_spec).unwrap();
-    assert!(ser_dl.contains("\"download_only\":true"));
+    // Legacy pre-v0.2.1 LocalShareSpec JSON omitting `download_only` MUST default `download_only`
+    // to `true` and `trusted_site` to `false` so existing shares keep strict drop posture.
+    let legacy_json = r#"{"slug":"videos","kind":"folder","root_dir":"/srv/videos"}"#;
+    let parsed_legacy: LocalShareSpec = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.kind, LocalShareKind::Folder);
+    assert!(parsed_legacy.allow_directory_listing);
+    assert!(parsed_legacy.download_only);
+    assert!(!parsed_legacy.trusted_site);
+
+    // Newly created v0.2.1 static-site share explicitly serializes `"download_only":false`
+    // and omits `"trusted_site"` when false.
+    let mut site_spec = parsed_legacy.clone();
+    site_spec.download_only = false;
+    let ser_site = serde_json::to_string(&site_spec).unwrap();
+    assert!(
+        ser_site.contains("\"download_only\":false"),
+        "download_only=false must serialize explicitly, got: {ser_site}"
+    );
+    assert!(!ser_site.contains("trusted_site"));
+
+    let mut trusted_spec = site_spec;
+    trusted_spec.trusted_site = true;
+    let ser_trusted = serde_json::to_string(&trusted_spec).unwrap();
+    assert!(ser_trusted.contains("\"download_only\":false"));
+    assert!(ser_trusted.contains("\"trusted_site\":true"));
 }
 
 #[tokio::test]

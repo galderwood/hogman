@@ -235,11 +235,13 @@ impl HttpProxyServer {
                 root_dir,
                 allow_directory_listing,
                 download_only,
+                trusted_site,
             } => {
                 let folder = ConfinedFolderServer::open_with_options(
                     root_dir,
                     *allow_directory_listing,
                     *download_only,
+                    *trusted_site,
                     folder_policy,
                 )?;
                 PreparedBackend::StaticFolder(Arc::new(folder))

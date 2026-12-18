@@ -51,6 +51,8 @@ for req in (
     "[string]$Version",
     "[string]$BinDir",
     "[switch]$NoPath",
+    "[switch]$Server",
+    "note: -Server is no longer needed; hogman-hostd is now always installed.",
     "hogman-hostd-windows-",
     "hogman-hostd.exe",
     "HogmanInstallEd25519V2",
@@ -61,12 +63,14 @@ for req in (
 ):
     if req not in ps1_text:
         die(f"deploy/install.ps1 missing expected construct: {req!r}")
-if "[switch]$Server" in ps1_text:
-    die("deploy/install.ps1 must install hogman-hostd by default without a legacy -Server flag")
 
 sh_text = (repo / "deploy/install.sh").read_text(encoding="utf-8")
-if "--server)" in sh_text:
-    die("deploy/install.sh must install hogman-hostd by default without a legacy --server flag")
+for req in (
+    "--server)",
+    "note: --server is no longer needed; hogman-hostd is now always installed.",
+):
+    if req not in sh_text:
+        die(f"deploy/install.sh missing expected construct: {req!r}")
 
 # Reject insecure HTTP URLs or env-var verification/base-URL overrides in production installers.
 for label, txt in (("deploy/install.sh", sh_text), ("deploy/install.ps1", ps1_text)):
@@ -464,9 +468,10 @@ cnt2="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt2" = "1" ] || fail "Test 1: .zshrc PATH line duplicated on re-run ($cnt2)"
 [ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: hogman --version failed after re-run"
 [ "$("$H1/.local/bin/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 1: hogman-hostd --version failed after re-run"
+[ ! -e "$H1/.local/bin/hogman.old" ] || fail "Test 1: hogman.old backup must be cleaned up after successful re-run"
 pass "Test 1: happy path latest install installs hogman + hogman-hostd by default with idempotent .zshrc update"
 
-# Test 2: Custom --bin-dir + --no-path installs both binaries and rejects removed --server flag.
+# Test 2: Custom --bin-dir + --no-path installs both binaries, and legacy --server is a no-op with note.
 H2="$TMPDIR_ROOT/home2"
 B2="$TMPDIR_ROOT/custom-bin"
 mkdir -p "$H2"
@@ -476,10 +481,14 @@ HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --bin-dir "$B2" --no-path >/dev/null
 [ "$("$B2/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 2: hogman --version mismatch"
 [ "$("$B2/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 2: hogman-hostd --version mismatch"
 [ ! -e "$H2/.zshrc" ] || fail "Test 2: --no-path must not create .zshrc"
-if HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$TMPDIR_ROOT/legacy-server" --no-path >/dev/null 2>&1; then
-  fail "Test 2: removed --server flag should be rejected as unknown option"
-fi
-pass "Test 2: --bin-dir + --no-path installs hogman and hogman-hostd cleanly"
+B2_SRV="$TMPDIR_ROOT/legacy-server"
+out_srv="$(HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$B2_SRV" --no-path)" \
+  || fail "Test 2: legacy --server flag must succeed as a no-op"
+printf '%s\n' "$out_srv" | grep -Fq "note: --server is no longer needed; hogman-hostd is now always installed." \
+  || fail "Test 2: --server did not print deprecation note: $out_srv"
+[ -x "$B2_SRV/hogman" ] && [ -x "$B2_SRV/hogman-hostd" ] \
+  || fail "Test 2: --server no-op must install both hogman and hogman-hostd"
+pass "Test 2: --bin-dir + --no-path and legacy --server no-op install hogman and hogman-hostd cleanly"
 
 # Test 3: --version v0.2.0-rc.1 (prerelease without hogman-PROMOTION) and explicit --version v0.2.0.
 B3="$TMPDIR_ROOT/rc-bin"

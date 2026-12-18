@@ -284,19 +284,36 @@ fn load_verified_authority_readonly(
     Some(state)
 }
 
+struct NativePenShares {
+    shares: Vec<NativeShareEntry>,
+    shares_omitted: bool,
+    share_count: u32,
+}
+
 fn build_native_shares_for_pen(
     store: &ClientStore,
     rec: &PenClientRecord,
     now_unix: i64,
-) -> Vec<NativeShareEntry> {
+) -> NativePenShares {
     let Some(state) = load_verified_authority_readonly(store, rec) else {
-        return Vec::new();
+        return NativePenShares {
+            shares: Vec::new(),
+            shares_omitted: false,
+            share_count: 0,
+        };
     };
     let mut shares = Vec::new();
     let mut seen_urls = HashSet::new();
     for route in ops::resolve_effective_pen_shares(&state, rec, now_unix) {
-        // Non-HTTP game shares cannot be opened in a browser tab.
-        if route.kind == hogman_dag::HostShareKind::Game {
+        // Only emit shares whose verified SignedHostShares metadata explicitly confirms an
+        // HTTP(S) kind (`Web` or `Folder`). Shares with missing/invalid host metadata or
+        // `Game` shares fail closed and are excluded from the browser extension snapshot.
+        if !route.has_verified_host_metadata
+            || !matches!(
+                route.kind,
+                hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder
+            )
+        {
             continue;
         }
         // Fail closed for Sub-Pen shares when this device is not a verified Sub-Pen member or
@@ -334,6 +351,14 @@ fn build_native_shares_for_pen(
         }
         shares.push(entry);
     }
+    let total_count = shares.len();
+    if total_count > MAX_NATIVE_SHARES_PER_PEN {
+        return NativePenShares {
+            shares: Vec::new(),
+            shares_omitted: true,
+            share_count: u32::try_from(total_count).unwrap_or(u32::MAX),
+        };
+    }
     shares.sort_by(|a, b| {
         a.display_name
             .to_ascii_lowercase()
@@ -343,8 +368,12 @@ fn build_native_shares_for_pen(
             .then_with(|| a.subpen.cmp(&b.subpen))
             .then_with(|| a.url.cmp(&b.url))
     });
-    shares.truncate(MAX_NATIVE_SHARES_PER_PEN);
-    shares
+    let share_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
+    NativePenShares {
+        shares,
+        shares_omitted: false,
+        share_count,
+    }
 }
 
 /// Builds a strictly read-only V2 [`NativeHostSnapshot`] for Chrome/Firefox Native Messaging.
@@ -387,13 +416,16 @@ pub fn build_native_host_snapshot(
         {
             entry.quarantined = quarantined;
             if up && !quarantined {
-                entry.shares = build_native_shares_for_pen(store, rec, now_unix);
+                let pen_shares = build_native_shares_for_pen(store, rec, now_unix);
+                entry.shares = pen_shares.shares;
+                entry.shares_omitted = pen_shares.shares_omitted;
+                entry.share_count = pen_shares.share_count;
             }
             entries.push(entry);
         }
     }
 
     let mut snap = NativeHostSnapshot::v2(entries);
-    snap.trim_shares_to_fit(MAX_DAEMON_IPC_BYTES.min(MAX_OUTGOING_NATIVE_FRAME_BYTES));
+    snap.omit_shares_to_fit(MAX_DAEMON_IPC_BYTES.min(MAX_OUTGOING_NATIVE_FRAME_BYTES));
     snap
 }

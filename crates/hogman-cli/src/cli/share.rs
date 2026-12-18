@@ -118,17 +118,21 @@ fn resolve_list_pen_target(
 }
 
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
-/// `--default-port`, `--allow-dir-listing`, and `--download-only`.
+/// `--default-port`, `--allow-dir-listing`, `--download-only`, and `--trusted-site`.
 pub(crate) fn infer_publish_target(
     raw_target: &str,
     game: Option<CliGameProto>,
     default_port: Option<u16>,
     allow_dir_listing: bool,
     download_only: bool,
+    trusted_site: bool,
 ) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
         bail!("share target must not be empty");
+    }
+    if download_only && trusted_site {
+        bail!("--trusted-site cannot be combined with --download-only");
     }
 
     if let Some(proto) = game {
@@ -137,6 +141,9 @@ pub(crate) fn infer_publish_target(
         }
         if download_only {
             bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
         }
         return Ok(PublishShareTarget::Game {
             proto: proto.into(),
@@ -157,6 +164,9 @@ pub(crate) fn infer_publish_target(
         if download_only {
             bail!("--download-only is only valid for folder shares");
         }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
         return Ok(PublishShareTarget::Web {
             url: trimmed.to_owned(),
             upstream_host: None,
@@ -174,6 +184,9 @@ pub(crate) fn infer_publish_target(
         if download_only {
             bail!("--download-only is only valid for folder shares");
         }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
         return Ok(PublishShareTarget::Web {
             url: format!("http://{trimmed}"),
             upstream_host: None,
@@ -185,7 +198,8 @@ pub(crate) fn infer_publish_target(
 
     // Existing directory path (or explicit filesystem path -> validated strictly by
     // `validate_folder_target` inside `publish_host_share`).
-    // Folder shares default to `allow_directory_listing: true` and `download_only: false`.
+    // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
+    // and `trusted_site: false` (sandboxed static site).
     let path = Path::new(trimmed);
     if path.exists()
         || path.is_absolute()
@@ -197,6 +211,7 @@ pub(crate) fn infer_publish_target(
             root_dir: PathBuf::from(trimmed),
             allow_directory_listing: true,
             download_only,
+            trusted_site,
         });
     }
 
@@ -241,7 +256,14 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         args.default_port,
         args.allow_dir_listing,
         args.download_only,
+        args.trusted_site,
     )?;
+
+    if args.trusted_site {
+        eprintln!(
+            "warning: --trusted-site disables the folder sandbox CSP; only use for folders whose HTML/JS you fully trust."
+        );
+    }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;

@@ -572,7 +572,7 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
 }
 
 #[test]
-fn native_share_entry_validation_serialization_and_budget_trimming() {
+fn native_share_entry_validation_serialization_and_whole_pen_omission() {
     // 1. Valid root and Sub-Pen shares round-trip cleanly and omit empty fields cleanly.
     let mut pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
     let root_share = NativeShareEntry::new(
@@ -723,7 +723,41 @@ fn native_share_entry_validation_serialization_and_budget_trimming() {
         Err(NativeHostError::InvalidSnapshot(_))
     ));
 
-    // 5. Exceeding MAX_NATIVE_SHARES_PER_PEN fails validation; trim_shares_to_fit caps cleanly.
+    // 5. Validation enforces D-56 whole-pen omission invariants (never half-truncated).
+    let mut partial_omitted =
+        NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    partial_omitted.shares = vec![
+        NativeShareEntry::new("app001", "App 001", None, "myfarm", "p.hogpen.network").unwrap(),
+    ];
+    partial_omitted.shares_omitted = true;
+    partial_omitted.share_count = 65;
+    assert!(matches!(
+        NativeHostSnapshot::v2(vec![partial_omitted]).validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    let mut zero_omitted = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    zero_omitted.shares_omitted = true;
+    zero_omitted.share_count = 0;
+    assert!(matches!(
+        NativeHostSnapshot::v2(vec![zero_omitted]).validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    let mut mismatched_count =
+        NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    mismatched_count.shares = vec![
+        NativeShareEntry::new("app001", "App 001", None, "myfarm", "p.hogpen.network").unwrap(),
+    ];
+    mismatched_count.shares_omitted = false;
+    mismatched_count.share_count = 2;
+    assert!(matches!(
+        NativeHostSnapshot::v2(vec![mismatched_count]).validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    // 6. Exceeding MAX_NATIVE_SHARES_PER_PEN fails validation; omit_shares_to_fit omits the
+    //    whole pen (zero partial truncation) while recording the exact share_count.
     let mut big_pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
     for i in 0..=MAX_NATIVE_SHARES_PER_PEN {
         big_pen.shares.push(
@@ -742,8 +776,94 @@ fn native_share_entry_validation_serialization_and_budget_trimming() {
         big_snap.validate(),
         Err(NativeHostError::InvalidSnapshot(_))
     ));
-    big_snap.trim_shares_to_fit(1024);
-    big_snap.validate().expect("trimmed snapshot is valid");
-    assert!(serde_json::to_vec(&big_snap).unwrap().len() <= 1024);
+    big_snap.omit_shares_to_fit(MAX_DAEMON_IPC_BYTES);
+    big_snap.validate().expect("omitted snapshot is valid");
     assert_eq!(big_snap.pens.len(), 1, "pen entry must never be dropped");
+    assert!(
+        big_snap.pens[0].shares.is_empty(),
+        "must never half-truncate >64 shares"
+    );
+    assert!(big_snap.pens[0].shares_omitted);
+    assert_eq!(
+        big_snap.pens[0].share_count as usize,
+        MAX_NATIVE_SHARES_PER_PEN + 1
+    );
+    let omitted_json = serde_json::to_string(&big_snap).unwrap();
+    assert!(omitted_json.contains("\"shares_omitted\":true"));
+    assert!(omitted_json.contains("\"share_count\":65"));
+    assert!(!omitted_json.contains("\"shares\":"));
+    let omitted_decoded: NativeHostSnapshot = serde_json::from_str(&omitted_json).unwrap();
+    assert_eq!(omitted_decoded, big_snap);
+
+    // 7. Oversized multi-pen snapshot (>256 KiB) omits whole pens largest-first until under
+    //    MAX_DAEMON_IPC_BYTES without ever partially truncating any pen or dropping pen ports.
+    let mut many_pens = Vec::new();
+    for p in 0..60usize {
+        let slug = format!("pen{p:03}");
+        let mut entry =
+            NativePenEntry::new(&slug, "p.hogpen.network", 50000 + p as u16, true).unwrap();
+        let count = if p < 55 { MAX_NATIVE_SHARES_PER_PEN } else { 4 };
+        for s in 0..count {
+            entry.shares.push(
+                NativeShareEntry::new(
+                    format!("app{s:03}"),
+                    format!("Service {p:03}-{s:03} Dashboard"),
+                    None,
+                    &slug,
+                    "p.hogpen.network",
+                )
+                .unwrap(),
+            );
+        }
+        entry.share_count = count as u32;
+        many_pens.push(entry);
+    }
+    let mut oversized_snap = NativeHostSnapshot::v2(many_pens);
+    let raw_size = serde_json::to_vec(&oversized_snap).unwrap().len();
+    assert!(
+        raw_size > MAX_DAEMON_IPC_BYTES,
+        "fixture must exceed 256 KiB (got {raw_size} bytes)"
+    );
+    oversized_snap.omit_shares_to_fit(MAX_DAEMON_IPC_BYTES);
+    oversized_snap
+        .validate()
+        .expect("fitted multi-pen snapshot is valid");
+    let fitted_size = serde_json::to_vec(&oversized_snap).unwrap().len();
+    assert!(
+        fitted_size <= MAX_DAEMON_IPC_BYTES,
+        "fitted snapshot must be <= 256 KiB (got {fitted_size} bytes)"
+    );
+    assert_eq!(
+        oversized_snap.pens.len(),
+        60,
+        "every pen entry must stay intact"
+    );
+    assert!(
+        oversized_snap.pens.iter().any(|p| p.shares_omitted),
+        "at least one large pen must be wholly omitted"
+    );
+    for (p, entry) in oversized_snap.pens.iter().enumerate() {
+        let expected_count = if p < 55 { MAX_NATIVE_SHARES_PER_PEN } else { 4 };
+        assert_eq!(entry.share_count as usize, expected_count);
+        if entry.shares_omitted {
+            assert!(
+                entry.shares.is_empty(),
+                "omitted pen {} must have empty shares (never partially truncated)",
+                entry.pen
+            );
+        } else {
+            assert_eq!(
+                entry.shares.len(),
+                expected_count,
+                "retained pen {} must keep ALL {} shares (never partially truncated)",
+                entry.pen,
+                expected_count
+            );
+        }
+    }
+    // The 5 small (4-share) pens must remain intact since 64-share pens are omitted first.
+    for entry in &oversized_snap.pens[55..] {
+        assert!(!entry.shares_omitted);
+        assert_eq!(entry.shares.len(), 4);
+    }
 }

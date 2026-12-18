@@ -187,6 +187,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             host_pubkey: root_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
+            has_verified_host_metadata: true,
         },
         crate::ops::ResolvedShareRoute {
             scope_key: crate::state::canonical_share_scope_key(Some("eng"), "app"),
@@ -202,6 +203,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             host_pubkey: eng_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
+            has_verified_host_metadata: true,
         },
     ];
     let _ = &dir;
@@ -1919,6 +1921,26 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         },
     );
     dir_shares.insert(
+        "nometa--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "nometa".to_owned(),
+            display_name: "Missing Host Metadata".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    dir_shares.insert(
+        "badgame--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "badgame".to_owned(),
+            display_name: "Invalid Game Metadata".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    dir_shares.insert(
         "dead--myfarm".to_owned(),
         ShareDefinition {
             share_slug: "dead".to_owned(),
@@ -2211,6 +2233,23 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         host_pk,
         vec![
             HostShareEntry {
+                slug: "zebra".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Zebra Host Label".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            // Invalid game metadata (missing required game_proto) must NOT fall back to Web!
+            HostShareEntry {
+                slug: "badgame".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Game,
+                display_name: Some("Broken Game".to_owned()),
+                game_proto: None,
+                default_port: Some(25565),
+            },
+            HostShareEntry {
                 slug: "alpha".to_owned(),
                 subpen_slug: None,
                 kind: HostShareKind::Folder,
@@ -2258,6 +2297,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     assert!(pen.up);
     assert_eq!(pen.port, 54321);
     assert!(!pen.quarantined);
+    assert!(!pen.shares_omitted);
+    assert_eq!(pen.share_count, 3);
     assert_eq!(
         pen.shares,
         vec![
@@ -2287,8 +2328,41 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     down_snap.validate().unwrap();
     assert!(!down_snap.pens[0].up);
     assert!(down_snap.pens[0].shares.is_empty());
+    assert!(!down_snap.pens[0].shares_omitted);
+    assert_eq!(down_snap.pens[0].share_count, 0);
 
-    // 3. Quarantined pen emits quarantined=true, up=false, port=0, and empty shares.
+    // 3. > MAX_NATIVE_SHARES_PER_PEN verified HTTP shares omits the whole pen (D-56, never truncates).
+    let mut overcap_rec = rec.clone();
+    let overcap_total = crate::native_host::MAX_NATIVE_SHARES_PER_PEN + 5;
+    let overcap_entries: Vec<HostShareEntry> = (0..overcap_total)
+        .map(|i| HostShareEntry {
+            slug: format!("app{i:03}"),
+            subpen_slug: None,
+            kind: HostShareKind::Web,
+            display_name: Some(format!("App {i:03}")),
+            game_proto: None,
+            default_port: None,
+        })
+        .collect();
+    overcap_rec
+        .cached_host_shares
+        .insert(host_pk, overcap_entries);
+    store.upsert_pen(overcap_rec).unwrap();
+    let overcap_snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    overcap_snap
+        .validate()
+        .expect("over-cap omitted snapshot must validate");
+    assert_eq!(overcap_snap.pens.len(), 1);
+    assert!(overcap_snap.pens[0].up);
+    assert_eq!(overcap_snap.pens[0].port, 54321);
+    assert!(
+        overcap_snap.pens[0].shares.is_empty(),
+        "over-cap pen MUST omit whole share list instead of truncating to 64"
+    );
+    assert!(overcap_snap.pens[0].shares_omitted);
+    assert_eq!(overcap_snap.pens[0].share_count as usize, overcap_total);
+
+    // 4. Quarantined pen emits quarantined=true, up=false, port=0, and empty shares.
     rec.status = PenLifecycleStatus::Quarantined {
         reason: "revoked".to_owned(),
         revoked_at_seq: Some(9),
@@ -2301,6 +2375,225 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     assert!(!quar_snap.pens[0].up);
     assert_eq!(quar_snap.pens[0].port, 0);
     assert!(quar_snap.pens[0].shares.is_empty());
+    assert!(!quar_snap.pens[0].shares_omitted);
+    assert_eq!(quar_snap.pens[0].share_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::{
+        CertGrantScope, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        sign_acme_root_grant,
+    };
+
+    use crate::state::{ClientStore, PenClientRecord};
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir_path =
+        std::env::temp_dir().join(format!("hm-native-unknown-kind-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let sk_host = Ed25519SecretKey::generate().unwrap();
+    let host_pk = sk_host.public_key();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(&sk_host, &group_id, &host_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+
+    let mut dir_shares = BTreeMap::new();
+    for (slug, title) in [
+        ("missing", "No Host Entry"),
+        ("invalidgame", "Invalid Game Entry"),
+        ("invalidweb", "Invalid Web Entry"),
+        ("validweb", "Verified Web Share"),
+    ] {
+        dir_shares.insert(
+            format!("{slug}--myfarm"),
+            ShareDefinition {
+                share_slug: slug.to_owned(),
+                display_name: title.to_owned(),
+                subpen_id: None,
+                host_pubkey: host_pk,
+                grant_id: None,
+            },
+        );
+    }
+    let dir = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        shares: dir_shares,
+        ..Default::default()
+    };
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+
+    let now_unix = crate::ops::unix_now_secs();
+    let future_exp = now_unix + 86_400;
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek,
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: host_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit,
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                now_unix - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let root_grant_id = GrantId::generate().unwrap();
+    let root_grant_sig = sign_acme_root_grant(
+        &sk_owner,
+        &group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        future_exp,
+    );
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: root_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: future_exp,
+            ns1_grant_sig: root_grant_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "p.hogpen.network".to_owned(),
+        host_pk,
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    rec.cached_host_shares.insert(
+        host_pk,
+        vec![
+            // `missing` intentionally has NO entry in cached_host_shares.
+            // `invalidgame` fails HostShareEntry::validate() (Game missing game_proto).
+            HostShareEntry {
+                slug: "invalidgame".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Game,
+                display_name: Some("Broken Game".to_owned()),
+                game_proto: None,
+                default_port: Some(25565),
+            },
+            // `invalidweb` fails HostShareEntry::validate() (Web with forbidden default_port).
+            HostShareEntry {
+                slug: "invalidweb".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Broken Web".to_owned()),
+                game_proto: None,
+                default_port: Some(8080),
+            },
+            // `validweb` has valid verified host metadata.
+            HostShareEntry {
+                slug: "validweb".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Host Verified Web".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+        ],
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let active_ports = HashMap::from([(group_id, 54321u16)]);
+    let snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    snap.validate().expect("snapshot validates cleanly");
+    assert_eq!(snap.pens.len(), 1);
+    assert_eq!(snap.pens[0].share_count, 1);
+    assert!(!snap.pens[0].shares_omitted);
+    assert_eq!(
+        snap.pens[0].shares,
+        vec![crate::native_host::NativeShareEntry {
+            name: "validweb".to_owned(),
+            display_name: "Verified Web Share".to_owned(),
+            url: "https://validweb--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        }]
+    );
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }

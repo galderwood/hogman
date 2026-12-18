@@ -135,10 +135,18 @@ pub struct NativePenEntry {
     pub quarantined: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<NativeShareEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shares_omitted: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub share_count: u32,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl NativePenEntry {
@@ -160,6 +168,8 @@ impl NativePenEntry {
             up,
             quarantined: false,
             shares: Vec::new(),
+            shares_omitted: false,
+            share_count: 0,
         })
     }
 }
@@ -206,6 +216,28 @@ impl NativeHostSnapshot {
                     MAX_NATIVE_SHARES_PER_PEN
                 )));
             }
+            if entry.shares_omitted {
+                if !entry.shares.is_empty() {
+                    return Err(NativeHostError::InvalidSnapshot(format!(
+                        "pen {:?} sets shares_omitted=true but still carries {} shares",
+                        entry.pen,
+                        entry.shares.len()
+                    )));
+                }
+                if entry.share_count == 0 {
+                    return Err(NativeHostError::InvalidSnapshot(format!(
+                        "pen {:?} sets shares_omitted=true with share_count=0",
+                        entry.pen
+                    )));
+                }
+            } else if entry.share_count > 0 && entry.share_count as usize != entry.shares.len() {
+                return Err(NativeHostError::InvalidSnapshot(format!(
+                    "pen {:?} reports share_count={} but carries {} shares",
+                    entry.pen,
+                    entry.share_count,
+                    entry.shares.len()
+                )));
+            }
             let mut seen_urls = HashSet::with_capacity(entry.shares.len());
             for share in &entry.shares {
                 share.validate_for_pen(&entry.pen, &entry.apex)?;
@@ -220,29 +252,44 @@ impl NativeHostSnapshot {
         Ok(())
     }
 
-    /// Trims per-pen `shares` lists (starting from pens with the most shares) so that
-    /// the serialized JSON snapshot fits cleanly within `max_bytes` without ever dropping
-    /// pen port-discovery entries.
-    pub fn trim_shares_to_fit(&mut self, max_bytes: usize) {
+    /// Omits whole-pen `shares` lists (never partially truncating any pen's shares) so
+    /// every pen obeys [`MAX_NATIVE_SHARES_PER_PEN`] and the serialized JSON snapshot fits
+    /// cleanly within `max_bytes` while keeping every pen port-discovery entry intact.
+    pub fn omit_shares_to_fit(&mut self, max_bytes: usize) {
         let cap = max_bytes.min(MAX_OUTGOING_NATIVE_FRAME_BYTES);
         for entry in &mut self.pens {
             if entry.shares.len() > MAX_NATIVE_SHARES_PER_PEN {
-                entry.shares.truncate(MAX_NATIVE_SHARES_PER_PEN);
+                let total = entry
+                    .share_count
+                    .max(u32::try_from(entry.shares.len()).unwrap_or(u32::MAX));
+                entry.shares.clear();
+                entry.shares_omitted = true;
+                entry.share_count = total;
+            } else if entry.shares_omitted {
+                let total = entry
+                    .share_count
+                    .max(u32::try_from(entry.shares.len()).unwrap_or(u32::MAX));
+                entry.shares.clear();
+                entry.share_count = total;
+            } else {
+                entry.share_count = u32::try_from(entry.shares.len()).unwrap_or(u32::MAX);
             }
         }
         while serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() > cap) {
-            let Some(max_len) = self.pens.iter().map(|p| p.shares.len()).max() else {
+            let Some((idx, _)) = self
+                .pens
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.shares.is_empty())
+                .max_by_key(|(_, p)| p.shares.len())
+            else {
                 break;
             };
-            if max_len == 0 {
-                break;
-            }
-            let target_len = max_len / 2;
-            for entry in &mut self.pens {
-                if entry.shares.len() > target_len {
-                    entry.shares.truncate(target_len);
-                }
-            }
+            let entry = &mut self.pens[idx];
+            let original_len = u32::try_from(entry.shares.len()).unwrap_or(u32::MAX);
+            entry.shares.clear();
+            entry.shares_omitted = true;
+            entry.share_count = entry.share_count.max(original_len);
         }
     }
 }

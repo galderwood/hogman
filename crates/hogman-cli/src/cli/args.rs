@@ -524,8 +524,12 @@ pub struct ShareArgs {
     pub display_name: Option<String>,
 
     /// Force `Content-Disposition: attachment` downloads for folder shares (disables inline browsing/static-site rendering).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "trusted_site")]
     pub download_only: bool,
+
+    /// Disable the folder opaque-origin sandbox CSP (only use for folders whose HTML/JS you fully trust).
+    #[arg(long, conflicts_with = "download_only")]
+    pub trusted_site: bool,
 
     /// Allow sandboxed directory listing for folder shares without an index file (enabled by default).
     #[arg(long, hide = true)]

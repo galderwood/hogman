@@ -809,3 +809,154 @@ test("popup caps inline shares at 6 and renders View all N shares link to home.h
   assert.equal(moreLinks[0].rel, "noopener noreferrer");
   assert.equal(moreLinks[0].textContent, "View all 8 shares \u2192");
 });
+
+test("popup hides EVERY clickable link for every blocking state in linksAllowed(st)", async () => {
+  const shares = Array.from({ length: 8 }, (_, idx) => ({
+    name: `app${idx + 1}`,
+    display_name: `App ${idx + 1}`,
+    url: `https://app${idx + 1}--myfarm.p.hogpen.network/`,
+  }));
+  const activeEntry = {
+    pen: "myfarm",
+    apex: "p.hogpen.network",
+    zone: "myfarm.p.hogpen.network",
+    port: 54321,
+    up: true,
+    allowedByProfile: true,
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+    routeStatus: "active",
+    shares,
+  };
+  const baseState = {
+    browser: "chrome",
+    paused: false,
+    nativeError: "",
+    proxyError: "",
+    conflict: "",
+    conflictDetail: "",
+    incognitoAllowed: true,
+    missingHostPermission: false,
+    entries: [activeEntry],
+  };
+
+  let current = baseState;
+  const { doc, byId } = makeFakePopupDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return { state: current };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+  const ctrl = createPopupController(doc, api);
+
+  // Baseline healthy state shows All Shares, pen-zone-link, 6 inline share-links, and View all 8 shares.
+  await ctrl.load();
+  assert.equal(byId["all-shares-link"].hidden, false);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link").length, 1);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-link").length, 6);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-more-link").length, 1);
+
+  const blockingCases = [
+    ["paused", { ...baseState, paused: true }],
+    ["nativeError", { ...baseState, nativeError: "native host disconnected" }],
+    ["proxyError", { ...baseState, proxyError: "proxy write failed" }],
+    ["conflict:other_extension", { ...baseState, conflict: "other_extension", conflictDetail: "Other VPN controls proxy." }],
+    ["conflict:policy", { ...baseState, conflict: "policy", conflictDetail: "Locked by policy." }],
+    ["conflict:os_proxy", { ...baseState, conflict: "os_proxy", conflictDetail: "Corporate PAC" }],
+    ["missingHostPermission (Firefox)", { ...baseState, browser: "firefox", missingHostPermission: true }],
+  ];
+
+  for (const [label, blockedState] of blockingCases) {
+    current = blockedState;
+    await ctrl.load();
+    assert.equal(
+      byId["all-shares-link"].hidden,
+      true,
+      `#all-shares-link must be hidden for ${label}`,
+    );
+    assert.equal(
+      collectMatching(byId["pen-list"], (e) => e.tag === "a").length,
+      0,
+      `popup must render ZERO <a> links (pen, share, or view-all) for ${label}`,
+    );
+  }
+});
+
+test("popup displays explicit non-clickable notice when shares are omitted or exceed 64 (D-56)", async () => {
+  const overCapShares = Array.from({ length: 65 }, (_, i) => ({
+    name: `app${String(i).padStart(3, "0")}`,
+    display_name: `App ${i}`,
+    url: `https://app${String(i).padStart(3, "0")}--overpen.p.hogpen.network/`,
+  }));
+  const { doc, byId } = makeFakePopupDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "bigpen",
+                apex: "p.hogpen.network",
+                zone: "bigpen.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [],
+                sharesOmitted: true,
+                shareCount: 72,
+              },
+              {
+                pen: "overpen",
+                apex: "p.hogpen.network",
+                zone: "overpen.p.hogpen.network",
+                port: 54322,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: overCapShares,
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-link").length, 0);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-more-link").length, 0);
+  const notices = collectMatching(byId["pen-list"], (e) => e.className === "share-omitted-notice");
+  assert.deepEqual(
+    notices.map((n) => n.textContent),
+    [
+      "Too many shares to list (72); run hogman share list.",
+      "Too many shares to list (65); run hogman share list.",
+    ],
+  );
+  for (const n of notices) {
+    assert.equal(collectMatching(n, (e) => e.tag === "a").length, 0, "omitted notice must be non-clickable");
+  }
+});

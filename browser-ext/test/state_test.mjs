@@ -10,8 +10,11 @@ import {
   createSerializedRunner,
   describePenDetail,
   formatErrorMessage,
+  formatSharesOmittedNotice,
+  getRenderablePenShareState,
   getRenderablePenShares,
   isPenActiveForLinks,
+  linksAllowed,
   sanitizeNativeShares,
 } from "../src/shared/state.js";
 
@@ -183,8 +186,8 @@ test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(formatErrorMessage("", "fallback"), "fallback");
 });
 
-test("sanitizeNativeShares strictly accepts matching V2 https URLs and rejects malicious/mismatched entries", () => {
-  const shares = sanitizeNativeShares(
+test("sanitizeNativeShares strictly accepts matching V2 https URLs, rejects malicious entries, and never truncates >64", () => {
+  const result = sanitizeNativeShares(
     [
       {
         name: "photos",
@@ -231,37 +234,53 @@ test("sanitizeNativeShares strictly accepts matching V2 https URLs and rejects m
     "p.hogpen.network",
   );
 
-  assert.deepEqual(shares, [
-    {
-      name: "photos",
-      display_name: "Family Photos",
-      url: "https://photos--myfarm.p.hogpen.network/",
-    },
-    {
-      name: "docs",
-      display_name: "Eng Docs",
-      url: "https://docs--eng--myfarm.p.hogpen.network/",
-      subpen: "eng",
-    },
-    {
-      name: "wiki",
-      display_name: "wiki",
-      url: "https://wiki--myfarm.p.hogpen.network/",
-    },
-  ]);
+  assert.deepEqual(result, {
+    omitted: false,
+    shareCount: 3,
+    shares: [
+      {
+        name: "photos",
+        display_name: "Family Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      {
+        name: "docs",
+        display_name: "Eng Docs",
+        url: "https://docs--eng--myfarm.p.hogpen.network/",
+        subpen: "eng",
+      },
+      {
+        name: "wiki",
+        display_name: "wiki",
+        url: "https://wiki--myfarm.p.hogpen.network/",
+      },
+    ],
+  });
 
-  // Wrong apex on the pen itself yields empty array.
+  // Wrong apex on the pen itself yields empty non-omitted result.
   assert.deepEqual(
     sanitizeNativeShares(
       [{ name: "app", display_name: "App", url: "https://app--myfarm.evil.com/" }],
       "myfarm",
       "evil.com",
     ),
-    [],
+    { shares: [], omitted: false, shareCount: 0 },
   );
+
+  // Over-cap (>64) list is wholly omitted instead of truncated to 64.
+  const overCap = Array.from({ length: 65 }, (_, i) => ({
+    name: `app${String(i).padStart(3, "0")}`,
+    display_name: `App ${i}`,
+    url: `https://app${String(i).padStart(3, "0")}--myfarm.p.hogpen.network/`,
+  }));
+  assert.deepEqual(sanitizeNativeShares(overCap, "myfarm", "p.hogpen.network"), {
+    shares: [],
+    omitted: true,
+    shareCount: 65,
+  });
 });
 
-test("getRenderablePenShares fails closed for disabled, down, paused, squatted, deleted, and quarantined pens", () => {
+test("linksAllowed and link helpers fail closed for every inactive routing state and disabled/quarantined pens", () => {
   const validShares = [
     {
       name: "photos",
@@ -282,38 +301,93 @@ test("getRenderablePenShares fails closed for disabled, down, paused, squatted, 
     quarantined: false,
     shares: validShares,
   };
+  const okChrome = createInitialState("chrome");
+  const okFirefox = createInitialState("firefox");
 
-  assert.deepEqual(getRenderablePenShares(activeEntry), validShares);
-  assert.deepEqual(getRenderablePenShares(activeEntry, { paused: true }), []);
+  assert.equal(linksAllowed(null), false);
+  assert.equal(linksAllowed(undefined), false);
+  assert.equal(linksAllowed(okChrome), true);
+  assert.equal(linksAllowed(okFirefox), true);
+
+  // Missing state argument fails closed.
+  assert.equal(isPenActiveForLinks(activeEntry), false);
+  assert.deepEqual(getRenderablePenShares(activeEntry), []);
+
+  assert.equal(isPenActiveForLinks(activeEntry, okChrome), true);
+  assert.deepEqual(getRenderablePenShares(activeEntry, okChrome), validShares);
+
+  // Every single blocking state individually MUST return false from linksAllowed and block all links.
+  const blockingStates = [
+    ["paused", { ...okChrome, paused: true }],
+    ["nativeError", { ...okChrome, nativeError: "native host disconnected" }],
+    ["proxyError", { ...okChrome, proxyError: "proxy write rejected" }],
+    ["conflict:other_extension", { ...okChrome, conflict: "other_extension", conflictDetail: "Other VPN" }],
+    ["conflict:policy", { ...okChrome, conflict: "policy", conflictDetail: "Org policy" }],
+    ["conflict:os_proxy", { ...okChrome, conflict: "os_proxy", conflictDetail: "Corporate PAC" }],
+    ["missingHostPermission", { ...okFirefox, missingHostPermission: true }],
+  ];
+  for (const [label, st] of blockingStates) {
+    assert.equal(linksAllowed(st), false, `linksAllowed must be false for ${label}`);
+    assert.equal(isPenActiveForLinks(activeEntry, st), false, `isPenActiveForLinks must be false for ${label}`);
+    assert.deepEqual(getRenderablePenShares(activeEntry, st), [], `getRenderablePenShares must be [] for ${label}`);
+    assert.deepEqual(
+      getRenderablePenShareState(activeEntry, st),
+      { shares: [], sharesOmitted: false, shareCount: 0 },
+      `getRenderablePenShareState must fail closed for ${label}`,
+    );
+  }
+
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, allowedByProfile: false, routeStatus: "disabled" }),
+    getRenderablePenShares({ ...activeEntry, allowedByProfile: false, routeStatus: "disabled" }, okChrome),
     [],
   );
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, up: false, port: 0, routeStatus: "down" }),
+    getRenderablePenShares({ ...activeEntry, up: false, port: 0, routeStatus: "down" }, okChrome),
     [],
   );
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, up: false, routeStatus: "offline" }),
+    getRenderablePenShares({ ...activeEntry, up: false, routeStatus: "offline" }, okChrome),
     [],
   );
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, quarantined: true, routeStatus: "quarantined" }),
+    getRenderablePenShares({ ...activeEntry, quarantined: true, routeStatus: "quarantined" }, okChrome),
     [],
   );
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, deleted: true, routeStatus: "deleted" }),
+    getRenderablePenShares({ ...activeEntry, deleted: true, routeStatus: "deleted" }, okChrome),
     [],
   );
   assert.deepEqual(
-    getRenderablePenShares({ ...activeEntry, squatted: true, routeStatus: "squatted" }),
+    getRenderablePenShares({ ...activeEntry, squatted: true, routeStatus: "squatted" }, okChrome),
     [],
   );
 
-  assert.equal(isPenActiveForLinks(activeEntry), true);
-  assert.equal(isPenActiveForLinks(activeEntry, { paused: true }), false);
-  assert.equal(isPenActiveForLinks({ ...activeEntry, allowedByProfile: false }), false);
-  assert.equal(isPenActiveForLinks({ ...activeEntry, apex: "evil.example" }), false);
+  assert.equal(isPenActiveForLinks({ ...activeEntry, allowedByProfile: false }, okChrome), false);
+  assert.equal(isPenActiveForLinks({ ...activeEntry, apex: "evil.example" }, okChrome), false);
+
+  // D-56 omitted share state & notice formatting.
+  assert.deepEqual(
+    getRenderablePenShareState(
+      { ...activeEntry, shares: [], sharesOmitted: true, shareCount: 72 },
+      okChrome,
+    ),
+    { shares: [], sharesOmitted: true, shareCount: 72 },
+  );
+  assert.deepEqual(
+    getRenderablePenShareState(
+      { ...activeEntry, shares: [], shares_omitted: true, share_count: 88 },
+      okChrome,
+    ),
+    { shares: [], sharesOmitted: true, shareCount: 88 },
+  );
+  assert.equal(
+    formatSharesOmittedNotice(72),
+    "Too many shares to list (72); run hogman share list.",
+  );
+  assert.equal(
+    formatSharesOmittedNotice(0),
+    "Too many shares to list; run hogman share list.",
+  );
 
   assert.equal(buildPenHomeHref("myfarm"), "home.html#pen=myfarm");
   assert.equal(buildPenHomeHref("42farm"), "home.html#pen=42farm");

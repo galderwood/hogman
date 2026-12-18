@@ -16,6 +16,7 @@ import {
   isValidV2Zone,
   matchV2FlattenedHost,
   resolveFirefoxProxy,
+  sanitizeNativeShares,
   sanitizeNativeSnapshot,
   shouldWarnMultiPenPrePsl,
   willExceedSinglePenPrePsl,
@@ -460,6 +461,96 @@ test("sanitizeNativeSnapshot retains validated shares for up pens and clears sha
     { name: "app", display_name: "Main App", url: "https://app--farm2.p.hogpen.network/" },
     { name: "docs", display_name: "Docs", url: "https://docs--eng--farm2.p.hogpen.network/", subpen: "eng" },
   ]);
+  assert.equal(byPen.farm2.sharesOmitted, false);
+  assert.equal(byPen.farm2.shareCount, 2);
   assert.deepEqual(byPen.quar.shares, []);
+  assert.equal(byPen.quar.sharesOmitted, false);
+  assert.equal(byPen.quar.shareCount, 0);
   assert.deepEqual(byPen.down.shares, []);
+  assert.equal(byPen.down.sharesOmitted, false);
+  assert.equal(byPen.down.shareCount, 0);
+});
+
+test("D-56 never truncate: sanitizeNativeShares and sanitizeNativeSnapshot omit over-cap lists whole-pen with exact shareCount", () => {
+  const overCapShares = Array.from({ length: 65 }, (_, i) => {
+    const slug = `app${String(i).padStart(3, "0")}`;
+    return {
+      name: slug,
+      display_name: `App ${i}`,
+      url: `https://${slug}--farm2.p.hogpen.network/`,
+    };
+  });
+
+  // Direct call MUST reject >64 whole-pen instead of keeping first 64.
+  assert.deepEqual(sanitizeNativeShares(overCapShares, "farm2", "p.hogpen.network"), {
+    shares: [],
+    omitted: true,
+    shareCount: 65,
+  });
+
+  // Exactly 64 valid shares is NOT omitted.
+  const exactCap = sanitizeNativeShares(overCapShares.slice(0, 64), "farm2", "p.hogpen.network");
+  assert.equal(exactCap.omitted, false);
+  assert.equal(exactCap.shareCount, 64);
+  assert.equal(exactCap.shares.length, 64);
+
+  const snap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    pens: [
+      {
+        pen: "farm2",
+        apex: "p.hogpen.network",
+        port: 54321,
+        up: true,
+        shares: overCapShares,
+      },
+      {
+        pen: "bigpen",
+        apex: "p.hogpen.network",
+        port: 54322,
+        up: true,
+        shares_omitted: true,
+        share_count: 120,
+      },
+      {
+        pen: "hybrid",
+        apex: "p.hogpen.network",
+        port: 54323,
+        up: true,
+        shares_omitted: true,
+        share_count: 80,
+        shares: [
+          { name: "app", display_name: "Half", url: "https://app--hybrid.p.hogpen.network/" },
+        ],
+      },
+      {
+        pen: "downpen",
+        apex: "p.hogpen.network",
+        port: 0,
+        up: false,
+        shares_omitted: true,
+        share_count: 99,
+      },
+    ],
+  });
+
+  const byPen = Object.fromEntries(snap.pens.map((p) => [p.pen, p]));
+  assert.deepEqual(byPen.farm2.shares, []);
+  assert.equal(byPen.farm2.sharesOmitted, true);
+  assert.equal(byPen.farm2.shareCount, 65);
+
+  assert.deepEqual(byPen.bigpen.shares, []);
+  assert.equal(byPen.bigpen.sharesOmitted, true);
+  assert.equal(byPen.bigpen.shareCount, 120);
+
+  // Even if a buggy payload mixes shares_omitted=true with partial shares, never expose partial list.
+  assert.deepEqual(byPen.hybrid.shares, []);
+  assert.equal(byPen.hybrid.sharesOmitted, true);
+  assert.equal(byPen.hybrid.shareCount, 80);
+
+  // Down pens never report omitted shares.
+  assert.deepEqual(byPen.downpen.shares, []);
+  assert.equal(byPen.downpen.sharesOmitted, false);
+  assert.equal(byPen.downpen.shareCount, 0);
 });

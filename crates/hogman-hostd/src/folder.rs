@@ -11,11 +11,17 @@
 //!   `cap_std::fs::OpenOptionsExt::custom_flags` and asserts
 //!   `metadata.file_type().is_file()` before reading, defeating planted FIFO
 //!   deadlocks and TOCTOU symlink swaps cleanly.
-//! - Default static-site mode (`download_only = false`): serves confined `index.html`
-//!   files directly for directory requests (`/` or `/subdir/`), falls back to directory
-//!   listing when `allow_directory_listing` is enabled, serves web/media assets inline
-//!   with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-//!   `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
+//! - Default static-site mode (`download_only = false`, `trusted_site = false`): serves
+//!   confined `index.html` files directly for directory requests (`/` or `/subdir/`), falls
+//!   back to directory listing when `allow_directory_listing` is enabled, serves web/media
+//!   assets inline with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+//!   `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, zero `Set-Cookie`, and
+//!   enforces `STATIC_SITE_SANDBOX_CSP` (`sandbox allow-scripts allow-forms allow-popups allow-downloads`,
+//!   strictly without `allow-same-origin`) on active web responses and directory listings so
+//!   folder HTML/JS executes in an opaque origin with zero cookies or same-site access.
+//! - Opt-in trusted-site mode (`download_only = false`, `trusted_site = true`): serves inline
+//!   without the sandbox CSP while keeping `nosniff`, `DENY`, `Origin-Agent-Cluster: ?1`,
+//!   `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
 //! - Opt-in strict drop mode (`download_only = true`): never auto-serves `index.html`,
 //!   enforces `Content-Disposition: attachment` for active web types
 //!   (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`, `.js`, `.mjs`), and enforces
@@ -52,6 +58,15 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const FOLDER_SANDBOX_CSP: &str =
     "sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'";
 
+/// Opaque-origin sandbox Content-Security-Policy applied to active web responses and directory
+/// listings in default static-site mode (`download_only = false`, `trusted_site = false`).
+///
+/// Deliberately omits `allow-same-origin` so folder HTML/SVG/JS cannot read cookies or make
+/// credentialed same-site requests to other shares while CSS, images, `<video>`, and scripts
+/// still work natively.
+pub const STATIC_SITE_SANDBOX_CSP: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-downloads";
+
 /// Boxed HTTP response body type shared between static folder and reverse proxy handlers.
 pub type HostdBody = BoxBody<Bytes, HostdError>;
 
@@ -72,6 +87,7 @@ pub struct ConfinedFolderServer {
     root: Arc<Dir>,
     allow_directory_listing: bool,
     download_only: bool,
+    trusted_site: bool,
 }
 
 impl fmt::Debug for ConfinedFolderServer {
@@ -79,47 +95,58 @@ impl fmt::Debug for ConfinedFolderServer {
         f.debug_struct("ConfinedFolderServer")
             .field("allow_directory_listing", &self.allow_directory_listing)
             .field("download_only", &self.download_only)
+            .field("trusted_site", &self.trusted_site)
             .finish_non_exhaustive()
     }
 }
 
 impl ConfinedFolderServer {
     /// Validates `root_dir` against sensitive/dot-prefixed root bans and symlink traversal
-    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and static-site mode
-    /// (`download_only = false`), returning a confined `cap-std` folder handler.
+    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and sandboxed static-site
+    /// mode (`download_only = false`, `trusted_site = false`), returning a confined `cap-std`
+    /// folder handler.
     pub fn open(root_dir: &Path, allow_directory_listing: bool) -> Result<Self> {
         Self::open_with_options(
             root_dir,
             allow_directory_listing,
+            false,
             false,
             &crate::config::TargetValidationPolicy::default(),
         )
     }
 
     /// Validates `root_dir` against `policy` (including `forbidden_folder_roots`, dot-prefixed
-    /// components, `$HOME`, system sensitive dirs, and symlink traversal) in default static-site
-    /// mode (`download_only = false`), returning a confined `cap-std` folder handler.
+    /// components, `$HOME`, system sensitive dirs, and symlink traversal) in default sandboxed
+    /// static-site mode (`download_only = false`, `trusted_site = false`), returning a confined
+    /// `cap-std` folder handler.
     pub fn open_with_policy(
         root_dir: &Path,
         allow_directory_listing: bool,
         policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Self> {
-        Self::open_with_options(root_dir, allow_directory_listing, false, policy)
+        Self::open_with_options(root_dir, allow_directory_listing, false, false, policy)
     }
 
     /// Validates `root_dir` against `policy` and returns a confined `cap-std` folder handler
-    /// with explicit directory-listing and strict `download_only` options.
+    /// with explicit directory-listing, `download_only`, and `trusted_site` options.
     pub fn open_with_options(
         root_dir: &Path,
         allow_directory_listing: bool,
         download_only: bool,
+        trusted_site: bool,
         policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Self> {
+        if download_only && trusted_site {
+            return Err(HostdError::Config(
+                "ConfinedFolderServer cannot enable both download_only and trusted_site".to_owned(),
+            ));
+        }
         let dir = crate::config::open_validated_folder_dir(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
             allow_directory_listing,
             download_only,
+            trusted_site,
         })
     }
 
@@ -147,11 +174,17 @@ impl ConfinedFolderServer {
         share_permit: Option<OwnedSemaphorePermit>,
     ) -> Response<HostdBody> {
         let download_only = self.download_only;
+        let trusted_site = self.trusted_site;
+        let error_csp = if download_only {
+            Some(FOLDER_SANDBOX_CSP)
+        } else {
+            None
+        };
         if *method != Method::GET && *method != Method::HEAD {
             let mut resp = plain_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed\n",
-                download_only,
+                error_csp,
             );
             resp.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -162,10 +195,10 @@ impl ConfinedFolderServer {
         let parsed = match decode_and_validate_request_path(raw_uri_path) {
             Ok(p) => p,
             Err(PathRejectReason::BadRequest) => {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", download_only);
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", error_csp);
             }
             Err(PathRejectReason::Forbidden) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n", download_only);
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", error_csp);
             }
         };
 
@@ -193,27 +226,27 @@ impl ConfinedFolderServer {
         let target = match open_outcome {
             Ok(Ok(t)) => t,
             Ok(Err(FolderError::BadRequest)) => {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", download_only);
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", error_csp);
             }
             Ok(Err(FolderError::NotFound)) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n", download_only);
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", error_csp);
             }
             Ok(Err(FolderError::Forbidden)) => {
-                return plain_response(StatusCode::FORBIDDEN, "forbidden\n", download_only);
+                return plain_response(StatusCode::FORBIDDEN, "forbidden\n", error_csp);
             }
             Ok(Err(FolderError::Io(err))) => {
                 tracing::warn!(%err, "static folder filesystem error");
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
-                    download_only,
+                    error_csp,
                 );
             }
             Err(_) => {
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
-                    download_only,
+                    error_csp,
                 );
             }
         };
@@ -225,11 +258,18 @@ impl ConfinedFolderServer {
             } => {
                 let html = render_directory_listing(&display_path, &entries);
                 let len = html.len();
+                let dir_csp = if download_only {
+                    Some(FOLDER_SANDBOX_CSP)
+                } else if !trusted_site {
+                    Some(STATIC_SITE_SANDBOX_CSP)
+                } else {
+                    None
+                };
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
                     .header(header::CONTENT_LENGTH, len.to_string());
-                builder = apply_folder_security_headers(builder, download_only);
+                builder = apply_folder_security_headers(builder, dir_csp);
                 let body = if is_head {
                     empty_body()
                 } else {
@@ -243,8 +283,16 @@ impl ConfinedFolderServer {
                 file_len,
             } => {
                 let content_type = detect_mime_type(&file_name);
-                let attachment_needed = download_only
-                    && (is_active_web_extension(&file_name) || is_active_web_mime(content_type));
+                let is_active_web =
+                    is_active_web_extension(&file_name) || is_active_web_mime(content_type);
+                let attachment_needed = download_only && is_active_web;
+                let file_csp = if download_only {
+                    Some(FOLDER_SANDBOX_CSP)
+                } else if !trusted_site && is_active_web {
+                    Some(STATIC_SITE_SANDBOX_CSP)
+                } else {
+                    None
+                };
 
                 let byte_range = match range_header.as_deref() {
                     None => ResolvedRange::Full { len: file_len },
@@ -259,7 +307,7 @@ impl ConfinedFolderServer {
                                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                                 .header(header::CONTENT_RANGE, format!("bytes */{file_len}"))
                                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
-                            builder = apply_folder_security_headers(builder, download_only);
+                            builder = apply_folder_security_headers(builder, error_csp);
                             return builder
                                 .body(full_body("range not satisfiable\n"))
                                 .expect("416 response build");
@@ -292,7 +340,7 @@ impl ConfinedFolderServer {
                         format!("attachment; filename=\"{safe_name}\""),
                     );
                 }
-                builder = apply_folder_security_headers(builder, download_only);
+                builder = apply_folder_security_headers(builder, file_csp);
 
                 let body = if is_head || length == 0 {
                     empty_body()
@@ -878,31 +926,30 @@ where
 
 fn apply_folder_security_headers(
     builder: http::response::Builder,
-    download_only: bool,
+    csp: Option<&'static str>,
 ) -> http::response::Builder {
     let builder = builder
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header("origin-agent-cluster", "?1")
         .header(header::REFERRER_POLICY, "same-origin");
-    if download_only {
-        builder.header(header::CONTENT_SECURITY_POLICY, FOLDER_SANDBOX_CSP)
-    } else {
-        builder
+    match csp {
+        Some(policy) => builder.header(header::CONTENT_SECURITY_POLICY, policy),
+        None => builder,
     }
 }
 
 fn plain_response(
     status: StatusCode,
     msg: &'static str,
-    download_only: bool,
+    csp: Option<&'static str>,
 ) -> Response<HostdBody> {
     let builder = apply_folder_security_headers(
         Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .header(header::CONTENT_LENGTH, msg.len().to_string()),
-        download_only,
+        csp,
     );
     builder
         .body(full_body(msg))
@@ -1157,7 +1204,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let empty = HeaderMap::new();
 
-        // 1. `/` and `/subdir/` and `/subdir` auto-serve `index.html` inline (no attachment, no restrictive CSP).
+        // 1. `/` and `/subdir/` and `/subdir` auto-serve `index.html` inline WITH opaque sandbox CSP (no allow-same-origin).
+        assert!(
+            !STATIC_SITE_SANDBOX_CSP.contains("allow-same-origin"),
+            "STATIC_SITE_SANDBOX_CSP must never include allow-same-origin"
+        );
         for (req_path, expected_body) in [
             ("/", root_index.as_slice()),
             ("/subdir/", sub_index.as_slice()),
@@ -1175,11 +1226,12 @@ mod tests {
                 resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
                 "static-site mode must serve {req_path} inline"
             );
-            assert!(
+            assert_eq!(
                 resp.headers()
                     .get(header::CONTENT_SECURITY_POLICY)
-                    .is_none(),
-                "static-site mode must not apply default-src 'none' CSP on {req_path}"
+                    .expect("default static-site HTML must carry STATIC_SITE_SANDBOX_CSP"),
+                STATIC_SITE_SANDBOX_CSP,
+                "static-site mode must apply opaque sandbox CSP on {req_path}"
             );
             assert_eq!(
                 resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
@@ -1196,12 +1248,12 @@ mod tests {
             assert_eq!(&body[..], expected_body);
         }
 
-        // 2. CSS, JS, SVG, MP4 serve inline with safe baseline headers.
-        for (asset_path, expected_mime) in [
-            ("/style.css", "text/css; charset=utf-8"),
-            ("/app.js", "text/javascript; charset=utf-8"),
-            ("/logo.svg", "image/svg+xml"),
-            ("/clip.mp4", "video/mp4"),
+        // 2. CSS, JS, SVG, MP4 serve inline; active web types (JS, SVG) carry STATIC_SITE_SANDBOX_CSP.
+        for (asset_path, expected_mime, expect_sandbox_csp) in [
+            ("/style.css", "text/css; charset=utf-8", false),
+            ("/app.js", "text/javascript; charset=utf-8", true),
+            ("/logo.svg", "image/svg+xml", true),
+            ("/clip.mp4", "video/mp4", false),
         ] {
             let resp = server
                 .serve_request(&Method::GET, asset_path, &empty, cancel.clone())
@@ -1212,11 +1264,22 @@ mod tests {
                 expected_mime
             );
             assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
-            assert!(
-                resp.headers()
+            if expect_sandbox_csp {
+                let csp = resp
+                    .headers()
                     .get(header::CONTENT_SECURITY_POLICY)
-                    .is_none()
-            );
+                    .expect("active web asset must include STATIC_SITE_SANDBOX_CSP")
+                    .to_str()
+                    .unwrap();
+                assert_eq!(csp, STATIC_SITE_SANDBOX_CSP);
+                assert!(!csp.contains("allow-same-origin"));
+            } else {
+                assert!(
+                    resp.headers()
+                        .get(header::CONTENT_SECURITY_POLICY)
+                        .is_none()
+                );
+            }
             assert_eq!(
                 resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
                 "nosniff"
@@ -1251,16 +1314,57 @@ mod tests {
             .await;
         assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        // 4. Subdirectory without `index.html` renders `Index of /gallery` by default.
+        // 4. Subdirectory without `index.html` renders `Index of /gallery` by default with STATIC_SITE_SANDBOX_CSP.
         let gal = server
             .serve_request(&Method::GET, "/gallery/", &empty, cancel.clone())
             .await;
         assert_eq!(gal.status(), StatusCode::OK);
+        assert_eq!(
+            gal.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            STATIC_SITE_SANDBOX_CSP
+        );
         let gal_html =
             String::from_utf8(gal.into_body().collect().await.unwrap().to_bytes().to_vec())
                 .unwrap();
         assert!(gal_html.contains("Index of /gallery"), "got: {gal_html}");
         assert!(gal_html.contains("photo.png"), "got: {gal_html}");
+
+        // 4b. `trusted_site = true` drops the sandbox CSP while keeping baseline hardening headers,
+        // and conflicts with `download_only = true`.
+        let policy = crate::config::TargetValidationPolicy::default();
+        assert!(
+            ConfinedFolderServer::open_with_options(&root, true, true, true, &policy).is_err(),
+            "download_only && trusted_site must fail closed"
+        );
+        let trusted_srv =
+            ConfinedFolderServer::open_with_options(&root, true, false, true, &policy).unwrap();
+        for trusted_path in ["/", "/index.html", "/logo.svg", "/app.js", "/gallery/"] {
+            let resp = trusted_srv
+                .serve_request(&Method::GET, trusted_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "trusted {trusted_path}");
+            assert!(
+                resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
+                "trusted_site must serve {trusted_path} inline"
+            );
+            assert!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_none(),
+                "trusted_site must drop sandbox CSP on {trusted_path}"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+            assert_eq!(
+                resp.headers().get(header::REFERRER_POLICY).unwrap(),
+                "same-origin"
+            );
+            assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        }
 
         // 5. Trailing slash on a regular file MUST be rejected with 400 Bad Request.
         let bad_trailing = server
@@ -1335,7 +1439,8 @@ mod tests {
 
         let policy = crate::config::TargetValidationPolicy::default();
         let drop_srv =
-            ConfinedFolderServer::open_with_options(&drop_root, true, true, &policy).unwrap();
+            ConfinedFolderServer::open_with_options(&drop_root, true, true, false, &policy)
+                .unwrap();
 
         // Requesting `/` renders directory listing (NOT `index.html`!), with FOLDER_SANDBOX_CSP.
         let root_resp = drop_srv
@@ -1366,7 +1471,8 @@ mod tests {
 
         // Requesting `/` with download_only=true and allow_directory_listing=false returns 404.
         let drop_no_list =
-            ConfinedFolderServer::open_with_options(&drop_root, false, true, &policy).unwrap();
+            ConfinedFolderServer::open_with_options(&drop_root, false, true, false, &policy)
+                .unwrap();
         let r404 = drop_no_list
             .serve_request(&Method::GET, "/", &empty, cancel.clone())
             .await;

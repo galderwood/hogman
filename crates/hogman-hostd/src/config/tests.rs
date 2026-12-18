@@ -374,6 +374,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
             root_dir: PathBuf::from("/var/www"),
             allow_directory_listing: false,
             download_only: false,
+            trusted_site: false,
         },
         UpstreamTarget::Game {
             protocol: GameProtocol::TcpUdp,
@@ -1639,30 +1640,71 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
 }
 
 #[test]
-fn static_folder_serde_defaults_enable_listing_and_disable_download_only() {
-    let target: UpstreamTarget =
-        serde_json::from_str(r#"{"kind": "static_folder", "root_dir": "/tmp/site"}"#)
+fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_trusted_site() {
+    // Pre-v0.2.1 JSON omitting `download_only` MUST default to `download_only: true` and
+    // `trusted_site: false` so upgraded shares keep their original sandboxed-download posture.
+    let legacy_target: UpstreamTarget =
+        serde_json::from_str(r#"{"kind": "static_folder", "root_dir": "/tmp/legacy"}"#)
             .expect("StaticFolder JSON with omitted booleans must deserialize");
     assert_eq!(
-        target,
+        legacy_target,
+        UpstreamTarget::StaticFolder {
+            root_dir: PathBuf::from("/tmp/legacy"),
+            allow_directory_listing: true,
+            download_only: true,
+            trusted_site: false,
+        }
+    );
+
+    // Explicit `download_only: false` round-trips and explicitly serializes `"download_only":false`.
+    let site_target: UpstreamTarget = serde_json::from_str(
+        r#"{"kind": "static_folder", "root_dir": "/tmp/site", "download_only": false}"#,
+    )
+    .expect("StaticFolder JSON with explicit download_only=false must deserialize");
+    assert_eq!(
+        site_target,
         UpstreamTarget::StaticFolder {
             root_dir: PathBuf::from("/tmp/site"),
             allow_directory_listing: true,
             download_only: false,
+            trusted_site: false,
         }
     );
+    let ser_site = serde_json::to_string(&site_target).unwrap();
+    assert!(
+        ser_site.contains("\"download_only\":false"),
+        "download_only=false must serialize explicitly, got: {ser_site}"
+    );
+    assert!(
+        !ser_site.contains("trusted_site"),
+        "trusted_site=false should be omitted from JSON, got: {ser_site}"
+    );
 
-    let drop_target: UpstreamTarget = serde_json::from_str(
-        r#"{"kind": "static_folder", "root_dir": "/tmp/drop", "allow_directory_listing": false, "download_only": true}"#,
+    // Explicit `trusted_site: true` requires `download_only: false`; conflicting combination fails closed.
+    let trusted_target: UpstreamTarget = serde_json::from_str(
+        r#"{"kind": "static_folder", "root_dir": "/tmp/trusted", "download_only": false, "trusted_site": true}"#,
     )
-    .expect("StaticFolder JSON with explicit download_only must deserialize");
+    .expect("StaticFolder JSON with download_only=false and trusted_site=true must deserialize");
     assert_eq!(
-        drop_target,
+        trusted_target,
         UpstreamTarget::StaticFolder {
-            root_dir: PathBuf::from("/tmp/drop"),
-            allow_directory_listing: false,
-            download_only: true,
+            root_dir: PathBuf::from("/tmp/trusted"),
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: true,
         }
+    );
+    assert!(validate_upstream_target(&trusted_target, &UpstreamPolicy::default()).is_ok());
+
+    let conflict_target = UpstreamTarget::StaticFolder {
+        root_dir: PathBuf::from("/tmp/conflict"),
+        allow_directory_listing: true,
+        download_only: true,
+        trusted_site: true,
+    };
+    assert!(
+        validate_upstream_target(&conflict_target, &UpstreamPolicy::default()).is_err(),
+        "download_only && trusted_site must fail validation"
     );
 
     let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -1675,16 +1717,34 @@ fn static_folder_serde_defaults_enable_listing_and_disable_download_only() {
 
     let shares_json = format!(
         r#"{{"version": 1, "pen_slug": "mypen", "shares": [
-            {{"slug": "site", "kind": "folder", "root_dir": {dir_json}}},
-            {{"slug": "drop", "kind": "folder", "root_dir": {dir_json}, "download_only": true}}
+            {{"slug": "legacy", "kind": "folder", "root_dir": {dir_json}}},
+            {{"slug": "site", "kind": "folder", "root_dir": {dir_json}, "download_only": false}},
+            {{"slug": "trusted", "kind": "folder", "root_dir": {dir_json}, "download_only": false, "trusted_site": true}}
         ]}}"#
     );
     let parsed: LocalSharesFile = serde_json::from_str(&shares_json)
-        .expect("LocalSharesFile JSON with omitted folder booleans must deserialize");
+        .expect("LocalSharesFile JSON with legacy and v0.2.1 folder entries must deserialize");
     assert!(parsed.shares[0].allow_directory_listing);
-    assert!(!parsed.shares[0].download_only);
+    assert!(
+        parsed.shares[0].download_only,
+        "legacy entry without download_only must default to true"
+    );
+    assert!(!parsed.shares[0].trusted_site);
+
     assert!(parsed.shares[1].allow_directory_listing);
-    assert!(parsed.shares[1].download_only);
+    assert!(!parsed.shares[1].download_only);
+    assert!(!parsed.shares[1].trusted_site);
+
+    assert!(parsed.shares[2].allow_directory_listing);
+    assert!(!parsed.shares[2].download_only);
+    assert!(parsed.shares[2].trusted_site);
+
+    let serialized_site = serde_json::to_string(&parsed.shares[1]).unwrap();
+    assert!(
+        serialized_site.contains("\"download_only\":false"),
+        "LocalShareSpec with download_only=false must serialize explicitly, got: {serialized_site}"
+    );
+    assert!(!serialized_site.contains("trusted_site"));
 
     let configs = parsed
         .to_share_configs("pens.example", &TargetValidationPolicy::default())
@@ -1693,7 +1753,8 @@ fn static_folder_serde_defaults_enable_listing_and_disable_download_only() {
         configs[0].target,
         UpstreamTarget::StaticFolder {
             allow_directory_listing: true,
-            download_only: false,
+            download_only: true,
+            trusted_site: false,
             ..
         }
     ));
@@ -1701,10 +1762,34 @@ fn static_folder_serde_defaults_enable_listing_and_disable_download_only() {
         configs[1].target,
         UpstreamTarget::StaticFolder {
             allow_directory_listing: true,
-            download_only: true,
+            download_only: false,
+            trusted_site: false,
             ..
         }
     ));
+    assert!(matches!(
+        configs[2].target,
+        UpstreamTarget::StaticFolder {
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: true,
+            ..
+        }
+    ));
+
+    // Conflicting `download_only: true` + `trusted_site: true` in LocalShareSpec fails closed.
+    let bad_spec = LocalShareSpec::folder("bad", &dir, true)
+        .with_download_only(true)
+        .with_trusted_site(true);
+    assert!(
+        bad_spec
+            .to_share_config(
+                Some("mypen"),
+                "pens.example",
+                &TargetValidationPolicy::default()
+            )
+            .is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

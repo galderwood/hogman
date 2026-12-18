@@ -87,6 +87,7 @@ validate_bin_dir_arg() {
 version_tag=""
 bin_dir=""
 no_path=0
+legacy_server_flag=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -112,6 +113,10 @@ while [ $# -gt 0 ]; do
       no_path=1
       shift
       ;;
+    --server)
+      legacy_server_flag=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -121,6 +126,10 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$legacy_server_flag" = "1" ]; then
+  say "note: --server is no longer needed; hogman-hostd is now always installed."
+fi
 
 if [ -n "$version_tag" ]; then
   valid_version_tag "$version_tag" || die "invalid --version '$version_tag' (expected V2 SemVer tag like v0.2.1 or v0.2.1-rc.1)"
@@ -175,11 +184,16 @@ file_size_bytes() {
 }
 
 _tmp=""
-_stage=""
+_stage_cli=""
+_stage_hostd=""
 _cleanup() {
-  if [ -n "${_stage:-}" ]; then
-    rm -f "$_stage" 2>/dev/null || true
-    _stage=""
+  if [ -n "${_stage_cli:-}" ]; then
+    rm -f "$_stage_cli" 2>/dev/null || true
+    _stage_cli=""
+  fi
+  if [ -n "${_stage_hostd:-}" ]; then
+    rm -f "$_stage_hostd" 2>/dev/null || true
+    _stage_hostd=""
   fi
   if [ -n "${_tmp:-}" ]; then
     rm -rf "$_tmp" 2>/dev/null || true
@@ -210,6 +224,12 @@ check_target_paths() {
   fi
   if [ -d "$bin_dir/hogman-hostd" ]; then
     die "target path is a directory: $bin_dir/hogman-hostd"
+  fi
+  if [ -L "$bin_dir/hogman.old" ]; then
+    die "refusing to overwrite symlink backup path: $bin_dir/hogman.old"
+  fi
+  if [ -d "$bin_dir/hogman.old" ]; then
+    die "backup path is a directory: $bin_dir/hogman.old"
   fi
 }
 
@@ -596,22 +616,64 @@ fi
 check_target_paths
 [ -d "$bin_dir" ] || die "install path is not a directory: $bin_dir"
 
-atomic_install_binary() {
-  _ai_src="$1"
-  _ai_name="$2"
-  _ai_dst="$bin_dir/$_ai_name"
+atomic_install_binary_pair() {
+  _cli_src="$1"
+  _hostd_src="$2"
+  _cli_dst="$bin_dir/hogman"
+  _hostd_dst="$bin_dir/hogman-hostd"
+  _cli_old="$bin_dir/hogman.old"
+  _cli_had_old=0
+
   [ ! -L "$bin_dir" ] || die "refusing to install into symlink directory: $bin_dir"
-  [ ! -L "$_ai_dst" ] || die "refusing to overwrite symlink binary: $_ai_dst"
-  _stage="$(mktemp "$bin_dir/.${_ai_name}.tmp.XXXXXX")" || die "could not stage temporary file in $bin_dir"
-  cp "$_ai_src" "$_stage" || die "failed copying $_ai_name into $bin_dir"
-  chmod 0755 "$_stage" || die "failed setting executable permissions on $_ai_name"
-  [ ! -L "$_ai_dst" ] || die "refusing to overwrite symlink binary: $_ai_dst"
-  mv -f "$_stage" "$_ai_dst" || die "failed moving $_ai_name into $_ai_dst"
-  _stage=""
+  [ ! -L "$_cli_dst" ] || die "refusing to overwrite symlink binary: $_cli_dst"
+  [ ! -L "$_hostd_dst" ] || die "refusing to overwrite symlink binary: $_hostd_dst"
+  [ ! -L "$_cli_old" ] || die "refusing to overwrite symlink backup path: $_cli_old"
+  [ ! -d "$_cli_old" ] || die "backup path is a directory: $_cli_old"
+
+  # Stage both binaries in $bin_dir before replacing either target.
+  _stage_cli="$(mktemp "$bin_dir/.hogman.tmp.XXXXXX")" || die "could not stage temporary hogman file in $bin_dir"
+  cp "$_cli_src" "$_stage_cli" || die "failed copying hogman into $bin_dir"
+  chmod 0755 "$_stage_cli" || die "failed setting executable permissions on hogman"
+
+  _stage_hostd="$(mktemp "$bin_dir/.hogman-hostd.tmp.XXXXXX")" || die "could not stage temporary hogman-hostd file in $bin_dir"
+  cp "$_hostd_src" "$_stage_hostd" || die "failed copying hogman-hostd into $bin_dir"
+  chmod 0755 "$_stage_hostd" || die "failed setting executable permissions on hogman-hostd"
+
+  # Preserve a .old backup of existing hogman across the hogman-hostd swap so we can
+  # restore hogman if moving hogman-hostd fails.
+  if [ -f "$_cli_dst" ] && [ ! -L "$_cli_dst" ]; then
+    rm -f "$_cli_old"
+    if ln "$_cli_dst" "$_cli_old" 2>/dev/null || cp -p "$_cli_dst" "$_cli_old"; then
+      _cli_had_old=1
+    else
+      rm -f "$_cli_old" 2>/dev/null || true
+      die "failed creating rollback backup $_cli_old before replacing hogman"
+    fi
+  fi
+
+  [ ! -L "$_cli_dst" ] || { [ "$_cli_had_old" = "1" ] && rm -f "$_cli_old" 2>/dev/null || true; die "refusing to overwrite symlink binary: $_cli_dst"; }
+  if ! mv -f "$_stage_cli" "$_cli_dst"; then
+    [ "$_cli_had_old" = "1" ] && rm -f "$_cli_old" 2>/dev/null || true
+    die "failed moving hogman into $_cli_dst"
+  fi
+  _stage_cli=""
+
+  if [ -L "$_hostd_dst" ] || ! mv -f "$_stage_hostd" "$_hostd_dst"; then
+    if [ "$_cli_had_old" = "1" ]; then
+      mv -f "$_cli_old" "$_cli_dst" 2>/dev/null || true
+    else
+      rm -f "$_cli_dst" 2>/dev/null || true
+    fi
+    die "failed moving hogman-hostd into $_hostd_dst (restored previous hogman state)"
+  fi
+  _stage_hostd=""
+
+  if [ "$_cli_had_old" = "1" ]; then
+    rm -f "$_cli_old" 2>/dev/null || true
+  fi
 }
 
-atomic_install_binary "$_tmp/$cli_asset" "hogman"
-atomic_install_binary "$_tmp/$hostd_asset" "hogman-hostd"
+atomic_install_binary_pair "$_tmp/$cli_asset" "$_tmp/$hostd_asset"
 
 # 6. Verify installed binary execution.
 cli_ver_out="$("$bin_dir/hogman" --version)" || die "installed $bin_dir/hogman failed --version check"

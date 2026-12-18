@@ -3,8 +3,10 @@ import { shouldWarnMultiPenPrePsl } from "./pac.js";
 import {
   buildPenHomeHref,
   describePenDetail,
-  getRenderablePenShares,
+  formatSharesOmittedNotice,
+  getRenderablePenShareState,
   isPenActiveForLinks,
+  linksAllowed,
 } from "./state.js";
 
 // createPopupController isolates popup rendering, storage toggles, and IPC
@@ -59,9 +61,13 @@ export function createPopupController(doc, api) {
   function renderIPCError() {
     const banner = doc.getElementById("banner");
     const empty = doc.getElementById("empty");
+    const allSharesLink = getOptionalById("all-shares-link");
+    const list = getOptionalById("pen-list");
     banner.textContent = "Could not communicate with the Hogman extension background worker. Click Refresh.";
     banner.hidden = false;
     empty.hidden = true;
+    if (allSharesLink) allSharesLink.hidden = true;
+    if (list) list.textContent = "";
   }
 
   function getOptionalById(id) {
@@ -109,6 +115,9 @@ export function createPopupController(doc, api) {
     } else if (st.conflict === "os_proxy") {
       overrideText.textContent = `A non-Hogman system proxy is active (${st.conflictDetail}). Hogman stepped aside so your OS proxy keeps working; pen names follow that OS proxy until you override it. Overriding bypasses your OS proxy for non-Hogman browsing in this browser profile.`;
       overrideRow.hidden = false;
+    } else if (st.conflict) {
+      banner.textContent = st.conflictDetail || "Hogman proxy routing is inactive due to a proxy conflict.";
+      banner.hidden = false;
     } else if (st.browser === "chrome" && st.osProxyConflict && st.allowOSProxyOverride && overrideActiveRow && overrideActiveText) {
       const kind = st.osProxyKind || "non-Hogman OS proxy";
       overrideActiveText.textContent = `Hogman is overriding your system proxy (${kind}) in this browser profile. Non-Hogman browsing bypasses the OS proxy until restored.`;
@@ -117,8 +126,8 @@ export function createPopupController(doc, api) {
 
     list.textContent = "";
     const entries = Array.isArray(st.entries) ? st.entries : [];
-    const isPaused = Boolean(st.paused);
-    const hasActivePen = entries.some((e) => isPenActiveForLinks(e, { paused: isPaused }));
+    const allowLinks = linksAllowed(st);
+    const hasActivePen = allowLinks && entries.some((e) => isPenActiveForLinks(e, st));
     if (allSharesLink) {
       allSharesLink.hidden = !hasActivePen;
     }
@@ -140,7 +149,7 @@ export function createPopupController(doc, api) {
       const main = doc.createElement("div");
       main.className = "pen-main";
 
-      const penActive = isPenActiveForLinks(e, { paused: isPaused });
+      const penActive = allowLinks && isPenActiveForLinks(e, st);
       const zoneEl = doc.createElement("div");
       zoneEl.className = "pen-zone";
       if (penActive) {
@@ -199,11 +208,16 @@ export function createPopupController(doc, api) {
       row.appendChild(toggle);
       li.appendChild(row);
 
-      const shares = getRenderablePenShares(e, { paused: isPaused });
-      if (shares.length > 0) {
+      const shareState = getRenderablePenShareState(e, st);
+      if (shareState.sharesOmitted) {
+        const noticeEl = doc.createElement("p");
+        noticeEl.className = "share-omitted-notice";
+        noticeEl.textContent = formatSharesOmittedNotice(shareState.shareCount);
+        li.appendChild(noticeEl);
+      } else if (shareState.shares.length > 0) {
         const shareList = doc.createElement("ul");
         shareList.className = "share-list";
-        const visibleShares = shares.slice(0, POPUP_INLINE_SHARE_LIMIT);
+        const visibleShares = shareState.shares.slice(0, POPUP_INLINE_SHARE_LIMIT);
         for (const share of visibleShares) {
           const shareItem = doc.createElement("li");
           shareItem.className = "share-item";
@@ -234,7 +248,7 @@ export function createPopupController(doc, api) {
           shareList.appendChild(shareItem);
         }
 
-        if (shares.length > POPUP_INLINE_SHARE_LIMIT) {
+        if (shareState.shares.length > POPUP_INLINE_SHARE_LIMIT) {
           const moreItem = doc.createElement("li");
           moreItem.className = "share-item";
 
@@ -247,7 +261,7 @@ export function createPopupController(doc, api) {
           moreLink.setAttribute("href", moreHref);
           moreLink.setAttribute("target", "_blank");
           moreLink.setAttribute("rel", "noopener noreferrer");
-          moreLink.textContent = `View all ${shares.length} shares \u2192`;
+          moreLink.textContent = `View all ${shareState.shares.length} shares \u2192`;
 
           moreItem.appendChild(moreLink);
           shareList.appendChild(moreItem);

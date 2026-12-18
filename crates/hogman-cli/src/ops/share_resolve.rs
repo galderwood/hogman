@@ -40,6 +40,7 @@ pub struct ResolvedShareRoute {
     pub host_pubkey: Ed25519PublicKey,
     pub grant_expires_at_unix: i64,
     pub from_owner_directory: bool,
+    pub has_verified_host_metadata: bool,
 }
 
 /// Verified Direct-Only `ALPN_GAME` share metadata returned by [`resolve_game_share`].
@@ -183,20 +184,21 @@ pub fn resolve_effective_pen_shares(
             };
 
             // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares.
-            let matching_host_entry = rec
-                .cached_host_shares
-                .get(&def.host_pubkey)
-                .and_then(|entries| {
-                    entries.iter().find(|e| {
-                        e.slug == def.share_slug
-                            && e.subpen_slug == subpen_slug
-                            && e.validate().is_ok()
-                    })
-                });
-            let (kind, game_proto, default_port) = match matching_host_entry {
-                Some(e) => (e.kind, e.game_proto, e.default_port),
-                None => (HostShareKind::Web, None, None),
-            };
+            let matching_host_entry =
+                rec.cached_host_shares
+                    .get(&def.host_pubkey)
+                    .and_then(|entries| {
+                        entries.iter().find(|e| {
+                            e.slug == def.share_slug
+                                && e.subpen_slug == subpen_slug
+                                && e.validate().is_ok()
+                        })
+                    });
+            let (kind, game_proto, default_port, has_verified_host_metadata) =
+                match matching_host_entry {
+                    Some(e) => (e.kind, e.game_proto, e.default_port, true),
+                    None => (HostShareKind::Web, None, None, false),
+                };
 
             resolved.insert(
                 scope_key.clone(),
@@ -214,6 +216,7 @@ pub fn resolve_effective_pen_shares(
                     host_pubkey: def.host_pubkey,
                     grant_expires_at_unix,
                     from_owner_directory: true,
+                    has_verified_host_metadata,
                 },
             );
         }
@@ -335,6 +338,7 @@ pub fn resolve_effective_pen_shares(
                     host_pubkey: host_pk,
                     grant_expires_at_unix,
                     from_owner_directory: false,
+                    has_verified_host_metadata: true,
                 },
             );
         }
@@ -386,7 +390,8 @@ pub fn apply_fetched_host_shares_and_pins(
         if signed.gmk_epoch != cur_gmk_epoch {
             continue;
         }
-        if let Some(&(pinned_ep, pinned_seq)) = updated_rec.host_shares_pins.get(&signed.host_pubkey)
+        if let Some(&(pinned_ep, pinned_seq)) =
+            updated_rec.host_shares_pins.get(&signed.host_pubkey)
             && pinned_ep == cur_gmk_epoch
             && signed.shares_seq < pinned_seq
         {
@@ -398,23 +403,19 @@ pub fn apply_fetched_host_shares_and_pins(
                 cur_gmk_epoch
             );
         }
-        let payload = match verify_and_decrypt_host_shares(
-            gmk,
-            &group_id,
-            &signed.host_pubkey,
-            &signed,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                warn!(
-                    group_id = %group_id.to_hex(),
-                    host_pubkey = %signed.host_pubkey.to_hex(),
-                    %err,
-                    "ignoring SignedHostShares blob that failed GMK decryption or validation"
-                );
-                continue;
-            }
-        };
+        let payload =
+            match verify_and_decrypt_host_shares(gmk, &group_id, &signed.host_pubkey, &signed) {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        host_pubkey = %signed.host_pubkey.to_hex(),
+                        %err,
+                        "ignoring SignedHostShares blob that failed GMK decryption or validation"
+                    );
+                    continue;
+                }
+            };
         if payload.gmk_epoch != cur_gmk_epoch || payload.shares_seq != signed.shares_seq {
             continue;
         }
@@ -448,8 +449,7 @@ pub fn apply_fetched_host_shares_and_pins(
                 }
                 None => None,
             };
-            let Ok(label) =
-                ShareLabel::new(&def.share_slug, subpen_slug, &updated_rec.pen_slug)
+            let Ok(label) = ShareLabel::new(&def.share_slug, subpen_slug, &updated_rec.pen_slug)
             else {
                 continue;
             };

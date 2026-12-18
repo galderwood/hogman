@@ -63,6 +63,7 @@ pub enum PublishShareTarget {
         root_dir: PathBuf,
         allow_directory_listing: bool,
         download_only: bool,
+        trusted_site: bool,
     },
     Game {
         proto: GameProtocol,
@@ -468,6 +469,7 @@ pub async fn publish_host_share(
                     root_dir: None,
                     allow_directory_listing: false,
                     download_only: false,
+                    trusted_site: false,
                     game_proto: None,
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
@@ -481,7 +483,11 @@ pub async fn publish_host_share(
             root_dir,
             allow_directory_listing,
             download_only,
+            trusted_site,
         } => {
+            if download_only && trusted_site {
+                bail!("folder share cannot enable both download_only and trusted_site");
+            }
             let validated_dir = validate_folder_target(&root_dir, &policy)?;
             (
                 LocalShareSpec {
@@ -499,6 +505,7 @@ pub async fn publish_host_share(
                     root_dir: Some(validated_dir),
                     allow_directory_listing,
                     download_only,
+                    trusted_site,
                     game_proto: None,
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
@@ -538,6 +545,7 @@ pub async fn publish_host_share(
                     root_dir: None,
                     allow_directory_listing: false,
                     download_only: false,
+                    trusted_site: false,
                     game_proto: Some(validated_proto.as_str().to_owned()),
                     backend_addr: Some(validated_addr.to_string()),
                     identity_headers: LocalIdentityHeaderConfig::default(),

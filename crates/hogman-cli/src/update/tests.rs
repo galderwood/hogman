@@ -17,10 +17,14 @@ use data_encoding::BASE64;
 use tokio::net::TcpListener;
 use url::Url;
 
+#[cfg(unix)]
+use super::download::create_unix_rollback_link;
 use super::download::{
-    HOSTD_BINARY_NAME, apply_update, check_for_update, cleanup_stale_windows_backups,
-    platform_asset_name, platform_hostd_asset_name, refresh_windows_native_host_copy_if_present,
-    validate_redirect_target, validate_releases_base_url, verify_open_staged_file_sha256,
+    HOSTD_BINARY_NAME, StagedBinary, apply_update, check_for_update, check_for_update_with_sibling,
+    cleanup_stale_rollback_backups, cleanup_stale_windows_backups, commit_staged_binaries_with,
+    has_sibling_hostd_next_to, platform_asset_name, platform_hostd_asset_name,
+    refresh_windows_native_host_copy_if_present, validate_redirect_target,
+    validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
@@ -1509,17 +1513,37 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
         "{hop_err}"
     );
 
-    // 3. Stale Windows `.hogman-old-*.exe` backup cleanup & native-host copy refresh helpers!
+    // 3. Stale Windows `.hogman-old-*.exe` backup cleanup must NEVER delete an in-flight
+    //    `.hogman-swap-rollback-*.exe` rollback copy, while `cleanup_stale_rollback_backups`
+    //    cleans both Unix `.hogman-rollback-*.tmp` and Windows `.hogman-swap-rollback-*.exe`.
     let win_parent = dir.join("win-bin");
     std::fs::create_dir_all(&win_parent).unwrap();
     let stale_old = win_parent.join(".hogman-old-deadbeef.exe");
+    let swap_rb = win_parent.join(".hogman-swap-rollback-12345678.exe");
+    let unix_rb = win_parent.join(".hogman-rollback-cafebabe.tmp");
     let unrelated = win_parent.join("keep-me.exe");
     std::fs::write(&stale_old, b"stale").unwrap();
+    std::fs::write(&swap_rb, b"in-flight-rollback").unwrap();
+    std::fs::write(&unix_rb, b"unix-rollback").unwrap();
     std::fs::write(&unrelated, b"keep").unwrap();
     cleanup_stale_windows_backups(&win_parent);
     assert!(
         !stale_old.exists(),
         "stale .hogman-old-*.exe must be removed"
+    );
+    assert!(
+        swap_rb.exists(),
+        "cleanup_stale_windows_backups must NEVER delete .hogman-swap-rollback-*.exe"
+    );
+    assert!(unrelated.exists(), "unrelated executable must stay intact");
+    cleanup_stale_rollback_backups(&win_parent);
+    assert!(
+        !swap_rb.exists(),
+        "cleanup_stale_rollback_backups must remove stale .hogman-swap-rollback-*.exe"
+    );
+    assert!(
+        !unix_rb.exists(),
+        "cleanup_stale_rollback_backups must remove stale .hogman-rollback-*.tmp"
     );
     assert!(unrelated.exists(), "unrelated executable must stay intact");
 
@@ -1674,22 +1698,51 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         std::fs::set_permissions(&cli_only_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let chk = check_for_update(
+    assert!(
+        !has_sibling_hostd_next_to(&cli_only_path),
+        "hogman-only install must report no sibling hogman-hostd"
+    );
+    let chk_only = check_for_update_with_sibling(
         &state_only,
         Some(&base_url),
         None,
         "0.2.0",
+        false,
         &signer.keyring,
         &signer.promotion_keyring,
     )
     .await
-    .expect("check_for_update must succeed");
-    assert_eq!(chk.hostd_asset_name.as_deref(), Some(hostd_asset));
+    .expect("check_for_update_with_sibling(false) must succeed");
+    assert!(
+        chk_only.hostd_asset_name.is_none(),
+        "check_for_update must omit hostd_asset_name when no sibling hogman-hostd exists"
+    );
+    assert!(
+        chk_only.hostd_sha256.is_none(),
+        "check_for_update must omit hostd_sha256 when no sibling hogman-hostd exists"
+    );
+    assert!(!chk_only.hostd_updated);
+
+    let chk_with_sibling = check_for_update_with_sibling(
+        &state_only,
+        Some(&base_url),
+        None,
+        "0.2.0",
+        true,
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("check_for_update_with_sibling(true) must succeed");
     assert_eq!(
-        chk.hostd_sha256.as_deref(),
+        chk_with_sibling.hostd_asset_name.as_deref(),
+        Some(hostd_asset)
+    );
+    assert_eq!(
+        chk_with_sibling.hostd_sha256.as_deref(),
         Some(hex::encode(digest(&SHA256, &new_hostd_v21).as_ref()).as_str())
     );
-    assert!(!chk.hostd_updated);
+    assert!(!chk_with_sibling.hostd_updated);
 
     let res_only = apply_update(
         &state_only,
@@ -1729,6 +1782,15 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         std::fs::set_permissions(&hostd_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    assert!(
+        has_sibling_hostd_next_to(&cli_both_path),
+        "install with sibling hogman-hostd must detect it"
+    );
+    // Plant a stray rollback temp file from a hypothetical interrupted prior swap to confirm
+    // startup cleanup in `apply_update` removes it.
+    let stray_rollback = bin_both.join(".hogman-rollback-deadbeefcafebabe.tmp");
+    std::fs::write(&stray_rollback, b"stale-rollback").unwrap();
+
     let res_both = apply_update(
         &state_both,
         &cli_both_path,
@@ -1740,6 +1802,10 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
     )
     .await
     .expect("hogman + sibling hogman-hostd apply_update must succeed");
+    assert!(
+        !stray_rollback.exists(),
+        "apply_update must clean up stray .hogman-rollback-*.tmp files at startup"
+    );
     assert!(res_both.updated);
     assert!(res_both.hostd_updated);
     assert_eq!(res_both.hostd_asset_name.as_deref(), Some(hostd_asset));
@@ -1854,6 +1920,182 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         let _ = std::fs::remove_dir_all(&dir_sym);
     }
 
+    // 6. Stale sibling `hogman-hostd` MUST be repaired even when `hogman` is already up to date
+    //    (same version & same serial), without bumping `update_serial`!
+    std::fs::write(&hostd_both_path, &old_hostd).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hostd_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let repaired = apply_update(
+        &state_both,
+        &cli_both_path,
+        Some(&base_url),
+        None,
+        "0.2.1",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("stale sibling hogman-hostd repair must succeed while hogman is up to date");
+    assert!(
+        !repaired.up_to_date,
+        "repairing stale sibling hogman-hostd should report up_to_date=false"
+    );
+    assert!(
+        !repaired.updated,
+        "hogman itself was already up to date and must report updated=false"
+    );
+    assert!(
+        repaired.hostd_updated,
+        "repaired sibling hogman-hostd must report hostd_updated=true"
+    );
+    assert_eq!(
+        repaired.hostd_target_path.as_deref(),
+        Some(std::fs::canonicalize(&hostd_both_path).unwrap().as_path())
+    );
+    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
+    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
+    assert_eq!(
+        read_update_serial(&state_both).unwrap(),
+        510,
+        "repairing sibling hogman-hostd must not bump update_serial"
+    );
+
+    // Re-running right after repair sees matching SHA-256 and reports up_to_date=true.
+    let after_repair = apply_update(
+        &state_both,
+        &cli_both_path,
+        Some(&base_url),
+        None,
+        "0.2.1",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("subsequent up-to-date check must succeed");
+    assert!(after_repair.up_to_date);
+    assert!(!after_repair.updated);
+    assert!(!after_repair.hostd_updated);
+    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
+
     let _ = std::fs::remove_dir_all(&dir_only);
     let _ = std::fs::remove_dir_all(&dir_both);
+}
+
+#[test]
+fn two_binary_commit_rolls_back_hogman_and_preserves_serial_when_hostd_swap_fails() {
+    use std::io::Write as _;
+
+    let dir = temp_dir("rollback-hostd-fail");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    write_update_serial(&state_dir, 500).unwrap();
+
+    let cli_target = bin_dir.join("hogman");
+    let hostd_target = bin_dir.join(HOSTD_BINARY_NAME);
+    let old_cli = b"#!/bin/sh\necho hogman-0.2.0\n";
+    let old_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.0\n";
+    let new_cli = b"#!/bin/sh\necho hogman-0.2.1\n";
+    let new_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.1\n";
+
+    std::fs::write(&cli_target, old_cli).unwrap();
+    std::fs::write(&hostd_target, old_hostd).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&hostd_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let stage_file = |name: &str, bytes: &[u8], target: PathBuf| -> StagedBinary {
+        let tmp_path = bin_dir.join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        let expected_sha256: [u8; 32] = digest(&SHA256, bytes).as_ref().try_into().unwrap();
+        StagedBinary {
+            tmp_path,
+            file,
+            target_path: target,
+            expected_sha256,
+        }
+    };
+
+    let staged_cli = stage_file(".hogman-update-rb1.tmp", new_cli, cli_target.clone());
+    let staged_hostd = stage_file(
+        ".hogman-hostd-update-rb1.tmp",
+        new_hostd,
+        hostd_target.clone(),
+    );
+
+    let mut hostd_swap_attempted = false;
+    let err = commit_staged_binaries_with(
+        staged_cli,
+        Some(staged_hostd),
+        &bin_dir,
+        &state_dir,
+        510,
+        |_h_tmp, _h_target, _parent| {
+            hostd_swap_attempted = true;
+            // Prove `hogman` WAS already swapped to `new_cli` before `hogman-hostd` swap failed!
+            assert_eq!(
+                std::fs::read(&cli_target).unwrap(),
+                new_cli,
+                "hogman must be swapped before hostd swap runs"
+            );
+            anyhow::bail!("injected hogman-hostd swap failure")
+        },
+    )
+    .expect_err("injected hostd swap failure must return Err");
+
+    assert!(hostd_swap_attempted);
+    assert!(
+        err.to_string().contains("rolled back"),
+        "expected rollback confirmation in error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&cli_target).unwrap(),
+        old_cli,
+        "hogman must be rolled back to its exact original bytes"
+    );
+    assert_eq!(
+        std::fs::read(&hostd_target).unwrap(),
+        old_hostd,
+        "hogman-hostd must remain untouched"
+    );
+    assert_eq!(
+        read_update_serial(&state_dir).unwrap(),
+        500,
+        "update_serial must remain unchanged after rollback"
+    );
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "rollback must leave zero .tmp/rollback files behind: {leftover_tmps:?}"
+    );
+
+    // Also verify `create_unix_rollback_link` fails closed on Unix when backup cannot be created.
+    #[cfg(unix)]
+    {
+        let missing_dir = dir.join("no-such-parent");
+        assert!(
+            create_unix_rollback_link(&cli_target, &missing_dir).is_err(),
+            "create_unix_rollback_link must return Err when rollback backup cannot be created"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

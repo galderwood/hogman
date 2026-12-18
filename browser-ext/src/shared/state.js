@@ -127,11 +127,33 @@ function resolveEntryApex(entry, pen) {
   return "";
 }
 
-// isPenActiveForLinks reports whether a pen entry is enabled in this browser
-// profile, active, unpaused, and strictly scoped to ZONE_SUFFIX (fail-closed
-// gate for clickable pen/share links in the popup and Pen Home page).
-export function isPenActiveForLinks(entry, { paused = false } = {}) {
-  if (paused || !entry || typeof entry !== "object") {
+function parsePositiveShareCount(val) {
+  return Number.isInteger(val) && val > 0 && val <= 0xffffffff ? val : 0;
+}
+
+// linksAllowed is the single fail-closed gate controlling whether any clickable
+// pen or share links may be rendered in the popup or Pen Home page. Returns
+// false whenever Hogman routing is inactive (missing state, paused, native host
+// error, proxy error, proxy conflict, or missing Firefox host permission) so
+// clicking a link can never leak pen hostnames to public DNS or another proxy.
+export function linksAllowed(st) {
+  if (!st || typeof st !== "object") {
+    return false;
+  }
+  return !(
+    Boolean(st.paused) ||
+    Boolean(st.nativeError) ||
+    Boolean(st.proxyError) ||
+    Boolean(st.conflict) ||
+    Boolean(st.missingHostPermission)
+  );
+}
+
+// isPenActiveForLinks reports whether Hogman routing is active (`linksAllowed(st)`)
+// AND `entry` is enabled in this browser profile, active, and strictly scoped to
+// ZONE_SUFFIX (fail-closed gate for clickable pen/share links).
+export function isPenActiveForLinks(entry, st) {
+  if (!linksAllowed(st) || !entry || typeof entry !== "object") {
     return false;
   }
   if (
@@ -163,15 +185,57 @@ export function buildPenHomeHref(penSlug) {
   return `home.html#pen=${encodeURIComponent(pen)}`;
 }
 
-// getRenderablePenShares returns strictly validated clickable shares ONLY for
-// enabled, active, unpaused pens belonging to ZONE_SUFFIX (fail-closed UX:
-// disabled, down, offline, paused, squatted, deleted, and quarantined pens
-// never expose clickable links).
-export function getRenderablePenShares(entry, { paused = false } = {}) {
-  if (!isPenActiveForLinks(entry, { paused })) {
-    return [];
+// getRenderablePenShareState returns `{ shares, sharesOmitted, shareCount }`
+// strictly gated on `isPenActiveForLinks(entry, st)` (which enforces
+// `linksAllowed(st)`). Enforces D-56 ("never truncate"): if shares were omitted
+// by the native host or exceed the per-pen cap, returns `{ shares: [],
+// sharesOmitted: true, shareCount }` so the UI shows an explicit notice rather
+// than a truncated list or fake count.
+export function getRenderablePenShareState(entry, st) {
+  if (!isPenActiveForLinks(entry, st)) {
+    return { shares: [], sharesOmitted: false, shareCount: 0 };
   }
   const pen = normalizeHost(entry.pen);
   const apex = resolveEntryApex(entry, pen);
-  return sanitizeNativeShares(entry.shares, pen, apex);
+  const rawCount =
+    parsePositiveShareCount(entry.shareCount) ||
+    parsePositiveShareCount(entry.share_count);
+  const flaggedOmitted = Boolean(entry.sharesOmitted || entry.shares_omitted);
+  if (flaggedOmitted) {
+    const fallbackLen = Array.isArray(entry.shares) ? entry.shares.length : 0;
+    return {
+      shares: [],
+      sharesOmitted: true,
+      shareCount: rawCount || fallbackLen,
+    };
+  }
+  const sanitized = sanitizeNativeShares(entry.shares, pen, apex);
+  if (sanitized.omitted) {
+    return {
+      shares: [],
+      sharesOmitted: true,
+      shareCount: Math.max(sanitized.shareCount, rawCount),
+    };
+  }
+  return {
+    shares: sanitized.shares,
+    sharesOmitted: false,
+    shareCount: sanitized.shares.length,
+  };
+}
+
+// getRenderablePenShares returns strictly validated clickable shares ONLY when
+// `linksAllowed(st)` holds and the pen is enabled, active, and scoped to
+// ZONE_SUFFIX (fail-closed UX: inactive routing, disabled, down, offline,
+// squatted, deleted, quarantined, and over-cap omitted pens return []).
+export function getRenderablePenShares(entry, st) {
+  return getRenderablePenShareState(entry, st).shares;
+}
+
+export function formatSharesOmittedNotice(shareCount) {
+  const count = parsePositiveShareCount(shareCount);
+  if (count > 0) {
+    return `Too many shares to list (${count}); run hogman share list.`;
+  }
+  return "Too many shares to list; run hogman share list.";
 }

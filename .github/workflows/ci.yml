@@ -146,6 +146,8 @@ jobs:
           set -euo pipefail
           python3 -IB deploy/check-workflows.py .github/workflows
           python3 -IB deploy/test-working-docs-backstop.py
+      - name: Test V2 installers and pinned key parity
+        run: ./deploy/test-install.sh
 
   rust:
     name: rust workspace (clippy, test)

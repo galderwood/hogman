@@ -1,13 +1,14 @@
 # Tag-triggered Hogman V2 release pipeline (staging-first prerelease only).
 #
-# Runs only on semver tag pushes (`v2.0.0-alpha.0`, `v2.0.0`, ...) or explicit
+# Runs only on semver tag pushes (`v0.2.0`, `v0.2.1-rc.1`, ...) or explicit
 # workflow_dispatch — zero runner minutes spent on ordinary branch pushes or PRs.
 #
 # Builds release binaries for darwin-{arm64,amd64}, linux-{amd64,arm64} (static
-# musl), and windows-amd64, builds the native multi-arch FROM scratch sidecar
-# image (`deploy/sidecar/Dockerfile.sidecar`) without QEMU emulation, generates
-# verified SHA256SUMS + stamped hogman-SHA256SUMS, dual-signs with detached
-# Ed25519 (`hogman-SHA256SUMS.sig`) + FIPS 204 ML-DSA-87
+# musl), and windows-amd64, packages the signed V2 one-line installers
+# (`install.sh`, `install.ps1`), builds the native multi-arch FROM scratch
+# sidecar image (`deploy/sidecar/Dockerfile.sidecar`) without QEMU emulation,
+# generates verified SHA256SUMS + stamped hogman-SHA256SUMS, dual-signs with
+# detached Ed25519 (`hogman-SHA256SUMS.sig`) + FIPS 204 ML-DSA-87
 # (`hogman-SHA256SUMS.mldsa87.sig`), attaches Sigstore SLSA build provenance
 # attestations to both release assets and the OCI sidecar image, and ALWAYS
 # publishes strictly as a GitHub Prerelease (`--prerelease --latest=false`)
@@ -25,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing semver release tag on main to build and publish as a prerelease (e.g. v2.0.0-alpha.0)."
+        description: "Existing semver release tag on main to build and publish as a prerelease (e.g. v0.2.0)."
         required: true
         type: string
 
@@ -101,14 +102,15 @@ jobs:
           fi
 
           # Working-docs zero-CI release-gate backstop: verify every first-parent
-          # commit since the prior published V2 release tag (`v2.*`) has green
-          # ci.yml or a verified working-docs bypass. Strictly for the bootstrap
-          # V2 release (before any published `v2.*` release authored by
+          # commit since the prior published V2 SemVer release tag (`v[0-9].*`,
+          # excluding legacy V1 4-digit CalVer `v2026.*`) has green ci.yml or a
+          # verified working-docs bypass. Strictly for the bootstrap V2 release
+          # (before any published `v[0-9].*` release authored by
           # github-actions[bot] exists), anchor to the immutable `v1-final`
           # archive commit so every V2 commit since `v1-final` is verified.
           V1_FINAL_SHA="730322ad81de5e35c93a3238cc876b72eed904e5"
           has_v2_release="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | python3 -I -c '
-          import json, sys
+          import json, re, sys
           raw = sys.stdin.read()
           dec = json.JSONDecoder()
           i, n = 0, len(raw)
@@ -125,7 +127,7 @@ jobs:
                       continue
                   t = r.get("tag_name") or ""
                   author = (r.get("author") or {}).get("login") or ""
-                  if t.startswith("v2.") and author == "github-actions[bot]":
+                  if bool(re.match(r"^v[0-9]\.", t)) and author == "github-actions[bot]":
                       found = True
                       break
               if found:
@@ -137,7 +139,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --sha "$full" \
               --required-workflow ci.yml \
-              --tag-glob 'v2.*'
+              --tag-glob 'v[0-9].*'
           else
             python3 -IB deploy/verify-working-docs-backstop.py \
               --repo "$GITHUB_REPOSITORY" \
@@ -431,7 +433,14 @@ jobs:
             exit 1
           fi
           chmod 0755 "${expected_bins[@]}"
-          sha256sum "${expected_bins[@]}" > SHA256SUMS
+          install -m 0755 "$GITHUB_WORKSPACE/deploy/install.sh" "$RUNNER_TEMP/release-assets/install.sh"
+          install -m 0644 "$GITHUB_WORKSPACE/deploy/install.ps1" "$RUNNER_TEMP/release-assets/install.ps1"
+          expected_assets=(
+            "${expected_bins[@]}"
+            install.sh
+            install.ps1
+          )
+          sha256sum "${expected_assets[@]}" > SHA256SUMS
           sha256sum -c --strict SHA256SUMS
 
           # Derive strictly monotonic positive release serial (> current latest if any).
@@ -768,6 +777,9 @@ jobs:
             printf 'Release serial: `%s`\n' "$SERIAL"
             printf 'Sidecar image: `%s:%s@%s`\n\n' "$IMAGE" "$TAG" "$SIDECAR_DIGEST"
             printf 'Published as a staging prerelease. Promote to `latest` only via `.github/workflows/promote.yml` after staging verification.\n\n'
+            if [ "$TAG" = "v0.2.0" ]; then
+              printf '> **Upgrade note:** `2.0.0-alpha.x` prerelease installs must reinstall with the installer (`install.sh` / `install.ps1`); `hogman update` fails closed and refuses `0.2.0` as a SemVer downgrade.\n\n'
+            fi
             frag_notes="$(deploy/changelog-fold.sh --notes "$COMMIT" || true)"
             if [ -n "$frag_notes" ]; then
               printf '%s\n' "$frag_notes"

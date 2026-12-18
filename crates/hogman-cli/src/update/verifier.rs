@@ -137,19 +137,77 @@ pub const PINNED_MLDSA87_PUB_B64: &[&str] = &[concat!(
     "yAgVe9KxLsphffRJnIdn//IJgbya3nBPWgh+8DuWz1oUonrWTdon+nyU0N1h7yyh",
 )];
 
-/// Pinned production Ed25519 promotion-statement signing public keys (`R2-C1`).
+/// Pinned production Ed25519 promotion-statement signing public keys (`R2-C1`, RFC 8410 SPKI DER,
+/// standard base64), matching `pinnedPromoteEdPEM` in `.github/workflows/promote.yml` byte-for-byte.
 ///
-/// Prepared for dedicated `promote`-environment keypair separation at production cutover;
-/// defaults to the shared production release Ed25519 keyring until the dedicated `promote`
-/// keypair is provisioned and pinned here.
-pub const PINNED_PROMOTION_ED25519_SPKI_B64: &[&str] = PINNED_ED25519_SPKI_B64;
+/// Dedicated to the main-only `promote` GitHub Environment (`PROMOTE_SIGNING_KEY`), strictly
+/// separate from the prerelease `release.yml` signing keyring ([`PINNED_ED25519_SPKI_B64`]).
+pub const PINNED_PROMOTION_ED25519_SPKI_B64: &[&str] = &[
+    "MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58=",
+];
 
-/// Pinned production FIPS 204 ML-DSA-87 promotion-statement signing public keys (`R2-C1`).
+/// Pinned production FIPS 204 ML-DSA-87 promotion-statement signing public keys (`R2-C1`, raw
+/// 2592-byte keys, standard base64), matching `pinnedPromotePQPEM` in `.github/workflows/promote.yml`
+/// byte-for-byte.
 ///
-/// Prepared for dedicated `promote`-environment keypair separation at production cutover;
-/// defaults to the shared production release ML-DSA-87 keyring until the dedicated `promote`
-/// keypair is provisioned and pinned here.
-pub const PINNED_PROMOTION_MLDSA87_PUB_B64: &[&str] = PINNED_MLDSA87_PUB_B64;
+/// Dedicated to the main-only `promote` GitHub Environment (`PROMOTE_MLDSA87_KEY`), strictly
+/// separate from the prerelease `release.yml` signing keyring ([`PINNED_MLDSA87_PUB_B64`]).
+pub const PINNED_PROMOTION_MLDSA87_PUB_B64: &[&str] = &[concat!(
+    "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",
+)];
 
 /// Parsed, dual-signature-verified Hogman V2 release manifest (`hogman-SHA256SUMS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,10 +385,10 @@ pub(super) fn parse_semver(raw: &str) -> anyhow::Result<SemVer> {
 /// Dedicated pinned production (or test) dual-signature keyring for verifying
 /// `hogman-PROMOTION` promotion attestations (`R2-C1`, `C1`).
 ///
-/// Prepared for separating the `promote` environment's signing keypair from the
-/// prerelease `release.yml` signing keypair at production cutover. Currently defaults
-/// to the shared production pinned keys ([`PINNED_PROMOTION_ED25519_SPKI_B64`] /
-/// [`PINNED_PROMOTION_MLDSA87_PUB_B64`]).
+/// Dedicated `promote`-environment keypair separation is active: production pins ONLY the
+/// main-only `promote` environment public keys ([`PINNED_PROMOTION_ED25519_SPKI_B64`] /
+/// [`PINNED_PROMOTION_MLDSA87_PUB_B64`]), strictly disjoint from the prerelease `release.yml`
+/// signing keyring ([`ReleaseKeyring`]).
 pub struct PromotionKeyring {
     ed25519_keys: Vec<[u8; ED25519_PUBLIC_KEY_LEN]>,
     mldsa87_verifiers: Vec<PqdsaVerifier>,
@@ -365,6 +423,11 @@ impl PromotionKeyring {
             ed25519_keys,
             mldsa87_verifiers,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn ed25519_raw_keys(&self) -> &[[u8; ED25519_PUBLIC_KEY_LEN]] {
+        &self.ed25519_keys
     }
 
     /// Constructs a promotion keyring from raw Ed25519 (32-byte) and ML-DSA-87 (2592-byte) keys.
@@ -521,6 +584,11 @@ impl ReleaseKeyring {
             ed25519_keys,
             mldsa87_verifiers,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn ed25519_raw_keys(&self) -> &[[u8; ED25519_PUBLIC_KEY_LEN]] {
+        &self.ed25519_keys
     }
 
     /// Constructs a keyring from raw Ed25519 (32-byte) and ML-DSA-87 (2592-byte) public keys.

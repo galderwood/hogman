@@ -2,7 +2,6 @@ import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
 import {
   buildPACScript,
   computeEffectiveRoutes,
-  isDashboardAllowedInProfile,
   sanitizeNativeSnapshot,
   shouldWarnMultiPenPrePsl,
 } from "./pac.js";
@@ -86,7 +85,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     const stored = await chromeApi.storage.local.get([
       STORAGE_KEYS.paused,
       STORAGE_KEYS.enabledZones,
-      STORAGE_KEYS.allowDashboard,
       STORAGE_KEYS.allowOSProxyOverride,
       STORAGE_KEYS.lastKnownOSProxyConflict,
       STORAGE_KEYS.lastKnownOSProxyKind,
@@ -94,7 +92,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
       enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
-      allowDashboard: Boolean(stored[STORAGE_KEYS.allowDashboard]),
       allowOSProxyOverride: Boolean(stored[STORAGE_KEYS.allowOSProxyOverride]),
       lastKnownOSProxyConflict: Boolean(stored[STORAGE_KEYS.lastKnownOSProxyConflict]),
       lastKnownOSProxyKind:
@@ -119,20 +116,15 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   async function applyProxyConfigOnce() {
     const prefs = await loadPrefs();
     state.paused = prefs.paused;
-    state.allowDashboard = prefs.allowDashboard;
     state.allowOSProxyOverride = prefs.allowOSProxyOverride;
 
     let snap = null;
     let routes = {};
-    let adminRoute = null;
     let nextEntries = [];
-    let dashboardAllowed = false;
     if (lastSnapshot) {
       snap = sanitizeNativeSnapshot(lastSnapshot);
       state.osProxyConflict = snap.osProxyConflict;
       state.osProxyKind = snap.osProxyKind;
-      state.adminHost = snap.adminHost;
-      state.adminPort = snap.adminPort;
       if (
         snap.osProxyConflict !== prefs.lastKnownOSProxyConflict ||
         snap.osProxyKind !== prefs.lastKnownOSProxyKind
@@ -148,23 +140,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       routes = prefs.paused ? {} : computed.routes;
       state.pslListed = Boolean(snap.pslListed);
       state.multiPenWarning = shouldWarnMultiPenPrePsl(nextEntries, { pslListed: state.pslListed });
-      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
-      if (!prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0) {
-        adminRoute = { host: snap.adminHost, port: snap.adminPort };
-      }
     } else {
       state.osProxyConflict = prefs.lastKnownOSProxyConflict;
       state.osProxyKind = prefs.lastKnownOSProxyKind;
-      state.adminHost = "";
-      state.adminPort = 0;
       state.pslListed = false;
       state.multiPenWarning = false;
       nextEntries = [];
       routes = {};
-      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
-      adminRoute = null;
     }
-    state.dashboardAllowed = dashboardAllowed;
 
     // Inspect levelOfControl before writing chrome.proxy.settings so we never
     // silently override another VPN/proxy extension or organization policy.
@@ -205,11 +188,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
     // p.hogpen.network and *.p.hogpen.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
-    const isV2 = Boolean(snap && snap.v2);
-    const pacData = buildPACScript(routes, adminRoute, {
-      v2EphemeralPorts: isV2,
-      v2Only: isV2,
-    });
+    const pacData = buildPACScript(routes);
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",
@@ -272,8 +251,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         nativePort = null;
         lastSnapshot = null;
         state.connected = false;
-        state.adminHost = "";
-        state.adminPort = 0;
         state.nativeError = errMsg;
         // If the native host was uninstalled/missing, clear any persisted OS proxy
         // conflict flag so Chrome does not stay stepped aside forever, and stop
@@ -302,8 +279,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       nativePort = null;
       lastSnapshot = null;
       state.connected = false;
-      state.adminHost = "";
-      state.adminPort = 0;
       state.nativeError = errMsg;
       hostMissing = HOST_MISSING_RE.test(errMsg);
       applyProxyConfig().finally(() => settleRefreshWaiters(seq));
@@ -392,7 +367,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         area === "local" &&
         (changes[STORAGE_KEYS.paused] ||
           changes[STORAGE_KEYS.enabledZones] ||
-          changes[STORAGE_KEYS.allowDashboard] ||
           changes[STORAGE_KEYS.allowOSProxyOverride])
       ) {
         applyProxyConfig().catch(() => {});

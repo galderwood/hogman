@@ -15,10 +15,6 @@ export function createInitialState(browser) {
     osProxyConflict: false,
     osProxyKind: "",
     allowOSProxyOverride: false,
-    allowDashboard: false,
-    dashboardAllowed: false,
-    adminHost: "",
-    adminPort: 0,
     pslListed: false,
     multiPenWarning: false,
     entries: [],
@@ -93,7 +89,8 @@ export function describePenDetail(entry) {
     return "blocked (unverified port listener)";
   }
   if (entry.deleted) {
-    return `run ~/hogman leave ${entry.zone}`;
+    const pen = entry.pen || entry.zone;
+    return `run hogman leave ${pen}`;
   }
   if (entry.quarantined) {
     return "quarantined (run hogman recover)";

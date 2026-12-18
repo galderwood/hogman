@@ -159,11 +159,12 @@ test("Chrome cold-start get_state waits for initial watch snapshot and pushes up
     assert.equal(keepOpen, true);
   });
 
-  // Deliver snapshot asynchronously.
+  // Deliver V2 snapshot asynchronously.
   setTimeout(() => {
     fake.ports[0].emitMessage({
       ok: true,
-      pens: [{ zone: "alpha.p.hogpen.network", port: 18001, up: true, hosted: true }],
+      version: "2",
+      pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54301, up: true }],
     });
   }, 15);
 
@@ -171,7 +172,7 @@ test("Chrome cold-start get_state waits for initial watch snapshot and pushes up
   assert.equal(replied.state.entries.length, 1);
   assert.equal(replied.state.entries[0].zone, "alpha.p.hogpen.network");
   assert.equal(replied.state.entries[0].routeStatus, "active");
-  assert.ok(fake.pacCalls.at(-1).value.pacScript.data.includes("PROXY 127.0.0.1:18001"));
+  assert.ok(fake.pacCalls.at(-1).value.pacScript.data.includes("PROXY 127.0.0.1:54301"));
   assert.ok(fake.sentMessages.some((m) => m.type === "state_updated"));
   assert.equal(fake.badge.text, "1");
 });
@@ -293,62 +294,7 @@ test("Chrome onProxyError throttles native refresh probes", async (t) => {
   assert.equal(fake.ports[0].posted.filter((m) => m.op === "list_pens").length, 2);
 });
 
-test("Chrome background gates admin PAC route behind per-profile enablement and clears when paused or disconnected", async (t) => {
-  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
-  const fake = makeFakeChrome();
-  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
-  t.after(() => ctrl.destroy());
-
-  ctrl.connectWatch();
-  fake.ports[0].emitMessage({
-    ok: true,
-    admin_host: "admin-k7m3x5p2q4w6.p.hogpen.network",
-    admin_port: 18444,
-    pens: [{ zone: "alpha.p.hogpen.network", port: 18444, up: true, hosted: true }],
-  });
-  await ctrl.applyProxyConfig();
-
-  // Zero-pen profile with allowDashboard=false MUST fail closed on admin_host!
-  assert.equal(ctrl.state.adminHost, "admin-k7m3x5p2q4w6.p.hogpen.network");
-  assert.equal(ctrl.state.adminPort, 18444);
-  assert.equal(ctrl.state.dashboardAllowed, false);
-  const pacZeroPen = fake.pacCalls.at(-1).value.pacScript.data;
-  assert.ok(!pacZeroPen.includes("admin-k7m3x5p2q4w6.p.hogpen.network"));
-  assert.ok(!pacZeroPen.includes("18444"));
-
-  // Explicit per-profile allowDashboard enables admin PAC route while pens remain blocked.
-  fake.storage[STORAGE_KEYS.allowDashboard] = true;
-  await ctrl.applyProxyConfig();
-  assert.equal(ctrl.state.dashboardAllowed, true);
-  const pacOptIn = fake.pacCalls.at(-1).value.pacScript.data;
-  assert.ok(pacOptIn.includes('"admin-k7m3x5p2q4w6.p.hogpen.network"'));
-  assert.ok(pacOptIn.includes('"PROXY 127.0.0.1:18444"'));
-
-  // Turning off allowDashboard and enabling a pen in this profile also enables admin PAC route.
-  fake.storage[STORAGE_KEYS.allowDashboard] = false;
-  fake.storage[STORAGE_KEYS.enabledZones] = { "alpha.p.hogpen.network": true };
-  await ctrl.applyProxyConfig();
-  assert.equal(ctrl.state.dashboardAllowed, true);
-  const pacActive = fake.pacCalls.at(-1).value.pacScript.data;
-  assert.ok(pacActive.includes('"admin-k7m3x5p2q4w6.p.hogpen.network"'));
-  assert.ok(pacActive.includes('"PROXY 127.0.0.1:18444"'));
-
-  // Pausing removes admin route from PAC (fail closed).
-  fake.storage[STORAGE_KEYS.paused] = true;
-  await ctrl.applyProxyConfig();
-  const pacPaused = fake.pacCalls.at(-1).value.pacScript.data;
-  assert.ok(!pacPaused.includes("admin-k7m3x5p2q4w6.p.hogpen.network"));
-  assert.ok(!pacPaused.includes("18444"));
-
-  // Disconnect clears adminHost/adminPort in state.
-  fake.storage[STORAGE_KEYS.paused] = false;
-  fake.ports[0].emitDisconnect("native host exited");
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(ctrl.state.adminHost, "");
-  assert.equal(ctrl.state.adminPort, 0);
-});
-
-test("Chrome background enforces v2Only fail-closed multi-label routing and supports digit-leading V2 pen 42farm", async (t) => {
+test("Chrome background enforces strict V2 single-label PAC routing, supports digit-leading pen 42farm, and fails closed on pause", async (t) => {
   const vm = await import("node:vm");
   const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
   const fake = makeFakeChrome({
@@ -368,8 +314,7 @@ test("Chrome background enforces v2Only fail-closed multi-label routing and supp
   await ctrl.applyProxyConfig();
 
   const pacData = fake.pacCalls.at(-1).value.pacScript.data;
-  assert.ok(pacData.includes("var V2_ONLY = true;"), "V2 snapshot must enable v2Only in PAC");
-  const ctx = { dnsDomainIs: (h, d) => h.endsWith(d) };
+  const ctx = {};
   vm.runInNewContext(pacData, ctx);
   assert.equal(
     ctx.FindProxyForURL("https://app--42farm.p.hogpen.network/", "app--42farm.p.hogpen.network"),
@@ -383,4 +328,20 @@ test("Chrome background enforces v2Only fail-closed multi-label routing and supp
     ctx.FindProxyForURL("https://a.b--42farm.p.hogpen.network/", "a.b--42farm.p.hogpen.network"),
     "PROXY 127.0.0.1:1",
   );
+  assert.equal(
+    ctx.FindProxyForURL("https://admin-k7m3x5p2q4w6.p.hogpen.network/", "admin-k7m3x5p2q4w6.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+
+  // Pausing clears active pen routes and fails closed.
+  fake.storage[STORAGE_KEYS.paused] = true;
+  await ctrl.applyProxyConfig();
+  const pacPaused = fake.pacCalls.at(-1).value.pacScript.data;
+  const pausedCtx = {};
+  vm.runInNewContext(pacPaused, pausedCtx);
+  assert.equal(
+    pausedCtx.FindProxyForURL("https://app--42farm.p.hogpen.network/", "app--42farm.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+  assert.equal(pausedCtx.FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 });

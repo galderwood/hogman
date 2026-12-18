@@ -18,24 +18,23 @@ test("shared constants and initial state defaults", () => {
     "*://p.hogpen.network/*",
   ]);
   assert.equal(STORAGE_KEYS.enabledZones, "enabledZones");
-  assert.equal(STORAGE_KEYS.allowDashboard, "allowDashboard");
+  assert.equal("allowDashboard" in STORAGE_KEYS, false);
 
   const chrome = createInitialState("chrome");
   assert.equal(chrome.browser, "chrome");
   assert.equal(chrome.incognitoAllowed, true);
   assert.equal(chrome.proxyError, "");
-  assert.equal(chrome.allowDashboard, false);
-  assert.equal(chrome.dashboardAllowed, false);
-  assert.equal(chrome.adminHost, "");
-  assert.equal(chrome.adminPort, 0);
+  assert.equal("allowDashboard" in chrome, false);
+  assert.equal("adminHost" in chrome, false);
+  assert.equal("adminPort" in chrome, false);
   assert.deepEqual(chrome.entries, []);
 
   const firefox = createInitialState("firefox");
   assert.equal(firefox.browser, "firefox");
   assert.equal(firefox.incognitoAllowed, false);
   assert.equal(firefox.proxyError, "");
-  assert.equal(firefox.adminHost, "");
-  assert.equal(firefox.adminPort, 0);
+  assert.equal("adminHost" in firefox, false);
+  assert.equal("adminPort" in firefox, false);
 });
 
 test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then active count", () => {
@@ -151,11 +150,15 @@ test("createSerializedRunner coalesces overlapping calls into one trailing rerun
 test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(describePenDetail({ squatted: true, port: 0, allowedByProfile: true }), "blocked (unverified port listener)");
   assert.equal(
-    describePenDetail({ deleted: true, zone: "gone.p.hogpen.network", port: 0, allowedByProfile: true }),
-    "run ~/hogman leave gone.p.hogpen.network",
+    describePenDetail({ deleted: true, pen: "gone", zone: "gone.p.hogpen.network", port: 0, allowedByProfile: true }),
+    "run hogman leave gone",
   );
-  assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: false }), "blocked in this profile");
-  assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: true }), "127.0.0.1:18000");
+  assert.equal(
+    describePenDetail({ quarantined: true, pen: "quar", zone: "quar.p.hogpen.network", port: 0, allowedByProfile: true }),
+    "quarantined (run hogman recover)",
+  );
+  assert.equal(describePenDetail({ squatted: false, port: 54321, allowedByProfile: false }), "blocked in this profile");
+  assert.equal(describePenDetail({ squatted: false, port: 54321, allowedByProfile: true }), "127.0.0.1:54321");
   assert.equal(describePenDetail({ squatted: false, port: 0, allowedByProfile: true }), "unavailable");
 
   assert.deepEqual(

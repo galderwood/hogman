@@ -2,7 +2,7 @@
 
 Minimal Manifest V3 browser extension for Chrome, Brave, Edge, Arc, Vivaldi, Chromium, Firefox (140+), and LibreWolf that routes your Hogman pen sites (`*.p.hogpen.network`) straight to your local `hogman` V2 proxy — even while an OS VPN (ProtonVPN, Mullvad, corporate VPNs) is connected and overriding system proxy settings.
 
-> **Status:** Published on the Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`), with Firefox Add-ons (AMO, `hogman-browser@hogman.network`) review pending. Developers can also build and load unpacked builds locally from `browser-ext/dist/` using the steps below.
+> **Status (v0.2.0, V2-only):** Targets Hogman V2 `*.p.hogpen.network` pens exclusively (legacy V1 routing and the in-extension dashboard link have been removed; run `hogman admin` for on-demand pen administration). Packaged for the Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`) and Firefox Add-ons (AMO, `hogman-browser@hogman.network`); developers can also build and load unpacked builds locally from `browser-ext/dist/` using the steps below.
 >
 > **Scope (hosted `*.p.hogpen.network` only):** The published store builds cover hosted `*.p.hogpen.network` pens exclusively so extension permissions stay minimal (no `<all_urls>`). Pens on any other domain (such as staging environments or custom/self-hosted domains) are ignored by the store build — use a local PAC (`hogman share pac`), or build an unpacked staging extension with `--zone-suffix` below.
 
@@ -65,7 +65,7 @@ To test the extension against a non-production pens zone (without widening the p
 python3 browser-ext/build.py --zone-suffix pens.staging.example
 ```
 
-This creates **unpacked-only** builds (`Hogman (staging)`) under `browser-ext/dist/staging/chrome/` and `browser-ext/dist/staging/firefox/` — no `.zip` archives or `SHA256SUMS` are produced, and `browser-ext/src/` is never modified. Its `HOSTED_ZONE_RE`, Firefox `host_permissions`, fail-closed PAC rule, and popup labels are scoped exclusively to `*.<zone-suffix>`.
+This creates **unpacked-only** builds (`Hogman (staging)`) under `browser-ext/dist/staging/chrome/` and `browser-ext/dist/staging/firefox/` — no `.zip` archives or `SHA256SUMS` are produced, and `browser-ext/src/` is never modified. Its `ZONE_SUFFIX` validation, Firefox `host_permissions`, fail-closed PAC rule, and popup labels are scoped exclusively to `*.<zone-suffix>`.
 
 1. Load the unpacked directory into a **separate browser profile** so staging pens stay isolated from production profiles.
 2. Using a debug build of `hogman`, register the staging extension ID in the manifest AND launch the browser with `HOGMAN_DEV_EXT_IDS` set to that exact ID (both mechanisms are compiled out of release builds):

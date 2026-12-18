@@ -31,9 +31,7 @@ use hogman_dag::log::{
 };
 use hogman_dag::names::compute_dns_scope_commit;
 use hogman_dag::recovery::GeneratedRecoveryBundle;
-use hogman_dag::state::{
-    AcmeGrantCheck, AuthorityState, EntryVerifier, StrictV2Verifier,
-};
+use hogman_dag::state::{AcmeGrantCheck, AuthorityState, EntryVerifier, StrictV2Verifier};
 use hogman_dag::{DagError, PROTOCOL_VERSION, Result};
 
 struct TestDevice {
@@ -165,6 +163,7 @@ impl PenHarness {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -278,6 +277,7 @@ impl PenHarness {
                 key_commit: kc,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: BTreeSet::new(),
             })),
         )
     }
@@ -357,10 +357,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
         }),
     );
     fx.state.apply_entry(e5, None).unwrap();
-    assert_eq!(
-        fx.state.active_grants()[&g_admin].issuer_pubkey,
-        admin.pk
-    );
+    assert_eq!(fx.state.active_grants()[&g_admin].issuer_pubkey, admin.pk);
 
     let g_owner_sub = GrantId::generate().unwrap();
     let e6 = fx.sign_next(
@@ -426,7 +423,9 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
         decoded_blob.active_grants[&g_root].issuer_pubkey,
         fx.owner_sk.public_key()
     );
-    fx.state.apply_entry(cp_entry.clone(), Some(cp_blob.clone())).unwrap();
+    fx.state
+        .apply_entry(cp_entry.clone(), Some(cp_blob.clone()))
+        .unwrap();
 
     // All three grants succeed before revocation.
     fx.state
@@ -560,6 +559,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -794,6 +794,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1049,6 +1050,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1417,6 +1419,7 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1510,6 +1513,7 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
+        owner_ek: None,
     };
     let canon_bytes = snap.to_canonical_cbor().unwrap();
     assert_eq!(

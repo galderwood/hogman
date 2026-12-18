@@ -9,9 +9,9 @@ use anyhow::bail;
 use hogman_dag::{ScopeSalt, SubPenId, compute_dns_scope_commit};
 
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, create_subpen, issue_cert_grant, parse_pen_target,
-    prepare_issue_grant_target, prepare_subpen_handle_targets, subpen_add_handle,
-    subpen_remove_handle,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, SubpenTargetSelector, create_subpen, issue_cert_grant,
+    parse_pen_target, prepare_issue_grant_target, prepare_subpen_targets, subpen_add_target,
+    subpen_remove_target,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
@@ -123,6 +123,7 @@ pub async fn execute_subpen_with_io<IO: ApprovePromptIo>(
         using_default_state_dir: false,
         json,
         allow_insecure_http,
+        config: crate::config::load_config(state_dir, allow_insecure_http).unwrap_or_default(),
     };
     run_subpen_with_io(&ctx, action, interactive, io).await
 }
@@ -211,6 +212,8 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
         SubpenCommand::Add {
             target,
             handle,
+            handle_flag,
+            server,
             no_auto_renew,
             yes,
             offline,
@@ -219,6 +222,17 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
             if parsed.subpen_slug.is_none() {
                 bail!("expected <pen>/<subpen> target (got '{target}')");
             }
+            let effective_handle = handle.or(handle_flag);
+            let selector = match (effective_handle.as_deref(), server.as_deref()) {
+                (Some(h), None) => SubpenTargetSelector::MemberHandle(h),
+                (None, Some(s)) => SubpenTargetSelector::ServerDevice(s),
+                (None, None) => bail!(
+                    "pass either a member handle (`hogman subpen add {target} <handle>`) or `--server <device>` (`hogman subpen add {target} --server <device>`)"
+                ),
+                (Some(_), Some(_)) => {
+                    bail!("cannot pass both a member handle and `--server`; pass one or the other")
+                }
+            };
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
 
@@ -226,18 +240,19 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
                 if !interactive {
                     bail!("non-interactive `hogman subpen add` requires --yes");
                 }
-                let preview = prepare_subpen_handle_targets(
+                let preview = prepare_subpen_targets(
                     &mut store,
                     &keychain,
                     &parsed,
-                    &handle,
+                    selector,
+                    true,
                     offline,
                     ctx.allow_insecure_http,
                 )
                 .await?;
                 let mut prompt = format!(
                     "Add '{}' to Sub-Pen '{}/{}':\n",
-                    sanitize_cli_display(&handle),
+                    sanitize_cli_display(&selector.display_label()),
                     sanitize_cli_display(&preview.pen_slug),
                     sanitize_cli_display(&preview.subpen_slug),
                 );
@@ -252,7 +267,7 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
                         role,
                         dev.fingerprint,
                     ));
-                    if dev.is_host {
+                    if matches!(selector, SubpenTargetSelector::ServerDevice(_)) && dev.is_host {
                         prompt.push_str(&format!(
                             "    -> grants HTTPS certificates for {} for {} days{}\n",
                             sanitize_cli_display(&preview.cert_scope_pattern),
@@ -276,11 +291,11 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
                 }
             }
 
-            let out = subpen_add_handle(
+            let out = subpen_add_target(
                 &mut store,
                 &keychain,
                 &parsed,
-                &handle,
+                selector,
                 no_auto_renew,
                 offline,
                 ctx.allow_insecure_http,
@@ -305,6 +320,8 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
         SubpenCommand::Remove {
             target,
             handle,
+            handle_flag,
+            server,
             yes,
             offline,
         } => {
@@ -312,6 +329,17 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
             if parsed.subpen_slug.is_none() {
                 bail!("expected <pen>/<subpen> target (got '{target}')");
             }
+            let effective_handle = handle.or(handle_flag);
+            let selector = match (effective_handle.as_deref(), server.as_deref()) {
+                (Some(h), None) => SubpenTargetSelector::MemberHandle(h),
+                (None, Some(s)) => SubpenTargetSelector::ServerDevice(s),
+                (None, None) => bail!(
+                    "pass either a member handle (`hogman subpen remove {target} <handle>`) or `--server <device>` (`hogman subpen remove {target} --server <device>`)"
+                ),
+                (Some(_), Some(_)) => {
+                    bail!("cannot pass both a member handle and `--server`; pass one or the other")
+                }
+            };
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
 
@@ -319,18 +347,19 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
                 if !interactive {
                     bail!("non-interactive `hogman subpen remove` requires --yes");
                 }
-                let preview = prepare_subpen_handle_targets(
+                let preview = prepare_subpen_targets(
                     &mut store,
                     &keychain,
                     &parsed,
-                    &handle,
+                    selector,
+                    false,
                     offline,
                     ctx.allow_insecure_http,
                 )
                 .await?;
                 let mut prompt = format!(
                     "Remove '{}' from Sub-Pen '{}/{}':\n",
-                    sanitize_cli_display(&handle),
+                    sanitize_cli_display(&selector.display_label()),
                     sanitize_cli_display(&preview.pen_slug),
                     sanitize_cli_display(&preview.subpen_slug),
                 );
@@ -363,11 +392,11 @@ async fn run_subpen_with_io<IO: ApprovePromptIo>(
                 }
             }
 
-            let out = subpen_remove_handle(
+            let out = subpen_remove_target(
                 &mut store,
                 &keychain,
                 &parsed,
-                &handle,
+                selector,
                 offline,
                 ctx.allow_insecure_http,
             )

@@ -30,13 +30,19 @@ fn enforces_https_by_default_and_loopback_only_insecure_opt_in() {
         "non-loopback http:// MUST fail even with allow_insecure_http=true"
     );
     assert!(
-        RegistryClient::new(Url::parse("https://registry.example.net/?a=1").unwrap(), false)
-            .is_err(),
+        RegistryClient::new(
+            Url::parse("https://registry.example.net/?a=1").unwrap(),
+            false
+        )
+        .is_err(),
         "base URL with query string must be rejected"
     );
     assert!(
-        RegistryClient::new(Url::parse("https://user:pass@registry.example.net").unwrap(), false)
-            .is_err(),
+        RegistryClient::new(
+            Url::parse("https://user:pass@registry.example.net").unwrap(),
+            false
+        )
+        .is_err(),
         "base URL with credentials must be rejected"
     );
 }
@@ -44,8 +50,7 @@ fn enforces_https_by_default_and_loopback_only_insecure_opt_in() {
 #[test]
 fn normalized_url_authority_matches_registry_rules() {
     assert_eq!(
-        normalized_url_authority(&Url::parse("https://Registry.Example.Net:443").unwrap())
-            .unwrap(),
+        normalized_url_authority(&Url::parse("https://Registry.Example.Net:443").unwrap()).unwrap(),
         "registry.example.net"
     );
     assert_eq!(
@@ -135,8 +140,8 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
     let long_msg = "A".repeat(MAX_ERROR_BODY_BYTES + 64);
     let oversized_json = format!(r#"{{"error":"{long_msg}"}}"#);
     assert!(oversized_json.len() > MAX_ERROR_BODY_BYTES);
-    let err = ensure_success_status(StatusCode::BAD_GATEWAY, oversized_json.as_bytes())
-        .unwrap_err();
+    let err =
+        ensure_success_status(StatusCode::BAD_GATEWAY, oversized_json.as_bytes()).unwrap_err();
     match err {
         RegistryClientError::HttpStatus { status, message } => {
             assert_eq!(status, 502);
@@ -214,15 +219,8 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
             initial_device_ek: dev_ek.clone(),
             initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
             initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(
-                &gmk,
-                &dev_ek,
-                &group_id,
-                1,
-                1,
-                &dev_sk.public_key(),
-            )
-            .unwrap(),
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_sk.public_key())
+                .unwrap(),
             recovery_wrap: wrap_gmk(
                 &gmk,
                 &rec_bundle.ek_recovery,
@@ -255,6 +253,7 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -357,7 +356,12 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         if st.pad_page_bytes > body.len() {
             body.resize(st.pad_page_bytes, b' ');
         }
-        (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response()
     };
 
     // 1. Entry count cap: 6 entries across pages of 2 -> cap 3 MUST fail closed; cap 6 succeeds.
@@ -498,7 +502,8 @@ async fn invite_token_redaction_and_409_conflict_and_fetch_bundle_bounds() {
         .expect_err("409 conflict must fail closed");
     let conflict_msg = conflict_err.to_string();
     assert!(
-        conflict_msg.contains("invite key was already used (single-use invite token may have leaked)"),
+        conflict_msg
+            .contains("invite key was already used (single-use invite token may have leaked)"),
         "unexpected 409 message: {conflict_msg}"
     );
     assert!(
@@ -540,8 +545,8 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
         GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, InviteId,
         InviteSecret, InviteSubmission, InviteSubmissionMeta, LogOp, PROTOCOL_VERSION, SigAlg,
         SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit,
-        compute_submit_token_hash, decrypt_invite_bundle, encrypt_directory,
-        encrypt_invite_bundle, hash_fetch_token, sign_device_pop, wrap_gmk,
+        compute_submit_token_hash, decrypt_invite_bundle, encrypt_directory, encrypt_invite_bundle,
+        hash_fetch_token, sign_device_pop, wrap_gmk,
     };
 
     let registry = crate::mock_registry::MockRegistry::start().await;
@@ -549,9 +554,11 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
 
     // 1. Create pen on mock registry.
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let dev_sk = Ed25519SecretKey::generate().unwrap();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
@@ -613,12 +620,16 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
     .unwrap();
     let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
-    let created = client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
+    let created = client
+        .create_pen(&sk_owner, &genesis, &[], None)
+        .await
+        .unwrap();
     assert_eq!(created.seq, 1);
 
     // 2. Register 1-key invite with encrypted bundle.
@@ -642,6 +653,9 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
         owner_epoch: 1,
         owner_dir_seq: 0,
         active_pk_owner: None,
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     let enc_bundle = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
     let fth = hash_fetch_token(&secret.fetch_token());
@@ -727,9 +741,16 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
     .unwrap()
     .to_canonical_cbor()
     .unwrap();
-    let put_ok = client.put_directory(&group_id, &sk_owner, &dir_cbor).await.unwrap();
+    let put_ok = client
+        .put_directory(&group_id, &sk_owner, &dir_cbor)
+        .await
+        .unwrap();
     assert_eq!(put_ok.dir_seq, 1);
-    let got_dir = client.get_directory(&group_id, &dev_sk).await.unwrap().unwrap();
+    let got_dir = client
+        .get_directory(&group_id, &dev_sk)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got_dir, dir_cbor);
     let replay_dir_err = client
         .put_directory(&group_id, &sk_owner, &dir_cbor)
@@ -754,9 +775,11 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
     let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_kem = HybridKemKeyPair::generate().unwrap();
     let host_ek = host_kem.public_key().unwrap();
@@ -826,12 +849,16 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
     .unwrap();
 
-    client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
+    client
+        .create_pen(&sk_owner, &genesis, &[], None)
+        .await
+        .unwrap();
 
     let payload = HostSharesPayload {
         group_id,

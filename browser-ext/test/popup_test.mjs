@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { computeEffectiveRoutes, maybeAutoEnableSolePen, sanitizeNativeSnapshot } from "../src/shared/pac.js";
 import { createPopupController } from "../src/shared/popup.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 class FakeElement {
   constructor(tag, id = "") {
@@ -959,4 +965,86 @@ test("popup displays explicit non-clickable notice when shares are omitted or ex
   for (const n of notices) {
     assert.equal(collectMatching(n, (e) => e.tag === "a").length, 0, "omitted notice must be non-clickable");
   }
+});
+
+test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enable it, and popup.html copy matches v0.2.2", async () => {
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../src/shared/popup.html"), "utf8");
+  assert.match(
+    popupHtml,
+    /Your first pen is enabled automatically in a new profile\. Additional pens start blocked until you enable them\./,
+  );
+  assert.equal(popupHtml.includes("Blocked by default in each browser profile."), false);
+
+  const { doc, byId } = makeFakePopupDOM();
+  const storage = {}; // fresh profile: STORAGE_KEYS.enabledZones is undefined
+  const rawSnapshot = {
+    ok: true,
+    version: "2",
+    pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54321, up: true }],
+  };
+
+  function computeBackgroundState() {
+    const snap = sanitizeNativeSnapshot(rawSnapshot);
+    const autoEnable = maybeAutoEnableSolePen(snap.pens, storage[STORAGE_KEYS.enabledZones]);
+    if (autoEnable.shouldPersist) {
+      storage[STORAGE_KEYS.enabledZones] = autoEnable.enabledZones;
+    }
+    const { entries } = computeEffectiveRoutes(snap.pens, { enabledZones: autoEnable.enabledZones });
+    return {
+      browser: "chrome",
+      paused: false,
+      nativeError: "",
+      proxyError: "",
+      conflict: "",
+      conflictDetail: "",
+      incognitoAllowed: true,
+      missingHostPermission: false,
+      entries,
+    };
+  }
+
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return { state: computeBackgroundState() };
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of keys) out[k] = storage[k];
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storage, obj);
+        },
+      },
+    },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  // First load on fresh profile auto-enables sole pen.
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+  let boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].checked, true);
+
+  // User unchecks sole pen -> popup persists explicit empty object {} (NOT undefined).
+  boxes[0].checked = false;
+  await boxes[0].onchange();
+
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  assert.equal(STORAGE_KEYS.enabledZones in storage, true);
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
+
+  // Clicking Refresh or reopening popup must keep the pen unchecked and blocked.
+  await byId.refresh.onclick();
+  await ctrl.load();
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
 });

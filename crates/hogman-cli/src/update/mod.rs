@@ -14,9 +14,10 @@ use anyhow::{Context, bail};
 
 pub use download::{
     DEFAULT_RELEASES_BASE_URL, GITHUB_ALLOWED_REDIRECT_HOSTS, HOSTD_BINARY_NAME, UpdateOutcome,
-    apply_update, build_update_http_client, check_for_update, check_for_update_with_sibling,
-    normalize_requested_version, platform_asset_name, platform_hostd_asset_name,
-    validate_releases_base_url,
+    apply_update, apply_update_with_proxy, build_update_http_client,
+    build_update_http_client_with_proxy, check_for_update, check_for_update_with_proxy,
+    check_for_update_with_sibling, normalize_requested_version, platform_asset_name,
+    platform_hostd_asset_name, validate_releases_base_url,
 };
 pub use verifier::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SIG_LEN, MAX_BINARY_BYTES, MAX_MANIFEST_BYTES,

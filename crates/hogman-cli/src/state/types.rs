@@ -34,11 +34,7 @@ pub fn is_loopback_control_plane_host(url: &Url) -> bool {
 /// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`, `ns1_url`),
 /// refusing plaintext `http://` unless `allow_insecure_http` is explicitly set AND the
 /// target host is strictly loopback (`127.0.0.1`, `::1`, `localhost`) (`#4322 #12`, `#4324`).
-pub fn validate_control_plane_url(
-    label: &str,
-    url: &Url,
-    allow_insecure_http: bool,
-) -> Result<()> {
+pub fn validate_control_plane_url(label: &str, url: &Url, allow_insecure_http: bool) -> Result<()> {
     if url.host_str().is_none() {
         return Err(CliError::Config(format!("{label} missing host")));
     }
@@ -97,6 +93,9 @@ pub enum KeyKind {
     /// Cold primary Owner Ed25519 signing key (`sk_owner`), strictly separate from
     /// per-pen HKDF transport keys.
     OwnerSigningKey,
+    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` decapsulation keypair (`owner_dk` /
+    /// `owner_ek`) used exclusively to open member-initiated `device add` envelopes.
+    OwnerHybridKemKey,
     /// Hot 32-byte device master seed used to HKDF-derive per-pen `sk_transport` keys.
     DeviceTransportMasterSeed,
     /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
@@ -170,6 +169,15 @@ impl KeychainSlot {
         }
     }
 
+    /// Slot for a pen Owner's local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` /
+    /// `owner_ek`, strictly owner-local and never synchronized off-device).
+    pub const fn owner_kem_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::OwnerHybridKemKey,
+            group_id: Some(group_id),
+        }
+    }
+
     /// Slot for the device's transport master seed (HKDF input for per-pen `sk_transport`).
     pub const fn device_transport_master_seed() -> Self {
         Self {
@@ -198,6 +206,7 @@ impl KeychainSlot {
     pub fn slot_id(&self) -> String {
         let prefix = match self.kind {
             KeyKind::OwnerSigningKey => "owner-sk",
+            KeyKind::OwnerHybridKemKey => "owner-hybrid-kem",
             KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
             KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
             KeyKind::PenGroupMetadataKey => "pen-gmk",
@@ -218,12 +227,8 @@ pub trait KeychainStore: fmt::Debug + Send + Sync {
 
     /// Stores secret bytes in `slot`, failing closed unless `policy` is
     /// [`KeySyncPolicy::ThisDeviceOnlyNonSynchronizable`].
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()>;
+    fn store_secret(&self, slot: &KeychainSlot, policy: KeySyncPolicy, secret: &[u8])
+    -> Result<()>;
 
     /// Loads secret bytes from `slot` wrapped in [`Zeroizing`].
     fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>>;
@@ -659,9 +664,7 @@ impl PenClientRecord {
         let head_seq = state.head_seq();
         self.head_seq = head_seq;
         self.head_hash = state.head_hash();
-        self.head_is_checkpoint = state
-            .checkpoint()
-            .is_some_and(|cp| cp.blob.seq == head_seq)
+        self.head_is_checkpoint = state.checkpoint().is_some_and(|cp| cp.blob.seq == head_seq)
             || state
                 .entry(head_seq)
                 .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)));

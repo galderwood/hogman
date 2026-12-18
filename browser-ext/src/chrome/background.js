@@ -2,6 +2,7 @@ import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
 import {
   buildPACScript,
   computeEffectiveRoutes,
+  maybeAutoEnableSolePen,
   sanitizeNativeSnapshot,
   shouldWarnMultiPenPrePsl,
 } from "./pac.js";
@@ -91,7 +92,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     ]);
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
-      enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
+      enabledZones: stored[STORAGE_KEYS.enabledZones],
       allowOSProxyOverride: Boolean(stored[STORAGE_KEYS.allowOSProxyOverride]),
       lastKnownOSProxyConflict: Boolean(stored[STORAGE_KEYS.lastKnownOSProxyConflict]),
       lastKnownOSProxyKind:
@@ -135,7 +136,17 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         });
       }
 
-      const computed = computeEffectiveRoutes(snap.pens, prefs);
+      const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+      if (autoEnable.shouldPersist) {
+        await chromeApi.storage.local.set({
+          [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+        });
+      }
+
+      const computed = computeEffectiveRoutes(snap.pens, {
+        ...prefs,
+        enabledZones: autoEnable.enabledZones,
+      });
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
       state.pslListed = Boolean(snap.pslListed);

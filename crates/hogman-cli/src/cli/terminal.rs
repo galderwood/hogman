@@ -8,51 +8,96 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use anyhow::bail;
 use zeroize::Zeroizing;
 
-use hogman_dag::{MAX_DIRECTORY_DISPLAY_LEN, validate_directory_display_str};
+use hogman_dag::names::validate_pen_slug;
+use hogman_dag::{
+    normalize_and_validate_device_name, normalize_member_handle,
+    sanitize_default_device_name_from_hostname,
+};
+
+use crate::config::HogmanConfig;
+
+use super::approve::ApprovePromptIo;
+
+/// Visibility hint displayed above the interactive `Device name [<default>]:` prompt (`#4675`).
+pub const DEVICE_NAME_VISIBILITY_HINT: &str =
+    "Visible to pen members in the encrypted directory; press Enter to keep default.";
 
 /// Discovers this machine's hostname using pure-Rust safe fallbacks (`HOSTNAME` / `COMPUTERNAME`
-/// env var -> `/etc/hostname` -> `hostname` command -> `"device"`), sanitizing and validating
-/// against [`validate_directory_display_str`].
+/// env var -> `/etc/hostname` -> `hostname` command -> `"device"`), sanitizing via
+/// [`sanitize_default_device_name_from_hostname`] (`^[a-z0-9][a-z0-9-]{0,31}$`).
 pub fn default_device_name() -> String {
     let raw = read_hostname_candidate();
     sanitize_default_device_name(raw.as_deref())
+}
+
+/// Returns `config.device_name` (normalized) if configured, otherwise [`default_device_name`].
+pub fn default_device_name_with_config(config: &HogmanConfig) -> String {
+    config
+        .normalized_device_name()
+        .ok()
+        .flatten()
+        .unwrap_or_else(default_device_name)
 }
 
 pub(crate) fn sanitize_default_device_name(raw: Option<&str>) -> String {
     let Some(candidate) = raw else {
         return "device".to_owned();
     };
-    let trimmed = candidate
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim();
-    if trimmed.is_empty() {
-        return "device".to_owned();
+    let first_line = candidate.lines().next().unwrap_or("");
+    sanitize_default_device_name_from_hostname(first_line)
+}
+
+fn strip_line_endings(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+/// Interactive `Pen name:` prompt for `hogman init` (validates via [`validate_pen_slug`]).
+pub fn prompt_pen_name_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
+    io.write_prompt("Pen name: ")?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled (EOF)");
+    };
+    let entered = strip_line_endings(&line).trim();
+    validate_pen_slug(entered)?;
+    Ok(entered.to_owned())
+}
+
+/// Interactive `Your handle:` prompt for `hogman init` / `hogman join`
+/// (normalizes & validates via [`normalize_member_handle`]).
+pub fn prompt_handle_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
+    io.write_prompt("Your handle: ")?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled (EOF)");
+    };
+    let entered = strip_line_endings(&line);
+    Ok(normalize_member_handle(entered)?)
+}
+
+/// Interactive `Device name [<default>]:` prompt (`#4675`):
+/// - Displays [`DEVICE_NAME_VISIBILITY_HINT`]
+/// - Pressing Enter keeps `default`
+/// - Any typed input is strictly validated via [`normalize_and_validate_device_name`]
+///   (rejects invalid/over-long inputs; NEVER silently truncates).
+pub fn prompt_device_name_with_io<IO: ApprovePromptIo>(
+    default: &str,
+    io: &mut IO,
+) -> anyhow::Result<String> {
+    io.write_prompt(&format!("{DEVICE_NAME_VISIBILITY_HINT}\n"))?;
+    io.write_prompt(&format!(
+        "Device name [{}]: ",
+        sanitize_cli_display(default)
+    ))?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled (EOF)");
+    };
+    let entered = strip_line_endings(&line);
+    if entered.is_empty() {
+        return Ok(normalize_and_validate_device_name(default)?);
     }
-    let truncated: String = trimmed
-        .chars()
-        .filter(|ch| {
-            let cp = *ch as u32;
-            cp >= 0x20
-                && cp != 0x7F
-                && !(0x80..=0x9F).contains(&cp)
-                && !matches!(
-                    cp,
-                    0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
-                )
-                && !ch.is_control()
-        })
-        .take(MAX_DIRECTORY_DISPLAY_LEN)
-        .collect();
-    let final_str = truncated.trim().to_owned();
-    if !final_str.is_empty() && validate_directory_display_str("device_name", &final_str).is_ok() {
-        final_str
-    } else {
-        "device".to_owned()
-    }
+    Ok(normalize_and_validate_device_name(entered)?)
 }
 
 fn read_hostname_candidate() -> Option<String> {
@@ -222,7 +267,10 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
         ));
     }
     let text = std::str::from_utf8(&raw).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "secret input is not valid UTF-8")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "secret input is not valid UTF-8",
+        )
     })?;
     Ok(Zeroizing::new(text.trim().to_owned()))
 }
@@ -289,8 +337,9 @@ mod tests {
     #[test]
     fn read_bounded_secret_line_accepts_within_cap_and_rejects_oversized_without_truncation() {
         let exact = "A".repeat(MAX_SECRET_LINE_BYTES as usize);
-        let read_exact = read_bounded_secret_line(Cursor::new(exact.as_bytes()), MAX_SECRET_LINE_BYTES)
-            .expect("exact cap without trailing newline must succeed");
+        let read_exact =
+            read_bounded_secret_line(Cursor::new(exact.as_bytes()), MAX_SECRET_LINE_BYTES)
+                .expect("exact cap without trailing newline must succeed");
         assert_eq!(read_exact.as_str(), exact);
 
         let normal = b"  PIG-AAAA-BBBB\r\nsecond-line-ignored\n";
@@ -300,8 +349,9 @@ mod tests {
         assert_eq!(read_normal.as_str(), "PIG-AAAA-BBBB");
 
         let oversized = format!("{}\n", "B".repeat(MAX_SECRET_LINE_BYTES as usize));
-        let err = read_bounded_secret_line(Cursor::new(oversized.as_bytes()), MAX_SECRET_LINE_BYTES)
-            .expect_err("line exceeding MAX_SECRET_LINE_BYTES must fail without truncating");
+        let err =
+            read_bounded_secret_line(Cursor::new(oversized.as_bytes()), MAX_SECRET_LINE_BYTES)
+                .expect_err("line exceeding MAX_SECRET_LINE_BYTES must fail without truncating");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds"));
 

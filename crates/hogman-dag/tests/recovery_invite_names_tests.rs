@@ -1,6 +1,7 @@
 //! Tests for 24-word BIP-39 offline recovery, 2-step MITM-proof invites,
 //! V2 URL grammar validation, and exact `dns_scope_commit` test vector parity.
 
+use hogman_dag::PROTOCOL_VERSION;
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519SecretKey, EntryHash, Gmk, GroupId, HybridKemKeyPair, ScopeSalt,
@@ -19,7 +20,6 @@ use hogman_dag::recovery::{
     GeneratedRecoveryBundle, RecoveryPhrase, decrypt_recovery_dk, encrypt_recovery_dk,
     recover_gmk_from_entries,
 };
-use hogman_dag::PROTOCOL_VERSION;
 
 #[test]
 fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
@@ -108,6 +108,7 @@ fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner_sk)
@@ -199,7 +200,13 @@ fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
         .expect("honest submission verifies");
     assert_eq!(
         decoded
-            .verify_and_decrypt(&invite_secret, &group_id, &genesis_hash, &pk_owner, &invite_id)
+            .verify_and_decrypt(
+                &invite_secret,
+                &group_id,
+                &genesis_hash,
+                &pk_owner,
+                &invite_id
+            )
             .unwrap(),
         meta
     );
@@ -298,12 +305,7 @@ fn url_grammar_validation_and_dns_scope_commit_test_vector() {
     let sub = ShareLabel::parse("app1--a--pen1").expect("1-char subpen allowed");
     assert_eq!(sub.subpen(), Some("a"));
 
-    let max_label = format!(
-        "{}--{}--{}",
-        "a".repeat(20),
-        "b".repeat(19),
-        "c".repeat(20)
-    );
+    let max_label = format!("{}--{}--{}", "a".repeat(20), "b".repeat(19), "c".repeat(20));
     assert_eq!(max_label.len(), 63);
     let parsed_max = ShareLabel::parse(&max_label).expect("max 63-byte label allowed");
     assert_eq!(parsed_max.as_label(), max_label);
@@ -359,14 +361,12 @@ fn url_grammar_validation_and_dns_scope_commit_test_vector() {
 
     // Exact deterministic dns_scope_commit golden test vector matching Go `ns1` (`v2_grammar.go`) byte-for-byte:
     //   BLAKE3("hogman-v2-dns-scope" || group_id[32] || "eng" || scope_salt[32])
-    let group_id = GroupId::from_hex(
-        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-    )
-    .unwrap();
-    let scope_salt = ScopeSalt::from_hex(
-        "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
-    )
-    .unwrap();
+    let group_id =
+        GroupId::from_hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+            .unwrap();
+    let scope_salt =
+        ScopeSalt::from_hex("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+            .unwrap();
     let commit = compute_dns_scope_commit(&group_id, "eng", &scope_salt).unwrap();
     const EXPECTED_DNS_SCOPE_COMMIT_HEX: &str =
         "cebad8f162a885146750764da1b4f0536f5d41bd3d142cddc32c4b59c4e914b5";
@@ -375,8 +375,7 @@ fn url_grammar_validation_and_dns_scope_commit_test_vector() {
     // Cross-pen and cross-Sub-Pen commitments must differ.
     let other_pen_commit =
         compute_dns_scope_commit(&GroupId([0x12u8; 32]), "eng", &scope_salt).unwrap();
-    let other_subpen_commit =
-        compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+    let other_subpen_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
     let other_salt_commit =
         compute_dns_scope_commit(&group_id, "eng", &ScopeSalt([0x23u8; 32])).unwrap();
     assert_ne!(commit, other_pen_commit);

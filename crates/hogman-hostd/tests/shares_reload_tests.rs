@@ -179,6 +179,7 @@ fn make_test_pen() -> (
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner_sk)
@@ -460,7 +461,10 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
 
     // 3a. Cloud metadata IMDS target
     let mut bad_imds = LocalSharesFile::empty(Some("mypen".to_owned()));
-    bad_imds.upsert_share(LocalShareSpec::web("bad", "http://169.254.169.254/latest/meta-data/"));
+    bad_imds.upsert_share(LocalShareSpec::web(
+        "bad",
+        "http://169.254.169.254/latest/meta-data/",
+    ));
     bad_imds.save_to_file(&shares_path).unwrap();
     assert!(hostd.reload_shares().await.is_err());
 
@@ -483,7 +487,12 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert!(hostd.reload_shares().await.is_err());
 
     // 3d. Corrupt JSON
-    write_strict_owner_file(&shares_path, b"{not valid json", MAX_LOCAL_SHARES_FILE_BYTES).unwrap();
+    write_strict_owner_file(
+        &shares_path,
+        b"{not valid json",
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
     assert!(hostd.reload_shares().await.is_err());
 
     // 3e. Unsafe file permissions (0644) on Unix
@@ -662,11 +671,11 @@ async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_liv
 #[cfg(unix)]
 #[tokio::test]
 async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_binding_live() {
-    use std::collections::BTreeSet;
     use hogman_dag::{
         RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
         sign_genesis_freshness_attestation, sign_pen_slug_binding,
     };
+    use std::collections::BTreeSet;
 
     let tmp = TempTestDir::new("c5-sighup-binding");
     let shares_path = tmp.0.join("shares.json");
@@ -687,10 +696,7 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
         GeneratedRecoveryBundle::generate_for_genesis(&owner1_pk, WrapAlg::X25519MlKem768).unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
-    let host_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let host_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
     let gmk1 = Gmk::generate().unwrap();
     let now_unix = std::time::SystemTime::now()
@@ -743,6 +749,7 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
                 now_unix,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner1_sk)
@@ -800,6 +807,7 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
                 now_unix,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec.sk_recovery)
@@ -832,8 +840,12 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
             "shares_file": shares_path,
             "pid_file": pid_path,
         });
-        write_strict_owner_file(&cfg_path, serde_json::to_vec_pretty(&json).unwrap().as_slice(), 1024 * 1024)
-            .unwrap();
+        write_strict_owner_file(
+            &cfg_path,
+            serde_json::to_vec_pretty(&json).unwrap().as_slice(),
+            1024 * 1024,
+        )
+        .unwrap();
     };
     write_cfg_json(Some(&binding_ep1));
 
@@ -901,7 +913,7 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
 #[cfg(unix)]
 #[tokio::test]
 async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and_rejects_mismatched_pairs()
-{
+ {
     use hogman_dag::{SignupAdmissionVoucher, sign_pen_slug_binding};
 
     let tmp = TempTestDir::new("l1-sighup-admission-pair");

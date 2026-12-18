@@ -22,8 +22,9 @@ use std::time::Duration;
 pub use client::RegistryClient;
 pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
-    ListHostSharesResponse, PutHostSharesResponse, RegisterInviteResponse, RegistryClientError,
-    Result, StoredEntry, StoredHostSharesItem, WrapUpload,
+    ListHostSharesResponse, PendingDeviceAddInviteItem, PutHostSharesResponse,
+    RegisterInviteResponse, RegistryClientError, Result, StoredEntry, StoredHostSharesItem,
+    WrapUpload,
 };
 pub use wire::{canonical_request_auth_message, normalized_url_authority, redact_invite_tokens};
 
@@ -50,6 +51,9 @@ pub const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
 
 /// Hard upper bound on out-of-log `SignedDirectorySnapshot` CBOR payloads (256 KiB).
 pub const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;
+
+/// Hard upper bound on a canonical CBOR `SealedDeviceAddEnvelope` payload (8 KiB).
+pub const MAX_DEVICE_ADD_ENVELOPE_BYTES: usize = 8 * 1024;
 
 /// Hard cumulative upper bound on total HTTP response bytes read across all pagination
 /// pages during a single entries sync (32 MiB).

@@ -53,7 +53,8 @@ struct AdmitPenRequest<'a> {
     code: &'a str,
     group_id: &'a str,
     pen: &'a str,
-    email: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -213,8 +214,29 @@ pub fn read_admission_voucher_file(path: &Path) -> anyhow::Result<SignupAdmissio
     Ok(voucher)
 }
 
+/// Strictly validates a Hogman sign-up claim code against `^PIG-[A-Z0-9]{4}-[A-Z0-9]{4}$`
+/// BEFORE any network call (`#4649`). Never echoes the invalid code in errors.
+pub fn validate_pig_claim_code(raw: &str) -> anyhow::Result<Zeroizing<String>> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = bytes.len() == 13
+        && &bytes[0..4] == b"PIG-"
+        && bytes[4..8]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bytes[8] == b'-'
+        && bytes[9..13]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    if !valid {
+        bail!("invalid sign-up code format: expected PIG-XXXX-XXXX (uppercase letters and digits)");
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
 fn validate_claim_code_text(raw: &[u8]) -> anyhow::Result<Zeroizing<String>> {
-    let text = std::str::from_utf8(raw).map_err(|_| anyhow::anyhow!("claim code is not valid UTF-8"))?;
+    let text =
+        std::str::from_utf8(raw).map_err(|_| anyhow::anyhow!("claim code is not valid UTF-8"))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("claim code must not be empty");
@@ -228,7 +250,7 @@ fn validate_claim_code_text(raw: &[u8]) -> anyhow::Result<Zeroizing<String>> {
     {
         bail!("claim code must be a single token without whitespace or control characters");
     }
-    Ok(Zeroizing::new(trimmed.to_owned()))
+    validate_pig_claim_code(trimmed)
 }
 
 /// Reads a single-use signup claim code from a regular file (`O_NOFOLLOW | O_NONBLOCK`, `<= 256 B`).
@@ -298,15 +320,13 @@ pub(crate) fn validate_adopted_pen_slug(
             }
             Ok(())
         }
-        other => bail!(
-            "signup returned unsupported tier {other:?} (expected free, paid, or work)"
-        ),
+        other => bail!("signup returned unsupported tier {other:?} (expected free, paid, or work)"),
     }
 }
 
 /// Redeems a single-use `PIG-XXXX-XXXX` signup claim code at `POST <signup-url>/api/v2/admit-pen`
-/// for `(group_id, pen, email)` and returns the server-assigned authoritative pen slug, tier,
-/// and structurally verified [`SignupAdmissionVoucher`].
+/// for `(group_id, pen, optional email)` and returns the server-assigned authoritative pen slug,
+/// tier, and structurally verified [`SignupAdmissionVoucher`].
 ///
 /// Enforces:
 /// - `https://` in release builds (loopback IP `http://` only in debug/test builds)
@@ -321,7 +341,20 @@ pub async fn admit_pen_via_signup(
     claim_code: &str,
     group_id: &GroupId,
     pen: &str,
-    email: &str,
+    email: Option<&str>,
+) -> anyhow::Result<AdmittedPen> {
+    admit_pen_via_signup_with_proxy(signup_url, claim_code, group_id, pen, email, None).await
+}
+
+/// Same as [`admit_pen_via_signup`], applying an optional validated upstream proxy strictly
+/// to non-loopback signup endpoints (`#4651` #7).
+pub async fn admit_pen_via_signup_with_proxy(
+    signup_url: &Url,
+    claim_code: &str,
+    group_id: &GroupId,
+    pen: &str,
+    email: Option<&str>,
+    proxy: Option<&Url>,
 ) -> anyhow::Result<AdmittedPen> {
     hogman_net::ensure_crypto_provider();
     validate_signup_url(signup_url)?;
@@ -331,15 +364,17 @@ pub async fn admit_pen_via_signup(
     // before consuming the code, we only enforce `validate_pen_slug(pen)` (`<= MAX_PEN_LEN`)
     // here and enforce `pen.len() + 5 <= MAX_PEN_LEN` once `parsed.tier == "free"` is returned.
     validate_pen_slug(pen)?;
-    let norm_email = validate_signup_email(email)?;
-    let _ = validate_claim_code_text(claim_code.as_bytes())?;
+    let norm_email = email.map(validate_signup_email).transpose()?;
+    let validated_code = validate_claim_code_text(claim_code.as_bytes())?;
 
     let https_only = signup_url.scheme() == "https";
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .https_only(https_only)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(SIGNUP_REQUEST_TIMEOUT)
+        .timeout(SIGNUP_REQUEST_TIMEOUT);
+    let builder = crate::config::apply_proxy_for_upstream(builder, signup_url, proxy)?;
+    let client = builder
         .build()
         .context("failed building signup HTTPS client")?;
 
@@ -349,10 +384,10 @@ pub async fn admit_pen_via_signup(
     );
     let gid_hex = group_id.to_hex();
     let req_body = AdmitPenRequest {
-        code: claim_code,
+        code: &validated_code,
         group_id: &gid_hex,
         pen,
-        email: &norm_email,
+        email: norm_email.as_deref(),
     };
 
     let mut resp = client
@@ -414,9 +449,7 @@ pub async fn admit_pen_via_signup(
     if let Some(ref resp_gid) = parsed.group_id
         && *resp_gid != gid_hex
     {
-        bail!(
-            "signup response group_id {resp_gid:?} does not match expected group_id {gid_hex:?}"
-        );
+        bail!("signup response group_id {resp_gid:?} does not match expected group_id {gid_hex:?}");
     }
     if parsed.voucher.group_id != gid_hex {
         bail!(
@@ -472,7 +505,9 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_signup<F, Fut>(handler: F) -> (Url, CancellationToken, tokio::task::JoinHandle<()>)
+    async fn spawn_mock_signup<F, Fut>(
+        handler: F,
+    ) -> (Url, CancellationToken, tokio::task::JoinHandle<()>)
     where
         F: Fn(serde_json::Value) -> Fut + Clone + Send + Sync + 'static,
         Fut: std::future::Future<Output = (StatusCode, String)> + Send + 'static,
@@ -545,12 +580,12 @@ mod tests {
             .expect("15-char base + 5 == 20 accepted");
 
         for bad_assigned in [
-            "evil-k7m2",     // attacker base slug
-            "myhome-K7M2",   // uppercase suffix
-            "myhome-k7m29",  // 5-char suffix
-            "myhome-k7m",    // 3-char suffix
-            "myhome-k7-2",   // hyphen inside suffix
-            "myhome",        // bare slug without suffix
+            "evil-k7m2",    // attacker base slug
+            "myhome-K7M2",  // uppercase suffix
+            "myhome-k7m29", // 5-char suffix
+            "myhome-k7m",   // 3-char suffix
+            "myhome-k7-2",  // hyphen inside suffix
+            "myhome",       // bare slug without suffix
         ] {
             assert!(
                 validate_adopted_pen_slug("myhome", bad_assigned, "free").is_err(),
@@ -588,10 +623,19 @@ mod tests {
             }
         })
         .await;
-        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
-            .await
-            .expect_err("paid tier must reject attacker slug");
-        assert!(err.to_string().contains("mismatched paid pen slug"), "err: {err}");
+        let err = admit_pen_via_signup(
+            &url,
+            "PIG-AAAA-BBBB",
+            &gid,
+            "myhome",
+            Some("alice@example.com"),
+        )
+        .await
+        .expect_err("paid tier must reject attacker slug");
+        assert!(
+            err.to_string().contains("mismatched paid pen slug"),
+            "err: {err}"
+        );
         cancel.cancel();
         let _ = task.await;
 
@@ -614,10 +658,19 @@ mod tests {
             }
         })
         .await;
-        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "mywork", "alice@example.com")
-            .await
-            .expect_err("work tier must reject attacker slug");
-        assert!(err.to_string().contains("mismatched work pen slug"), "err: {err}");
+        let err = admit_pen_via_signup(
+            &url,
+            "PIG-AAAA-BBBB",
+            &gid,
+            "mywork",
+            Some("alice@example.com"),
+        )
+        .await
+        .expect_err("work tier must reject attacker slug");
+        assert!(
+            err.to_string().contains("mismatched work pen slug"),
+            "err: {err}"
+        );
         cancel.cancel();
         let _ = task.await;
 
@@ -641,10 +694,15 @@ mod tests {
             }
         })
         .await;
-        let admitted =
-            admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, long_paid, "alice@example.com")
-                .await
-                .expect("18-char paid slug must succeed");
+        let admitted = admit_pen_via_signup(
+            &url,
+            "PIG-AAAA-BBBB",
+            &gid,
+            long_paid,
+            Some("alice@example.com"),
+        )
+        .await
+        .expect("18-char paid slug must succeed");
         assert_eq!(admitted.pen, long_paid);
         assert_eq!(admitted.tier, "paid");
         cancel.cancel();
@@ -677,9 +735,14 @@ mod tests {
                 }
             })
             .await;
-            let res =
-                admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
-                    .await;
+            let res = admit_pen_via_signup(
+                &url,
+                "PIG-AAAA-BBBB",
+                &gid,
+                "myhome",
+                Some("alice@example.com"),
+            )
+            .await;
             assert_eq!(
                 res.is_ok(),
                 should_ok,
@@ -692,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn v4_non_json_error_body_reports_status_and_exact_byte_length_without_echoing_or_truncating()
-    {
+     {
         let gid = GroupId::generate().unwrap();
         let secret_html = format!(
             "<html><body>502 INTERNAL-SECRET-SENTINEL-{}</body></html>",
@@ -706,13 +769,21 @@ mod tests {
         })
         .await;
 
-        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
-            .await
-            .expect_err("502 HTML body must fail");
+        let err = admit_pen_via_signup(
+            &url,
+            "PIG-AAAA-BBBB",
+            &gid,
+            "myhome",
+            Some("alice@example.com"),
+        )
+        .await
+        .expect_err("502 HTML body must fail");
         let msg = err.to_string();
         assert!(msg.contains("HTTP 502"), "expected HTTP 502, got: {msg}");
         assert!(
-            msg.contains(&format!("Bad Gateway (non-JSON response body, {expected_len} bytes)")),
+            msg.contains(&format!(
+                "Bad Gateway (non-JSON response body, {expected_len} bytes)"
+            )),
             "expected status reason + exact byte length, got: {msg}"
         );
         assert!(
@@ -725,16 +796,25 @@ mod tests {
 
         // Valid JSON `{"error": "..."}` sanitizes control/BiDi chars without truncating.
         let long_err_tail = "TAIL_MARKER_UNTRUNCATED";
-        let json_err_msg = format!("bad\x1b[31m\u{202E}code-{}-{long_err_tail}", "z".repeat(300));
+        let json_err_msg = format!(
+            "bad\x1b[31m\u{202E}code-{}-{long_err_tail}",
+            "z".repeat(300)
+        );
         let json_body = serde_json::json!({ "error": json_err_msg }).to_string();
         let (url2, cancel2, task2) = spawn_mock_signup(move |_req| {
             let b = json_body.clone();
             async move { (StatusCode::FORBIDDEN, b) }
         })
         .await;
-        let err2 = admit_pen_via_signup(&url2, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
-            .await
-            .expect_err("403 JSON error must fail");
+        let err2 = admit_pen_via_signup(
+            &url2,
+            "PIG-AAAA-BBBB",
+            &gid,
+            "myhome",
+            Some("alice@example.com"),
+        )
+        .await
+        .expect_err("403 JSON error must fail");
         let msg2 = err2.to_string();
         assert!(msg2.contains("HTTP 403"), "got: {msg2}");
         assert!(
@@ -747,5 +827,66 @@ mod tests {
         );
         cancel2.cancel();
         let _ = task2.await;
+    }
+
+    #[tokio::test]
+    async fn phase2b_claim_code_format_and_optional_email_admission() {
+        assert_eq!(
+            validate_pig_claim_code("PIG-AB12-CD34").unwrap().as_str(),
+            "PIG-AB12-CD34"
+        );
+        for bad in [
+            "",
+            "pig-ab12-cd34",
+            "PIG-AB1-CD34",
+            "PIG-AB12-CD345",
+            "HOG-AB12-CD34",
+            "PIG-AB_2-CD34",
+            "PIG-AB 2-CD34",
+        ] {
+            assert!(
+                validate_pig_claim_code(bad).is_err(),
+                "invalid claim code {bad:?} must fail closed"
+            );
+        }
+
+        let gid = GroupId::generate().unwrap();
+        let gid_c = gid;
+        let seen_email_present = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen_bg = std::sync::Arc::clone(&seen_email_present);
+        let (url, cancel, task) = spawn_mock_signup(move |req| {
+            let v = sample_voucher(&gid_c, "myhome-a1b2", "free");
+            let flag = std::sync::Arc::clone(&seen_bg);
+            async move {
+                flag.store(
+                    req.get("email").is_some_and(|val| !val.is_null()),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": gid_c.to_hex(),
+                        "pen": "myhome-a1b2",
+                        "tier": "free",
+                        "voucher": v,
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+
+        let admitted = admit_pen_via_signup(&url, "PIG-AB12-CD34", &gid, "myhome", None)
+            .await
+            .expect("claim code redemption must succeed without email");
+        assert_eq!(admitted.pen, "myhome-a1b2");
+        assert!(
+            !seen_email_present.load(std::sync::atomic::Ordering::SeqCst),
+            "omitted email must not send a non-null email field"
+        );
+
+        cancel.cancel();
+        let _ = task.await;
     }
 }

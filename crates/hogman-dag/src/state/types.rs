@@ -7,9 +7,7 @@ use crate::crypto::{
     DnsScopeCommit, Ed25519PublicKey, EntryHash, GrantId, GroupId, ScopeSalt, SigAlg, SubPenId,
     WrapAlg,
 };
-use crate::log::{
-    CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry, SubPenAdminDelegation,
-};
+use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry, SubPenAdminDelegation};
 use crate::{DagError, Result};
 
 /// Maximum number of non-anchor in-memory rollback snapshots retained alongside the
@@ -109,6 +107,7 @@ pub struct StateSnapshot {
     pub last_spine_seq: u64,
     pub last_spine_hash: EntryHash,
     pub prefix_chain_hash: EntryHash,
+    pub owner_ek_hash: Option<[u8; 32]>,
 }
 
 impl StateSnapshot {
@@ -151,10 +150,7 @@ pub enum EquivocationOutcome {
     /// Active-epoch `pk_owner` equivocation detected; the pen is now frozen until `RotateOwner`.
     Frozen { owner_epoch: u64, seq: u64 },
     /// Conflicting entry signed by a retired owner key from an older epoch; safely ignored.
-    IgnoredRetiredEpoch {
-        retired_owner_epoch: u64,
-        seq: u64,
-    },
+    IgnoredRetiredEpoch { retired_owner_epoch: u64, seq: u64 },
 }
 
 /// Inputs for live `ns1` / `hogman-registry` ACME grant verification against Layer-0 state.

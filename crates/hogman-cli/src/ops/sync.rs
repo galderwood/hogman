@@ -11,9 +11,10 @@ use url::Url;
 
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, Gmk,
-    GroupId, HybridKemKeyPair, SignedDirectorySnapshot, SignedHostShares, derive_pen_transport_key,
-    unwrap_gmk,
+    AuthorityState, CanonicalCbor, CommitOwnerEkOp, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg,
+    SignedDirectorySnapshot, SignedHostShares, UnsignedLogEntry, compute_owner_ek_hash,
+    derive_pen_transport_key, normalize_member_handle, sanitize_device_name_for_render, unwrap_gmk,
 };
 
 use crate::registry_client::{EntriesMeta, RegistryClient, RegistryClientError};
@@ -22,13 +23,16 @@ use crate::state::{
     validate_control_plane_url,
 };
 
+use super::directory::{load_or_hydrate_directory, publish_directory_with_state};
 use super::hostd_config::{
     InitHostdConfigRequest, default_acme_ns1_for_auto_init, init_hostd_config,
     refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
 };
+use super::membership::format_device_fingerprint;
 use super::share_resolve::apply_fetched_host_shares_and_pins;
 pub use super::sync_reconstruct::{
-    decrypt_latest_directory, sync_authority_state_from_registry, sync_owner_log_or_local,
+    NEWER_FORMAT_UPGRADE_MSG, decrypt_latest_directory, is_canonical_cbor_error,
+    map_canonical_cbor_upgrade_error, sync_authority_state_from_registry, sync_owner_log_or_local,
 };
 use super::sync_reconstruct::{
     fetch_entry_checkpoint_pairs, find_inline_wrap_for_device,
@@ -36,9 +40,19 @@ use super::sync_reconstruct::{
 };
 use super::{
     apply_pinned_relay_hint, canonical_relay_url_str, load_device_hybrid_kem,
-    load_or_init_master_seed, load_owner_secret_key, load_pen_gmk, parse_and_validate_relays,
-    resolve_pen, store_pen_gmk, unix_now_secs,
+    load_or_init_master_seed, load_owner_kem_keypair_opt, load_owner_secret_key, load_pen_gmk,
+    parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_pen_gmk, unix_now_secs,
 };
+
+/// Newly enrolled active device discovered under this device's own member handle during sync
+/// (`#4665` §2 stolen-device visibility notice).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewMemberDeviceNotice {
+    pub handle: String,
+    pub device_name: String,
+    pub device_pubkey: Ed25519PublicKey,
+    pub fingerprint: String,
+}
 
 /// Result of a single verified Layer-0 + out-of-log directory sync for one pen.
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +71,17 @@ pub struct SyncPenOutcome {
     pub layer0_revocation_confirmed: bool,
     pub registry_access_denied: bool,
     pub allowed_relay_urls: Vec<String>,
+    /// Newly added active device(s) under this device's own member handle (`#4665` §2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_member_devices: Vec<NewMemberDeviceNotice>,
+    /// True iff `is_host` flipped `false -> true` for this device during this sync (`#4665` §3);
+    /// NEVER triggers automatic `hogman-hostd` installation or startup.
+    #[serde(default)]
+    pub hosting_enabled_notice: bool,
+    /// True iff this Owner sync automatically upgraded a legacy pre-v0.2.2 pen by committing
+    /// `CommitOwnerEk` and publishing `DirectorySnapshot.owner_ek`.
+    #[serde(default)]
+    pub committed_owner_ek: bool,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
 }
@@ -66,6 +91,7 @@ pub struct SyncPenOutcome {
 pub struct PreparedPenSync {
     pub rec: PenClientRecord,
     pub target_registry: Url,
+    pub proxy_url: Option<Url>,
     pub allow_insecure_http: bool,
     pub sk_transport: Ed25519SecretKey,
     pub owner_sk_opt: Option<Ed25519SecretKey>,
@@ -75,10 +101,12 @@ pub struct PreparedPenSync {
 
 impl fmt::Debug for PreparedPenSync {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let proxy = self.proxy_url.as_ref().map(crate::config::redact_proxy_url);
         f.debug_struct("PreparedPenSync")
             .field("group_id", &self.rec.group_id)
             .field("pen_slug", &self.rec.pen_slug)
             .field("target_registry", &self.target_registry)
+            .field("proxy_url", &proxy)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_owner_sk", &self.owner_sk_opt.is_some())
             .field("has_kem_kp", &self.kem_kp.is_some())
@@ -167,10 +195,12 @@ pub fn prepare_pen_sync(
     let owner_sk_opt = load_owner_secret_key(keychain, rec.group_id).ok();
     let kem_kp = load_device_hybrid_kem(keychain, rec.group_id).ok();
     let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
+    let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
 
     Ok(PreparedPenSync {
         rec,
         target_registry,
+        proxy_url,
         allow_insecure_http,
         sk_transport,
         owner_sk_opt,
@@ -182,10 +212,19 @@ pub fn prepare_pen_sync(
 /// Stage 2 of lock-free sync (`C5`): runs all `hogman-registry` HTTP fetches and cryptographic
 /// verifications without holding `store_lock` or mutating disk state.
 pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Result<FetchedPenSync> {
+    fetch_pen_sync_network_inner(prepared)
+        .await
+        .map_err(map_canonical_cbor_upgrade_error)
+}
+
+async fn fetch_pen_sync_network_inner(
+    prepared: &PreparedPenSync,
+) -> anyhow::Result<FetchedPenSync> {
     let rec = &prepared.rec;
-    let client = RegistryClient::new(
+    let client = RegistryClient::new_with_proxy(
         prepared.target_registry.clone(),
         prepared.allow_insecure_http,
+        prepared.proxy_url.as_ref(),
     )?;
 
     let fetch_res = client
@@ -425,6 +464,11 @@ fn apply_pen_sync_result_with_hostd_init(
                 "RevokeDevice(self) confirmed in Layer-0 authority log",
                 Some(state.head_seq()),
             )?;
+            crate::config::clear_default_pen_if_matches(
+                store.root_dir(),
+                &latest_rec.pen_slug,
+                prepared.allow_insecure_http,
+            );
             let outcome = SyncPenOutcome {
                 group_id,
                 pen_slug: latest_rec.pen_slug,
@@ -440,6 +484,9 @@ fn apply_pen_sync_result_with_hostd_init(
                 layer0_revocation_confirmed: true,
                 registry_access_denied: false,
                 allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                committed_owner_ek: false,
                 directory: None,
             };
             Ok((outcome, Some(*state), None))
@@ -471,6 +518,9 @@ fn apply_pen_sync_result_with_hostd_init(
                 layer0_revocation_confirmed: true,
                 registry_access_denied: false,
                 allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                committed_owner_ek: false,
                 directory: None,
             };
             Ok((outcome, Some(*state), None))
@@ -490,6 +540,12 @@ fn apply_pen_sync_result_with_hostd_init(
             // Re-verify against latest on-disk record (guards against concurrent updates / rollback).
             latest_rec.verify_authority_state(&state)?;
             store_pen_gmk(keychain, group_id, &gmk)?;
+
+            let prev_is_host = latest_rec.is_host;
+            let prev_head_seq = latest_rec.head_seq;
+            let prev_dir_snapshot = latest_rec.directory.clone();
+            let now_is_host = state.is_host_active(&latest_rec.device_pubkey);
+            let hosting_enabled_notice = !prev_is_host && now_is_host;
 
             let now_unix = unix_now_secs();
             let target_registry = prepared.target_registry.clone();
@@ -712,7 +768,13 @@ fn apply_pen_sync_result_with_hostd_init(
 
             let default_hostd_cfg = store.root_dir().join("hostd.json");
             let mut auto_initialized_hostd_config = None;
-            if state.is_host_active(&latest_rec.device_pubkey)
+            // #4665 §3 [MUST]: NEVER auto-init or start `hogman-hostd` when `is_host` flips
+            // `false -> true` remotely via `SetDeviceHost`. Only complete first-sync `hostd.json`
+            // initialization when the local user explicitly enrolled this machine with `--server`
+            // (`prev_is_host && prev_head_seq == 0`).
+            if prev_is_host
+                && prev_head_seq == 0
+                && now_is_host
                 && persisted.hostd_config_path.is_none()
                 && matches!(
                     std::fs::symlink_metadata(&default_hostd_cfg),
@@ -805,6 +867,13 @@ fn apply_pen_sync_result_with_hostd_init(
                 }
             }
 
+            let new_member_devices = detect_new_member_devices(
+                &state,
+                &latest_rec.device_pubkey,
+                prev_dir_snapshot.as_ref(),
+                outcome_dir.as_ref(),
+            );
+
             let outcome = SyncPenOutcome {
                 group_id,
                 pen_slug: final_slug,
@@ -820,11 +889,169 @@ fn apply_pen_sync_result_with_hostd_init(
                 layer0_revocation_confirmed: false,
                 registry_access_denied: false,
                 allowed_relay_urls: effective_relay_strings,
+                new_member_devices,
+                hosting_enabled_notice,
+                committed_owner_ek: false,
                 directory: outcome_dir,
             };
             Ok((outcome, Some(state), auto_initialized_hostd_config))
         }
     }
+}
+
+fn detect_new_member_devices(
+    state: &AuthorityState,
+    my_device_pubkey: &Ed25519PublicKey,
+    prev_dir: Option<&DirectorySnapshot>,
+    new_dir: Option<&DirectorySnapshot>,
+) -> Vec<NewMemberDeviceNotice> {
+    let (Some(prev), Some(next)) = (prev_dir, new_dir) else {
+        return Vec::new();
+    };
+    let my_handle = next
+        .members
+        .get(my_device_pubkey)
+        .or_else(|| prev.members.get(my_device_pubkey))
+        .and_then(|p| normalize_member_handle(&p.handle).ok());
+    let Some(my_norm_handle) = my_handle else {
+        return Vec::new();
+    };
+
+    let mut notices = Vec::new();
+    for (pk, profile) in &next.members {
+        if pk == my_device_pubkey || prev.members.contains_key(pk) {
+            continue;
+        }
+        if !state.active_devices().contains_key(pk) {
+            continue;
+        }
+        if normalize_member_handle(&profile.handle).ok().as_deref() == Some(my_norm_handle.as_str())
+        {
+            notices.push(NewMemberDeviceNotice {
+                handle: my_norm_handle.clone(),
+                device_name: sanitize_device_name_for_render(&profile.device_name),
+                device_pubkey: *pk,
+                fingerprint: format_device_fingerprint(pk),
+            });
+        }
+    }
+    notices.sort_by_key(|n| n.device_pubkey);
+    notices
+}
+
+/// Automatically upgrades a legacy pre-v0.2.2 pen on Owner sync when `state.owner_ek_hash()` is
+/// `None` (or publishes missing `DirectorySnapshot.owner_ek` if already committed in Layer-0).
+async fn maybe_upgrade_legacy_owner_ek(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    prepared: &PreparedPenSync,
+    outcome: &mut SyncPenOutcome,
+    state: &mut AuthorityState,
+) -> anyhow::Result<()> {
+    if outcome.revoked || outcome.frozen || outcome.registry_access_denied || state.is_frozen() {
+        return Ok(());
+    }
+    let Some(ref sk_owner) = prepared.owner_sk_opt else {
+        return Ok(());
+    };
+    if sk_owner.public_key() != state.pk_owner() {
+        return Ok(());
+    }
+
+    let group_id = state.group_id();
+    let client = RegistryClient::new_with_proxy(
+        prepared.target_registry.clone(),
+        prepared.allow_insecure_http,
+        prepared.proxy_url.as_ref(),
+    )?;
+
+    if state.owner_ek_hash().is_none() {
+        let owner_kem = HybridKemKeyPair::generate()?;
+        let owner_ek = owner_kem.public_key()?;
+        let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
+
+        // Persist `owner_dk` locally BEFORE appending `CommitOwnerEk` so a crash mid-flight
+        // never strands the pen with an unreachable committed `owner_ek_hash`.
+        store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+
+        let commit_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::CommitOwnerEk(CommitOwnerEkOp { owner_ek_hash }),
+        }
+        .sign(sk_owner)?;
+
+        state.apply_entry(commit_entry.clone(), None)?;
+        store.persist_pending_op(&commit_entry)?;
+        client
+            .append_entry(sk_owner, &group_id, &commit_entry, None, &[])
+            .await?;
+        store.clear_pending_op(&group_id, commit_entry.body.seq)?;
+        store.mutate_pen_atomic(&group_id, |updated_rec| {
+            updated_rec.record_verified_authority_head(state);
+            Ok(())
+        })?;
+        store.save_pen_authority_log(state)?;
+
+        let hydrated =
+            load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner).await?;
+        let mut dir = hydrated.snapshot;
+        dir.owner_ek = Some(owner_ek);
+        let pub_out = publish_directory_with_state(
+            store,
+            keychain,
+            state,
+            Some(&client),
+            sk_owner,
+            dir,
+            hydrated.dir_seq.max(outcome.directory_seq),
+        )
+        .await?;
+
+        outcome.head_seq = state.head_seq();
+        outcome.directory_seq = pub_out.dir_seq;
+        outcome.committed_owner_ek = true;
+        outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+    } else if let Some(expected_hash) = state.owner_ek_hash()
+        && outcome
+            .directory
+            .as_ref()
+            .and_then(|d| d.owner_ek.as_ref())
+            .and_then(|ek| compute_owner_ek_hash(ek).ok())
+            .as_ref()
+            != Some(expected_hash)
+        && let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
+    {
+        let owner_ek = owner_kem.public_key()?;
+        if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
+            let hydrated =
+                load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner).await?;
+            let mut dir = hydrated.snapshot;
+            dir.owner_ek = Some(owner_ek);
+            let pub_out = publish_directory_with_state(
+                store,
+                keychain,
+                state,
+                Some(&client),
+                sk_owner,
+                dir,
+                hydrated.dir_seq.max(outcome.directory_seq),
+            )
+            .await?;
+            outcome.directory_seq = pub_out.dir_seq;
+            outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+        }
+    }
+
+    Ok(())
 }
 
 /// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`, also
@@ -845,8 +1072,8 @@ pub async fn sync_pen_once_with_hostd_init(
         registry_override,
         allow_insecure_http,
     )?;
-    let fetched = fetch_pen_sync_network(&prepared).await?;
-    let (outcome, _, auto_init) = apply_pen_sync_result_with_hostd_init(
+    let fetched = Box::pin(fetch_pen_sync_network(&prepared)).await?;
+    let (mut outcome, state_opt, auto_init) = apply_pen_sync_result_with_hostd_init(
         store,
         keychain,
         &prepared,
@@ -854,6 +1081,16 @@ pub async fn sync_pen_once_with_hostd_init(
         save_registry,
         false,
     )?;
+    if let Some(mut state) = state_opt {
+        Box::pin(maybe_upgrade_legacy_owner_ek(
+            store,
+            keychain,
+            &prepared,
+            &mut outcome,
+            &mut state,
+        ))
+        .await?;
+    }
     Ok((outcome, auto_init))
 }
 
@@ -917,6 +1154,9 @@ fn handle_registry_403_local(
                 layer0_revocation_confirmed: false,
                 registry_access_denied: true,
                 allowed_relay_urls: preserved_relays,
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                committed_owner_ek: false,
                 directory: None,
             });
         }
@@ -946,6 +1186,9 @@ fn handle_registry_403_local(
                 layer0_revocation_confirmed: true,
                 registry_access_denied: true,
                 allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                committed_owner_ek: false,
                 directory: None,
             });
         }
@@ -973,6 +1216,9 @@ fn handle_registry_403_local(
                 layer0_revocation_confirmed: true,
                 registry_access_denied: true,
                 allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                committed_owner_ek: false,
                 directory: None,
             });
         }
@@ -999,6 +1245,9 @@ fn handle_registry_403_local(
         layer0_revocation_confirmed: false,
         registry_access_denied: true,
         allowed_relay_urls: preserved_relays,
+        new_member_devices: Vec::new(),
+        hosting_enabled_notice: false,
+        committed_owner_ek: false,
         directory: rec.directory.clone(),
     })
 }

@@ -14,7 +14,6 @@ use hogman_dag::{
 use crate::state::{ClientStore, KeychainStore, PendingInviteRecord};
 
 use super::directory::load_or_hydrate_directory;
-use super::resolve::active_devices_for_handle;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{load_owner_secret_key, load_verified_pen_gmk, resolve_pen, unix_now_secs};
 
@@ -71,10 +70,10 @@ pub(super) fn collect_active_member_handles(
     handles
 }
 
-/// Creates a 1-key `hoginv_` invite:
+/// Creates a 1-key `hoginv_` invite strictly for a NEW member:
 /// - Derives `invite_id`, `fetch_token`, `submit_token`, `bind_key`, and `invite_meta_key`
 /// - Builds & encrypts [`InviteBundle`] with zero pre-approval member-list disclosure
-///   (handle collisions are resolved at `hogman approve` per `#4395`)
+///   (handle collisions are refused at `hogman approve` per `#4665` §5)
 /// - Registers `(submit_token_hash, fetch_token_hash, enc_bundle)` on `hogman-registry` when `!offline`
 /// - Persists local `0600` [`PendingInviteRecord`] (never storing `invite_secret`, `fetch_token`, or `submit_token`).
 #[allow(clippy::too_many_arguments)]
@@ -82,7 +81,6 @@ pub async fn create_invite(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_slug: &str,
-    for_handle: Option<&str>,
     ttl_secs: u64,
     offline: bool,
     allow_insecure_http: bool,
@@ -93,16 +91,11 @@ pub async fn create_invite(
     }
 
     let initial_rec = resolve_pen(store, pen_slug)?.clone();
-    let (state_opt, client_opt, sk_owner_opt, dir, hydrated_dir_seq) = if !offline {
+    let (state_opt, client_opt, sk_owner_opt, _dir, hydrated_dir_seq) = if !offline {
         let sk_owner = load_owner_secret_key(keychain, initial_rec.group_id)?;
-        let (state, client_opt) = sync_owner_log_or_local(
-            store,
-            &initial_rec,
-            &sk_owner,
-            allow_insecure_http,
-            false,
-        )
-        .await?;
+        let (state, client_opt) =
+            sync_owner_log_or_local(store, &initial_rec, &sk_owner, allow_insecure_http, false)
+                .await?;
         let hydrated =
             load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
                 .await?;
@@ -130,14 +123,19 @@ pub async fn create_invite(
             }
         };
         let sk_owner_opt = load_owner_secret_key(keychain, initial_rec.group_id).ok();
-        (state_opt, None, sk_owner_opt, dir, initial_rec.directory_seq)
+        (
+            state_opt,
+            None,
+            sk_owner_opt,
+            dir,
+            initial_rec.directory_seq,
+        )
     };
 
     let rec = store
         .get_pen(&initial_rec.group_id)
         .cloned()
         .unwrap_or(initial_rec);
-    let active_handles = collect_active_member_handles(&dir, state_opt.as_ref());
 
     let invite_secret = InviteSecret::generate()?;
     let invite_id = invite_secret.invite_id();
@@ -148,28 +146,7 @@ pub async fn create_invite(
     let bind_key = invite_secret.bind_key();
     let meta_key = Zeroizing::new(invite_secret.meta_key());
 
-    let pinned_handle = match for_handle {
-        Some(raw_for) => {
-            let norm = normalize_member_handle(raw_for)?;
-            if !active_handles.contains(&norm) {
-                bail!(
-                    "handle '{norm}' is not an active member in pen '{}'",
-                    rec.pen_slug
-                );
-            }
-            // #4433 #1: One role per handle — servers cannot share a handle via `--for`.
-            if let Some(ref st) = state_opt {
-                let devs = active_devices_for_handle(st, &dir, &norm);
-                if devs.iter().any(|(_, is_host)| *is_host) {
-                    bail!(
-                        "cannot create a --for invite for handle '{norm}': '{norm}' is a server handle (one role per handle; create a separate invite for a new server)"
-                    );
-                }
-            }
-            Some(norm)
-        }
-        None => None,
-    };
+    let pinned_handle: Option<String> = None;
 
     let now_unix = unix_now_secs();
     let expires_at_unix = now_unix
@@ -216,6 +193,9 @@ pub async fn create_invite(
         owner_epoch: active_owner_epoch,
         owner_dir_seq,
         active_pk_owner: Some(active_pk_owner),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     if let Some(ref sk_owner) = sk_owner_opt
         && sk_owner.public_key() == bundle.effective_active_pk_owner()

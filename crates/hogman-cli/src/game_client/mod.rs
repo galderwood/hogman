@@ -35,11 +35,11 @@ use hogman_net::{NetError, Result};
 use crate::net_bind::bind_exclusive_loopback;
 use crate::peer_uid::{verify_loopback_tcp_peer_uid_async, verify_loopback_udp_peer_uid_async};
 
+use udp_lock::authorize_udp_sender_with_verifier;
 pub use udp_lock::{
     DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
     UDP_UID_NEGATIVE_CACHE_TTL, UdpLockCheck, UdpNegativeUidCache, UdpReplyLock,
 };
-use udp_lock::authorize_udp_sender_with_verifier;
 
 /// Default fallback QUIC `max_datagram_size` if peer does not report one explicitly.
 const FALLBACK_MAX_DATAGRAM_SIZE: usize = 1200;
@@ -72,7 +72,9 @@ impl fmt::Debug for LiveHostActivityMonitor {
     }
 }
 
-async fn check_live_host_activity(monitor: &LiveHostActivityMonitor) -> std::result::Result<(), String> {
+async fn check_live_host_activity(
+    monitor: &LiveHostActivityMonitor,
+) -> std::result::Result<(), String> {
     let checker = Arc::clone(&monitor.check_host_active);
     match tokio::task::spawn_blocking(move || checker()).await {
         Ok(Ok(true)) => Ok(()),
@@ -80,7 +82,9 @@ async fn check_live_host_activity(monitor: &LiveHostActivityMonitor) -> std::res
             Err("remote game host is no longer an active server (is_host=true)".to_owned())
         }
         Ok(Err(err)) => Err(format!("live host-activity check failed closed: {err}")),
-        Err(err) => Err(format!("live host-activity check task failed closed: {err}")),
+        Err(err) => Err(format!(
+            "live host-activity check task failed closed: {err}"
+        )),
     }
 }
 
@@ -292,7 +296,8 @@ impl GameClientTunnel {
         }
 
         let target_addr = config.host_addr.to_iroh_addr()?;
-        let initial_conn = connect_game_direct_only(endpoint.endpoint(), target_addr.clone()).await?;
+        let initial_conn =
+            connect_game_direct_only(endpoint.endpoint(), target_addr.clone()).await?;
         let initial_guard: DirectPathGuard = watch_direct_only(initial_conn.clone());
         if let Err(err) = send_game_bind_control(&initial_conn, &config.share_fqdn).await {
             initial_guard.abort();
@@ -313,21 +318,16 @@ impl GameClientTunnel {
             .transpose()?;
 
         let udp_socket = match config.protocol {
-            GameProtocol::Udp | GameProtocol::TcpAndUdp => {
-                Some(Arc::new(
-                    bind_loopback_udp_with_advisory(
-                        config.local_udp_port,
-                        config.advisory_default_port,
-                    )
-                    .await?,
-                ))
-            }
+            GameProtocol::Udp | GameProtocol::TcpAndUdp => Some(Arc::new(
+                bind_loopback_udp_with_advisory(
+                    config.local_udp_port,
+                    config.advisory_default_port,
+                )
+                .await?,
+            )),
             GameProtocol::Tcp => None,
         };
-        let local_udp_addr = udp_socket
-            .as_ref()
-            .map(|s| s.local_addr())
-            .transpose()?;
+        let local_udp_addr = udp_socket.as_ref().map(|s| s.local_addr()).transpose()?;
 
         let (conn_tx, conn_rx) = watch::channel(Some(initial_conn));
         let stats = Arc::new(GameTunnelStats::default());
@@ -630,8 +630,10 @@ async fn run_udp_game_forwarder(
     let Ok(local_udp_addr) = socket.local_addr() else {
         return;
     };
-    let reply_lock: Arc<RwLock<UdpReplyLock>> =
-        Arc::new(RwLock::new(UdpReplyLock::new(explicit_client, idle_timeout)));
+    let reply_lock: Arc<RwLock<UdpReplyLock>> = Arc::new(RwLock::new(UdpReplyLock::new(
+        explicit_client,
+        idle_timeout,
+    )));
 
     let tx_socket = socket.clone();
     let tx_conn_rx = conn_rx.clone();

@@ -7,6 +7,7 @@ import {
   FAIL_CLOSED_FIREFOX,
   computeEffectiveRoutes,
   isKnownPenHost,
+  maybeAutoEnableSolePen,
   normalizeHost,
   resolveFirefoxProxy,
   sanitizeNativeSnapshot,
@@ -57,7 +58,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     ]);
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
-      enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
+      enabledZones: stored[STORAGE_KEYS.enabledZones],
     };
   }
 
@@ -144,7 +145,16 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       return;
     }
     const snap = sanitizeNativeSnapshot(cachedSnapshot);
-    const { routes, entries } = computeEffectiveRoutes(snap.pens, prefs);
+    const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+    if (autoEnable.shouldPersist) {
+      await browserApi.storage.local.set({
+        [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+      });
+    }
+    const { routes, entries } = computeEffectiveRoutes(snap.pens, {
+      ...prefs,
+      enabledZones: autoEnable.enabledZones,
+    });
     cachedRoutes = prefs.paused ? {} : routes;
     state.pslListed = Boolean(snap.pslListed);
     state.multiPenWarning = shouldWarnMultiPenPrePsl(entries, { pslListed: state.pslListed });

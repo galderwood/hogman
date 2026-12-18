@@ -259,7 +259,9 @@ impl GameHostServer {
             let _ = ack_send.finish();
             direct_abort.abort();
             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown game share");
-            return Err(HostdError::Config(format!("unknown game share {share_fqdn:?}")));
+            return Err(HostdError::Config(format!(
+                "unknown game share {share_fqdn:?}"
+            )));
         };
 
         // Step 5: Pre-ACL per-(peer, route.scope) registration BEFORE acknowledging bind!
@@ -653,6 +655,7 @@ mod tests {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)

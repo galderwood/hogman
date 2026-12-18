@@ -23,19 +23,18 @@ fn test_now_unix() -> i64 {
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
-    HybridKemKeyPair, ScopeSalt, SigAlg, SubPenId, WrapAlg, compute_key_commit, encrypt_directory,
-    sign_device_pop, unwrap_gmk, wrap_gmk,
+    HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, ScopeSalt, SigAlg,
+    SubPenId, WrapAlg, compute_key_commit, compute_owner_ek_hash, encrypt_and_sign_host_shares,
+    encrypt_directory, sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_dag::log::{
-    AddDeviceOp, CertGrantScope, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp,
+    AddDeviceOp, CertGrantScope, CommitOwnerEkOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp,
     IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp, RevokeGrantOp,
-    RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp,
-    SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
+    RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp, SetDeviceHostOp, SignedLogEntry,
+    SubPenAddMemberOp, SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
 };
 use hogman_dag::names::compute_dns_scope_commit;
-use hogman_dag::recovery::{
-    GeneratedRecoveryBundle, RecoveryPhrase, recover_gmk_from_entries,
-};
+use hogman_dag::recovery::{GeneratedRecoveryBundle, RecoveryPhrase, recover_gmk_from_entries};
 use hogman_dag::state::{
     AcmeGrantCheck, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
 };
@@ -72,7 +71,10 @@ impl EntryVerifier for TestAgilityVerifier {
     fn verify_entry_signatures(&self, entry: &SignedLogEntry) -> Result<EntryHash> {
         // Real Ed25519 strict verification on author and co_signer.
         let hash = entry.body.entry_hash()?;
-        entry.body.author.verify_strict(hash.as_bytes(), &entry.signature)?;
+        entry
+            .body
+            .author
+            .verify_strict(hash.as_bytes(), &entry.signature)?;
         if matches!(entry.body.op, LogOp::RotateRecoveryKey(_)) {
             let co_pk = entry
                 .body
@@ -198,6 +200,7 @@ impl PenFixture {
                     test_now_unix(),
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -322,6 +325,7 @@ impl PenFixture {
                 key_commit: kc,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: BTreeSet::new(),
             })),
         );
         (entry, new_gmk)
@@ -689,6 +693,7 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&recovered.sk_recovery)
@@ -710,10 +715,17 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
 
     // Post-rollback WrapBlobKey non-collision check (Quint fix #3)!
     let post_rollback_key = fx.state.wrap_blob_key_for(d2.pk);
-    assert_eq!(post_rollback_key, WrapBlobKey::new(fx.group_id, 2, 4, d2.pk));
+    assert_eq!(
+        post_rollback_key,
+        WrapBlobKey::new(fx.group_id, 2, 4, d2.pk)
+    );
     assert_ne!(post_rollback_key, thief_wrap_key_gmk2);
     assert_ne!(post_rollback_key, thief_wrap_key_gmk3);
-    assert!(!fx.state.expected_wrap_blob_keys().contains(&fx.state.wrap_blob_key_for(fx.d1.pk)));
+    assert!(
+        !fx.state
+            .expected_wrap_blob_keys()
+            .contains(&fx.state.wrap_blob_key_for(fx.d1.pk))
+    );
 
     // Verify restored d2 unwraps new GMK4 and 24-word phrase unwraps GMK4 from RotateOwner!
     let d2_wrap4 = wrap_gmk(
@@ -838,6 +850,7 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -891,7 +904,15 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 1, 2, &gmk2);
-    let rec2_wrap = wrap_gmk(&gmk2, &rec2.ek_recovery, &fx.group_id, 1, 2, &rec2.pk_recovery).unwrap();
+    let rec2_wrap = wrap_gmk(
+        &gmk2,
+        &rec2.ek_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    )
+    .unwrap();
     let dir2 = encrypt_directory(
         &gmk2,
         &fx.group_id,
@@ -978,7 +999,15 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk3 = Gmk::generate().unwrap();
     let kc3 = compute_key_commit(&fx.group_id, 2, 3, &gmk3);
-    let rec2_wrap3 = wrap_gmk(&gmk3, &rec2.ek_recovery, &fx.group_id, 2, 3, &rec2.pk_recovery).unwrap();
+    let rec2_wrap3 = wrap_gmk(
+        &gmk3,
+        &rec2.ek_recovery,
+        &fx.group_id,
+        2,
+        3,
+        &rec2.pk_recovery,
+    )
+    .unwrap();
     let dir3 = encrypt_directory(
         &gmk3,
         &fx.group_id,
@@ -1030,6 +1059,7 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1078,6 +1108,7 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1112,7 +1143,11 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
     let commit2 = compute_dns_scope_commit(&fx.group_id, "sub2", &salt2).unwrap();
 
     // Owner grants sub1 admin to d2 and d3, and sub2 admin to d3.
-    for (sp, dev, commit) in [(sub1, d2.pk, commit1), (sub1, d3.pk, commit1), (sub2, d3.pk, commit2)] {
+    for (sp, dev, commit) in [
+        (sub1, d2.pk, commit1),
+        (sub1, d3.pk, commit1),
+        (sub2, d3.pk, commit2),
+    ] {
         let e = fx.sign_next(
             &fx.owner_sk,
             SigAlg::Ed25519,
@@ -1383,7 +1418,8 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
         }),
     );
     assert!(matches!(
-        fx.state.apply_entry_with_verifier(bad_raise3, None, &verifier),
+        fx.state
+            .apply_entry_with_verifier(bad_raise3, None, &verifier),
         Err(DagError::AlgFloorViolation(_))
     ));
     assert_eq!(fx.state.min_sig_alg(), SigAlg::Ed25519);
@@ -1414,7 +1450,8 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
     // Admitting d_weak (key_alg = 1) even with sig_alg = 2 -> REJECTED!
     let weak_dev = fx.make_add_device(&fx.owner_sk, &d_weak, false, SigAlg::HybridEd25519MlDsa65);
     assert!(matches!(
-        fx.state.apply_entry_with_verifier(weak_dev, None, &verifier),
+        fx.state
+            .apply_entry_with_verifier(weak_dev, None, &verifier),
         Err(DagError::AlgFloorViolation(_))
     ));
 
@@ -1542,6 +1579,7 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1614,6 +1652,7 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1642,7 +1681,15 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 1, 2, &gmk2);
-    let rec2_wrap = wrap_gmk(&gmk2, &rec2.ek_recovery, &fx.group_id, 1, 2, &rec2.pk_recovery).unwrap();
+    let rec2_wrap = wrap_gmk(
+        &gmk2,
+        &rec2.ek_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    )
+    .unwrap();
     let dir2 = encrypt_directory(
         &gmk2,
         &fx.group_id,
@@ -1740,7 +1787,15 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk3 = Gmk::generate().unwrap();
     let kc3 = compute_key_commit(&fx.group_id, 2, 3, &gmk3);
-    let rec2_wrap3 = wrap_gmk(&gmk3, &rec2.ek_recovery, &fx.group_id, 2, 3, &rec2.pk_recovery).unwrap();
+    let rec2_wrap3 = wrap_gmk(
+        &gmk3,
+        &rec2.ek_recovery,
+        &fx.group_id,
+        2,
+        3,
+        &rec2.pk_recovery,
+    )
+    .unwrap();
     let dir3 = encrypt_directory(
         &gmk3,
         &fx.group_id,
@@ -1792,6 +1847,7 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1850,6 +1906,7 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -2168,6 +2225,7 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2215,6 +2273,7 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.owner_sk)
@@ -2262,6 +2321,7 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2296,7 +2356,11 @@ fn quint_11_neg_tampered_checkpoint_and_key_resurrection_rejected() {
             checkpoint_blob_hash: tampered_blob.blob_hash().unwrap(),
         }),
     );
-    assert!(fx.state.apply_entry(tampered_cp, Some(tampered_blob)).is_err());
+    assert!(
+        fx.state
+            .apply_entry(tampered_cp, Some(tampered_blob))
+            .is_err()
+    );
 
     let (good_cp, good_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::Ed25519);
     fx.state.apply_entry(good_cp, Some(good_blob)).unwrap();
@@ -2409,6 +2473,7 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
                 test_now_unix(),
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2461,6 +2526,8 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
     fx.state.apply_entry(issue_fresh, None).unwrap();
     let (rev_h1, _) = fx.make_revoke_device(&own2_sk, h1.pk, SigAlg::Ed25519);
     fx.state.apply_entry(rev_h1, None).unwrap();
+    assert!(!fx.state.active_grants().contains_key(&fresh_g));
+    assert!(fx.state.revoked_grants().contains(&fresh_g));
     assert!(
         fx.state
             .verify_acme_grant_at(
@@ -2476,5 +2543,267 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             )
             .is_err()
     );
+    fx.state.check_invariants().unwrap();
+}
+
+/// Quint Scenario 13 (`testSetDeviceHostAndBatchRevokeAndCommitOwnerEkTest`):
+/// End-to-end mirror of v0.2.2 Quint spec covering one-shot `CommitOwnerEk`, `SetDeviceHost`
+/// enable/disable with atomic RootPen + SubPen grant revocation & `SignedHostShares` gating,
+/// Sub-Pen non-escalation on enable, atomic batch `RevokeDevice`, and last-device guard.
+#[test]
+fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
+    let mut fx = PenFixture::new_v2();
+    assert!(fx.state.owner_ek_hash().is_none());
+
+    // 1. Legacy pen commits owner_ek_hash once; second CommitOwnerEk in same epoch rejected.
+    let owner_kem1 = HybridKemKeyPair::generate().unwrap();
+    let owner_ek_hash1 = compute_owner_ek_hash(&owner_kem1.public_key().unwrap()).unwrap();
+    let owner_kem2 = HybridKemKeyPair::generate().unwrap();
+    let owner_ek_hash2 = compute_owner_ek_hash(&owner_kem2.public_key().unwrap()).unwrap();
+
+    let e_commit1 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CommitOwnerEk(CommitOwnerEkOp {
+            owner_ek_hash: owner_ek_hash1,
+        }),
+    );
+    fx.state.apply_entry(e_commit1, None).unwrap();
+    assert_eq!(fx.state.owner_ek_hash(), Some(&owner_ek_hash1));
+
+    let e_commit2 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CommitOwnerEk(CommitOwnerEkOp {
+            owner_ek_hash: owner_ek_hash2,
+        }),
+    );
+    assert!(fx.state.apply_entry(e_commit2, None).is_err());
+    assert_eq!(fx.state.owner_ek_hash(), Some(&owner_ek_hash1));
+
+    // 2. Add client devices d2 and d3, establish sub1, and test SetDeviceHost guards.
+    let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let d3 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let e_add_d2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
+    fx.state.apply_entry(e_add_d2, None).unwrap();
+    let e_add_d3 = fx.make_add_device(&fx.owner_sk, &d3, false, SigAlg::Ed25519);
+    fx.state.apply_entry(e_add_d3, None).unwrap();
+
+    let sub1 = SubPenId::generate().unwrap();
+    let salt1 = ScopeSalt::generate().unwrap();
+    let commit1 = compute_dns_scope_commit(&fx.group_id, "sub1", &salt1).unwrap();
+    let e_sp = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id: sub1,
+            device_pubkey: fx.d1.pk,
+            dns_scope_commit: commit1,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &sub1,
+                &fx.d1.pk,
+                &commit1,
+            ),
+        }),
+    );
+    fx.state.apply_entry(e_sp, None).unwrap();
+
+    // Non-owner and no-op SetDeviceHost rejected.
+    let e_non_owner = fx.sign_next(
+        &d2.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: d2.pk,
+            is_host: true,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(e_non_owner, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let e_noop = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: d2.pk,
+            is_host: false,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(e_noop, None),
+        Err(DagError::InvalidLog(_))
+    ));
+
+    // Owner enables d2 as host -> NEVER grants Sub-Pen membership/admin/grants.
+    let e_enable = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: d2.pk,
+            is_host: true,
+        }),
+    );
+    fx.state.apply_entry(e_enable, None).unwrap();
+    assert!(fx.state.is_host_active(&d2.pk));
+    assert!(!fx.state.subpen_members()[&sub1].contains(&d2.pk));
+    assert!(!fx.state.subpen_admins()[&sub1].contains(&d2.pk));
+
+    // Issue RootPen + SubPen grants for d2 and verify SignedHostShares accepted.
+    let g_root = GrantId::generate().unwrap();
+    let e_g_root = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_root,
+            host_pubkey: d2.pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g_root,
+                &d2.pk,
+                TEST_GRANT_EXPIRY_UNIX,
+            ),
+        }),
+    );
+    fx.state.apply_entry(e_g_root, None).unwrap();
+
+    let g_sub = GrantId::generate().unwrap();
+    let e_g_sub = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_sub,
+            host_pubkey: d2.pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id: sub1,
+                dns_scope_commit: commit1,
+            },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g_sub,
+                &d2.pk,
+                &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
+            ),
+        }),
+    );
+    fx.state.apply_entry(e_g_sub, None).unwrap();
+
+    let shares_payload = HostSharesPayload {
+        group_id: fx.group_id,
+        host_pubkey: d2.pk,
+        gmk_epoch: fx.state.gmk_epoch(),
+        shares_seq: 1,
+        shares: vec![HostShareEntry {
+            slug: "app1".to_owned(),
+            subpen_slug: None,
+            kind: HostShareKind::Web,
+            display_name: Some("App 1".to_owned()),
+            game_proto: None,
+            default_port: None,
+        }],
+    };
+    let signed_shares = encrypt_and_sign_host_shares(&fx.gmk, &d2.sk, &shares_payload).unwrap();
+    assert_eq!(
+        fx.state
+            .verify_host_shares(&fx.gmk, &signed_shares)
+            .unwrap(),
+        shares_payload
+    );
+
+    // Disable host role on d2 -> atomically revokes BOTH grants and rejects SignedHostShares!
+    let e_disable = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: d2.pk,
+            is_host: false,
+        }),
+    );
+    fx.state.apply_entry(e_disable, None).unwrap();
+    assert!(!fx.state.is_host_active(&d2.pk));
+    assert!(!fx.state.active_grants().contains_key(&g_root));
+    assert!(!fx.state.active_grants().contains_key(&g_sub));
+    assert!(fx.state.revoked_grants().contains(&g_root));
+    assert!(fx.state.revoked_grants().contains(&g_sub));
+    assert!(matches!(
+        fx.state.verify_host_shares(&fx.gmk, &signed_shares),
+        Err(DagError::Unauthorized(_))
+    ));
+
+    // Atomic batch RevokeDevice(d2 + d3) in one GMK rotation, then reject revoking last device d1.
+    let new_gmk = Gmk::generate().unwrap();
+    let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+    let kc = compute_key_commit(
+        &fx.group_id,
+        fx.state.owner_epoch(),
+        new_gmk_epoch,
+        &new_gmk,
+    );
+    let rec_wrap = wrap_gmk(
+        &new_gmk,
+        fx.state.ek_recovery(),
+        &fx.group_id,
+        fx.state.owner_epoch(),
+        new_gmk_epoch,
+        &fx.state.pk_recovery(),
+    )
+    .unwrap();
+    let dir = encrypt_directory(
+        &new_gmk,
+        &fx.group_id,
+        fx.state.owner_epoch(),
+        new_gmk_epoch,
+        fx.state.head_seq() + 1,
+        &fx.owner_sk.public_key(),
+        &DirectorySnapshot::default(),
+    )
+    .unwrap();
+    let mut extra = BTreeSet::new();
+    extra.insert(d3.pk);
+    let e_batch_rev = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        Some(WrapAlg::X25519MlKem768),
+        LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: d2.pk,
+            gmk_epoch: new_gmk_epoch,
+            key_commit: kc,
+            recovery_wrap: rec_wrap,
+            directory: dir,
+            additional_device_pubkeys: extra,
+        })),
+    );
+    fx.state.apply_entry(e_batch_rev, None).unwrap();
+    assert!(!fx.state.active_devices().contains_key(&d2.pk));
+    assert!(!fx.state.active_devices().contains_key(&d3.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d2.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d3.pk));
+
+    // Revoking the last remaining device d1 MUST be rejected!
+    let (e_rev_last, _) = fx.make_revoke_device(&fx.owner_sk, fx.d1.pk, SigAlg::Ed25519);
+    assert!(matches!(
+        fx.state.apply_entry(e_rev_last, None),
+        Err(DagError::InvalidLog(_))
+    ));
+    assert!(fx.state.active_devices().contains_key(&fx.d1.pk));
     fx.state.check_invariants().unwrap();
 }

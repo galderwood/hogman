@@ -170,7 +170,7 @@ pub struct DoctorConfig {
 
 impl fmt::Debug for DoctorConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let proxy = self.proxy_url.as_ref().map(redact_url);
+        let proxy = self.proxy_url.as_ref().map(crate::config::redact_proxy_url);
         f.debug_struct("DoctorConfig")
             .field("relay_urls", &self.relay_urls)
             .field("proxy_url", &proxy)
@@ -234,15 +234,100 @@ pub fn collect_active_pen_relays(store: &ClientStore) -> Vec<Url> {
 pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     let mut checks = Vec::new();
 
+    // 0. User `<state_dir>/config.json` validation, non-default endpoint visibility, and proxy check (`#4651`).
+    let mut loaded_config: Option<crate::config::HogmanConfig> = None;
+    if let Some(state_dir) = &config.state_dir {
+        match crate::config::load_config(state_dir, config.allow_insecure_http) {
+            Ok(cfg) => {
+                let overrides = cfg.non_default_endpoint_overrides();
+                if !overrides.is_empty() {
+                    let rendered: Vec<String> = overrides
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}={}", crate::cli::sanitize_cli_display(&v)))
+                        .collect();
+                    checks.push(DoctorCheck {
+                        name: "config_endpoints".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "non-default endpoint override(s) active in config.json: {}",
+                            rendered.join(", ")
+                        ),
+                        remediation: Some(
+                            "Verify these custom endpoint overrides in config.json are intentional."
+                                .to_string(),
+                        ),
+                    });
+                }
+                loaded_config = Some(cfg);
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("invalid config.json: {err}"),
+                    remediation: Some(
+                        "Fix ~/.hogman/config.json permissions (0700 dir, 0600 file) and allowed JSON fields."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
+    let raw_effective_proxy = match &config.proxy_url {
+        Some(cli_proxy) => Some(cli_proxy.clone()),
+        None => loaded_config
+            .as_ref()
+            .and_then(|c| c.validated_proxy_url().ok().flatten()),
+    };
+    let effective_proxy = match raw_effective_proxy {
+        Some(ref candidate) => match crate::config::validate_proxy_url(candidate.as_str()) {
+            Ok(validated) => {
+                checks.push(DoctorCheck {
+                    name: "proxy".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "upstream proxy configured: {}",
+                        crate::config::redact_proxy_url(&validated)
+                    ),
+                    remediation: None,
+                });
+                Some(validated)
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "proxy".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: err.to_string(),
+                    remediation: Some(
+                        "Use http://, https://, socks5://, or socks5h:// (https:// required when proxy has credentials for non-loopback hosts)."
+                            .to_string(),
+                    ),
+                });
+                None
+            }
+        },
+        None => None,
+    };
+
     // 1. Relay V3 & corporate proxy preflight checks.
-    // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens.
+    // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens,
+    // falling back to local preference `config.relays` when no active pen relays exist.
     let discovered_relays = if config.relay_urls.is_empty() {
-        config
+        let from_pens = config
             .state_dir
             .as_ref()
-            .and_then(|dir| ClientStore::open(dir.clone()).ok())
+            .and_then(|dir| ClientStore::open_readonly(dir.clone()).ok())
             .map(|store| collect_active_pen_relays(&store))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if from_pens.is_empty() {
+            loaded_config
+                .as_ref()
+                .and_then(|c| c.validated_relays(config.allow_insecure_http).ok())
+                .unwrap_or_default()
+        } else {
+            from_pens
+        }
     } else {
         Vec::new()
     };
@@ -280,7 +365,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
             }
             match preflight_relay_ping(
                 relay,
-                config.proxy_url.as_ref(),
+                effective_proxy.as_ref(),
                 &config.ca_mode,
                 config.preflight_timeout,
             )
@@ -418,8 +503,8 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
 
     // 4. Local client state, quarantine/equivocation, & CertGrant expiry (<= 14d) inspection.
     if let Some(state_dir) = &config.state_dir {
-        match ClientStore::open(state_dir.clone()) {
-            Ok(mut store) => {
+        match ClientStore::open_readonly(state_dir.clone()) {
+            Ok(store) => {
                 let pens: Vec<_> = store.list_pens().into_iter().cloned().collect();
                 let mut problem_pens = Vec::new();
                 let mut expiring_warnings = Vec::new();
@@ -427,7 +512,9 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                 for pen in &pens {
                     match &pen.status {
                         PenLifecycleStatus::Active => {
-                            if let Ok(Some(state)) = store.load_pen_authority_log(&pen.group_id) {
+                            if let Ok(Some(state)) =
+                                store.load_pen_authority_log_readonly(&pen.group_id)
+                            {
                                 for exp in crate::daemon::collect_expiring_cert_grants(
                                     &state, pen, now_unix,
                                 ) {
@@ -865,6 +952,7 @@ mod tests {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&sk_owner)

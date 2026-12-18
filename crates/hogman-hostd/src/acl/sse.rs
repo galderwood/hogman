@@ -68,7 +68,8 @@ pub(super) fn attach_registry_auth_headers(
         .secure_random
         .fill(&mut nonce_bytes);
     let nonce_hex = hex::encode(nonce_bytes);
-    let msg = canonical_request_auth_message(authority, method, path_and_query, ts, &nonce_hex, body);
+    let msg =
+        canonical_request_auth_message(authority, method, path_and_query, ts, &nonce_hex, body);
     let sig = sk.sign(msg.as_bytes());
     req.header("x-hogman-pubkey", sk.public_key().to_hex())
         .header("x-hogman-timestamp", ts.to_string())
@@ -93,6 +94,7 @@ pub struct SseStreamParser {
     event_type: Option<String>,
     data_buf: String,
     max_frame_bytes: usize,
+    keepalive_count: u64,
 }
 
 impl Default for SseStreamParser {
@@ -109,7 +111,14 @@ impl SseStreamParser {
             event_type: None,
             data_buf: String::new(),
             max_frame_bytes,
+            keepalive_count: 0,
         }
+    }
+
+    /// Returns and resets the number of SSE comment/keepalive lines (`:...`) observed
+    /// since the previous call.
+    pub fn take_keepalive_count(&mut self) -> u64 {
+        std::mem::take(&mut self.keepalive_count)
     }
 
     /// Feeds raw bytes from the SSE response stream, returning all complete [`SseMessage`]s
@@ -167,6 +176,7 @@ impl SseStreamParser {
             self.flush_event()
         } else if line.starts_with(':') {
             // SSE comment / keepalive.
+            self.keepalive_count = self.keepalive_count.saturating_add(1);
             None
         } else if let Some(ev) = line.strip_prefix("event:") {
             self.event_type = Some(ev.trim().to_owned());

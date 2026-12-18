@@ -213,6 +213,7 @@ impl AuthorityState {
         let mut cur_owner_epoch = genesis_state.owner_epoch;
         let mut cur_pk_owner = genesis_state.pk_owner;
         let mut cur_owner_key_alg = genesis_state.owner_key_alg;
+        let mut cur_owner_ek_hash = genesis_state.owner_ek_hash;
         let mut cur_owner_rotate_sig: Option<Ed25519Signature> = None;
         let mut cur_key_rotations: Vec<KeyRotationProof> = Vec::new();
         let mut retired_owner_pks = BTreeSet::new();
@@ -364,6 +365,7 @@ impl AuthorityState {
                     cur_owner_epoch = expected_owner_epoch;
                     cur_pk_owner = op.pk_owner_new;
                     cur_owner_key_alg = op.pk_owner_new_alg;
+                    cur_owner_ek_hash = op.owner_ek_hash;
                     cur_owner_rotate_sig = Some(op.ns1_rotate_sig);
                     cur_key_rotations.push(KeyRotationProof::Owner {
                         owner_epoch: op.new_owner_epoch,
@@ -521,6 +523,7 @@ impl AuthorityState {
                 owner_epoch: cur_owner_epoch,
                 pk_owner: cur_pk_owner,
                 owner_key_alg: cur_owner_key_alg,
+                owner_ek_hash: cur_owner_ek_hash,
                 owner_rotate_sig: cur_owner_rotate_sig,
                 key_rotations: cur_key_rotations,
                 retired_owner_pks,
@@ -559,11 +562,7 @@ impl AuthorityState {
                     tail_entry.body.seq
                 )));
             }
-            state.apply_entry_with_verifier(
-                tail_entry.clone(),
-                tail_cp_blob.clone(),
-                verifier,
-            )?;
+            state.apply_entry_with_verifier(tail_entry.clone(), tail_cp_blob.clone(), verifier)?;
         }
 
         state.verify_genesis_and_epoch_pin(

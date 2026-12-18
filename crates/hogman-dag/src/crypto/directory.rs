@@ -5,6 +5,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
+use super::hybrid_kem::{HybridKemPublicKey, validate_mlkem_ek, validate_x25519_public_key};
 use super::types::{Ed25519PublicKey, GrantId, GroupId, ScopeSalt, SigAlg, SubPenId};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
@@ -13,9 +14,7 @@ use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, expect_bytes,
     expect_fixed_bytes, expect_text,
 };
-use crate::names::{
-    MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, validate_pen_slug,
-};
+use crate::names::{MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, validate_pen_slug};
 use crate::{
     DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
     Result, SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
@@ -26,6 +25,9 @@ pub const DIRECTORY_SNAPSHOT_SIGNING_CONTEXT: &[u8] = b"hogman-v2-directory-snap
 
 /// Maximum length (in Unicode scalar values) of a human-readable directory display string.
 pub const MAX_DIRECTORY_DISPLAY_LEN: usize = 64;
+
+/// Maximum length (in ASCII bytes) of a strict normalized device name (`^[a-z0-9][a-z0-9-]{0,31}$`).
+pub const MAX_DEVICE_NAME_LEN: usize = 32;
 
 /// Maximum number of owner-signed relay URLs permitted in a [`DirectorySnapshot`] (`L4`).
 pub const MAX_DIRECTORY_RELAY_URLS: usize = 8;
@@ -155,11 +157,95 @@ pub fn validate_relay_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` for ASCII control characters (`< 0x20`, `0x7F`), C1 controls
+/// (`U+0080..=U+009F`), Unicode BiDi/line/paragraph controls, zero-width / invisible
+/// format characters (`U+00AD`, `U+034F`, `U+180E`, `U+200B..=U+200D`, `U+2060..=U+2064`,
+/// `U+FEFF`, variation selectors, Unicode tag characters), and any other Unicode control char.
+fn is_forbidden_display_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20
+        || cp == 0x7F
+        || (0x80..=0x9F).contains(&cp)
+        || matches!(
+            cp,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x2069
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xE0000..=0xE007F
+                | 0xE0100..=0xE01EF
+        )
+        || ch.is_control()
+}
+
+/// Strips 7-bit (`ESC [`, `ESC ]`, 2-byte `ESC <final>`) and 8-bit C1 (`U+009B`, `U+009D`)
+/// ANSI terminal escape sequences from untrusted text.
+fn strip_ansi_sequences(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        let cp = c as u32;
+                        if (0x40..=0x7E).contains(&cp) || !(0x20..=0x3F).contains(&cp) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || c == '\u{009C}' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (0x40..=0x7E).contains(&(next as u32)) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{009B}' => {
+                for c in chars.by_ref() {
+                    let cp = c as u32;
+                    if (0x40..=0x7E).contains(&cp) || !(0x20..=0x3F).contains(&cp) {
+                        break;
+                    }
+                }
+            }
+            '\u{009D}' => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || c == '\u{009C}' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Validates a human-readable Layer-1 directory display string (`pen_name`, `handle`,
 /// `device_name`, `subpen.name`, `share.display_name`): `<= 64` chars, printable, rejecting
 /// all ASCII control chars (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), Unicode
-/// BiDi/line controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`, `U+061C`,
-/// `U+2028`, `U+2029`), and any other Unicode control characters.
+/// BiDi/line/zero-width/tag controls, and any other Unicode control characters.
 pub fn validate_directory_display_str(field: &str, s: &str) -> Result<()> {
     if s.chars().count() > MAX_DIRECTORY_DISPLAY_LEN {
         return Err(DagError::InvalidName(format!(
@@ -167,22 +253,117 @@ pub fn validate_directory_display_str(field: &str, s: &str) -> Result<()> {
         )));
     }
     for ch in s.chars() {
-        let cp = ch as u32;
-        if cp < 0x20
-            || cp == 0x7F
-            || (0x80..=0x9F).contains(&cp)
-            || matches!(
-                cp,
-                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
-            )
-            || ch.is_control()
-        {
+        if is_forbidden_display_char(ch) {
+            let cp = ch as u32;
             return Err(DagError::InvalidName(format!(
-                "{field} contains forbidden control or bidirectional character U+{cp:04X}"
+                "{field} contains forbidden control, bidirectional, or zero-width character U+{cp:04X}"
             )));
         }
     }
     Ok(())
+}
+
+/// Strictly normalizes and validates a new device name (`#4675`):
+/// - Rejects any leading/trailing/internal whitespace, control, ANSI, BiDi, zero-width,
+///   or non-ASCII characters
+/// - Lowercases ASCII letters
+/// - Enforces `^[a-z0-9][a-z0-9-]{0,31}$` (1..=32 ASCII bytes)
+/// - Never silently truncates over-long inputs (fails closed with [`DagError::InvalidName`]).
+pub fn normalize_and_validate_device_name(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Err(DagError::InvalidName(
+            "device name must not be empty".to_owned(),
+        ));
+    }
+    for ch in raw.chars() {
+        if is_forbidden_display_char(ch) {
+            let cp = ch as u32;
+            return Err(DagError::InvalidName(format!(
+                "device name contains forbidden control, bidirectional, or zero-width character U+{cp:04X}"
+            )));
+        }
+        if !ch.is_ascii() || !(ch.is_ascii_alphanumeric() || ch == '-') {
+            return Err(DagError::InvalidName(format!(
+                "device name {raw:?} may contain only ASCII letters, digits, and '-' (no spaces, dots, or symbols)"
+            )));
+        }
+    }
+    if raw.len() > MAX_DEVICE_NAME_LEN {
+        return Err(DagError::InvalidName(format!(
+            "device name exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters (got {})",
+            raw.len()
+        )));
+    }
+    let normalized = raw.to_ascii_lowercase();
+    let first = normalized.as_bytes()[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(DagError::InvalidName(format!(
+            "device name {normalized:?} must start with [a-z0-9]"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Converts an arbitrary OS hostname (e.g. `Workstation-Pro.local`) into a valid default
+/// device name proposal satisfying `^[a-z0-9][a-z0-9-]{0,31}$` (`#4675`):
+/// - Strips ANSI escape sequences and forbidden display characters
+/// - Strips a trailing `.` and case-insensitive `.local` suffix
+/// - Lowercases ASCII, replaces runs of non-`[a-z0-9]` characters with a single `-`
+/// - Trims leading/trailing `-` and bounds to [`MAX_DEVICE_NAME_LEN`] (32 chars)
+/// - Falls back to `"device"` if the sanitized result is empty.
+pub fn sanitize_default_device_name_from_hostname(raw: &str) -> String {
+    let cleaned = strip_ansi_sequences(raw);
+    let filtered: String = cleaned
+        .chars()
+        .filter(|&ch| !is_forbidden_display_char(ch))
+        .collect();
+    let trimmed = filtered.trim().trim_end_matches('.');
+    let without_local =
+        if trimmed.len() >= 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".local") {
+            &trimmed[..trimmed.len() - 6]
+        } else {
+            trimmed
+        };
+
+    let mut out = String::with_capacity(MAX_DEVICE_NAME_LEN);
+    let mut prev_dash = false;
+    for ch in without_local.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+
+    let mut bounded = out.trim_matches('-');
+    if bounded.len() > MAX_DEVICE_NAME_LEN {
+        bounded = bounded[..MAX_DEVICE_NAME_LEN].trim_end_matches('-');
+    }
+    if bounded.is_empty() {
+        "device".to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
+/// Returns `true` iff `s` is safe to display verbatim in a terminal/UI without control,
+/// ANSI escape, BiDi, or zero-width character injection and within [`MAX_DIRECTORY_DISPLAY_LEN`].
+pub fn is_safe_device_name_display(s: &str) -> bool {
+    validate_directory_display_str("device_name", s).is_ok()
+}
+
+/// Render-time defense against legacy or hostile directory strings: strips ANSI escape
+/// sequences and all control, BiDi, and zero-width characters, bounding output to
+/// [`MAX_DIRECTORY_DISPLAY_LEN`] characters.
+pub fn sanitize_device_name_for_render(s: &str) -> String {
+    strip_ansi_sequences(s)
+        .chars()
+        .filter(|&ch| !is_forbidden_display_char(ch))
+        .take(MAX_DIRECTORY_DISPLAY_LEN)
+        .collect()
 }
 
 /// Layer-1 human-readable member/device metadata (encrypted under `GMK`, never in Layer-0).
@@ -266,8 +447,7 @@ impl CanonicalCbor for ShareDefinition {
             .insert(3, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
             .insert_opt(
                 4,
-                self.grant_id
-                    .map(|id| cbor_bytes(id.as_bytes().as_slice())),
+                self.grant_id.map(|id| cbor_bytes(id.as_bytes().as_slice())),
             );
         Ok(map.build())
     }
@@ -314,6 +494,11 @@ pub struct DirectorySnapshot {
     pub pen_slug_binding: Option<PenSlugBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_relay_urls: Vec<String>,
+    /// Optional Owner hybrid KEM encapsulation key (`X25519 + ML-KEM-768`, CBOR key 7,
+    /// omitted when `None`) verified against Layer-0 `owner_ek_hash` before sealing
+    /// member-initiated `device add` envelopes (`#4664`, `#4665`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ek: Option<HybridKemPublicKey>,
 }
 
 impl DirectorySnapshot {
@@ -337,6 +522,10 @@ impl DirectorySnapshot {
         }
         self.validate_pen_slug_binding_shape()?;
         self.validate_allowed_relay_urls()?;
+        if let Some(ref ek) = self.owner_ek {
+            validate_x25519_public_key(&ek.ek_x25519)?;
+            validate_mlkem_ek(&ek.ek_mlkem)?;
+        }
         Ok(())
     }
 
@@ -432,6 +621,14 @@ impl CanonicalCbor for DirectorySnapshot {
                 self.allowed_relay_urls.iter().map(cbor_text).collect(),
             ))
         };
+        let owner_ek_val = match &self.owner_ek {
+            Some(ek) => {
+                validate_x25519_public_key(&ek.ek_x25519)?;
+                validate_mlkem_ek(&ek.ek_mlkem)?;
+                Some(ek.to_cbor_value()?)
+            }
+            None => None,
+        };
 
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.pen_name))
@@ -440,7 +637,8 @@ impl CanonicalCbor for DirectorySnapshot {
             .insert(3, Value::Array(subpens_arr))
             .insert(4, Value::Array(shares_arr))
             .insert_opt(5, binding_val)
-            .insert_opt(6, relays_val);
+            .insert_opt(6, relays_val)
+            .insert_opt(7, owner_ek_val);
         Ok(map.build())
     }
 
@@ -515,6 +713,16 @@ impl CanonicalCbor for DirectorySnapshot {
             }
         }
 
+        let owner_ek = match r.take_optional(7) {
+            Some(v) => {
+                let ek = HybridKemPublicKey::from_cbor_value(v)?;
+                validate_x25519_public_key(&ek.ek_x25519)?;
+                validate_mlkem_ek(&ek.ek_mlkem)?;
+                Some(ek)
+            }
+            None => None,
+        };
+
         r.finish()?;
         Ok(Self {
             pen_name,
@@ -524,6 +732,7 @@ impl CanonicalCbor for DirectorySnapshot {
             shares,
             pen_slug_binding,
             allowed_relay_urls,
+            owner_ek,
         })
     }
 

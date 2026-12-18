@@ -9,7 +9,7 @@ use hogman_dag::names::{ShareLabel, validate_subpen_slug};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
     GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, SubPenId, compute_dns_scope_commit,
-    sign_pen_slug_binding, validate_directory_display_str,
+    normalize_member_handle, sign_pen_slug_binding, validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -19,7 +19,7 @@ use super::hostd_config::refresh_hostd_config_pen_slug_binding;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
-    parse_and_validate_relays, resolve_pen,
+    parse_and_validate_relays, resolve_pen, unix_now_secs,
 };
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
@@ -234,9 +234,11 @@ async fn publish_directory_with_state_inner(
         && snapshot.allowed_relay_urls.is_empty()
         && !rec.owner_signed_relay_urls.is_empty()
     {
-        snapshot.allowed_relay_urls =
-            collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
+        snapshot.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
+
+    // #4680 §2: Always preserve or populate Owner's `owner_ek` matching Layer-0 `owner_ek_hash`.
+    super::ensure_owner_ek_on_directory(keychain, state, &mut snapshot, rec.directory.as_ref())?;
 
     let local_seq = if (rec.owner_epoch, rec.gmk_epoch) == (state.owner_epoch(), state.gmk_epoch())
     {
@@ -260,7 +262,9 @@ async fn publish_directory_with_state_inner(
 
     let mut registry_synced = false;
     if let Some(client) = client_opt {
-        client.put_directory(&group_id, sk_owner, &cbor_bytes).await?;
+        client
+            .put_directory(&group_id, sk_owner, &cbor_bytes)
+            .await?;
         registry_synced = true;
     }
 
@@ -310,8 +314,7 @@ async fn publish_directory_with_state_inner(
     }
     let pen_slug = persisted.pen_slug;
     if state.owner_epoch() > persisted.owner_epoch
-        || (state.owner_epoch() == persisted.owner_epoch
-            && state.head_seq() >= persisted.head_seq)
+        || (state.owner_epoch() == persisted.owner_epoch && state.head_seq() >= persisted.head_seq)
     {
         store.save_pen_authority_log(state)?;
     }
@@ -404,9 +407,7 @@ pub(super) async fn load_or_hydrate_directory(
                 }
                 registry_returned_404 = true;
             }
-            if same_epoch
-                && let Some(existing) = local_non_empty
-            {
+            if same_epoch && let Some(existing) = local_non_empty {
                 return Ok(HydratedDirectory {
                     snapshot: existing.clone(),
                     dir_seq: pinned_dir_seq,
@@ -423,9 +424,7 @@ pub(super) async fn load_or_hydrate_directory(
             }
         }
         Err(gmk_err) => {
-            if same_epoch
-                && let Some(existing) = local_non_empty
-            {
+            if same_epoch && let Some(existing) = local_non_empty {
                 return Ok(HydratedDirectory {
                     snapshot: existing.clone(),
                     dir_seq: pinned_dir_seq,
@@ -437,9 +436,7 @@ pub(super) async fn load_or_hydrate_directory(
         }
     }
 
-    if !same_epoch
-        && let Some(existing) = local_non_empty
-    {
+    if !same_epoch && let Some(existing) = local_non_empty {
         let mut filtered = existing.clone();
         filtered
             .shares
@@ -624,11 +621,140 @@ pub async fn remove_share(
     })
 }
 
+/// Result of renaming a member handle across all active devices in a pen's encrypted directory (`#4649`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RenameMemberOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub old_handle: String,
+    pub new_handle: String,
+    pub updated_device_count: usize,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Owner-only member handle rename (`hogman member rename <old> <new>`, `#4649`):
+/// - Normalizes & validates `<old>` and `<new>` with `normalize_member_handle`
+/// - Rejects no-op (`old == new`), missing `<old>`, collision on `<new>`, or any open local
+///   pending invite targeting `<old>`
+/// - Updates `dir.members[pk].handle = new_norm` for ALL Layer-0-active devices carrying `<old>`
+/// - Publishes `dir_seq + 1` Owner-signed `SignedDirectorySnapshot` to registry (or local-only if
+///   `offline == true`) and persists updated `rec.directory` + `rec.directory_seq`.
+pub async fn rename_member(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    old_handle: &str,
+    new_handle: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<RenameMemberOutcome> {
+    let old_norm = normalize_member_handle(old_handle)?;
+    let new_norm = normalize_member_handle(new_handle)?;
+    if old_norm == new_norm {
+        bail!("cannot rename member '{old_norm}' to the same handle");
+    }
+
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+
+    if state.is_frozen() {
+        bail!(
+            "cannot rename member while pen '{}' is frozen pending RotateOwner",
+            rec.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "member rename is an Owner-only operation (local sk_owner does not match active pk_owner for pen '{}')",
+            rec.pen_slug
+        );
+    }
+
+    // Reject if any open (unexpired) local pending invite targets `<old>`.
+    let now_unix = unix_now_secs();
+    for (_inv_id, inv_rec) in store.list_pending_invites(&rec.group_id)? {
+        let is_open = inv_rec.expires_at_unix == 0 || inv_rec.expires_at_unix > now_unix;
+        let targets_old = inv_rec
+            .pinned_handle
+            .as_deref()
+            .and_then(|h| normalize_member_handle(h).ok())
+            .as_deref()
+            == Some(old_norm.as_str());
+        if is_open && targets_old {
+            bail!(
+                "cannot rename '{old_norm}': an open pending invite targets '{old_norm}' (approve or wait for it to expire before renaming)"
+            );
+        }
+    }
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+
+    let mut matching_pks: Vec<Ed25519PublicKey> = Vec::new();
+    let mut new_handle_taken = false;
+    for pk in state.active_devices().keys() {
+        if let Some(profile) = dir.members.get(pk)
+            && let Ok(h_norm) = normalize_member_handle(&profile.handle)
+        {
+            if h_norm == old_norm {
+                matching_pks.push(*pk);
+            } else if h_norm == new_norm {
+                new_handle_taken = true;
+            }
+        }
+    }
+
+    if matching_pks.is_empty() {
+        bail!(
+            "member handle '{old_norm}' not found among active devices in pen '{}'",
+            rec.pen_slug
+        );
+    }
+    if new_handle_taken {
+        bail!(
+            "member handle '{new_norm}' is already taken by an active device in pen '{}'",
+            rec.pen_slug
+        );
+    }
+
+    for pk in &matching_pks {
+        if let Some(profile) = dir.members.get_mut(pk) {
+            profile.handle = new_norm.clone();
+        }
+    }
+
+    let published = publish_directory_with_state(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        dir,
+        hydrated.dir_seq,
+    )
+    .await?;
+
+    Ok(RenameMemberOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        old_handle: old_norm,
+        new_handle: new_norm,
+        updated_device_count: matching_pks.len(),
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
 /// Lists all shares currently present in `pen_or_group_id`'s locally decrypted directory.
-pub fn list_shares(
-    store: &ClientStore,
-    pen_or_group_id: &str,
-) -> anyhow::Result<Vec<ListedShare>> {
+pub fn list_shares(store: &ClientStore, pen_or_group_id: &str) -> anyhow::Result<Vec<ListedShare>> {
     let rec = resolve_pen(store, pen_or_group_id)?;
     let Some(ref dir) = rec.directory else {
         return Ok(Vec::new());

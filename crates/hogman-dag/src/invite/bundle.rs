@@ -13,8 +13,8 @@ use super::{
 };
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u64,
-    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
-    expect_fixed_bytes, expect_i64, expect_text, expect_u64,
+    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bool,
+    expect_bytes, expect_fixed_bytes, expect_i64, expect_text, expect_u64,
 };
 use crate::crypto::{
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, pad_to_buckets,
@@ -31,6 +31,10 @@ const MAX_BUNDLE_URL_LEN: usize = 512;
 /// Domain-separation prefix for optional Pen Owner Ed25519 signature over [`InviteBundle`]
 /// bound strictly to `invite_id` and active `(owner_epoch, active_pk_owner, owner_dir_seq)`.
 pub const INVITE_BUNDLE_OWNER_SIG_DOMAIN: &[u8] = b"hogman-v2-invite-bundle-owner-sig\x02";
+
+/// Domain-separation prefix for member-device requester Ed25519 signature over a `device add`
+/// [`InviteBundle`] bound strictly to `invite_id` and all pen bootstrap fields (`#4664`, `#4665`).
+pub const INVITE_BUNDLE_REQUESTER_SIG_DOMAIN: &[u8] = b"hogman-v2-device-add-bundle-sig";
 
 /// Plaintext pen bootstrap bundle encrypted end-to-end under `invite_meta_key`
 /// and fetched read-only from `hogman-registry` using `fetch_token`.
@@ -66,6 +70,18 @@ pub struct InviteBundle {
     /// this MUST be `Some(active)` with `active != pk_owner`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_pk_owner: Option<Ed25519PublicKey>,
+    /// Marks a member-initiated personal `device add` invite bundle (CBOR key 13, omitted
+    /// when `false` for byte-exact pre-v0.2.2 compatibility).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_device_add: bool,
+    /// Active member device Ed25519 public key that initiated a `device add` invite (CBOR key 14,
+    /// omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_device_pubkey: Option<Ed25519PublicKey>,
+    /// Requester device Ed25519 signature over a `device add` [`InviteBundle`] under
+    /// [`INVITE_BUNDLE_REQUESTER_SIG_DOMAIN`] (CBOR key 15, omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_sig: Option<Ed25519Signature>,
 }
 
 impl InviteBundle {
@@ -144,6 +160,87 @@ impl InviteBundle {
             .is_ok()
     }
 
+    /// Returns the domain-separated canonical signing bytes authenticated by [`Self::requester_sig`]
+    /// for a member-initiated `device add` [`InviteBundle`], strictly binding `invite_id`,
+    /// `group_id`, `genesis_hash`, `pk_owner`, `active_pk_owner`, `owner_epoch`, `owner_dir_seq`,
+    /// `pen_slug`, `pen_apex`, `expires_at_unix`, `registry_url`, `relay_urls`, and
+    /// `requester_device_pubkey`.
+    pub fn requester_signing_bytes(&self, invite_id: &InviteId) -> Result<Vec<u8>> {
+        if !self.is_device_add {
+            return Err(DagError::InvalidInvite(
+                "requester_signing_bytes requires is_device_add == true".to_owned(),
+            ));
+        }
+        let mut unsigned = self.clone();
+        unsigned.owner_sig = None;
+        unsigned.requester_sig = None;
+        let cbor = unsigned.to_canonical_cbor()?;
+        let mut out = Vec::with_capacity(
+            INVITE_BUNDLE_REQUESTER_SIG_DOMAIN.len() + INVITE_ID_LEN + cbor.len(),
+        );
+        out.extend_from_slice(INVITE_BUNDLE_REQUESTER_SIG_DOMAIN);
+        out.extend_from_slice(invite_id.as_bytes());
+        out.extend_from_slice(&cbor);
+        Ok(out)
+    }
+
+    /// Signs a `device add` [`InviteBundle`] as `requester_sk`, setting/verifying
+    /// `requester_device_pubkey` and binding `invite_id` under [`INVITE_BUNDLE_REQUESTER_SIG_DOMAIN`].
+    pub fn sign_as_requester(
+        &mut self,
+        requester_sk: &Ed25519SecretKey,
+        invite_id: &InviteId,
+    ) -> Result<()> {
+        if !self.is_device_add {
+            return Err(DagError::InvalidInvite(
+                "cannot sign InviteBundle as requester when is_device_add is false".to_owned(),
+            ));
+        }
+        let requester_pk = requester_sk.public_key();
+        match self.requester_device_pubkey {
+            Some(existing) if existing != requester_pk => {
+                return Err(DagError::InvalidInvite(
+                    "cannot sign InviteBundle as requester: requester_sk does not match requester_device_pubkey"
+                        .to_owned(),
+                ));
+            }
+            None => {
+                self.requester_device_pubkey = Some(requester_pk);
+            }
+            Some(_) => {}
+        }
+        self.validate()?;
+        let msg = self.requester_signing_bytes(invite_id)?;
+        self.requester_sig = Some(requester_sk.sign(&msg));
+        Ok(())
+    }
+
+    /// Strictly verifies [`Self::requester_sig`] against [`Self::requester_device_pubkey`] and
+    /// exact `invite_id`, failing closed if `is_device_add` is `false`, `pinned_handle` is set,
+    /// or the signature/pubkey is missing or invalid.
+    pub fn verify_requester_signature(&self, invite_id: &InviteId) -> Result<()> {
+        if !self.is_device_add {
+            return Err(DagError::Unauthorized(
+                "InviteBundle is not a device-add bundle".to_owned(),
+            ));
+        }
+        self.validate()?;
+        let Some(ref requester_pk) = self.requester_device_pubkey else {
+            return Err(DagError::Unauthorized(
+                "device-add InviteBundle is missing requester_device_pubkey".to_owned(),
+            ));
+        };
+        let Some(ref sig) = self.requester_sig else {
+            return Err(DagError::Unauthorized(
+                "device-add InviteBundle is missing requester_sig".to_owned(),
+            ));
+        };
+        let msg = self.requester_signing_bytes(invite_id)?;
+        requester_pk.verify_strict(&msg, sig).map_err(|_| {
+            DagError::Unauthorized("invalid InviteBundle requester_sig signature".to_owned())
+        })
+    }
+
     /// Strictly validates all bundle fields, names, keys, epoch bindings, and pinned handle.
     pub fn validate(&self) -> Result<()> {
         if self.genesis_hash == EntryHash::ZERO {
@@ -194,7 +291,25 @@ impl InviteBundle {
             validate_bundle_url("InviteBundle relay_urls entry", url)?;
         }
         if let Some(ref pinned) = self.pinned_handle {
+            if self.is_device_add {
+                return Err(DagError::InvalidInvite(
+                    "device-add InviteBundle must not set pinned_handle".to_owned(),
+                ));
+            }
             validate_canonical_handle("InviteBundle pinned_handle", pinned)?;
+        }
+        if self.is_device_add {
+            let Some(ref req_pk) = self.requester_device_pubkey else {
+                return Err(DagError::InvalidInvite(
+                    "device-add InviteBundle requires requester_device_pubkey".to_owned(),
+                ));
+            };
+            req_pk.validate()?;
+        } else if self.requester_device_pubkey.is_some() || self.requester_sig.is_some() {
+            return Err(DagError::InvalidInvite(
+                "non-device-add InviteBundle must not carry requester_device_pubkey or requester_sig"
+                    .to_owned(),
+            ));
         }
         Ok(())
     }
@@ -228,6 +343,19 @@ impl CanonicalCbor for InviteBundle {
                 self.active_pk_owner
                     .as_ref()
                     .map(|k| cbor_bytes(k.as_bytes().as_slice())),
+            )
+            .insert_opt(13, self.is_device_add.then_some(Value::Bool(true)))
+            .insert_opt(
+                14,
+                self.requester_device_pubkey
+                    .as_ref()
+                    .map(|k| cbor_bytes(k.as_bytes().as_slice())),
+            )
+            .insert_opt(
+                15,
+                self.requester_sig
+                    .as_ref()
+                    .map(|s| cbor_bytes(s.as_bytes().as_slice())),
             );
         Ok(map.build())
     }
@@ -236,8 +364,7 @@ impl CanonicalCbor for InviteBundle {
         let mut r = CborMapReader::new(value)?;
         let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
         let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(1)?)?);
-        let pk_owner =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(2)?)?);
+        let pk_owner = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(2)?)?);
         let pen_slug = expect_text(r.take_required(3)?)?.to_owned();
         let pen_apex = expect_text(r.take_required(4)?)?.to_owned();
         let expires_at_unix = expect_i64(r.take_required(5)?)?;
@@ -264,6 +391,26 @@ impl CanonicalCbor for InviteBundle {
             Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
             None => None,
         };
+        let is_device_add = match r.take_optional(13) {
+            Some(v) => {
+                let flag = expect_bool(v)?;
+                if !flag {
+                    return Err(DagError::CanonicalCbor(
+                        "InviteBundle is_device_add must be omitted when false".to_owned(),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+        let requester_device_pubkey = match r.take_optional(14) {
+            Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
+            None => None,
+        };
+        let requester_sig = match r.take_optional(15) {
+            Some(v) => Some(Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(v)?)),
+            None => None,
+        };
         r.finish()?;
 
         let bundle = Self {
@@ -280,6 +427,9 @@ impl CanonicalCbor for InviteBundle {
             owner_epoch,
             owner_dir_seq,
             active_pk_owner,
+            is_device_add,
+            requester_device_pubkey,
+            requester_sig,
         };
         bundle.validate()?;
         Ok(bundle)

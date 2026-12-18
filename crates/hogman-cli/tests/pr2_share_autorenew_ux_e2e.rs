@@ -143,12 +143,12 @@ async fn enroll_member(
     for_handle: Option<&str>,
     no_auto_renew: bool,
 ) -> (Value, String) {
-    let mut inv_args = vec!["--allow-insecure-http", "--json", "invite", "--pen", pen];
-    if let Some(fh) = for_handle {
-        inv_args.push("--for");
-        inv_args.push(fh);
-    }
-    let inv = run_hogman_json(owner_dir, &inv_args).await;
+    let inv = run_hogman_json(
+        owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", pen],
+    )
+    .await;
+    let _ = for_handle;
     let tok = inv["invite_token_oob"].as_str().unwrap().to_owned();
 
     let mut join_args = vec![
@@ -158,13 +158,11 @@ async fn enroll_member(
         &tok,
         "--registry",
         reg_url,
+        "--handle",
+        handle,
         "--device-name",
         device_name,
     ];
-    if for_handle.is_none() {
-        join_args.push("--handle");
-        join_args.push(handle);
-    }
     if is_server {
         join_args.push("--server");
     }
@@ -190,6 +188,67 @@ async fn enroll_member(
 
     let _ = run_hogman_json(
         member_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", pen],
+    )
+    .await;
+
+    (approved, verify_code)
+}
+
+async fn enroll_device_add(
+    owner_dir: &Path,
+    requester_dir: &Path,
+    new_device_dir: &Path,
+    pen: &str,
+    reg_url: &str,
+    device_name: &str,
+) -> (Value, String) {
+    let inv = run_hogman_json(
+        requester_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "device",
+            "add",
+            "--pen",
+            pen,
+        ],
+    )
+    .await;
+    let tok = inv["invite_token_oob"].as_str().unwrap().to_owned();
+
+    let join_out = run_hogman_json(
+        new_device_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            &tok,
+            "--registry",
+            reg_url,
+            "--device-name",
+            device_name,
+        ],
+    )
+    .await;
+    let verify_code = join_out["verify_code"].as_str().unwrap().to_owned();
+
+    let approved = run_hogman_json(
+        owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            pen,
+            &verify_code,
+            "--yes",
+        ],
+    )
+    .await;
+
+    let _ = run_hogman_json(
+        new_device_dir,
         &["--allow-insecure-http", "--json", "sync", "--pen", pen],
     )
     .await;
@@ -234,15 +293,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     let group_id = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
     let (host_approved, _) = enroll_member(
-        &owner_dir,
-        &host_dir,
-        "homelab",
-        &reg_url,
-        "nas",
-        "nas-box",
-        true,
-        None,
-        false,
+        &owner_dir, &host_dir, "homelab", &reg_url, "nas", "nas-box", true, None, false,
     )
     .await;
     assert_eq!(host_approved["is_host"], true);
@@ -383,9 +434,14 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         &[("HOGMAN_CERT_WAIT_TIMEOUT_MS", "2000")],
     )
     .await;
-    assert!(ok_folder, "folder share failed:\n{out_folder}\n{err_folder}");
     assert!(
-        out_folder.contains("waiting for an HTTPS certificate slot (pen; next automatic retry in ~18 min)"),
+        ok_folder,
+        "folder share failed:\n{out_folder}\n{err_folder}"
+    );
+    assert!(
+        out_folder.contains(
+            "waiting for an HTTPS certificate slot (pen; next automatic retry in ~18 min)"
+        ),
         "expected exact real Retry-After RateLimited message, got:\n{out_folder}"
     );
     assert!(out_folder.contains("hogman share list"));
@@ -430,7 +486,8 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     );
 
     // 6. Verify `hogman share list`, `hogman doctor`, and `AdminShareView` all surface validated cert_status.json!
-    let host_list = run_hogman_json(&host_dir, &["--json", "share", "list", "--pen", "homelab"]).await;
+    let host_list =
+        run_hogman_json(&host_dir, &["--json", "share", "list", "--pen", "homelab"]).await;
     let host_shares = host_list["shares"].as_array().unwrap();
     assert_eq!(host_shares.len(), 3);
     let immich_row = host_shares
@@ -453,11 +510,20 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     // Client Bob syncs from MockRegistry and discovers all 3 encrypted SignedHostShares!
     let _ = run_hogman_json(
         &client_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "homelab"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "homelab",
+        ],
     )
     .await;
-    let bob_list =
-        run_hogman_json(&client_dir, &["--json", "share", "list", "--pen", "homelab"]).await;
+    let bob_list = run_hogman_json(
+        &client_dir,
+        &["--json", "share", "list", "--pen", "homelab"],
+    )
+    .await;
     assert_eq!(bob_list["shares"].as_array().unwrap().len(), 3);
 
     // Doctor surfaces RateLimited cert_status warning!
@@ -472,7 +538,9 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         .find(|c| c.name == "share_certs")
         .expect("doctor must include share_certs check");
     assert!(
-        cert_check.detail.contains("photos--homelab.p.hogpen.network")
+        cert_check
+            .detail
+            .contains("photos--homelab.p.hogpen.network")
             && cert_check.detail.contains("rate_limited"),
         "doctor share_certs must surface rate_limited status, got: {}",
         cert_check.detail
@@ -525,11 +593,20 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
 
     let _ = run_hogman_json(
         &client_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "homelab"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "homelab",
+        ],
     )
     .await;
-    let bob_after =
-        run_hogman_json(&client_dir, &["--json", "share", "list", "--pen", "homelab"]).await;
+    let bob_after = run_hogman_json(
+        &client_dir,
+        &["--json", "share", "list", "--pen", "homelab"],
+    )
+    .await;
     assert_eq!(bob_after["shares"].as_array().unwrap().len(), 2);
 
     cancel_hostd.cancel();
@@ -573,7 +650,13 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     // Interactive `--server` approval verifies the prompt explicitly discloses 90-day wildcard cert grant!
     let inv = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "renewpen"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "renewpen",
+        ],
     )
     .await;
     let join_out = run_hogman_json(
@@ -781,10 +864,9 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         "7-day --auto-renew grant MUST NOT renew on day 1 (> 1/3 TTL left)"
     );
     let due_7d_now = short_optin_exp - 2 * 86_400;
-    let due_7d_pass =
-        run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, due_7d_now)
-            .await
-            .unwrap();
+    let due_7d_pass = run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, due_7d_now)
+        .await
+        .unwrap();
     let srv2_renewed = due_7d_pass
         .renewed
         .iter()
@@ -848,15 +930,7 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     )
     .await;
     let _ = enroll_member(
-        &owner_dir,
-        &srv_dir,
-        "rolepen",
-        &reg_url,
-        "nas",
-        "nas-1",
-        true,
-        None,
-        false,
+        &owner_dir, &srv_dir, "rolepen", &reg_url, "nas", "nas-1", true, None, false,
     )
     .await;
     let sp_create = run_hogman_json(
@@ -886,8 +960,8 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     )
     .await;
 
-    // 1. `--for <server-handle>` MUST be rejected at `hogman invite` (one role per handle, servers single-device)!
-    let (for_srv_ok, _, for_srv_err) = run_hogman(
+    // 1. `--for` is dropped from `hogman invite` (#4664, #4665 §1).
+    let (for_srv_ok, _, _) = run_hogman(
         &owner_dir,
         &[
             "--allow-insecure-http",
@@ -900,26 +974,18 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
         &[],
     )
     .await;
-    assert!(
-        !for_srv_ok,
-        "invite --for <server-handle> must fail closed"
-    );
-    assert!(
-        for_srv_err.to_ascii_lowercase().contains("server"),
-        "expected server-handle rejection reason, got: {for_srv_err}"
-    );
+    assert!(!for_srv_ok, "invite --for must be rejected in v0.2.2");
 
-    // 2. `--for <personal-handle>` + join `--server` MUST be rejected at `hogman join`!
+    // 2. Member-initiated `hogman device add` + `join --server` MUST fail closed BEFORE burning!
     let inv_for_alice = run_hogman_json(
-        &owner_dir,
+        &alice1_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "invite",
+            "device",
+            "add",
             "--pen",
             "rolepen",
-            "--for",
-            "alice",
         ],
     )
     .await;
@@ -938,25 +1004,21 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     .await;
     assert!(
         !bad_join_ok,
-        "join --server on a --for <personal-handle> invite must be rejected"
+        "join --server on a device-add invite must be rejected"
     );
     assert!(
-        bad_join_err.to_ascii_lowercase().contains("server")
-            || bad_join_err.to_ascii_lowercase().contains("--for"),
+        bad_join_err.contains("device-add invites add a personal device only"),
         "unexpected join --server error: {bad_join_err}"
     );
 
-    // 3. Approving `--for alice` WITHOUT `--add-to-subpens` MUST NOT implicitly inherit `family`!
-    let (alice2_approved, _) = enroll_member(
+    // 3. Approving `device add` WITHOUT `--add-to-subpens` MUST NOT implicitly inherit `family`!
+    let (alice2_approved, _) = enroll_device_add(
         &owner_dir,
+        &alice1_dir,
         &alice2_dir,
         "rolepen",
         &reg_url,
-        "alice",
         "alice-phone",
-        false,
-        Some("alice"),
-        false,
     )
     .await;
     let alice2_pk =
@@ -971,17 +1033,17 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
         "alice-phone MUST NOT implicitly inherit Sub-Pen `family` membership"
     );
 
-    // 4. Interactive `--for alice` prompts `"also add to Sub-Pens: family? [y/N]: "` (default No -> empty; `y` -> adds!).
+    // 4. Interactive `device add` approve displays the #4665 §2 stolen-device warning and NEVER
+    //    auto-joins Sub-Pens unless explicit `--add-to-subpens` is passed (#4665 §4)!
     let inv_for_alice3 = run_hogman_json(
-        &owner_dir,
+        &alice1_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "invite",
+            "device",
+            "add",
             "--pen",
             "rolepen",
-            "--for",
-            "alice",
         ],
     )
     .await;
@@ -1000,7 +1062,7 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     )
     .await;
     let code3 = join3["verify_code"].as_str().unwrap().to_owned();
-    let mut io3 = ScriptedPromptIo::new(&[&code3, "y", "y"]);
+    let mut io3 = ScriptedPromptIo::new(&[&code3, "y"]);
     execute_approve_with_options_io(
         &owner_dir,
         true,
@@ -1013,15 +1075,17 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
         false,
         false,
         false,
-        None,
+        Some("family".to_owned()),
         true,
         &mut io3,
     )
     .await
-    .expect("interactive --for approve with explicit Sub-Pen opt-in must succeed");
+    .expect("interactive device-add approve with explicit --add-to-subpens must succeed");
     assert!(
-        io3.prompts.contains("also add to Sub-Pens: family? [y/N]: "),
-        "expected explicit Sub-Pen opt-in prompt, got:\n{}",
+        io3.prompts.contains(
+            "alice's alice-laptop is requesting a NEW device \"alice-tablet\". Confirm with alice directly before approving."
+        ),
+        "expected #4665 §2 stolen-device warning in interactive approve prompt, got:\n{}",
         io3.prompts
     );
     let alice3_pk = Ed25519PublicKey::from_hex(join3["device_pubkey"].as_str().unwrap()).unwrap();
@@ -1031,7 +1095,31 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
             .subpen_members()
             .get(&sp_id)
             .is_some_and(|s| s.contains(&alice3_pk)),
-        "explicit `y` opt-in must enroll alice-tablet in `family`"
+        "explicit --add-to-subpens must enroll alice-tablet in `family`"
+    );
+
+    // 5. One member handle can now own BOTH personal devices AND servers via `hogman server enable`!
+    let enable_out = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "server",
+            "enable",
+            "alice",
+            "alice-phone",
+            "--pen",
+            "rolepen",
+        ],
+    )
+    .await;
+    assert_eq!(enable_out["handle"], "alice");
+    assert_eq!(enable_out["device_name"], "alice-phone");
+    assert!(
+        registry
+            .authority_state(gid)
+            .unwrap()
+            .is_host_active(&alice2_pk)
     );
 
     registry.shutdown().await;
@@ -1087,28 +1175,17 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
         false,
     )
     .await;
-    let (bob2_app, _) = enroll_member(
+    let (bob2_app, _) = enroll_device_add(
         &owner_dir,
+        &bob1_dir,
         &bob2_dir,
         "opsfarm",
         &reg_url,
-        "bob",
         "bob-phone",
-        false,
-        Some("bob"),
-        false,
     )
     .await;
     let (nas_app, _) = enroll_member(
-        &owner_dir,
-        &nas_dir,
-        "opsfarm",
-        &reg_url,
-        "nas",
-        "nas-1",
-        true,
-        None,
-        false,
+        &owner_dir, &nas_dir, "opsfarm", &reg_url, "nas", "nas-1", true, None, false,
     )
     .await;
     let bob1_pk =
@@ -1132,7 +1209,7 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
     .await;
     let sp_id = hogman_dag::SubPenId::from_hex(sp["subpen_id"].as_str().unwrap()).unwrap();
 
-    // Interactive `subpen add opsfarm/media --handle nas` must display handle, fingerprint,
+    // Interactive `subpen add opsfarm/media --server nas-1` must display handle, fingerprint,
     // role (`SERVER`), and exact cert scope `*--media--opsfarm.p.hogpen.network` for 90 days!
     let mut sp_add_io = ScriptedPromptIo::new(&["y"]);
     execute_subpen_with_io(
@@ -1141,7 +1218,9 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
         false,
         SubpenCommand::Add {
             target: "opsfarm/media".to_owned(),
-            handle: "nas".to_owned(),
+            handle: None,
+            handle_flag: None,
+            server: Some("nas-1".to_owned()),
             no_auto_renew: false,
             yes: false,
             offline: false,
@@ -1180,7 +1259,6 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
             "subpen",
             "add",
             "opsfarm/media",
-            "--handle",
             "bob",
             "--yes",
         ],
@@ -1188,7 +1266,7 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
     .await;
     assert_eq!(add_bob["added_devices"].as_array().unwrap().len(), 2);
 
-    // Remove NAS from `opsfarm/media` -> revokes its Sub-Pen CertGrant immediately!
+    // Remove NAS from `opsfarm/media` via `--server nas-1` -> atomically revokes its Sub-Pen CertGrant immediately!
     let rem_nas = run_hogman_json(
         &owner_dir,
         &[
@@ -1197,8 +1275,8 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
             "subpen",
             "remove",
             "opsfarm/media",
-            "--handle",
-            "nas",
+            "--server",
+            "nas-1",
             "--yes",
         ],
     )
@@ -1221,7 +1299,6 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
             "subpen",
             "remove",
             "opsfarm/media",
-            "--handle",
             "bob",
             "--yes",
         ],
@@ -1400,15 +1477,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
     let (host_app, _) = enroll_member(
-        &owner_dir,
-        &host_dir,
-        "gamepen",
-        &reg_url,
-        "gamesrv",
-        "game-box",
-        true,
-        None,
-        false,
+        &owner_dir, &host_dir, "gamepen", &reg_url, "gamesrv", "game-box", true, None, false,
     )
     .await;
     let host_pk =
@@ -1490,7 +1559,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     // Player syncs and resolves `mc` via `resolve_game_share`!
     let _ = run_hogman_json(
         &client_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "gamepen"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "gamepen",
+        ],
     )
     .await;
     let mut client_store = ClientStore::open(client_dir.clone()).unwrap();
@@ -1538,7 +1613,10 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         None,
     )
     .await;
-    assert!(bad_tunnel.is_err(), "non-loopback client_addr must fail closed");
+    assert!(
+        bad_tunnel.is_err(),
+        "non-loopback client_addr must fail closed"
+    );
 
     let active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag_mon = Arc::clone(&active_flag);
@@ -1557,14 +1635,19 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         },
         &client_state,
         Some(LiveHostActivityMonitor {
-            check_host_active: Arc::new(move || Ok(flag_mon.load(std::sync::atomic::Ordering::SeqCst))),
+            check_host_active: Arc::new(move || {
+                Ok(flag_mon.load(std::sync::atomic::Ordering::SeqCst))
+            }),
             check_interval: Duration::from_millis(50),
         }),
     )
     .await
     .expect("GameClientTunnel must start and fall back cleanly when advisory port is busy");
     let bound_tcp = tunnel.local_tcp_addr().unwrap();
-    assert!(bound_tcp.ip().is_loopback(), "game tunnel MUST bind loopback ONLY");
+    assert!(
+        bound_tcp.ip().is_loopback(),
+        "game tunnel MUST bind loopback ONLY"
+    );
     assert_ne!(
         bound_tcp.port(),
         advisory_port,

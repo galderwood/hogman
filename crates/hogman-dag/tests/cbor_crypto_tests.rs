@@ -523,6 +523,7 @@ fn directory_encryption_device_pop_and_revocation_ack() {
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
+        owner_ek: None,
     };
 
     let enc = encrypt_directory(&gmk, &group_id, 1, 2, 7, &author_pk, &snapshot).unwrap();
@@ -534,7 +535,18 @@ fn directory_encryption_device_pop_and_revocation_ack() {
     assert!(decrypt_directory(&gmk, &group_id, 1, 3, 7, &author_pk, &enc).is_err());
     assert!(decrypt_directory(&gmk, &group_id, 2, 2, 7, &author_pk, &enc).is_err());
     assert!(decrypt_directory(&gmk, &group_id, 1, 2, 7, &host_pk, &enc).is_err());
-    assert!(decrypt_directory(&Gmk::generate().unwrap(), &group_id, 1, 2, 7, &author_pk, &enc).is_err());
+    assert!(
+        decrypt_directory(
+            &Gmk::generate().unwrap(),
+            &group_id,
+            1,
+            2,
+            7,
+            &author_pk,
+            &enc
+        )
+        .is_err()
+    );
 
     // DeviceKeyPop verification
     let dev_kp = HybridKemKeyPair::generate().unwrap();
@@ -599,6 +611,7 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
+        owner_ek: None,
     };
 
     // dir_seq == 0 rejected at sign time
@@ -683,7 +696,10 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
 
     let raw_zero_signed = Value::Map(vec![
         (cbor_u64(0), raw_zero_body),
-        (cbor_u64(1), cbor_bytes(decoded.signature.as_bytes().as_slice())),
+        (
+            cbor_u64(1),
+            cbor_bytes(decoded.signature.as_bytes().as_slice()),
+        ),
     ]);
     let raw_zero_signed_cbor = encode_canonical_value_int_keys(&raw_zero_signed).unwrap();
     assert!(SignedDirectorySnapshot::from_canonical_cbor(&raw_zero_signed_cbor).is_err());
@@ -697,7 +713,10 @@ fn directory_display_str_validation_and_decrypt_reject_control_bidi_and_overlong
 
     // Valid printable display names up to 64 chars (including empty default) pass.
     assert!(validate_directory_display_str("display_name", "").is_ok());
-    assert!(validate_directory_display_str("display_name", &"a".repeat(MAX_DIRECTORY_DISPLAY_LEN)).is_ok());
+    assert!(
+        validate_directory_display_str("display_name", &"a".repeat(MAX_DIRECTORY_DISPLAY_LEN))
+            .is_ok()
+    );
     assert!(validate_directory_display_str("display_name", "Family Photos 2026").is_ok());
 
     // Over-length (>64 chars), ASCII controls, DEL, C1 controls, and Unicode BiDi controls fail closed.

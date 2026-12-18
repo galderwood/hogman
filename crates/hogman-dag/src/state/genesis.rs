@@ -174,6 +174,7 @@ impl AuthorityState {
         let min_sig_alg = g.min_sig_alg;
         let min_wrap_alg = g.min_wrap_alg;
         let key_commit = g.key_commit;
+        let owner_ek_hash = g.owner_ek_hash;
         let latest_freshness_attestation = g.freshness_attestation.clone();
 
         let mut entries = BTreeMap::new();
@@ -208,6 +209,7 @@ impl AuthorityState {
             last_spine_seq: 1,
             last_spine_hash: hash,
             prefix_chain_hash,
+            owner_ek_hash,
         };
         let mut snapshots = BTreeMap::new();
         snapshots.insert(1, snap);
@@ -237,6 +239,7 @@ impl AuthorityState {
             genesis_pk_recovery: pk_recovery,
             pk_owner,
             owner_key_alg,
+            owner_ek_hash,
             owner_rotate_sig: None,
             key_rotations: Vec::new(),
             retired_owner_pks: BTreeSet::new(),

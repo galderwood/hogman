@@ -48,9 +48,10 @@ pub use push::{
 };
 pub use registry_watch::{
     DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT, MAX_TOTAL_BOOTSTRAP_BYTES, MAX_TOTAL_BOOTSTRAP_ENTRIES,
+    REGISTRY_WATCH_STALE_WARN_SECS, RegistryWatchFreshness, RegistryWatchStatus,
     bootstrap_authority_log_from_registry, bootstrap_authority_log_from_registry_with_limit,
     refetch_entries_from_registry, refetch_entries_from_registry_with_limit,
-    spawn_registry_watch_loop,
+    spawn_registry_watch_loop, spawn_registry_watch_loop_with_freshness,
 };
 pub use session::{
     AclScope, ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_REVOKED,

@@ -169,7 +169,9 @@ pub(super) fn evaluate_candidate_under_lock(
     cand: &AutoRenewGrantRecord,
     now_unix: i64,
 ) -> anyhow::Result<CandidateDecision> {
-    if state.is_frozen() || rec.is_quarantined() || !matches!(rec.status, PenLifecycleStatus::Active)
+    if state.is_frozen()
+        || rec.is_quarantined()
+        || !matches!(rec.status, PenLifecycleStatus::Active)
     {
         return Ok(CandidateDecision::Prune {
             reason: "pen is frozen or not active",
@@ -533,7 +535,11 @@ pub async fn run_autorenew_pass_for_pen(
         };
 
         // Network POST without holding `store_lock` (C5).
-        let client = RegistryClient::new(decision.registry_url.clone(), allow_insecure_http)?;
+        let client = RegistryClient::for_state_dir(
+            state_dir,
+            decision.registry_url.clone(),
+            allow_insecure_http,
+        )?;
         let post_res = client
             .append_entry(&decision.signer_sk, &group_id, &decision.entry, None, &[])
             .await;

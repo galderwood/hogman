@@ -1,6 +1,6 @@
 use super::{
     AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier, SupersededRecord,
-    checked_next, remove_from_all_subpens,
+    checked_next, remove_from_all_subpens, revoke_all_grants_for_device,
 };
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_embedded_freshness_attestation,
@@ -119,10 +119,7 @@ impl AuthorityState {
                     .entries
                     .get(&s)
                     .is_some_and(|e| e.body.op.is_spine_op())
-                    && snap
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|cp| s < cp.blob.seq))
+                    && snap.checkpoint.as_ref().is_some_and(|cp| s < cp.blob.seq))
         }) && snap
             .checkpoint
             .as_ref()
@@ -197,18 +194,25 @@ impl AuthorityState {
         self.archived_at_day
             .retain(|&k, _| k <= rb_seq && !new_active_seqs.contains(&k));
 
-        // Restore roster from snapshot, atomically revoking stolen device pubkeys.
+        // Restore roster from snapshot, atomically revoking stolen device pubkeys and their grants.
         let mut restored_active = snap.active_devices;
         let mut restored_revoked = snap.revoked_pubkeys;
         let mut restored_sp_members = snap.subpen_members;
         let mut restored_sp_admins = snap.subpen_admins;
         let mut restored_sp_delegations = snap.subpen_admin_delegations;
+        let mut restored_grants = snap.grants;
+        let mut restored_revoked_grants = snap.revoked_grants;
         for rev_dev in &op.revoked_device_pubkeys {
             restored_active.remove(rev_dev);
             restored_revoked.insert(*rev_dev);
             remove_from_all_subpens(&mut restored_sp_members, rev_dev);
             remove_from_all_subpens(&mut restored_sp_admins, rev_dev);
             restored_sp_delegations.retain(|&(_, pk), _| pk != *rev_dev);
+            revoke_all_grants_for_device(
+                &mut restored_grants,
+                &mut restored_revoked_grants,
+                rev_dev,
+            );
         }
 
         // Unquarantine restored honest devices; quarantine newly revoked stolen devices.
@@ -224,6 +228,7 @@ impl AuthorityState {
 
         let new_pk_owner = op.pk_owner_new;
         let new_pk_owner_alg = op.pk_owner_new_alg;
+        let new_owner_ek_hash = op.owner_ek_hash;
         let new_gmk_epoch = op.gmk_epoch;
         let new_key_commit = op.key_commit;
         let new_owner_rotate_sig = op.ns1_rotate_sig;
@@ -234,6 +239,9 @@ impl AuthorityState {
         self.owner_epoch = expected_owner_epoch;
         self.pk_owner = new_pk_owner;
         self.owner_key_alg = new_pk_owner_alg;
+        // Always overwrite owner_ek_hash on RotateOwner so omitting it clears any prior
+        // epoch's key commitment until a fresh CommitOwnerEk for the new epoch.
+        self.owner_ek_hash = new_owner_ek_hash;
         self.owner_rotate_sig = Some(new_owner_rotate_sig);
         self.key_rotations.push(KeyRotationProof::Owner {
             owner_epoch: expected_owner_epoch,
@@ -261,8 +269,8 @@ impl AuthorityState {
         self.subpen_admins = restored_sp_admins;
         self.subpen_commits = snap.subpen_commits;
         self.subpen_admin_delegations = restored_sp_delegations;
-        self.grants = snap.grants;
-        self.revoked_grants = snap.revoked_grants;
+        self.grants = restored_grants;
+        self.revoked_grants = restored_revoked_grants;
         // Note: `self.ever_grants` is intentionally NOT rolled back so rolled-back
         // grant IDs can never be replayed.
 
@@ -282,7 +290,10 @@ impl AuthorityState {
                 self.snapshots.insert(cp.blob.seq, cp_snap);
             }
         }
-        if self.anchor_checkpoint_seq.is_some_and(|anchor| rb_seq < anchor) {
+        if self
+            .anchor_checkpoint_seq
+            .is_some_and(|anchor| rb_seq < anchor)
+        {
             self.anchor_checkpoint_seq = None;
         }
         self.entries.insert(new_seq, entry);

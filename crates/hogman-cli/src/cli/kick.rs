@@ -7,27 +7,45 @@ use std::path::Path;
 
 use anyhow::bail;
 
+use hogman_dag::Ed25519PublicKey;
+
+use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
-    KickDeviceOutcome, ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_device,
-    prepare_kick_targets,
+    ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices, prepare_kick_targets,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
-use super::CliContext;
 use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::terminal::sanitize_cli_display;
+use super::{CliContext, note_implicit_pen};
 
 pub(super) async fn run_kick(
     ctx: &CliContext,
-    pen: String,
+    pen: Option<String>,
     target: Option<String>,
     device: Option<String>,
     all: bool,
-    confirm: bool,
+    yes: bool,
 ) -> anyhow::Result<()> {
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    // `allow_multi_default = false`: keep `--pen` explicitly required when multiple active pens exist.
+    let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), false)?;
+    note_implicit_pen(ctx, &resolved);
+    drop(store);
+
     let interactive = io::stdin().is_terminal() && !ctx.json;
     let mut std_io = StdApproveIo;
-    run_kick_with_io(ctx, pen, target, device, all, confirm, interactive, &mut std_io).await
+    run_kick_with_io(
+        ctx,
+        resolved.pen,
+        target,
+        device,
+        all,
+        yes,
+        interactive,
+        &mut std_io,
+    )
+    .await
 }
 
 /// Executes `hogman kick` against an explicit [`ApprovePromptIo`] for deterministic tests.
@@ -40,7 +58,7 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
     target: Option<String>,
     device: Option<String>,
     all: bool,
-    confirm: bool,
+    yes: bool,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
@@ -49,8 +67,9 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
         using_default_state_dir: false,
         json,
         allow_insecure_http,
+        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
     };
-    run_kick_with_io(&ctx, pen, target, device, all, confirm, interactive, io).await
+    run_kick_with_io(&ctx, pen, target, device, all, yes, interactive, io).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,7 +137,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         let cand = candidates.remove(0);
         if !confirm {
             if !interactive_flow {
-                bail!("RevokeDevice is a high-privilege Owner mutation; pass --confirm to proceed");
+                bail!("RevokeDevice is a high-privilege Owner mutation; pass --yes to proceed");
             }
             io.write_prompt(&format!(
                 "Revoke device in pen '{}':\n  {}\nProceed? [y/N]: ",
@@ -132,7 +151,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         if !confirm {
             if !interactive_flow {
                 bail!(
-                    "non-interactive `hogman kick --all` requires --confirm (affecting {} devices)",
+                    "non-interactive `hogman kick --all` requires --yes (affecting {} devices)",
                     candidates.len()
                 );
             }
@@ -192,29 +211,25 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
             .collect::<Vec<_>>()
             .join("; ");
         bail!(
-            "handle '{}' has {} active devices ({}); pass --device <name|64hex> or --all --confirm",
+            "handle '{}' has {} active devices ({}); pass --device <name|64hex> or --all --yes",
             sanitize_cli_display(&primary_query),
             candidates.len(),
             listing,
         );
     };
 
-    let mut outcomes: Vec<KickDeviceOutcome> = Vec::with_capacity(selected.len());
-    for cand in &selected {
-        let out = kick_device(
-            &mut store,
-            &keychain,
-            &pen,
-            &cand.device_pubkey.to_hex(),
-            ctx.allow_insecure_http,
-        )
-        .await?;
-        outcomes.push(out);
-    }
+    let target_pks: Vec<Ed25519PublicKey> = selected.iter().map(|c| c.device_pubkey).collect();
+    let out = kick_devices(
+        &mut store,
+        &keychain,
+        &pen,
+        &target_pks,
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
     if ctx.json {
-        if outcomes.len() == 1 {
-            let out = &outcomes[0];
+        if out.revoked_devices.len() == 1 {
             io.write_output(&format!(
                 "{}\n",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -227,35 +242,43 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
                 }))?
             ))?;
         } else {
-            let last = outcomes.last().expect("non-empty outcomes");
-            let revoked_devices: Vec<String> = outcomes
-                .iter()
-                .map(|o| o.revoked_device.to_hex())
-                .collect();
+            let revoked_devices: Vec<String> =
+                out.revoked_devices.iter().map(|pk| pk.to_hex()).collect();
             io.write_output(&format!(
                 "{}\n",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "group_id": last.group_id.to_hex(),
+                    "group_id": out.group_id.to_hex(),
                     "revoked_devices": revoked_devices,
-                    "count": outcomes.len(),
-                    "gmk_epoch": last.gmk_epoch,
-                    "gmk_rotated": last.gmk_rotated,
-                    "entry_seq": last.entry_seq,
-                    "registry_synced": last.registry_synced,
+                    "count": out.revoked_devices.len(),
+                    "gmk_epoch": out.gmk_epoch,
+                    "gmk_rotated": out.gmk_rotated,
+                    "entry_seq": out.entry_seq,
+                    "registry_synced": out.registry_synced,
                 }))?
             ))?;
         }
+    } else if out.revoked_devices.len() == 1 {
+        io.write_output(&format!(
+            "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})\n",
+            out.revoked_device.to_hex(),
+            sanitize_cli_display(&out.pen_slug),
+            out.group_id.to_hex(),
+            out.entry_seq,
+            out.gmk_epoch,
+            out.registry_synced,
+        ))?;
     } else {
-        for out in &outcomes {
-            io.write_output(&format!(
-                "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})\n",
-                out.revoked_device.to_hex(),
-                sanitize_cli_display(&out.pen_slug),
-                out.group_id.to_hex(),
-                out.entry_seq,
-                out.gmk_epoch,
-                out.registry_synced,
-            ))?;
+        io.write_output(&format!(
+            "Revoked {} devices atomically in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {}):\n",
+            out.revoked_devices.len(),
+            sanitize_cli_display(&out.pen_slug),
+            out.group_id.to_hex(),
+            out.entry_seq,
+            out.gmk_epoch,
+            out.registry_synced,
+        ))?;
+        for pk in &out.revoked_devices {
+            io.write_output(&format!("  - {}\n", pk.to_hex()))?;
         }
     }
 
@@ -325,7 +348,10 @@ fn format_kick_candidate_inline(cand: &ResolvedDeviceCandidate) -> String {
     )
 }
 
-fn confirm_yes_no_default_no<IO: ApprovePromptIo>(io: &mut IO, cancel_msg: &str) -> anyhow::Result<()> {
+fn confirm_yes_no_default_no<IO: ApprovePromptIo>(
+    io: &mut IO,
+    cancel_msg: &str,
+) -> anyhow::Result<()> {
     let Some(line) = io.read_line()? else {
         bail!("{cancel_msg}");
     };

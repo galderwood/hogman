@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::game_client::GameProtocol;
 
-use super::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
+use super::DEFAULT_PEN_APEX;
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -19,7 +19,7 @@ use super::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 )]
 pub struct Cli {
     /// Local state directory storing pen metadata, pending ops, and local 0600 keys.
-    #[arg(long, env = "HOGMAN_STATE_DIR", global = true)]
+    #[arg(long, env = "HOGMAN_STATE_DIR", global = true, hide = true)]
     pub state_dir: Option<PathBuf>,
 
     /// Emit machine-readable JSON output where supported.
@@ -27,7 +27,7 @@ pub struct Cli {
     pub json: bool,
 
     /// Explicitly allow plaintext `http://` control-plane URLs (registry/relay/ns1) for local tests.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     pub allow_insecure_http: bool,
 
     #[command(subcommand)]
@@ -38,92 +38,132 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize a new pen, generating a 24-word offline recovery phrase and signed Genesis op.
     Init {
-        /// Short pen slug (`3..=20` lowercase RFC 1123 chars, no `--`).
+        /// Optional single-use `PIG-XXXX-XXXX` sign-up code.
+        #[arg(
+            value_name = "CODE",
+            conflicts_with_all = ["code_flag", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
+        )]
+        code: Option<String>,
+
+        /// Optional single-use `PIG-XXXX-XXXX` sign-up code (flag form).
+        #[arg(
+            long = "code",
+            value_name = "CODE",
+            hide = true,
+            conflicts_with_all = ["code", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
+        )]
+        code_flag: Option<String>,
+
+        /// Short pen slug (`3..=20` lowercase RFC 1123 chars, no `--`). Prompted interactively if omitted in a TTY.
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
 
         /// Human-readable pen display name (defaults to `--pen` slug; stored only inside GMK-encrypted directory).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         name: Option<String>,
 
-        /// Dedicated pen apex domain (default: `p.hogpen.network`).
-        #[arg(long, default_value = DEFAULT_PEN_APEX)]
-        apex: String,
+        /// Dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
+        #[arg(long, hide = true)]
+        apex: Option<String>,
 
-        /// Member handle for the founding owner device (required; normalized to `[a-z0-9_-]`).
+        /// Member handle for the founding owner device (`[a-z0-9_-]`). Prompted interactively if omitted in a TTY.
         #[arg(long)]
-        handle: String,
+        handle: Option<String>,
 
-        /// Device display name for the founding device (defaults to this machine's hostname).
+        /// Device display name for the founding device (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively if omitted in a TTY.
         #[arg(long)]
         device_name: Option<String>,
 
-        /// Registry base URL.
-        #[arg(long, default_value = DEFAULT_REGISTRY_URL)]
-        registry: Url,
+        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
+        #[arg(long, hide = true)]
+        registry: Option<Url>,
 
         /// Authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay")]
+        #[arg(long = "relay", hide = true)]
         relays: Vec<Url>,
 
         /// Mark the founding device as a `hostd` server (grants hosting & ACME certificate rights).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         server: bool,
 
         /// Create Genesis locally without POSTing to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
 
         /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_service: bool,
 
         /// Skip automatic browser Native Messaging host registration.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_browser_setup: bool,
 
         /// Path to a JSON `SignupAdmissionVoucher` file (`-` for stdin; never passed directly on argv).
         #[arg(
             long,
+            hide = true,
             env = "HOGMAN_ADMISSION_VOUCHER_FILE",
-            conflicts_with_all = ["claim_code_file", "claim_code_stdin", "email"]
+            conflicts_with_all = ["code", "code_flag", "claim_code_file", "claim_code_stdin", "email"]
         )]
         admission_voucher_file: Option<PathBuf>,
 
         /// Path to a file containing a single-use `PIG-XXXX-XXXX` signup claim code (`<= 256 B`, `O_NOFOLLOW`).
-        #[arg(long, conflicts_with_all = ["claim_code_stdin", "admission_voucher_file"])]
+        #[arg(
+            long,
+            hide = true,
+            conflicts_with_all = ["code", "code_flag", "claim_code_stdin", "admission_voucher_file"]
+        )]
         claim_code_file: Option<PathBuf>,
 
         /// Read a single-use `PIG-XXXX-XXXX` signup claim code from stdin (or interactive no-echo prompt).
-        #[arg(long, conflicts_with_all = ["claim_code_file", "admission_voucher_file"])]
+        #[arg(
+            long,
+            hide = true,
+            conflicts_with_all = ["code", "code_flag", "claim_code_file", "admission_voucher_file"]
+        )]
         claim_code_stdin: bool,
 
-        /// Email address for claim-code signup admission (required with `--claim-code-file` / `--claim-code-stdin`).
-        #[arg(long, conflicts_with = "admission_voucher_file")]
+        /// Optional email address for claim-code signup admission.
+        #[arg(long, hide = true, conflicts_with = "admission_voucher_file")]
         email: Option<String>,
 
         /// Signup admission service base URL (strictly `https://` in release builds).
-        #[arg(long, default_value = DEFAULT_SIGNUP_URL)]
-        signup_url: Url,
+        #[arg(long, hide = true)]
+        signup_url: Option<Url>,
     },
 
-    /// Create a 1-key `hoginv_` invite (encrypted bundle + registry-blind local `0600` record).
-    Invite {
-        /// Pen slug to invite a device into.
+    /// Show local read-only status of joined pens, members, devices, and Sub-Pens (zero network calls).
+    Status {
+        /// Filter status output to a specific pen slug.
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
+    },
 
-        /// Pin this invite to an existing active member handle (e.g. adding a second device or server).
-        #[arg(long = "for")]
-        for_handle: Option<String>,
+    /// Create a 1-key `hoginv_` invite for a new member (encrypted bundle + registry-blind local `0600` record).
+    Invite {
+        /// Pen slug to invite a new member into (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
 
         /// Invite TTL in seconds (default 24 hours, max 7 days).
-        #[arg(long, default_value_t = 86_400)]
+        #[arg(long, default_value_t = 86_400, hide = true)]
         ttl_secs: u64,
 
         /// Generate invite credentials locally without registering on `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
+    },
+
+    /// Manage personal devices in a pen (add another device for your member account).
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommand,
+    },
+
+    /// Enable or disable `hogman-hostd` hosting on an active pen device (Owner-only).
+    Server {
+        #[command(subcommand)]
+        action: ServerCommand,
     },
 
     /// Join a pen using a 1-key `hoginv_` invite token (submits Step-2 `InviteSubmission` and prints 6-digit verify code).
@@ -131,11 +171,11 @@ pub enum Commands {
         /// Optional positional 1-key invite token (`hoginv_...`). Omit for interactive no-echo prompt or use `--stdin`.
         invite_token: Option<String>,
 
-        /// Member handle to claim in this pen (required unless the invite was created with `--for <handle>`).
+        /// Member handle to claim in this pen (prompted interactively in a TTY for new-member invites; omitted for device-add invites).
         #[arg(long)]
         handle: Option<String>,
 
-        /// Device display name (defaults to this machine's hostname).
+        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively in a TTY if omitted.
         #[arg(long)]
         device_name: Option<String>,
 
@@ -144,70 +184,70 @@ pub enum Commands {
         server: bool,
 
         /// Read the `hoginv_...` invite token from stdin.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         stdin: bool,
 
-        /// Registry base URL.
-        #[arg(long, default_value = DEFAULT_REGISTRY_URL)]
-        registry: Url,
+        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
+        #[arg(long, hide = true)]
+        registry: Option<Url>,
 
         /// Persist Genesis pin locally without fetching/submitting against `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
 
         /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_service: bool,
 
         /// Skip automatic browser Native Messaging host registration.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_browser_setup: bool,
 
         /// Offline-only: hex-encoded `GroupID` (64 hex chars).
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", hide = true)]
         group_id: Option<String>,
 
         /// Offline-only: hex-encoded pinned Genesis entry hash (64 hex chars).
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", hide = true)]
         genesis_hash: Option<String>,
 
         /// Offline-only: hex-encoded pinned Genesis `pk_owner` (64 hex chars).
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", hide = true)]
         pk_owner: Option<String>,
 
         /// Offline-only: hex-encoded `InviteId` (32 hex chars).
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", hide = true)]
         invite_id: Option<String>,
 
         /// Offline-only: authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay", requires = "offline")]
+        #[arg(long = "relay", requires = "offline", hide = true)]
         relays: Vec<Url>,
 
         /// Offline-only: optional pen slug hint (overwritten from decrypted Layer-1 directory on sync).
-        #[arg(long, requires = "offline")]
+        #[arg(long, requires = "offline", hide = true)]
         pen: Option<String>,
 
-        /// Offline-only: dedicated pen apex domain (default: `p.hogpen.network`).
-        #[arg(long, default_value = DEFAULT_PEN_APEX)]
-        apex: String,
+        /// Offline-only: dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
+        #[arg(long, hide = true)]
+        apex: Option<String>,
     },
 
     /// Owner Step 3: verify a submitted join request via 6-digit verify code and countersign `AddDevice`.
     Approve {
-        /// Pen slug.
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
 
         /// 6-digit verification code read back by the joiner (`DDD-DDD` or `DDDDDD`).
         verify_code: Option<String>,
 
         /// Optional hex-encoded `InviteId` (32 hex chars) to target or disambiguate a specific invite.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         invite_id: Option<String>,
 
         /// Optional Ed25519 device public key (64 hex chars) or prefix fingerprint (`16..=64` hex chars)
         /// verifying the joining device (required in `--yes` mode if no 6-digit verify code is given).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         device: Option<String>,
 
         /// Optional alternate handle assigned by the Owner to resolve a new-member handle collision (`#4395`).
@@ -219,39 +259,40 @@ pub enum Commands {
         yes: bool,
 
         /// Required in non-interactive (`--yes` / non-TTY) mode when approving a SERVER (`--server`) request.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         confirm_server: bool,
 
         /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_auto_renew: bool,
 
-        /// Explicit comma-separated Sub-Pen slug(s) to enroll an additional `--for <handle>` device into
+        /// Explicit comma-separated Sub-Pen slug(s) to enroll an additional member device into
         /// (Sub-Pen membership is NEVER inherited implicitly).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         add_to_subpens: Option<String>,
     },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
         /// Hex-encoded `GroupID` (64 hex chars).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         group_id: Option<String>,
 
-        /// Pen slug (alternative to `--group-id`).
+        /// Pen slug (omit to sync all joined pens).
         #[arg(long)]
         pen: Option<String>,
 
         /// Optional one-off registry base URL override (does not overwrite pinned `registry_url` unless `--save-registry` is also passed).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         registry: Option<Url>,
 
         /// Permanently save the `--registry` override into this pen's stored `registry_url`.
-        #[arg(long, requires = "registry")]
+        #[arg(long, requires = "registry", hide = true)]
         save_registry: bool,
     },
 
     /// Issue a Layer-0 ACME `CertGrant` (Root-Pen or Sub-Pen scope) with zero-CBOR `ns1` attestation.
+    #[command(hide = true)]
     IssueGrant {
         /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
@@ -262,28 +303,27 @@ pub enum Commands {
         server: String,
 
         /// Optional hex-encoded 32-byte Sub-Pen `scope_salt` override (auto-loaded from verified local directory when omitted).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         scope_salt: Option<String>,
 
         /// Grant validity duration in days (`1..=90`, default 90).
-        #[arg(long, default_value_t = 90)]
+        #[arg(long, default_value_t = 90, hide = true)]
         ttl_days: u64,
 
         /// Opt in to local `0600` automatic `CertGrant` renewal for this grant (preserving `--ttl-days`).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         auto_renew: bool,
 
         /// Append grant locally without POSTing to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 
-    /// Revoke a device from a pen (high-privilege Owner operation rotating `GMK` and
-    /// posting `RevokeDevice` + rotated wraps atomically to `hogman-registry`).
+    /// Revoke a device from a pen (Owner operation rotating `GMK` and posting `RevokeDevice` atomically).
     Kick {
-        /// Pen slug.
+        /// Pen slug (required when multiple active pens exist).
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
 
         /// Target member handle, unique machine name, or 64-hex `device_pubkey`.
         target: Option<String>,
@@ -293,27 +333,33 @@ pub enum Commands {
         device: Option<String>,
 
         /// Revoke all active devices belonging to the target handle (excluding owner's own device).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         all: bool,
 
         /// Confirm high-privilege Owner revocation non-interactively.
-        #[arg(long)]
-        confirm: bool,
+        #[arg(long = "yes", alias = "confirm")]
+        yes: bool,
     },
 
-    /// Manage pen-level settings (owner-signed relay URL allowlists).
+    /// Manage pen members (Owner-only handle rename).
+    Member {
+        #[command(subcommand)]
+        action: MemberCommand,
+    },
+
+    /// Manage pen-level settings (default pen and owner-signed relay URL allowlists).
     Pen {
         #[command(subcommand)]
         action: PenCommand,
     },
 
-    /// Manage Sub-Pens, Sub-Pen membership, and Sub-Pen scope commitments (`<pen>/<subpen>`).
+    /// Manage Sub-Pens and Sub-Pen membership (`<pen>/<subpen>`).
     Subpen {
         #[command(subcommand)]
         action: SubpenCommand,
     },
 
-    /// Publish a local web/folder/game share (`hogman share <name> <target>`) or inspect shares (`list`, `url`, `pac`).
+    /// Publish a local web/folder/game share (`hogman share <name> <target>`) or list shares (`hogman share list`).
     Share(ShareArgs),
 
     /// Remove a local host share from `shares.json`, publish updated `SignedHostShares`, and `SIGHUP` `hogman-hostd`.
@@ -321,25 +367,25 @@ pub enum Commands {
         /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
         name: String,
 
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`). Omit if this host belongs to
-        /// exactly one active pen where it is an active host.
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
         pen: Option<String>,
 
         /// Optional override path to the local `0600` `shares.json` file.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         shares_file: Option<PathBuf>,
 
         /// Optional override path to the local `0600` `hostd.pid` file.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         pid_file: Option<PathBuf>,
 
         /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 
     /// Generate and manage `hogman-hostd` host daemon configuration files.
+    #[command(hide = true)]
     Hostd {
         #[command(subcommand)]
         action: HostdCommand,
@@ -353,7 +399,7 @@ pub enum Commands {
 
     /// Recover pen ownership using a 24-word BIP-39 offline recovery phrase (read from stdin).
     Recover {
-        /// Pen slug to recover.
+        /// Pen slug to recover (explicitly required).
         #[arg(long)]
         pen: String,
 
@@ -361,16 +407,24 @@ pub enum Commands {
         #[arg(long)]
         rollback_to_seq: u64,
 
+        /// Optional explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner`.
+        #[arg(long = "revoke", hide = true)]
+        revoke: Vec<String>,
+
         /// Optional explicit path to a persisted Layer-0 authority log file used to inspect
         /// devices reactivated by rolling back to `rollback_to_seq`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         authority_log: Option<PathBuf>,
+
+        /// Build and persist `RotateOwner` locally without POSTing to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
     },
 
     /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI (or invalidate all sessions).
     Admin {
         /// Pairing code validity window in seconds (default 120 s).
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, hide = true)]
         pairing_ttl_secs: u64,
 
         /// Immediately invalidate all active Local Admin UI Bearer sessions across running processes and exit.
@@ -393,11 +447,12 @@ pub enum Commands {
         proxy: Option<Url>,
 
         /// Local daemon Unix socket path to verify (`0600` + UID ownership).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         socket: Option<PathBuf>,
     },
 
     /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).
+    #[command(hide = true)]
     NativeHost {
         /// Local daemon Unix socket path (`0600`) or Windows named pipe.
         #[arg(long)]
@@ -451,17 +506,17 @@ pub enum Commands {
         all: bool,
 
         /// Explicit absolute path to the `hogman` executable (defaults to the current executable).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         binary: Option<PathBuf>,
 
         /// Debug/test-only unpacked Chrome extension ID (`^[a-p]{32}$`, compiled out of release builds).
         #[cfg(any(test, debug_assertions))]
-        #[arg(long = "chrome-id")]
+        #[arg(long = "chrome-id", hide = true)]
         chrome_ids: Vec<String>,
 
         /// Debug/test-only unpacked Firefox Gecko extension ID (compiled out of release builds).
         #[cfg(any(test, debug_assertions))]
-        #[arg(long = "firefox-id")]
+        #[arg(long = "firefox-id", hide = true)]
         firefox_ids: Vec<String>,
     },
 
@@ -476,11 +531,12 @@ pub enum Commands {
         version: Option<String>,
 
         /// Custom releases base URL (strictly `https://` in release builds; loopback `http://` allowed only in debug/test builds).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         releases_base_url: Option<Url>,
     },
 
     /// Run the desktop client daemon (local `0600` snapshot socket + optional Local Admin UI).
+    #[command(hide = true)]
     Daemon {
         /// Local daemon Unix socket path (`0600`).
         #[arg(long)]
@@ -492,7 +548,74 @@ pub enum Commands {
     },
 }
 
-/// Arguments for `hogman share <name> <target>` OR `hogman share <list|url|pac|add|remove>`.
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Generate a single-use invite key to add another personal device to your own member account.
+    Add {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Invite TTL in seconds (default 24 hours, max 7 days).
+        #[arg(long, hide = true)]
+        ttl_secs: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCommand {
+    /// Enable hosting on a member's device (sets `is_host=true` and issues a 90-day Root-Pen ACME grant).
+    Enable {
+        /// Member handle (or exact 64-hex device public key).
+        handle: String,
+
+        /// Optional device name or 64-hex public key (prompted in a TTY when the member has multiple devices).
+        device: Option<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Do not record local `0600` automatic 90-day `CertGrant` renewal for this host.
+        #[arg(long, hide = true)]
+        no_auto_renew: bool,
+    },
+
+    /// Disable hosting on a member's device (sets `is_host=false` and revokes all active ACME grants).
+    Disable {
+        /// Member handle (or exact 64-hex device public key).
+        handle: String,
+
+        /// Optional device name or 64-hex public key (prompted in a TTY when the member has multiple devices).
+        device: Option<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemberCommand {
+    /// Owner-only: rename a member handle across all of their active devices in the encrypted directory.
+    Rename {
+        /// Existing member handle to rename.
+        old: String,
+
+        /// New member handle (`[a-z0-9_-]`, 1..=32 ASCII chars).
+        new: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+}
+
+/// Arguments for `hogman share <name> <target>` OR `hogman share list`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ShareArgs {
@@ -506,8 +629,7 @@ pub struct ShareArgs {
     /// `<ip>:<port>` / `localhost:<port>` with `--game`).
     pub target: Option<String>,
 
-    /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`). Omit if this host belongs to
-    /// exactly one active pen where it is an active host.
+    /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
     #[arg(long)]
     pub pen: Option<String>,
 
@@ -516,11 +638,11 @@ pub struct ShareArgs {
     pub game: Option<CliGameProto>,
 
     /// Advisory local loopback port hint for `hogman game connect` (`>= 1024`, non-denylisted).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub default_port: Option<u16>,
 
     /// Optional human-readable display name.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub display_name: Option<String>,
 
     /// Force `Content-Disposition: attachment` downloads for folder shares (disables inline browsing/static-site rendering).
@@ -528,7 +650,7 @@ pub struct ShareArgs {
     pub download_only: bool,
 
     /// Disable the folder opaque-origin sandbox CSP (only use for folders whose HTML/JS you fully trust).
-    #[arg(long, conflicts_with = "download_only")]
+    #[arg(long, hide = true, conflicts_with = "download_only")]
     pub trusted_site: bool,
 
     /// Allow sandboxed directory listing for folder shares without an index file (enabled by default).
@@ -536,34 +658,53 @@ pub struct ShareArgs {
     pub allow_dir_listing: bool,
 
     /// Optional override path to the local `0600` `shares.json` file.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub shares_file: Option<PathBuf>,
 
     /// Optional override path to the local `0600` `hostd.pid` file.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub pid_file: Option<PathBuf>,
 
     /// Skip waiting for HTTPS certificate readiness after signaling `hogman-hostd`.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub no_wait: bool,
 
     /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub offline: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum PenCommand {
+    /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
+    Use {
+        /// Active pen slug to set as the default pen.
+        #[arg(conflicts_with = "clear")]
+        slug: Option<String>,
+
+        /// Clear the configured default pen in `config.json`.
+        #[arg(long, conflicts_with = "slug")]
+        clear: bool,
+    },
+
     /// Display owner-signed and active/registry relay URLs for a pen.
     Relays {
-        /// Pen slug or 64-hex `GroupID`.
-        pen: String,
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        pen: Option<String>,
+
+        /// Explicit pen slug override (flag form).
+        #[arg(long = "pen", hide = true, conflicts_with = "pen")]
+        pen_flag: Option<String>,
     },
 
     /// Sign and publish an authoritative owner-signed relay URL allowlist (`DirectorySnapshot.allowed_relay_urls`).
     SetRelays {
-        /// Pen slug or 64-hex `GroupID`.
-        pen: String,
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        pen: Option<String>,
+
+        /// Explicit pen slug override (flag form).
+        #[arg(long = "pen", hide = true, conflicts_with = "pen")]
+        pen_flag: Option<String>,
 
         /// Authoritative HTTPS DNS relay URL(s) to sign (`1..=8` unique URLs; zero silent drops or truncation).
         #[arg(long = "relay", conflicts_with = "clear")]
@@ -574,11 +715,12 @@ pub enum PenCommand {
         clear: bool,
 
         /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 
     /// Register an offline-initialized local pen on `hogman-registry` with an admission voucher or claim code.
+    #[command(hide = true)]
     Register(Box<PenRegisterArgs>),
 }
 
@@ -607,18 +749,19 @@ pub struct PenRegisterArgs {
     #[arg(long, conflicts_with_all = ["claim_code_file", "admission_voucher_file"])]
     pub claim_code_stdin: bool,
 
-    /// Email address for claim-code signup admission (required with `--claim-code-file` / `--claim-code-stdin`).
+    /// Optional email address for claim-code signup admission.
     #[arg(long, conflicts_with = "admission_voucher_file")]
     pub email: Option<String>,
 
     /// Signup admission service base URL (strictly `https://` in release builds).
-    #[arg(long, default_value = DEFAULT_SIGNUP_URL)]
-    pub signup_url: Url,
+    #[arg(long)]
+    pub signup_url: Option<Url>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SubpenCommand {
     /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen (`<pen>/<subpen>`).
+    #[command(hide = true)]
     Commit {
         /// Target `<pen>/<subpen>`.
         target: String,
@@ -634,22 +777,30 @@ pub enum SubpenCommand {
         admin: Option<String>,
 
         /// Record Sub-Pen creation locally without POSTing to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 
-    /// Add a member handle or server (`<handle|machine|64-hex>`) to `<pen>/<subpen>`
-    /// (automatically chains a 90-day Sub-Pen `CertGrant` for servers).
+    /// Add a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
+    /// (`<pen>/<subpen> --server <device>`) to a Sub-Pen.
     Add {
         /// Target `<pen>/<subpen>`.
         target: String,
 
-        /// Member handle, unique machine name, or 64-hex device public key.
-        #[arg(long)]
-        handle: String,
+        /// Member handle whose personal devices should be added to the Sub-Pen (never adds servers).
+        #[arg(conflicts_with_all = ["handle_flag", "server"])]
+        handle: Option<String>,
 
-        /// Do not record local `0600` automatic `CertGrant` renewal for added servers.
-        #[arg(long)]
+        /// Member handle (legacy flag form).
+        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
+        handle_flag: Option<String>,
+
+        /// Active server device (`<device-name|64-hex>`) to authorize for Sub-Pen hosting + 90-day Sub-Pen CertGrant.
+        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
+        server: Option<String>,
+
+        /// Do not record local `0600` automatic `CertGrant` renewal for an added `--server`.
+        #[arg(long, hide = true)]
         no_auto_renew: bool,
 
         /// Skip interactive `[y/N]` confirmation prompt.
@@ -657,26 +808,34 @@ pub enum SubpenCommand {
         yes: bool,
 
         /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 
-    /// Remove a member handle or server (`<handle|machine|64-hex>`) from `<pen>/<subpen>`
-    /// (revokes all active Sub-Pen `CertGrant`s for removed servers).
+    /// Remove a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
+    /// (`<pen>/<subpen> --server <device>`) from a Sub-Pen (revokes Sub-Pen `CertGrant`s).
     Remove {
         /// Target `<pen>/<subpen>`.
         target: String,
 
-        /// Member handle, unique machine name, or 64-hex device public key.
-        #[arg(long)]
-        handle: String,
+        /// Member handle whose personal devices should be removed from the Sub-Pen.
+        #[arg(conflicts_with_all = ["handle_flag", "server"])]
+        handle: Option<String>,
+
+        /// Member handle (legacy flag form).
+        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
+        handle_flag: Option<String>,
+
+        /// Active server device (`<device-name|64-hex>`) to remove from the Sub-Pen (revokes Sub-Pen CertGrants).
+        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
+        server: Option<String>,
 
         /// Skip interactive `[y/N]` confirmation prompt.
         #[arg(long)]
         yes: bool,
 
         /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         offline: bool,
     },
 }
@@ -684,6 +843,7 @@ pub enum SubpenCommand {
 #[derive(Debug, Subcommand)]
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
+    #[command(hide = true)]
     Url {
         /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
@@ -697,6 +857,7 @@ pub enum ShareCommand {
     },
 
     /// Generate a static 1-line PAC (`FindProxyForURL`) script for one active pen.
+    #[command(hide = true)]
     Pac {
         #[arg(long)]
         pen: String,
@@ -710,6 +871,7 @@ pub enum ShareCommand {
     },
 
     /// Add or update an Owner-authoritative share entry in the pen's GMK-encrypted directory snapshot.
+    #[command(hide = true)]
     Add {
         /// Pen slug.
         #[arg(long)]
@@ -735,6 +897,7 @@ pub enum ShareCommand {
     },
 
     /// Remove an Owner-authoritative share entry from the pen's GMK-encrypted directory snapshot.
+    #[command(hide = true)]
     Remove {
         /// Pen slug.
         #[arg(long)]
@@ -753,7 +916,6 @@ pub enum ShareCommand {
     /// List verified shares in a pen (with live HTTPS certificate status when available).
     List {
         /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`, or 64-hex `GroupID`).
-        /// Omit when exactly one active pen exists locally.
         #[arg(long)]
         pen: Option<String>,
     },
@@ -762,8 +924,9 @@ pub enum ShareCommand {
 #[derive(Debug, Subcommand)]
 pub enum HostdCommand {
     /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
+    #[command(hide = true)]
     InitConfig {
-        /// Pen slug or 64-hex `GroupID` (defaults to the sole local pen when omitted).
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
         /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
@@ -802,33 +965,33 @@ pub enum GameCommand {
     Connect {
         /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
 
         /// Verified game share slug from `SignedHostShares` / `DirectorySnapshot` (resolves host, FQDN, protocol, and advisory default port).
         share_name: Option<String>,
 
         /// Explicit target game share FQDN override (required if `share_name` is omitted).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         share_fqdn: Option<String>,
 
         /// Explicit remote host Ed25519 peer public key (64 hex chars; required if `share_name` is omitted).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         peer: Option<String>,
 
         /// Direct IP:port hint for the remote game host.
-        #[arg(long = "addr")]
+        #[arg(long = "addr", hide = true)]
         direct_addrs: Vec<SocketAddr>,
 
         /// Explicit local loopback (`127.0.0.1`) TCP port (`0` uses advisory default_port or ephemeral).
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, hide = true)]
         local_tcp_port: u16,
 
         /// Explicit local loopback (`127.0.0.1`) UDP port (`0` uses advisory default_port or ephemeral).
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, hide = true)]
         local_udp_port: u16,
 
         /// Optional explicit loopback UDP client address to lock game replies to.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         client_addr: Option<SocketAddr>,
 
         /// Protocol(s) to tunnel locally (defaults to share's declared protocol, or `tcp_udp` when connecting explicitly).
@@ -890,15 +1053,15 @@ pub enum ServiceCommand {
         hostd: bool,
 
         /// Explicit absolute path to the service binary (defaults to the current `hogman` executable).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         binary: Option<PathBuf>,
 
         /// Explicit absolute path to the `hogman-hostd` binary when installing with `--hostd`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         hostd_binary: Option<PathBuf>,
 
         /// Optional explicit `hostd.json` path for `--hostd` (defaults to `<state_dir>/hostd.json`).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         config: Option<PathBuf>,
     },
 

@@ -202,6 +202,15 @@ pub(super) fn validate_redirect_target(
 /// and forbids any `https:// -> http://` downgrade, using an idle read timeout (`30s`) instead
 /// of a fixed total timeout so slow connections do not abort active downloads prematurely.
 pub fn build_update_http_client(base_url: &Url) -> anyhow::Result<reqwest::Client> {
+    build_update_http_client_with_proxy(base_url, None)
+}
+
+/// Same as [`build_update_http_client`], applying an optional validated upstream `proxy` strictly
+/// to non-loopback release servers (`#4651` #7).
+pub fn build_update_http_client_with_proxy(
+    base_url: &Url,
+    proxy: Option<&Url>,
+) -> anyhow::Result<reqwest::Client> {
     validate_releases_base_url(base_url)?;
     let base_host = base_url
         .host_str()
@@ -230,11 +239,13 @@ pub fn build_update_http_client(base_url: &Url) -> anyhow::Result<reqwest::Clien
         }
     });
 
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .user_agent(format!("hogman/{}", crate::CRATE_VERSION))
+        .user_agent(format!("hogman/{}", crate::CRATE_VERSION));
+    let builder = crate::config::apply_proxy_for_upstream(builder, base_url, proxy)?;
+    builder
         .build()
         .context("failed building update HTTP client")
 }
@@ -387,6 +398,33 @@ pub(super) fn has_sibling_hostd_next_to(binary_path: &Path) -> bool {
 }
 
 /// Checks for an available signed V2 release without modifying the installed binary or
+/// advancing `<state_dir>/update_serial`, applying an optional validated upstream proxy (`#4651`).
+pub async fn check_for_update_with_proxy(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+) -> anyhow::Result<UpdateOutcome> {
+    let sibling_hostd_present = std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| has_sibling_hostd_next_to(&exe));
+    check_for_update_with_sibling_and_proxy(
+        state_dir,
+        releases_base_url,
+        requested_version,
+        current_version,
+        sibling_hostd_present,
+        proxy,
+        keyring,
+        promotion_keyring,
+    )
+    .await
+}
+
+/// Checks for an available signed V2 release without modifying the installed binary or
 /// advancing `<state_dir>/update_serial`.
 ///
 /// Only populates `hostd_asset_name` / `hostd_sha256` when a verified sibling `hogman-hostd`
@@ -399,15 +437,12 @@ pub async fn check_for_update(
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
-    let sibling_hostd_present = std::env::current_exe()
-        .ok()
-        .is_some_and(|exe| has_sibling_hostd_next_to(&exe));
-    check_for_update_with_sibling(
+    check_for_update_with_proxy(
         state_dir,
         releases_base_url,
         requested_version,
         current_version,
-        sibling_hostd_present,
+        None,
         keyring,
         promotion_keyring,
     )
@@ -425,11 +460,35 @@ pub async fn check_for_update_with_sibling(
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
+    check_for_update_with_sibling_and_proxy(
+        state_dir,
+        releases_base_url,
+        requested_version,
+        current_version,
+        sibling_hostd_present,
+        None,
+        keyring,
+        promotion_keyring,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_for_update_with_sibling_and_proxy(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    sibling_hostd_present: bool,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+) -> anyhow::Result<UpdateOutcome> {
     let base_url = match releases_base_url {
         Some(u) => u.clone(),
         None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
     };
-    let client = build_update_http_client(&base_url)?;
+    let client = build_update_http_client_with_proxy(&base_url, proxy)?;
     let (_tag, verified) = fetch_and_verify_manifest(
         &client,
         &base_url,
@@ -670,6 +729,32 @@ pub async fn apply_update(
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
+    apply_update_with_proxy(
+        state_dir,
+        target_binary_path,
+        releases_base_url,
+        requested_version,
+        current_version,
+        None,
+        keyring,
+        promotion_keyring,
+    )
+    .await
+}
+
+/// Same as [`apply_update`], applying an optional validated upstream proxy strictly to
+/// non-loopback release endpoints (`#4651` #7).
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_update_with_proxy(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+) -> anyhow::Result<UpdateOutcome> {
     let verified_target = verify_executable_binary(target_binary_path)?;
     // Clean up any stray rollback backup files left behind by an interrupted prior swap.
     // Guard with `.state.lock` whenever `state_dir` already exists so we never race with an
@@ -687,7 +772,7 @@ pub async fn apply_update(
         Some(u) => u.clone(),
         None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
     };
-    let client = build_update_http_client(&base_url)?;
+    let client = build_update_http_client_with_proxy(&base_url, proxy)?;
     let (tag, verified) = fetch_and_verify_manifest(
         &client,
         &base_url,

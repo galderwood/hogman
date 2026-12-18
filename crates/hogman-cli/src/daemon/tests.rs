@@ -99,6 +99,7 @@ fn sample_genesis_state() -> AuthorityState {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -697,8 +698,10 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         WrapAlg::X25519MlKem768,
     )
     .unwrap();
-    let sk_host = Ed25519SecretKey::generate().unwrap();
+    let owner_master_seed = crate::ops::load_or_init_master_seed(&keychain).unwrap();
+    let sk_host = hogman_dag::derive_pen_transport_key(&owner_master_seed, &group_id);
     let host_kem = HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_device_hybrid_kem(&keychain, group_id, &host_kem).unwrap();
     let host_ek = host_kem.public_key().unwrap();
     let host_pop = sign_device_pop(&sk_host, &group_id, &host_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
@@ -782,6 +785,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -927,7 +931,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     // 2. C1 + C2 + #4388 + #4395 ApproveDevice: prepare fetches & verifies Step-2 InviteSubmission
     //    so the confirmation prompt displays verified handle, device_name, SERVER role, 6-digit
     //    verify code, fingerprint, and commits pinned to that verified pubkey!
-    let inv = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
+    let inv = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
         .await
         .expect("create_invite");
     let inv_secret = hogman_dag::parse_invite_token(&inv.invite_token_oob).expect("parse hoginv_");
@@ -1072,7 +1076,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
 
     // 2b. #4388 + #4395: Admin UI downgrade-only + handle collision override + `--for` pinning!
     // Create a second SERVER invite whose joiner requests already-taken handle "alice".
-    let inv2 = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
+    let inv2 = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
         .await
         .expect("create_invite 2");
     let inv2_secret = hogman_dag::parse_invite_token(&inv2.invite_token_oob).expect("parse 2");
@@ -1146,20 +1150,75 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     assert!(override_resp.contains(r#""is_host":false"#));
     assert!(override_resp.contains(r#""handle":"alice2""#));
 
-    // 2c. #4395 `--for alice`: even if joiner sends handle="eve" in enc_meta, Admin UI approve
-    //     ignores "eve", assigns "alice", and shows "ADDITIONAL device for 'alice'"!
-    let inv3 = create_invite(
-        &mut store,
-        &keychain,
-        "myfarm",
-        Some("alice"),
-        3600,
-        false,
-        true,
+    // 2c. #4665 §2 member-initiated `device add`: sync owner to commit `owner_ek_hash`, create
+    //     sealed device-add invite from alice's device (`alice_sk`), and verify Admin UI approve
+    //     resolves handle="alice" from Owner's live directory (ignoring joiner handle="eve") AND
+    //     displays the stolen-device warning!
+    let sync_up = crate::ops::sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+        .await
+        .expect("owner sync upgrades legacy pen with owner_ek_hash");
+    assert!(sync_up.committed_owner_ek);
+    let owner_ek_for_devadd = store
+        .get_pen(&group_id)
+        .unwrap()
+        .directory
+        .as_ref()
+        .unwrap()
+        .owner_ek
+        .clone()
+        .expect("owner sync published owner_ek");
+    let inv3_secret = hogman_dag::InviteSecret::generate().unwrap();
+    let inv3_id = inv3_secret.invite_id();
+    let inv3_now = crate::ops::unix_now_secs();
+    let inv3_exp = inv3_now + 3600;
+    let inv3_secrets = hogman_dag::DeviceAddOwnerSecrets {
+        bind_key: *inv3_secret.bind_key().as_bytes(),
+        invite_meta_key: inv3_secret.meta_key(),
+    };
+    let sealed_env = hogman_dag::seal_device_add_envelope(
+        &inv3_secrets,
+        &owner_ek_for_devadd,
+        group_id,
+        1,
+        inv3_id,
+        &alice_sk,
+        inv3_exp,
     )
-    .await
-    .expect("create_invite --for alice");
-    let inv3_secret = hogman_dag::parse_invite_token(&inv3.invite_token_oob).expect("parse 3");
+    .unwrap();
+    let mut inv3_bundle = hogman_dag::InviteBundle {
+        group_id,
+        genesis_hash: state.genesis_hash(),
+        pk_owner: sk_owner.public_key(),
+        pen_slug: "myfarm".to_owned(),
+        pen_apex: "pens.example".to_owned(),
+        relay_urls: Vec::new(),
+        registry_url: Some(reg_url.to_string()),
+        pinned_handle: None,
+        expires_at_unix: inv3_exp,
+        owner_epoch: 1,
+        active_pk_owner: Some(sk_owner.public_key()),
+        owner_dir_seq: 1,
+        owner_sig: None,
+        is_device_add: true,
+        requester_device_pubkey: Some(alice_pk),
+        requester_sig: None,
+    };
+    inv3_bundle.sign_as_requester(&alice_sk, &inv3_id).unwrap();
+    let inv3_enc_bundle =
+        hogman_dag::encrypt_invite_bundle(&inv3_secret, &inv3_id, &inv3_bundle, inv3_now).unwrap();
+    reg_client
+        .register_device_add_invite(
+            &alice_sk,
+            &group_id,
+            &inv3_id,
+            &hogman_dag::compute_submit_token_hash(&inv3_secret.submit_token()),
+            3600,
+            &hogman_dag::hash_fetch_token(&inv3_secret.fetch_token()),
+            &inv3_enc_bundle,
+            &sealed_env,
+        )
+        .await
+        .expect("register alice device-add invite");
     let inv3_sk = Ed25519SecretKey::generate().unwrap();
     let inv3_kem = HybridKemKeyPair::generate().unwrap();
     let inv3_meta = hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
@@ -1168,7 +1227,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         group_id,
         state.genesis_hash(),
         sk_owner.public_key(),
-        inv3.invite_id,
+        inv3_id,
         &inv3_sk,
         SigAlg::Ed25519,
         inv3_kem.public_key().unwrap(),
@@ -1178,13 +1237,13 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     reg_client
         .submit_invite(
             &group_id,
-            &inv3.invite_id,
+            &inv3_id,
             &inv3_secret.submit_token(),
             &inv3_sub.to_canonical_cbor().unwrap(),
         )
         .await
         .unwrap();
-    let inv3_id_hex = hex::encode(inv3.invite_id.as_bytes());
+    let inv3_id_hex = hex::encode(inv3_id.as_bytes());
     let for_body = serde_json::json!({
         "pen": "myfarm",
         "invite_id": inv3_id_hex,
@@ -1198,7 +1257,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     let for_resp = daemon_test_http_exchange(a_addr, for_req.as_bytes()).await;
     assert!(
         for_resp.starts_with("HTTP/1.1 200 OK"),
-        "expected 200 OK for --for alice approve, got: {for_resp}"
+        "expected 200 OK for device-add approve, got: {for_resp}"
     );
     assert!(for_resp.contains(r#""handle":"alice""#));
     assert!(for_resp.contains(r#""is_host":false"#));
@@ -1211,6 +1270,13 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
                 .summary
                 .contains("ADDITIONAL device for 'alice'"),
             "prompt must show ADDITIONAL device for 'alice': {}",
+            last_prompt.summary
+        );
+        assert!(
+            last_prompt
+                .summary
+                .contains("Confirm with alice directly before approving."),
+            "prompt must show #4665 §2 stolen-device warning: {}",
             last_prompt.summary
         );
     }
@@ -1420,6 +1486,7 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -1649,6 +1716,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -1689,17 +1757,9 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let inv = create_invite(
-        &mut owner_store,
-        &owner_kc,
-        "pollerfarm",
-        None,
-        3600,
-        false,
-        true,
-    )
-    .await
-    .expect("create invite");
+    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", 3600, false, true)
+        .await
+        .expect("create invite");
     let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
 
     // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
@@ -1998,6 +2058,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
                 now_unix - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -2487,6 +2548,7 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 now_unix - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)

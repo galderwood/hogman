@@ -43,6 +43,9 @@ pub const WRAPPED_GMK_AAD_DOMAIN: &[u8] = b"hogman-v2-wrapped-gmk-aad";
 /// Domain separator for `GMK` key commitment hashes.
 pub const KEY_COMMIT_DOMAIN: &[u8] = b"hogman-v2-key-commit";
 
+/// Domain separator for Owner hybrid KEM encapsulation key (`owner_ek`) Layer-0 commitments.
+pub const OWNER_EK_HASH_DOMAIN: &[u8] = b"hogman-v2-owner-ek-hash";
+
 /// Domain separator for Layer-1 `GMK` directory AEAD Associated Data (AAD).
 pub const DIRECTORY_AAD_DOMAIN: &[u8] = b"hogman-v2-directory-aad";
 
@@ -194,38 +197,45 @@ pub use crate::crypto::{
     HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES,
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
     HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
-    HybridKemPublicKey, KeyCommit, MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES,
-    MAX_DIRECTORY_RELAY_URLS, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
-    PAD_LEN_PREFIX_BYTES, ScopeSalt, ShareDefinition, SigAlg, SignedDirectorySnapshot,
-    SignedHostShares, SubPenId, SubPenProfile, WrapAlg, WrappedGmk, X25519PublicKey,
-    X25519SecretKey, compute_key_commit, decrypt_directory, decrypt_directory_bytes,
-    derive_host_shares_key, derive_pen_transport_key, encrypt_and_sign_host_shares,
-    encrypt_directory, encrypt_directory_bytes, pad_to_buckets, sign_device_pop,
+    HybridKemPublicKey, KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
+    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile,
+    MlKem768EncapsulationKey, MlKem768KeyPair, PAD_LEN_PREFIX_BYTES, ScopeSalt, ShareDefinition,
+    SigAlg, SignedDirectorySnapshot, SignedHostShares, SubPenId, SubPenProfile, WrapAlg,
+    WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit, compute_owner_ek_hash,
+    decrypt_directory, decrypt_directory_bytes, derive_host_shares_key, derive_pen_transport_key,
+    encrypt_and_sign_host_shares, encrypt_directory, encrypt_directory_bytes,
+    is_safe_device_name_display, normalize_and_validate_device_name, pad_to_buckets,
+    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render, sign_device_pop,
     unpad_from_buckets, unwrap_gmk, validate_directory_display_str, validate_mlkem_ek,
     validate_relay_url, validate_x25519_public_key, verify_and_decrypt_host_shares,
     verify_device_pop, wrap_gmk,
 };
 pub use crate::invite::{
-    BindKey, EncryptedInviteBundle, EncryptedSubmissionMeta, FetchToken, FetchTokenHash,
-    INVITE_BIND_KDF_CONTEXT, INVITE_BIND_MAC_DOMAIN, INVITE_BUNDLE_AAD_DOMAIN,
-    INVITE_BUNDLE_MAX_BYTES, INVITE_BUNDLE_PAD_BUCKETS, INVITE_FETCH_HASH_KDF_CONTEXT,
-    INVITE_FETCH_KDF_CONTEXT, INVITE_ID_KDF_CONTEXT, INVITE_META_KDF_CONTEXT,
-    INVITE_SUBMISSION_META_AAD_DOMAIN, INVITE_SUBMISSION_META_MAX_BYTES,
-    INVITE_SUBMISSION_META_PAD_BUCKETS, INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT,
-    INVITE_TOKEN_PREFIX, INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBindMac,
-    InviteBundle, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta,
-    MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN, SubmitToken, SubmitTokenHash, compute_bind_mac,
+    BindKey, DEVICE_ADD_AAD_DOMAIN, DEVICE_ADD_CT_LEN, DEVICE_ADD_ENVELOPE_SIG_DOMAIN,
+    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_KEM_DOMAIN, DEVICE_ADD_SECRETS_LEN,
+    DeviceAddOwnerSecrets, EncryptedInviteBundle, EncryptedSubmissionMeta, FetchToken,
+    FetchTokenHash, INVITE_BIND_KDF_CONTEXT, INVITE_BIND_MAC_DOMAIN, INVITE_BUNDLE_AAD_DOMAIN,
+    INVITE_BUNDLE_MAX_BYTES, INVITE_BUNDLE_OWNER_SIG_DOMAIN, INVITE_BUNDLE_PAD_BUCKETS,
+    INVITE_BUNDLE_REQUESTER_SIG_DOMAIN, INVITE_FETCH_HASH_KDF_CONTEXT, INVITE_FETCH_KDF_CONTEXT,
+    INVITE_ID_KDF_CONTEXT, INVITE_META_KDF_CONTEXT, INVITE_SUBMISSION_META_AAD_DOMAIN,
+    INVITE_SUBMISSION_META_MAX_BYTES, INVITE_SUBMISSION_META_PAD_BUCKETS,
+    INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT, INVITE_TOKEN_PREFIX,
+    INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBindMac, InviteBundle, InviteId,
+    InviteSecret, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS,
+    MAX_MEMBER_HANDLE_LEN, SealedDeviceAddEnvelope, SubmitToken, SubmitTokenHash, compute_bind_mac,
     compute_submit_token_hash, decrypt_invite_bundle, decrypt_submission_meta, derive_bind_key,
     derive_fetch_token, derive_invite_id, derive_invite_meta_key, derive_invite_verify_code,
     derive_submit_token, encrypt_invite_bundle, encrypt_submission_meta, format_invite_token,
     format_verify_code, hash_fetch_token, hash_submit_token, normalize_member_handle,
-    parse_invite_token, parse_verify_code, verify_fetch_token, verify_submit_token,
+    parse_invite_token, parse_verify_code, seal_device_add_envelope, verify_fetch_token,
+    verify_submit_token,
 };
 pub use crate::log::{
-    AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, EmitCheckpointOp,
-    GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp,
-    RevocationAck, RevocationAckBody, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp,
-    RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp, SubPenAdminDelegation,
+    AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, CommitOwnerEkOp, DeviceRecord,
+    EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp,
+    MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp, RevocationAck, RevocationAckBody,
+    RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp,
+    SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp, SubPenAdminDelegation,
     SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey, genesis_prefix_chain_hash,
     next_prefix_chain_hash,
 };

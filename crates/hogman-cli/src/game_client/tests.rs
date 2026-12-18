@@ -135,9 +135,11 @@ fn c4_verify_game_host_active_rejects_personal_device_and_revoked_server() {
     };
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let gmk1 = Gmk::generate().unwrap();
 
     // Genesis device: SERVER (is_host = true).
@@ -201,6 +203,7 @@ fn c4_verify_game_host_active_rejects_personal_device_and_revoked_server() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -280,6 +283,7 @@ fn c4_verify_game_host_active_rejects_personal_device_and_revoked_server() {
                 &DirectorySnapshot::default(),
             )
             .unwrap(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
         })),
     }
     .sign(&sk_owner)
@@ -294,7 +298,7 @@ fn c4_verify_game_host_active_rejects_personal_device_and_revoked_server() {
 
 #[tokio::test]
 async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_false_and_refuses_reconnect()
-{
+ {
     use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -314,9 +318,11 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
     let host_seed = [0x33u8; 32];
     let srv_sk = Ed25519SecretKey::from_bytes(host_seed);
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let gmk1 = Gmk::generate().unwrap();
     let srv_kem = HybridKemKeyPair::generate().unwrap();
     let srv_ek = srv_kem.public_key().unwrap();
@@ -377,6 +383,7 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -463,7 +470,9 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
     // 1. Traffic flows cleanly while host_active == true.
     let tcp_addr = tunnel.local_tcp_addr().expect("tcp addr");
     {
-        let mut s = TcpStream::connect(tcp_addr).await.expect("connect local tcp");
+        let mut s = TcpStream::connect(tcp_addr)
+            .await
+            .expect("connect local tcp");
         s.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];
         s.read_exact(&mut reply).await.unwrap();
@@ -512,7 +521,9 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
     .await
     .expect_err("L3: start_verified MUST refuse reconnect/redial when live monitor is false");
     assert!(
-        redial_err.to_string().contains("no longer an active server"),
+        redial_err
+            .to_string()
+            .contains("no longer an active server"),
         "unexpected redial error: {redial_err}"
     );
 
@@ -528,7 +539,9 @@ async fn advisory_game_port_fallback_handles_addr_in_use_and_permission_denied()
 
     assert!(is_advisory_bind_fallback_error(ErrorKind::AddrInUse));
     assert!(is_advisory_bind_fallback_error(ErrorKind::PermissionDenied));
-    assert!(!is_advisory_bind_fallback_error(ErrorKind::AddrNotAvailable));
+    assert!(!is_advisory_bind_fallback_error(
+        ErrorKind::AddrNotAvailable
+    ));
     assert!(!is_advisory_bind_fallback_error(ErrorKind::InvalidInput));
 
     // Occupy a loopback TCP port and verify advisory bind falls back cleanly to ephemeral,

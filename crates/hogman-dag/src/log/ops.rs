@@ -19,6 +19,9 @@ use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_DOMAIN, Result, SUBPEN_ID_LEN,
 };
 
+/// Maximum number of extra devices permitted in `RevokeDeviceOp.additional_device_pubkeys` (`#4680`).
+pub const MAX_ADDITIONAL_REVOKE_DEVICES: usize = 64;
+
 /// `Genesis` operation payload (seq = 1, spine op, never compacted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisOp {
@@ -42,6 +45,16 @@ pub struct GenesisOp {
     /// Mandatory recovery-signed freshness attestation for Genesis `(owner_epoch=1,
     /// recovery_epoch=1, head_seq=0, head_hash=0)` (`M1`).
     pub freshness_attestation: FreshnessAttestation,
+    /// Optional Layer-0 commitment to the active Owner's hybrid KEM encapsulation key
+    /// (`BLAKE3("hogman-v2-owner-ek-hash" || owner_ek.to_canonical_cbor())`, CBOR key 19,
+    /// omitted when `None` for byte-exact pre-v0.2.2 compatibility).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::crypto::serialize_opt_fixed_bytes",
+        deserialize_with = "crate::crypto::deserialize_opt_fixed_bytes"
+    )]
+    pub owner_ek_hash: Option<[u8; 32]>,
 }
 
 impl GenesisOp {
@@ -82,6 +95,9 @@ pub struct AddDeviceOp {
 }
 
 /// `RevokeDevice` operation payload (Owner-only; rotates `GMK`, mandatory `recovery_wrap`).
+///
+/// Supports optional atomic multi-device revocation via `additional_device_pubkeys` (CBOR key 6,
+/// omitted when empty so single-device revocations remain byte-for-byte identical to pre-v0.2.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeDeviceOp {
     pub device_pubkey: Ed25519PublicKey,
@@ -89,6 +105,18 @@ pub struct RevokeDeviceOp {
     pub key_commit: KeyCommit,
     pub recovery_wrap: WrappedGmk,
     pub directory: EncryptedDirectory,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub additional_device_pubkeys: BTreeSet<Ed25519PublicKey>,
+}
+
+impl RevokeDeviceOp {
+    /// Returns every device pubkey revoked by this operation (`device_pubkey` plus all keys
+    /// in `additional_device_pubkeys`) in deterministic ascending order.
+    pub fn all_revoked_devices(&self) -> BTreeSet<Ed25519PublicKey> {
+        let mut all = self.additional_device_pubkeys.clone();
+        all.insert(self.device_pubkey);
+        all
+    }
 }
 
 /// `Relink` operation payload (Owner-only; atomically revokes `old_device_pubkey`,
@@ -187,6 +215,15 @@ pub struct RotateOwnerOp {
     /// Mandatory recovery-signed freshness attestation bound to `(group_id, new_owner_epoch,
     /// active_recovery_epoch, rollback_to_seq, prev_hash)` (`M1`).
     pub freshness_attestation: FreshnessAttestation,
+    /// Optional Layer-0 commitment to the new Owner's hybrid KEM encapsulation key
+    /// (CBOR key 12, omitted when `None` for byte-exact pre-v0.2.2 compatibility).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::crypto::serialize_opt_fixed_bytes",
+        deserialize_with = "crate::crypto::deserialize_opt_fixed_bytes"
+    )]
+    pub owner_ek_hash: Option<[u8; 32]>,
 }
 
 /// `RotateRecoveryKey` operation payload (co-signed by BOTH `pk_owner` AND `pk_recovery`;
@@ -210,7 +247,27 @@ pub struct RotateRecoveryKeyOp {
     pub freshness_attestation: FreshnessAttestation,
 }
 
-/// All 14 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
+/// `SetDeviceHost` operation payload (Owner-only, CBOR tag 15; toggles a device's `is_host`
+/// role without rotating `GMK`, atomically revoking all active `CertGrant`s for the device
+/// when disabling host mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDeviceHostOp {
+    pub device_pubkey: Ed25519PublicKey,
+    pub is_host: bool,
+}
+
+/// `CommitOwnerEk` operation payload (Owner-only, one-shot per `owner_epoch`, CBOR tag 16;
+/// commits `owner_ek_hash` on legacy pre-v0.2.2 pens or after a `RotateOwner` that omitted it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitOwnerEkOp {
+    #[serde(
+        serialize_with = "crate::crypto::serialize_fixed_bytes",
+        deserialize_with = "crate::crypto::deserialize_fixed_bytes"
+    )]
+    pub owner_ek_hash: [u8; 32],
+}
+
+/// All 16 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LogOp {
@@ -228,6 +285,8 @@ pub enum LogOp {
     RaiseAlgFloor(RaiseAlgFloorOp),
     RotateOwner(Box<RotateOwnerOp>),
     RotateRecoveryKey(Box<RotateRecoveryKeyOp>),
+    SetDeviceHost(SetDeviceHostOp),
+    CommitOwnerEk(CommitOwnerEkOp),
 }
 
 impl LogOp {
@@ -269,6 +328,8 @@ impl LogOp {
             Self::RaiseAlgFloor(_) => "RaiseAlgFloor",
             Self::RotateOwner(_) => "RotateOwner",
             Self::RotateRecoveryKey(_) => "RotateRecoveryKey",
+            Self::SetDeviceHost(_) => "SetDeviceHost",
+            Self::CommitOwnerEk(_) => "CommitOwnerEk",
         }
     }
 
@@ -311,7 +372,8 @@ impl CanonicalCbor for LogOp {
                     .insert(15, g.directory.to_cbor_value()?)
                     .insert(16, cbor_u16(g.min_sig_alg.as_u16()))
                     .insert(17, cbor_u16(g.min_wrap_alg.as_u16()))
-                    .insert(18, g.freshness_attestation.to_cbor_value()?);
+                    .insert(18, g.freshness_attestation.to_cbor_value()?)
+                    .insert_opt(19, g.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
             }
             Self::AddDevice(a) => {
                 map.insert(0, cbor_u64(2))
@@ -329,6 +391,26 @@ impl CanonicalCbor for LogOp {
                     .insert(3, cbor_bytes(r.key_commit.as_bytes().as_slice()))
                     .insert(4, r.recovery_wrap.to_cbor_value()?)
                     .insert(5, r.directory.to_cbor_value()?);
+                if !r.additional_device_pubkeys.is_empty() {
+                    if r.additional_device_pubkeys.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
+                        return Err(DagError::CanonicalCbor(format!(
+                            "RevokeDevice additional_device_pubkeys exceeds maximum {MAX_ADDITIONAL_REVOKE_DEVICES} (got {})",
+                            r.additional_device_pubkeys.len()
+                        )));
+                    }
+                    if r.additional_device_pubkeys.contains(&r.device_pubkey) {
+                        return Err(DagError::CanonicalCbor(
+                            "RevokeDevice additional_device_pubkeys must not contain device_pubkey"
+                                .to_owned(),
+                        ));
+                    }
+                    let extra_arr: Vec<Value> = r
+                        .additional_device_pubkeys
+                        .iter()
+                        .map(|pk| cbor_bytes(pk.as_bytes().as_slice()))
+                        .collect();
+                    map.insert(6, Value::Array(extra_arr));
+                }
             }
             Self::Relink(r) => {
                 map.insert(0, cbor_u64(4))
@@ -406,7 +488,8 @@ impl CanonicalCbor for LogOp {
                     .insert(8, r.recovery_wrap.to_cbor_value()?)
                     .insert(9, r.directory.to_cbor_value()?)
                     .insert(10, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()))
-                    .insert(11, r.freshness_attestation.to_cbor_value()?);
+                    .insert(11, r.freshness_attestation.to_cbor_value()?)
+                    .insert_opt(12, r.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
             }
             Self::RotateRecoveryKey(r) => {
                 map.insert(0, cbor_u64(14))
@@ -428,6 +511,15 @@ impl CanonicalCbor for LogOp {
                         cbor_bytes(r.ns1_recovery_rotate_old_sig.as_bytes().as_slice()),
                     )
                     .insert(12, r.freshness_attestation.to_cbor_value()?);
+            }
+            Self::SetDeviceHost(s) => {
+                map.insert(0, cbor_u64(15))
+                    .insert(1, cbor_bytes(s.device_pubkey.as_bytes().as_slice()))
+                    .insert(2, Value::Bool(s.is_host));
+            }
+            Self::CommitOwnerEk(c) => {
+                map.insert(0, cbor_u64(16))
+                    .insert(1, cbor_bytes(c.owner_ek_hash.as_slice()));
             }
         }
         Ok(map.build())
@@ -469,6 +561,10 @@ impl CanonicalCbor for LogOp {
                     freshness_attestation: FreshnessAttestation::from_cbor_value(
                         r.take_required(18)?,
                     )?,
+                    owner_ek_hash: match r.take_optional(19) {
+                        Some(v) => Some(expect_fixed_bytes::<32>(v)?),
+                        None => None,
+                    },
                 };
                 Self::Genesis(Box::new(g))
             }
@@ -490,14 +586,55 @@ impl CanonicalCbor for LogOp {
                 Self::AddDevice(Box::new(a))
             }
             3 => {
+                let device_pubkey =
+                    Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
+                let gmk_epoch = expect_u64(r.take_required(2)?)?;
+                let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(3)?)?);
+                let recovery_wrap = WrappedGmk::from_cbor_value(r.take_required(4)?)?;
+                let directory = EncryptedDirectory::from_cbor_value(r.take_required(5)?)?;
+                let mut additional_device_pubkeys = BTreeSet::new();
+                if let Some(extra_val) = r.take_optional(6) {
+                    let items = expect_array(extra_val)?;
+                    if items.is_empty() {
+                        return Err(DagError::CanonicalCbor(
+                            "RevokeDevice additional_device_pubkeys must be omitted when empty"
+                                .to_owned(),
+                        ));
+                    }
+                    if items.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
+                        return Err(DagError::CanonicalCbor(format!(
+                            "RevokeDevice additional_device_pubkeys exceeds maximum {MAX_ADDITIONAL_REVOKE_DEVICES} (got {})",
+                            items.len()
+                        )));
+                    }
+                    let mut prev: Option<Ed25519PublicKey> = None;
+                    for item in items {
+                        let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
+                        if pk == device_pubkey {
+                            return Err(DagError::CanonicalCbor(
+                                "RevokeDevice additional_device_pubkeys must not contain device_pubkey"
+                                    .to_owned(),
+                            ));
+                        }
+                        if let Some(p) = prev
+                            && pk <= p
+                        {
+                            return Err(DagError::CanonicalCbor(
+                                "RevokeDevice additional_device_pubkeys must be strictly sorted and unique"
+                                    .to_owned(),
+                            ));
+                        }
+                        prev = Some(pk);
+                        additional_device_pubkeys.insert(pk);
+                    }
+                }
                 let op = RevokeDeviceOp {
-                    device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(1)?,
-                    )?),
-                    gmk_epoch: expect_u64(r.take_required(2)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(3)?)?),
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(4)?)?,
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(5)?)?,
+                    device_pubkey,
+                    gmk_epoch,
+                    key_commit,
+                    recovery_wrap,
+                    directory,
+                    additional_device_pubkeys,
                 };
                 Self::RevokeDevice(Box::new(op))
             }
@@ -614,6 +751,10 @@ impl CanonicalCbor for LogOp {
                     freshness_attestation: FreshnessAttestation::from_cbor_value(
                         r.take_required(11)?,
                     )?,
+                    owner_ek_hash: match r.take_optional(12) {
+                        Some(v) => Some(expect_fixed_bytes::<32>(v)?),
+                        None => None,
+                    },
                 };
                 Self::RotateOwner(Box::new(op))
             }
@@ -625,25 +766,36 @@ impl CanonicalCbor for LogOp {
                     )?),
                     pk_recovery_new_alg: SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?,
                     ek_recovery_new: HybridKemPublicKey::from_cbor_value(r.take_required(4)?)?,
-                    enc_dk_recovery_new: EncryptedRecoveryDk::from_cbor_value(
-                        r.take_required(5)?,
-                    )?,
+                    enc_dk_recovery_new: EncryptedRecoveryDk::from_cbor_value(r.take_required(5)?)?,
                     gmk_epoch: expect_u64(r.take_required(6)?)?,
                     key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(7)?)?),
                     recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(8)?)?,
                     directory: EncryptedDirectory::from_cbor_value(r.take_required(9)?)?,
-                    ns1_recovery_rotate_owner_sig: Ed25519Signature(
-                        expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(10)?)?,
-                    ),
-                    ns1_recovery_rotate_old_sig: Ed25519Signature(
-                        expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(11)?)?,
-                    ),
+                    ns1_recovery_rotate_owner_sig: Ed25519Signature(expect_fixed_bytes::<
+                        ED25519_SIG_LEN,
+                    >(
+                        r.take_required(10)?
+                    )?),
+                    ns1_recovery_rotate_old_sig: Ed25519Signature(expect_fixed_bytes::<
+                        ED25519_SIG_LEN,
+                    >(
+                        r.take_required(11)?
+                    )?),
                     freshness_attestation: FreshnessAttestation::from_cbor_value(
                         r.take_required(12)?,
                     )?,
                 };
                 Self::RotateRecoveryKey(Box::new(op))
             }
+            15 => Self::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
+                    r.take_required(1)?,
+                )?),
+                is_host: expect_bool(r.take_required(2)?)?,
+            }),
+            16 => Self::CommitOwnerEk(CommitOwnerEkOp {
+                owner_ek_hash: expect_fixed_bytes::<32>(r.take_required(1)?)?,
+            }),
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "unknown LogOp discriminant {other}"

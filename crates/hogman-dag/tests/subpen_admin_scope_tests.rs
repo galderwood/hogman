@@ -28,9 +28,11 @@ struct SubPenScopeFixture {
 
 fn build_subpen_scope_fixture() -> SubPenScopeFixture {
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
 
     let sk_host = Ed25519SecretKey::generate().unwrap();
     let host_kem = HybridKemKeyPair::generate().unwrap();
@@ -54,16 +56,8 @@ fn build_subpen_scope_fixture() -> SubPenScopeFixture {
         pen_slug: "scopetest".to_owned(),
         ..Default::default()
     };
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &dir,
-    )
-    .unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
 
     // Seq 1: Genesis with active host H.
     let genesis = UnsignedLogEntry {
@@ -105,6 +99,7 @@ fn build_subpen_scope_fixture() -> SubPenScopeFixture {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -273,7 +268,9 @@ fn subpen_admin_cannot_issue_root_pen_or_cross_subpen_cert_grants() {
         "expected Unauthorized for SubPenAdmin Root-Pen grant, got: {root_err:?}"
     );
     assert!(
-        !fix.state.active_grants().contains_key(&forged_root_grant_id),
+        !fix.state
+            .active_grants()
+            .contains_key(&forged_root_grant_id),
         "rejected Root-Pen grant must not enter active_grants"
     );
 
@@ -322,7 +319,9 @@ fn subpen_admin_cannot_issue_root_pen_or_cross_subpen_cert_grants() {
         "expected Unauthorized for cross-Sub-Pen grant, got: {cross_err:?}"
     );
     assert!(
-        !fix.state.active_grants().contains_key(&forged_cross_grant_id),
+        !fix.state
+            .active_grants()
+            .contains_key(&forged_cross_grant_id),
         "rejected cross-Sub-Pen grant must not enter active_grants"
     );
 

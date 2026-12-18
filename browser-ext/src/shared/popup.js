@@ -194,7 +194,11 @@ export function createPopupController(doc, api) {
         setControlsDisabled(true);
         try {
           const prefs = await storageGet([STORAGE_KEYS.enabledZones]);
-          const enabled = { ...(prefs[STORAGE_KEYS.enabledZones] || {}) };
+          const rawEnabled = prefs[STORAGE_KEYS.enabledZones];
+          const enabled =
+            rawEnabled && typeof rawEnabled === "object" && !Array.isArray(rawEnabled)
+              ? { ...rawEnabled }
+              : {};
           if (toggle.checked) enabled[e.zone] = true;
           else delete enabled[e.zone];
           await storageSet({ [STORAGE_KEYS.enabledZones]: enabled });

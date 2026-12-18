@@ -4,7 +4,10 @@ use crate::acme_proof::{
     verify_freshness_attestation_pinned, verify_freshness_attestation_with_expiry,
     verify_pen_slug_binding, verify_pen_slug_binding_status,
 };
-use crate::crypto::{Ed25519PublicKey, EntryHash, GrantId};
+use crate::crypto::{
+    Ed25519PublicKey, EntryHash, Gmk, GrantId, HostSharesPayload, SignedHostShares,
+    verify_and_decrypt_host_shares,
+};
 use crate::log::{CertGrant, CertGrantScope};
 use crate::names::{ShareLabel, compute_dns_scope_commit};
 use crate::{DagError, Result};
@@ -526,5 +529,30 @@ impl AuthorityState {
             )));
         }
         Ok(())
+    }
+
+    /// Verifies that `signed.host_pubkey` is currently an active, non-revoked, compliant host
+    /// (`is_host == true`) in this non-frozen Layer-0 authority state, then strictly verifies
+    /// the Ed25519 envelope signature and decrypts [`HostSharesPayload`] under `gmk`.
+    ///
+    /// Rejects `SignedHostShares` from disabled (`SetDeviceHost(false)`), non-host, or revoked
+    /// devices fail-closed (`#4665` invariant (d)).
+    pub fn verify_host_shares(
+        &self,
+        gmk: &Gmk,
+        signed: &SignedHostShares,
+    ) -> Result<HostSharesPayload> {
+        if self.frozen {
+            return Err(DagError::Equivocation {
+                owner_epoch: self.owner_epoch,
+                seq: self.equiv_seq.unwrap_or(self.head_seq),
+            });
+        }
+        if !self.is_host_active(&signed.host_pubkey) {
+            return Err(DagError::Unauthorized(
+                "SignedHostShares rejected: host_pubkey is not an active compliant host".to_owned(),
+            ));
+        }
+        verify_and_decrypt_host_shares(gmk, &self.group_id, &signed.host_pubkey, signed)
     }
 }

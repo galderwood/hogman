@@ -17,9 +17,8 @@ use tokio_util::sync::CancellationToken;
 use super::persistence::{
     build_persisted_authority_log, load_authority_log_from_file_with_pin, save_authority_log_atomic,
 };
-use super::pin::{
-    load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin,
-};
+use super::pin::{load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin};
+use super::registry_watch::RegistryWatchFreshness;
 use super::session::{
     AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession,
     SessionCancellationGuard,
@@ -56,6 +55,7 @@ pub struct AclController {
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
     pub(super) state_rev_tx: watch::Sender<u64>,
+    registry_watch_freshness: Arc<RegistryWatchFreshness>,
 }
 
 impl fmt::Debug for AclController {
@@ -234,6 +234,7 @@ impl AclController {
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
             state_rev_tx,
+            registry_watch_freshness: Arc::new(RegistryWatchFreshness::new()),
         }))
     }
 
@@ -409,6 +410,11 @@ impl AclController {
         self.state_rev_tx.subscribe()
     }
 
+    /// Returns the `hogman-registry` watch freshness tracker (`#4680` §3).
+    pub fn registry_watch_freshness(&self) -> &Arc<RegistryWatchFreshness> {
+        &self.registry_watch_freshness
+    }
+
     /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
     /// authorizing this host (`self.host_pubkey`) for `scope` at `now_unix`.
     ///
@@ -461,7 +467,9 @@ impl AclController {
             ));
         }
         if state.revoked_pubkeys().contains(peer) {
-            return Err(HostdError::Forbidden("peer key has been revoked".to_owned()));
+            return Err(HostdError::Forbidden(
+                "peer key has been revoked".to_owned(),
+            ));
         }
         let Some(dev) = state.active_devices().get(peer) else {
             return Err(HostdError::Forbidden(
@@ -626,7 +634,13 @@ pub fn find_active_cert_grant_in_state(
     scope: &ShareScope,
     now_unix: i64,
 ) -> Option<CertGrant> {
-    if matches!(scope, ShareScope::SubPen { scope_salt: None, .. }) {
+    if matches!(
+        scope,
+        ShareScope::SubPen {
+            scope_salt: None,
+            ..
+        }
+    ) {
         return None;
     }
     if state.is_frozen() || !state.is_host_active(host_pubkey) {

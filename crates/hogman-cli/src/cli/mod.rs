@@ -4,12 +4,15 @@ mod admission;
 mod approve;
 mod args;
 mod browser_setup;
+mod device;
 mod invite;
 mod kick;
 mod pen;
 mod runtime;
+mod server;
 mod service;
 mod share;
+mod status;
 mod subpen;
 mod sync;
 mod terminal;
@@ -24,28 +27,43 @@ use std::path::PathBuf;
 use anyhow::bail;
 use tracing::warn;
 
+use crate::config::{HogmanConfig, ResolvedPenArg, load_config};
 use crate::ops::{
     load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
 };
 
 pub use admission::{
-    DEFAULT_SIGNUP_URL, read_admission_voucher_file, read_claim_code_file, validate_signup_url,
+    DEFAULT_SIGNUP_URL, admit_pen_via_signup, read_admission_voucher_file, read_claim_code_file,
+    validate_pig_claim_code, validate_signup_url,
 };
 pub use approve::{
     ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
 };
 pub use args::{
-    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, PenCommand,
-    ServiceCommand, ShareArgs, ShareCommand, SubpenCommand,
+    BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand, HostdCommand,
+    MemberCommand, PenCommand, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
+    SubpenCommand,
 };
-pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
+pub use invite::{
+    POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret, resolve_join_prompts_with_io,
+};
 pub use kick::execute_kick_with_io;
+pub use pen::{CLAIM_CODE_UNUSED_NOTICE, resolve_init_prompts_with_io};
 pub use runtime::run_native_host_multicall;
 #[cfg(test)]
 pub(crate) use runtime::spawn_native_snapshot_watcher;
+pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
+pub use status::{
+    DeviceStatusView, MemberStatusView, PenStatusView, StatusReport, SubpenStatusView,
+    build_status_report, render_status_plain,
+};
 pub use subpen::execute_subpen_with_io;
-pub use terminal::default_device_name;
+pub use terminal::{
+    DEVICE_NAME_VISIBILITY_HINT, default_device_name, default_device_name_with_config,
+    prompt_device_name_with_io, prompt_handle_with_io, prompt_pen_name_with_io,
+    sanitize_cli_display,
+};
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
 pub use hogman_dag::DEFAULT_PEN_APEX;
@@ -58,6 +76,13 @@ struct CliContext {
     using_default_state_dir: bool,
     json: bool,
     allow_insecure_http: bool,
+    config: HogmanConfig,
+}
+
+fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
+    if resolved.implicit && !ctx.json {
+        eprintln!("pen: {}", sanitize_cli_display(&resolved.pen));
+    }
 }
 
 fn resolve_default_state_dir(
@@ -117,16 +142,35 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Some(dir) => dir,
         None => default_state_dir()?,
     };
-    let default_sock = state_dir.join("daemon.sock");
+    let is_doctor = matches!(cli.command, Commands::Doctor { .. });
+    let config = if is_doctor {
+        load_config(&state_dir, cli.allow_insecure_http).unwrap_or_default()
+    } else {
+        load_config(&state_dir, cli.allow_insecure_http)?
+    };
+    if !cli.json
+        && !is_doctor
+        && let Some(notice) = config.format_non_default_endpoint_notice()
+    {
+        eprintln!("{notice}");
+    }
+    let default_sock = config
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("daemon.sock"));
     let ctx = CliContext {
         state_dir,
         using_default_state_dir,
         json: cli.json,
         allow_insecure_http: cli.allow_insecure_http,
+        config,
     };
 
     match cli.command {
         Commands::Init {
+            code,
+            code_flag,
             pen,
             name,
             apex,
@@ -144,9 +188,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             email,
             signup_url,
         } => {
-            pen::run_init(
+            Box::pin(pen::run_init(
                 &ctx,
                 pen::InitCommandArgs {
+                    code: code.or(code_flag),
                     pen,
                     name,
                     apex,
@@ -164,15 +209,17 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     email,
                     signup_url,
                 },
-            )
+            ))
             .await
         }
+        Commands::Status { pen } => status::run_status(&ctx, &default_sock, pen),
         Commands::Invite {
             pen,
-            for_handle,
             ttl_secs,
             offline,
-        } => invite::run_invite(&ctx, pen, for_handle, ttl_secs, offline).await,
+        } => Box::pin(invite::run_invite(&ctx, pen, ttl_secs, offline)).await,
+        Commands::Device { action } => Box::pin(device::run_device(&ctx, action)).await,
+        Commands::Server { action } => Box::pin(server::run_server(&ctx, action)).await,
         Commands::Join {
             invite_token,
             handle,
@@ -191,7 +238,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             pen,
             apex,
         } => {
-            invite::run_join(
+            Box::pin(invite::run_join(
                 &ctx,
                 invite::JoinCommandArgs {
                     invite_token,
@@ -211,7 +258,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     pen,
                     apex,
                 },
-            )
+            ))
             .await
         }
         Commands::Approve {
@@ -225,7 +272,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             no_auto_renew,
             add_to_subpens,
         } => {
-            approve::run_approve(
+            Box::pin(approve::run_approve(
                 &ctx,
                 pen,
                 verify_code,
@@ -236,7 +283,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 confirm_server,
                 no_auto_renew,
                 add_to_subpens,
-            )
+            ))
             .await
         }
         Commands::Sync {
@@ -244,7 +291,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             pen,
             registry,
             save_registry,
-        } => sync::run_sync(&ctx, group_id, pen, registry, save_registry).await,
+        } => Box::pin(sync::run_sync(&ctx, group_id, pen, registry, save_registry)).await,
         Commands::IssueGrant {
             pen,
             server,
@@ -253,43 +300,86 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             auto_renew,
             offline,
         } => {
-            subpen::run_issue_grant(&ctx, pen, server, scope_salt, ttl_days, auto_renew, offline)
-                .await
+            Box::pin(subpen::run_issue_grant(
+                &ctx, pen, server, scope_salt, ttl_days, auto_renew, offline,
+            ))
+            .await
         }
         Commands::Kick {
             pen,
             target,
             device,
             all,
-            confirm,
-        } => kick::run_kick(&ctx, pen, target, device, all, confirm).await,
-        Commands::Pen { action } => pen::run_pen(&ctx, action).await,
-        Commands::Subpen { action } => subpen::run_subpen(&ctx, action).await,
-        Commands::Share(args) => share::run_share(&ctx, args).await,
+            yes,
+        } => Box::pin(kick::run_kick(&ctx, pen, target, device, all, yes)).await,
+        Commands::Member { action } => Box::pin(pen::run_member(&ctx, action)).await,
+        Commands::Pen { action } => Box::pin(pen::run_pen(&ctx, action)).await,
+        Commands::Subpen { action } => Box::pin(subpen::run_subpen(&ctx, action)).await,
+        Commands::Share(args) => Box::pin(share::run_share(&ctx, args)).await,
         Commands::Unshare {
             name,
             pen,
             shares_file,
             pid_file,
             offline,
-        } => share::run_unshare(&ctx, name, pen, shares_file, pid_file, offline).await,
+        } => {
+            Box::pin(share::run_unshare(
+                &ctx,
+                name,
+                pen,
+                shares_file,
+                pid_file,
+                offline,
+            ))
+            .await
+        }
         Commands::Hostd { action } => share::run_hostd(&ctx, action),
-        Commands::Game { action } => runtime::run_game(&ctx, action).await,
+        Commands::Game { action } => Box::pin(runtime::run_game(&ctx, action)).await,
         Commands::Recover {
             pen,
             rollback_to_seq,
+            revoke,
             authority_log,
-        } => pen::run_recover(&ctx, pen, rollback_to_seq, authority_log),
+            offline,
+        } => {
+            Box::pin(pen::run_recover(
+                &ctx,
+                pen,
+                rollback_to_seq,
+                revoke,
+                authority_log,
+                offline,
+            ))
+            .await
+        }
         Commands::Admin {
             pairing_ttl_secs,
             logout_all,
             no_open,
-        } => runtime::run_admin(&ctx, default_sock, pairing_ttl_secs, logout_all, no_open).await,
+        } => {
+            Box::pin(runtime::run_admin(
+                &ctx,
+                default_sock,
+                pairing_ttl_secs,
+                logout_all,
+                no_open,
+            ))
+            .await
+        }
         Commands::Doctor {
             relays,
             proxy,
             socket,
-        } => runtime::run_doctor_cmd(&ctx, default_sock, relays, proxy, socket).await,
+        } => {
+            Box::pin(runtime::run_doctor_cmd(
+                &ctx,
+                default_sock,
+                relays,
+                proxy,
+                socket,
+            ))
+            .await
+        }
         Commands::NativeHost {
             socket,
             print_manifest,
@@ -300,7 +390,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             insecure_allow_no_origin,
             origin_args,
         } => {
-            runtime::run_native_host(
+            Box::pin(runtime::run_native_host(
                 &ctx,
                 runtime::NativeHostCommandArgs {
                     default_sock,
@@ -313,7 +403,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     insecure_allow_no_origin,
                     origin_args,
                 },
-            )
+            ))
             .await
         }
         Commands::Service { action } => service::run_service(&ctx, action),
@@ -343,9 +433,17 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             check_only,
             version,
             releases_base_url,
-        } => update::run_update(&ctx, check_only, version, releases_base_url).await,
+        } => {
+            Box::pin(update::run_update(
+                &ctx,
+                check_only,
+                version,
+                releases_base_url,
+            ))
+            .await
+        }
         Commands::Daemon { socket, admin } => {
-            runtime::run_daemon(&ctx, default_sock, socket, admin).await
+            Box::pin(runtime::run_daemon(&ctx, default_sock, socket, admin)).await
         }
     }
 }

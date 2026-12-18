@@ -70,7 +70,10 @@ fn hoginv_token_roundtrip_and_strict_rejection() {
 
     // Wrong length (32B or 34B) and non-canonical trailing bits rejected.
     let short_raw = [INVITE_TOKEN_VERSION_V1; 32];
-    let short_tok = format!("{INVITE_TOKEN_PREFIX}{}", BASE64URL_NOPAD.encode(&short_raw));
+    let short_tok = format!(
+        "{INVITE_TOKEN_PREFIX}{}",
+        BASE64URL_NOPAD.encode(&short_raw)
+    );
     assert!(parse_invite_token(&short_tok).is_err());
     // Non-canonical trailing bits on 32-byte payload (last char modified to set unused bits).
     let mut non_canon_chars: Vec<u8> = BASE64URL_NOPAD.encode(&short_raw).into_bytes();
@@ -163,9 +166,15 @@ fn versioned_blake3_derive_key_kdfs_are_domain_separated_and_exact() {
 #[test]
 fn handle_normalization_enforces_strict_ascii() {
     assert_eq!(normalize_member_handle("alice").unwrap(), "alice");
-    assert_eq!(normalize_member_handle("  Alice_01-dev  ").unwrap(), "alice_01-dev");
+    assert_eq!(
+        normalize_member_handle("  Alice_01-dev  ").unwrap(),
+        "alice_01-dev"
+    );
     assert_eq!(normalize_member_handle("0").unwrap(), "0");
-    assert_eq!(normalize_member_handle(&"a".repeat(32)).unwrap(), "a".repeat(32));
+    assert_eq!(
+        normalize_member_handle(&"a".repeat(32)).unwrap(),
+        "a".repeat(32)
+    );
 
     for bad in [
         "",
@@ -271,6 +280,9 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
         owner_epoch: 1,
         owner_dir_seq: 5,
         active_pk_owner: Some(owner_sk.public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
 
     let enc = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
@@ -285,10 +297,17 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
     assert_eq!(decrypted, bundle);
 
     // Client MUST reject expired bundle even if registry serves it!
-    assert!(decrypt_invite_bundle(&secret, &invite_id, &enc_decoded, bundle.expires_at_unix).is_err());
     assert!(
-        decrypt_invite_bundle(&secret, &invite_id, &enc_decoded, bundle.expires_at_unix + 1)
-            .is_err()
+        decrypt_invite_bundle(&secret, &invite_id, &enc_decoded, bundle.expires_at_unix).is_err()
+    );
+    assert!(
+        decrypt_invite_bundle(
+            &secret,
+            &invite_id,
+            &enc_decoded,
+            bundle.expires_at_unix + 1
+        )
+        .is_err()
     );
     // Reject encrypting already-expired or over-max-TTL bundle.
     assert!(encrypt_invite_bundle(&secret, &invite_id, &bundle, bundle.expires_at_unix).is_err());
@@ -360,7 +379,10 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
         ciphertext: vec![0xAA; INVITE_BUNDLE_MAX_BYTES],
     };
     assert!(oversized_enc.to_canonical_cbor().is_err());
-    assert!(EncryptedInviteBundle::from_canonical_cbor(&vec![0x00; INVITE_BUNDLE_MAX_BYTES + 1]).is_err());
+    assert!(
+        EncryptedInviteBundle::from_canonical_cbor(&vec![0x00; INVITE_BUNDLE_MAX_BYTES + 1])
+            .is_err()
+    );
 
     // Non-normalized pinned_handle rejected.
     let mut bad_pinned = bundle;
@@ -401,8 +423,13 @@ fn encrypted_submission_meta_and_submission_bind_requested_server_registry_blind
     // Wrong key, wrong invite_id, or wrong device_pubkey MUST fail AAD decryption.
     assert!(decrypt_submission_meta(&[0x99; 32], &invite_id, &dev_pk, &enc_meta).is_err());
     assert!(
-        decrypt_submission_meta(&meta_key, &InviteId::generate().unwrap(), &dev_pk, &enc_meta)
-            .is_err()
+        decrypt_submission_meta(
+            &meta_key,
+            &InviteId::generate().unwrap(),
+            &dev_pk,
+            &enc_meta
+        )
+        .is_err()
     );
     let other_dev_pk = Ed25519SecretKey::generate().unwrap().public_key();
     assert!(decrypt_submission_meta(&meta_key, &invite_id, &other_dev_pk, &enc_meta).is_err());
@@ -415,8 +442,11 @@ fn encrypted_submission_meta_and_submission_bind_requested_server_registry_blind
     };
     assert!(oversized_meta.to_canonical_cbor().is_err());
     assert!(
-        EncryptedSubmissionMeta::from_canonical_cbor(&vec![0u8; INVITE_SUBMISSION_META_MAX_BYTES + 1])
-            .is_err()
+        EncryptedSubmissionMeta::from_canonical_cbor(&vec![
+            0u8;
+            INVITE_SUBMISSION_META_MAX_BYTES + 1
+        ])
+        .is_err()
     );
 
     // Invalid handle or BiDi control in device_name rejected.
@@ -451,7 +481,11 @@ fn encrypted_submission_meta_and_submission_bind_requested_server_registry_blind
 
     // Canonical CBOR bytes MUST NOT leak plaintext handle or device_name to registry!
     let cbor_client = sub_client.to_canonical_cbor().unwrap();
-    assert!(!cbor_client.windows(b"alice_1".len()).any(|w| w == b"alice_1"));
+    assert!(
+        !cbor_client
+            .windows(b"alice_1".len())
+            .any(|w| w == b"alice_1")
+    );
     assert!(
         !cbor_client
             .windows(b"Alice's MacBook".len())
@@ -542,7 +576,10 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
     .unwrap();
     let enc_short = encrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &meta_short).unwrap();
     let enc_medium = encrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &meta_medium).unwrap();
-    assert_eq!(enc_short.ciphertext.len(), INVITE_SUBMISSION_META_PAD_BUCKETS[0] + 16);
+    assert_eq!(
+        enc_short.ciphertext.len(),
+        INVITE_SUBMISSION_META_PAD_BUCKETS[0] + 16
+    );
     assert_eq!(enc_short.ciphertext.len(), enc_medium.ciphertext.len());
     assert_eq!(
         enc_short.to_canonical_cbor().unwrap().len(),
@@ -566,6 +603,9 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
         owner_epoch: 1,
         owner_dir_seq: 0,
         active_pk_owner: Some(owner_pk),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     let bundle_longer = InviteBundle {
         group_id,
@@ -584,10 +624,16 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
         owner_epoch: 1,
         owner_dir_seq: 42,
         active_pk_owner: Some(owner_pk),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     let enc_b_short = encrypt_invite_bundle(&secret, &invite_id, &bundle_short, now).unwrap();
     let enc_b_longer = encrypt_invite_bundle(&secret, &invite_id, &bundle_longer, now).unwrap();
-    assert_eq!(enc_b_short.ciphertext.len(), INVITE_BUNDLE_PAD_BUCKETS[0] + 16);
+    assert_eq!(
+        enc_b_short.ciphertext.len(),
+        INVITE_BUNDLE_PAD_BUCKETS[0] + 16
+    );
     assert_eq!(enc_b_short.ciphertext.len(), enc_b_longer.ciphertext.len());
     assert_eq!(
         enc_b_short.to_canonical_cbor().unwrap().len(),
@@ -600,7 +646,10 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
         .map(|i| format!("https://relay-{i:02}.example.net/v2/path"))
         .collect();
     let enc_b_large = encrypt_invite_bundle(&secret, &invite_id, &bundle_large, now).unwrap();
-    assert_eq!(enc_b_large.ciphertext.len(), INVITE_BUNDLE_PAD_BUCKETS[1] + 16);
+    assert_eq!(
+        enc_b_large.ciphertext.len(),
+        INVITE_BUNDLE_PAD_BUCKETS[1] + 16
+    );
     assert!(enc_b_large.to_canonical_cbor().unwrap().len() <= INVITE_BUNDLE_MAX_BYTES);
     assert_eq!(
         decrypt_invite_bundle(&secret, &invite_id, &enc_b_large, now).unwrap(),
@@ -664,6 +713,9 @@ fn r2_1_invite_bundle_owner_sig_binds_invite_id_owner_epoch_dir_seq_and_active_p
         owner_epoch: 1,
         owner_dir_seq: 5,
         active_pk_owner: Some(genesis_owner_sk.public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     bundle_ep1
         .sign_by_owner(&genesis_owner_sk, &invite_id_a)
@@ -709,6 +761,9 @@ fn r2_1_invite_bundle_owner_sig_binds_invite_id_owner_epoch_dir_seq_and_active_p
         owner_epoch: 2,
         owner_dir_seq: 9,
         active_pk_owner: Some(epoch2_owner_sk.public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     assert!(
         bundle_ep2

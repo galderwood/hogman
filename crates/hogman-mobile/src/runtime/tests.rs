@@ -104,6 +104,7 @@ impl TestLayer0Pen {
                         - 60,
                 )
                 .expect("genesis freshness"),
+                owner_ek_hash: None,
             })),
         }
         .sign(&sk_owner)
@@ -220,6 +221,7 @@ impl TestLayer0Pen {
                 key_commit: kc,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
             })),
         }
         .sign(&self.sk_owner)
@@ -258,7 +260,8 @@ struct ReentrantBgListener {
 
 impl fmt::Debug for ReentrantBgListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReentrantBgListener").finish_non_exhaustive()
+        f.debug_struct("ReentrantBgListener")
+            .finish_non_exhaustive()
     }
 }
 
@@ -370,7 +373,10 @@ fn background_revocation_verifier_dispatches_outside_tokio_and_allows_reentrant_
     let (finished, timeout) = cv
         .wait_timeout_while(finished, Duration::from_secs(5), |f| !*f)
         .expect("condvar");
-    assert!(!timeout.timed_out(), "background revocation callback timed out");
+    assert!(
+        !timeout.timed_out(),
+        "background revocation callback timed out"
+    );
     assert!(*finished);
 
     assert!(
@@ -407,7 +413,10 @@ fn start_scope_bind_failure_deactivates_endpoint_without_leaking() {
         .expect_err("occupied port must fail bind");
     assert!(matches!(err, MobileError::BindFailed { .. }));
     assert!(
-        runtime.endpoint_manager().get_active(pen_id.as_bytes()).is_none(),
+        runtime
+            .endpoint_manager()
+            .get_active(pen_id.as_bytes())
+            .is_none(),
         "failed start_scope must not leak an active pen endpoint"
     );
     drop(occupied);
@@ -557,9 +566,18 @@ fn i127_m2_absent_device_is_not_revoked_and_preserves_gmk_until_revoked_or_froze
         "M2: absent device + relay Access::Deny MUST return KeepRunning"
     );
     let snap = runtime.preserved_identity(&pen_id).expect("identity");
-    assert!(!snap.pen_quarantined, "M2: absent device MUST NOT quarantine pen");
-    assert!(snap.has_gmk_in_memory, "M2: absent device MUST preserve GMK in RAM");
-    assert!(snap.endpoint_active, "M2: absent device MUST keep endpoint active");
+    assert!(
+        !snap.pen_quarantined,
+        "M2: absent device MUST NOT quarantine pen"
+    );
+    assert!(
+        snap.has_gmk_in_memory,
+        "M2: absent device MUST preserve GMK in RAM"
+    );
+    assert!(
+        snap.endpoint_active,
+        "M2: absent device MUST keep endpoint active"
+    );
 
     // Now advance to seq 2 (AddDevice) and seq 3 (RevokeDevice) -> MUST wipe GMK and ShutdownEndpoint!
     let add_entry = pen.add_mobile_entry.clone();
@@ -618,7 +636,15 @@ fn i127_verify_monotonic_replacement_rejects_forks_and_unlinked_same_epoch_compa
         let kem = HybridKemKeyPair::generate().unwrap();
         let ek = kem.public_key().unwrap();
         let pop = sign_device_pop(&sk, &pen_id, &ek).unwrap();
-        let wrap = wrap_gmk(&pen.gmk, &ek, &pen_id, st.owner_epoch(), st.gmk_epoch(), &pk).unwrap();
+        let wrap = wrap_gmk(
+            &pen.gmk,
+            &ek,
+            &pen_id,
+            st.owner_epoch(),
+            st.gmk_epoch(),
+            &pk,
+        )
+        .unwrap();
         UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: pen_id,
@@ -694,7 +720,9 @@ fn i127_verify_monotonic_replacement_rejects_forks_and_unlinked_same_epoch_compa
     )
     .unwrap();
     assert!(
-        runtime.set_pen_authority_state(pen_id, cold_forked_cp3).is_err(),
+        runtime
+            .set_pen_authority_state(pen_id, cold_forked_cp3)
+            .is_err(),
         "compacted checkpoint at seq 3 with forked prev_hash MUST be rejected"
     );
 
@@ -714,7 +742,9 @@ fn i127_verify_monotonic_replacement_rejects_forks_and_unlinked_same_epoch_compa
     )
     .unwrap();
     assert!(
-        runtime.set_pen_authority_state(pen_id, cold_cp4_unlinked).is_err(),
+        runtime
+            .set_pen_authority_state(pen_id, cold_cp4_unlinked)
+            .is_err(),
         "unlinked same-epoch compacted jump (cp.seq >= existing.head_seq + 2) MUST be rejected"
     );
 
@@ -775,7 +805,7 @@ impl hogman_dag::EntryVerifier for PermissiveAlgTestVerifier {
 
 #[test]
 fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation_or_alg_floor_drops()
-{
+ {
     use hogman_dag::{
         CertGrantScope, CheckpointBlob, EmitCheckpointOp, GrantId, IssueCertGrantOp,
         RaiseAlgFloorOp, RevokeGrantOp, sign_acme_root_grant,
@@ -924,6 +954,7 @@ fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation
                 &DirectorySnapshot::default(),
             )
             .unwrap(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
         })),
     }
     .sign(&pen.sk_owner)
@@ -1136,14 +1167,17 @@ fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.sk_owner)
     .unwrap();
     let upgraded_gen_hash = upgraded_genesis.entry_hash().unwrap();
-    let mut upgraded_state =
-        AuthorityState::from_genesis_with_verifier(upgraded_genesis.clone(), &PermissiveAlgTestVerifier)
-            .unwrap();
+    let mut upgraded_state = AuthorityState::from_genesis_with_verifier(
+        upgraded_genesis.clone(),
+        &PermissiveAlgTestVerifier,
+    )
+    .unwrap();
     let raise_op = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: alg_pen_id,
@@ -1307,11 +1341,8 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
 
     // 1. Relay serving older pre-revoke spine (seq 2 < pinned seq 3) MUST be REJECTED!
     assert!(
-        rt2.apply_pen_authority_batch(
-            pen.pen_id,
-            AuthoritySyncBatch::Entries(pre_revoke_entries),
-        )
-        .is_err(),
+        rt2.apply_pen_authority_batch(pen.pen_id, AuthoritySyncBatch::Entries(pre_revoke_entries),)
+            .is_err(),
         "older same-epoch spine before RevokeDevice MUST be rejected after restart"
     );
     assert!(
@@ -1322,10 +1353,7 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
 
     // 2. Relay serving a forked same-epoch seq 3 (different head_hash) MUST be REJECTED!
     let fork_dev_sk = Ed25519SecretKey::generate().unwrap();
-    let fork_dev_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let fork_dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     let fork_dev_pop = sign_device_pop(&fork_dev_sk, &pen.pen_id, &fork_dev_ek).unwrap();
     let fork_dev_wrap = wrap_gmk(
         &pen.gmk,
@@ -1374,10 +1402,7 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
     // 3. Relay serving an unlinked same-epoch compacted jump (cp at seq 5, skipping seq 4) MUST be REJECTED!
     let mut extended = post_revoke_state.clone();
     let extra_sk = Ed25519SecretKey::generate().unwrap();
-    let extra_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let extra_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     let extra_pop = sign_device_pop(&extra_sk, &pen.pen_id, &extra_ek).unwrap();
     let extra_wrap = wrap_gmk(
         &pen.gmk,
@@ -1466,10 +1491,7 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
         GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::ReservedHybridTier2)
             .unwrap();
     let dev_sk = Ed25519SecretKey::generate().unwrap();
-    let mut dev_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let mut dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     dev_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
     let dev_pop = sign_device_pop(&dev_sk, &alg_pen_id, &dev_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
@@ -1533,6 +1555,7 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -1582,11 +1605,11 @@ fn c3_persisted_head_pin_survives_full_runtime_restart_and_blocks_rollback_and_f
 
 #[test]
 fn b1_b2_mobile_advances_attestation_high_water_mark_and_rejects_old_epoch_replay() {
-    use std::collections::BTreeSet;
     use hogman_dag::{
         RotateOwnerOp, RotateRecoveryKeyOp, sign_acme_owner_rotate, sign_acme_recovery_rotate,
         sign_epoch_freshness_attestation,
     };
+    use std::collections::BTreeSet;
 
     let pen = TestLayer0Pen::create();
     let ep1_state = pen.state.clone();
@@ -1657,6 +1680,7 @@ fn b1_b2_mobile_advances_attestation_high_water_mark_and_rejects_old_epoch_repla
                 now_unix,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)
@@ -1751,12 +1775,8 @@ fn b1_b2_mobile_advances_attestation_high_water_mark_and_rejects_old_epoch_repla
     );
     // Even if min_owner_epoch were artificially 1 while max_attestation_owner_epoch == 2,
     // verify_state MUST still reject epoch-1 attestation!
-    let mut att_only_pin = PenGenesisPin::new(
-        ep1_state.genesis_hash(),
-        ep1_state.genesis_pk_owner(),
-        1,
-    )
-    .unwrap();
+    let mut att_only_pin =
+        PenGenesisPin::new(ep1_state.genesis_hash(), ep1_state.genesis_pk_owner(), 1).unwrap();
     att_only_pin.max_attestation_owner_epoch = 2;
     assert!(
         att_only_pin.verify_state(pen.pen_id, &ep1_state).is_err(),
@@ -1806,10 +1826,7 @@ fn lower_owner_and_device_below_min_sig_alg_return_confirmed_revoked() {
         GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::ReservedHybridTier2)
             .unwrap();
     let dev_sk = Ed25519SecretKey::generate().unwrap();
-    let mut dev_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let mut dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     dev_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
     let dev_pop = sign_device_pop(&dev_sk, &pen_id, &dev_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
@@ -1865,6 +1882,7 @@ fn lower_owner_and_device_below_min_sig_alg_return_confirmed_revoked() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)

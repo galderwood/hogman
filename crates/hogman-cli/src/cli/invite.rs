@@ -12,21 +12,29 @@ use hogman_dag::{
     CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
     InviteSubmission, InviteSubmissionMeta, SigAlg, decrypt_invite_bundle,
     derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
-    normalize_member_handle, parse_invite_token,
+    normalize_and_validate_device_name, normalize_member_handle, parse_invite_token,
 };
 
+use crate::config::{HogmanConfig, resolve_effective_pen_arg};
 use crate::native_host::{OFFICIAL_CHROME_WEB_STORE_URL, OFFICIAL_FIREFOX_ADDONS_URL};
-use crate::ops::{create_invite, parse_invite_id_hex, unix_now_secs};
+use crate::ops::{
+    DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, create_invite, map_canonical_cbor_upgrade_error,
+    parse_invite_id_hex, unix_now_secs,
+};
 use crate::registry_client::{RegistryClient, redact_invite_tokens};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     PenLifecycleStatus, PendingInviteOwnerPin, validate_control_plane_url,
 };
 
-use super::terminal::{default_device_name, read_secret_line_no_echo, sanitize_cli_display};
+use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::terminal::{
+    default_device_name, default_device_name_with_config, prompt_device_name_with_io,
+    prompt_handle_with_io, read_secret_line_no_echo, sanitize_cli_display,
+};
 use super::{
     CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, load_or_init_master_seed,
-    parse_and_validate_relays, store_device_hybrid_kem,
+    note_implicit_pen, parse_and_validate_relays, store_device_hybrid_kem,
 };
 
 /// Exact `#4380` / `#4419` warning emitted when a positional `hoginv_` invite key is passed via argv.
@@ -41,6 +49,7 @@ struct JoinOutput {
     device_pubkey: String,
     handle: String,
     device_name: String,
+    is_device_add: bool,
     requested_server: bool,
     verify_code: String,
     min_owner_epoch: u64,
@@ -57,7 +66,7 @@ pub(super) struct JoinCommandArgs {
     pub device_name: Option<String>,
     pub server: bool,
     pub stdin: bool,
-    pub registry: Url,
+    pub registry: Option<Url>,
     pub offline: bool,
     pub no_service: bool,
     pub no_browser_setup: bool,
@@ -67,7 +76,7 @@ pub(super) struct JoinCommandArgs {
     pub invite_id: Option<String>,
     pub relays: Vec<Url>,
     pub pen: Option<String>,
-    pub apex: String,
+    pub apex: Option<String>,
 }
 
 struct PreparedJoin {
@@ -79,6 +88,7 @@ struct PreparedJoin {
     device_pubkey: Ed25519PublicKey,
     handle: String,
     device_name: String,
+    is_device_add: bool,
     requested_server: bool,
     verify_code: String,
     min_owner_epoch: u64,
@@ -89,18 +99,18 @@ struct PreparedJoin {
 
 pub(super) async fn run_invite(
     ctx: &CliContext,
-    pen: String,
-    for_handle: Option<String>,
+    pen: Option<String>,
     ttl_secs: u64,
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved);
     let out = create_invite(
         &mut store,
         &keychain,
-        &pen,
-        for_handle.as_deref(),
+        &resolved.pen,
         ttl_secs,
         offline,
         ctx.allow_insecure_http,
@@ -116,7 +126,6 @@ pub(super) async fn run_invite(
                 "pk_owner": out.pk_owner.to_hex(),
                 "invite_id": out.invite_id.to_hex(),
                 "expires_at_unix": out.expires_at_unix,
-                "pinned_handle": out.pinned_handle,
                 "registry_synced": out.registry_synced,
                 "invite_token_oob": &*out.invite_token_oob,
             }))?
@@ -133,11 +142,8 @@ pub(super) async fn run_invite(
                 "offline"
             }
         );
-        if let Some(ref pinned) = out.pinned_handle {
-            println!("  Pinned handle (--for): {pinned}");
-        }
         println!("  Invite key: {}", &*out.invite_token_oob);
-        println!("Share this single invite key out-of-band with the joiner.");
+        println!("Share this single invite key out-of-band with the new member.");
     }
     Ok(())
 }
@@ -148,16 +154,95 @@ pub(super) async fn run_join(ctx: &CliContext, args: JoinCommandArgs) -> anyhow:
         .map_err(|err| anyhow::anyhow!("{}", redact_invite_tokens(&format!("{err:#}"))))
 }
 
+/// Resolves `(handle, device_name)` for `hogman join`, prompting interactively in a TTY for
+/// `Your handle:` (new-member invites only) and `Device name [<default>]:` with strict
+/// `normalize_and_validate_device_name` validation (`#4649`, `#4665` §2, `#4675`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_join_prompts_with_io<IO: ApprovePromptIo>(
+    is_device_add: bool,
+    pinned_handle: Option<&str>,
+    requested_server: bool,
+    explicit_handle: Option<&str>,
+    explicit_device_name: Option<&str>,
+    config: &HogmanConfig,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String)> {
+    let resolved_handle = if is_device_add {
+        // #4665 §2 [MUST]: Fail closed BEFORE burning the code if `--server` is passed on device-add.
+        if requested_server {
+            bail!(
+                "device-add invites add a personal device only; after approval, ask your pen owner to run: hogman server enable <handle> <device>"
+            );
+        }
+        if explicit_handle.is_some() {
+            bail!(
+                "--handle cannot be passed on a device-add invite (your handle is inherited from your existing member account; your invite key was not used)"
+            );
+        }
+        DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER.to_owned()
+    } else {
+        match pinned_handle {
+            Some(pinned) => {
+                if let Some(raw_h) = explicit_handle {
+                    let norm = normalize_member_handle(raw_h)?;
+                    if norm != pinned {
+                        bail!(
+                            "this invite is pinned to handle '{pinned}' (cannot join with --handle '{norm}'); your invite key was not used"
+                        );
+                    }
+                }
+                pinned.to_owned()
+            }
+            None => match explicit_handle {
+                Some(raw_h) => normalize_member_handle(raw_h)?,
+                None if interactive => prompt_handle_with_io(io)?,
+                None => bail!(
+                    "--handle <handle> is required for this invite (your invite key was not used)"
+                ),
+            },
+        }
+    };
+
+    let default_dn = default_device_name_with_config(config);
+    let resolved_device_name = match explicit_device_name {
+        Some(raw_dn) => normalize_and_validate_device_name(raw_dn)?,
+        None if interactive => prompt_device_name_with_io(&default_dn, io)?,
+        None => normalize_and_validate_device_name(&default_dn)?,
+    };
+    Ok((resolved_handle, resolved_device_name))
+}
+
 async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::Result<()> {
     let raw_token = read_invite_token(args.invite_token.take(), args.stdin).await?;
     let secret = parse_invite_token(&raw_token).context("invalid 1-key invite token")?;
     drop(raw_token);
 
+    let effective_arg_registry = match args.registry.take() {
+        Some(u) => u,
+        None => match ctx.config.validated_registry_url(ctx.allow_insecure_http)? {
+            Some(u) => u,
+            None => Url::parse(DEFAULT_REGISTRY_URL).expect("default registry URL is valid"),
+        },
+    };
+    let effective_arg_apex = args
+        .apex
+        .take()
+        .or_else(|| ctx.config.apex.clone())
+        .unwrap_or_else(|| DEFAULT_PEN_APEX.to_owned());
+
     if args.offline {
-        return run_join_offline(ctx, &secret, args);
+        return run_join_offline(
+            ctx,
+            &secret,
+            args,
+            effective_arg_registry,
+            effective_arg_apex,
+        );
     }
 
-    validate_control_plane_url("registry", &args.registry, ctx.allow_insecure_http)?;
+    let proxy = ctx.config.validated_proxy_url()?;
+    validate_control_plane_url("registry", &effective_arg_registry, ctx.allow_insecure_http)?;
 
     let invite_id = secret.invite_id();
     let fetch_token = secret.fetch_token();
@@ -165,14 +250,29 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     let bind_key = secret.bind_key();
 
     // Step 1: Read-only bundle fetch via fetch_token (NEVER burns the invite).
-    let fetch_client = RegistryClient::new(args.registry.clone(), ctx.allow_insecure_http)?;
+    let fetch_client = RegistryClient::new_with_proxy(
+        effective_arg_registry.clone(),
+        ctx.allow_insecure_http,
+        proxy.as_ref(),
+    )?;
     let enc_bundle = fetch_client
         .fetch_invite_bundle(&invite_id, &fetch_token)
-        .await?;
+        .await
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
 
-    // Step 2: Decrypt & verify owner-encrypted InviteBundle locally (enforces expiry/TTL <= 7d).
+    // Step 2: Decrypt & verify InviteBundle locally (enforces expiry/TTL <= 7d).
     let now_unix = unix_now_secs();
-    let bundle = decrypt_invite_bundle(&secret, &invite_id, &enc_bundle, now_unix)?;
+    let bundle = decrypt_invite_bundle(&secret, &invite_id, &enc_bundle, now_unix)
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+
+    if bundle.is_device_add {
+        if bundle.pinned_handle.is_some() {
+            bail!("device-add invite bundle must not set pinned_handle");
+        }
+        bundle
+            .verify_requester_signature(&invite_id)
+            .context("device-add invite bundle failed requester signature verification")?;
+    }
 
     // Fail closed BEFORE generating/overwriting local KEM keys or burning the invite if this
     // device already belongs to this pen (or holds a Quarantined/Frozen record for it).
@@ -181,16 +281,17 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     // Validate bundle URLs and pin bundle fields (never let registry overwrite them per #4369 #6).
     let bundle_registry_url = match bundle.registry_url {
         Some(ref raw_reg) => {
-            let parsed =
-                Url::parse(raw_reg).with_context(|| format!("invalid bundle registry_url {raw_reg:?}"))?;
+            let parsed = Url::parse(raw_reg)
+                .with_context(|| format!("invalid bundle registry_url {raw_reg:?}"))?;
             validate_control_plane_url("bundle.registry_url", &parsed, ctx.allow_insecure_http)?;
             Some(parsed)
         }
         None => None,
     };
-    let effective_registry = bundle_registry_url.unwrap_or(args.registry);
+    let effective_registry = bundle_registry_url.unwrap_or(effective_arg_registry);
     let validated_relays = parse_and_validate_relays(&bundle.relay_urls, ctx.allow_insecure_http)?;
-    let owner_sig_verified = bundle.has_verified_owner_signature(&invite_id);
+    let owner_sig_verified =
+        !bundle.is_device_add && bundle.has_verified_owner_signature(&invite_id);
     // #4487: Never trust an unsigned InviteBundle's owner_epoch or active_pk_owner; cap
     // unsigned invites to epoch 1 so a forged unsigned bundle cannot self-brick the invitee.
     let active_pk_owner = if owner_sig_verified {
@@ -208,43 +309,26 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     } else {
         0
     };
-    if !validated_relays.is_empty() && !owner_sig_verified {
+    if !bundle.is_device_add && !validated_relays.is_empty() && !owner_sig_verified {
         tracing::warn!(
             group_id = %bundle.group_id.to_hex(),
             "InviteBundle relay_urls are not signed by active pk_owner for this invite_id; treating as advisory bootstrap relays only"
         );
     }
 
-    // Step 3: Resolve handle BEFORE Step-2 submit (handle collisions are resolved at owner `approve`, #4395).
-    let resolved_handle = match bundle.pinned_handle {
-        Some(ref pinned) => {
-            // #4433 #1: Fail closed BEFORE burning the invite if `--server` is used on a `--for` invite.
-            if args.server {
-                bail!(
-                    "cannot join with --server on a --for '{pinned}' invite (one role per handle; ask the pen owner for a regular invite to add a server; your invite key was not used)"
-                );
-            }
-            if let Some(ref raw_h) = args.handle {
-                let norm = normalize_member_handle(raw_h)?;
-                if norm != *pinned {
-                    bail!(
-                        "this invite is pinned to handle '{pinned}' (cannot join with --handle '{norm}'); your invite key was not used"
-                    );
-                }
-            }
-            pinned.clone()
-        }
-        None => {
-            let raw_h = args.handle.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--handle <handle> is required for this invite (your invite key was not used)"
-                )
-            })?;
-            normalize_member_handle(raw_h)?
-        }
-    };
-
-    let resolved_device_name = args.device_name.unwrap_or_else(default_device_name);
+    // Step 3: Resolve handle & device_name BEFORE Step-2 submit (fails closed before burning the code).
+    let interactive = std::io::stdin().is_terminal() && !ctx.json;
+    let mut std_io = StdApproveIo;
+    let (resolved_handle, resolved_device_name) = resolve_join_prompts_with_io(
+        bundle.is_device_add,
+        bundle.pinned_handle.as_deref(),
+        args.server,
+        args.handle.as_deref(),
+        args.device_name.as_deref(),
+        &ctx.config,
+        interactive,
+        &mut std_io,
+    )?;
     let meta = InviteSubmissionMeta::new(&resolved_handle, &resolved_device_name, args.server)?;
 
     let prepared = prepare_join_submission(
@@ -259,6 +343,7 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         &secret,
         &bind_key,
         &meta,
+        bundle.is_device_add,
         effective_registry.clone(),
         validated_relays.clone(),
         owner_sig_verified,
@@ -268,7 +353,11 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     )?;
 
     // Step 4: Submit Step-2 encrypted InviteSubmission to registry (single-use).
-    let submit_client = RegistryClient::new(effective_registry, ctx.allow_insecure_http)?;
+    let submit_client = RegistryClient::new_with_proxy(
+        effective_registry,
+        ctx.allow_insecure_http,
+        proxy.as_ref(),
+    )?;
     let sub_cbor = prepared.submission.to_canonical_cbor()?;
     if let Err(err) = submit_client
         .submit_invite(
@@ -329,12 +418,14 @@ fn run_join_offline(
     ctx: &CliContext,
     secret: &InviteSecret,
     args: JoinCommandArgs,
+    registry: Url,
+    apex: String,
 ) -> anyhow::Result<()> {
-    validate_control_plane_url("registry", &args.registry, ctx.allow_insecure_http)?;
+    validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
     for relay in &args.relays {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
-    validate_pen_apex(&args.apex)?;
+    validate_pen_apex(&apex)?;
     if let Some(ref slug) = args.pen {
         validate_pen_slug(slug)?;
     }
@@ -368,7 +459,10 @@ fn run_join_offline(
     let pinned_pk_owner = Ed25519PublicKey::from_hex(pk_owner_hex)?;
     pinned_pk_owner.validate()?;
 
-    let resolved_device_name = args.device_name.unwrap_or_else(default_device_name);
+    let resolved_device_name = match args.device_name {
+        Some(raw) => normalize_and_validate_device_name(&raw)?,
+        None => default_device_name_with_config(&ctx.config),
+    };
     let meta = InviteSubmissionMeta::new(raw_handle, &resolved_device_name, args.server)?;
     let bind_key = secret.bind_key();
     let pen_slug = args
@@ -387,11 +481,12 @@ fn run_join_offline(
         secret,
         &bind_key,
         &meta,
-        args.registry,
+        false,
+        registry,
         args.relays,
         false,
         pen_slug,
-        args.apex,
+        apex,
         true,
     )?;
 
@@ -444,6 +539,7 @@ fn emit_join_output(
             device_pubkey: prepared.device_pubkey.to_hex(),
             handle: prepared.handle.clone(),
             device_name: prepared.device_name.clone(),
+            is_device_add: prepared.is_device_add,
             requested_server: prepared.requested_server,
             verify_code: prepared.verify_code.clone(),
             min_owner_epoch: prepared.min_owner_epoch,
@@ -458,12 +554,20 @@ fn emit_join_output(
         } else {
             "PERSONAL DEVICE"
         };
-        println!(
-            "Submitted join request for pen '{}' as '{}' ({}, {role}).",
-            sanitize_cli_display(&prepared.pen_slug),
-            sanitize_cli_display(&prepared.handle),
-            sanitize_cli_display(&prepared.device_name),
-        );
+        if prepared.is_device_add {
+            println!(
+                "Submitted device-add request for pen '{}' (device '{}', {role}).",
+                sanitize_cli_display(&prepared.pen_slug),
+                sanitize_cli_display(&prepared.device_name),
+            );
+        } else {
+            println!(
+                "Submitted join request for pen '{}' as '{}' ({}, {role}).",
+                sanitize_cli_display(&prepared.pen_slug),
+                sanitize_cli_display(&prepared.handle),
+                sanitize_cli_display(&prepared.device_name),
+            );
+        }
         println!("  Verification code: {}", prepared.verify_code);
         println!(
             "  Read this 6-digit code to the pen owner out-of-band so they can verify and approve you."
@@ -515,22 +619,15 @@ fn ensure_joinable_pen_state(
     Ok(())
 }
 
-fn rollback_device_hybrid_kem(
-    state_dir: &Path,
-    gid: GroupId,
-    previous_kem: Option<&[u8]>,
-) {
+fn rollback_device_hybrid_kem(state_dir: &Path, gid: GroupId, previous_kem: Option<&[u8]>) {
     let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys")) else {
         return;
     };
     let slot = KeychainSlot::device_hybrid_kem(gid);
     match previous_kem {
         Some(prev) => {
-            let _ = keychain.store_secret(
-                &slot,
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                prev,
-            );
+            let _ =
+                keychain.store_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, prev);
         }
         None => {
             let _ = keychain.delete_secret(&slot);
@@ -551,6 +648,7 @@ fn prepare_join_submission(
     invite_secret: &InviteSecret,
     bind_key: &hogman_dag::BindKey,
     meta: &InviteSubmissionMeta,
+    is_device_add: bool,
     registry: Url,
     relays: Vec<Url>,
     owner_sig_verified: bool,
@@ -627,6 +725,7 @@ fn prepare_join_submission(
         device_pubkey,
         handle: meta.handle.clone(),
         device_name: meta.device_name.clone(),
+        is_device_add,
         requested_server: meta.requested_server,
         verify_code,
         min_owner_epoch,
@@ -656,12 +755,8 @@ fn persist_joined_pen_record(
 ) -> anyhow::Result<u64> {
     ensure_joinable_pen_state(state_dir, &gid, &pen_slug)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let mut rec = PenClientRecord::new_joined_pin(
-        gid,
-        pinned_genesis_hash,
-        pinned_pk_owner,
-        device_pubkey,
-    );
+    let mut rec =
+        PenClientRecord::new_joined_pin(gid, pinned_genesis_hash, pinned_pk_owner, device_pubkey);
     let pinned_owner_epoch = if owner_sig_verified {
         bundle_owner_epoch.max(1)
     } else {
@@ -738,6 +833,7 @@ pub fn execute_join_with_secret(
         invite_secret,
         &bind_key,
         &meta,
+        false,
         Url::parse(DEFAULT_REGISTRY_URL).expect("default registry URL is valid"),
         Vec::new(),
         false,
@@ -755,6 +851,7 @@ pub fn execute_join_with_secret(
         device_pubkey: prepared.device_pubkey.to_hex(),
         handle: prepared.handle,
         device_name: prepared.device_name,
+        is_device_add: prepared.is_device_add,
         requested_server: prepared.requested_server,
         verify_code: prepared.verify_code,
         min_owner_epoch: prepared.min_owner_epoch,

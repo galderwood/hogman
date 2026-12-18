@@ -11,6 +11,7 @@ use crate::ops::{SyncPenOutcome, sync_pen_once_with_hostd_init};
 use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::CliContext;
+use super::terminal::sanitize_cli_display;
 
 pub(super) async fn run_sync(
     ctx: &CliContext,
@@ -115,6 +116,9 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "layer0_revocation_confirmed": out.layer0_revocation_confirmed,
         "registry_access_denied": out.registry_access_denied,
         "allowed_relay_urls": out.allowed_relay_urls,
+        "new_member_devices": out.new_member_devices,
+        "hosting_enabled_notice": out.hosting_enabled_notice,
+        "committed_owner_ek": out.committed_owner_ek,
     });
     if let Some(cfg_path) = auto_init_path
         && let Some(map) = obj.as_object_mut()
@@ -173,6 +177,27 @@ fn print_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>)
             out.directory_seq,
             out.wrapped_gmk_bytes,
         );
+        if out.committed_owner_ek {
+            println!(
+                "Upgraded pen '{}' with Layer-0 owner_ek commitment (enables 'hogman device add').",
+                sanitize_cli_display(&out.pen_slug),
+            );
+        }
+        for dev in &out.new_member_devices {
+            println!(
+                "Notice: new device \"{}\" ({}) was added to your account '{}' in pen '{}'. If you did not request this, contact your pen owner.",
+                sanitize_cli_display(&dev.device_name),
+                dev.fingerprint,
+                sanitize_cli_display(&dev.handle),
+                sanitize_cli_display(&out.pen_slug),
+            );
+        }
+        if out.hosting_enabled_notice {
+            println!(
+                "Hosting enabled for this device in pen '{}'; run 'hogman share' to start.",
+                sanitize_cli_display(&out.pen_slug),
+            );
+        }
         if let Some(cfg_path) = auto_init_path {
             println!(
                 "Initialized hostd config {} — hogman-hostd will start automatically.",

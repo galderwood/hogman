@@ -1,29 +1,58 @@
-//! High-level Sub-Pen handle membership operations (`subpen_add_handle` & `subpen_remove_handle`)
-//! supporting both personal handles (all active devices) and server handles (auto-chaining
-//! 90-day Sub-Pen `CertGrant`s on add and revoking all Sub-Pen grants on remove, `#4424`, `#4430`,
-//! `#4433`, `#4434`).
+//! High-level Sub-Pen membership operations (`subpen_add_target` & `subpen_remove_target`)
+//! enforcing strict isolation between personal member handles and explicit `--server` hosts
+//! (`#4424`, `#4430`, `#4433`, `#4434`, `#4664`, `#4665` §4).
+//!
+//! Security contract (`#4665` §4 `[MUST]`):
+//! - `SubpenTargetSelector::MemberHandle(handle)` selects ONLY personal (`!is_host`) active
+//!   devices of `handle` — NEVER adds server devices and NEVER issues any Sub-Pen `CertGrant`.
+//! - `SubpenTargetSelector::ServerDevice(device)` explicitly selects ONE active `is_host` server
+//!   device (failing closed on non-host devices or ambiguous names across members), adds it to
+//!   `subpen_members`, and issues a scoped 90-day `CertGrantScope::SubPen` cert grant.
+//! - `subpen_remove_target` uses atomic `LogOp::SubPenRemoveMember` (which simultaneously removes
+//!   membership and invalidates all Sub-Pen `CertGrant`s in Layer-0 state) and clears matching
+//!   local `auto_renew_grants`.
 
 use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    AuthorityState, CertGrantScope, Ed25519PublicKey, Ed25519SecretKey, GrantId, GroupId,
-    IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp, SigAlg, SubPenAddMemberOp, SubPenId,
-    SubPenRemoveMemberOp, UnsignedLogEntry, derive_pen_transport_key, sign_acme_subpen_grant,
+    AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
+    GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp, SigAlg, SubPenAddMemberOp,
+    SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, derive_pen_transport_key,
+    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
+    sign_acme_subpen_grant,
 };
 
 use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
 
 use super::approve::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::load_or_hydrate_directory;
-use super::resolve::{
-    PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, resolve_target_devices,
-    resolve_verified_subpen,
-};
+use super::membership::format_device_fingerprint;
+use super::resolve::{PenTarget, ResolvedDeviceCandidate, resolve_verified_subpen};
+use super::server::format_short_device_fingerprint;
 use super::sync::sync_owner_log_or_local;
 use super::{load_or_init_master_seed, load_owner_secret_key, resolve_pen, unix_now_secs};
 
-/// Outcome of adding a handle/device to a Sub-Pen via [`subpen_add_handle`].
+/// Target selector for `hogman subpen add` / `remove` (`#4664`, `#4665` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubpenTargetSelector<'a> {
+    /// Positional `<handle>`: selects ONLY personal (`!is_host`) active devices of `<handle>`.
+    MemberHandle(&'a str),
+    /// Explicit `--server <device-name|64-hex>`: selects ONE active `is_host` server device.
+    ServerDevice(&'a str),
+}
+
+impl SubpenTargetSelector<'_> {
+    /// Human-readable label for prompts and diagnostics.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::MemberHandle(h) => sanitize_device_name_for_render(h),
+            Self::ServerDevice(s) => format!("server {}", sanitize_device_name_for_render(s)),
+        }
+    }
+}
+
+/// Outcome of adding a member handle or `--server` device to a Sub-Pen via [`subpen_add_target`].
 #[derive(Debug, Clone, Serialize)]
 pub struct SubpenAddOutcome {
     pub group_id: GroupId,
@@ -38,7 +67,8 @@ pub struct SubpenAddOutcome {
     pub registry_synced: bool,
 }
 
-/// Outcome of removing a handle/device from a Sub-Pen via [`subpen_remove_handle`].
+/// Outcome of removing a member handle or `--server` device from a Sub-Pen via
+/// [`subpen_remove_target`].
 #[derive(Debug, Clone, Serialize)]
 pub struct SubpenRemoveOutcome {
     pub group_id: GroupId,
@@ -93,7 +123,7 @@ pub(super) fn verify_subpen_authority(
 }
 
 /// Preview of devices affected by `hogman subpen add` / `remove` for operator confirmation
-/// prompts (`#4424`, `#4433` #5).
+/// prompts (`#4424`, `#4433` #5, `#4665` §4).
 #[derive(Debug, Clone)]
 pub struct PreparedSubpenHandleTarget {
     pub pen_slug: String,
@@ -103,13 +133,198 @@ pub struct PreparedSubpenHandleTarget {
     pub cert_scope_pattern: String,
 }
 
-/// Resolves `<handle|machine|64hex>` against Layer-0 verified state + directory for
-/// `hogman subpen add` / `remove` interactive confirmation prompts (`#4433` #5).
-pub async fn prepare_subpen_handle_targets(
+fn device_name_matches(stored: &str, query: &str) -> bool {
+    if stored.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    if sanitize_device_name_for_render(stored).eq_ignore_ascii_case(query) {
+        return true;
+    }
+    if let Ok(norm_q) = normalize_and_validate_device_name(query)
+        && let Ok(norm_s) = normalize_and_validate_device_name(stored)
+        && norm_q == norm_s
+    {
+        return true;
+    }
+    false
+}
+
+fn build_candidate(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    pk: Ed25519PublicKey,
+) -> Option<ResolvedDeviceCandidate> {
+    let dev_rec = state.active_devices().get(&pk)?;
+    let profile = dir.members.get(&pk);
+    Some(ResolvedDeviceCandidate {
+        device_pubkey: pk,
+        handle: profile.map(|p| sanitize_device_name_for_render(&p.handle)),
+        device_name: profile.map(|p| sanitize_device_name_for_render(&p.device_name)),
+        is_host: dev_rec.is_host && state.is_host_active(&pk),
+        fingerprint: format_device_fingerprint(&pk),
+    })
+}
+
+fn resolve_subpen_selector_devices(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    pen_slug: &str,
+    subpen_id: SubPenId,
+    subpen_slug: &str,
+    selector: SubpenTargetSelector<'_>,
+    is_add: bool,
+) -> anyhow::Result<Vec<ResolvedDeviceCandidate>> {
+    match selector {
+        SubpenTargetSelector::MemberHandle(raw_handle) => {
+            let norm_handle = normalize_member_handle(raw_handle)?;
+            let mut personal = Vec::new();
+            let mut servers = Vec::new();
+            for (pk, profile) in &dir.members {
+                let Some(cand) = build_candidate(state, dir, *pk) else {
+                    continue;
+                };
+                if normalize_member_handle(&profile.handle).ok().as_deref()
+                    != Some(norm_handle.as_str())
+                {
+                    continue;
+                }
+                if cand.is_host {
+                    servers.push(cand);
+                } else {
+                    personal.push(cand);
+                }
+            }
+            personal.sort_by(|a, b| {
+                a.device_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.as_deref().unwrap_or("").to_ascii_lowercase())
+                    .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
+            });
+            servers.sort_by_key(|a| a.device_pubkey);
+
+            if personal.is_empty() {
+                if !servers.is_empty() {
+                    let server_list: Vec<String> = servers
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} ({})",
+                                s.device_name.as_deref().unwrap_or("server"),
+                                format_short_device_fingerprint(&s.device_pubkey),
+                            )
+                        })
+                        .collect();
+                    let verb = if is_add { "add" } else { "remove" };
+                    bail!(
+                        "member '{norm_handle}' only has server device(s) ({}); pass `--server <device>` to {verb} a server for Sub-Pen '{subpen_slug}'",
+                        server_list.join(", ")
+                    );
+                }
+                bail!("no active devices found for member '{norm_handle}' in pen '{pen_slug}'");
+            }
+            Ok(personal)
+        }
+        SubpenTargetSelector::ServerDevice(raw_server) => {
+            let trimmed = raw_server.trim();
+            if trimmed.is_empty() {
+                bail!("--server device selector must not be empty");
+            }
+
+            let cand = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let pk = Ed25519PublicKey::from_hex(trimmed)?;
+                build_candidate(state, dir, pk).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "device {} is not an active device in pen '{pen_slug}'",
+                        pk.to_hex()
+                    )
+                })?
+            } else {
+                let mut matches: Vec<ResolvedDeviceCandidate> = Vec::new();
+                for (pk, profile) in &dir.members {
+                    if !device_name_matches(&profile.device_name, trimmed) {
+                        continue;
+                    }
+                    if let Some(c) = build_candidate(state, dir, *pk) {
+                        matches.push(c);
+                    }
+                }
+                matches.sort_by_key(|a| a.device_pubkey);
+                match matches.len() {
+                    0 => bail!(
+                        "no active device named '{}' found in pen '{pen_slug}'",
+                        sanitize_device_name_for_render(trimmed)
+                    ),
+                    1 => matches.remove(0),
+                    _ => {
+                        let listing: Vec<String> = matches
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}/{} ({}, {}, {})",
+                                    c.handle.as_deref().unwrap_or("<unknown>"),
+                                    c.device_name.as_deref().unwrap_or("<unknown>"),
+                                    format_short_device_fingerprint(&c.device_pubkey),
+                                    c.role_label(),
+                                    c.device_pubkey.to_hex(),
+                                )
+                            })
+                            .collect();
+                        bail!(
+                            "device name '{}' is ambiguous across multiple active devices in pen '{pen_slug}' ({}); pass the exact 64-hex device pubkey via `--server <64-hex>`",
+                            sanitize_device_name_for_render(trimmed),
+                            listing.join("; "),
+                        );
+                    }
+                }
+            };
+
+            if is_add {
+                if !cand.is_host {
+                    let h = cand.handle.as_deref().unwrap_or("<handle>");
+                    let dn = cand.device_name.as_deref().unwrap_or(trimmed);
+                    bail!(
+                        "device '{}' is not enabled as a server; run 'hogman server enable {} {}' first",
+                        sanitize_device_name_for_render(dn),
+                        sanitize_device_name_for_render(h),
+                        sanitize_device_name_for_render(dn),
+                    );
+                }
+            } else {
+                let is_member = state
+                    .subpen_members()
+                    .get(&subpen_id)
+                    .is_some_and(|set| set.contains(&cand.device_pubkey));
+                let has_subpen_grant = state.active_grants().values().any(|g| {
+                    g.host_pubkey == cand.device_pubkey
+                        && matches!(
+                            g.scope,
+                            CertGrantScope::SubPen { subpen_id: g_sp, .. } if g_sp == subpen_id
+                        )
+                });
+                if !cand.is_host && !is_member && !has_subpen_grant {
+                    let dn = cand.device_name.as_deref().unwrap_or(trimmed);
+                    bail!(
+                        "device '{}' is not a server or member of Sub-Pen '{subpen_slug}'",
+                        sanitize_device_name_for_render(dn)
+                    );
+                }
+            }
+
+            Ok(vec![cand])
+        }
+    }
+}
+
+/// Resolves a member handle or `--server` selector against Layer-0 verified state + directory
+/// for `hogman subpen add` / `remove` interactive confirmation prompts (`#4433` #5, `#4665` §4).
+pub async fn prepare_subpen_targets(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_target: &PenTarget,
-    handle_or_device: &str,
+    selector: SubpenTargetSelector<'_>,
+    is_add: bool,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PreparedSubpenHandleTarget> {
@@ -130,16 +345,15 @@ pub async fn prepare_subpen_handle_targets(
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &signer_sk).await?;
     let (subpen_id, _, _) = resolve_verified_subpen(&state, &hydrated.snapshot, subpen_slug)?;
     verify_subpen_authority(&state, &signer_sk.public_key(), &subpen_id, subpen_slug)?;
-    let devices = resolve_target_devices(
+    let devices = resolve_subpen_selector_devices(
         &state,
         &hydrated.snapshot,
-        handle_or_device,
-        ResolveDeviceOpts::default(),
-    )?
-    .into_unambiguous_devices(handle_or_device)?;
-    if devices.is_empty() {
-        bail!("no active devices matched '{handle_or_device}'");
-    }
+        &rec.pen_slug,
+        subpen_id,
+        subpen_slug,
+        selector,
+        is_add,
+    )?;
     let cert_scope_pattern = format!("*--{subpen_slug}--{}.{}", rec.pen_slug, rec.pen_apex);
     Ok(PreparedSubpenHandleTarget {
         pen_slug: rec.pen_slug,
@@ -150,19 +364,20 @@ pub async fn prepare_subpen_handle_targets(
     })
 }
 
-/// Adds a member handle or device (`<handle|machine-name|64-hex>`) to `<pen>/<subpen>`.
+/// Adds a member's personal devices (`SubpenTargetSelector::MemberHandle`) OR a specific active
+/// server device (`SubpenTargetSelector::ServerDevice`) to `<pen>/<subpen>`.
 ///
-/// - For personal handles: appends `SubPenAddMemberOp` for each active device not yet a member.
-/// - For server handles (`is_host_active`): appends `SubPenAddMemberOp` (if not yet a member)
-///   AND chains a 90-day Sub-Pen `IssueCertGrantOp` (auto-loading verified `scope_salt` +
-///   `dns_scope_commit` from `DirectorySnapshot`), recording a local-only `0600`
-///   [`AutoRenewGrantRecord`] unless `no_auto_renew == true` (`#4416`, `#4424`, `#4433`).
+/// - `MemberHandle`: adds ONLY personal (`!is_host`) active devices to `subpen_members`; NEVER
+///   adds servers and NEVER issues any Sub-Pen `CertGrant` (`#4665` §4 `[MUST]`).
+/// - `ServerDevice`: adds the specific active `is_host` server device to `subpen_members` AND
+///   issues a scoped 90-day `CertGrantScope::SubPen` cert grant (recording a local `0600`
+///   [`AutoRenewGrantRecord`] unless `no_auto_renew == true`).
 #[allow(clippy::too_many_arguments)]
-pub async fn subpen_add_handle(
+pub async fn subpen_add_target(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_target: &PenTarget,
-    handle_or_device: &str,
+    selector: SubpenTargetSelector<'_>,
     no_auto_renew: bool,
     offline: bool,
     allow_insecure_http: bool,
@@ -188,22 +403,23 @@ pub async fn subpen_add_handle(
         resolve_verified_subpen(&state, &hydrated.snapshot, subpen_slug)?;
     verify_subpen_authority(&state, &signer_sk.public_key(), &subpen_id, subpen_slug)?;
 
-    let devices = resolve_target_devices(
+    let devices = resolve_subpen_selector_devices(
         &state,
         &hydrated.snapshot,
-        handle_or_device,
-        ResolveDeviceOpts::default(),
-    )?
-    .into_unambiguous_devices(handle_or_device)?;
-    if devices.is_empty() {
-        bail!("no active devices matched '{handle_or_device}'");
-    }
+        &rec.pen_slug,
+        subpen_id,
+        subpen_slug,
+        selector,
+        true,
+    )?;
 
     let mut target_devices = Vec::with_capacity(devices.len());
     let mut added_devices = Vec::new();
     let mut issued_grants = Vec::new();
     let mut new_auto_renews = Vec::new();
     let mut registry_synced = false;
+
+    let is_explicit_server_mode = matches!(selector, SubpenTargetSelector::ServerDevice(_));
 
     for cand in devices {
         target_devices.push(cand.device_pubkey);
@@ -242,7 +458,8 @@ pub async fn subpen_add_handle(
             added_devices.push(cand.device_pubkey);
         }
 
-        if cand.is_host {
+        // #4665 §4 [MUST]: ONLY explicit `--server` additions may issue a Sub-Pen CertGrant!
+        if is_explicit_server_mode && cand.is_host {
             let grant_id = GrantId::generate()?;
             let now_unix = unix_now_secs();
             let expires_at_unix = now_unix
@@ -341,21 +558,18 @@ pub async fn subpen_add_handle(
     })
 }
 
-/// Removes a member handle or device (`<handle|machine-name|64-hex>`) from `<pen>/<subpen>`.
+/// Removes a member's personal devices (`SubpenTargetSelector::MemberHandle`) OR a specific
+/// server device (`SubpenTargetSelector::ServerDevice`) from `<pen>/<subpen>`.
 ///
-/// - For server handles (`is_host_active`): revokes ALL active Sub-Pen `CertGrant`s for that host
-///   in that Sub-Pen via `RevokeGrantOp` (unloading server certs immediately on `hogman-hostd`),
-///   appends `SubPenRemoveMemberOp`, and clears matching local `auto_renew_grants`.
-/// - For personal handles: appends `SubPenRemoveMemberOp` for each active device of that handle
-///   in that Sub-Pen. Layer-0 Sub-Pen ACL changes are enforced immediately by `hogman-hostd` via
-///   SSE watch (note: `SubPenProfile` has no separate SMK; Sub-Pen profile metadata lives in the
-///   GMK-encrypted `DirectorySnapshot`).
+/// Uses atomic `LogOp::SubPenRemoveMember`, which simultaneously removes the device from
+/// `subpen_members` AND revokes all active Sub-Pen `CertGrant`s for that device in Layer-0 state,
+/// and clears matching local `auto_renew_grants`.
 #[allow(clippy::too_many_arguments)]
-pub async fn subpen_remove_handle(
+pub async fn subpen_remove_target(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_target: &PenTarget,
-    handle_or_device: &str,
+    selector: SubpenTargetSelector<'_>,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<SubpenRemoveOutcome> {
@@ -380,16 +594,15 @@ pub async fn subpen_remove_handle(
         resolve_verified_subpen(&state, &hydrated.snapshot, subpen_slug)?;
     verify_subpen_authority(&state, &signer_sk.public_key(), &subpen_id, subpen_slug)?;
 
-    let devices = resolve_target_devices(
+    let devices = resolve_subpen_selector_devices(
         &state,
         &hydrated.snapshot,
-        handle_or_device,
-        ResolveDeviceOpts::default(),
-    )?
-    .into_unambiguous_devices(handle_or_device)?;
-    if devices.is_empty() {
-        bail!("no active devices matched '{handle_or_device}'");
-    }
+        &rec.pen_slug,
+        subpen_id,
+        subpen_slug,
+        selector,
+        false,
+    )?;
 
     let mut target_devices = Vec::with_capacity(devices.len());
     let mut removed_devices = Vec::new();
@@ -399,10 +612,7 @@ pub async fn subpen_remove_handle(
     for cand in devices {
         target_devices.push(cand.device_pubkey);
 
-        // If this is a host (or holds any active Sub-Pen CertGrants for this Sub-Pen), revoke ALL
-        // active grants in this Sub-Pen first. If 0 active grants remain (e.g. re-running after
-        // a prior partial failure or manual revocation), proceed idempotently to member removal.
-        let mut grants_to_revoke: Vec<GrantId> = state
+        let mut active_subpen_grants: Vec<GrantId> = state
             .active_grants()
             .values()
             .filter(|g| {
@@ -414,83 +624,16 @@ pub async fn subpen_remove_handle(
             })
             .map(|g| g.grant_id)
             .collect();
-        grants_to_revoke.sort();
-
-        for grant_id in grants_to_revoke {
-            let revoke_entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: rec.group_id,
-                seq: state.head_seq() + 1,
-                prev_hash: state.head_hash(),
-                owner_epoch: state.owner_epoch(),
-                recovery_epoch: state.recovery_epoch(),
-                author: signer_sk.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
-            }
-            .sign(&signer_sk)?;
-
-            let mut next_state = state.clone();
-            if let Err(err) = next_state.apply_entry(revoke_entry.clone(), None) {
-                if !revoked_grants.is_empty() || !removed_devices.is_empty() {
-                    let _ = persist_subpen_remove_state(
-                        store,
-                        &rec.group_id,
-                        &subpen_id,
-                        &state,
-                        &removed_devices,
-                        &revoked_grants,
-                    );
-                }
-                if !revoked_grants.is_empty() {
-                    bail!(
-                        "revoked {} Sub-Pen grant(s), but failed to revoke grant {} ({err}); re-run command to complete removal",
-                        revoked_grants.len(),
-                        grant_id.to_hex(),
-                    );
-                }
-                return Err(err.into());
-            }
-            store.persist_pending_op(&revoke_entry)?;
-            if let Some(ref client) = client_opt {
-                if let Err(err) = client
-                    .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
-                    .await
-                {
-                    let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
-                    if !revoked_grants.is_empty() || !removed_devices.is_empty() {
-                        let _ = persist_subpen_remove_state(
-                            store,
-                            &rec.group_id,
-                            &subpen_id,
-                            &state,
-                            &removed_devices,
-                            &revoked_grants,
-                        );
-                    }
-                    if !revoked_grants.is_empty() {
-                        bail!(
-                            "revoked {} Sub-Pen grant(s), but failed to revoke grant {} ({err}); re-run command to complete removal",
-                            revoked_grants.len(),
-                            grant_id.to_hex(),
-                        );
-                    }
-                    return Err(err.into());
-                }
-                store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
-                registry_synced = true;
-            }
-            state = next_state;
-            revoked_grants.push(grant_id);
-        }
+        active_subpen_grants.sort();
 
         let is_member = state
             .subpen_members()
             .get(&subpen_id)
             .is_some_and(|set| set.contains(&cand.device_pubkey));
+
         if is_member {
+            // Layer-0 `SubPenRemoveMember` atomically removes membership AND revokes all active
+            // Sub-Pen `CertGrant`s for `(cand.device_pubkey, subpen_id)` in a single log op.
             let remove_entry = UnsignedLogEntry {
                 protocol_version: PROTOCOL_VERSION,
                 group_id: rec.group_id,
@@ -521,13 +664,6 @@ pub async fn subpen_remove_handle(
                         &revoked_grants,
                     );
                 }
-                if !revoked_grants.is_empty() {
-                    bail!(
-                        "revoked {} Sub-Pen grant(s), but failed to remove member ({}: {err}); re-run command to complete removal",
-                        revoked_grants.len(),
-                        cand.device_pubkey.to_hex(),
-                    );
-                }
                 return Err(err.into());
             }
             store.persist_pending_op(&remove_entry)?;
@@ -547,13 +683,6 @@ pub async fn subpen_remove_handle(
                             &revoked_grants,
                         );
                     }
-                    if !revoked_grants.is_empty() {
-                        bail!(
-                            "revoked {} Sub-Pen grant(s), but failed to remove member ({}: {err}); re-run command to complete removal",
-                            revoked_grants.len(),
-                            cand.device_pubkey.to_hex(),
-                        );
-                    }
                     return Err(err.into());
                 }
                 store.clear_pending_op(&rec.group_id, remove_entry.body.seq)?;
@@ -561,12 +690,59 @@ pub async fn subpen_remove_handle(
             }
             state = next_state;
             removed_devices.push(cand.device_pubkey);
+            revoked_grants.extend(active_subpen_grants);
+        } else {
+            // Handle any stray Sub-Pen grants for a host not currently in `subpen_members`.
+            for grant_id in active_subpen_grants {
+                let revoke_entry = UnsignedLogEntry {
+                    protocol_version: PROTOCOL_VERSION,
+                    group_id: rec.group_id,
+                    seq: state.head_seq() + 1,
+                    prev_hash: state.head_hash(),
+                    owner_epoch: state.owner_epoch(),
+                    recovery_epoch: state.recovery_epoch(),
+                    author: signer_sk.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: None,
+                    op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+                }
+                .sign(&signer_sk)?;
+
+                let mut next_state = state.clone();
+                next_state.apply_entry(revoke_entry.clone(), None)?;
+                store.persist_pending_op(&revoke_entry)?;
+                if let Some(ref client) = client_opt {
+                    if let Err(err) = client
+                        .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
+                        .await
+                    {
+                        let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
+                        if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                            let _ = persist_subpen_remove_state(
+                                store,
+                                &rec.group_id,
+                                &subpen_id,
+                                &state,
+                                &removed_devices,
+                                &revoked_grants,
+                            );
+                        }
+                        return Err(err.into());
+                    }
+                    store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
+                    registry_synced = true;
+                }
+                state = next_state;
+                revoked_grants.push(grant_id);
+            }
         }
     }
 
     if removed_devices.is_empty() && revoked_grants.is_empty() {
         bail!(
-            "no devices matching '{handle_or_device}' are currently members of or hold active grants in Sub-Pen '{subpen_slug}'"
+            "no matching devices for '{}' are currently members of or hold active grants in Sub-Pen '{subpen_slug}'",
+            selector.display_label()
         );
     }
 

@@ -1,4 +1,4 @@
-use super::AuthorityState;
+use super::{AuthorityState, revoke_subpen_grants_for_device};
 use crate::acme_proof::{
     verify_acme_root_grant, verify_acme_subpen_delegation, verify_acme_subpen_grant,
 };
@@ -171,6 +171,12 @@ impl AuthorityState {
         if let Some(set) = self.subpen_members.get_mut(&op.subpen_id) {
             set.remove(&op.device_pubkey);
         }
+        revoke_subpen_grants_for_device(
+            &mut self.grants,
+            &mut self.revoked_grants,
+            &op.device_pubkey,
+            &op.subpen_id,
+        );
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }

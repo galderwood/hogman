@@ -31,7 +31,7 @@ use crate::crypto::{
     HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
 };
 use crate::log::{
-    CertGrant, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
+    CertGrant, CertGrantScope, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
     next_prefix_chain_hash,
 };
 use crate::recovery::EncryptedRecoveryDk;
@@ -70,6 +70,7 @@ pub struct AuthorityState {
     genesis_pk_recovery: Ed25519PublicKey,
     pk_owner: Ed25519PublicKey,
     owner_key_alg: SigAlg,
+    owner_ek_hash: Option<[u8; 32]>,
     owner_rotate_sig: Option<Ed25519Signature>,
     key_rotations: Vec<KeyRotationProof>,
     retired_owner_pks: BTreeSet<Ed25519PublicKey>,
@@ -140,7 +141,12 @@ impl AuthorityState {
     /// Constructs the canonical [`WrapBlobKey`] for `device_pubkey` at the current
     /// `(group_id, owner_epoch, gmk_epoch)`.
     pub const fn wrap_blob_key_for(&self, device_pubkey: Ed25519PublicKey) -> WrapBlobKey {
-        WrapBlobKey::new(self.group_id, self.owner_epoch, self.gmk_epoch, device_pubkey)
+        WrapBlobKey::new(
+            self.group_id,
+            self.owner_epoch,
+            self.gmk_epoch,
+            device_pubkey,
+        )
     }
 
     /// Lists all active devices' [`WrapBlobKey`]s for the current `(owner_epoch, gmk_epoch)`.
@@ -242,6 +248,14 @@ impl AuthorityState {
     #[inline]
     pub const fn owner_key_alg(&self) -> SigAlg {
         self.owner_key_alg
+    }
+
+    /// Returns the Layer-0 committed BLAKE3 hash of the active Owner's hybrid KEM
+    /// encapsulation key (`owner_ek`), if committed in `Genesis`, `RotateOwner`, or
+    /// one-shot `CommitOwnerEk` for the current `owner_epoch`.
+    #[inline]
+    pub const fn owner_ek_hash(&self) -> Option<&[u8; 32]> {
+        self.owner_ek_hash.as_ref()
     }
 
     #[inline]
@@ -519,5 +533,42 @@ fn remove_from_all_subpens(
 ) {
     for set in map.values_mut() {
         set.remove(dev);
+    }
+}
+
+pub(super) fn revoke_all_grants_for_device(
+    grants: &mut BTreeMap<GrantId, CertGrant>,
+    revoked_grants: &mut BTreeSet<GrantId>,
+    device: &Ed25519PublicKey,
+) {
+    let to_revoke: Vec<GrantId> = grants
+        .iter()
+        .filter_map(|(&gid, g)| (g.host_pubkey == *device).then_some(gid))
+        .collect();
+    for gid in to_revoke {
+        grants.remove(&gid);
+        revoked_grants.insert(gid);
+    }
+}
+
+pub(super) fn revoke_subpen_grants_for_device(
+    grants: &mut BTreeMap<GrantId, CertGrant>,
+    revoked_grants: &mut BTreeSet<GrantId>,
+    device: &Ed25519PublicKey,
+    target_subpen_id: &SubPenId,
+) {
+    let to_revoke: Vec<GrantId> = grants
+        .iter()
+        .filter_map(|(&gid, g)| {
+            let matches_subpen = matches!(
+                g.scope,
+                CertGrantScope::SubPen { subpen_id, .. } if subpen_id == *target_subpen_id
+            );
+            (g.host_pubkey == *device && matches_subpen).then_some(gid)
+        })
+        .collect();
+    for gid in to_revoke {
+        grants.remove(&gid);
+        revoked_grants.insert(gid);
     }
 }

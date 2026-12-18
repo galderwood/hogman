@@ -12,7 +12,7 @@ use hogman_dag::names::{ShareLabel, validate_share_slug};
 use hogman_dag::{
     AuthorityState, Ed25519SecretKey, GameProtocol, GroupId, HOST_SHARES_MIN_GAME_PORT,
     HostShareEntry, HostShareKind, HostSharesPayload, derive_pen_transport_key,
-    encrypt_and_sign_host_shares, validate_directory_display_str,
+    encrypt_and_sign_host_shares, sanitize_device_name_for_render, validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -24,13 +24,14 @@ use super::local_shares_io::{
     signal_hostd_sighup,
 };
 use super::resolve::{PenTarget, resolve_verified_subpen};
+use super::server::format_short_device_fingerprint;
 use super::share_target_validation::{
     LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec,
     LocalSharesFile, TargetValidationPolicy, is_denied_game_port, validate_folder_target,
     validate_game_port, validate_game_target, validate_web_target,
 };
 use super::sync_reconstruct::sync_authority_state_from_registry;
-use super::{load_or_init_master_seed, load_verified_pen_gmk, resolve_pen};
+use super::{load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk, resolve_pen};
 
 /// Default local `0600` `shares.json` path for a pen on this host.
 pub fn default_shares_file_path(state_dir: &Path, group_id: &GroupId) -> PathBuf {
@@ -242,7 +243,11 @@ async fn load_verified_host_context(
             })?;
         (st, None)
     } else {
-        let client = RegistryClient::new(initial_rec.registry_url.clone(), allow_insecure_http)?;
+        let client = RegistryClient::for_state_dir(
+            store.root_dir(),
+            initial_rec.registry_url.clone(),
+            allow_insecure_http,
+        )?;
         let (st, _) =
             sync_authority_state_from_registry(store, &client, &sk_host, &initial_rec.group_id)
                 .await?;
@@ -256,10 +261,26 @@ async fn load_verified_host_context(
         );
     }
     if !state.is_host_active(&initial_rec.device_pubkey) {
+        let profile = initial_rec
+            .directory
+            .as_ref()
+            .and_then(|d| d.members.get(&initial_rec.device_pubkey));
+        let device_display = profile
+            .map(|p| sanitize_device_name_for_render(&p.device_name))
+            .unwrap_or_else(|| format_short_device_fingerprint(&initial_rec.device_pubkey));
+        let handle_display = profile
+            .map(|p| sanitize_device_name_for_render(&p.handle))
+            .unwrap_or_else(|| "<handle>".to_owned());
+        let is_owner = load_owner_secret_key(keychain, initial_rec.group_id)
+            .ok()
+            .is_some_and(|sk| sk.public_key() == state.pk_owner());
+        if is_owner {
+            bail!(
+                "Hosting is not enabled on this computer ({device_display}). Run: hogman server enable {handle_display} {device_display}"
+            );
+        }
         bail!(
-            "this device ({}) is not an active server (is_host=true) in pen '{}'; personal devices cannot publish host shares",
-            initial_rec.device_pubkey.to_hex(),
-            initial_rec.pen_slug
+            "Hosting is not enabled on this computer ({device_display}). Ask your pen owner to run: hogman server enable {handle_display} {device_display}"
         );
     }
 
@@ -340,6 +361,7 @@ async fn sign_save_upload_and_signal(
         {
             updated_rec.record_verified_authority_head(state);
             updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.is_host = state.is_host_active(&device_pubkey);
         }
         updated_rec.gmk_epoch = current_gmk_epoch;
         updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(next_seq);

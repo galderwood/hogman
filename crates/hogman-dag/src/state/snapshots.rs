@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
     ActiveCheckpoint, AuthorityState, MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, checked_next,
-    remove_from_all_subpens,
+    remove_from_all_subpens, revoke_all_grants_for_device, revoke_subpen_grants_for_device,
 };
 use crate::crypto::KeyCommit;
 use crate::log::{
@@ -49,6 +49,7 @@ impl AuthorityState {
             prev_checkpoint_hash: self.last_checkpoint_hash,
             prefix_chain_hash: self.prefix_chain_hash,
             freshness_attestation: self.latest_freshness_attestation.clone(),
+            owner_ek_hash: self.owner_ek_hash,
         })
     }
 
@@ -79,10 +80,7 @@ impl AuthorityState {
     }
 
     pub(super) fn take_snapshot(&self) -> StateSnapshot {
-        let active_from_seq = self
-            .checkpoint
-            .as_ref()
-            .map_or(1, |cp| cp.blob.seq);
+        let active_from_seq = self.checkpoint.as_ref().map_or(1, |cp| cp.blob.seq);
         let spine_seqs: Vec<u64> = self
             .active_seqs
             .iter()
@@ -107,6 +105,7 @@ impl AuthorityState {
             last_spine_seq: self.last_spine_seq,
             last_spine_hash: self.last_spine_hash,
             prefix_chain_hash: self.prefix_chain_hash,
+            owner_ek_hash: self.owner_ek_hash,
         }
     }
 
@@ -129,9 +128,7 @@ impl AuthorityState {
             .keys()
             .copied()
             .filter(|&seq| {
-                seq != min_floor
-                    && Some(seq) != active_cp_seq
-                    && Some(seq) != retained_anchor_seq
+                seq != min_floor && Some(seq) != active_cp_seq && Some(seq) != retained_anchor_seq
             })
             .collect();
         if non_pinned.len() > MAX_IN_MEMORY_SNAPSHOTS {
@@ -160,10 +157,9 @@ impl AuthorityState {
         let (&anchor_seq, anchor_snap) = self.snapshots.range(..target_seq).next_back()?;
         let mut snap = anchor_snap.clone();
         let mut cur_gmk_epoch = *self.entry_gmk_epochs.get(&anchor_seq)?;
-        let mut cur_max_seen_gmk = snap
-            .checkpoint
-            .as_ref()
-            .map_or(cur_gmk_epoch, |cp| cp.blob.max_seen_gmk_epoch.max(cur_gmk_epoch));
+        let mut cur_max_seen_gmk = snap.checkpoint.as_ref().map_or(cur_gmk_epoch, |cp| {
+            cp.blob.max_seen_gmk_epoch.max(cur_gmk_epoch)
+        });
         let mut cur_key_commit = self.key_commit_at_or_before(anchor_seq)?;
 
         for s in anchor_seq.checked_add(1)?..=target_seq {
@@ -189,12 +185,19 @@ impl AuthorityState {
                     );
                 }
                 LogOp::RevokeDevice(op) => {
-                    snap.active_devices.remove(&op.device_pubkey);
-                    snap.revoked_pubkeys.insert(op.device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_members, &op.device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_admins, &op.device_pubkey);
-                    snap.subpen_admin_delegations
-                        .retain(|&(_, pk), _| pk != op.device_pubkey);
+                    for dev in op.all_revoked_devices() {
+                        snap.active_devices.remove(&dev);
+                        snap.revoked_pubkeys.insert(dev);
+                        remove_from_all_subpens(&mut snap.subpen_members, &dev);
+                        remove_from_all_subpens(&mut snap.subpen_admins, &dev);
+                        snap.subpen_admin_delegations
+                            .retain(|&(_, pk), _| pk != dev);
+                        revoke_all_grants_for_device(
+                            &mut snap.grants,
+                            &mut snap.revoked_grants,
+                            &dev,
+                        );
+                    }
                 }
                 LogOp::Relink(op) => {
                     snap.active_devices.remove(&op.old_device_pubkey);
@@ -203,6 +206,11 @@ impl AuthorityState {
                     remove_from_all_subpens(&mut snap.subpen_admins, &op.old_device_pubkey);
                     snap.subpen_admin_delegations
                         .retain(|&(_, pk), _| pk != op.old_device_pubkey);
+                    revoke_all_grants_for_device(
+                        &mut snap.grants,
+                        &mut snap.revoked_grants,
+                        &op.old_device_pubkey,
+                    );
                     snap.active_devices.insert(
                         op.new_device_pubkey,
                         DeviceRecord {
@@ -250,6 +258,12 @@ impl AuthorityState {
                     if let Some(set) = snap.subpen_members.get_mut(&op.subpen_id) {
                         set.remove(&op.device_pubkey);
                     }
+                    revoke_subpen_grants_for_device(
+                        &mut snap.grants,
+                        &mut snap.revoked_grants,
+                        &op.device_pubkey,
+                        &op.subpen_id,
+                    );
                 }
                 LogOp::IssueCertGrant(op) => {
                     snap.grants.insert(
@@ -308,6 +322,7 @@ impl AuthorityState {
                         prev_checkpoint_hash: snap.checkpoint.as_ref().map(|cp| cp.entry_hash),
                         prefix_chain_hash: snap.prefix_chain_hash,
                         freshness_attestation: self.latest_freshness_attestation.clone(),
+                        owner_ek_hash: snap.owner_ek_hash,
                     };
                     if blob.blob_hash().ok()? != op.checkpoint_blob_hash {
                         return None;
@@ -331,6 +346,20 @@ impl AuthorityState {
                         entry_hash: hash,
                         blob,
                     }));
+                }
+                LogOp::SetDeviceHost(op) => {
+                    let rec = snap.active_devices.get_mut(&op.device_pubkey)?;
+                    rec.is_host = op.is_host;
+                    if !op.is_host {
+                        revoke_all_grants_for_device(
+                            &mut snap.grants,
+                            &mut snap.revoked_grants,
+                            &op.device_pubkey,
+                        );
+                    }
+                }
+                LogOp::CommitOwnerEk(op) => {
+                    snap.owner_ek_hash = Some(op.owner_ek_hash);
                 }
                 LogOp::Genesis(_) | LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_) => {
                     // Spine ops are always pinned at or below `min_floor`, so replay

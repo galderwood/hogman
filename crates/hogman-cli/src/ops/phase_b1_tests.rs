@@ -19,14 +19,16 @@ use hogman_dag::{
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    ApproveCommitOptions, LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind,
-    LocalShareSpec, LocalSharesFile, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ResolveDeviceOpts, ResolvedDeviceMatch, TargetValidationPolicy,
-    commit_approve_invite_with_options, create_invite, create_subpen, issue_cert_grant,
+    ApproveCommitOptions, DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, LocalIdentityHeaderConfig,
+    LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
+    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
+    SubpenTargetSelector, TargetValidationPolicy, commit_approve_invite_with_options,
+    create_device_add_invite, create_invite, create_subpen, issue_cert_grant,
     load_or_init_master_seed, parse_pen_target, prepare_approve_invite, publish_host_share,
     remove_host_share, resolve_game_share, resolve_target_devices, revoke_cert_grant,
-    store_device_hybrid_kem, store_pen_gmk, subpen_add_handle, subpen_remove_handle, sync_pen_once,
-    unix_now_secs, validate_folder_target, validate_game_target, validate_web_target,
+    store_device_hybrid_kem, store_owner_kem_keypair, store_pen_gmk, subpen_add_target,
+    subpen_remove_target, sync_pen_once, unix_now_secs, validate_folder_target,
+    validate_game_target, validate_web_target,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -98,9 +100,15 @@ impl LivePenFixture {
         )
         .unwrap();
 
+        let owner_kem_for_pen = HybridKemKeyPair::generate().unwrap();
+        store_owner_kem_keypair(&keychain, group_id, &owner_kem_for_pen).unwrap();
+        let owner_pen_ek = owner_kem_for_pen.public_key().unwrap();
+        let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_pen_ek).unwrap();
+
         let mut dir = DirectorySnapshot {
             pen_name: "My Farm".to_owned(),
             pen_slug: "myfarm".to_owned(),
+            owner_ek: Some(owner_pen_ek),
             ..Default::default()
         };
         dir.members.insert(
@@ -151,6 +159,7 @@ impl LivePenFixture {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: Some(owner_ek_hash),
             })),
         }
         .sign(&owner_sk)
@@ -200,7 +209,7 @@ impl LivePenFixture {
         handle: &str,
         device_name: &str,
         is_server: bool,
-        for_handle: Option<&str>,
+        _for_handle: Option<&str>,
         opts: ApproveCommitOptions,
     ) -> (
         PathBuf,
@@ -212,17 +221,9 @@ impl LivePenFixture {
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
 
-        let inv = create_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            for_handle,
-            600,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 600, false, true)
+            .await
+            .unwrap();
         let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
 
         let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
@@ -451,6 +452,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -721,7 +723,13 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     )
     .await
     .expect_err("personal device MUST NOT publish host shares");
-    assert!(personal_err.to_string().contains("not an active server"));
+    assert!(
+        personal_err
+            .to_string()
+            .contains("Hosting is not enabled on this computer")
+            && personal_err.to_string().contains("hogman server enable"),
+        "expected uniform #4669 hosting gate error, got: {personal_err}"
+    );
 
     // 2. Server publishes a Web share and a Game share -> writes 0600 shares.json & uploads SignedHostShares.
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
@@ -854,7 +862,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
 #[tokio::test]
 async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance() {
     let fx = LivePenFixture::setup(false).await;
-    let (_alice1_dir, alice1_pk, _) = fx
+    let (alice1_dir, alice1_pk, _) = fx
         .enroll_device(
             "alice1",
             "alice",
@@ -891,11 +899,11 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     let target = parse_pen_target("myfarm/dev").unwrap();
 
     // 1. Add personal handle `alice` -> added to Sub-Pen `dev`, 0 CertGrants issued.
-    let add_alice = subpen_add_handle(
+    let add_alice = subpen_add_target(
         &mut owner_store,
         &owner_kc,
         &target,
-        "alice",
+        SubpenTargetSelector::MemberHandle("alice"),
         false,
         false,
         true,
@@ -905,20 +913,90 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     assert_eq!(add_alice.added_devices, vec![alice1_pk]);
     assert!(add_alice.issued_grants.is_empty());
 
-    // 2. #4433 #2: Enroll second device for `alice` via `--for alice` WITHOUT confirming Sub-Pen.
-    let (_alice2_dir, alice2_pk, _) = fx
-        .enroll_device(
-            "alice2",
-            "alice",
-            "alice-phone",
-            false,
-            Some("alice"),
-            ApproveCommitOptions {
-                add_to_subpens: Vec::new(),
-                no_auto_renew: false,
-            },
-        )
-        .await;
+    // 2. #4665 §4: Enroll second device for `alice` via member-initiated `device add` WITHOUT
+    //    explicitly confirming Sub-Pen -> MUST NOT implicitly inherit existing Sub-Pens!
+    let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
+    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+    sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+
+    let enroll_alice_device_add = |dev_name: &'static str, opts: ApproveCommitOptions| {
+        let alice1_dir = alice1_dir.clone();
+        let root_dir = fx._root.clone();
+        let owner_dir = fx.owner_dir.clone();
+        let group_id = fx.group_id;
+        let owner_pk = fx.owner_sk.public_key();
+        let reg_url = fx.reg_url.clone();
+        async move {
+            let mut a1_store = ClientStore::open(alice1_dir.clone()).unwrap();
+            let a1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+            let dev_inv = create_device_add_invite(&mut a1_store, &a1_kc, "myfarm", 600, true)
+                .await
+                .unwrap();
+            let secret = parse_invite_token(&dev_inv.invite_token_oob).unwrap();
+            let dev_dir = root_dir.join(dev_name);
+            std::fs::create_dir_all(&dev_dir).unwrap();
+            let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
+            let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
+            let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &group_id);
+            let dev_pk = dev_sk.public_key();
+            let dev_kem = HybridKemKeyPair::generate().unwrap();
+            store_device_hybrid_kem(&dev_kc, group_id, &dev_kem).unwrap();
+            let dev_ek = dev_kem.public_key().unwrap();
+            let meta = InviteSubmissionMeta::new(
+                DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
+                dev_name,
+                false,
+            )
+            .unwrap();
+            let mut o_store = ClientStore::open(owner_dir.clone()).unwrap();
+            let o_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+            let sub = InviteSubmission::create(
+                &secret,
+                group_id,
+                o_store.get_pen(&group_id).unwrap().genesis_hash,
+                owner_pk,
+                dev_inv.invite_id,
+                &dev_sk,
+                SigAlg::Ed25519,
+                dev_ek,
+                &meta,
+            )
+            .unwrap();
+            let client = RegistryClient::new(reg_url, true).unwrap();
+            let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
+            client
+                .submit_invite(&group_id, &dev_inv.invite_id, &secret.submit_token(), &cbor)
+                .await
+                .unwrap();
+            let prepared = prepare_approve_invite(
+                &mut o_store,
+                &o_kc,
+                "myfarm",
+                &dev_inv.invite_id.to_hex(),
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let out =
+                commit_approve_invite_with_options(&mut o_store, &o_kc, &prepared, &opts, true)
+                    .await
+                    .unwrap();
+            (dev_pk, out)
+        }
+    };
+
+    let (alice2_pk, _) = enroll_alice_device_add(
+        "alice-phone",
+        ApproveCommitOptions {
+            add_to_subpens: Vec::new(),
+            no_auto_renew: false,
+        },
+    )
+    .await;
     let state_after_a2 = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
@@ -928,23 +1006,18 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
             .subpen_members()
             .get(&sp.subpen_id)
             .is_some_and(|s| s.contains(&alice2_pk)),
-        "#4433 #2: --for additional device MUST NOT implicitly inherit existing Sub-Pens"
+        "#4665 §4: device-add device MUST NOT implicitly inherit existing Sub-Pens"
     );
 
     // Enroll third device for `alice` WITH explicit confirmation of `sp.subpen_id`!
-    let (_alice3_dir, alice3_pk, out_a3) = fx
-        .enroll_device(
-            "alice3",
-            "alice",
-            "alice-tablet",
-            false,
-            Some("alice"),
-            ApproveCommitOptions {
-                add_to_subpens: vec![sp.subpen_id],
-                no_auto_renew: false,
-            },
-        )
-        .await;
+    let (alice3_pk, out_a3) = enroll_alice_device_add(
+        "alice-tablet",
+        ApproveCommitOptions {
+            add_to_subpens: vec![sp.subpen_id],
+            no_auto_renew: false,
+        },
+    )
+    .await;
     assert_eq!(out_a3.added_to_subpens, vec![sp.subpen_id]);
     let state_after_a3 = owner_store
         .load_pen_authority_log(&fx.group_id)
@@ -957,12 +1030,12 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
             .is_some_and(|s| s.contains(&alice3_pk))
     );
 
-    // 3. Add server handle `nas` to `myfarm/dev` -> adds member + chains 90-day Sub-Pen CertGrant + auto-renew!
-    let add_nas = subpen_add_handle(
+    // 3. Add server `nas-1` explicitly via `--server` to `myfarm/dev` -> adds member + chains 90-day Sub-Pen CertGrant + auto-renew!
+    let add_nas = subpen_add_target(
         &mut owner_store,
         &owner_kc,
         &target,
-        "nas",
+        SubpenTargetSelector::ServerDevice("nas-1"),
         false,
         false,
         true,
@@ -991,10 +1064,17 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     assert_eq!(extra_grant.host_pubkey, srv_pk);
     assert!(extra_grant.auto_renew_enabled);
 
-    // 4. Remove server handle `nas` from `myfarm/dev` -> revokes ALL active Sub-Pen grants + removes member + clears auto-renew!
-    let rm_nas = subpen_remove_handle(&mut owner_store, &owner_kc, &target, "nas", false, true)
-        .await
-        .unwrap();
+    // 4. Remove server `nas-1` via `--server` from `myfarm/dev` -> atomically revokes ALL active Sub-Pen grants + removes member + clears auto-renew!
+    let rm_nas = subpen_remove_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("nas-1"),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rm_nas.removed_devices, vec![srv_pk]);
     assert_eq!(rm_nas.revoked_grants.len(), 2);
     assert!(rm_nas.revoked_grants.contains(&sp_grant_id));
@@ -1047,9 +1127,16 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     );
 
     // 6. Remove personal handle `alice` from `myfarm/dev` -> removes both member devices (alice1 & alice3).
-    let rm_alice = subpen_remove_handle(&mut owner_store, &owner_kc, &target, "alice", false, true)
-        .await
-        .unwrap();
+    let rm_alice = subpen_remove_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::MemberHandle("alice"),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rm_alice.removed_devices.len(), 2);
     assert!(rm_alice.removed_devices.contains(&alice1_pk));
     assert!(rm_alice.removed_devices.contains(&alice3_pk));
@@ -1477,12 +1564,12 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
     .unwrap();
     let target = parse_pen_target("myfarm/ops").unwrap();
 
-    // 1. Add server `nas` to `myfarm/ops` -> becomes member + gets 90d Sub-Pen CertGrant + auto-renew.
-    let added = subpen_add_handle(
+    // 1. Add server `nas-1` via `--server` to `myfarm/ops` -> becomes member + gets 90d Sub-Pen CertGrant + auto-renew.
+    let added = subpen_add_target(
         &mut owner_store,
         &owner_kc,
         &target,
-        "nas",
+        SubpenTargetSelector::ServerDevice("nas-1"),
         false,
         false,
         true,
@@ -1493,7 +1580,7 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
     assert_eq!(added.issued_grants.len(), 1);
     let first_grant_id = added.issued_grants[0];
 
-    // Manually revoke the server's Sub-Pen grant BEFORE calling `subpen_remove_handle`!
+    // Manually revoke the server's Sub-Pen grant BEFORE calling `subpen_remove_target`!
     let _ = revoke_cert_grant(
         &mut owner_store,
         &owner_kc,
@@ -1505,14 +1592,18 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
     .await
     .unwrap();
 
-    // Re-running `subpen_remove_handle` when 0 active Sub-Pen grants remain MUST succeed cleanly
+    // Re-running `subpen_remove_target` when 0 active Sub-Pen grants remain MUST succeed cleanly
     // and still complete `SubPenRemoveMember`!
-    let rm_idempotent =
-        subpen_remove_handle(&mut owner_store, &owner_kc, &target, "nas", false, true)
-            .await
-            .expect(
-                "subpen_remove_handle must succeed idempotently when grants are already revoked",
-            );
+    let rm_idempotent = subpen_remove_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("nas-1"),
+        false,
+        true,
+    )
+    .await
+    .expect("subpen_remove_target must succeed idempotently when grants are already revoked");
     assert!(rm_idempotent.revoked_grants.is_empty());
     assert_eq!(rm_idempotent.removed_devices, vec![srv_pk]);
     let state_after_idem = owner_store
@@ -1527,13 +1618,13 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
         "SubPenRemoveMember must complete cleanly when grant was already revoked"
     );
 
-    // 2. Re-add `nas` to `myfarm/ops`, then simulate partial failure where `RevokeGrant` lands
-    //    on the registry and the subsequent `SubPenRemoveMember` POST fails with HTTP 503.
-    let re_added = subpen_add_handle(
+    // 2. Re-add `nas-1` to `myfarm/ops`, then simulate transient 503 on the single atomic
+    //    `SubPenRemoveMember` POST and prove retry atomically removes membership + revokes grant!
+    let re_added = subpen_add_target(
         &mut owner_store,
         &owner_kc,
         &target,
-        "nas",
+        SubpenTargetSelector::ServerDevice("nas-1"),
         false,
         false,
         true,
@@ -1585,7 +1676,7 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
                     buf.extend_from_slice(&tmp_buf[..n]);
                 }
 
-                if is_post && counter.fetch_add(1, Ordering::SeqCst) == 1 {
+                if is_post && counter.fetch_add(1, Ordering::SeqCst) == 0 {
                     let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\nConnection: close\r\n\r\ninjected failure\n";
                     let _ = client_sock.write_all(resp.as_bytes()).await;
                     let _ = client_sock.shutdown().await;
@@ -1613,37 +1704,32 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
         })
         .unwrap();
 
-    let partial_err =
-        subpen_remove_handle(&mut owner_store, &owner_kc, &target, "nas", false, true)
-            .await
-            .expect_err("injected 503 on SubPenRemoveMember must fail with partial-state guidance");
-    let msg = partial_err.to_string();
-    assert!(
-        msg.contains("revoked 1 Sub-Pen grant(s), but failed to remove member")
-            && msg.contains("re-run command to complete removal"),
-        "expected clear partial-failure message, got: {msg}"
-    );
+    let _transient_err = subpen_remove_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("nas-1"),
+        false,
+        true,
+    )
+    .await
+    .expect_err("injected 503 on SubPenRemoveMember must fail cleanly");
 
-    let state_partial = owner_store
+    // Neither membership nor grant should be partially altered on failure!
+    let state_after_fail = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
         .unwrap();
-    assert!(state_partial.revoked_grants().contains(&second_grant_id));
     assert!(
-        state_partial
+        !state_after_fail.revoked_grants().contains(&second_grant_id),
+        "failed atomic SubPenRemoveMember must not leave partially revoked grants"
+    );
+    assert!(
+        state_after_fail
             .subpen_members()
             .get(&sp.subpen_id)
             .is_some_and(|s| s.contains(&srv_pk)),
         "member must still be present after SubPenRemoveMember failed"
-    );
-    assert!(
-        !owner_store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .iter()
-            .any(|g| g.grant_id == second_grant_id),
-        "already-revoked grant must be cleared from local auto_renew_grants on partial failure"
     );
 
     owner_store
@@ -1652,20 +1738,36 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
             Ok(())
         })
         .unwrap();
-    let rm_retry = subpen_remove_handle(&mut owner_store, &owner_kc, &target, "nas", false, true)
-        .await
-        .expect("re-running subpen_remove_handle after partial failure must complete cleanly");
-    assert!(rm_retry.revoked_grants.is_empty());
+    let rm_retry = subpen_remove_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("nas-1"),
+        false,
+        true,
+    )
+    .await
+    .expect("re-running subpen_remove_target after transient failure must complete cleanly");
+    assert_eq!(rm_retry.revoked_grants, vec![second_grant_id]);
     assert_eq!(rm_retry.removed_devices, vec![srv_pk]);
     let state_final = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
         .unwrap();
+    assert!(state_final.revoked_grants().contains(&second_grant_id));
     assert!(
         !state_final
             .subpen_members()
             .get(&sp.subpen_id)
             .is_some_and(|s| s.contains(&srv_pk))
+    );
+    assert!(
+        !owner_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .auto_renew_grants
+            .iter()
+            .any(|g| g.grant_id == second_grant_id)
     );
 
     proxy_task.abort();

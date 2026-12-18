@@ -158,7 +158,7 @@ class TestBuildExtension(unittest.TestCase):
                 self.assertIn(f"*.{suffix}", popup_text)
                 self.assertNotIn("p.hogpen.network", popup_text)
 
-            # Execute the staged pac.js in Node to prove routing and fail-closed scoping.
+            # Execute the staged pac.js in Node to prove V2 routing and fail-closed scoping.
             script = f"""
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -167,40 +167,34 @@ import {{ pathToFileURL }} from "node:url";
 const pac = await import(pathToFileURL({json.dumps(str(chrome_dir / "pac.js"))}).href);
 const snap = pac.sanitizeNativeSnapshot({{
   ok: true,
-  admin_host: "admin-k7m3x5p2q4w6.{suffix}",
-  admin_port: 20001,
+  version: "2",
   pens: [
-    {{ zone: "smoke1.{suffix}", port: 20001, up: true, hosted: false }},
-    {{ zone: "prod.p.hogpen.network", port: 20002, up: true, hosted: true }},
+    {{ pen: "smoke1", apex: "{suffix}", port: 54321, up: true }},
+    {{ pen: "prod", apex: "p.hogpen.network", port: 54322, up: true }},
   ],
 }});
 assert.deepEqual(snap.pens.map((p) => p.zone), ["smoke1.{suffix}"]);
-assert.equal(snap.adminHost, "admin-k7m3x5p2q4w6.{suffix}");
-assert.equal(snap.adminPort, 20001);
-assert.equal(pac.isValidAdminHost("admin-k7m3x5p2q4w6.p.hogpen.network"), false);
 
 const {{ routes }} = pac.computeEffectiveRoutes(snap.pens, {{
   enabledZones: {{ "smoke1.{suffix}": true }},
 }});
-const adminRoute = {{ host: snap.adminHost, port: snap.adminPort }};
-const scriptSrc = pac.buildPACScript(routes, adminRoute);
-const ctx = {{
-  dnsDomainIs: (host, domain) => host.endsWith(domain),
-}};
+const scriptSrc = pac.buildPACScript(routes);
+const ctx = {{}};
 vm.runInNewContext(scriptSrc, ctx);
-assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:20001");
-assert.equal(ctx.FindProxyForURL("https://admin-k7m3x5p2q4w6.{suffix}/", "admin-k7m3x5p2q4w6.{suffix}"), "PROXY 127.0.0.1:20001");
-assert.equal(ctx.FindProxyForURL("https://admin-a2b3c4d5e6f7.{suffix}/", "admin-a2b3c4d5e6f7.{suffix}"), "PROXY 127.0.0.1:1");
+assert.equal(ctx.FindProxyForURL("https://app--smoke1.{suffix}/", "app--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
+assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
+assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:1");
+assert.equal(ctx.FindProxyForURL("https://a.b--smoke1.{suffix}/", "a.b--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://other.{suffix}/", "other.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://{suffix}/", "{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://home.prod.p.hogpen.network/", "home.prod.p.hogpen.network"), "DIRECT");
+assert.equal(ctx.FindProxyForURL("https://app--prod.p.hogpen.network/", "app--prod.p.hogpen.network"), "DIRECT");
 assert.equal(ctx.FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 
-assert.deepEqual(pac.resolveFirefoxProxy("home.smoke1.{suffix}", routes, adminRoute), {{ type: "http", host: "127.0.0.1", port: 20001 }});
-assert.deepEqual(pac.resolveFirefoxProxy("admin-k7m3x5p2q4w6.{suffix}", routes, adminRoute), {{ type: "http", host: "127.0.0.1", port: 20001 }});
-assert.deepEqual(pac.resolveFirefoxProxy("admin-a2b3c4d5e6f7.{suffix}", routes, adminRoute), pac.FAIL_CLOSED_FIREFOX);
-assert.deepEqual(pac.resolveFirefoxProxy("other.{suffix}", routes, adminRoute), pac.FAIL_CLOSED_FIREFOX);
-assert.equal(pac.resolveFirefoxProxy("home.prod.p.hogpen.network", routes, adminRoute), undefined);
+assert.deepEqual(pac.resolveFirefoxProxy("app--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
+assert.deepEqual(pac.resolveFirefoxProxy("app--dev--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
+assert.deepEqual(pac.resolveFirefoxProxy("home.smoke1.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
+assert.deepEqual(pac.resolveFirefoxProxy("other.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
+assert.equal(pac.resolveFirefoxProxy("app--prod.p.hogpen.network", routes), undefined);
 """
             res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"node check failed:\nstdout={res.stdout}\nstderr={res.stderr}")

@@ -777,6 +777,9 @@ jobs:
             printf 'Release serial: `%s`\n' "$SERIAL"
             printf 'Sidecar image: `%s:%s@%s`\n\n' "$IMAGE" "$TAG" "$SIDECAR_DIGEST"
             printf 'Published as a staging prerelease. Promote to `latest` only via `.github/workflows/promote.yml` after staging verification.\n\n'
+            if [ "$TAG" = "v0.2.0" ]; then
+              printf '> **Upgrade note:** `2.0.0-alpha.x` prerelease installs must reinstall with the installer (`install.sh` / `install.ps1`); `hogman update` fails closed and refuses `0.2.0` as a SemVer downgrade.\n\n'
+            fi
             frag_notes="$(deploy/changelog-fold.sh --notes "$COMMIT" || true)"
             if [ -n "$frag_notes" ]; then
               printf '%s\n' "$frag_notes"

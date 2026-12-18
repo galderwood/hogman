@@ -161,14 +161,14 @@ PY
 pass "deploy/install.ps1 7-bit ASCII/LF & 5-file pinned key parity verified"
 
 if command -v pwsh >/dev/null 2>&1; then
-  pwsh -NoProfile -NonInteractive -Command '
+  INSTALL_PS1_PATH="$INSTALL_PS1" pwsh -NoProfile -NonInteractive -Command '
     $tokens = $null; $errs = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$tokens, [ref]$errs)
+    [void][System.Management.Automation.Language.Parser]::ParseFile($env:INSTALL_PS1_PATH, [ref]$tokens, [ref]$errs)
     if ($errs -and $errs.Count -gt 0) {
       foreach ($e in $errs) { [Console]::Error.WriteLine($e.ToString()) }
       exit 1
     }
-  ' "$INSTALL_PS1" || fail "pwsh syntax check failed for deploy/install.ps1"
+  ' || fail "pwsh syntax check failed for deploy/install.ps1"
   pass "deploy/install.ps1 passes PowerShell AST parser check"
 fi
 

@@ -28,7 +28,7 @@ curl -fsSL https://hogman.network/install.sh | sh -s -- --server
 irm https://hogman.network/install.ps1 | iex
 ```
 
-Both installers download strictly over HTTPS from GitHub Releases, verify the pinned domain-separated Ed25519 release and promotion signatures (`hogman-SHA256SUMS.sig` and `hogman-PROMOTION.sig`), and check each binary's SHA-256 before staging and installing.
+The installer checks the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and each binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials.
 
 ## Workspace Layout
 

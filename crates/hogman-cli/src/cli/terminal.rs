@@ -4,6 +4,7 @@
 //! - Defensive display sanitization for terminal output.
 
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Stdio};
 

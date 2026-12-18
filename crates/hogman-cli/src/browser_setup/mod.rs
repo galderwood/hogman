@@ -20,7 +20,9 @@ mod tests;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 

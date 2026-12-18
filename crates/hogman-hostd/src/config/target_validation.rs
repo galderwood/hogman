@@ -34,7 +34,9 @@
 //!     [`crate::config::GAME_PORT_DENYLIST`], strict `tcp` | `udp` | `tcp_udp` protocol.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use url::{Host, Url};
 

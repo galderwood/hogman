@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
 
+#[cfg(unix)]
+use super::share_target_validation::is_allowed_os_compat_symlink;
 use super::share_target_validation::{
     LOCAL_SHARES_FILE_VERSION, LocalSharesFile, MAX_HOSTD_PID_FILE_BYTES,
-    MAX_LOCAL_SHARES_FILE_BYTES, is_allowed_os_compat_symlink,
+    MAX_LOCAL_SHARES_FILE_BYTES,
 };
 
 static SHARES_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -59,11 +61,11 @@ pub(super) fn read_strict_owner_file_optional(
     path: &Path,
     max_bytes: u64,
 ) -> anyhow::Result<Option<String>> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        #[cfg(unix)]
-        if !verify_ancestors_no_symlinks(parent)? {
-            return Ok(None);
-        }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !verify_ancestors_no_symlinks(parent)?
+    {
+        return Ok(None);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);

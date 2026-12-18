@@ -5,7 +5,9 @@
 //! byte-for-byte with zero new dependencies and zero `unsafe` blocks (`#4395`, D-92).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};

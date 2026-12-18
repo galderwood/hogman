@@ -55,7 +55,10 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 fn is_trusted_windows_owner(owner: &str, current_user_sid: &str) -> bool {
-    if !current_user_sid.is_empty() && owner.eq_ignore_ascii_case(current_user_sid) {
+    if !current_user_sid.is_empty()
+        && (owner.eq_ignore_ascii_case(current_user_sid)
+            || (owner.eq_ignore_ascii_case("LA") && current_user_sid.ends_with("-500")))
+    {
         return true;
     }
     owner.eq_ignore_ascii_case("SY")
@@ -377,7 +380,9 @@ pub fn verify_windows_sddl_security(
 }
 
 fn is_private_windows_owner(sid: &str, current_user_sid: &str) -> bool {
-    (!current_user_sid.is_empty() && sid.eq_ignore_ascii_case(current_user_sid))
+    (!current_user_sid.is_empty()
+        && (sid.eq_ignore_ascii_case(current_user_sid)
+            || (sid.eq_ignore_ascii_case("LA") && current_user_sid.ends_with("-500"))))
         || sid.eq_ignore_ascii_case("SY")
         || sid.eq_ignore_ascii_case("S-1-5-18")
         || sid.eq_ignore_ascii_case("BA")
@@ -491,8 +496,8 @@ $system = New-Object System.Security.Principal.SecurityIdentifier([System.Securi
 $admins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
 $acl = Get-Acl -LiteralPath $target
 $acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.Access)) {
-    [void]$acl.RemoveAccessRule($rule)
+foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+    [void]$acl.PurgeAccessRules($rule.IdentityReference)
 }
 $inherit = if ($isDir) {
     [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -770,6 +775,29 @@ mod tests {
             OWNER_SID,
         )
         .expect("Creator Owner with IO inherit-only flag must pass");
+
+        // Built-in local Administrator (RID -500) is abbreviated as `LA` in Windows SDDL
+        // (MS-DTYP §2.5.1.3). Must pass ONLY when current_user_sid ends with `-500`, and fail
+        // closed for ordinary non-500 user accounts.
+        const LOCAL_ADMIN_SID: &str = "S-1-5-21-1326781838-1725453237-3268527573-500";
+        verify_windows_owner_only_sddl(
+            "O:LAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            LOCAL_ADMIN_SID,
+        )
+        .expect("Windows SDDL `LA` alias must pass when current user is built-in -500 admin");
+        verify_windows_owner_only_sddl(
+            "O:BAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            LOCAL_ADMIN_SID,
+        )
+        .expect("BA owner + LA ACE must pass when current user is built-in -500 admin");
+        assert!(
+            verify_windows_owner_only_sddl(
+                &format!("O:{OWNER_SID}D:PAI(A;OICI;FA;;;{OWNER_SID})(A;OICI;FA;;;LA)"),
+                OWNER_SID,
+            )
+            .is_err(),
+            "LA alias must be rejected when current user is not a -500 local admin"
+        );
 
         // Must reject ANY untrusted Allow ACE (WD/AU/BU/TI/other-user, read OR write) and
         // missing/empty/NO_DACL/wrong-owner DACLs, including an actionable `icacls` hint!

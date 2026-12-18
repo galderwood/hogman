@@ -966,31 +966,48 @@ fn reconcile_staged_pending_owner_keys(
     group_id: GroupId,
     state: &AuthorityState,
 ) -> anyhow::Result<()> {
-    if let Some((staged_epoch, pending_sk)) = load_pending_owner_secret_key_opt(keychain, group_id)?
-    {
-        let pending_pk = pending_sk.public_key();
-        if pending_pk == state.pk_owner() {
-            store_owner_secret_key(keychain, group_id, &pending_sk)?;
-            delete_pending_owner_secret_key(keychain, group_id)?;
-        } else if state.retired_owner_pks().contains(&pending_pk)
-            || state.owner_epoch() >= staged_epoch
-        {
-            delete_pending_owner_secret_key(keychain, group_id)?;
+    match load_pending_owner_secret_key_opt(keychain, group_id) {
+        Ok(Some((staged_epoch, pending_sk))) => {
+            let pending_pk = pending_sk.public_key();
+            if pending_pk == state.pk_owner() {
+                store_owner_secret_key(keychain, group_id, &pending_sk)?;
+                delete_pending_owner_secret_key(keychain, group_id)?;
+            } else if state.retired_owner_pks().contains(&pending_pk)
+                || state.owner_epoch() >= staged_epoch
+            {
+                delete_pending_owner_secret_key(keychain, group_id)?;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                group_id = %group_id.to_hex(),
+                %err,
+                "ignoring unreadable staged pending_owner_key slot without deleting key material"
+            );
         }
     }
 
-    if let Some((staged_epoch, pending_kem)) =
-        load_pending_owner_kem_keypair_opt(keychain, group_id)?
-    {
-        let pending_ek = pending_kem.public_key()?;
-        let pending_hash = compute_owner_ek_hash(&pending_ek)?;
-        if state.owner_ek_hash() == Some(&pending_hash) {
-            store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
-            delete_pending_owner_kem_keypair(keychain, group_id)?;
-        } else if state.owner_epoch() > staged_epoch
-            || (state.owner_epoch() == staged_epoch && state.owner_ek_hash().is_some())
-        {
-            delete_pending_owner_kem_keypair(keychain, group_id)?;
+    match load_pending_owner_kem_keypair_opt(keychain, group_id) {
+        Ok(Some((staged_epoch, pending_kem))) => {
+            let pending_ek = pending_kem.public_key()?;
+            let pending_hash = compute_owner_ek_hash(&pending_ek)?;
+            if state.owner_ek_hash() == Some(&pending_hash) {
+                store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
+                delete_pending_owner_kem_keypair(keychain, group_id)?;
+            } else if state.owner_epoch() > staged_epoch
+                || (state.owner_epoch() == staged_epoch && state.owner_ek_hash().is_some())
+            {
+                delete_pending_owner_kem_keypair(keychain, group_id)?;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                group_id = %group_id.to_hex(),
+                %err,
+                "ignoring unreadable staged pending_owner_kem_key slot without deleting key material"
+            );
         }
     }
 

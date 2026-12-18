@@ -3301,7 +3301,9 @@ async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_ope
 
 #[tokio::test]
 async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
-    use crate::config::{HogmanConfig, config_path, load_config, save_config};
+    #[cfg(unix)]
+    use crate::config::config_path;
+    use crate::config::{HogmanConfig, load_config, save_config};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();

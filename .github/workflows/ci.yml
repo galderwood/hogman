@@ -223,9 +223,11 @@ jobs:
           cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Windows config and ACL checks (cmd)
-        shell: cmd
+        shell: pwsh
         run: |
-          cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
+          $ErrorActionPreference = 'Stop'
+          cmd.exe /c "set PSModulePath=&& cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and smoke-test hogman.exe on Windows
         shell: pwsh
         run: |

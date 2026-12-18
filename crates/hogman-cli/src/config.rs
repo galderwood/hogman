@@ -530,7 +530,7 @@ fn verify_windows_owner_only_path(path: &Path, expect_dir: bool) -> Result<()> {
         )));
     }
     crate::service::windows_acl::verify_windows_owner_only_dacl(path)
-        .map_err(|err| CliError::Config(err.to_string()))
+        .map_err(|err| CliError::Config(format!("{err:#}")))
 }
 
 #[cfg(all(not(unix), not(windows)))]

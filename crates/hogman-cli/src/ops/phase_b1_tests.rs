@@ -1188,7 +1188,9 @@ fn wildcard_self_listener_blocks_rfc1918_and_ula_targets_in_cli_validation() {
 
 #[test]
 fn signal_hostd_sighup_rejects_pid_overflow_and_self_pid_and_save_preserves_existing_parent_mode() {
-    use crate::ops::{save_local_shares_file, signal_hostd_sighup};
+    #[cfg(unix)]
+    use crate::ops::save_local_shares_file;
+    use crate::ops::signal_hostd_sighup;
 
     let tmp = unique_tmp_dir("hm-sighup-pid-bounds");
     let pid_file = tmp.join("hostd.pid");

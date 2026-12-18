@@ -1493,6 +1493,7 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
 fn pending_invite_record_and_wipe_enforce_nofollow_mode_and_size_bounds() {
     let dir = temp_dir("l5-nofollow");
     let store = ClientStore::open(dir.clone()).expect("open store");
+    #[cfg(unix)]
     let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
     let gid = GroupId::generate().expect("gid");
     let inv_id = InviteId::generate().expect("inv");

@@ -6,6 +6,30 @@ Private HTTPS web and direct-only game sharing over direct-first post-quantum QU
 
 See [docs/v2-architecture.md](docs/v2-architecture.md) for the locked V2 architecture specification, threat model, and verification gates.
 
+## Install
+
+Install the signed V2 client binary without `sudo` or UAC:
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://hogman.network/install.sh | sh
+```
+
+**macOS / Linux (always-on sharing server — installs both `hogman` and `hogman-hostd`):**
+
+```sh
+curl -fsSL https://hogman.network/install.sh | sh -s -- --server
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://hogman.network/install.ps1 | iex
+```
+
+Both installers download strictly over HTTPS from GitHub Releases, verify the pinned domain-separated Ed25519 release and promotion signatures (`hogman-SHA256SUMS.sig` and `hogman-PROMOTION.sig`), and check each binary's SHA-256 before staging and installing.
+
 ## Workspace Layout
 
 | Crate | Type | Role |

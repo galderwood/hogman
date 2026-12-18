@@ -24,10 +24,10 @@ use super::download::{
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
-    PROMOTE_SIG_CONTEXT, PromotionKeyring, RELEASE_SIG_CONTEXT, ReleaseKeyring,
-    build_v2_ed25519_message, build_v2_promote_ed25519_message, parse_ed25519_spki_b64,
-    parse_mldsa87_pub_b64, parse_semver, validate_release_version, verify_promotion_statement,
-    verify_sha256_bytes,
+    PINNED_PROMOTION_ED25519_SPKI_B64, PINNED_PROMOTION_MLDSA87_PUB_B64, PROMOTE_SIG_CONTEXT,
+    PromotionKeyring, RELEASE_SIG_CONTEXT, ReleaseKeyring, build_v2_ed25519_message,
+    build_v2_promote_ed25519_message, parse_ed25519_spki_b64, parse_mldsa87_pub_b64, parse_semver,
+    validate_release_version, verify_promotion_statement, verify_sha256_bytes,
 };
 use super::{read_update_serial, write_update_serial};
 
@@ -411,6 +411,12 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
     for pq in PINNED_MLDSA87_PUB_B64 {
         parse_mldsa87_pub_b64(pq).expect("pinned ML-DSA-87 public key parses");
     }
+    for spki in PINNED_PROMOTION_ED25519_SPKI_B64 {
+        parse_ed25519_spki_b64(spki).expect("pinned promotion Ed25519 SPKI parses");
+    }
+    for pq in PINNED_PROMOTION_MLDSA87_PUB_B64 {
+        parse_mldsa87_pub_b64(pq).expect("pinned promotion ML-DSA-87 public key parses");
+    }
 
     // Verify exact byte-for-byte parity with .github/workflows/release.yml and promote.yml!
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -418,43 +424,110 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
         .unwrap()
         .parent()
         .unwrap();
-    for wf_rel in [".github/workflows/release.yml", ".github/workflows/promote.yml"] {
-        let wf_text = std::fs::read_to_string(repo_root.join(wf_rel))
-            .unwrap_or_else(|e| panic!("failed reading {wf_rel}: {e}"));
 
-        let ed_pem = extract_pem_body(&wf_text, "BEGIN PUBLIC KEY", "END PUBLIC KEY");
-        assert_eq!(
-            ed_pem, PINNED_ED25519_SPKI_B64[0],
-            "PINNED_ED25519_SPKI_B64 must match {wf_rel} byte-for-byte"
-        );
-
-        let pq_pem = extract_pem_body(
-            &wf_text,
+    let rel_wf = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+        .expect("failed reading .github/workflows/release.yml");
+    assert_eq!(
+        extract_all_pem_bodies(&rel_wf, "BEGIN PUBLIC KEY", "END PUBLIC KEY"),
+        vec![PINNED_ED25519_SPKI_B64[0].to_owned()],
+        "PINNED_ED25519_SPKI_B64 must match release.yml byte-for-byte"
+    );
+    assert_eq!(
+        extract_all_pem_bodies(
+            &rel_wf,
             "BEGIN ML-DSA-87 PUBLIC KEY",
             "END ML-DSA-87 PUBLIC KEY",
+        ),
+        vec![PINNED_MLDSA87_PUB_B64[0].to_owned()],
+        "PINNED_MLDSA87_PUB_B64 must match release.yml byte-for-byte"
+    );
+
+    // promote.yml pins release keys in verify-candidate (for hogman-SHA256SUMS) and dedicated
+    // R2-C1 promotion keys in both verify-candidate (pre-existing hogman-PROMOTION) and
+    // sign-and-promote (self-verifying newly signed hogman-PROMOTION).
+    let promo_wf = std::fs::read_to_string(repo_root.join(".github/workflows/promote.yml"))
+        .expect("failed reading .github/workflows/promote.yml");
+    assert_eq!(
+        extract_all_pem_bodies(&promo_wf, "BEGIN PUBLIC KEY", "END PUBLIC KEY"),
+        vec![
+            PINNED_ED25519_SPKI_B64[0].to_owned(),
+            PINNED_PROMOTION_ED25519_SPKI_B64[0].to_owned(),
+            PINNED_PROMOTION_ED25519_SPKI_B64[0].to_owned(),
+        ],
+        "promote.yml Ed25519 PEMs must match [release, promote, promote] byte-for-byte"
+    );
+    assert_eq!(
+        extract_all_pem_bodies(
+            &promo_wf,
+            "BEGIN ML-DSA-87 PUBLIC KEY",
+            "END ML-DSA-87 PUBLIC KEY",
+        ),
+        vec![
+            PINNED_MLDSA87_PUB_B64[0].to_owned(),
+            PINNED_PROMOTION_MLDSA87_PUB_B64[0].to_owned(),
+            PINNED_PROMOTION_MLDSA87_PUB_B64[0].to_owned(),
+        ],
+        "promote.yml ML-DSA-87 PEMs must match [release, promote, promote] byte-for-byte"
+    );
+}
+
+#[test]
+fn r2_c1_dedicated_promotion_keyring_is_disjoint_from_release_keyring() {
+    assert_ne!(
+        PINNED_PROMOTION_ED25519_SPKI_B64, PINNED_ED25519_SPKI_B64,
+        "R2-C1: promotion Ed25519 keyring must be distinct from release Ed25519 keyring"
+    );
+    assert_ne!(
+        PINNED_PROMOTION_MLDSA87_PUB_B64, PINNED_MLDSA87_PUB_B64,
+        "R2-C1: promotion ML-DSA-87 keyring must be distinct from release ML-DSA-87 keyring"
+    );
+
+    let release_kr = ReleaseKeyring::production().expect("ReleaseKeyring::production parses");
+    let promo_kr = PromotionKeyring::production().expect("PromotionKeyring::production parses");
+
+    // Zero raw Ed25519 public key overlap between ReleaseKeyring and PromotionKeyring.
+    for pk in promo_kr.ed25519_raw_keys() {
+        assert!(
+            !release_kr.ed25519_raw_keys().contains(pk),
+            "R2-C1: PromotionKeyring::production() must share zero Ed25519 keys with ReleaseKeyring::production()"
         );
-        assert_eq!(
-            pq_pem, PINNED_MLDSA87_PUB_B64[0],
-            "PINNED_MLDSA87_PUB_B64 must match {wf_rel} byte-for-byte"
+    }
+
+    // Zero raw ML-DSA-87 public key overlap between pinned promotion and release keyrings.
+    let rel_pq_raw: Vec<Vec<u8>> = PINNED_MLDSA87_PUB_B64
+        .iter()
+        .map(|b64| BASE64.decode(b64.as_bytes()).expect("decode release ML-DSA-87"))
+        .collect();
+    for promo_b64 in PINNED_PROMOTION_MLDSA87_PUB_B64 {
+        let raw = BASE64
+            .decode(promo_b64.as_bytes())
+            .expect("decode promotion ML-DSA-87");
+        assert!(
+            !rel_pq_raw.contains(&raw),
+            "R2-C1: PromotionKeyring::production() must share zero ML-DSA-87 keys with ReleaseKeyring::production()"
         );
     }
 }
 
-fn extract_pem_body(text: &str, begin_marker: &str, end_marker: &str) -> String {
+fn extract_all_pem_bodies(text: &str, begin_marker: &str, end_marker: &str) -> Vec<String> {
     let start_tag = format!("-----{begin_marker}-----");
     let end_tag = format!("-----{end_marker}-----");
-    let start = text
-        .find(&start_tag)
-        .unwrap_or_else(|| panic!("missing {start_tag}"))
-        + start_tag.len();
-    let end = text[start..]
-        .find(&end_tag)
-        .unwrap_or_else(|| panic!("missing {end_tag}"))
-        + start;
-    text[start..end]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect()
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel_start) = text[cursor..].find(&start_tag) {
+        let body_start = cursor + rel_start + start_tag.len();
+        let rel_end = text[body_start..]
+            .find(&end_tag)
+            .unwrap_or_else(|| panic!("missing matching {end_tag}"));
+        let body_end = body_start + rel_end;
+        let compact: String = text[body_start..body_end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        out.push(compact);
+        cursor = body_end + end_tag.len();
+    }
+    out
 }
 
 #[test]

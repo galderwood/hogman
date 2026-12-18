@@ -14,7 +14,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: deploy/release.sh [--dispatch] <v2-semver-tag>  (e.g. v2.0.0-alpha.0 or v2.0.0)" >&2
+  echo "usage: deploy/release.sh [--dispatch] <v2-semver-tag>  (e.g. v0.2.0 or v0.2.0-rc.1)" >&2
   exit 2
 }
 

@@ -376,6 +376,10 @@ pub enum Commands {
         /// Immediately invalidate all active Local Admin UI Bearer sessions across running processes and exit.
         #[arg(long)]
         logout_all: bool,
+
+        /// Do not automatically open the Local Admin UI in the desktop browser (print URL and pairing code instead).
+        #[arg(long)]
+        no_open: bool,
     },
 
     /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
@@ -519,8 +523,12 @@ pub struct ShareArgs {
     #[arg(long)]
     pub display_name: Option<String>,
 
-    /// Allow sandboxed directory listing for folder shares without an index file.
+    /// Force `Content-Disposition: attachment` downloads for folder shares (disables inline browsing/static-site rendering).
     #[arg(long)]
+    pub download_only: bool,
+
+    /// Allow sandboxed directory listing for folder shares without an index file (enabled by default).
+    #[arg(long, hide = true)]
     pub allow_dir_listing: bool,
 
     /// Optional override path to the local `0600` `shares.json` file.
@@ -751,18 +759,21 @@ pub enum ShareCommand {
 pub enum HostdCommand {
     /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
     InitConfig {
-        /// Pen slug or 64-hex `GroupID`.
+        /// Pen slug or 64-hex `GroupID` (defaults to the sole local pen when omitted).
         #[arg(long)]
-        pen: String,
-        /// Output path for the `0600` `hostd.json` config file.
+        pen: Option<String>,
+        /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
         #[arg(long)]
-        out: PathBuf,
-        /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout).
+        out: Option<PathBuf>,
+        /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
         #[arg(long)]
-        key_out: PathBuf,
-        /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance.
+        key_out: Option<PathBuf>,
+        /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
         #[arg(long)]
         acme_ns1: Option<Url>,
+        /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
+        #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
+        no_acme: bool,
         /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
         #[arg(long)]
         acme_dir: Option<Url>,

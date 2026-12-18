@@ -41,11 +41,11 @@ pub use args::{
 pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
 pub use kick::execute_kick_with_io;
 pub use runtime::run_native_host_multicall;
+#[cfg(test)]
+pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use subpen::execute_subpen_with_io;
 pub use terminal::default_device_name;
-#[cfg(test)]
-pub(crate) use runtime::spawn_native_snapshot_watcher;
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
 pub use hogman_dag::DEFAULT_PEN_APEX;
@@ -253,16 +253,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             auto_renew,
             offline,
         } => {
-            subpen::run_issue_grant(
-                &ctx,
-                pen,
-                server,
-                scope_salt,
-                ttl_days,
-                auto_renew,
-                offline,
-            )
-            .await
+            subpen::run_issue_grant(&ctx, pen, server, scope_salt, ttl_days, auto_renew, offline)
+                .await
         }
         Commands::Kick {
             pen,
@@ -291,7 +283,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Admin {
             pairing_ttl_secs,
             logout_all,
-        } => runtime::run_admin(&ctx, pairing_ttl_secs, logout_all).await,
+            no_open,
+        } => runtime::run_admin(&ctx, default_sock, pairing_ttl_secs, logout_all, no_open).await,
         Commands::Doctor {
             relays,
             proxy,
@@ -351,6 +344,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             version,
             releases_base_url,
         } => update::run_update(&ctx, check_only, version, releases_base_url).await,
-        Commands::Daemon { socket, admin } => runtime::run_daemon(&ctx, default_sock, socket, admin).await,
+        Commands::Daemon { socket, admin } => {
+            runtime::run_daemon(&ctx, default_sock, socket, admin).await
+        }
     }
 }

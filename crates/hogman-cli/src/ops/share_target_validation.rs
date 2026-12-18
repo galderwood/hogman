@@ -78,6 +78,14 @@ pub struct LocalSharesFile {
     pub shares: Vec<LocalShareSpec>,
 }
 
+fn default_allow_directory_listing() -> bool {
+    true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Mirror of `hogman_hostd::config::LocalShareSpec` (exact JSON schema parity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,8 +114,10 @@ pub struct LocalShareSpec {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_dir: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default = "default_allow_directory_listing")]
     pub allow_directory_listing: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub download_only: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_proto: Option<String>,
@@ -203,10 +213,7 @@ impl TargetValidationPolicy {
         }
     }
 
-    pub fn with_forbidden_folder_roots(
-        mut self,
-        roots: impl IntoIterator<Item = PathBuf>,
-    ) -> Self {
+    pub fn with_forbidden_folder_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
         for root in roots {
             if !root.as_os_str().is_empty() && !self.forbidden_folder_roots.contains(&root) {
                 self.forbidden_folder_roots.push(root);
@@ -359,9 +366,12 @@ pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> an
         || raw_url != raw_url.trim()
         || raw_url.bytes().any(|b| b.is_ascii_control())
     {
-        bail!("web target URL must be non-empty and contain no surrounding whitespace or control characters");
+        bail!(
+            "web target URL must be non-empty and contain no surrounding whitespace or control characters"
+        );
     }
-    let url = Url::parse(raw_url).map_err(|err| anyhow::anyhow!("invalid web target URL {raw_url:?}: {err}"))?;
+    let url = Url::parse(raw_url)
+        .map_err(|err| anyhow::anyhow!("invalid web target URL {raw_url:?}: {err}"))?;
     match url.scheme() {
         "http" | "https" => {}
         other => bail!("web target URL must use http:// or https:// scheme, got {other}://"),
@@ -408,7 +418,9 @@ pub fn validate_game_target(
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
-        bail!("game backend_addr must be non-empty and contain no whitespace or control characters");
+        bail!(
+            "game backend_addr must be non-empty and contain no whitespace or control characters"
+        );
     }
     let (canonical_ip, port) = if let Ok(sock) = backend_addr.parse::<SocketAddr>() {
         validate_game_port(sock.port())?;
@@ -447,9 +459,16 @@ pub fn validate_game_port(port: u16) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-pub(super) fn is_allowed_os_compat_symlink(cur: &Path, parent_dir: &Path, lmeta: &std::fs::Metadata) -> anyhow::Result<bool> {
+pub(super) fn is_allowed_os_compat_symlink(
+    cur: &Path,
+    parent_dir: &Path,
+    lmeta: &std::fs::Metadata,
+) -> anyhow::Result<bool> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !matches!(cur.to_str(), Some("/tmp" | "/var" | "/var/run" | "/var/lock")) {
+    if !matches!(
+        cur.to_str(),
+        Some("/tmp" | "/var" | "/var/run" | "/var/lock")
+    ) {
         return Ok(false);
     }
     let pmeta = std::fs::symlink_metadata(parent_dir)?;
@@ -559,7 +578,10 @@ fn check_folder_path_policy(
         match comp {
             Component::RootDir => {}
             Component::Normal(_) => has_normal = true,
-            _ => bail!("folder target {} contains forbidden path component", path.display()),
+            _ => bail!(
+                "folder target {} contains forbidden path component",
+                path.display()
+            ),
         }
     }
     if !has_normal {
@@ -660,7 +682,10 @@ pub(crate) fn validate_folder_target_with_home(
         match comp {
             Component::RootDir => {}
             Component::Normal(seg) => normal_segments.push(seg),
-            _ => bail!("folder target {} contains forbidden path component", path.display()),
+            _ => bail!(
+                "folder target {} contains forbidden path component",
+                path.display()
+            ),
         }
     }
     if normal_segments.is_empty() {
@@ -676,7 +701,10 @@ pub(crate) fn validate_folder_target_with_home(
         if lmeta.file_type().is_symlink() {
             if !is_final && is_allowed_os_compat_symlink(&cur, &parent_dir, &lmeta)? {
                 if !std::fs::metadata(&cur)?.is_dir() {
-                    bail!("folder target ancestor {} is not a directory", cur.display());
+                    bail!(
+                        "folder target ancestor {} is not a directory",
+                        cur.display()
+                    );
                 }
                 continue;
             }
@@ -687,7 +715,10 @@ pub(crate) fn validate_folder_target_with_home(
             );
         }
         if !lmeta.is_dir() {
-            bail!("folder target component {} is not a real directory", cur.display());
+            bail!(
+                "folder target component {} is not a real directory",
+                cur.display()
+            );
         }
     }
 

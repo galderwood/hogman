@@ -413,7 +413,7 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
       const head = el("div", "card-head");
       head.appendChild(el("h2", "", `${pen.pen_name || pen.pen_slug} (${pen.pen_slug}.${pen.pen_apex})`));
       const controls = el("div", "row");
-      const portText = pen.proxy_port ? `Proxy: 127.0.0.1:${pen.proxy_port}` : "Proxy: stopped";
+      const portText = pen.proxy_port ? `Proxy: running (127.0.0.1:${pen.proxy_port})` : "Proxy: stopped";
       controls.appendChild(el("span", pen.proxy_port ? "badge badge-up" : "badge", portText));
       const syncBtn = el("button", "secondary", "Sync Now");
       syncBtn.type = "button";
@@ -501,3 +501,66 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
   loadDashboard().catch(() => showLogin(""));
 })();
 "##;
+
+/// Same-origin external bootstrap script for `POST /pair` (preserves strict `script-src 'self'`
+/// CSP with zero inline script, zero cookies, and zero tokens in URL).
+pub(super) const ADMIN_PAIR_BOOTSTRAP_JS: &str = r##"(() => {
+  const TOKEN_KEY = "hogman_admin_bearer_token";
+  const meta = document.querySelector('meta[name="hogman-session-token"]');
+  const token = meta ? (meta.getAttribute("content") || "") : "";
+  if (meta) meta.remove();
+  if (/^[0-9a-f]{64}$/.test(token)) {
+    window.sessionStorage.setItem(TOKEN_KEY, token);
+  }
+  window.location.replace("/");
+})();
+"##;
+
+/// Escapes special HTML characters for safe embedding inside HTML text or attribute values.
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Renders the strict-CSP bootstrap HTML returned by a valid `POST /pair` submission.
+///
+/// Uses an external same-origin `/pair-bootstrap.js` script so `script-src 'self'` never loosens.
+pub(super) fn render_pair_bootstrap_html(token_hex: &str) -> zeroize::Zeroizing<String> {
+    debug_assert!(
+        token_hex.len() == 64 && token_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "session token must be 64 hex chars"
+    );
+    zeroize::Zeroizing::new(format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"hogman-session-token\" content=\"{token_hex}\">\n  <title>Hogman Local Admin</title>\n</head>\n<body>\n  <p>Authenticated. Redirecting to Hogman Local Admin...</p>\n  <script src=\"/pair-bootstrap.js\" defer></script>\n</body>\n</html>\n"
+    ))
+}
+
+/// Renders a minimal strict-CSP HTML error page when `POST /pair` fails validation.
+pub(super) fn render_pair_error_html(message: &str) -> String {
+    let escaped = escape_html(message);
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Hogman Local Admin — Pairing Failed</title>\n  <link rel=\"stylesheet\" href=\"/style.css\">\n</head>\n<body>\n  <main class=\"shell\">\n    <section class=\"card\">\n      <h1>Pairing Failed</h1>\n      <p class=\"error\">{escaped}</p>\n      <p><a href=\"/\">Open Local Admin login</a></p>\n    </section>\n  </main>\n</body>\n</html>\n"
+    )
+}
+
+/// Renders the ephemeral `0600` local HTML auto-POST launcher file opened by the OS browser.
+pub(super) fn render_auto_launch_html(
+    pair_action_url: &str,
+    pairing_code: &str,
+) -> zeroize::Zeroizing<String> {
+    let escaped_url = escape_html(pair_action_url);
+    let escaped_code = escape_html(pairing_code);
+    zeroize::Zeroizing::new(format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <title>Opening Hogman Local Admin...</title>\n</head>\n<body>\n  <p>Opening Hogman Local Admin...</p>\n  <form method=\"POST\" action=\"{escaped_url}\">\n    <input type=\"hidden\" name=\"code\" value=\"{escaped_code}\">\n    <noscript><button type=\"submit\">Continue to Hogman Local Admin</button></noscript>\n  </form>\n  <script>document.forms[0].submit();</script>\n</body>\n</html>\n"
+    ))
+}

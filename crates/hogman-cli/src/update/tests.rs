@@ -18,9 +18,9 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use super::download::{
-    apply_update, check_for_update, cleanup_stale_windows_backups, platform_asset_name,
-    refresh_windows_native_host_copy_if_present, validate_redirect_target,
-    validate_releases_base_url, verify_open_staged_file_sha256,
+    HOSTD_BINARY_NAME, apply_update, check_for_update, cleanup_stale_windows_backups,
+    platform_asset_name, platform_hostd_asset_name, refresh_windows_native_host_copy_if_present,
+    validate_redirect_target, validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
@@ -139,7 +139,8 @@ fn insert_signed_promotion(
 }
 
 fn build_manifest(version: &str, serial: u64, files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out = format!("# hogman-release-version: {version}\n# hogman-release-serial: {serial}\n");
+    let mut out =
+        format!("# hogman-release-version: {version}\n# hogman-release-serial: {serial}\n");
     for (name, content) in files {
         let sha = digest(&SHA256, content);
         out.push_str(&format!("{}  {name}\n", hex::encode(sha.as_ref())));
@@ -162,7 +163,10 @@ fn valid_dual_signed_v2_manifest_passes_and_verifies_binary_sha256() {
         .expect("valid dual-signed V2 manifest must verify");
     assert_eq!(verified.version, "2.0.1");
     assert_eq!(verified.serial, 1_780_000_001);
-    let expected_sha = verified.checksums.get(asset).expect("asset checksum present");
+    let expected_sha = verified
+        .checksums
+        .get(asset)
+        .expect("asset checksum present");
     verify_sha256_bytes(bin_bytes, expected_sha).expect("binary SHA-256 matches");
     assert!(
         verify_sha256_bytes(b"tampered binary", expected_sha).is_err(),
@@ -276,10 +280,9 @@ fn manifest_header_version_mismatch_traversal_duplicates_and_oversize_rejected()
 
     // Path traversal filename
     let sha = hex::encode(digest(&SHA256, b"bin").as_ref());
-    let bad_traversal = format!(
-        "# hogman-release-version: 2.0.1\n# hogman-release-serial: 10\n{sha}  ../evil\n"
-    )
-    .into_bytes();
+    let bad_traversal =
+        format!("# hogman-release-version: 2.0.1\n# hogman-release-serial: 10\n{sha}  ../evil\n")
+            .into_bytes();
     assert!(
         signer
             .keyring
@@ -366,8 +369,14 @@ fn update_serial_watermark_is_monotonic_private_and_rejects_symlinks() {
 
     write_update_serial(&dir, 100).unwrap();
     assert_eq!(read_update_serial(&dir).unwrap(), 100);
-    assert!(write_update_serial(&dir, 100).is_err(), "equal serial must fail");
-    assert!(write_update_serial(&dir, 99).is_err(), "lower serial must fail");
+    assert!(
+        write_update_serial(&dir, 100).is_err(),
+        "equal serial must fail"
+    );
+    assert!(
+        write_update_serial(&dir, 99).is_err(),
+        "lower serial must fail"
+    );
 
     write_update_serial(&dir, 101).unwrap();
     assert_eq!(read_update_serial(&dir).unwrap(), 101);
@@ -381,14 +390,23 @@ fn update_serial_watermark_is_monotonic_private_and_rejects_symlinks() {
             0o600
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_update_serial(&dir).is_err(), "0644 serial file must fail closed");
+        assert!(
+            read_update_serial(&dir).is_err(),
+            "0644 serial file must fail closed"
+        );
 
         std::fs::remove_file(&path).unwrap();
         let decoy = dir.join("decoy");
         std::fs::write(&decoy, "1\n").unwrap();
         symlink(&decoy, &path).unwrap();
-        assert!(read_update_serial(&dir).is_err(), "symlink serial file must fail closed");
-        assert!(write_update_serial(&dir, 200).is_err(), "symlink serial overwrite must fail closed");
+        assert!(
+            read_update_serial(&dir).is_err(),
+            "symlink serial file must fail closed"
+        );
+        assert!(
+            write_update_serial(&dir, 200).is_err(),
+            "symlink serial overwrite must fail closed"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -496,7 +514,11 @@ fn r2_c1_dedicated_promotion_keyring_is_disjoint_from_release_keyring() {
     // Zero raw ML-DSA-87 public key overlap between pinned promotion and release keyrings.
     let rel_pq_raw: Vec<Vec<u8>> = PINNED_MLDSA87_PUB_B64
         .iter()
-        .map(|b64| BASE64.decode(b64.as_bytes()).expect("decode release ML-DSA-87"))
+        .map(|b64| {
+            BASE64
+                .decode(b64.as_bytes())
+                .expect("decode release ML-DSA-87")
+        })
         .collect();
     for promo_b64 in PINNED_PROMOTION_MLDSA87_PUB_B64 {
         let raw = BASE64
@@ -532,11 +554,26 @@ fn extract_all_pem_bodies(text: &str, begin_marker: &str, end_marker: &str) -> V
 
 #[test]
 fn releases_base_url_rejects_non_loopback_http_and_userinfo() {
-    assert!(validate_releases_base_url(&Url::parse("https://github.com/galderwood/hogman/releases").unwrap()).is_ok());
-    assert!(validate_releases_base_url(&Url::parse("http://127.0.0.1:8080/releases").unwrap()).is_ok());
-    assert!(validate_releases_base_url(&Url::parse("http://evil.example/releases").unwrap()).is_err());
-    assert!(validate_releases_base_url(&Url::parse("https://user:pass@github.com/releases").unwrap()).is_err());
-    assert!(validate_releases_base_url(&Url::parse("https://github.com/releases?foo=bar").unwrap()).is_err());
+    assert!(
+        validate_releases_base_url(
+            &Url::parse("https://github.com/galderwood/hogman/releases").unwrap()
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_releases_base_url(&Url::parse("http://127.0.0.1:8080/releases").unwrap()).is_ok()
+    );
+    assert!(
+        validate_releases_base_url(&Url::parse("http://evil.example/releases").unwrap()).is_err()
+    );
+    assert!(
+        validate_releases_base_url(&Url::parse("https://user:pass@github.com/releases").unwrap())
+            .is_err()
+    );
+    assert!(
+        validate_releases_base_url(&Url::parse("https://github.com/releases?foo=bar").unwrap())
+            .is_err()
+    );
 }
 
 #[derive(Clone)]
@@ -682,7 +719,10 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     assert!(!chk.up_to_date);
     assert!(!chk.updated);
     assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
-    assert_eq!(std::fs::read(&target_bin).unwrap(), b"#!/bin/sh\necho old\n");
+    assert_eq!(
+        std::fs::read(&target_bin).unwrap(),
+        b"#!/bin/sh\necho old\n"
+    );
 
     // 2. Full `apply_update` verifies dual sig + binary SHA-256, replaces binary atomically, bumps serial!
     let applied = apply_update(
@@ -982,7 +1022,10 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     let manifest_v240 = build_manifest("2.4.0", 800, &[(asset, &bin_v240)]);
 
     let mut race_files = BTreeMap::new();
-    race_files.insert("download/v2.3.0/hogman-SHA256SUMS".to_owned(), manifest_v230.clone());
+    race_files.insert(
+        "download/v2.3.0/hogman-SHA256SUMS".to_owned(),
+        manifest_v230.clone(),
+    );
     race_files.insert(
         "download/v2.3.0/hogman-SHA256SUMS.sig".to_owned(),
         signer.sign_ed25519_v2(&manifest_v230),
@@ -994,7 +1037,10 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     insert_signed_promotion(&mut race_files, &signer, "v2.3.0", 700, &manifest_v230);
     race_files.insert(format!("download/v2.3.0/{asset}"), bin_v230);
 
-    race_files.insert("download/v2.4.0/hogman-SHA256SUMS".to_owned(), manifest_v240.clone());
+    race_files.insert(
+        "download/v2.4.0/hogman-SHA256SUMS".to_owned(),
+        manifest_v240.clone(),
+    );
     race_files.insert(
         "download/v2.4.0/hogman-SHA256SUMS.sig".to_owned(),
         signer.sign_ed25519_v2(&manifest_v240),
@@ -1271,7 +1317,10 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
 
     let mut files = BTreeMap::new();
     files.insert("latest/download/latest".to_owned(), b"2.0.5\n".to_vec());
-    files.insert("download/v2.0.5/hogman-SHA256SUMS".to_owned(), manifest.clone());
+    files.insert(
+        "download/v2.0.5/hogman-SHA256SUMS".to_owned(),
+        manifest.clone(),
+    );
     files.insert(
         "download/v2.0.5/hogman-SHA256SUMS.sig".to_owned(),
         signer.sign_ed25519_v2(&manifest),
@@ -1297,7 +1346,10 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     )
     .await
     .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail check_for_update");
-    assert!(chk_err.to_string().contains("hogman-PROMOTION"), "{chk_err}");
+    assert!(
+        chk_err.to_string().contains("hogman-PROMOTION"),
+        "{chk_err}"
+    );
 
     let app_err = apply_update(
         &state_dir,
@@ -1310,8 +1362,14 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     )
     .await
     .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail apply_update");
-    assert!(app_err.to_string().contains("hogman-PROMOTION"), "{app_err}");
-    assert_eq!(std::fs::read(&target_bin).unwrap(), b"#!/bin/sh\necho old\n");
+    assert!(
+        app_err.to_string().contains("hogman-PROMOTION"),
+        "{app_err}"
+    );
+    assert_eq!(
+        std::fs::read(&target_bin).unwrap(),
+        b"#!/bin/sh\necho old\n"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1334,7 +1392,8 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
             "github.com",
             false,
             0,
-            &Url::parse("http://github.com/galderwood/hogman/releases/download/v2.0.1/bin").unwrap()
+            &Url::parse("http://github.com/galderwood/hogman/releases/download/v2.0.1/bin")
+                .unwrap()
         )
         .is_err(),
         "https -> http downgrade redirect MUST be rejected even for github.com"
@@ -1443,8 +1502,8 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
         &signer.keyring,
         &signer.promotion_keyring,
     )
-            .await
-            .expect_err(">5 redirect hops must fail closed");
+    .await
+    .expect_err(">5 redirect hops must fail closed");
     assert!(
         hop_err.to_string().contains("hogman-SHA256SUMS"),
         "{hop_err}"
@@ -1458,7 +1517,10 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
     std::fs::write(&stale_old, b"stale").unwrap();
     std::fs::write(&unrelated, b"keep").unwrap();
     cleanup_stale_windows_backups(&win_parent);
-    assert!(!stale_old.exists(), "stale .hogman-old-*.exe must be removed");
+    assert!(
+        !stale_old.exists(),
+        "stale .hogman-old-*.exe must be removed"
+    );
     assert!(unrelated.exists(), "unrelated executable must stay intact");
 
     let win_state = dir.join("win-state");
@@ -1525,4 +1587,273 @@ fn open_staged_fd_rehash_rewinds_and_rejects_unix_inode_swap() {
 
     drop(file);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() {
+    let signer = EphemeralSigner::generate();
+    let cli_asset = platform_asset_name().unwrap();
+    let hostd_asset = platform_hostd_asset_name().unwrap();
+
+    let old_cli = b"#!/bin/sh\necho hogman-0.2.0\n".to_vec();
+    let old_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.0\n".to_vec();
+    let new_cli_v21 = b"#!/bin/sh\necho hogman-0.2.1\n".to_vec();
+    let new_hostd_v21 = b"#!/bin/sh\necho hogman-hostd-0.2.1\n".to_vec();
+
+    // Release v0.2.1 (serial 510): includes both hogman and hogman-hostd.
+    let manifest_v21 = build_manifest(
+        "0.2.1",
+        510,
+        &[(cli_asset, &new_cli_v21), (hostd_asset, &new_hostd_v21)],
+    );
+    // Release v0.2.2 (serial 520): valid hogman, tampered hogman-hostd bytes!
+    let new_cli_v22 = b"#!/bin/sh\necho hogman-0.2.2\n".to_vec();
+    let expected_hostd_v22 = b"#!/bin/sh\necho hogman-hostd-0.2.2\n".to_vec();
+    let manifest_v22 = build_manifest(
+        "0.2.2",
+        520,
+        &[
+            (cli_asset, &new_cli_v22),
+            (hostd_asset, &expected_hostd_v22),
+        ],
+    );
+    // Release v0.2.3 (serial 530): manifest omits hogman-hostd entry entirely.
+    let new_cli_v23 = b"#!/bin/sh\necho hogman-0.2.3\n".to_vec();
+    let manifest_v23 = build_manifest("0.2.3", 530, &[(cli_asset, &new_cli_v23)]);
+
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"0.2.1\n".to_vec());
+
+    for (tag, serial, manifest) in [
+        ("v0.2.1", 510u64, &manifest_v21),
+        ("v0.2.2", 520u64, &manifest_v22),
+        ("v0.2.3", 530u64, &manifest_v23),
+    ] {
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS"),
+            manifest.clone(),
+        );
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS.sig"),
+            signer.sign_ed25519_v2(manifest),
+        );
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS.mldsa87.sig"),
+            signer.sign_mldsa87_env(manifest, RELEASE_SIG_CONTEXT),
+        );
+        insert_signed_promotion(&mut files, &signer, tag, serial, manifest);
+    }
+    files.insert(format!("download/v0.2.1/{cli_asset}"), new_cli_v21.clone());
+    files.insert(
+        format!("download/v0.2.1/{hostd_asset}"),
+        new_hostd_v21.clone(),
+    );
+    files.insert(format!("download/v0.2.2/{cli_asset}"), new_cli_v22);
+    files.insert(
+        format!("download/v0.2.2/{hostd_asset}"),
+        b"TAMPERED HOSTD BYTES".to_vec(),
+    );
+    files.insert(format!("download/v0.2.3/{cli_asset}"), new_cli_v23);
+
+    let base_url = spawn_mock_release_server(MockReleaseServerState {
+        files,
+        redirects: BTreeMap::new(),
+    })
+    .await;
+
+    // 1. hogman-only install (no sibling hogman-hostd): only hogman is updated.
+    let dir_only = temp_dir("cli-only");
+    let state_only = dir_only.join("state");
+    let bin_only = dir_only.join("bin");
+    std::fs::create_dir_all(&bin_only).unwrap();
+    let cli_only_path = bin_only.join("hogman");
+    std::fs::write(&cli_only_path, &old_cli).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_only_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let chk = check_for_update(
+        &state_only,
+        Some(&base_url),
+        None,
+        "0.2.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("check_for_update must succeed");
+    assert_eq!(chk.hostd_asset_name.as_deref(), Some(hostd_asset));
+    assert_eq!(
+        chk.hostd_sha256.as_deref(),
+        Some(hex::encode(digest(&SHA256, &new_hostd_v21).as_ref()).as_str())
+    );
+    assert!(!chk.hostd_updated);
+
+    let res_only = apply_update(
+        &state_only,
+        &cli_only_path,
+        Some(&base_url),
+        None,
+        "0.2.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("hogman-only apply_update must succeed");
+    assert!(res_only.updated);
+    assert!(!res_only.hostd_updated);
+    assert!(res_only.hostd_target_path.is_none());
+    assert!(res_only.hostd_asset_name.is_none());
+    assert_eq!(std::fs::read(&cli_only_path).unwrap(), new_cli_v21);
+    assert!(
+        !bin_only.join(HOSTD_BINARY_NAME).exists(),
+        "hogman-only update must not create hogman-hostd when absent"
+    );
+    assert_eq!(read_update_serial(&state_only).unwrap(), 510);
+
+    // 2. hogman + sibling hogman-hostd: BOTH binaries verified against same SHA256SUMS and updated!
+    let dir_both = temp_dir("cli-and-hostd");
+    let state_both = dir_both.join("state");
+    let bin_both = dir_both.join("bin");
+    std::fs::create_dir_all(&bin_both).unwrap();
+    let cli_both_path = bin_both.join("hogman");
+    let hostd_both_path = bin_both.join(HOSTD_BINARY_NAME);
+    std::fs::write(&cli_both_path, &old_cli).unwrap();
+    std::fs::write(&hostd_both_path, &old_hostd).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&hostd_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let res_both = apply_update(
+        &state_both,
+        &cli_both_path,
+        Some(&base_url),
+        None,
+        "0.2.0",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect("hogman + sibling hogman-hostd apply_update must succeed");
+    assert!(res_both.updated);
+    assert!(res_both.hostd_updated);
+    assert_eq!(res_both.hostd_asset_name.as_deref(), Some(hostd_asset));
+    assert_eq!(
+        res_both.hostd_sha256.as_deref(),
+        Some(hex::encode(digest(&SHA256, &new_hostd_v21).as_ref()).as_str())
+    );
+    assert_eq!(
+        res_both.hostd_target_path.as_deref(),
+        Some(std::fs::canonicalize(&hostd_both_path).unwrap().as_path())
+    );
+    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
+    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
+    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
+
+    // JSON output includes sibling hogman-hostd update details.
+    let outcome_json = serde_json::to_value(&res_both).unwrap();
+    assert_eq!(outcome_json["hostd_updated"], serde_json::json!(true));
+    assert_eq!(
+        outcome_json["hostd_asset_name"],
+        serde_json::json!(hostd_asset)
+    );
+
+    // 3. Tampered sibling hogman-hostd (v0.2.2) MUST fail closed without replacing hogman or advancing serial!
+    let sha_err = apply_update(
+        &state_both,
+        &cli_both_path,
+        Some(&base_url),
+        Some("v0.2.2"),
+        "0.2.1",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("tampered sibling hogman-hostd must fail closed");
+    assert!(
+        sha_err.to_string().contains("SHA-256"),
+        "expected SHA-256 mismatch error, got: {sha_err}"
+    );
+    assert_eq!(
+        std::fs::read(&cli_both_path).unwrap(),
+        new_cli_v21,
+        "hogman must stay untouched when sibling hogman-hostd fails verification"
+    );
+    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
+    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
+    // Ensure zero leftover temp files in bin_both!
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_both)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "failed sibling update must not leave .tmp files behind: {leftover_tmps:?}"
+    );
+
+    // 4. Release manifest omitting hogman-hostd (v0.2.3) MUST fail closed when sibling hogman-hostd exists!
+    let missing_err = apply_update(
+        &state_both,
+        &cli_both_path,
+        Some(&base_url),
+        Some("v0.2.3"),
+        "0.2.1",
+        &signer.keyring,
+        &signer.promotion_keyring,
+    )
+    .await
+    .expect_err("missing sibling hogman-hostd manifest entry must fail closed");
+    assert!(
+        missing_err.to_string().contains(hostd_asset),
+        "expected missing sibling asset error, got: {missing_err}"
+    );
+    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
+    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
+    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
+
+    // 5. Symlink sibling hogman-hostd MUST fail closed before modifying anything!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_sym = temp_dir("sibling-symlink");
+        let state_sym = dir_sym.join("state");
+        let bin_sym = dir_sym.join("bin");
+        std::fs::create_dir_all(&bin_sym).unwrap();
+        let cli_sym = bin_sym.join("hogman");
+        let decoy = dir_sym.join("decoy-hostd");
+        std::fs::write(&cli_sym, &old_cli).unwrap();
+        std::fs::write(&decoy, b"keep-decoy").unwrap();
+        std::fs::set_permissions(&cli_sym, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&decoy, bin_sym.join(HOSTD_BINARY_NAME)).unwrap();
+
+        let sym_err = apply_update(
+            &state_sym,
+            &cli_sym,
+            Some(&base_url),
+            None,
+            "0.2.0",
+            &signer.keyring,
+            &signer.promotion_keyring,
+        )
+        .await
+        .expect_err("symlink sibling hogman-hostd must fail closed");
+        assert!(
+            sym_err.to_string().contains("symlink"),
+            "expected symlink refusal error, got: {sym_err}"
+        );
+        assert_eq!(std::fs::read(&cli_sym).unwrap(), old_cli);
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-decoy");
+        let _ = std::fs::remove_dir_all(&dir_sym);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_only);
+    let _ = std::fs::remove_dir_all(&dir_both);
 }

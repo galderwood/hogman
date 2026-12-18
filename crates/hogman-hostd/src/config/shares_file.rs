@@ -35,6 +35,10 @@ pub const MAX_LOCAL_SHARES_FILE_BYTES: u64 = 256 * 1024;
 /// Maximum allowed size of a local `hostd.pid` file (`64 bytes`).
 pub const MAX_HOSTD_PID_FILE_BYTES: u64 = 64;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Local share kind in [`LocalShareSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,9 +113,13 @@ pub struct LocalShareSpec {
     /// Absolute non-symlink directory root served via `cap-std` (Folder shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_dir: Option<PathBuf>,
-    /// Whether to render a sandboxed directory listing for directories without an index (Folder shares only).
-    #[serde(default)]
+    /// Whether to render a directory listing for directories without an `index.html` (Folder shares only).
+    #[serde(default = "default_true")]
     pub allow_directory_listing: bool,
+    /// Strict download-only drop mode (Folder shares only): disables `index.html` auto-serving
+    /// and enforces `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
+    #[serde(default)]
+    pub download_only: bool,
 
     /// Game transport protocol (`"tcp"`, `"udp"`, or `"tcp_udp"`; Game shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +153,7 @@ impl LocalShareSpec {
             upstream_server_name: None,
             root_dir: None,
             allow_directory_listing: false,
+            download_only: false,
             game_proto: None,
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
@@ -172,6 +181,7 @@ impl LocalShareSpec {
             upstream_server_name: None,
             root_dir: Some(root_dir.into()),
             allow_directory_listing,
+            download_only: false,
             game_proto: None,
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
@@ -199,11 +209,18 @@ impl LocalShareSpec {
             upstream_server_name: None,
             root_dir: None,
             allow_directory_listing: false,
+            download_only: false,
             game_proto: Some(game_proto.into()),
             backend_addr: Some(backend_addr.into()),
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
         }
+    }
+
+    /// Enables or disables strict download-only drop mode on a folder share spec.
+    pub fn with_download_only(mut self, download_only: bool) -> Self {
+        self.download_only = download_only;
+        self
     }
 
     /// Sets an explicit canonical V2 FQDN on this share spec.
@@ -274,9 +291,8 @@ impl LocalShareSpec {
             }
         };
 
-        let parsed = ShareFqdn::parse(&fqdn_str, pen_apex).map_err(|err| {
-            HostdError::Config(format!("invalid share FQDN {fqdn_str:?}: {err}"))
-        })?;
+        let parsed = ShareFqdn::parse(&fqdn_str, pen_apex)
+            .map_err(|err| HostdError::Config(format!("invalid share FQDN {fqdn_str:?}: {err}")))?;
 
         if parsed.share() != self.slug {
             return Err(HostdError::Config(format!(
@@ -368,6 +384,7 @@ impl LocalShareSpec {
                 UpstreamTarget::StaticFolder {
                     root_dir: validated_dir,
                     allow_directory_listing: self.allow_directory_listing,
+                    download_only: self.download_only,
                 }
             }
             LocalShareKind::Game => {
@@ -665,9 +682,8 @@ pub fn write_pid_file(path: &Path) -> Result<PidFileGuard> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         lock_opts.mode(0o600);
-        lock_opts.custom_flags(
-            crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock(),
-        );
+        lock_opts
+            .custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
     }
     let lock_file = lock_opts.open(&lock_path).map_err(|err| {
         HostdError::Config(format!(
@@ -756,12 +772,9 @@ pub fn read_pid_file(path: &Path) -> Result<u32> {
             path.display()
         )));
     }
-    let pid: u32 = trimmed.parse().map_err(|err| {
-        HostdError::Config(format!(
-            "invalid PID in {}: {err}",
-            path.display()
-        ))
-    })?;
+    let pid: u32 = trimmed
+        .parse()
+        .map_err(|err| HostdError::Config(format!("invalid PID in {}: {err}", path.display())))?;
     if pid == 0 {
         return Err(HostdError::Config(format!(
             "PID file {} must contain a positive PID, got 0",
@@ -777,9 +790,8 @@ pub fn read_pid_file(path: &Path) -> Result<u32> {
 /// (`(mode & 0o7177) == 0`, rejecting any group/world/exec/special bits), and bounded size
 /// `<= max_bytes`.
 pub fn read_strict_owner_file(path: &Path, max_bytes: u64) -> Result<String> {
-    read_strict_owner_file_optional(path, max_bytes)?.ok_or_else(|| {
-        HostdError::Config(format!("file {} does not exist", path.display()))
-    })
+    read_strict_owner_file_optional(path, max_bytes)?
+        .ok_or_else(|| HostdError::Config(format!("file {} does not exist", path.display())))
 }
 
 /// Like [`read_strict_owner_file`], returning `Ok(None)` ONLY when `path` genuinely does
@@ -863,14 +875,12 @@ pub fn read_strict_owner_file_optional(path: &Path, max_bytes: u64) -> Result<Op
         )));
     }
 
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|err| {
-            HostdError::Config(format!(
-                "local owner-only file {} is not valid UTF-8: {err}",
-                path.display()
-            ))
-        })
+    String::from_utf8(bytes).map(Some).map_err(|err| {
+        HostdError::Config(format!(
+            "local owner-only file {} is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
 }
 
 /// Atomically writes `bytes` to `path` with `0600` permissions, `O_NOFOLLOW`, zero symlink
@@ -933,15 +943,12 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         }
     }
 
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            HostdError::Config(format!(
-                "destination path {} has invalid filename",
-                path.display()
-            ))
-        })?;
+    let base_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        HostdError::Config(format!(
+            "destination path {} has invalid filename",
+            path.display()
+        ))
+    })?;
     let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
 

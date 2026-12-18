@@ -97,7 +97,11 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
     };
-    assert!(prod_multilabel.validate(crate::DEFAULT_PEN_APEX, &policy).is_err());
+    assert!(
+        prod_multilabel
+            .validate(crate::DEFAULT_PEN_APEX, &policy)
+            .is_err()
+    );
 }
 
 #[test]
@@ -115,7 +119,10 @@ fn unix_socket_peer_cred_policy_defaults_to_sealed_uid_and_rejects_none_none() {
             peer_cred_policy, ..
         } => {
             assert_eq!(*peer_cred_policy, UnixPeerCredPolicy::sealed_default());
-            assert_eq!(peer_cred_policy.expected_uid, Some(crate::sidecar::SIDECAR_UID));
+            assert_eq!(
+                peer_cred_policy.expected_uid,
+                Some(crate::sidecar::SIDECAR_UID)
+            );
             assert_eq!(peer_cred_policy.allowed_gid, None);
         }
         other => panic!("expected UnixSocket, got {other:?}"),
@@ -157,8 +164,8 @@ fn enforces_d92_game_port_restrictions_and_loopback_default() {
 
     // V1 D-92 sensitive service denylist ports must be rejected.
     for port in [
-        22u16, 445, 1433, 1521, 2049, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200,
-        11211, 27017,
+        22u16, 445, 1433, 1521, 2049, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211,
+        27017,
     ] {
         let target = UpstreamTarget::Game {
             protocol: GameProtocol::TcpUdp,
@@ -313,8 +320,7 @@ fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_
         let mut bad_reg = base_test_config(&key_hex);
         bad_reg.allow_insecure_http = true;
         bad_reg.registry_watch.as_mut().unwrap().allow_insecure_http = true;
-        bad_reg.registry_watch.as_mut().unwrap().registry_url =
-            Url::parse(non_loopback).unwrap();
+        bad_reg.registry_watch.as_mut().unwrap().registry_url = Url::parse(non_loopback).unwrap();
         assert!(
             bad_reg.validate().is_err(),
             "non-loopback {non_loopback} MUST be rejected even with allow_insecure_http=true"
@@ -367,6 +373,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
         UpstreamTarget::StaticFolder {
             root_dir: PathBuf::from("/var/www"),
             allow_directory_listing: false,
+            download_only: false,
         },
         UpstreamTarget::Game {
             protocol: GameProtocol::TcpUdp,
@@ -439,7 +446,11 @@ fn enforces_0600_0400_and_no_symlink_on_config_and_key_file() {
 
     // Oversized key file (> MAX_HOSTD_KEY_FILE_BYTES) must fail closed without truncation!
     let oversized_key = dir.join("oversized_key");
-    std::fs::write(&oversized_key, "a".repeat((MAX_HOSTD_KEY_FILE_BYTES as usize) + 1)).unwrap();
+    std::fs::write(
+        &oversized_key,
+        "a".repeat((MAX_HOSTD_KEY_FILE_BYTES as usize) + 1),
+    )
+    .unwrap();
     std::fs::set_permissions(&oversized_key, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(read_private_secret_file(&oversized_key, MAX_HOSTD_KEY_FILE_BYTES).is_err());
 
@@ -566,10 +577,8 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
     }
 
     // 7. custom_root_pem_path validation (valid PEM, empty, corrupt, >1 MiB, directory, symlink).
-    let dir = std::env::temp_dir().join(format!(
-        "hogman-hostd-acme-pem-test-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("hogman-hostd-acme-pem-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
@@ -791,14 +800,44 @@ fn target_validation_game_matrix_d92_protocols_and_self_ports() {
     let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
 
     let allowed = [
-        ("tcp", "127.0.0.1:25565", GameProtocol::Tcp, "127.0.0.1:25565"),
+        (
+            "tcp",
+            "127.0.0.1:25565",
+            GameProtocol::Tcp,
+            "127.0.0.1:25565",
+        ),
         ("udp", "[::1]:2456", GameProtocol::Udp, "[::1]:2456"),
-        ("tcp_udp", "localhost:25565", GameProtocol::TcpUdp, "127.0.0.1:25565"),
+        (
+            "tcp_udp",
+            "localhost:25565",
+            GameProtocol::TcpUdp,
+            "127.0.0.1:25565",
+        ),
         ("tcp", "10.0.0.5:25565", GameProtocol::Tcp, "10.0.0.5:25565"),
-        ("udp", "172.16.0.5:7777", GameProtocol::Udp, "172.16.0.5:7777"),
-        ("tcp_udp", "192.168.1.20:27015", GameProtocol::TcpUdp, "192.168.1.20:27015"),
-        ("tcp", "[fd00::1]:25565", GameProtocol::Tcp, "[fd00::1]:25565"),
-        ("tcp", "[::ffff:127.0.0.1]:25565", GameProtocol::Tcp, "127.0.0.1:25565"),
+        (
+            "udp",
+            "172.16.0.5:7777",
+            GameProtocol::Udp,
+            "172.16.0.5:7777",
+        ),
+        (
+            "tcp_udp",
+            "192.168.1.20:27015",
+            GameProtocol::TcpUdp,
+            "192.168.1.20:27015",
+        ),
+        (
+            "tcp",
+            "[fd00::1]:25565",
+            GameProtocol::Tcp,
+            "[fd00::1]:25565",
+        ),
+        (
+            "tcp",
+            "[::ffff:127.0.0.1]:25565",
+            GameProtocol::Tcp,
+            "127.0.0.1:25565",
+        ),
     ];
     for (proto, addr, expected_proto, expected_addr) in allowed {
         let (got_proto, got_addr) = validate_game_target(proto, addr, &policy)
@@ -1039,15 +1078,15 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
 
     // 5. Directories equal to, inside, or containing any HostdConfig state/key/ACME/config/PID dir MUST fail closed.
     for forbidden_target in [
-        &hostd_state,       // ancestor containing keys/acme/logs/shares/pid/certs
-        &base,              // ancestor containing hostd_state
-        &hostd_keys,        // host_secret_key_file parent
-        &hostd_acme,        // acme_storage_dir itself
-        &hostd_acme_child,  // inside acme_storage_dir
-        &hostd_logs,        // authority_log_path parent
-        &hostd_shares_dir,  // shares_file parent
-        &hostd_cert_dir,    // cert_status_file parent
-        &hostd_pid_dir,     // pid_file parent
+        &hostd_state,      // ancestor containing keys/acme/logs/shares/pid/certs
+        &base,             // ancestor containing hostd_state
+        &hostd_keys,       // host_secret_key_file parent
+        &hostd_acme,       // acme_storage_dir itself
+        &hostd_acme_child, // inside acme_storage_dir
+        &hostd_logs,       // authority_log_path parent
+        &hostd_shares_dir, // shares_file parent
+        &hostd_cert_dir,   // cert_status_file parent
+        &hostd_pid_dir,    // pid_file parent
     ] {
         assert!(
             validate_folder_target_with_home(forbidden_target, &policy, Some(&fake_home)).is_err(),
@@ -1065,8 +1104,8 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
     let tmp_state = tmp_alias_base.join("state");
     std::fs::create_dir_all(&tmp_state).unwrap();
     if let Ok(canon_state) = std::fs::canonicalize(&tmp_state) {
-        let alias_policy = TargetValidationPolicy::default()
-            .with_forbidden_folder_roots([tmp_state.clone()]);
+        let alias_policy =
+            TargetValidationPolicy::default().with_forbidden_folder_roots([tmp_state.clone()]);
         assert!(
             validate_folder_target_with_home(&canon_state, &alias_policy, Some(&fake_home))
                 .is_err(),
@@ -1074,8 +1113,8 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
             canon_state.display(),
             tmp_state.display()
         );
-        let reverse_policy = TargetValidationPolicy::default()
-            .with_forbidden_folder_roots([canon_state]);
+        let reverse_policy =
+            TargetValidationPolicy::default().with_forbidden_folder_roots([canon_state]);
         assert!(
             validate_folder_target_with_home(&tmp_state, &reverse_policy, Some(&fake_home))
                 .is_err(),
@@ -1120,8 +1159,11 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     file.upsert_share(LocalShareSpec::web("app", "http://127.0.0.1:8080"));
     file.upsert_share(LocalShareSpec::folder("docs", &folder_root, true));
     file.upsert_share(
-        LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565")
-            .with_subpen("ops", subpen_id, Some(salt)),
+        LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565").with_subpen(
+            "ops",
+            subpen_id,
+            Some(salt),
+        ),
     );
     file.save_to_file(&shares_path).unwrap();
 
@@ -1339,8 +1381,9 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
         classify_acme_error_for_cert_status(&hogman_acme::AcmeError::RateLimited {
             retry_after_unix: Some(1_750_000_900),
             scope: "pen".to_owned(),
-            message: "ns1 429 https://ns1.example/v1/txt secret_token_12345678901234567890123456789012"
-                .to_owned(),
+            message:
+                "ns1 429 https://ns1.example/v1/txt secret_token_12345678901234567890123456789012"
+                    .to_owned(),
         }),
         ShareCertStatus::RateLimited {
             retry_after_unix: 1_750_000_900,
@@ -1593,4 +1636,75 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
     let mut bad_tier = cfg;
     bad_tier.admission_voucher.as_mut().unwrap().tier = "invalid".to_owned();
     assert!(bad_tier.validate().is_err());
+}
+
+#[test]
+fn static_folder_serde_defaults_enable_listing_and_disable_download_only() {
+    let target: UpstreamTarget =
+        serde_json::from_str(r#"{"kind": "static_folder", "root_dir": "/tmp/site"}"#)
+            .expect("StaticFolder JSON with omitted booleans must deserialize");
+    assert_eq!(
+        target,
+        UpstreamTarget::StaticFolder {
+            root_dir: PathBuf::from("/tmp/site"),
+            allow_directory_listing: true,
+            download_only: false,
+        }
+    );
+
+    let drop_target: UpstreamTarget = serde_json::from_str(
+        r#"{"kind": "static_folder", "root_dir": "/tmp/drop", "allow_directory_listing": false, "download_only": true}"#,
+    )
+    .expect("StaticFolder JSON with explicit download_only must deserialize");
+    assert_eq!(
+        drop_target,
+        UpstreamTarget::StaticFolder {
+            root_dir: PathBuf::from("/tmp/drop"),
+            allow_directory_listing: false,
+            download_only: true,
+        }
+    );
+
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-folder-defaults-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_json = serde_json::to_string(&dir).unwrap();
+
+    let shares_json = format!(
+        r#"{{"version": 1, "pen_slug": "mypen", "shares": [
+            {{"slug": "site", "kind": "folder", "root_dir": {dir_json}}},
+            {{"slug": "drop", "kind": "folder", "root_dir": {dir_json}, "download_only": true}}
+        ]}}"#
+    );
+    let parsed: LocalSharesFile = serde_json::from_str(&shares_json)
+        .expect("LocalSharesFile JSON with omitted folder booleans must deserialize");
+    assert!(parsed.shares[0].allow_directory_listing);
+    assert!(!parsed.shares[0].download_only);
+    assert!(parsed.shares[1].allow_directory_listing);
+    assert!(parsed.shares[1].download_only);
+
+    let configs = parsed
+        .to_share_configs("pens.example", &TargetValidationPolicy::default())
+        .expect("to_share_configs must succeed");
+    assert!(matches!(
+        configs[0].target,
+        UpstreamTarget::StaticFolder {
+            allow_directory_listing: true,
+            download_only: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        configs[1].target,
+        UpstreamTarget::StaticFolder {
+            allow_directory_listing: true,
+            download_only: true,
+            ..
+        }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

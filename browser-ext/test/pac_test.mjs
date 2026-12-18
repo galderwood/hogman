@@ -415,3 +415,51 @@ test("V2_DEFAULT_PEN_APEX locks multi-label p.hogpen.network and rejects any dot
   assert.equal(resolveFirefoxProxy("hogpen.network", routes), undefined);
   assert.equal(resolveFirefoxProxy("otherp.hogpen.network", routes), undefined);
 });
+
+test("sanitizeNativeSnapshot retains validated shares for up pens and clears shares for down/quarantined/malicious entries", () => {
+  const snap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    pens: [
+      {
+        pen: "farm2",
+        apex: "p.hogpen.network",
+        port: 54321,
+        up: true,
+        shares: [
+          { name: "app", display_name: "Main App", url: "https://app--farm2.p.hogpen.network/" },
+          { name: "docs", display_name: "Docs", url: "https://docs--eng--farm2.p.hogpen.network/", subpen: "eng" },
+          { name: "bad", display_name: "JS", url: "javascript:alert(1)" },
+          { name: "wrongpen", display_name: "Other", url: "https://wrongpen--other.p.hogpen.network/" },
+        ],
+      },
+      {
+        pen: "quar",
+        apex: "p.hogpen.network",
+        port: 54322,
+        up: true,
+        quarantined: true,
+        shares: [
+          { name: "app", display_name: "Quar App", url: "https://app--quar.p.hogpen.network/" },
+        ],
+      },
+      {
+        pen: "down",
+        apex: "p.hogpen.network",
+        port: 0,
+        up: false,
+        shares: [
+          { name: "app", display_name: "Down App", url: "https://app--down.p.hogpen.network/" },
+        ],
+      },
+    ],
+  });
+
+  const byPen = Object.fromEntries(snap.pens.map((p) => [p.pen, p]));
+  assert.deepEqual(byPen.farm2.shares, [
+    { name: "app", display_name: "Main App", url: "https://app--farm2.p.hogpen.network/" },
+    { name: "docs", display_name: "Docs", url: "https://docs--eng--farm2.p.hogpen.network/", subpen: "eng" },
+  ]);
+  assert.deepEqual(byPen.quar.shares, []);
+  assert.deepEqual(byPen.down.shares, []);
+});

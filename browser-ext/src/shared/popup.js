@@ -1,6 +1,11 @@
-import { HOST_PERMISSION_ORIGINS, STORAGE_KEYS } from "./constants.js";
+import { HOST_PERMISSION_ORIGINS, POPUP_INLINE_SHARE_LIMIT, STORAGE_KEYS } from "./constants.js";
 import { shouldWarnMultiPenPrePsl } from "./pac.js";
-import { describePenDetail } from "./state.js";
+import {
+  buildPenHomeHref,
+  describePenDetail,
+  getRenderablePenShares,
+  isPenActiveForLinks,
+} from "./state.js";
 
 // createPopupController isolates popup rendering, storage toggles, and IPC
 // against injected DOM + WebExtension APIs so it can be unit-tested in Node
@@ -78,6 +83,7 @@ export function createPopupController(doc, api) {
     const overrideActiveText = getOptionalById("override-active-text");
     const incognitoRow = doc.getElementById("incognito-row");
     const multiPenWarningRow = getOptionalById("multi-pen-warning");
+    const allSharesLink = getOptionalById("all-shares-link");
     const pauseBtn = doc.getElementById("pause");
     const list = doc.getElementById("pen-list");
     const empty = doc.getElementById("empty");
@@ -111,6 +117,11 @@ export function createPopupController(doc, api) {
 
     list.textContent = "";
     const entries = Array.isArray(st.entries) ? st.entries : [];
+    const isPaused = Boolean(st.paused);
+    const hasActivePen = entries.some((e) => isPenActiveForLinks(e, { paused: isPaused }));
+    if (allSharesLink) {
+      allSharesLink.hidden = !hasActivePen;
+    }
     if (multiPenWarningRow) {
       const showMultiPenWarn =
         Boolean(st.multiPenWarning) ||
@@ -123,12 +134,31 @@ export function createPopupController(doc, api) {
       const li = doc.createElement("li");
       li.className = "pen-item";
 
+      const row = doc.createElement("div");
+      row.className = "pen-row";
+
       const main = doc.createElement("div");
       main.className = "pen-main";
 
+      const penActive = isPenActiveForLinks(e, { paused: isPaused });
       const zoneEl = doc.createElement("div");
       zoneEl.className = "pen-zone";
-      zoneEl.textContent = e.zone;
+      if (penActive) {
+        const homeHref = buildPenHomeHref(e.pen);
+        const zoneLink = doc.createElement("a");
+        zoneLink.className = "pen-zone-link";
+        zoneLink.href = homeHref;
+        zoneLink.target = "_blank";
+        zoneLink.rel = "noopener noreferrer";
+        zoneLink.title = `Open ${e.zone} Pen Home`;
+        zoneLink.setAttribute("href", homeHref);
+        zoneLink.setAttribute("target", "_blank");
+        zoneLink.setAttribute("rel", "noopener noreferrer");
+        zoneLink.textContent = e.zone;
+        zoneEl.appendChild(zoneLink);
+      } else {
+        zoneEl.textContent = e.zone;
+      }
 
       const meta = doc.createElement("div");
       meta.className = "pen-meta";
@@ -165,8 +195,67 @@ export function createPopupController(doc, api) {
         }
       };
 
-      li.appendChild(main);
-      li.appendChild(toggle);
+      row.appendChild(main);
+      row.appendChild(toggle);
+      li.appendChild(row);
+
+      const shares = getRenderablePenShares(e, { paused: isPaused });
+      if (shares.length > 0) {
+        const shareList = doc.createElement("ul");
+        shareList.className = "share-list";
+        const visibleShares = shares.slice(0, POPUP_INLINE_SHARE_LIMIT);
+        for (const share of visibleShares) {
+          const shareItem = doc.createElement("li");
+          shareItem.className = "share-item";
+
+          const link = doc.createElement("a");
+          link.className = "share-link";
+          link.href = share.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.title = share.url;
+          link.setAttribute("href", share.url);
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+
+          const nameEl = doc.createElement("span");
+          nameEl.className = "share-name";
+          nameEl.textContent = share.display_name || share.name;
+          link.appendChild(nameEl);
+
+          if (share.subpen) {
+            const subpenEl = doc.createElement("span");
+            subpenEl.className = "share-subpen";
+            subpenEl.textContent = share.subpen;
+            link.appendChild(subpenEl);
+          }
+
+          shareItem.appendChild(link);
+          shareList.appendChild(shareItem);
+        }
+
+        if (shares.length > POPUP_INLINE_SHARE_LIMIT) {
+          const moreItem = doc.createElement("li");
+          moreItem.className = "share-item";
+
+          const moreHref = buildPenHomeHref(e.pen);
+          const moreLink = doc.createElement("a");
+          moreLink.className = "share-more-link";
+          moreLink.href = moreHref;
+          moreLink.target = "_blank";
+          moreLink.rel = "noopener noreferrer";
+          moreLink.setAttribute("href", moreHref);
+          moreLink.setAttribute("target", "_blank");
+          moreLink.setAttribute("rel", "noopener noreferrer");
+          moreLink.textContent = `View all ${shares.length} shares \u2192`;
+
+          moreItem.appendChild(moreLink);
+          shareList.appendChild(moreItem);
+        }
+
+        li.appendChild(shareList);
+      }
+
       list.appendChild(li);
     }
   }

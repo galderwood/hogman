@@ -21,6 +21,12 @@ const WS_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Non-standard `Sec-Fetch-Site` header name.
 pub(super) const HEADER_SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
+/// Non-standard `Sec-Fetch-Dest` header name.
+pub(super) const HEADER_SEC_FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
+
+/// Non-standard `Sec-Fetch-Mode` header name.
+pub(super) const HEADER_SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
+
 /// Pairing code status returned by [`PairingCodeManager::verify_and_consume`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PairingVerifyResult {
@@ -370,6 +376,38 @@ pub(super) fn verify_same_origin_browser_headers(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == expected_origin);
     sec_fetch_ok && origin_ok
+}
+
+/// Validates browser headers specifically for the one-shot `POST /pair` form auto-launch endpoint.
+///
+/// Permits `Origin: null` (emitted by `file://` form POSTs) or exact `expected_origin`, while
+/// rejecting any third-party `Origin`, missing `Origin`, or non-document/non-navigate Fetch Metadata.
+pub(super) fn verify_pair_form_headers(req: &Request<Incoming>, expected_origin: &str) -> bool {
+    let origin_ok = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "null" || v == expected_origin);
+    if !origin_ok {
+        return false;
+    }
+    if let Some(dest) = req
+        .headers()
+        .get(&HEADER_SEC_FETCH_DEST)
+        .and_then(|v| v.to_str().ok())
+        && dest != "document"
+    {
+        return false;
+    }
+    if let Some(mode) = req
+        .headers()
+        .get(&HEADER_SEC_FETCH_MODE)
+        .and_then(|v| v.to_str().ok())
+        && mode != "navigate"
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn extract_bearer_token(req: &Request<Incoming>) -> Option<&str> {

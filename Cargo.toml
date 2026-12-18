@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
@@ -88,3 +88,7 @@ anyhow = "1.0.105"
 
 # Test & certificate generation helpers (strictly aws-lc-rs, no ring)
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

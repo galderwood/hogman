@@ -8,6 +8,8 @@ import {
   V2_DEFAULT_PEN_APEX,
   V2_EPHEMERAL_PORT_MAX,
   V2_EPHEMERAL_PORT_MIN,
+  V2_MAX_DISPLAY_NAME_LEN,
+  V2_MAX_SHARES_PER_PEN,
   V2_PEN_SLUG_RE,
   V2_RESERVED_SHARE_SLUGS,
   V2_SHARE_SLUG_RE,
@@ -153,10 +155,127 @@ export function willExceedSinglePenPrePsl(entries, candidateZone, { pslListed = 
   return !alreadyEnabled && enabledCount >= 1;
 }
 
+const UNSAFE_DISPLAY_CHAR_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const UNSAFE_URL_CHAR_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
+
+// sanitizeNativeShares strictly validates read-only HTTP(S) shares scoped to
+// (penSlug, apex). Only canonical `https://<valid-v2-host>/` URLs matching the
+// exact pen slug and ZONE_SUFFIX apex are kept; non-https, javascript:, off-apex,
+// wrong-pen, multi-label, path/query/port, and control/BiDi entries are dropped.
+export function sanitizeNativeShares(rawShares, penSlug, apex = ZONE_SUFFIX) {
+  const pen = normalizeHost(penSlug);
+  const normApex = normalizeHost(apex);
+  if (
+    !Array.isArray(rawShares) ||
+    !pen ||
+    normApex !== ZONE_SUFFIX ||
+    !isValidV2Zone(`${pen}.${normApex}`)
+  ) {
+    return [];
+  }
+
+  const out = [];
+  const seenUrls = new Set();
+  const apexSuffix = "." + normApex;
+
+  for (const item of rawShares) {
+    if (out.length >= V2_MAX_SHARES_PER_PEN) break;
+    if (!item || typeof item !== "object") continue;
+    if (typeof item.url !== "string" || !item.url || UNSAFE_URL_CHAR_RE.test(item.url)) {
+      continue;
+    }
+    if (!item.url.startsWith("https://") || !item.url.endsWith("/")) {
+      continue;
+    }
+    const rawHost = item.url.slice("https://".length, -1);
+    if (
+      !rawHost ||
+      rawHost !== rawHost.toLowerCase() ||
+      rawHost.startsWith(".") ||
+      rawHost.endsWith(".") ||
+      !matchV2FlattenedHost(rawHost, pen, normApex)
+    ) {
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(item.url);
+    } catch (_) {
+      continue;
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname !== rawHost ||
+      parsed.port !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.href !== item.url
+    ) {
+      continue;
+    }
+
+    const label = rawHost.slice(0, rawHost.length - apexSuffix.length);
+    const parts = label.split("--");
+    const urlShare = parts[0];
+    const urlSubpen = parts.length === 3 ? parts[1] : "";
+    const urlPen = parts[parts.length - 1];
+    if (urlPen !== pen || !isValidV2ShareSlug(urlShare)) {
+      continue;
+    }
+    if (urlSubpen && !isValidV2SubPenSlug(urlSubpen)) {
+      continue;
+    }
+
+    if (typeof item.name !== "string" || item.name !== urlShare) {
+      continue;
+    }
+
+    let subpen = "";
+    if (item.subpen != null && item.subpen !== "") {
+      if (typeof item.subpen !== "string" || !isValidV2SubPenSlug(item.subpen)) {
+        continue;
+      }
+      subpen = item.subpen;
+    }
+    if (subpen !== urlSubpen) {
+      continue;
+    }
+
+    let displayName = urlShare;
+    if (item.display_name != null) {
+      if (typeof item.display_name !== "string") continue;
+      if (UNSAFE_DISPLAY_CHAR_RE.test(item.display_name)) continue;
+      const trimmed = item.display_name.trim();
+      if ([...trimmed].length > V2_MAX_DISPLAY_NAME_LEN) continue;
+      if (trimmed.length > 0) displayName = trimmed;
+    }
+
+    if (seenUrls.has(item.url)) continue;
+    seenUrls.add(item.url);
+
+    const share = {
+      name: urlShare,
+      display_name: displayName,
+      url: item.url,
+    };
+    if (subpen) {
+      share.subpen = subpen;
+    }
+    out.push(share);
+  }
+
+  return out;
+}
+
 // sanitizeNativeSnapshot strictly validates V2 data returned by hogman-native-host.
-// Accepts only V2 read-only entries `{ pen, apex, port, up }` scoped to ZONE_SUFFIX
-// with ephemeral loopback ports (1024..65535). Squatted, deleted, quarantined, or
-// malformed entries are forced to port 0.
+// Accepts only V2 read-only entries `{ pen, apex, port, up, shares? }` scoped to
+// ZONE_SUFFIX with ephemeral loopback ports (1024..65535). Squatted, deleted,
+// quarantined, or malformed entries are forced to port 0 and empty shares.
 export function sanitizeNativeSnapshot(raw) {
   const pens = [];
   const seen = new Set();
@@ -177,16 +296,18 @@ export function sanitizeNativeSnapshot(raw) {
     const quarantined = Boolean(item.quarantined) || item.state === "quarantined";
     const validPort =
       !squatted && !deleted && !quarantined && isValidV2EphemeralPort(item.port);
+    const up = Boolean(item.up) && validPort;
     seen.add(zone);
     pens.push({
       zone,
       pen: penSlug,
       apex,
       port: validPort ? item.port : 0,
-      up: Boolean(item.up) && validPort,
+      up,
       squatted,
       deleted,
       quarantined,
+      shares: up ? sanitizeNativeShares(item.shares, penSlug, apex) : [],
     });
   }
 

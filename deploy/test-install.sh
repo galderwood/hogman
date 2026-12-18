@@ -48,10 +48,11 @@ if bad_non_ascii:
     die(f"deploy/install.ps1 must be pure 7-bit ASCII (non-ASCII byte 0x{val:02x} at offset {idx})")
 ps1_text = ps1_bytes.decode("ascii")
 for req in (
-    "[switch]$Server",
     "[string]$Version",
     "[string]$BinDir",
     "[switch]$NoPath",
+    "hogman-hostd-windows-",
+    "hogman-hostd.exe",
     "HogmanInstallEd25519V2",
     "hogman-client-release-v2",
     "hogman-client-promote-v2",
@@ -60,8 +61,12 @@ for req in (
 ):
     if req not in ps1_text:
         die(f"deploy/install.ps1 missing expected construct: {req!r}")
+if "[switch]$Server" in ps1_text:
+    die("deploy/install.ps1 must install hogman-hostd by default without a legacy -Server flag")
 
 sh_text = (repo / "deploy/install.sh").read_text(encoding="utf-8")
+if "--server)" in sh_text:
+    die("deploy/install.sh must install hogman-hostd by default without a legacy --server flag")
 
 # Reject insecure HTTP URLs or env-var verification/base-URL overrides in production installers.
 for label, txt in (("deploy/install.sh", sh_text), ("deploy/install.ps1", ps1_text)):
@@ -319,9 +324,13 @@ sign_domain "$TMPDIR_ROOT/promo-priv.pem" "hogman-client-promote-v2" \
   "$WWW/bad-promosha/releases/download/v0.2.0/hogman-PROMOTION" \
   "$WWW/bad-promosha/releases/download/v0.2.0/hogman-PROMOTION.sig"
 
-# Case: tampered binary bytes (SHA-256 mismatch against verified hogman-SHA256SUMS).
+# Case: tampered CLI binary bytes (SHA-256 mismatch against verified hogman-SHA256SUMS).
 build_case_tree "bad-binsha" "v0.2.0" "100" "1"
 printf '#!/bin/sh\necho tampered\n' > "$WWW/bad-binsha/releases/download/v0.2.0/$CLI_ASSET"
+
+# Case: tampered hogman-hostd binary bytes (SHA-256 mismatch must fail before installing either binary).
+build_case_tree "bad-hostdsha" "v0.2.0" "100" "1"
+printf '#!/bin/sh\necho tampered-hostd\n' > "$WWW/bad-hostdsha/releases/download/v0.2.0/$HOSTD_ASSET"
 
 # Start local HTTPS server with deterministic FIFO readiness signaling (zero sleep loops).
 READY_FIFO="$TMPDIR_ROOT/server.ready"
@@ -426,58 +435,68 @@ BAD_RELSIG_INST="$TMPDIR_ROOT/install-bad-relsig.sh"
 RELKEY_PROMO_INST="$TMPDIR_ROOT/install-relkey-promo.sh"
 BAD_PROMOSHA_INST="$TMPDIR_ROOT/install-bad-promosha.sh"
 BAD_BINSHA_INST="$TMPDIR_ROOT/install-bad-binsha.sh"
+BAD_HOSTDSHA_INST="$TMPDIR_ROOT/install-bad-hostdsha.sh"
 
 make_patched_installer "good" "$GOOD_INST"
 make_patched_installer "bad-relsig" "$BAD_RELSIG_INST"
 make_patched_installer "relkey-promo" "$RELKEY_PROMO_INST"
 make_patched_installer "bad-promosha" "$BAD_PROMOSHA_INST"
 make_patched_installer "bad-binsha" "$BAD_BINSHA_INST"
+make_patched_installer "bad-hostdsha" "$BAD_HOSTDSHA_INST"
 
 export CURL_CA_BUNDLE="$TMPDIR_ROOT/tls-cert.pem"
 
-# Test 1: Happy path (`latest` with valid release + promotion sigs + idempotent .zshrc update).
+# Test 1: Happy path (`latest` installs BOTH hogman and hogman-hostd by default + idempotent .zshrc update).
 H1="$TMPDIR_ROOT/home1"
 mkdir -p "$H1"
 out1="$(HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST")"
 [ -x "$H1/.local/bin/hogman" ] || fail "Test 1: hogman not installed"
-[ ! -e "$H1/.local/bin/hogman-hostd" ] || fail "Test 1: hogman-hostd should not be installed without --server"
-[ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: unexpected --version output"
+[ -x "$H1/.local/bin/hogman-hostd" ] || fail "Test 1: hogman-hostd not installed by default"
+[ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: unexpected hogman --version output"
+[ "$("$H1/.local/bin/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 1: unexpected hogman-hostd --version output"
 [ -f "$H1/.zshrc" ] || fail "Test 1: .zshrc not created"
 cnt1="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt1" = "1" ] || fail "Test 1: expected 1 PATH line in .zshrc, got $cnt1"
 
-# Re-run to verify idempotent rc update and clean in-place replacement.
+# Re-run to verify idempotent rc update and clean in-place replacement of both binaries.
 HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
 cnt2="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt2" = "1" ] || fail "Test 1: .zshrc PATH line duplicated on re-run ($cnt2)"
-pass "Test 1: happy path latest install + idempotent .zshrc update"
+[ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: hogman --version failed after re-run"
+[ "$("$H1/.local/bin/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 1: hogman-hostd --version failed after re-run"
+pass "Test 1: happy path latest install installs hogman + hogman-hostd by default with idempotent .zshrc update"
 
-# Test 2: --server + custom --bin-dir + --no-path.
+# Test 2: Custom --bin-dir + --no-path installs both binaries and rejects removed --server flag.
 H2="$TMPDIR_ROOT/home2"
 B2="$TMPDIR_ROOT/custom-bin"
 mkdir -p "$H2"
-HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$B2" --no-path >/dev/null
+HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --bin-dir "$B2" --no-path >/dev/null
 [ -x "$B2/hogman" ] || fail "Test 2: hogman not installed in custom --bin-dir"
-[ -x "$B2/hogman-hostd" ] || fail "Test 2: hogman-hostd not installed with --server"
+[ -x "$B2/hogman-hostd" ] || fail "Test 2: hogman-hostd not installed in custom --bin-dir"
 [ "$("$B2/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 2: hogman --version mismatch"
 [ "$("$B2/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 2: hogman-hostd --version mismatch"
 [ ! -e "$H2/.zshrc" ] || fail "Test 2: --no-path must not create .zshrc"
-pass "Test 2: --server + --bin-dir + --no-path installs hogman and hogman-hostd"
+if HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$TMPDIR_ROOT/legacy-server" --no-path >/dev/null 2>&1; then
+  fail "Test 2: removed --server flag should be rejected as unknown option"
+fi
+pass "Test 2: --bin-dir + --no-path installs hogman and hogman-hostd cleanly"
 
 # Test 3: --version v0.2.0-rc.1 (prerelease without hogman-PROMOTION) and explicit --version v0.2.0.
 B3="$TMPDIR_ROOT/rc-bin"
 HOME="$H2" sh "$GOOD_INST" --version v0.2.0-rc.1 --bin-dir "$B3" --no-path >/dev/null
-[ "$("$B3/hogman" --version)" = "hogman 0.2.0-rc.1" ] || fail "Test 3: prerelease --version mismatch"
+[ "$("$B3/hogman" --version)" = "hogman 0.2.0-rc.1" ] || fail "Test 3: prerelease hogman --version mismatch"
+[ "$("$B3/hogman-hostd" --version)" = "hogman-hostd 0.2.0-rc.1" ] || fail "Test 3: prerelease hogman-hostd --version mismatch"
 HOME="$H2" sh "$GOOD_INST" --version v0.2.0 --bin-dir "$B3" --no-path >/dev/null
-[ "$("$B3/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 3: explicit v0.2.0 --version mismatch"
-pass "Test 3: --version v0.2.0-rc.1 (no hogman-PROMOTION) and --version v0.2.0"
+[ "$("$B3/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 3: explicit v0.2.0 hogman --version mismatch"
+[ "$("$B3/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 3: explicit v0.2.0 hogman-hostd --version mismatch"
+pass "Test 3: --version v0.2.0-rc.1 (no hogman-PROMOTION) and --version v0.2.0 install both binaries"
 
 # Test 4: Bad release Ed25519 signature fails closed.
 B4="$TMPDIR_ROOT/bad-relsig-bin"
 if HOME="$H2" sh "$BAD_RELSIG_INST" --bin-dir "$B4" --no-path >/dev/null 2>&1; then
   fail "Test 4: bad release signature must fail closed"
 fi
-[ ! -e "$B4/hogman" ] || fail "Test 4: binary must not be installed on bad release sig"
+[ ! -e "$B4/hogman" ] && [ ! -e "$B4/hogman-hostd" ] || fail "Test 4: binaries must not be installed on bad release sig"
 pass "Test 4: bad release Ed25519 signature fails closed"
 
 # Test 5: Release-key-signed hogman-PROMOTION fails closed (R2-C1 key separation).
@@ -485,7 +504,7 @@ B5="$TMPDIR_ROOT/relkey-promo-bin"
 if HOME="$H2" sh "$RELKEY_PROMO_INST" --bin-dir "$B5" --no-path >/dev/null 2>&1; then
   fail "Test 5: release-key-signed hogman-PROMOTION must fail closed (R2-C1)"
 fi
-[ ! -e "$B5/hogman" ] || fail "Test 5: binary must not be installed when promotion signed by release key"
+[ ! -e "$B5/hogman" ] && [ ! -e "$B5/hogman-hostd" ] || fail "Test 5: binaries must not be installed when promotion signed by release key"
 pass "Test 5: release-key-signed hogman-PROMOTION fails closed (R2-C1)"
 
 # Test 6: hogman-PROMOTION with mismatched sha256sums_sha256 fails closed.
@@ -493,16 +512,22 @@ B6="$TMPDIR_ROOT/bad-promosha-bin"
 if HOME="$H2" sh "$BAD_PROMOSHA_INST" --bin-dir "$B6" --no-path >/dev/null 2>&1; then
   fail "Test 6: mismatched sha256sums_sha256 in hogman-PROMOTION must fail closed"
 fi
-[ ! -e "$B6/hogman" ] || fail "Test 6: binary must not be installed on promotion sha256 mismatch"
+[ ! -e "$B6/hogman" ] && [ ! -e "$B6/hogman-hostd" ] || fail "Test 6: binaries must not be installed on promotion sha256 mismatch"
 pass "Test 6: mismatched hogman-PROMOTION sha256sums_sha256 fails closed"
 
-# Test 7: Tampered binary SHA-256 fails closed.
+# Test 7: Tampered hogman or hogman-hostd binary SHA-256 fails closed without installing either binary.
 B7="$TMPDIR_ROOT/bad-binsha-bin"
 if HOME="$H2" sh "$BAD_BINSHA_INST" --bin-dir "$B7" --no-path >/dev/null 2>&1; then
-  fail "Test 7: tampered binary SHA-256 must fail closed"
+  fail "Test 7: tampered hogman binary SHA-256 must fail closed"
 fi
-[ ! -e "$B7/hogman" ] || fail "Test 7: tampered binary must not be installed"
-pass "Test 7: tampered binary SHA-256 fails closed"
+[ ! -e "$B7/hogman" ] && [ ! -e "$B7/hogman-hostd" ] || fail "Test 7: tampered hogman binary must not install anything"
+
+B7H="$TMPDIR_ROOT/bad-hostdsha-bin"
+if HOME="$H2" sh "$BAD_HOSTDSHA_INST" --bin-dir "$B7H" --no-path >/dev/null 2>&1; then
+  fail "Test 7: tampered hogman-hostd binary SHA-256 must fail closed"
+fi
+[ ! -e "$B7H/hogman" ] && [ ! -e "$B7H/hogman-hostd" ] || fail "Test 7: tampered hogman-hostd must fail before installing hogman"
+pass "Test 7: tampered hogman and hogman-hostd binary SHA-256 both fail closed"
 
 # Test 8: Invalid --version tags fail closed (traversal, legacy V1 CalVer, double dot).
 B8="$TMPDIR_ROOT/bad-ver-bin"
@@ -530,9 +555,18 @@ mkdir -p "$B9"
 printf 'keep-me\n' > "$DECOY"
 ln -s "$DECOY" "$B9/hogman"
 if HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9" --no-path >/dev/null 2>&1; then
-  fail "Test 9: symlink target binary must fail closed"
+  fail "Test 9: symlink target hogman binary must fail closed"
 fi
-[ "$(cat "$DECOY")" = "keep-me" ] || fail "Test 9: symlink target binary was clobbered"
+[ "$(cat "$DECOY")" = "keep-me" ] || fail "Test 9: symlink target hogman binary was clobbered"
+
+B9H="$TMPDIR_ROOT/symlink-hostd-bin"
+mkdir -p "$B9H"
+ln -s "$DECOY" "$B9H/hogman-hostd"
+if HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9H" --no-path >/dev/null 2>&1; then
+  fail "Test 9: symlink target hogman-hostd binary must fail closed"
+fi
+[ "$(cat "$DECOY")" = "keep-me" ] || fail "Test 9: symlink target hogman-hostd binary was clobbered"
+[ ! -e "$B9H/hogman" ] || fail "Test 9: hogman must not install when hogman-hostd target is a symlink"
 
 H9="$TMPDIR_ROOT/home9"
 RC_DECOY="$TMPDIR_ROOT/rc-decoy"
@@ -541,8 +575,9 @@ printf 'rc-keep\n' > "$RC_DECOY"
 ln -s "$RC_DECOY" "$H9/.zshrc"
 HOME="$H9" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
 [ -x "$H9/.local/bin/hogman" ] || fail "Test 9: hogman should still install when .zshrc is a symlink"
+[ -x "$H9/.local/bin/hogman-hostd" ] || fail "Test 9: hogman-hostd should still install when .zshrc is a symlink"
 [ "$(cat "$RC_DECOY")" = "rc-keep" ] || fail "Test 9: symlink .zshrc must never be written through"
-pass "Test 9: symlink --bin-dir, symlink binary, and symlink .zshrc protections verified"
+pass "Test 9: symlink --bin-dir, symlink hogman/hogman-hostd binaries, and symlink .zshrc protections verified"
 
 # Test 10: On macOS, explicitly exercise the stock LibreSSL -> JXA BigInt RFC 8032 verifier fallback!
 if [ "$OS_NAME" = "darwin" ]; then
@@ -563,19 +598,20 @@ if [ "$OS_NAME" = "darwin" ]; then
   B10="$TMPDIR_ROOT/jxa-bin"
   PATH="$JXA_PATH" HOME="$H2" sh "$GOOD_INST" --bin-dir "$B10" --no-path >/dev/null \
     || fail "Test 10: macOS JXA BigInt verifier failed on valid domain-separated release+promotion signatures"
-  [ "$("$B10/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 10: JXA installed binary --version mismatch"
+  [ "$("$B10/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 10: JXA installed hogman --version mismatch"
+  [ "$("$B10/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 10: JXA installed hogman-hostd --version mismatch"
 
   B10_BAD1="$TMPDIR_ROOT/jxa-bad-relsig"
   if PATH="$JXA_PATH" HOME="$H2" sh "$BAD_RELSIG_INST" --bin-dir "$B10_BAD1" --no-path >/dev/null 2>&1; then
     fail "Test 10: macOS JXA BigInt verifier must reject bad release signature"
   fi
-  [ ! -e "$B10_BAD1/hogman" ] || fail "Test 10: JXA bad release sig installed binary"
+  [ ! -e "$B10_BAD1/hogman" ] && [ ! -e "$B10_BAD1/hogman-hostd" ] || fail "Test 10: JXA bad release sig installed binaries"
 
   B10_BAD2="$TMPDIR_ROOT/jxa-relkey-promo"
   if PATH="$JXA_PATH" HOME="$H2" sh "$RELKEY_PROMO_INST" --bin-dir "$B10_BAD2" --no-path >/dev/null 2>&1; then
     fail "Test 10: macOS JXA BigInt verifier must reject release-key-signed promotion"
   fi
-  [ ! -e "$B10_BAD2/hogman" ] || fail "Test 10: JXA release-key-signed promotion installed binary"
+  [ ! -e "$B10_BAD2/hogman" ] && [ ! -e "$B10_BAD2/hogman-hostd" ] || fail "Test 10: JXA release-key-signed promotion installed binaries"
 
   pass "Test 10: macOS stock JXA BigInt RFC 8032 verifier fallback (happy + bad release sig + R2-C1 promo key separation)"
 fi

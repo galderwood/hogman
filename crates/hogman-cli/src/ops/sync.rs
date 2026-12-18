@@ -2,6 +2,7 @@
 //! checkpoint reconstruction, hybrid PQ `GMK` unwrapping, and lock-free 3-stage sync (`C5`).
 
 use std::fmt;
+use std::path::PathBuf;
 
 use anyhow::bail;
 use serde::Serialize;
@@ -11,8 +12,8 @@ use url::Url;
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, Gmk,
-    GroupId, HybridKemKeyPair, SignedDirectorySnapshot, SignedHostShares,
-    derive_pen_transport_key, unwrap_gmk,
+    GroupId, HybridKemKeyPair, SignedDirectorySnapshot, SignedHostShares, derive_pen_transport_key,
+    unwrap_gmk,
 };
 
 use crate::registry_client::{EntriesMeta, RegistryClient, RegistryClientError};
@@ -22,6 +23,7 @@ use crate::state::{
 };
 
 use super::hostd_config::{
+    InitHostdConfigRequest, default_acme_ns1_for_auto_init, init_hostd_config,
     refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
 };
 use super::share_resolve::apply_fetched_host_shares_and_pins;
@@ -112,12 +114,8 @@ impl fmt::Debug for FetchedActivePenSync {
 /// Outcome of the lock-free async registry fetch & cryptographic verification phase (`C5`).
 pub enum FetchedPenSync {
     RegistryAccessDenied(RegistryClientError),
-    Revoked {
-        state: Box<AuthorityState>,
-    },
-    Frozen {
-        state: Box<AuthorityState>,
-    },
+    Revoked { state: Box<AuthorityState> },
+    Frozen { state: Box<AuthorityState> },
     Active(Box<FetchedActivePenSync>),
 }
 
@@ -185,7 +183,10 @@ pub fn prepare_pen_sync(
 /// verifications without holding `store_lock` or mutating disk state.
 pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Result<FetchedPenSync> {
     let rec = &prepared.rec;
-    let client = RegistryClient::new(prepared.target_registry.clone(), prepared.allow_insecure_http)?;
+    let client = RegistryClient::new(
+        prepared.target_registry.clone(),
+        prepared.allow_insecure_http,
+    )?;
 
     let fetch_res = client
         .fetch_entries_paginated(&prepared.sk_transport, &rec.group_id, 0)
@@ -207,7 +208,8 @@ pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Resul
         Err(err) => return Err(err.into()),
     };
 
-    let pairs = fetch_entry_checkpoint_pairs(&client, auth_sk, &rec.group_id, stored_entries).await?;
+    let pairs =
+        fetch_entry_checkpoint_pairs(&client, auth_sk, &rec.group_id, stored_entries).await?;
     let state = reconstruct_verified_state_for_record(rec, pairs)?;
 
     if state.revoked_pubkeys().contains(&rec.device_pubkey) {
@@ -279,36 +281,42 @@ pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Resul
         0
     };
 
-    let (resolved_dir, new_dir_seq, from_signed_directory) =
-        match client.get_directory(&rec.group_id, auth_sk).await? {
-            Some(cbor) => {
-                let signed_dir = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
-                let snap = signed_dir.verify_and_decrypt(
-                    &rec.group_id,
-                    &state.pk_owner(),
+    let (resolved_dir, new_dir_seq, from_signed_directory) = match client
+        .get_directory(&rec.group_id, auth_sk)
+        .await?
+    {
+        Some(cbor) => {
+            let signed_dir = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
+            let snap = signed_dir.verify_and_decrypt(
+                &rec.group_id,
+                &state.pk_owner(),
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &gmk,
+            )?;
+            if signed_dir.body.dir_seq < pinned_dir_seq {
+                bail!(
+                    "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
+                    signed_dir.body.dir_seq,
+                    pinned_dir_seq,
                     state.owner_epoch(),
-                    state.gmk_epoch(),
-                    &gmk,
-                )?;
-                if signed_dir.body.dir_seq < pinned_dir_seq {
-                    bail!(
-                        "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
-                        signed_dir.body.dir_seq,
-                        pinned_dir_seq,
-                        state.owner_epoch(),
-                        state.gmk_epoch()
-                    );
-                }
-                (Some(snap), signed_dir.body.dir_seq, true)
+                    state.gmk_epoch()
+                );
             }
-            None => {
-                if pinned_dir_seq > 0 && rec.directory.is_some() {
-                    (rec.directory.clone(), pinned_dir_seq, false)
-                } else {
-                    (decrypt_latest_directory(&state, &gmk), pinned_dir_seq, false)
-                }
+            (Some(snap), signed_dir.body.dir_seq, true)
+        }
+        None => {
+            if pinned_dir_seq > 0 && rec.directory.is_some() {
+                (rec.directory.clone(), pinned_dir_seq, false)
+            } else {
+                (
+                    decrypt_latest_directory(&state, &gmk),
+                    pinned_dir_seq,
+                    false,
+                )
             }
-        };
+        }
+    };
 
     let fetched_host_shares = match client.get_host_shares(auth_sk, &rec.group_id).await {
         Ok(list) => list.hosts.into_iter().map(|h| h.signed).collect(),
@@ -370,6 +378,25 @@ pub fn apply_pen_sync_result(
     save_registry: bool,
     treat_pending_403_as_pending: bool,
 ) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>)> {
+    let (outcome, state, _auto_init) = apply_pen_sync_result_with_hostd_init(
+        store,
+        keychain,
+        prepared,
+        fetched,
+        save_registry,
+        treat_pending_403_as_pending,
+    )?;
+    Ok((outcome, state))
+}
+
+fn apply_pen_sync_result_with_hostd_init(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    prepared: &PreparedPenSync,
+    fetched: FetchedPenSync,
+    save_registry: bool,
+    treat_pending_403_as_pending: bool,
+) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>, Option<PathBuf>)> {
     let group_id = prepared.rec.group_id;
     store.reload()?;
     let latest_rec = store
@@ -387,7 +414,7 @@ pub fn apply_pen_sync_result(
                 treat_pending_403_as_pending,
             )?;
             let state = store.load_pen_authority_log(&group_id).ok().flatten();
-            Ok((outcome, state))
+            Ok((outcome, state, None))
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -415,7 +442,7 @@ pub fn apply_pen_sync_result(
                 allowed_relay_urls: Vec::new(),
                 directory: None,
             };
-            Ok((outcome, Some(*state)))
+            Ok((outcome, Some(*state), None))
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -446,7 +473,7 @@ pub fn apply_pen_sync_result(
                 allowed_relay_urls: Vec::new(),
                 directory: None,
             };
-            Ok((outcome, Some(*state)))
+            Ok((outcome, Some(*state), None))
         }
         FetchedPenSync::Active(active) => {
             let FetchedActivePenSync {
@@ -683,56 +710,98 @@ pub fn apply_pen_sync_result(
                 .collect();
             store.save_pen_authority_log(&state)?;
 
-            if let Some(ref binding) = refreshed_binding {
-                if let Some(ref cfg_path) = persisted.hostd_config_path
-                    && let Err(err) =
-                        refresh_hostd_config_pen_slug_binding(cfg_path, &group_id, binding)
-                {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed refreshing pen_slug_binding in hostd config '{}': {err}",
-                        cfg_path.display()
-                    );
+            let default_hostd_cfg = store.root_dir().join("hostd.json");
+            let mut auto_initialized_hostd_config = None;
+            if state.is_host_active(&latest_rec.device_pubkey)
+                && persisted.hostd_config_path.is_none()
+                && matches!(
+                    std::fs::symlink_metadata(&default_hostd_cfg),
+                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                let default_hostd_key = store.root_dir().join("hostd.key");
+                let acme_ns1 = default_acme_ns1_for_auto_init(
+                    &persisted.registry_url,
+                    prepared.allow_insecure_http,
+                );
+                match init_hostd_config(
+                    store,
+                    keychain,
+                    InitHostdConfigRequest {
+                        pen: group_id.to_hex(),
+                        out_path: default_hostd_cfg.clone(),
+                        key_out_path: default_hostd_key,
+                        acme_ns1,
+                        acme_dir: None,
+                        acme_storage_dir: None,
+                        acme_contact: None,
+                        bind_addrs: Vec::new(),
+                        allow_insecure_http: prepared.allow_insecure_http,
+                        force: false,
+                    },
+                ) {
+                    Ok(init_out) => {
+                        auto_initialized_hostd_config = Some(init_out.config_path);
+                    }
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            "failed auto-initializing hostd.json after host approval sync: {err}"
+                        );
+                    }
                 }
-                let default_hostd_cfg = store.root_dir().join("hostd.json");
-                if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                    && let Err(err) = refresh_hostd_config_pen_slug_binding(
-                        &default_hostd_cfg,
-                        &group_id,
-                        binding,
-                    )
-                {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed refreshing pen_slug_binding in default hostd.json: {err}"
-                    );
-                }
-            } else if persisted.pen_slug_binding.is_none() {
-                if let Some(ref cfg_path) = persisted.hostd_config_path
-                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                        cfg_path,
-                        &group_id,
-                        state.owner_epoch(),
-                    )
-                {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
-                        cfg_path.display()
-                    );
-                }
-                let default_hostd_cfg = store.root_dir().join("hostd.json");
-                if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                        &default_hostd_cfg,
-                        &group_id,
-                        state.owner_epoch(),
-                    )
-                {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed stripping stale pen_slug_binding from default hostd.json: {err}"
-                    );
+            }
+
+            if auto_initialized_hostd_config.is_none() {
+                if let Some(ref binding) = refreshed_binding {
+                    if let Some(ref cfg_path) = persisted.hostd_config_path
+                        && let Err(err) =
+                            refresh_hostd_config_pen_slug_binding(cfg_path, &group_id, binding)
+                    {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            "failed refreshing pen_slug_binding in hostd config '{}': {err}",
+                            cfg_path.display()
+                        );
+                    }
+                    if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                        && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                            &default_hostd_cfg,
+                            &group_id,
+                            binding,
+                        )
+                    {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            "failed refreshing pen_slug_binding in default hostd.json: {err}"
+                        );
+                    }
+                } else if persisted.pen_slug_binding.is_none() {
+                    if let Some(ref cfg_path) = persisted.hostd_config_path
+                        && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                            cfg_path,
+                            &group_id,
+                            state.owner_epoch(),
+                        )
+                    {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
+                            cfg_path.display()
+                        );
+                    }
+                    if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                        && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                            &default_hostd_cfg,
+                            &group_id,
+                            state.owner_epoch(),
+                        )
+                    {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            "failed stripping stale pen_slug_binding from default hostd.json: {err}"
+                        );
+                    }
                 }
             }
 
@@ -753,9 +822,39 @@ pub fn apply_pen_sync_result(
                 allowed_relay_urls: effective_relay_strings,
                 directory: outcome_dir,
             };
-            Ok((outcome, Some(state)))
+            Ok((outcome, Some(state), auto_initialized_hostd_config))
         }
     }
+}
+
+/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`, also
+/// returning the path of `<state_dir>/hostd.json` if it was freshly auto-initialized after
+/// server approval.
+pub async fn sync_pen_once_with_hostd_init(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_or_group_id: &str,
+    registry_override: Option<Url>,
+    save_registry: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<(SyncPenOutcome, Option<PathBuf>)> {
+    let prepared = prepare_pen_sync(
+        store,
+        keychain,
+        pen_or_group_id,
+        registry_override,
+        allow_insecure_http,
+    )?;
+    let fetched = fetch_pen_sync_network(&prepared).await?;
+    let (outcome, _, auto_init) = apply_pen_sync_result_with_hostd_init(
+        store,
+        keychain,
+        &prepared,
+        fetched,
+        save_registry,
+        false,
+    )?;
+    Ok((outcome, auto_init))
 }
 
 /// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`:
@@ -771,15 +870,15 @@ pub async fn sync_pen_once(
     save_registry: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
-    let prepared = prepare_pen_sync(
+    let (outcome, _) = sync_pen_once_with_hostd_init(
         store,
         keychain,
         pen_or_group_id,
         registry_override,
+        save_registry,
         allow_insecure_http,
-    )?;
-    let fetched = fetch_pen_sync_network(&prepared).await?;
-    let (outcome, _) = apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
+    )
+    .await?;
     Ok(outcome)
 }
 

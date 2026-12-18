@@ -13,9 +13,9 @@ use std::path::Path;
 use anyhow::{Context, bail};
 
 pub use download::{
-    DEFAULT_RELEASES_BASE_URL, GITHUB_ALLOWED_REDIRECT_HOSTS, UpdateOutcome, apply_update,
-    build_update_http_client, check_for_update, normalize_requested_version, platform_asset_name,
-    validate_releases_base_url,
+    DEFAULT_RELEASES_BASE_URL, GITHUB_ALLOWED_REDIRECT_HOSTS, HOSTD_BINARY_NAME, UpdateOutcome,
+    apply_update, build_update_http_client, check_for_update, normalize_requested_version,
+    platform_asset_name, platform_hostd_asset_name, validate_releases_base_url,
 };
 pub use verifier::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SIG_LEN, MAX_BINARY_BYTES, MAX_MANIFEST_BYTES,
@@ -127,7 +127,10 @@ pub(super) fn ensure_update_serial_not_symlink(state_dir: &Path) -> anyhow::Resu
     }
 }
 
-pub(super) fn write_update_serial_unlocked(state_dir: &Path, new_serial: u64) -> anyhow::Result<()> {
+pub(super) fn write_update_serial_unlocked(
+    state_dir: &Path,
+    new_serial: u64,
+) -> anyhow::Result<()> {
     if new_serial == 0 {
         bail!("refusing to persist zero release serial watermark");
     }

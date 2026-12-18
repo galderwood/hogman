@@ -1,7 +1,16 @@
 // Shared state model, badge computation, popup copy helpers, and async
 // serialization for the Chrome and Firefox MV3 extensions.
 
-import { BADGE_COLORS } from "./constants.js";
+import { BADGE_COLORS, ZONE_SUFFIX } from "./constants.js";
+import {
+  isValidV2EphemeralPort,
+  isValidV2PenSlug,
+  isValidV2Zone,
+  normalizeHost,
+  sanitizeNativeShares,
+} from "./pac.js";
+
+export { sanitizeNativeShares };
 
 export function createInitialState(browser) {
   return {
@@ -102,4 +111,67 @@ export function describePenDetail(entry) {
     return `127.0.0.1:${entry.port}`;
   }
   return "unavailable";
+}
+
+function resolveEntryApex(entry, pen) {
+  if (typeof entry.apex === "string" && entry.apex.trim()) {
+    return normalizeHost(entry.apex);
+  }
+  if (typeof entry.zone === "string") {
+    const normZone = normalizeHost(entry.zone);
+    const prefix = `${pen}.`;
+    if (normZone.startsWith(prefix)) {
+      return normZone.slice(prefix.length);
+    }
+  }
+  return "";
+}
+
+// isPenActiveForLinks reports whether a pen entry is enabled in this browser
+// profile, active, unpaused, and strictly scoped to ZONE_SUFFIX (fail-closed
+// gate for clickable pen/share links in the popup and Pen Home page).
+export function isPenActiveForLinks(entry, { paused = false } = {}) {
+  if (paused || !entry || typeof entry !== "object") {
+    return false;
+  }
+  if (
+    !entry.allowedByProfile ||
+    entry.routeStatus !== "active" ||
+    entry.squatted ||
+    entry.deleted ||
+    entry.quarantined ||
+    entry.up === false ||
+    !isValidV2EphemeralPort(entry.port)
+  ) {
+    return false;
+  }
+  const pen = normalizeHost(entry.pen);
+  if (!pen || !isValidV2PenSlug(pen)) {
+    return false;
+  }
+  const apex = resolveEntryApex(entry, pen);
+  return apex === ZONE_SUFFIX && isValidV2Zone(`${pen}.${apex}`);
+}
+
+// buildPenHomeHref returns a safe extension-relative link to the built-in Pen
+// Home page scoped to penSlug (or all pens if penSlug is invalid/omitted).
+export function buildPenHomeHref(penSlug) {
+  const pen = normalizeHost(penSlug);
+  if (!pen || !isValidV2PenSlug(pen)) {
+    return "home.html";
+  }
+  return `home.html#pen=${encodeURIComponent(pen)}`;
+}
+
+// getRenderablePenShares returns strictly validated clickable shares ONLY for
+// enabled, active, unpaused pens belonging to ZONE_SUFFIX (fail-closed UX:
+// disabled, down, offline, paused, squatted, deleted, and quarantined pens
+// never expose clickable links).
+export function getRenderablePenShares(entry, { paused = false } = {}) {
+  if (!isPenActiveForLinks(entry, { paused })) {
+    return [];
+  }
+  const pen = normalizeHost(entry.pen);
+  const apex = resolveEntryApex(entry, pen);
+  return sanitizeNativeShares(entry.shares, pen, apex);
 }

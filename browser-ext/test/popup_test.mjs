@@ -71,6 +71,7 @@ function makeFakePopupDOM() {
     "restore-os-proxy-btn",
     "incognito-row",
     "multi-pen-warning",
+    "all-shares-link",
     "pause",
     "refresh",
     "pen-list",
@@ -79,6 +80,7 @@ function makeFakePopupDOM() {
     byId[id] = new FakeElement("div", id);
   }
   byId["multi-pen-warning"].hidden = true;
+  byId["all-shares-link"].hidden = true;
 
   const doc = {
     getElementById(id) {
@@ -209,13 +211,14 @@ test("IPC failure renders error banner instead of blank popup", async () => {
   assert.equal(byId.empty.hidden, true);
 });
 
-test("V2 pens render plain zone text without legacy https://home.<zone> links", async () => {
+test("V2 active pens link to extension-local home.html#pen=<pen> without legacy https://home.<zone> links", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const entries = [
     {
       pen: "42farm",
       zone: "42farm.p.hogpen.network",
       port: 54321,
+      up: true,
       allowedByProfile: true,
       squatted: false,
       deleted: false,
@@ -226,11 +229,23 @@ test("V2 pens render plain zone text without legacy https://home.<zone> links", 
       pen: "myfarm",
       zone: "myfarm.p.hogpen.network",
       port: 54322,
+      up: true,
       allowedByProfile: true,
       squatted: false,
       deleted: false,
       quarantined: false,
       routeStatus: "active",
+    },
+    {
+      pen: "offpen",
+      zone: "offpen.p.hogpen.network",
+      port: 54323,
+      up: true,
+      allowedByProfile: false,
+      squatted: false,
+      deleted: false,
+      quarantined: false,
+      routeStatus: "disabled",
     },
   ];
   const api = {
@@ -258,13 +273,25 @@ test("V2 pens render plain zone text without legacy https://home.<zone> links", 
   await ctrl.load();
 
   const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
-  assert.equal(links.length, 0, "V2 pens must never generate legacy https://home.<zone> links");
-
-  const zones = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone");
-  assert.deepEqual(
-    zones.map((z) => z.textContent),
-    ["42farm.p.hogpen.network", "myfarm.p.hogpen.network"],
+  assert.equal(
+    links.some((a) => String(a.href || "").includes("https://home.")),
+    false,
+    "V2 pens must never generate legacy https://home.<zone> links",
   );
+  assert.deepEqual(
+    links.map((a) => [a.className, a.href, a.target, a.rel, a.textContent]),
+    [
+      ["pen-zone-link", "home.html#pen=42farm", "_blank", "noopener noreferrer", "42farm.p.hogpen.network"],
+      ["pen-zone-link", "home.html#pen=myfarm", "_blank", "noopener noreferrer", "myfarm.p.hogpen.network"],
+    ],
+  );
+  assert.equal(byId["all-shares-link"].hidden, false, "All Shares link must show when >=1 pen is active");
+
+  // Disabled pen renders plain text without any link.
+  const zones = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone");
+  assert.equal(zones.length, 3);
+  assert.equal(zones[2].textContent, "offpen.p.hogpen.network");
+  assert.equal(collectMatching(zones[2], (e) => e.tag === "a").length, 0);
 });
 
 test("deleted and quarantined pens render red pills, recovery/leave hints, disabled unchecked checkboxes, and zero links", async () => {
@@ -478,7 +505,10 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
   });
   const zones = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone");
   assert.equal(zones.length, 1);
-  assert.equal(zones[0].textContent, "pushed.p.hogpen.network");
+  const zoneLinks = collectMatching(zones[0], (e) => e.className === "pen-zone-link");
+  assert.equal(zoneLinks.length, 1);
+  assert.equal(zoneLinks[0].textContent, "pushed.p.hogpen.network");
+  assert.equal(zoneLinks[0].href, "home.html#pen=pushed");
 });
 
 test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in one profile", async () => {
@@ -523,4 +553,259 @@ test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in 
   pslListed = true;
   await ctrl.load();
   assert.equal(byId["multi-pen-warning"].hidden, true, "PSL-listed apex clears multi-pen warning");
+});
+
+test("enabled active pen renders verified clickable share links with Sub-Pen badge, rel, and textContent escaping", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "myfarm",
+                apex: "p.hogpen.network",
+                zone: "myfarm.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [
+                  {
+                    name: "photos",
+                    display_name: "Family <script>alert(1)</script> Photos",
+                    url: "https://photos--myfarm.p.hogpen.network/",
+                  },
+                  {
+                    name: "docs",
+                    display_name: "Eng Docs",
+                    url: "https://docs--eng--myfarm.p.hogpen.network/",
+                    subpen: "eng",
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  const links = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.equal(links.length, 2);
+
+  // Pen name itself links to home.html#pen=myfarm.
+  const zoneLinks = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link");
+  assert.equal(zoneLinks.length, 1);
+  assert.equal(zoneLinks[0].href, "home.html#pen=myfarm");
+  assert.equal(zoneLinks[0].target, "_blank");
+  assert.equal(zoneLinks[0].rel, "noopener noreferrer");
+
+  // First share: root share with HTML chars safely in textContent only (never innerHTML).
+  assert.equal(links[0].href, "https://photos--myfarm.p.hogpen.network/");
+  assert.equal(links[0].attrs.href, "https://photos--myfarm.p.hogpen.network/");
+  assert.equal(links[0].target, "_blank");
+  assert.equal(links[0].rel, "noopener noreferrer");
+  assert.equal(links[0].attrs.rel, "noopener noreferrer");
+  assert.equal("innerHTML" in links[0], false);
+  const name0 = collectMatching(links[0], (e) => e.className === "share-name");
+  assert.equal(name0.length, 1);
+  assert.equal(name0[0].textContent, "Family <script>alert(1)</script> Photos");
+  assert.equal("innerHTML" in name0[0], false);
+  assert.equal(collectMatching(links[0], (e) => e.className === "share-subpen").length, 0);
+
+  // Second share: Sub-Pen share renders subtle Sub-Pen badge.
+  assert.equal(links[1].href, "https://docs--eng--myfarm.p.hogpen.network/");
+  assert.equal(links[1].target, "_blank");
+  assert.equal(links[1].rel, "noopener noreferrer");
+  const name1 = collectMatching(links[1], (e) => e.className === "share-name");
+  assert.equal(name1[0].textContent, "Eng Docs");
+  const subpen1 = collectMatching(links[1], (e) => e.className === "share-subpen");
+  assert.equal(subpen1.length, 1);
+  assert.equal(subpen1[0].textContent, "eng");
+});
+
+test("disabled, down, paused, and quarantined pens hide share links and malicious URLs are never rendered", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  let paused = false;
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "activepen",
+                apex: "p.hogpen.network",
+                zone: "activepen.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [
+                  { name: "legit", display_name: "Legit", url: "https://legit--activepen.p.hogpen.network/" },
+                  { name: "xss", display_name: "XSS", url: "javascript:alert(1)" },
+                  { name: "http", display_name: "HTTP", url: "http://http--activepen.p.hogpen.network/" },
+                  { name: "evil", display_name: "Wrong Apex", url: "https://evil--activepen.evil.com/" },
+                  { name: "foo", display_name: "Wrong Pen", url: "https://foo--otherpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "disabledpen",
+                apex: "p.hogpen.network",
+                zone: "disabledpen.p.hogpen.network",
+                port: 54322,
+                up: true,
+                allowedByProfile: false,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "disabled",
+                shares: [
+                  { name: "app", display_name: "Disabled App", url: "https://app--disabledpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "downpen",
+                apex: "p.hogpen.network",
+                zone: "downpen.p.hogpen.network",
+                port: 0,
+                up: false,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "down",
+                shares: [
+                  { name: "app", display_name: "Down App", url: "https://app--downpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "quarpen",
+                apex: "p.hogpen.network",
+                zone: "quarpen.p.hogpen.network",
+                port: 0,
+                up: false,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: true,
+                routeStatus: "quarantined",
+                shares: [
+                  { name: "app", display_name: "Quar App", url: "https://app--quarpen.p.hogpen.network/" },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  // Only the single valid share on `activepen` is rendered; all malicious URLs and all
+  // disabled/down/quarantined pen shares are strictly suppressed.
+  const shareLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.deepEqual(
+    shareLinks.map((a) => a.href),
+    ["https://legit--activepen.p.hogpen.network/"],
+  );
+  // Only the single active enabled pen gets a clickable pen-zone-link (never disabled/down/quarantined).
+  const zoneLinks = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link");
+  assert.deepEqual(
+    zoneLinks.map((a) => a.href),
+    ["home.html#pen=activepen"],
+  );
+  assert.equal(byId["all-shares-link"].hidden, false);
+
+  // When paused, even the active enabled pen hides all clickable links and All Shares.
+  paused = true;
+  await ctrl.load();
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.tag === "a").length, 0);
+  assert.equal(byId["all-shares-link"].hidden, true);
+});
+
+test("popup caps inline shares at 6 and renders View all N shares link to home.html#pen=<pen>", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  const shares = Array.from({ length: 8 }, (_, idx) => ({
+    name: `app${idx + 1}`,
+    display_name: `App ${idx + 1}`,
+    url: `https://app${idx + 1}--myfarm.p.hogpen.network/`,
+  }));
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "myfarm",
+                apex: "p.hogpen.network",
+                zone: "myfarm.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares,
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  const inlineLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.equal(inlineLinks.length, 6, "popup should cap inline shares at 6");
+  const moreLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-more-link");
+  assert.equal(moreLinks.length, 1);
+  assert.equal(moreLinks[0].href, "home.html#pen=myfarm");
+  assert.equal(moreLinks[0].target, "_blank");
+  assert.equal(moreLinks[0].rel, "noopener noreferrer");
+  assert.equal(moreLinks[0].textContent, "View all 8 shares \u2192");
 });

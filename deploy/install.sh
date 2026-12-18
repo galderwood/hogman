@@ -1,12 +1,10 @@
 #!/bin/sh
-# Install Hogman (V2) on macOS or Linux without sudo.
+# Install Hogman (hogman and hogman-hostd) on macOS or Linux without sudo.
 #
 #   curl -fsSL https://hogman.network/install.sh | sh
-#   curl -fsSL https://hogman.network/install.sh | sh -s -- --server
 #
 # Flags:
-#   --server           Also install hogman-hostd (for an always-on sharing server)
-#   --version <tag>    Install a specific V2 release or prerelease tag (e.g. v0.2.0)
+#   --version <tag>    Install a specific V2 release or prerelease tag (e.g. v0.2.1)
 #   --bin-dir <dir>    Install directory (default: $HOME/.local/bin)
 #   --no-path          Do not update shell startup files (~/.zshrc, ~/.bashrc, ~/.profile)
 #   -h, --help         Show this help text
@@ -47,13 +45,12 @@ die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [--server] [--version <tag>] [--bin-dir <dir>] [--no-path] [-h|--help]
+Usage: install.sh [--version <tag>] [--bin-dir <dir>] [--no-path] [-h|--help]
 
-Install Hogman (V2) into $HOME/.local/bin without sudo.
+Install Hogman (hogman and hogman-hostd) into $HOME/.local/bin without sudo.
 
 Options:
-  --server           Also install hogman-hostd for an always-on sharing server
-  --version <tag>    Install an explicit V2 release or prerelease tag (e.g. v0.2.0)
+  --version <tag>    Install an explicit V2 release or prerelease tag (e.g. v0.2.1)
   --bin-dir <dir>    Target install directory (default: $HOME/.local/bin)
   --no-path          Skip adding the install directory to your shell rc file
   -h, --help         Show this help message
@@ -87,19 +84,14 @@ validate_bin_dir_arg() {
 }
 
 # Parse CLI flags.
-install_server=0
 version_tag=""
 bin_dir=""
 no_path=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --server)
-      install_server=1
-      shift
-      ;;
     --version)
-      [ $# -ge 2 ] || die "--version requires a release tag (e.g. v0.2.0)"
+      [ $# -ge 2 ] || die "--version requires a release tag (e.g. v0.2.1)"
       version_tag="$2"
       shift 2
       ;;
@@ -131,7 +123,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$version_tag" ]; then
-  valid_version_tag "$version_tag" || die "invalid --version '$version_tag' (expected V2 SemVer tag like v0.2.0 or v0.2.0-rc.1)"
+  valid_version_tag "$version_tag" || die "invalid --version '$version_tag' (expected V2 SemVer tag like v0.2.1 or v0.2.1-rc.1)"
 fi
 
 if [ -z "$bin_dir" ]; then
@@ -213,13 +205,11 @@ check_target_paths() {
   if [ -d "$bin_dir/hogman" ]; then
     die "target path is a directory: $bin_dir/hogman"
   fi
-  if [ "$install_server" = "1" ]; then
-    if [ -L "$bin_dir/hogman-hostd" ]; then
-      die "refusing to overwrite symlink binary: $bin_dir/hogman-hostd"
-    fi
-    if [ -d "$bin_dir/hogman-hostd" ]; then
-      die "target path is a directory: $bin_dir/hogman-hostd"
-    fi
+  if [ -L "$bin_dir/hogman-hostd" ]; then
+    die "refusing to overwrite symlink binary: $bin_dir/hogman-hostd"
+  fi
+  if [ -d "$bin_dir/hogman-hostd" ]; then
+    die "target path is a directory: $bin_dir/hogman-hostd"
   fi
 }
 
@@ -569,20 +559,16 @@ elif [ "$_rc" -ne 0 ] || [ -z "$cli_sha" ]; then
   die "release v${manifest_ver} does not include $cli_asset"
 fi
 
-hostd_asset=""
-hostd_sha=""
-if [ "$install_server" = "1" ]; then
-  hostd_asset="hogman-hostd-${os}-${arch}"
-  _rc=0
-  hostd_sha="$(extract_expected_sha256 "$_tmp/hogman-SHA256SUMS" "$hostd_asset")" || _rc=$?
-  if [ "$_rc" -eq 9 ]; then
-    die "hogman-SHA256SUMS lists $hostd_asset more than once; refusing install"
-  elif [ "$_rc" -ne 0 ] || [ -z "$hostd_sha" ]; then
-    die "release v${manifest_ver} does not include $hostd_asset"
-  fi
+hostd_asset="hogman-hostd-${os}-${arch}"
+_rc=0
+hostd_sha="$(extract_expected_sha256 "$_tmp/hogman-SHA256SUMS" "$hostd_asset")" || _rc=$?
+if [ "$_rc" -eq 9 ]; then
+  die "hogman-SHA256SUMS lists $hostd_asset more than once; refusing install"
+elif [ "$_rc" -ne 0 ] || [ -z "$hostd_sha" ]; then
+  die "release v${manifest_ver} does not include $hostd_asset"
 fi
 
-# 4. Download and SHA-256-verify each requested binary.
+# 4. Download and SHA-256-verify both binaries before installing either.
 download_and_verify_binary() {
   _dv_asset="$1"
   _dv_want="$2"
@@ -599,9 +585,7 @@ download_and_verify_binary() {
 }
 
 download_and_verify_binary "$cli_asset" "$cli_sha"
-if [ "$install_server" = "1" ]; then
-  download_and_verify_binary "$hostd_asset" "$hostd_sha"
-fi
+download_and_verify_binary "$hostd_asset" "$hostd_sha"
 
 # 5. Prepare target directory and atomically install staged binary(ies).
 check_target_paths
@@ -627,17 +611,13 @@ atomic_install_binary() {
 }
 
 atomic_install_binary "$_tmp/$cli_asset" "hogman"
-if [ "$install_server" = "1" ]; then
-  atomic_install_binary "$_tmp/$hostd_asset" "hogman-hostd"
-fi
+atomic_install_binary "$_tmp/$hostd_asset" "hogman-hostd"
 
 # 6. Verify installed binary execution.
 cli_ver_out="$("$bin_dir/hogman" --version)" || die "installed $bin_dir/hogman failed --version check"
 say "Installed: $bin_dir/hogman ($cli_ver_out)"
-if [ "$install_server" = "1" ]; then
-  hostd_ver_out="$("$bin_dir/hogman-hostd" --version)" || die "installed $bin_dir/hogman-hostd failed --version check"
-  say "Installed: $bin_dir/hogman-hostd ($hostd_ver_out)"
-fi
+hostd_ver_out="$("$bin_dir/hogman-hostd" --version)" || die "installed $bin_dir/hogman-hostd failed --version check"
+say "Installed: $bin_dir/hogman-hostd ($hostd_ver_out)"
 
 # 7. Ensure install directory is on PATH (unless --no-path).
 case ":${PATH:-}:" in
@@ -686,9 +666,6 @@ fi
 # 8. Next steps.
 say ""
 say "Next steps:"
-if [ "$install_server" = "1" ]; then
-  say "  Join as an always-on server:  hogman join --server"
-else
-  say "  Create a new pen:             hogman init --pen <name> --handle <you>"
-  say "  Join an existing pen:         hogman join"
-fi
+say "  Create a new pen:             hogman init --pen <name> --handle <you>"
+say "  Join an existing pen:         hogman join"
+say "  Join as an always-on server:  hogman join --server"

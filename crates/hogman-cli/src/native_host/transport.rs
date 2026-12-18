@@ -22,7 +22,7 @@ use tracing::debug;
 use super::{DaemonSnapshotSource, NativeHostError, NativeHostSnapshot, SnapshotFuture};
 
 /// Maximum JSON snapshot payload accepted over the local daemon IPC socket (256 KiB).
-pub(super) const MAX_DAEMON_IPC_BYTES: usize = 256 * 1024;
+pub const MAX_DAEMON_IPC_BYTES: usize = 256 * 1024;
 
 /// Required local pipe namespace prefix on Windows (`\\.\pipe\`).
 const WINDOWS_LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -32,7 +32,9 @@ const DAEMON_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Decodes and validates a daemon IPC JSON snapshot payload while enforcing the hard
 /// [`MAX_DAEMON_IPC_BYTES`] upper bound on all platforms (Unix sockets and Windows named pipes).
-pub(super) fn decode_daemon_snapshot_bytes(buf: &[u8]) -> Result<NativeHostSnapshot, NativeHostError> {
+pub(super) fn decode_daemon_snapshot_bytes(
+    buf: &[u8],
+) -> Result<NativeHostSnapshot, NativeHostError> {
     if buf.len() > MAX_DAEMON_IPC_BYTES {
         return Err(NativeHostError::FrameTooLarge {
             len: buf.len(),

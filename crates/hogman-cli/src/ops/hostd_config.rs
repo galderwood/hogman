@@ -20,6 +20,47 @@ use crate::state::{ClientStore, KeychainStore, validate_control_plane_url};
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
 use super::{load_or_init_master_seed, load_owner_secret_key, resolve_pen};
 
+/// Default production ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint.
+pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
+
+/// Returns `true` when `registry_url` points at the default production Hogman registry
+/// (`https://registry.hogman.network`).
+pub fn is_default_prod_registry(registry_url: &Url) -> bool {
+    registry_url.scheme() == "https"
+        && registry_url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("registry.hogman.network"))
+        && registry_url.port().is_none()
+}
+
+/// Resolves the default ACME `ns1` URL for `hogman hostd init-config` when `--acme-ns1` is omitted
+/// and `--no-acme` is `false`: defaults to [`DEFAULT_ACME_NS1_URL`] for HTTPS registries unless
+/// `allow_insecure_http` is active (preventing local HTTP test harnesses from hitting production).
+pub fn default_acme_ns1_for_init_config(
+    registry_url: &Url,
+    allow_insecure_http: bool,
+) -> Option<Url> {
+    if !allow_insecure_http && registry_url.scheme() == "https" {
+        Url::parse(DEFAULT_ACME_NS1_URL).ok()
+    } else {
+        None
+    }
+}
+
+/// Resolves the default ACME `ns1` URL used during automatic `hostd.json` initialization on
+/// server approval sync: uses [`DEFAULT_ACME_NS1_URL`] only for the default production registry,
+/// keeping custom/HTTP test registries ACME-free unless configured explicitly.
+pub fn default_acme_ns1_for_auto_init(
+    registry_url: &Url,
+    allow_insecure_http: bool,
+) -> Option<Url> {
+    if !allow_insecure_http && is_default_prod_registry(registry_url) {
+        Url::parse(DEFAULT_ACME_NS1_URL).ok()
+    } else {
+        None
+    }
+}
+
 /// Parameters for generating a ready-to-run `0600` `hostd.key` and `hostd.json`.
 #[derive(Debug, Clone)]
 pub struct InitHostdConfigRequest {
@@ -214,10 +255,11 @@ pub fn init_hostd_config(
     let shares_file_path = default_shares_file_path(&canonical_state_dir, &rec.group_id);
     let pid_file_path = default_hostd_pid_path(&shares_file_path);
 
-    let mut pen_slug_binding = rec
-        .pen_slug_binding
-        .clone()
-        .or_else(|| rec.directory.as_ref().and_then(|d| d.pen_slug_binding.clone()));
+    let mut pen_slug_binding = rec.pen_slug_binding.clone().or_else(|| {
+        rec.directory
+            .as_ref()
+            .and_then(|d| d.pen_slug_binding.clone())
+    });
     if let Some(ref st) = local_state {
         let valid_for_state = pen_slug_binding
             .as_ref()
@@ -362,7 +404,10 @@ pub fn refresh_hostd_config_pen_slug_binding(
     }
     let mut doc: serde_json::Value = serde_json::from_slice(&raw)?;
     let Some(obj) = doc.as_object_mut() else {
-        bail!("hostd config '{}' must be a JSON object", config_path.display());
+        bail!(
+            "hostd config '{}' must be a JSON object",
+            config_path.display()
+        );
     };
     let cfg_gid = obj
         .get("group_id")
@@ -377,7 +422,10 @@ pub fn refresh_hostd_config_pen_slug_binding(
     {
         return Ok(false);
     }
-    obj.insert("pen_slug_binding".to_owned(), serde_json::to_value(binding)?);
+    obj.insert(
+        "pen_slug_binding".to_owned(),
+        serde_json::to_value(binding)?,
+    );
     let updated_bytes = serde_json::to_vec_pretty(&doc)?;
     atomic_write_0600(config_path, &updated_bytes)?;
     Ok(true)
@@ -425,7 +473,10 @@ pub fn strip_stale_hostd_config_pen_slug_binding(
     }
     let mut doc: serde_json::Value = serde_json::from_slice(&raw)?;
     let Some(obj) = doc.as_object_mut() else {
-        bail!("hostd config '{}' must be a JSON object", config_path.display());
+        bail!(
+            "hostd config '{}' must be a JSON object",
+            config_path.display()
+        );
     };
     let cfg_gid = obj
         .get("group_id")
@@ -597,11 +648,8 @@ fn atomic_write_0600(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
 
     let mut rand_suffix = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(
-        &aws_lc_rs::rand::SystemRandom::new(),
-        &mut rand_suffix,
-    )
-    .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
 
     let base_name = target
         .file_name()

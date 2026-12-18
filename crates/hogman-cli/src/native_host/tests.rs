@@ -132,12 +132,11 @@ async fn watch_notification_during_partial_stdin_frame_causes_zero_corruption() 
     browser_tx.write_all(&list_wire[mid..]).await.unwrap();
     browser_tx.flush().await.unwrap();
 
-    let raw_list =
-        tokio::time::timeout(Duration::from_secs(1), read_native_frame(&mut browser_rx))
-            .await
-            .expect("list_pens reply timeout")
-            .expect("read list_pens")
-            .expect("frame");
+    let raw_list = tokio::time::timeout(Duration::from_secs(1), read_native_frame(&mut browser_rx))
+        .await
+        .expect("list_pens reply timeout")
+        .expect("read list_pens")
+        .expect("frame");
     assert_eq!(
         serde_json::from_slice::<NativeHostSnapshot>(&raw_list).unwrap(),
         initial
@@ -179,11 +178,14 @@ async fn watch_sender_drop_disables_watch_cleanly_without_spinning_or_starving_s
     write_native_frame(&mut browser_tx, &serde_json::json!({ "op": "list_pens" }))
         .await
         .expect("write list_pens");
-    let raw = tokio::time::timeout(Duration::from_millis(500), read_native_frame(&mut browser_rx))
-        .await
-        .expect("stdin starved after watch sender drop")
-        .expect("read list_pens")
-        .expect("frame");
+    let raw = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_native_frame(&mut browser_rx),
+    )
+    .await
+    .expect("stdin starved after watch sender drop")
+    .expect("read list_pens")
+    .expect("frame");
     assert_eq!(
         serde_json::from_slice::<NativeHostSnapshot>(&raw).unwrap(),
         initial
@@ -193,21 +195,26 @@ async fn watch_sender_drop_disables_watch_cleanly_without_spinning_or_starving_s
     write_native_frame(&mut browser_tx, &serde_json::json!({ "op": "watch" }))
         .await
         .expect("write watch again");
-    let _ = tokio::time::timeout(Duration::from_millis(500), read_native_frame(&mut browser_rx))
-        .await
-        .expect("second watch reply timeout")
-        .expect("read second watch")
-        .expect("frame");
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_native_frame(&mut browser_rx),
+    )
+    .await
+    .expect("second watch reply timeout")
+    .expect("read second watch")
+    .expect("frame");
 
     write_native_frame(&mut browser_tx, &serde_json::json!({ "op": "list_pens" }))
         .await
         .expect("write second list_pens");
-    let raw2 =
-        tokio::time::timeout(Duration::from_millis(500), read_native_frame(&mut browser_rx))
-            .await
-            .expect("second list_pens starved")
-            .expect("read second list_pens")
-            .expect("frame");
+    let raw2 = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_native_frame(&mut browser_rx),
+    )
+    .await
+    .expect("second list_pens starved")
+    .expect("read second list_pens")
+    .expect("frame");
     assert_eq!(
         serde_json::from_slice::<NativeHostSnapshot>(&raw2).unwrap(),
         initial
@@ -292,9 +299,8 @@ async fn unix_daemon_socket_bind_uses_atomic_staging_and_refuses_non_sockets_or_
     std::fs::create_dir_all(&real_dir).unwrap();
     let sym_dir = base.join("symdir");
     std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
-    let sym_parent_err =
-        UnixDaemonSnapshotServer::bind(sym_dir.join("daemon.sock"), snap1.clone())
-            .expect_err("must refuse symlink parent dir");
+    let sym_parent_err = UnixDaemonSnapshotServer::bind(sym_dir.join("daemon.sock"), snap1.clone())
+        .expect_err("must refuse symlink parent dir");
     assert!(matches!(
         sym_parent_err,
         NativeHostError::InsecureDaemonSocket(_)
@@ -303,8 +309,7 @@ async fn unix_daemon_socket_bind_uses_atomic_staging_and_refuses_non_sockets_or_
     // 4. Normal atomic bind tightens parent to 0o700, socket to 0o600, cleans staging dir.
     std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let real_sock = real_dir.join("daemon.sock");
-    let srv1 =
-        UnixDaemonSnapshotServer::bind(real_sock.clone(), snap1.clone()).expect("bind srv1");
+    let srv1 = UnixDaemonSnapshotServer::bind(real_sock.clone(), snap1.clone()).expect("bind srv1");
     assert_eq!(
         std::fs::symlink_metadata(&real_dir)
             .unwrap()
@@ -333,8 +338,7 @@ async fn unix_daemon_socket_bind_uses_atomic_staging_and_refuses_non_sockets_or_
     assert_eq!(src.fetch_snapshot().await.unwrap(), snap1);
 
     // 5. Re-binding over an existing socket atomically replaces it with zero gap.
-    let srv2 =
-        UnixDaemonSnapshotServer::bind(real_sock.clone(), snap2.clone()).expect("bind srv2");
+    let srv2 = UnixDaemonSnapshotServer::bind(real_sock.clone(), snap2.clone()).expect("bind srv2");
     assert_eq!(src.fetch_snapshot().await.unwrap(), snap2);
 
     srv2.shutdown().await;
@@ -410,7 +414,7 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
         vec!["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk"], // missing trailing slash
         vec!["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/popup.html"], // extra path
         vec!["chrome-extension://MGOKDOGEDAGOEJNJMJPMBCMICBMHPLKK/"], // uppercase
-        vec!["--parent-window=123"], // missing origin
+        vec!["--parent-window=123"],                                 // missing origin
         vec![
             "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
             "--parent-window=notanumber",
@@ -475,8 +479,12 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
 
     // argv[0] multi-call launcher detection.
     assert!(is_native_host_argv0(OsStr::new("hogman-native-host")));
-    assert!(is_native_host_argv0(OsStr::new("/var/lib/hogman/bin/hogman-native-host")));
-    assert!(is_native_host_argv0(OsStr::new(r"C:\hogman\bin\hogman-native-host.exe")));
+    assert!(is_native_host_argv0(OsStr::new(
+        "/var/lib/hogman/bin/hogman-native-host"
+    )));
+    assert!(is_native_host_argv0(OsStr::new(
+        r"C:\hogman\bin\hogman-native-host.exe"
+    )));
     assert!(is_native_host_argv0(OsStr::new("HOGMAN-NATIVE-HOST.EXE")));
     assert!(!is_native_host_argv0(OsStr::new("hogman")));
     assert!(!is_native_host_argv0(OsStr::new("/usr/local/bin/hogman")));
@@ -508,10 +516,22 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
 
     assert!(chrome_native_manifest_json(abs_bin, &[]).is_err());
     assert!(chrome_native_manifest_json(abs_bin, &["*"]).is_err());
-    assert!(chrome_native_manifest_json(Path::new("relative/hogman-native-host"), OFFICIAL_CHROME_EXTENSION_IDS).is_err());
+    assert!(
+        chrome_native_manifest_json(
+            Path::new("relative/hogman-native-host"),
+            OFFICIAL_CHROME_EXTENSION_IDS
+        )
+        .is_err()
+    );
     assert!(firefox_native_manifest_json(abs_bin, &[]).is_err());
     assert!(firefox_native_manifest_json(abs_bin, &["*"]).is_err());
-    assert!(firefox_native_manifest_json(Path::new("relative/hogman-native-host"), OFFICIAL_FIREFOX_EXTENSION_IDS).is_err());
+    assert!(
+        firefox_native_manifest_json(
+            Path::new("relative/hogman-native-host"),
+            OFFICIAL_FIREFOX_EXTENSION_IDS
+        )
+        .is_err()
+    );
 
     // Windows verbatim prefix `\\?\` is stripped cleanly in Chrome and Firefox manifest `path`.
     let win_verbatim = Path::new(r"\\?\C:\ProgramData\hogman\bin\hogman-native-host.exe");
@@ -549,4 +569,181 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
     );
     assert!(AllowedOrigins::from_dev_env_str("*").is_err());
     assert!(AllowedOrigins::from_dev_env_str("not-valid").is_err());
+}
+
+#[test]
+fn native_share_entry_validation_serialization_and_budget_trimming() {
+    // 1. Valid root and Sub-Pen shares round-trip cleanly and omit empty fields cleanly.
+    let mut pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    let root_share = NativeShareEntry::new(
+        "photos",
+        "Family Photos",
+        None,
+        "myfarm",
+        "p.hogpen.network",
+    )
+    .expect("valid root share");
+    assert_eq!(root_share.url, "https://photos--myfarm.p.hogpen.network/");
+    assert_eq!(root_share.subpen, None);
+
+    let subpen_share = NativeShareEntry::new(
+        "docs",
+        "Eng Docs",
+        Some("eng".to_owned()),
+        "myfarm",
+        "p.hogpen.network",
+    )
+    .expect("valid subpen share");
+    assert_eq!(
+        subpen_share.url,
+        "https://docs--eng--myfarm.p.hogpen.network/"
+    );
+    assert_eq!(subpen_share.subpen.as_deref(), Some("eng"));
+
+    pen.shares = vec![subpen_share.clone(), root_share.clone()];
+    let snap = NativeHostSnapshot::v2(vec![pen]);
+    snap.validate().expect("valid snapshot with shares");
+
+    let json = serde_json::to_string(&snap).unwrap();
+    assert!(json.contains("\"shares\""));
+    assert!(json.contains("https://photos--myfarm.p.hogpen.network/"));
+    assert!(json.contains("https://docs--eng--myfarm.p.hogpen.network/"));
+    let decoded: NativeHostSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, snap);
+
+    // 2. Legacy JSON without `shares` still deserializes cleanly, and empty `shares` is omitted.
+    let legacy_json = r#"{"ok":true,"version":"2","pens":[{"pen":"myfarm","apex":"p.hogpen.network","port":54321,"up":true}]}"#;
+    let legacy_snap: NativeHostSnapshot = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy_snap.pens[0].shares.is_empty());
+    let reencoded = serde_json::to_string(&legacy_snap).unwrap();
+    assert!(!reencoded.contains("\"shares\""));
+
+    // 3. Reject malformed, mismatched, cross-pen, off-apex, non-https, control-char, or BiDi shares.
+    let bad_shares = vec![
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "HTTP".to_owned(),
+            url: "http://photos--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "JS".to_owned(),
+            url: "javascript:alert(1)".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "No Slash".to_owned(),
+            url: "https://photos--myfarm.p.hogpen.network".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Extra Path".to_owned(),
+            url: "https://photos--myfarm.p.hogpen.network/admin/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Wrong Pen".to_owned(),
+            url: "https://photos--otherpen.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Wrong Apex".to_owned(),
+            url: "https://photos--myfarm.evil.example/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Multi Label".to_owned(),
+            url: "https://sub.photos--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Name Mismatch".to_owned(),
+            url: "https://other--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Subpen Mismatch".to_owned(),
+            url: "https://photos--eng--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "admin".to_owned(),
+            display_name: "Reserved".to_owned(),
+            url: "https://admin--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "Newline".to_owned(),
+            url: "https://photos--myfarm.p.hogpen.network/\n".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "   ".to_owned(),
+            url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "BiDi\u{202E}Spoof".to_owned(),
+            url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+        NativeShareEntry {
+            name: "photos".to_owned(),
+            display_name: "x".repeat(65),
+            url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        },
+    ];
+
+    for bad in bad_shares {
+        let mut p = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+        p.shares = vec![bad.clone()];
+        let err = NativeHostSnapshot::v2(vec![p])
+            .validate()
+            .expect_err(&format!("expected validation failure for {bad:?}"));
+        assert!(matches!(err, NativeHostError::InvalidSnapshot(_)));
+    }
+
+    // 4. Duplicate share URLs within one pen must fail validation.
+    let mut dup_pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    dup_pen.shares = vec![root_share.clone(), root_share];
+    assert!(matches!(
+        NativeHostSnapshot::v2(vec![dup_pen]).validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    // 5. Exceeding MAX_NATIVE_SHARES_PER_PEN fails validation; trim_shares_to_fit caps cleanly.
+    let mut big_pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
+    for i in 0..=MAX_NATIVE_SHARES_PER_PEN {
+        big_pen.shares.push(
+            NativeShareEntry::new(
+                format!("app{i:03}"),
+                format!("App {i:03}"),
+                None,
+                "myfarm",
+                "p.hogpen.network",
+            )
+            .unwrap(),
+        );
+    }
+    let mut big_snap = NativeHostSnapshot::v2(vec![big_pen]);
+    assert!(matches!(
+        big_snap.validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+    big_snap.trim_shares_to_fit(1024);
+    big_snap.validate().expect("trimmed snapshot is valid");
+    assert!(serde_json::to_vec(&big_snap).unwrap().len() <= 1024);
+    assert_eq!(big_snap.pens.len(), 1, "pen entry must never be dropped");
 }

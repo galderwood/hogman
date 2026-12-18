@@ -4,11 +4,15 @@ import test from "node:test";
 import { BADGE_COLORS, HOST_PERMISSION_ORIGINS, NATIVE_HOST, STORAGE_KEYS } from "../src/shared/constants.js";
 import {
   applyBadge,
+  buildPenHomeHref,
   computeBadge,
   createInitialState,
   createSerializedRunner,
   describePenDetail,
   formatErrorMessage,
+  getRenderablePenShares,
+  isPenActiveForLinks,
+  sanitizeNativeShares,
 } from "../src/shared/state.js";
 
 test("shared constants and initial state defaults", () => {
@@ -177,4 +181,143 @@ test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(formatErrorMessage("raw string"), "raw string");
   assert.equal(formatErrorMessage(null, "fallback"), "fallback");
   assert.equal(formatErrorMessage("", "fallback"), "fallback");
+});
+
+test("sanitizeNativeShares strictly accepts matching V2 https URLs and rejects malicious/mismatched entries", () => {
+  const shares = sanitizeNativeShares(
+    [
+      {
+        name: "photos",
+        display_name: "Family Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      {
+        name: "docs",
+        display_name: "Eng Docs",
+        url: "https://docs--eng--myfarm.p.hogpen.network/",
+        subpen: "eng",
+      },
+      // Duplicate URL must be deduplicated.
+      {
+        name: "photos",
+        display_name: "Duplicate Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      // Blank display_name falls back to share name.
+      {
+        name: "wiki",
+        display_name: "   ",
+        url: "https://wiki--myfarm.p.hogpen.network/",
+      },
+      // Malicious / malformed URLs MUST all be dropped:
+      { name: "xss", display_name: "JS", url: "javascript:alert(1)" },
+      { name: "plain", display_name: "HTTP", url: "http://plain--myfarm.p.hogpen.network/" },
+      { name: "evil", display_name: "Off Apex", url: "https://evil--myfarm.evil.com/" },
+      { name: "other", display_name: "Wrong Pen", url: "https://other--otherpen.p.hogpen.network/" },
+      { name: "multi", display_name: "Multi Label", url: "https://a.multi--myfarm.p.hogpen.network/" },
+      { name: "admin", display_name: "Reserved", url: "https://admin--myfarm.p.hogpen.network/" },
+      { name: "path", display_name: "Path", url: "https://path--myfarm.p.hogpen.network/foo" },
+      { name: "query", display_name: "Query", url: "https://query--myfarm.p.hogpen.network/?a=1/" },
+      { name: "port", display_name: "Port", url: "https://port--myfarm.p.hogpen.network:8443/" },
+      { name: "auth", display_name: "Userinfo", url: "https://user@auth--myfarm.p.hogpen.network/" },
+      { name: "noslash", display_name: "No Slash", url: "https://noslash--myfarm.p.hogpen.network" },
+      { name: "mismatch", display_name: "Slug Mismatch", url: "https://other--myfarm.p.hogpen.network/" },
+      { name: "spbad", display_name: "Subpen Mismatch", url: "https://spbad--eng--myfarm.p.hogpen.network/" },
+      { name: "bidi", display_name: "Safe\u202ESpoof", url: "https://bidi--myfarm.p.hogpen.network/" },
+      { name: "ctrl", display_name: "Bad\nName", url: "https://ctrl--myfarm.p.hogpen.network/" },
+      { name: "toolong", display_name: "a".repeat(65), url: "https://toolong--myfarm.p.hogpen.network/" },
+    ],
+    "myfarm",
+    "p.hogpen.network",
+  );
+
+  assert.deepEqual(shares, [
+    {
+      name: "photos",
+      display_name: "Family Photos",
+      url: "https://photos--myfarm.p.hogpen.network/",
+    },
+    {
+      name: "docs",
+      display_name: "Eng Docs",
+      url: "https://docs--eng--myfarm.p.hogpen.network/",
+      subpen: "eng",
+    },
+    {
+      name: "wiki",
+      display_name: "wiki",
+      url: "https://wiki--myfarm.p.hogpen.network/",
+    },
+  ]);
+
+  // Wrong apex on the pen itself yields empty array.
+  assert.deepEqual(
+    sanitizeNativeShares(
+      [{ name: "app", display_name: "App", url: "https://app--myfarm.evil.com/" }],
+      "myfarm",
+      "evil.com",
+    ),
+    [],
+  );
+});
+
+test("getRenderablePenShares fails closed for disabled, down, paused, squatted, deleted, and quarantined pens", () => {
+  const validShares = [
+    {
+      name: "photos",
+      display_name: "Family Photos",
+      url: "https://photos--myfarm.p.hogpen.network/",
+    },
+  ];
+  const activeEntry = {
+    pen: "myfarm",
+    apex: "p.hogpen.network",
+    zone: "myfarm.p.hogpen.network",
+    port: 54321,
+    up: true,
+    allowedByProfile: true,
+    routeStatus: "active",
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+    shares: validShares,
+  };
+
+  assert.deepEqual(getRenderablePenShares(activeEntry), validShares);
+  assert.deepEqual(getRenderablePenShares(activeEntry, { paused: true }), []);
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, allowedByProfile: false, routeStatus: "disabled" }),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, up: false, port: 0, routeStatus: "down" }),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, up: false, routeStatus: "offline" }),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, quarantined: true, routeStatus: "quarantined" }),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, deleted: true, routeStatus: "deleted" }),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, squatted: true, routeStatus: "squatted" }),
+    [],
+  );
+
+  assert.equal(isPenActiveForLinks(activeEntry), true);
+  assert.equal(isPenActiveForLinks(activeEntry, { paused: true }), false);
+  assert.equal(isPenActiveForLinks({ ...activeEntry, allowedByProfile: false }), false);
+  assert.equal(isPenActiveForLinks({ ...activeEntry, apex: "evil.example" }), false);
+
+  assert.equal(buildPenHomeHref("myfarm"), "home.html#pen=myfarm");
+  assert.equal(buildPenHomeHref("42farm"), "home.html#pen=42farm");
+  assert.equal(buildPenHomeHref("../evil"), "home.html");
+  assert.equal(buildPenHomeHref("bad--slug"), "home.html");
+  assert.equal(buildPenHomeHref(""), "home.html");
 });

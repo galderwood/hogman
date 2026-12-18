@@ -43,7 +43,10 @@ fn pairing_code_has_at_least_64_bits_entropy_and_5_failure_lockout() {
     let new_code = mgr.regenerate().expect("regenerate");
     assert_ne!(&*new_code, &*code);
     assert!(!mgr.is_locked_out());
-    assert_eq!(mgr.verify_and_consume(&new_code), PairingVerifyResult::Valid);
+    assert_eq!(
+        mgr.verify_and_consume(&new_code),
+        PairingVerifyResult::Valid
+    );
     // Single-use: replaying the same code fails.
     assert_eq!(
         mgr.verify_and_consume(&new_code),
@@ -118,7 +121,10 @@ async fn connect_authed_ws(
     let (mut ws, resp) = tokio_websockets::ClientBuilder::from_uri(uri)
         .add_header(header::ORIGIN, HeaderValue::from_str(&origin).unwrap())
         .unwrap()
-        .add_header(HEADER_SEC_FETCH_SITE, HeaderValue::from_static("same-origin"))
+        .add_header(
+            HEADER_SEC_FETCH_SITE,
+            HeaderValue::from_static("same-origin"),
+        )
         .unwrap()
         .connect()
         .await
@@ -203,7 +209,10 @@ async fn post_logout_immediately_terminates_active_ws_for_revoked_session_only()
         "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n"
     );
     let logout_resp = http_exchange(addr, logout_req.as_bytes()).await;
-    assert!(logout_resp.starts_with("HTTP/1.1 200 OK"), "got: {logout_resp}");
+    assert!(
+        logout_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {logout_resp}"
+    );
 
     // WS 1 MUST immediately close!
     let ws1_next = tokio::time::timeout(Duration::from_secs(1), ws1.next())
@@ -211,7 +220,10 @@ async fn post_logout_immediately_terminates_active_ws_for_revoked_session_only()
         .expect("WS 1 did not close immediately on logout");
     match ws1_next {
         None => {}
-        Some(Ok(msg)) => assert!(msg.is_close(), "expected Close frame on logout, got: {msg:?}"),
+        Some(Ok(msg)) => assert!(
+            msg.is_close(),
+            "expected Close frame on logout, got: {msg:?}"
+        ),
         Some(Err(_)) => {}
     }
 
@@ -404,8 +416,7 @@ fn terminal_confirm_gate_hides_verify_code_requires_sas_entry_and_exact_server_c
         kind: OwnerMutationKind::ApproveDevice,
         pen_slug: "myfarm".to_owned(),
         target: "AAAA-BBBB-CCCC-DDDD".to_owned(),
-        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm"
-            .to_owned(),
+        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
         expected_verify_code: None,
@@ -446,7 +457,8 @@ fn terminal_confirm_gate_hides_verify_code_requires_sas_entry_and_exact_server_c
     ] {
         let mut out = Vec::new();
         let mut reader = std::io::Cursor::new(bad_code);
-        let decision = TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut reader, &mut out);
+        let decision =
+            TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut reader, &mut out);
         match decision {
             OwnerConfirmDecision::Denied(reason) => {
                 assert!(
@@ -530,8 +542,7 @@ fn terminal_confirm_gate_hides_verify_code_requires_sas_entry_and_exact_server_c
         kind: OwnerMutationKind::ApproveDevice,
         pen_slug: "myfarm".to_owned(),
         target: "CCCC-DDDD-EEEE-FFFF (fedcba9876543210)".to_owned(),
-        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm"
-            .to_owned(),
+        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
         expected_verify_code: Some(123_456),
@@ -568,6 +579,13 @@ fn html_and_js_assets_preserve_strict_csp_and_zero_inner_html() {
     assert!(!html::ADMIN_APP_JS.contains("innerHTML"));
     assert!(!html::ADMIN_APP_JS.contains("outerHTML"));
     assert!(!html::ADMIN_APP_JS.contains("insertAdjacentHTML"));
+    assert!(!html::ADMIN_PAIR_BOOTSTRAP_JS.contains("innerHTML"));
+    assert!(!html::ADMIN_PAIR_BOOTSTRAP_JS.contains("outerHTML"));
+    assert!(!html::ADMIN_PAIR_BOOTSTRAP_JS.contains("insertAdjacentHTML"));
+    assert!(
+        html::ADMIN_APP_JS.contains("Proxy: running (127.0.0.1:"),
+        "ADMIN_APP_JS must display clear running proxy badge"
+    );
     assert!(
         html::ADMIN_APP_JS
             .matches("Waiting for terminal confirmation...")
@@ -627,7 +645,8 @@ fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
         "prompt must contain zero TAB (0x09) bytes"
     );
     assert!(
-        out.iter().all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b)),
+        out.iter()
+            .all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b)),
         "prompt must contain strictly printable ASCII plus fixed structural newlines"
     );
 
@@ -681,7 +700,11 @@ fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
     let mut overlong_out = Vec::new();
     let mut yes_reader = std::io::Cursor::new(b"yes\n");
     assert_eq!(
-        TerminalOwnerConfirmGate::evaluate_prompt_io(&overlong_req, &mut yes_reader, &mut overlong_out),
+        TerminalOwnerConfirmGate::evaluate_prompt_io(
+            &overlong_req,
+            &mut yes_reader,
+            &mut overlong_out
+        ),
         OwnerConfirmDecision::Denied(confirm::OVER_LENGTH_FIELD_DENIAL_MSG.to_owned())
     );
     assert!(
@@ -815,7 +838,11 @@ async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mu
         "POST /api/actions/invite HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    assert!(http_exchange(addr, cross_req.as_bytes()).await.starts_with("HTTP/1.1 403"));
+    assert!(
+        http_exchange(addr, cross_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
 
     // Valid same-origin Bearer POST /api/actions/invite succeeds and NEVER returns submit_token/bind_key.
     let ok_req = format!(
@@ -831,7 +858,8 @@ async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mu
     assert!(!ok_resp.contains("invite_meta_key"));
 
     // #4388: Browser MUST NOT be allowed to supply `is_host` to upgrade a device on /api/actions/approve!
-    let spoof_is_host = r#"{"pen":"myfarm","invite_id":"00112233445566778899aabbccddeeff","is_host":true}"#;
+    let spoof_is_host =
+        r#"{"pen":"myfarm","invite_id":"00112233445566778899aabbccddeeff","is_host":true}"#;
     let spoof_req = format!(
         "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{spoof_is_host}",
         spoof_is_host.len()
@@ -843,7 +871,10 @@ async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mu
     );
 
     // RotateOwner and RotateRecoveryKey MUST return 400 Bad Request when action_executor is active.
-    for kind in [OwnerMutationKind::RotateOwner, OwnerMutationKind::RotateRecoveryKey] {
+    for kind in [
+        OwnerMutationKind::RotateOwner,
+        OwnerMutationKind::RotateRecoveryKey,
+    ] {
         let mut_body = serde_json::to_string(&OwnerMutationRequest {
             kind,
             pen_slug: "myfarm".to_owned(),
@@ -859,7 +890,10 @@ async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mu
             mut_body.len()
         );
         let resp = http_exchange(addr, mut_req.as_bytes()).await;
-        assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {kind:?}, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for {kind:?}, got: {resp}"
+        );
         assert!(resp.contains("hogman recover"));
     }
 
@@ -997,7 +1031,8 @@ async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
 }
 
 #[tokio::test]
-async fn c1_all_mutating_and_signing_routes_return_403_under_deny_all_gate_while_sync_returns_200() {
+async fn c1_all_mutating_and_signing_routes_return_403_under_deny_all_gate_while_sync_returns_200()
+{
     use std::sync::atomic::Ordering;
 
     let stub = Arc::new(StubExecutor::default());
@@ -1135,4 +1170,212 @@ async fn c2_owner_mutate_ignores_browser_summary_and_reactivated_devices_even_wi
     }
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_pair_form_auto_launch_lifecycle_and_origin_enforcement() {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-admin-pair-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let server = AdminUiServer::start(AdminUiConfig {
+        state_dir: Some(state_dir.clone()),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start admin ui");
+    let addr = server.local_addr();
+    let port = addr.port();
+    let code = server.initial_pairing_code().to_owned();
+
+    // 1. Create ephemeral 0600 launcher file and verify permissions + escaped form content.
+    let launch_path = server
+        .create_auto_launch_file(&state_dir, Duration::from_secs(10))
+        .expect("create auto-launch file");
+    assert!(launch_path.exists());
+    let file_name = launch_path.file_name().unwrap().to_str().unwrap();
+    assert!(file_name.starts_with("admin-launch-") && file_name.ends_with(".html"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&launch_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "auto-launch HTML file MUST be strictly 0600");
+    }
+    let launch_html = std::fs::read_to_string(&launch_path).unwrap();
+    assert!(launch_html.contains(&format!("action=\"http://127.0.0.1:{port}/pair\"")));
+    assert!(launch_html.contains(&format!("value=\"{code}\"")));
+    assert!(launch_html.contains("document.forms[0].submit()"));
+
+    // 2. `/api/*` endpoints MUST STILL reject `Origin: null` with 403!
+    let api_login_body = format!("{{\"code\":\"{code}\"}}");
+    let api_null_origin = format!(
+        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{api_login_body}",
+        api_login_body.len()
+    );
+    assert!(
+        http_exchange(addr, api_null_origin.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 403"),
+        "/api/login MUST reject Origin: null"
+    );
+    let api_sync_body = r#"{"pen":"myfarm"}"#;
+    let api_sync_null = format!(
+        "POST /api/actions/sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{api_sync_body}",
+        api_sync_body.len()
+    );
+    assert!(
+        http_exchange(addr, api_sync_null.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 403"),
+        "/api/actions/sync MUST reject Origin: null"
+    );
+
+    // 3. `POST /pair` rejects third-party Origin, embedded iframe dest, and >1 KiB payloads.
+    let valid_form = format!("code={code}");
+    let evil_origin_req = format!(
+        "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_form}",
+        valid_form.len()
+    );
+    assert!(
+        http_exchange(addr, evil_origin_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let iframe_req = format!(
+        "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_form}",
+        valid_form.len()
+    );
+    assert!(
+        http_exchange(addr, iframe_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let huge_form = format!("code={}", "A".repeat(1200));
+    let huge_req = format!(
+        "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge_form}",
+        huge_form.len()
+    );
+    assert!(
+        http_exchange(addr, huge_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 413")
+    );
+
+    // 4. Invalid pairing code on `POST /pair` returns 401 and preserves the launch file & valid code.
+    let bad_form = "code=AAAA-AAAA-AAAA-AAAA";
+    let bad_req = format!(
+        "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_form}",
+        bad_form.len()
+    );
+    assert!(
+        http_exchange(addr, bad_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(launch_path.exists());
+
+    // 5. Valid single-use pairing code on `POST /pair` with `Origin: null` succeeds ONCE,
+    //    deletes the temp 0600 launcher file immediately, preserves strict CSP + zero Set-Cookie,
+    //    and mints a valid Bearer token accepted by `/api/status`!
+    let ok_req = format!(
+        "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_form}",
+        valid_form.len()
+    );
+    let ok_resp = http_exchange(addr, ok_req.as_bytes()).await;
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK"),
+        "POST /pair with valid code must succeed: {ok_resp}"
+    );
+    let ok_lower = ok_resp.to_ascii_lowercase();
+    assert!(ok_lower.contains("cache-control: no-store"));
+    assert!(ok_lower.contains("referrer-policy: no-referrer"));
+    assert!(ok_lower.contains("script-src 'self'"));
+    assert!(!ok_lower.contains("unsafe-inline"));
+    assert!(!ok_lower.contains("set-cookie:"));
+    assert!(
+        ok_resp.contains("src=\"/pair-bootstrap.js\""),
+        "POST /pair HTML must load external /pair-bootstrap.js under strict CSP"
+    );
+    assert!(
+        !launch_path.exists(),
+        "temp 0600 launch file MUST be deleted immediately once paired"
+    );
+
+    // Extract minted 64-hex token from bootstrap meta tag and verify `/api/status` accepts it.
+    let marker = "name=\"hogman-session-token\" content=\"";
+    let start = ok_resp.find(marker).expect("bootstrap meta token present") + marker.len();
+    let minted_token = &ok_resp[start..start + 64];
+    assert!(minted_token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let status_req = format!(
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {minted_token}\r\nConnection: close\r\n\r\n"
+    );
+    assert!(
+        http_exchange(addr, status_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 200 OK"),
+        "token minted by POST /pair must authenticate /api/status"
+    );
+
+    // Confirm `/pair-bootstrap.js` serves cleanly.
+    let js_req = format!(
+        "GET /pair-bootstrap.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let js_resp = http_exchange(addr, js_req.as_bytes()).await;
+    assert!(js_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(js_resp.contains("hogman_admin_bearer_token"));
+
+    // 6. Replaying the same single-use pairing code to `POST /pair` MUST fail with 401!
+    let replay_resp = http_exchange(addr, ok_req.as_bytes()).await;
+    assert!(
+        replay_resp.starts_with("HTTP/1.1 401"),
+        "replaying single-use code on POST /pair MUST return 401, got: {replay_resp}"
+    );
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn auto_launch_file_is_deleted_on_timer_and_on_server_drop() {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-admin-drop-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Background timer deletes unconsumed file promptly.
+    let server = AdminUiServer::start(AdminUiConfig {
+        state_dir: Some(state_dir.clone()),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start admin ui");
+    let timed_path = server
+        .create_auto_launch_file(&state_dir, Duration::from_millis(60))
+        .expect("create timed launch file");
+    assert!(timed_path.exists());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while timed_path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background timer must delete unconsumed auto-launch file");
+
+    // 2. Dropping AdminUiServer synchronously deletes any active launch file immediately.
+    let drop_path = server
+        .create_auto_launch_file(&state_dir, Duration::from_secs(60))
+        .expect("create drop launch file");
+    assert!(drop_path.exists());
+    drop(server);
+    assert!(
+        !drop_path.exists(),
+        "AdminUiServer::drop MUST delete active auto-launch file immediately"
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

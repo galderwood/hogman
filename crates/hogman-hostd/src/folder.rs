@@ -2,8 +2,8 @@
 //!
 //! Security contracts (V1 parity + V2 Blueprint Section 4.3.3):
 //! - All filesystem access is strictly confined to a `cap_std::fs::Dir` handle.
-//! - Pre-rejects `:`, `\`, NUL (`\0`), `..`, and non-root trailing `/` segments
-//!   BEFORE touching the filesystem.
+//! - Pre-rejects `:`, `\`, NUL (`\0`), `..`, and empty segments BEFORE touching
+//!   the filesystem, and rejects trailing `/` on regular files.
 //! - Component-wise `noDotfiles` check rejects any path component — AND any
 //!   intra-folder symlink target component — starting with `.` (blocks `.git`,
 //!   `.git/config`, `.env`, etc.) as well as symlinks escaping the root directory.
@@ -11,11 +11,15 @@
 //!   `cap_std::fs::OpenOptionsExt::custom_flags` and asserts
 //!   `metadata.file_type().is_file()` before reading, defeating planted FIFO
 //!   deadlocks and TOCTOU symlink swaps cleanly.
-//! - Enforces mandatory `Content-Disposition: attachment` for active web types
-//!   (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`, `.js`, `.mjs`),
-//!   `Content-Security-Policy: sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'`,
-//!   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-//!   `Origin-Agent-Cluster: ?1`, and zero `Set-Cookie` headers.
+//! - Default static-site mode (`download_only = false`): serves confined `index.html`
+//!   files directly for directory requests (`/` or `/subdir/`), falls back to directory
+//!   listing when `allow_directory_listing` is enabled, serves web/media assets inline
+//!   with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+//!   `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
+//! - Opt-in strict drop mode (`download_only = true`): never auto-serves `index.html`,
+//!   enforces `Content-Disposition: attachment` for active web types
+//!   (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`, `.js`, `.mjs`), and enforces
+//!   `Content-Security-Policy: sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'`.
 //! - Supports single-range-only `Range:` requests (`206 Partial Content`), rejecting
 //!   multi-range amplification with `416 Range Not Satisfiable`, and streams file
 //!   bytes in bounded `64 KiB` chunks with cancellation support.
@@ -44,7 +48,7 @@ const MAX_SYMLINK_HOPS: usize = 16;
 /// Bounded streaming read chunk size (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Mandatory sandbox Content-Security-Policy applied to all static folder responses.
+/// Sandbox Content-Security-Policy applied to all responses in strict `download_only` mode.
 pub const FOLDER_SANDBOX_CSP: &str =
     "sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'";
 
@@ -67,40 +71,55 @@ pub fn empty_body() -> HostdBody {
 pub struct ConfinedFolderServer {
     root: Arc<Dir>,
     allow_directory_listing: bool,
+    download_only: bool,
 }
 
 impl fmt::Debug for ConfinedFolderServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfinedFolderServer")
             .field("allow_directory_listing", &self.allow_directory_listing)
+            .field("download_only", &self.download_only)
             .finish_non_exhaustive()
     }
 }
 
 impl ConfinedFolderServer {
     /// Validates `root_dir` against sensitive/dot-prefixed root bans and symlink traversal
-    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and returns a confined
-    /// `cap-std` folder handler.
+    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and static-site mode
+    /// (`download_only = false`), returning a confined `cap-std` folder handler.
     pub fn open(root_dir: &Path, allow_directory_listing: bool) -> Result<Self> {
-        Self::open_with_policy(
+        Self::open_with_options(
             root_dir,
             allow_directory_listing,
+            false,
             &crate::config::TargetValidationPolicy::default(),
         )
     }
 
     /// Validates `root_dir` against `policy` (including `forbidden_folder_roots`, dot-prefixed
-    /// components, `$HOME`, system sensitive dirs, and symlink traversal) and returns a
-    /// confined `cap-std` folder handler.
+    /// components, `$HOME`, system sensitive dirs, and symlink traversal) in default static-site
+    /// mode (`download_only = false`), returning a confined `cap-std` folder handler.
     pub fn open_with_policy(
         root_dir: &Path,
         allow_directory_listing: bool,
+        policy: &crate::config::TargetValidationPolicy,
+    ) -> Result<Self> {
+        Self::open_with_options(root_dir, allow_directory_listing, false, policy)
+    }
+
+    /// Validates `root_dir` against `policy` and returns a confined `cap-std` folder handler
+    /// with explicit directory-listing and strict `download_only` options.
+    pub fn open_with_options(
+        root_dir: &Path,
+        allow_directory_listing: bool,
+        download_only: bool,
         policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Self> {
         let dir = crate::config::open_validated_folder_dir(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
             allow_directory_listing,
+            download_only,
         })
     }
 
@@ -127,21 +146,26 @@ impl ConfinedFolderServer {
         cancel: CancellationToken,
         share_permit: Option<OwnedSemaphorePermit>,
     ) -> Response<HostdBody> {
+        let download_only = self.download_only;
         if *method != Method::GET && *method != Method::HEAD {
-            let mut resp = plain_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+            let mut resp = plain_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed\n",
+                download_only,
+            );
             resp.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
             return resp;
         }
         let is_head = *method == Method::HEAD;
 
-        let parsed_segments = match decode_and_validate_request_path(raw_uri_path) {
-            Ok(segs) => segs,
+        let parsed = match decode_and_validate_request_path(raw_uri_path) {
+            Ok(p) => p,
             Err(PathRejectReason::BadRequest) => {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n");
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", download_only);
             }
             Err(PathRejectReason::Forbidden) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n");
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", download_only);
             }
         };
 
@@ -156,29 +180,40 @@ impl ConfinedFolderServer {
         // Run filesystem metadata walk + non-blocking open inside spawn_blocking so
         // async executor threads are never blocked on disk I/O.
         let open_outcome = tokio::task::spawn_blocking(move || {
-            open_confined_target(&root, &parsed_segments, allow_listing)
+            open_confined_target(
+                &root,
+                &parsed.segments,
+                parsed.trailing_slash,
+                allow_listing,
+                download_only,
+            )
         })
         .await;
 
         let target = match open_outcome {
             Ok(Ok(t)) => t,
+            Ok(Err(FolderError::BadRequest)) => {
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", download_only);
+            }
             Ok(Err(FolderError::NotFound)) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n");
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", download_only);
             }
             Ok(Err(FolderError::Forbidden)) => {
-                return plain_response(StatusCode::FORBIDDEN, "forbidden\n");
+                return plain_response(StatusCode::FORBIDDEN, "forbidden\n", download_only);
             }
             Ok(Err(FolderError::Io(err))) => {
                 tracing::warn!(%err, "static folder filesystem error");
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
+                    download_only,
                 );
             }
             Err(_) => {
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
+                    download_only,
                 );
             }
         };
@@ -194,7 +229,7 @@ impl ConfinedFolderServer {
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
                     .header(header::CONTENT_LENGTH, len.to_string());
-                builder = apply_folder_security_headers(builder);
+                builder = apply_folder_security_headers(builder, download_only);
                 let body = if is_head {
                     empty_body()
                 } else {
@@ -208,8 +243,8 @@ impl ConfinedFolderServer {
                 file_len,
             } => {
                 let content_type = detect_mime_type(&file_name);
-                let attachment_needed =
-                    is_active_web_extension(&file_name) || is_active_web_mime(content_type);
+                let attachment_needed = download_only
+                    && (is_active_web_extension(&file_name) || is_active_web_mime(content_type));
 
                 let byte_range = match range_header.as_deref() {
                     None => ResolvedRange::Full { len: file_len },
@@ -224,7 +259,7 @@ impl ConfinedFolderServer {
                                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                                 .header(header::CONTENT_RANGE, format!("bytes */{file_len}"))
                                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
-                            builder = apply_folder_security_headers(builder);
+                            builder = apply_folder_security_headers(builder, download_only);
                             return builder
                                 .body(full_body("range not satisfiable\n"))
                                 .expect("416 response build");
@@ -257,7 +292,7 @@ impl ConfinedFolderServer {
                         format!("attachment; filename=\"{safe_name}\""),
                     );
                 }
-                builder = apply_folder_security_headers(builder);
+                builder = apply_folder_security_headers(builder, download_only);
 
                 let body = if is_head || length == 0 {
                     empty_body()
@@ -279,9 +314,16 @@ enum PathRejectReason {
 
 #[derive(Debug)]
 enum FolderError {
+    BadRequest,
     NotFound,
     Forbidden,
     Io(io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRequestPath {
+    segments: Vec<String>,
+    trailing_slash: bool,
 }
 
 enum OpenedTarget {
@@ -316,9 +358,14 @@ enum ResolvedRange {
 /// - `:` (Windows drive letters / NTFS alternate data streams)
 /// - `\` (Windows path separators / traversal confusion)
 /// - `..` and `.` path segments
-/// - non-root trailing `/` segments and empty segments (`//`)
+/// - empty segments (`//`) including double trailing slashes (`/dir//`)
 /// - any component starting with `.` (`noDotfiles`: `.git`, `.env`, etc.)
-fn decode_and_validate_request_path(raw_uri_path: &str) -> std::result::Result<Vec<String>, PathRejectReason> {
+///
+/// Permits a single trailing `/` on directory paths (e.g. `/` or `/subdir/`);
+/// trailing `/` on regular files is rejected with `400 Bad Request` during lookup.
+fn decode_and_validate_request_path(
+    raw_uri_path: &str,
+) -> std::result::Result<ParsedRequestPath, PathRejectReason> {
     if !raw_uri_path.starts_with('/') {
         return Err(PathRejectReason::BadRequest);
     }
@@ -331,16 +378,22 @@ fn decode_and_validate_request_path(raw_uri_path: &str) -> std::result::Result<V
 
     // Root directory request "/" -> empty segment list.
     if decoded == "/" {
-        return Ok(Vec::new());
+        return Ok(ParsedRequestPath {
+            segments: Vec::new(),
+            trailing_slash: true,
+        });
     }
 
-    // Pre-reject trailing '/' on non-root paths before opening!
-    if decoded.ends_with('/') {
+    let (trimmed, trailing_slash) = match decoded.strip_suffix('/') {
+        Some(s) => (s, true),
+        None => (decoded.as_str(), false),
+    };
+    if trimmed.is_empty() || trimmed.ends_with('/') {
         return Err(PathRejectReason::BadRequest);
     }
 
     let mut segments = Vec::new();
-    for seg in decoded[1..].split('/') {
+    for seg in trimmed[1..].split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(PathRejectReason::BadRequest);
         }
@@ -349,7 +402,10 @@ fn decode_and_validate_request_path(raw_uri_path: &str) -> std::result::Result<V
         }
         segments.push(seg.to_owned());
     }
-    Ok(segments)
+    Ok(ParsedRequestPath {
+        segments,
+        trailing_slash,
+    })
 }
 
 fn percent_decode_strict(raw: &str) -> Option<String> {
@@ -412,7 +468,10 @@ fn resolve_confined_segments(
             resolved.pop();
             continue;
         }
-        if seg.contains('\0') || seg.contains('\\') || seg.contains(':') || is_dotfile_component(&seg)
+        if seg.contains('\0')
+            || seg.contains('\\')
+            || seg.contains(':')
+            || is_dotfile_component(&seg)
         {
             return Err(FolderError::NotFound);
         }
@@ -425,7 +484,9 @@ fn resolve_confined_segments(
             if hops > MAX_SYMLINK_HOPS {
                 return Err(FolderError::NotFound);
             }
-            let target_path = root.read_link_contents(&candidate).map_err(|_| FolderError::NotFound)?;
+            let target_path = root
+                .read_link_contents(&candidate)
+                .map_err(|_| FolderError::NotFound)?;
             let target_str = target_path.to_str().ok_or(FolderError::NotFound)?;
 
             if target_str.is_empty()
@@ -476,53 +537,13 @@ fn map_cap_err(err: io::Error) -> FolderError {
     }
 }
 
-/// Opens a validated confined file or directory under `root`.
-///
-/// For regular files on Unix, passes `O_NONBLOCK | O_NOFOLLOW` via
-/// `cap_std::fs::OpenOptionsExt::custom_flags` and asserts
-/// `metadata.file_type().is_file()` before returning — guaranteeing that a planted
-/// FIFO never deadlocks and never gets read.
-fn open_confined_target(
+/// Opens a confined regular file under `root` using `O_NONBLOCK | O_NOFOLLOW` on Unix
+/// and asserting `metadata.file_type().is_file()` before returning.
+fn open_confined_regular_file(
     root: &Dir,
-    segments: &[String],
-    allow_directory_listing: bool,
+    rel_path: &Path,
+    file_name: String,
 ) -> std::result::Result<OpenedTarget, FolderError> {
-    let resolved = resolve_confined_segments(root, segments)?;
-
-    if resolved.is_empty() {
-        if !allow_directory_listing {
-            return Err(FolderError::NotFound);
-        }
-        let entries = list_safe_dir_entries(root, &[])?;
-        return Ok(OpenedTarget::Directory {
-            display_path: "/".to_owned(),
-            entries,
-        });
-    }
-
-    let mut rel_path = PathBuf::new();
-    for seg in &resolved {
-        rel_path.push(seg);
-    }
-
-    // Check symlink_metadata first to distinguish directories cleanly without opening a FIFO.
-    let lmeta = root.symlink_metadata(&rel_path).map_err(map_cap_err)?;
-    if lmeta.file_type().is_symlink() {
-        // TOCTOU: replaced with symlink after resolution!
-        return Err(FolderError::Forbidden);
-    }
-    if lmeta.is_dir() {
-        if !allow_directory_listing {
-            return Err(FolderError::NotFound);
-        }
-        let entries = list_safe_dir_entries(root, &resolved)?;
-        let display_path = format!("/{}", resolved.join("/"));
-        return Ok(OpenedTarget::Directory {
-            display_path,
-            entries,
-        });
-    }
-
     // Open with O_NONBLOCK | O_NOFOLLOW on Unix so planted FIFOs return immediately
     // without blocking for a writer and TOCTOU symlinks fail with ELOOP.
     let mut opts = OpenOptions::new();
@@ -533,7 +554,7 @@ fn open_confined_target(
         opts.custom_flags(unix_o_nonblock() | unix_o_nofollow());
     }
 
-    let cap_file = root.open_with(&rel_path, &opts).map_err(|err| {
+    let cap_file = root.open_with(rel_path, &opts).map_err(|err| {
         match err.kind() {
             io::ErrorKind::NotFound => FolderError::NotFound,
             io::ErrorKind::PermissionDenied => FolderError::Forbidden,
@@ -551,16 +572,107 @@ fn open_confined_target(
         return Err(FolderError::Forbidden);
     }
 
-    let file_name = resolved
-        .last()
-        .cloned()
-        .unwrap_or_else(|| "download".to_owned());
-
     Ok(OpenedTarget::RegularFile {
         file: cap_file.into_std(),
         file_name,
         file_len: meta.len(),
     })
+}
+
+fn open_directory_target(
+    root: &Dir,
+    dir_segments: &[String],
+    allow_directory_listing: bool,
+    download_only: bool,
+) -> std::result::Result<OpenedTarget, FolderError> {
+    if !download_only {
+        let mut index_segments = dir_segments.to_vec();
+        index_segments.push("index.html".to_owned());
+        match resolve_confined_segments(root, &index_segments) {
+            Ok(resolved_index) if !resolved_index.is_empty() => {
+                let mut index_rel = PathBuf::new();
+                for seg in &resolved_index {
+                    index_rel.push(seg);
+                }
+                match root.symlink_metadata(&index_rel) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(FolderError::Forbidden);
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        match open_confined_regular_file(root, &index_rel, "index.html".to_owned())
+                        {
+                            Ok(file_target) => return Ok(file_target),
+                            Err(FolderError::NotFound) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(map_cap_err(err)),
+                }
+            }
+            Ok(_) | Err(FolderError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    if !allow_directory_listing {
+        return Err(FolderError::NotFound);
+    }
+    let entries = list_safe_dir_entries(root, dir_segments)?;
+    let display_path = if dir_segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", dir_segments.join("/"))
+    };
+    Ok(OpenedTarget::Directory {
+        display_path,
+        entries,
+    })
+}
+
+/// Opens a validated confined file or directory under `root`.
+///
+/// For regular files on Unix, passes `O_NONBLOCK | O_NOFOLLOW` via
+/// `cap_std::fs::OpenOptionsExt::custom_flags` and asserts
+/// `metadata.file_type().is_file()` before returning — guaranteeing that a planted
+/// FIFO never deadlocks and never gets read.
+fn open_confined_target(
+    root: &Dir,
+    segments: &[String],
+    trailing_slash: bool,
+    allow_directory_listing: bool,
+    download_only: bool,
+) -> std::result::Result<OpenedTarget, FolderError> {
+    let resolved = resolve_confined_segments(root, segments)?;
+
+    if resolved.is_empty() {
+        return open_directory_target(root, &[], allow_directory_listing, download_only);
+    }
+
+    let mut rel_path = PathBuf::new();
+    for seg in &resolved {
+        rel_path.push(seg);
+    }
+
+    // Check symlink_metadata first to distinguish directories cleanly without opening a FIFO.
+    let lmeta = root.symlink_metadata(&rel_path).map_err(map_cap_err)?;
+    if lmeta.file_type().is_symlink() {
+        // TOCTOU: replaced with symlink after resolution!
+        return Err(FolderError::Forbidden);
+    }
+    if lmeta.is_dir() {
+        return open_directory_target(root, &resolved, allow_directory_listing, download_only);
+    }
+    if trailing_slash {
+        return Err(FolderError::BadRequest);
+    }
+
+    let file_name = resolved
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "download".to_owned());
+    open_confined_regular_file(root, &rel_path, file_name)
 }
 
 fn list_safe_dir_entries(
@@ -699,8 +811,7 @@ fn stream_bounded_file(
 
     if let Err(err) = seek_res {
         drop(share_permit);
-        return stream::once(async move { Err(HostdError::Io(err)) })
-            .pipe_to_box_body();
+        return stream::once(async move { Err(HostdError::Io(err)) }).pipe_to_box_body();
     }
 
     let state = (Some(file), length, cancel, share_permit);
@@ -765,20 +876,33 @@ where
     }
 }
 
-fn apply_folder_security_headers(builder: http::response::Builder) -> http::response::Builder {
-    builder
-        .header(header::CONTENT_SECURITY_POLICY, FOLDER_SANDBOX_CSP)
+fn apply_folder_security_headers(
+    builder: http::response::Builder,
+    download_only: bool,
+) -> http::response::Builder {
+    let builder = builder
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header("origin-agent-cluster", "?1")
+        .header(header::REFERRER_POLICY, "same-origin");
+    if download_only {
+        builder.header(header::CONTENT_SECURITY_POLICY, FOLDER_SANDBOX_CSP)
+    } else {
+        builder
+    }
 }
 
-fn plain_response(status: StatusCode, msg: &'static str) -> Response<HostdBody> {
+fn plain_response(
+    status: StatusCode,
+    msg: &'static str,
+    download_only: bool,
+) -> Response<HostdBody> {
     let builder = apply_folder_security_headers(
         Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .header(header::CONTENT_LENGTH, msg.len().to_string()),
+        download_only,
     );
     builder
         .body(full_body(msg))
@@ -832,18 +956,27 @@ fn detect_mime_type(file_name: &str) -> &'static str {
         Some("xml") => "application/xml",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
-        Some("json") => "application/json",
+        Some("json" | "map") => "application/json",
         Some("txt" | "log") => "text/plain; charset=utf-8",
         Some("md") => "text/markdown; charset=utf-8",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
         Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
         Some("pdf") => "application/pdf",
-        Some("mp4") => "video/mp4",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("wav") => "audio/wav",
         Some("wasm") => "application/wasm",
         Some("zip") => "application/zip",
         Some("gz") => "application/gzip",
@@ -876,7 +1009,12 @@ fn render_directory_listing(display_path: &str, entries: &[(String, bool)]) -> S
     };
     for (name, is_dir) in entries {
         html.push_str("<li><a href=\"");
-        push_html_escaped(&mut html, &format!("{prefix}/{name}"));
+        let href = if *is_dir {
+            format!("{prefix}/{name}/")
+        } else {
+            format!("{prefix}/{name}")
+        };
+        push_html_escaped(&mut html, &href);
         html.push_str("\">");
         push_html_escaped(&mut html, name);
         if *is_dir {
@@ -904,13 +1042,44 @@ fn push_html_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_folder_dir(tag: &str) -> PathBuf {
+        let n = FOLDER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hogman-folder-unit-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn path_validation_blocks_traversal_colons_backslashes_nul_trailing_slash_and_dotfiles() {
-        assert_eq!(decode_and_validate_request_path("/").unwrap(), Vec::<String>::new());
+    fn path_validation_blocks_traversal_colons_backslashes_nul_double_slash_and_dotfiles() {
+        assert_eq!(
+            decode_and_validate_request_path("/").unwrap(),
+            ParsedRequestPath {
+                segments: Vec::new(),
+                trailing_slash: true,
+            }
+        );
         assert_eq!(
             decode_and_validate_request_path("/docs/readme.txt").unwrap(),
-            vec!["docs".to_owned(), "readme.txt".to_owned()]
+            ParsedRequestPath {
+                segments: vec!["docs".to_owned(), "readme.txt".to_owned()],
+                trailing_slash: false,
+            }
+        );
+        assert_eq!(
+            decode_and_validate_request_path("/docs/").unwrap(),
+            ParsedRequestPath {
+                segments: vec!["docs".to_owned()],
+                trailing_slash: true,
+            }
         );
 
         let must_reject = [
@@ -923,8 +1092,7 @@ mod tests {
             "/a\\b",
             "/a%5cb",
             "/file%00.txt",
-            "/hello.txt/",
-            "/docs/",
+            "/docs//",
             "/.git/config",
             "/.env",
             "/sub/.secret",
@@ -962,5 +1130,363 @@ mod tests {
         assert!(parse_single_byte_range("bytes=10-12", 10).is_err());
         assert!(parse_single_byte_range("bytes=5-2", 10).is_err());
         assert!(parse_single_byte_range("bytes=-0", 10).is_err());
+    }
+
+    #[tokio::test]
+    async fn static_site_mode_serves_index_html_and_inline_assets_with_baseline_headers() {
+        let base = temp_folder_dir("static-site");
+        let root = base.join("site");
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        std::fs::create_dir_all(root.join("gallery")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let root_index =
+            b"<!doctype html><link rel=\"stylesheet\" href=\"/style.css\"><h1>Home</h1>";
+        let sub_index = b"<!doctype html><h1>Subdir</h1>";
+        std::fs::write(root.join("index.html"), root_index).unwrap();
+        std::fs::write(root.join("subdir/index.html"), sub_index).unwrap();
+        std::fs::write(root.join("style.css"), b"body { color: #222; }").unwrap();
+        std::fs::write(root.join("app.js"), b"console.log('ok');").unwrap();
+        std::fs::write(root.join("clip.mp4"), b"0123456789abcdef").unwrap();
+        std::fs::write(root.join("logo.svg"), b"<svg></svg>").unwrap();
+        std::fs::write(root.join("gallery/photo.png"), b"PNGDATA").unwrap();
+        std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
+
+        let server = ConfinedFolderServer::open(&root, true).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+
+        // 1. `/` and `/subdir/` and `/subdir` auto-serve `index.html` inline (no attachment, no restrictive CSP).
+        for (req_path, expected_body) in [
+            ("/", root_index.as_slice()),
+            ("/subdir/", sub_index.as_slice()),
+            ("/subdir", sub_index.as_slice()),
+        ] {
+            let resp = server
+                .serve_request(&Method::GET, req_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "path {req_path}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/html; charset=utf-8"
+            );
+            assert!(
+                resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
+                "static-site mode must serve {req_path} inline"
+            );
+            assert!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_none(),
+                "static-site mode must not apply default-src 'none' CSP on {req_path}"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+            assert_eq!(
+                resp.headers().get(header::REFERRER_POLICY).unwrap(),
+                "same-origin"
+            );
+            assert!(resp.headers().get(header::SET_COOKIE).is_none());
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], expected_body);
+        }
+
+        // 2. CSS, JS, SVG, MP4 serve inline with safe baseline headers.
+        for (asset_path, expected_mime) in [
+            ("/style.css", "text/css; charset=utf-8"),
+            ("/app.js", "text/javascript; charset=utf-8"),
+            ("/logo.svg", "image/svg+xml"),
+            ("/clip.mp4", "video/mp4"),
+        ] {
+            let resp = server
+                .serve_request(&Method::GET, asset_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "asset {asset_path}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                expected_mime
+            );
+            assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
+            assert!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_none()
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+            assert_eq!(
+                resp.headers().get(header::REFERRER_POLICY).unwrap(),
+                "same-origin"
+            );
+            assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        }
+
+        // 3. Single-range 206 streaming works on `.mp4`; multi-range fails with 416.
+        let mut range_hdrs = HeaderMap::new();
+        range_hdrs.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let r206 = server
+            .serve_request(&Method::GET, "/clip.mp4", &range_hdrs, cancel.clone())
+            .await;
+        assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r206.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-3/16"
+        );
+        let bytes = r206.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"0123");
+
+        let mut multi_hdrs = HeaderMap::new();
+        multi_hdrs.insert(header::RANGE, HeaderValue::from_static("bytes=0-1, 2-3"));
+        let r416 = server
+            .serve_request(&Method::GET, "/clip.mp4", &multi_hdrs, cancel.clone())
+            .await;
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 4. Subdirectory without `index.html` renders `Index of /gallery` by default.
+        let gal = server
+            .serve_request(&Method::GET, "/gallery/", &empty, cancel.clone())
+            .await;
+        assert_eq!(gal.status(), StatusCode::OK);
+        let gal_html =
+            String::from_utf8(gal.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(gal_html.contains("Index of /gallery"), "got: {gal_html}");
+        assert!(gal_html.contains("photo.png"), "got: {gal_html}");
+
+        // 5. Trailing slash on a regular file MUST be rejected with 400 Bad Request.
+        let bad_trailing = server
+            .serve_request(&Method::GET, "/style.css/", &empty, cancel.clone())
+            .await;
+        assert_eq!(bad_trailing.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Dotfiles remain blocked in static-site mode.
+        for dot in ["/.env", "/.git/config"] {
+            let resp = server
+                .serve_request(&Method::GET, dot, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        // 7. Directory without `index.html` returns 404 when allow_directory_listing == false.
+        let no_list = ConfinedFolderServer::open(&root, false).unwrap();
+        let gal_404 = no_list
+            .serve_request(&Method::GET, "/gallery/", &empty, cancel.clone())
+            .await;
+        assert_eq!(gal_404.status(), StatusCode::NOT_FOUND);
+        // Root still serves its `index.html` even when directory listing is disabled!
+        let root_ok = no_list
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(root_ok.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn directory_without_index_renders_index_of_root_and_download_only_enforces_strict_mode()
+    {
+        let base = temp_folder_dir("listing-and-drop");
+        let listing_root = base.join("files");
+        std::fs::create_dir_all(listing_root.join("docs")).unwrap();
+        std::fs::write(listing_root.join("readme.txt"), b"hello").unwrap();
+
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+
+        // 1. Directory without `index.html` renders `Index of /` by default.
+        let listing_srv = ConfinedFolderServer::open(&listing_root, true).unwrap();
+        let resp = listing_srv
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Index of /"), "got: {html}");
+        assert!(html.contains("readme.txt"), "got: {html}");
+        assert!(html.contains("href=\"/docs/\""), "got: {html}");
+
+        // 2. `download_only = true` NEVER auto-serves `index.html` and enforces attachment + sandbox CSP!
+        let drop_root = base.join("drop");
+        std::fs::create_dir_all(&drop_root).unwrap();
+        std::fs::write(
+            drop_root.join("index.html"),
+            b"<html><script>1</script></html>",
+        )
+        .unwrap();
+        std::fs::write(drop_root.join("vector.svg"), b"<svg/>").unwrap();
+        std::fs::write(drop_root.join("app.js"), b"alert(1)").unwrap();
+        std::fs::write(drop_root.join("notes.txt"), b"plain").unwrap();
+
+        let policy = crate::config::TargetValidationPolicy::default();
+        let drop_srv =
+            ConfinedFolderServer::open_with_options(&drop_root, true, true, &policy).unwrap();
+
+        // Requesting `/` renders directory listing (NOT `index.html`!), with FOLDER_SANDBOX_CSP.
+        let root_resp = drop_srv
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert_eq!(
+            root_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            FOLDER_SANDBOX_CSP
+        );
+        let root_html = String::from_utf8(
+            root_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            root_html.contains("Index of /"),
+            "download_only mode must not auto-serve index.html, got: {root_html}"
+        );
+
+        // Requesting `/` with download_only=true and allow_directory_listing=false returns 404.
+        let drop_no_list =
+            ConfinedFolderServer::open_with_options(&drop_root, false, true, &policy).unwrap();
+        let r404 = drop_no_list
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        // Active web types emit Content-Disposition: attachment + FOLDER_SANDBOX_CSP.
+        for active in ["/index.html", "/vector.svg", "/app.js"] {
+            let resp = drop_srv
+                .serve_request(&Method::GET, active, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let disp = resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .expect("download_only must emit Content-Disposition: attachment")
+                .to_str()
+                .unwrap();
+            assert!(disp.starts_with("attachment;"), "got {disp:?}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+                FOLDER_SANDBOX_CSP
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+            assert_eq!(
+                resp.headers().get(header::REFERRER_POLICY).unwrap(),
+                "same-origin"
+            );
+        }
+
+        // Plain text file in download_only mode still emits FOLDER_SANDBOX_CSP (no attachment needed).
+        let txt_resp = drop_srv
+            .serve_request(&Method::GET, "/notes.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(txt_resp.status(), StatusCode::OK);
+        assert!(
+            txt_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .is_none()
+        );
+        assert_eq!(
+            txt_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            FOLDER_SANDBOX_CSP
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_site_index_html_refuses_escaping_symlink_dotfile_symlink_and_planted_fifo() {
+        let base = temp_folder_dir("index-confinement");
+        let outside = base.join("outside.html");
+        std::fs::write(&outside, b"<h1>SECRET OUTSIDE</h1>").unwrap();
+
+        let root = base.join("site");
+        std::fs::create_dir_all(root.join("escape")).unwrap();
+        std::fs::create_dir_all(root.join("dotlink")).unwrap();
+        std::fs::create_dir_all(root.join("fifodir")).unwrap();
+        std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
+
+        // 1. Escaping symlink as `index.html` must NEVER be served!
+        std::os::unix::fs::symlink("../../outside.html", root.join("escape/index.html")).unwrap();
+        // 2. Dotfile-targeting symlink as `index.html` must NEVER be served!
+        std::os::unix::fs::symlink("../.env", root.join("dotlink/index.html")).unwrap();
+        // 3. Planted FIFO as `index.html` must NEVER deadlock (O_NONBLOCK | O_NOFOLLOW -> 403)!
+        let fifo_status = std::process::Command::new("mkfifo")
+            .arg(root.join("fifodir/index.html"))
+            .status()
+            .expect("mkfifo should run");
+        assert!(fifo_status.success());
+
+        let server = ConfinedFolderServer::open(&root, true).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+
+        for (dir_path, secret) in [("/escape/", "SECRET OUTSIDE"), ("/dotlink/", "SECRET=1")] {
+            let resp = server
+                .serve_request(&Method::GET, dir_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !body.contains(secret),
+                "confined index.html leaked secret on {dir_path}: {body}"
+            );
+            assert!(
+                body.contains("Index of"),
+                "unsafe index.html symlink must fall back cleanly to directory listing: {body}"
+            );
+            assert!(
+                !body.contains("index.html"),
+                "escaping/dotfile index.html symlink must be hidden from listing: {body}"
+            );
+        }
+
+        let fifo_resp = tokio::time::timeout(
+            Duration::from_millis(500),
+            server.serve_request(&Method::GET, "/fifodir/", &empty, cancel.clone()),
+        )
+        .await
+        .expect("planted FIFO index.html must NEVER block/deadlock");
+        assert_eq!(fifo_resp.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

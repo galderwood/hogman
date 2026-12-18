@@ -56,9 +56,7 @@ use hogman_dag::{
     sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::HostdServer;
-use hogman_hostd::acl::{
-    ALPN_REVOCATION_PUSH, AclController, LogPushItem, send_direct_log_push,
-};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, LogPushItem, send_direct_log_push};
 
 fn test_pinned_acl(
     state: AuthorityState,
@@ -92,7 +90,7 @@ use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::game::{UdpFragmenter, UdpReassembler};
-use hogman_net::transport::{PenTransport, PeerConnection};
+use hogman_net::transport::{PeerConnection, PenTransport};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -422,7 +420,11 @@ impl TestCa {
 async fn spawn_echo_http_upstream(
     cookies: Vec<&'static str>,
     hsts: Option<&'static str>,
-) -> (SocketAddr, Arc<Mutex<Vec<BTreeMap<String, String>>>>, CancellationToken) {
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    CancellationToken,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -628,7 +630,12 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     resolver.insert_cert(&imds_fqdn, ca.issue_single_san(&imds_fqdn));
     resolver.insert_cert(&pub_fqdn, ca.issue_single_san(&pub_fqdn));
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         Arc::clone(&resolver),
@@ -696,7 +703,10 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
         .uri("/hello")
         .version(Version::HTTP_11)
         .header(header::HOST, &app_fqdn)
-        .header(HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(), "forged-peer")
+        .header(
+            HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(),
+            "forged-peer",
+        )
         .header(HeaderName::from_bytes(b"x_hogman_admin").unwrap(), "true")
         .header("x-app-trace", "123")
         .body(Empty::new())
@@ -722,7 +732,11 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
         .iter()
         .map(|v| v.to_str().unwrap())
         .collect();
-    assert_eq!(cookies.len(), 2, "only host-only and exact-host cookies must survive");
+    assert_eq!(
+        cookies.len(),
+        2,
+        "only host-only and exact-host cookies must survive"
+    );
     assert!(cookies[0].starts_with("sid=hostonly"));
     assert!(cookies[1].starts_with("exact=ok"));
 
@@ -732,7 +746,10 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
         recorded.get("x-hogman-peer-id").map(String::as_str),
         Some(hex::encode(pen.peer_pk.as_bytes()).as_str())
     );
-    assert_eq!(recorded.get("x-hogman-scope").map(String::as_str), Some("root"));
+    assert_eq!(
+        recorded.get("x-hogman-scope").map(String::as_str),
+        Some("root")
+    );
     assert_eq!(
         recorded.get("x-hogman-share").map(String::as_str),
         Some(app_fqdn.as_str())
@@ -746,7 +763,10 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
         .uri("/strict")
         .version(Version::HTTP_11)
         .header(header::HOST, &strict_fqdn)
-        .header(HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(), "spoof")
+        .header(
+            HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(),
+            "spoof",
+        )
         .body(Empty::new())
         .unwrap();
     let resp_reject_cookie = send_http1_over_tls(
@@ -944,8 +964,11 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     };
 
     // Bind peer1 and peer2 loopback iroh endpoints (direct loopback, zero relays needed).
-    let mut peer1_ep_cfg =
-        PenEndpointConfig::new(*pen.group_id.as_bytes(), *pen.peer_sk.as_bytes(), Vec::new());
+    let mut peer1_ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.peer_sk.as_bytes(),
+        Vec::new(),
+    );
     peer1_ep_cfg.allow_relay_disabled = true;
     peer1_ep_cfg.ca_mode = CaRootMode::Embedded {
         extra_roots: Vec::new(),
@@ -953,8 +976,11 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     peer1_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
     let peer1_ep = ManagedPenEndpoint::bind(peer1_ep_cfg).await.unwrap();
 
-    let mut peer2_ep_cfg =
-        PenEndpointConfig::new(*pen.group_id.as_bytes(), *pen.peer2_sk.as_bytes(), Vec::new());
+    let mut peer2_ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.peer2_sk.as_bytes(),
+        Vec::new(),
+    );
     peer2_ep_cfg.allow_relay_disabled = true;
     peer2_ep_cfg.ca_mode = CaRootMode::Embedded {
         extra_roots: Vec::new(),
@@ -1026,7 +1052,9 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     // Root-Pen wss:// stream on the SAME iroh::Connection MUST STAY ALIVE!
     assert!(!peer1_conn.is_closed());
     ws_root
-        .send(tokio_websockets::Message::text("still-alive-after-subpen-kick"))
+        .send(tokio_websockets::Message::text(
+            "still-alive-after-subpen-kick",
+        ))
         .await
         .unwrap();
     let r2 = tokio::time::timeout(Duration::from_secs(2), ws_root.next())
@@ -1137,11 +1165,19 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     fs::create_dir_all(root.join("sub")).unwrap();
 
     fs::write(root.join("hello.txt"), b"0123456789abcdef").unwrap();
-    fs::write(root.join("index.html"), b"<html><script>alert(1)</script></html>").unwrap();
+    fs::write(
+        root.join("index.html"),
+        b"<html><script>alert(1)</script></html>",
+    )
+    .unwrap();
     fs::write(root.join("vector.svg"), b"<svg onload=alert(1)></svg>").unwrap();
     fs::write(root.join("app.js"), b"console.log(1);").unwrap();
     fs::write(root.join(".env"), b"SECRET=hunter2").unwrap();
-    fs::write(root.join(".git/config"), b"[core]\nrepositoryformatversion = 0\n").unwrap();
+    fs::write(
+        root.join(".git/config"),
+        b"[core]\nrepositoryformatversion = 0\n",
+    )
+    .unwrap();
     let outside_secret = base.join("outside.txt");
     fs::write(&outside_secret, b"TOP_SECRET_OUTSIDE").unwrap();
 
@@ -1166,33 +1202,117 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     let cancel = CancellationToken::new();
     let empty_headers = http::HeaderMap::new();
 
-    // 1. Regular file happy path + mandatory security headers
+    // 1. Default static-site mode (`download_only = false`): regular file + baseline security headers
     let resp = server
         .serve_request(&Method::GET, "/hello.txt", &empty_headers, cancel.clone())
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(
+        resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
     assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
-    assert_eq!(resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(), FOLDER_SANDBOX_CSP);
     assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+    assert_eq!(
+        resp.headers().get(header::REFERRER_POLICY).unwrap(),
+        "same-origin"
+    );
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_none()
+    );
     assert!(resp.headers().get(header::SET_COOKIE).is_none());
     assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"0123456789abcdef");
 
-    // 2. Active web types (.html, .svg, .js) MUST emit Content-Disposition: attachment + sandbox CSP!
-    for active_path in ["/index.html", "/vector.svg", "/app.js"] {
+    // 1b. Static-site mode serves `/` -> `index.html` and active web assets inline.
+    for inline_path in ["/", "/index.html", "/vector.svg", "/app.js"] {
         let resp = server
+            .serve_request(&Method::GET, inline_path, &empty_headers, cancel.clone())
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 for {inline_path}"
+        );
+        assert!(
+            resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
+            "default static-site mode must serve {inline_path} inline"
+        );
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none()
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
+        assert_eq!(
+            resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "same-origin"
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    // 2. Opt-in `download_only = true` mode: never auto-serves `index.html`, emits
+    //    `Content-Disposition: attachment` on active web types + `FOLDER_SANDBOX_CSP`!
+    let drop_server = ConfinedFolderServer::open_with_options(
+        &root,
+        true,
+        true,
+        &hogman_hostd::config::TargetValidationPolicy::default(),
+    )
+    .unwrap();
+    let drop_root_resp = drop_server
+        .serve_request(&Method::GET, "/", &empty_headers, cancel.clone())
+        .await;
+    assert_eq!(drop_root_resp.status(), StatusCode::OK);
+    assert_eq!(
+        drop_root_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        FOLDER_SANDBOX_CSP
+    );
+    let drop_root_body = String::from_utf8(
+        drop_root_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        drop_root_body.contains("Index of /"),
+        "download_only mode must render directory listing instead of auto-serving index.html"
+    );
+
+    for active_path in ["/index.html", "/vector.svg", "/app.js"] {
+        let resp = drop_server
             .serve_request(&Method::GET, active_path, &empty_headers, cancel.clone())
             .await;
-        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {active_path}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 for {active_path}"
+        );
         let disp = resp
             .headers()
             .get(header::CONTENT_DISPOSITION)
-            .expect("active web type must include Content-Disposition: attachment")
+            .expect("download_only active web type must include Content-Disposition: attachment")
             .to_str()
             .unwrap();
-        assert!(disp.starts_with("attachment;"), "got {disp:?} for {active_path}");
+        assert!(
+            disp.starts_with("attachment;"),
+            "got {disp:?} for {active_path}"
+        );
         assert_eq!(
             resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
             FOLDER_SANDBOX_CSP
@@ -1205,7 +1325,11 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         let resp = server
             .serve_request(&Method::GET, dot, &empty_headers, cancel.clone())
             .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{dot} must be blocked");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{dot} must be blocked"
+        );
     }
 
     // 4. Pre-rejected characters & traversal: .., :, \, NUL, trailing /
@@ -1220,13 +1344,22 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         let resp = server
             .serve_request(&Method::GET, bad, &empty_headers, cancel.clone())
             .await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad} must be pre-rejected");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad} must be pre-rejected"
+        );
     }
 
     // 5. Symlink defenses & planted FIFO non-blocking reject (must complete immediately!)
     #[cfg(unix)]
     {
-        for blocked_link in ["/link_abs_env", "/link_rel_env", "/link_git", "/link_escape"] {
+        for blocked_link in [
+            "/link_abs_env",
+            "/link_rel_env",
+            "/link_git",
+            "/link_escape",
+        ] {
             let resp = server
                 .serve_request(&Method::GET, blocked_link, &empty_headers, cancel.clone())
                 .await;
@@ -1246,7 +1379,12 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         // Planted FIFO MUST reject immediately without blocking (timeout 500ms proves no deadlock!).
         let fifo_resp = tokio::time::timeout(
             Duration::from_millis(500),
-            server.serve_request(&Method::GET, "/planted.fifo", &empty_headers, cancel.clone()),
+            server.serve_request(
+                &Method::GET,
+                "/planted.fifo",
+                &empty_headers,
+                cancel.clone(),
+            ),
         )
         .await
         .expect("planted Unix FIFO must NEVER block/deadlock!");
@@ -1257,17 +1395,30 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     let mut range_ok_headers = http::HeaderMap::new();
     range_ok_headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-6"));
     let r206 = server
-        .serve_request(&Method::GET, "/hello.txt", &range_ok_headers, cancel.clone())
+        .serve_request(
+            &Method::GET,
+            "/hello.txt",
+            &range_ok_headers,
+            cancel.clone(),
+        )
         .await;
     assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(r206.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-6/16");
+    assert_eq!(
+        r206.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 2-6/16"
+    );
     let slice = r206.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&slice[..], b"23456");
 
     let mut multi_range_headers = http::HeaderMap::new();
     multi_range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-1, 2-3"));
     let r416 = server
-        .serve_request(&Method::GET, "/hello.txt", &multi_range_headers, cancel.clone())
+        .serve_request(
+            &Method::GET,
+            "/hello.txt",
+            &multi_range_headers,
+            cancel.clone(),
+        )
         .await;
     assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
@@ -1407,8 +1558,11 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         })
     };
 
-    let mut peer1_ep_cfg =
-        PenEndpointConfig::new(*pen.group_id.as_bytes(), *pen.peer_sk.as_bytes(), Vec::new());
+    let mut peer1_ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.peer_sk.as_bytes(),
+        Vec::new(),
+    );
     peer1_ep_cfg.allow_relay_disabled = true;
     peer1_ep_cfg.ca_mode = CaRootMode::Embedded {
         extra_roots: Vec::new(),
@@ -1416,8 +1570,11 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     peer1_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
     let peer1_ep = ManagedPenEndpoint::bind(peer1_ep_cfg).await.unwrap();
 
-    let mut peer2_ep_cfg =
-        PenEndpointConfig::new(*pen.group_id.as_bytes(), *pen.peer2_sk.as_bytes(), Vec::new());
+    let mut peer2_ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.peer2_sk.as_bytes(),
+        Vec::new(),
+    );
     peer2_ep_cfg.allow_relay_disabled = true;
     peer2_ep_cfg.ca_mode = CaRootMode::Embedded {
         extra_roots: Vec::new(),
@@ -1429,7 +1586,11 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
 
     // 1. peer2 is NOT in `ops` Sub-Pen -> ALPN_GAME bind to `valh--ops--mypen` MUST be rejected!
     let p2_game_conn = peer2_ep.connect_game(host_addr.clone()).await.unwrap();
-    assert!(send_game_bind_control(&p2_game_conn, &game_udp_fqdn).await.is_err());
+    assert!(
+        send_game_bind_control(&p2_game_conn, &game_udp_fqdn)
+            .await
+            .is_err()
+    );
 
     // 2. peer1 connects to Root-Pen TCP game share -> Direct-Path Barrier passes & TCP echoes!
     let tcp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
@@ -1449,10 +1610,15 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         .unwrap();
 
     let big_payload: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
-    let mds = udp_conn.max_datagram_size().expect("QUIC datagrams enabled");
+    let mds = udp_conn
+        .max_datagram_size()
+        .expect("QUIC datagrams enabled");
     let mut fragmenter = UdpFragmenter::new();
     let frames = fragmenter.fragment(&big_payload, mds).unwrap();
-    assert!(frames.len() >= 4, "4000B UDP packet must span multiple 6B-headed fragments");
+    assert!(
+        frames.len() >= 4,
+        "4000B UDP packet must span multiple 6B-headed fragments"
+    );
 
     for f in frames {
         udp_conn.send_datagram(f).unwrap();
@@ -1486,7 +1652,10 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     .await
     .expect("Sub-Pen ALPN_GAME connection must close immediately on Sub-Pen kick");
     assert!(udp_closed);
-    assert!(!tcp_conn.is_closed(), "Root-Pen ALPN_GAME connection stays alive on Sub-Pen kick");
+    assert!(
+        !tcp_conn.is_closed(),
+        "Root-Pen ALPN_GAME connection stays alive on Sub-Pen kick"
+    );
 
     peer1_ep.shutdown().await;
     peer2_ep.shutdown().await;
@@ -1502,7 +1671,12 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     use hogman_hostd::config::RegistryWatchConfig;
 
     let mut pen = TestPen::new();
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
 
     // Register an active Sub-Pen session BEFORE revocation arrives via registry watch stream.
     let subpen_guard = acl
@@ -1607,7 +1781,10 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     tokio::time::timeout(Duration::from_secs(3), subpen_guard.token().cancelled())
         .await
         .expect("registry watch stream must cancel kicked Sub-Pen session");
-    assert!(!root_guard.is_cancelled(), "Root-Pen session must stay active");
+    assert!(
+        !root_guard.is_cancelled(),
+        "Root-Pen session must stay active"
+    );
 
     // Signed RevocationAck MUST be posted back and verified!
     tokio::time::timeout(Duration::from_secs(3), ack_rx)
@@ -1633,10 +1810,10 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
 #[cfg(unix)]
 #[tokio::test]
 async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use hogman_hostd::sidecar::{
         BridgeConfig, UnixPeerCredPolicy, UnixSocketAccessMode, run_bridge,
     };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let pen = TestPen::new();
     let ca = TestCa::new();
@@ -1668,12 +1845,21 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
     .unwrap();
     let bridge_cancel = CancellationToken::new();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let bridge_task = tokio::spawn(run_bridge(bridge_cfg, bridge_cancel.clone(), Some(ready_tx)));
+    let bridge_task = tokio::spawn(run_bridge(
+        bridge_cfg,
+        bridge_cancel.clone(),
+        Some(ready_tx),
+    ));
     ready_rx.await.unwrap();
 
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         acl,
         resolver,
@@ -1702,7 +1888,10 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
         .uri("/sealed-check")
         .version(Version::HTTP_11)
         .header(header::HOST, &app_fqdn)
-        .header(HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(), "spoofed")
+        .header(
+            HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(),
+            "spoofed",
+        )
         .body(Empty::new())
         .unwrap();
     let resp = send_http1_over_tls(&proxy, &ca, pen.peer_pk, &app_fqdn, &app_fqdn, req).await;
@@ -1740,8 +1929,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
 
     let up_resolver = ShareCertResolver::new();
     // Single-cert TLS server for self-signed upstream (IP SAN connect has no DNS SNI).
-    let up_key_der =
-        rustls_pki_types::PrivateKeyDer::try_from(up_key.serialize_der()).unwrap();
+    let up_key_der = rustls_pki_types::PrivateKeyDer::try_from(up_key.serialize_der()).unwrap();
     let up_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -1797,7 +1985,12 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     resolver.insert_cert(&bad_fqdn, ca.issue_single_san(&bad_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -1917,12 +2110,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     // While WS is open, a 2nd concurrent stream from pen.peer_pk MUST fail per-peer cap = 1!
     let (_c2, s2) = tokio::io::duplex(4096);
     let second_res = proxy
-        .handle_tls_stream(
-            pen.peer_pk,
-            good_fqdn.clone(),
-            s2,
-            CancellationToken::new(),
-        )
+        .handle_tls_stream(pen.peer_pk, good_fqdn.clone(), s2, CancellationToken::new())
         .await;
     assert!(
         second_res.is_err(),
@@ -1980,7 +2168,10 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
         let _ = h.await;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(recovered, "peer concurrency permit must be released after wss:// kick teardown");
+    assert!(
+        recovered,
+        "peer concurrency permit must be released after wss:// kick teardown"
+    );
 
     ws_cancel.cancel();
     up_cancel.cancel();
@@ -2058,7 +2249,12 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
         resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
     }
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2288,7 +2484,12 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2316,7 +2517,10 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     // Register a mock connection closer AND establish a live active wss:// session.
     let closer = Arc::new(MockCloser::default());
     let _conn_guard = acl
-        .register_and_authorize_connection(pen.peer_pk, Arc::clone(&closer) as Arc<dyn ConnectionCloser>)
+        .register_and_authorize_connection(
+            pen.peer_pk,
+            Arc::clone(&closer) as Arc<dyn ConnectionCloser>,
+        )
         .await
         .unwrap();
 
@@ -2374,11 +2578,16 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     let err = acl.apply_log_entry(conflicting_e5, None).await.unwrap_err();
     assert!(matches!(
         err,
-        HostdError::Dag(DagError::Equivocation { owner_epoch: 1, seq: 5 })
+        HostdError::Dag(DagError::Equivocation {
+            owner_epoch: 1,
+            seq: 5
+        })
     ));
     assert!(acl.is_frozen().await);
     assert_eq!(
-        closer.closed_code.load(std::sync::atomic::Ordering::Acquire),
+        closer
+            .closed_code
+            .load(std::sync::atomic::Ordering::Acquire),
         HOSTD_CLOSE_CODE_FROZEN,
         "active connection must be closed with HOSTD_CLOSE_CODE_FROZEN on equivocation"
     );
@@ -2400,8 +2609,12 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     // Part 2: Concurrent `ingest_log_batch` race test — overlapping batches must never abort
     // valid trailing entries when an earlier entry is concurrently applied!
     let mut pen2 = TestPen::new();
-    let acl2 =
-        test_pinned_acl(pen2.state.clone(), pen2.host_pk, Some(pen2.host_sk.clone()), None);
+    let acl2 = test_pinned_acl(
+        pen2.state.clone(),
+        pen2.host_pk,
+        Some(pen2.host_sk.clone()),
+        None,
+    );
     let e6 = pen2.sign_owner_op(
         None,
         LogOp::SubPenAddMember(SubPenAddMemberOp {
@@ -2416,7 +2629,10 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
         acl2.ingest_log_batch(vec![(e6.clone(), None)]),
         acl2.ingest_log_batch(vec![(e6.clone(), None), (e7.clone(), None)]),
     );
-    assert!(r1.is_ok(), "concurrent single-entry push must succeed: {r1:?}");
+    assert!(
+        r1.is_ok(),
+        "concurrent single-entry push must succeed: {r1:?}"
+    );
     assert!(
         r2.is_ok(),
         "concurrent overlapping batch must skip duplicate e6 and still apply e7: {r2:?}"
@@ -2434,7 +2650,12 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
     };
 
     let pen = TestPen::new();
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
 
     // 1. Stalled 4 MiB length header: MUST time out promptly AND never allocate 4 MiB!
     let (mut client_a, mut server_a) = tokio::io::duplex(256);
@@ -2591,11 +2812,8 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         .connect(host_addr.clone(), ALPN_REVOCATION_PUSH)
         .await
         .unwrap();
-    let closed_fast = tokio::time::timeout(
-        Duration::from_secs(2),
-        excess_conn.inner().closed(),
-    )
-    .await;
+    let closed_fast =
+        tokio::time::timeout(Duration::from_secs(2), excess_conn.inner().closed()).await;
     assert!(
         closed_fast.is_ok(),
         "17th concurrent ALPN_REVOCATION_PUSH connection must be rejected immediately"
@@ -2642,12 +2860,19 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     );
 
     // Peer is initially authorized.
-    assert!(acl.register_and_authorize(pen.peer_pk, AclScope::RootPen).await.is_ok());
+    assert!(
+        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .await
+            .is_ok()
+    );
 
     // Apply a runtime Root-Pen kick via apply_log_entry!
     let kick_entry = pen.sign_root_kick(pen.peer_pk);
     let outcome = acl.apply_log_entry(kick_entry, None).await.unwrap();
-    assert!(outcome.ack.is_some(), "RevocationAck must be emitted after persistence");
+    assert!(
+        outcome.ack.is_some(),
+        "RevocationAck must be emitted after persistence"
+    );
     assert_eq!(outcome.seq, 6);
 
     // Verify file exists with strict 0600 permissions on Unix and zero leftover .tmp files!
@@ -2758,7 +2983,12 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     resolver.insert_cert(&stream_fqdn, ca.issue_single_san(&stream_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2837,15 +3067,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
         .header(header::HOST, &stream_fqdn)
         .body(Empty::new())
         .unwrap();
-    let resp2 = send_http1_over_tls(
-        &proxy,
-        &ca,
-        pen.peer_pk,
-        &stream_fqdn,
-        &stream_fqdn,
-        req2,
-    )
-    .await;
+    let resp2 =
+        send_http1_over_tls(&proxy, &ca, pen.peer_pk, &stream_fqdn, &stream_fqdn, req2).await;
     assert_eq!(
         resp2.status(),
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2868,15 +3091,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
         .header(header::HOST, &stream_fqdn)
         .body(Empty::new())
         .unwrap();
-    let resp3 = send_http1_over_tls(
-        &proxy,
-        &ca,
-        pen.peer_pk,
-        &stream_fqdn,
-        &stream_fqdn,
-        req3,
-    )
-    .await;
+    let resp3 =
+        send_http1_over_tls(&proxy, &ca, pen.peer_pk, &stream_fqdn, &stream_fqdn, req3).await;
     assert_eq!(resp3.status(), StatusCode::OK);
     assert_eq!(resp3.body().as_ref(), b"ok");
 
@@ -3001,10 +3217,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
 
 #[tokio::test]
 async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
-    use hogman_dag::{EmitCheckpointOp, Ed25519SecretKey};
-    use hogman_hostd::acl::{
-        load_authority_log_from_file_with_pin, save_authority_state_to_file,
-    };
+    use hogman_dag::{Ed25519SecretKey, EmitCheckpointOp};
+    use hogman_hostd::acl::{load_authority_log_from_file_with_pin, save_authority_state_to_file};
 
     let pen = TestPen::new();
     let real_genesis_hash = pen.state.genesis_hash();
@@ -3198,9 +3412,13 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         config_path: None,
     };
     assert!(
-        HostdServer::start(host_cfg.clone(), fake_state.clone(), ShareCertResolver::new())
-            .await
-            .is_err(),
+        HostdServer::start(
+            host_cfg.clone(),
+            fake_state.clone(),
+            ShareCertResolver::new()
+        )
+        .await
+        .is_err(),
         "HostdServer::start MUST fail closed when AuthorityState violates pinned (genesis_hash, pk_owner)"
     );
 
@@ -3208,9 +3426,13 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     let mut higher_epoch_cfg = host_cfg;
     higher_epoch_cfg.min_owner_epoch = 2;
     assert!(
-        HostdServer::start(higher_epoch_cfg, pen.state.clone(), ShareCertResolver::new())
-            .await
-            .is_err(),
+        HostdServer::start(
+            higher_epoch_cfg,
+            pen.state.clone(),
+            ShareCertResolver::new()
+        )
+        .await
+        .is_err(),
         "HostdServer::start MUST fail closed when AuthorityState owner_epoch (1) < min_owner_epoch (2)"
     );
 
@@ -3233,9 +3455,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     }
     .sign(&pen.owner_sk)
     .unwrap();
-    fake_state
-        .apply_entry(fake_cp, Some(fake_cp_blob))
-        .unwrap();
+    fake_state.apply_entry(fake_cp, Some(fake_cp_blob)).unwrap();
 
     let log_path = std::env::temp_dir().join(format!(
         "hogman-hostd-fake-pin-{}.json",
@@ -3253,14 +3473,16 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
 #[tokio::test]
 async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     use hogman_dag::Ed25519Signature;
-    use hogman_hostd::acl::{
-        AclScope, canonical_request_auth_message, spawn_registry_watch_loop,
-    };
+    use hogman_hostd::acl::{AclScope, canonical_request_auth_message, spawn_registry_watch_loop};
     use hogman_hostd::config::RegistryWatchConfig;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Helper: cryptographically verify the 7-line Wave-2 request-proof signature + Host header.
-    fn verify_7line_auth(req: &Request<Incoming>, expected_pk: &Ed25519PublicKey, expected_host: &str) {
+    fn verify_7line_auth(
+        req: &Request<Incoming>,
+        expected_pk: &Ed25519PublicKey,
+        expected_host: &str,
+    ) {
         let host_hdr = req
             .headers()
             .get(header::HOST)
@@ -3268,7 +3490,12 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
             .to_str()
             .unwrap();
         assert_eq!(host_hdr, expected_host);
-        let pk_hex = req.headers().get("x-hogman-pubkey").unwrap().to_str().unwrap();
+        let pk_hex = req
+            .headers()
+            .get("x-hogman-pubkey")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert_eq!(pk_hex, expected_pk.to_hex());
         let ts: i64 = req
             .headers()
@@ -3278,8 +3505,18 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
             .unwrap()
             .parse()
             .unwrap();
-        let nonce = req.headers().get("x-hogman-nonce").unwrap().to_str().unwrap();
-        let sig_hex = req.headers().get("x-hogman-signature").unwrap().to_str().unwrap();
+        let nonce = req
+            .headers()
+            .get("x-hogman-nonce")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let sig_hex = req
+            .headers()
+            .get("x-hogman-signature")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
         let path_and_query = req
             .uri()
@@ -3302,7 +3539,12 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     // --- Scenario A: SSE `event: resync` causes catch-up refetch of missed RevokeDevice ---
     {
         let mut pen = TestPen::new();
-        let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+        let acl = test_pinned_acl(
+            pen.state.clone(),
+            pen.host_pk,
+            Some(pen.host_sk.clone()),
+            None,
+        );
         let root_guard = acl
             .register_and_authorize(pen.peer_pk, AclScope::RootPen)
             .await
@@ -3358,10 +3600,13 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
                                         .unwrap(),
                                 );
                             }
-                            if req.method() == Method::GET && req.uri().path().ends_with("/entries") {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
+                            {
                                 verify_7line_auth(&req, &host_pk, &expected_host);
                                 assert!(
-                                    req.uri().query().is_some_and(|q| q.starts_with("since_seq=")),
+                                    req.uri()
+                                        .query()
+                                        .is_some_and(|q| q.starts_with("since_seq=")),
                                     "/entries refetch must include since_seq query"
                                 );
                                 hits.fetch_add(1, Ordering::SeqCst);
@@ -3410,7 +3655,12 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     // --- Scenario B: Silent seq gap on SSE (skipping RevokeDevice at seq=N+1, delivering seq=N+2) ---
     {
         let mut pen = TestPen::new();
-        let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+        let acl = test_pinned_acl(
+            pen.state.clone(),
+            pen.host_pk,
+            Some(pen.host_sk.clone()),
+            None,
+        );
         let root_guard = acl
             .register_and_authorize(pen.peer_pk, AclScope::RootPen)
             .await
@@ -3481,7 +3731,8 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
                                         .unwrap(),
                                 );
                             }
-                            if req.method() == Method::GET && req.uri().path().ends_with("/entries") {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
+                            {
                                 verify_7line_auth(&req, &host_pk, &expected_host);
                                 hits.fetch_add(1, Ordering::SeqCst);
                                 return Ok(Response::builder()
@@ -3535,7 +3786,12 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
     let app_fqdn = format!("grafana--mypen.{PEN_APEX}");
     let (up_addr, seen_headers, up_cancel) = spawn_echo_http_upstream(Vec::new(), None).await;
 
-    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()), None);
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
     let proxy = HttpProxyServer::new(
@@ -3592,7 +3848,10 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
             "trusted-proxy auth header '{forbidden}' MUST be stripped before reaching upstream"
         );
     }
-    assert_eq!(last.get("x-legit-header").map(String::as_str), Some("preserved"));
+    assert_eq!(
+        last.get("x-legit-header").map(String::as_str),
+        Some("preserved")
+    );
 
     up_cancel.cancel();
 }
@@ -3652,7 +3911,12 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
     );
     for _ in 0..32 {
         let unknown_pk = Ed25519SecretKey::generate().unwrap().public_key();
-        assert!(hostd.try_acquire_revocation_push_permit(&unknown_pk).await.is_err());
+        assert!(
+            hostd
+                .try_acquire_revocation_push_permit(&unknown_pk)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(
         hostd.available_revocation_push_permits(),
@@ -3881,9 +4145,13 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     resolver2.insert_cert(&fqdn2, ca.issue_single_san(&fqdn2));
     assert_eq!(resolver2.len(), 2);
 
-    let hostd2 = HostdServer::start(make_cfg(&host2_sk), pen.state.clone(), Arc::clone(&resolver2))
-        .await
-        .expect("active server host2 must start cleanly");
+    let hostd2 = HostdServer::start(
+        make_cfg(&host2_sk),
+        pen.state.clone(),
+        Arc::clone(&resolver2),
+    )
+    .await
+    .expect("active server host2 must start cleanly");
     let session_guard2 = hostd2
         .acl()
         .register_and_authorize(pen.peer_pk, AclScope::RootPen)

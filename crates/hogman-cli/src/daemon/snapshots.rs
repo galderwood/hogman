@@ -2,7 +2,7 @@
 //! canonical share FQDNs, and live proxy ports) and [`NativeHostSnapshot`] from
 //! [`ClientStore`] + persisted verified Layer-0 authority logs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{AuthorityState, GroupId, SubPenId};
@@ -11,7 +11,10 @@ use crate::admin_ui::{
     AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
     AdminPenView, AdminShareView, AdminSubPenView,
 };
-use crate::native_host::{NativeHostSnapshot, NativePenEntry};
+use crate::native_host::{
+    MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
+    NativeHostSnapshot, NativePenEntry, NativeShareEntry,
+};
 use crate::ops;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
@@ -25,7 +28,11 @@ pub fn build_admin_dashboard_snapshot(
     proxy_ports: &HashMap<GroupId, u16>,
 ) -> AdminDashboardSnapshot {
     let mut records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
-    records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug).then_with(|| a.group_id.cmp(&b.group_id)));
+    records.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
 
     let state_dir = store.root_dir().to_path_buf();
     let mut pens = Vec::with_capacity(records.len());
@@ -62,15 +69,13 @@ fn build_admin_pen_view(
             let handle = profile
                 .map(|p| p.handle.clone())
                 .unwrap_or_else(|| pk_hex[..12].to_owned());
-            let device_name = profile
-                .map(|p| p.device_name.clone())
-                .unwrap_or_else(|| {
-                    if dev_rec.is_host {
-                        "host".to_owned()
-                    } else {
-                        "device".to_owned()
-                    }
-                });
+            let device_name = profile.map(|p| p.device_name.clone()).unwrap_or_else(|| {
+                if dev_rec.is_host {
+                    "host".to_owned()
+                } else {
+                    "device".to_owned()
+                }
+            });
             members.push(AdminMemberView {
                 handle,
                 device_name,
@@ -140,10 +145,8 @@ fn build_admin_pen_view(
     //    verified anti-hijack pinned SignedHostShares) when verified Layer-0 state is present,
     //    and enrich non-game shares with validated local `0600` `cert_status.json` state (#4441).
     let now_unix = ops::unix_now_secs();
-    let cert_status_path = ops::default_cert_status_path(&ops::default_shares_file_path(
-        state_dir,
-        &rec.group_id,
-    ));
+    let cert_status_path =
+        ops::default_cert_status_path(&ops::default_shares_file_path(state_dir, &rec.group_id));
     let local_cert_status = ops::load_cert_status_file_optional(&cert_status_path)
         .ok()
         .flatten();
@@ -180,8 +183,7 @@ fn build_admin_pen_view(
                 },
                 None => None,
             };
-            let Ok(label) =
-                ShareLabel::new(&def.share_slug, subpen_slug.as_deref(), &rec.pen_slug)
+            let Ok(label) = ShareLabel::new(&def.share_slug, subpen_slug.as_deref(), &rec.pen_slug)
             else {
                 continue;
             };
@@ -262,17 +264,107 @@ fn build_admin_pen_view(
     }
 }
 
+fn load_verified_authority_readonly(
+    store: &ClientStore,
+    rec: &PenClientRecord,
+) -> Option<AuthorityState> {
+    let path = store.authority_log_path(&rec.group_id);
+    let _lock = crate::state::acquire_state_lock_shared(store.root_dir()).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    let state = crate::state::load_authority_state_from_file_with_pin(
+        &path,
+        &rec.genesis_hash,
+        &rec.genesis_pk_owner,
+        rec.min_owner_epoch.max(1),
+    )
+    .ok()?;
+    rec.verify_authority_state(&state).ok()?;
+    Some(state)
+}
+
+fn build_native_shares_for_pen(
+    store: &ClientStore,
+    rec: &PenClientRecord,
+    now_unix: i64,
+) -> Vec<NativeShareEntry> {
+    let Some(state) = load_verified_authority_readonly(store, rec) else {
+        return Vec::new();
+    };
+    let mut shares = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for route in ops::resolve_effective_pen_shares(&state, rec, now_unix) {
+        // Non-HTTP game shares cannot be opened in a browser tab.
+        if route.kind == hogman_dag::HostShareKind::Game {
+            continue;
+        }
+        // Fail closed for Sub-Pen shares when this device is not a verified Sub-Pen member or
+        // admin, matching LivePenRouteTable::resolve_at.
+        if let Some(sp_id) = route.subpen_id {
+            let is_member_or_admin = state
+                .subpen_members()
+                .get(&sp_id)
+                .is_some_and(|m| m.contains(&rec.device_pubkey))
+                || state
+                    .subpen_admins()
+                    .get(&sp_id)
+                    .is_some_and(|a| a.contains(&rec.device_pubkey));
+            if !is_member_or_admin {
+                continue;
+            }
+        }
+        let trimmed_display = route.display_name.trim();
+        let display_name = if trimmed_display.is_empty() {
+            route.share_slug.clone()
+        } else {
+            trimmed_display.to_owned()
+        };
+        let Ok(entry) = NativeShareEntry::new(
+            route.share_slug,
+            display_name,
+            route.subpen_slug,
+            &rec.pen_slug,
+            &rec.pen_apex,
+        ) else {
+            continue;
+        };
+        if entry.url != route.url || !seen_urls.insert(entry.url.clone()) {
+            continue;
+        }
+        shares.push(entry);
+    }
+    shares.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.subpen.cmp(&b.subpen))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    shares.truncate(MAX_NATIVE_SHARES_PER_PEN);
+    shares
+}
+
 /// Builds a strictly read-only V2 [`NativeHostSnapshot`] for Chrome/Firefox Native Messaging.
 ///
-/// Active running pens expose their ephemeral loopback `port` (`1024..=65535`) with `up: true`.
-/// Quarantined or Frozen pens emit `port: 0, up: false, quarantined: true`.
+/// Active running pens expose their ephemeral loopback `port` (`1024..=65535`) with `up: true`,
+/// plus verified read-only HTTP(S) Web/Folder shares resolved from Layer-0 authority state,
+/// GMK-decrypted directory, and anti-hijack pinned `SignedHostShares` (excluding Game shares).
+/// Quarantined or Frozen pens emit `port: 0, up: false, quarantined: true` with empty shares.
 pub fn build_native_host_snapshot(
     store: &ClientStore,
     active_ports: &HashMap<GroupId, u16>,
 ) -> NativeHostSnapshot {
     let mut records: Vec<&PenClientRecord> = store.list_pens();
-    records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug).then_with(|| a.group_id.cmp(&b.group_id)));
+    records.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
 
+    let now_unix = ops::unix_now_secs();
     let mut entries = Vec::with_capacity(records.len());
     for rec in records {
         let is_quarantined_or_frozen = matches!(
@@ -290,12 +382,18 @@ pub fn build_native_host_snapshot(
             (0, false, false)
         };
 
-        if let Ok(mut entry) = NativePenEntry::new(rec.pen_slug.clone(), rec.pen_apex.clone(), port, up)
+        if let Ok(mut entry) =
+            NativePenEntry::new(rec.pen_slug.clone(), rec.pen_apex.clone(), port, up)
         {
             entry.quarantined = quarantined;
+            if up && !quarantined {
+                entry.shares = build_native_shares_for_pen(store, rec, now_unix);
+            }
             entries.push(entry);
         }
     }
 
-    NativeHostSnapshot::v2(entries)
+    let mut snap = NativeHostSnapshot::v2(entries);
+    snap.trim_shares_to_fit(MAX_DAEMON_IPC_BYTES.min(MAX_OUTGOING_NATIVE_FRAME_BYTES));
+    snap
 }

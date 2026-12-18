@@ -93,7 +93,21 @@ pub struct UpdateOutcome {
     pub updated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostd_asset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostd_sha256: Option<String>,
+    pub hostd_updated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostd_target_path: Option<PathBuf>,
 }
+
+/// Filename of the sibling `hogman-hostd` binary in the same install directory as `hogman`.
+pub const HOSTD_BINARY_NAME: &str = if cfg!(windows) {
+    "hogman-hostd.exe"
+} else {
+    "hogman-hostd"
+};
 
 /// Returns the canonical V2 release binary asset filename for the current OS and CPU arch.
 pub fn platform_asset_name() -> anyhow::Result<&'static str> {
@@ -104,6 +118,19 @@ pub fn platform_asset_name() -> anyhow::Result<&'static str> {
         ("linux", "aarch64") => Ok("hogman-linux-arm64"),
         ("windows", "x86_64") => Ok("hogman-windows-amd64.exe"),
         (os, arch) => bail!("unsupported platform for hogman update: {os}/{arch}"),
+    }
+}
+
+/// Returns the canonical V2 release binary asset filename for sibling `hogman-hostd` on the
+/// current OS and CPU arch.
+pub fn platform_hostd_asset_name() -> anyhow::Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("hogman-hostd-darwin-arm64"),
+        ("macos", "x86_64") => Ok("hogman-hostd-darwin-amd64"),
+        ("linux", "x86_64") => Ok("hogman-hostd-linux-amd64"),
+        ("linux", "aarch64") => Ok("hogman-hostd-linux-arm64"),
+        ("windows", "x86_64") => Ok("hogman-hostd-windows-amd64.exe"),
+        (os, arch) => bail!("unsupported platform for hogman-hostd update: {os}/{arch}"),
     }
 }
 
@@ -271,9 +298,13 @@ async fn fetch_and_verify_manifest(
         Some(raw) => normalize_requested_version(raw)?,
         None => {
             let latest_url = join_release_url(base_url, "latest/download/latest")?;
-            let raw_latest =
-                fetch_bounded_bytes(client, &latest_url, MAX_LATEST_MARKER_BYTES, "latest marker")
-                    .await?;
+            let raw_latest = fetch_bounded_bytes(
+                client,
+                &latest_url,
+                MAX_LATEST_MARKER_BYTES,
+                "latest marker",
+            )
+            .await?;
             let latest_str = std::str::from_utf8(&raw_latest)
                 .context("latest marker is not valid UTF-8")?
                 .trim();
@@ -282,16 +313,19 @@ async fn fetch_and_verify_manifest(
     };
 
     let manifest_url = join_release_url(base_url, &format!("download/{tag}/hogman-SHA256SUMS"))?;
-    let ed_sig_url =
-        join_release_url(base_url, &format!("download/{tag}/hogman-SHA256SUMS.sig"))?;
+    let ed_sig_url = join_release_url(base_url, &format!("download/{tag}/hogman-SHA256SUMS.sig"))?;
     let pq_sig_url = join_release_url(
         base_url,
         &format!("download/{tag}/hogman-SHA256SUMS.mldsa87.sig"),
     )?;
 
-    let manifest_bytes =
-        fetch_bounded_bytes(client, &manifest_url, MAX_MANIFEST_BYTES, "hogman-SHA256SUMS")
-            .await?;
+    let manifest_bytes = fetch_bounded_bytes(
+        client,
+        &manifest_url,
+        MAX_MANIFEST_BYTES,
+        "hogman-SHA256SUMS",
+    )
+    .await?;
     let ed_sig =
         fetch_bounded_bytes(client, &ed_sig_url, MAX_SIG_BYTES, "hogman-SHA256SUMS.sig").await?;
     let pq_env = fetch_bounded_bytes(
@@ -313,8 +347,7 @@ async fn fetch_and_verify_manifest(
     // manifest hash, version tag, and serial under `hogman-client-promote-v2` so an attacker who
     // flips `--latest` on an unpromoted prerelease cannot trick `hogman update`.
     let promo_url = join_release_url(base_url, &format!("download/{tag}/hogman-PROMOTION"))?;
-    let promo_ed_url =
-        join_release_url(base_url, &format!("download/{tag}/hogman-PROMOTION.sig"))?;
+    let promo_ed_url = join_release_url(base_url, &format!("download/{tag}/hogman-PROMOTION.sig"))?;
     let promo_pq_url = join_release_url(
         base_url,
         &format!("download/{tag}/hogman-PROMOTION.ml-dsa-87.sig"),
@@ -385,6 +418,14 @@ pub async fn check_for_update(
         last_seen_serial,
     )?;
 
+    let (hostd_asset_name, hostd_sha256) = match platform_hostd_asset_name()
+        .ok()
+        .and_then(|name| verified.checksums.get(name).map(|sha| (name, sha)))
+    {
+        Some((name, sha)) => (Some(name.to_owned()), Some(hex::encode(sha))),
+        None => (None, None),
+    };
+
     Ok(UpdateOutcome {
         current_version: current_version.to_owned(),
         available_version: verified.version,
@@ -396,11 +437,57 @@ pub async fn check_for_update(
         up_to_date,
         updated: false,
         target_path: None,
+        hostd_asset_name,
+        hostd_sha256,
+        hostd_updated: false,
+        hostd_target_path: None,
     })
 }
 
+fn detect_sibling_hostd(verified_target: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let Some(parent) = verified_target.parent() else {
+        return Ok(None);
+    };
+    let candidate = parent.join(HOSTD_BINARY_NAME);
+    if candidate == verified_target {
+        return Ok(None);
+    }
+    match std::fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed inspecting sibling {HOSTD_BINARY_NAME} at '{}'",
+                candidate.display()
+            )
+        }),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "refusing to update non-regular/symlink sibling binary '{}'",
+                    candidate.display()
+                );
+            }
+            let verified = verify_executable_binary(&candidate).with_context(|| {
+                format!(
+                    "sibling {HOSTD_BINARY_NAME} at '{}' failed executable security verification",
+                    candidate.display()
+                )
+            })?;
+            if verified.parent() != verified_target.parent() {
+                bail!(
+                    "refusing sibling binary '{}' resolving outside install directory '{}'",
+                    candidate.display(),
+                    parent.display()
+                );
+            }
+            Ok(Some(verified))
+        }
+    }
+}
+
 /// Downloads, dual-sig verifies, SHA-256 verifies, and atomically installs a V2 `hogman` release
-/// binary over `target_binary_path`, persisting the new `<state_dir>/update_serial` watermark.
+/// binary over `target_binary_path` (and any verified sibling `hogman-hostd` in the same install
+/// directory), persisting the new `<state_dir>/update_serial` watermark.
 pub async fn apply_update(
     state_dir: &Path,
     target_binary_path: &Path,
@@ -411,6 +498,7 @@ pub async fn apply_update(
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
     let verified_target = verify_executable_binary(target_binary_path)?;
+    let sibling_hostd = detect_sibling_hostd(&verified_target)?;
     let base_url = match releases_base_url {
         Some(u) => u.clone(),
         None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
@@ -457,6 +545,17 @@ pub async fn apply_update(
                 );
             }
         }
+        let (hostd_asset_name, hostd_sha256) = if sibling_hostd.is_some() {
+            match platform_hostd_asset_name()
+                .ok()
+                .and_then(|name| verified.checksums.get(name).map(|sha| (name, sha)))
+            {
+                Some((name, sha)) => (Some(name.to_owned()), Some(hex::encode(sha))),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         return Ok(UpdateOutcome {
             current_version: current_version.to_owned(),
             available_version: verified.version,
@@ -468,19 +567,71 @@ pub async fn apply_update(
             up_to_date: true,
             updated: false,
             target_path: Some(verified_target),
+            hostd_asset_name,
+            hostd_sha256,
+            hostd_updated: false,
+            hostd_target_path: sibling_hostd,
         });
     }
 
     let asset_url = join_release_url(&base_url, &format!("download/{tag}/{asset_name}"))?;
-    let committed_prev_serial = download_verify_and_commit_binary(
+    let hostd_plan = match sibling_hostd {
+        Some(hostd_target) => {
+            let hostd_asset = platform_hostd_asset_name()?;
+            let hostd_sha = *verified.checksums.get(hostd_asset).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "verified release manifest for '{}' does not contain sibling asset '{hostd_asset}'",
+                    verified.version
+                )
+            })?;
+            let hostd_url = join_release_url(&base_url, &format!("download/{tag}/{hostd_asset}"))?;
+            Some(SiblingBinaryPlan {
+                asset_name: hostd_asset,
+                asset_url: hostd_url,
+                expected_sha256: hostd_sha,
+                target_path: hostd_target,
+            })
+        }
+        None => None,
+    };
+
+    let committed_prev_serial = download_verify_and_commit_binaries(
         &client,
         &asset_url,
         &expected_sha,
         &verified_target,
+        hostd_plan.as_ref(),
         state_dir,
         verified.serial,
     )
     .await?;
+
+    let (hostd_asset_name, hostd_sha256, hostd_updated, hostd_target_path) = match hostd_plan {
+        Some(plan) => {
+            tracing::info!(
+                hogman = %verified_target.display(),
+                hostd = %plan.target_path.display(),
+                version = %verified.version,
+                serial = verified.serial,
+                "updated hogman and sibling hogman-hostd"
+            );
+            (
+                Some(plan.asset_name.to_owned()),
+                Some(hex::encode(plan.expected_sha256)),
+                true,
+                Some(plan.target_path),
+            )
+        }
+        None => {
+            tracing::info!(
+                hogman = %verified_target.display(),
+                version = %verified.version,
+                serial = verified.serial,
+                "updated hogman"
+            );
+            (None, None, false, None)
+        }
+    };
 
     Ok(UpdateOutcome {
         current_version: current_version.to_owned(),
@@ -493,49 +644,60 @@ pub async fn apply_update(
         up_to_date: false,
         updated: true,
         target_path: Some(verified_target),
+        hostd_asset_name,
+        hostd_sha256,
+        hostd_updated,
+        hostd_target_path,
     })
 }
 
-async fn download_verify_and_commit_binary(
+struct SiblingBinaryPlan {
+    asset_name: &'static str,
+    asset_url: Url,
+    expected_sha256: [u8; 32],
+    target_path: PathBuf,
+}
+
+struct StagedBinary {
+    tmp_path: PathBuf,
+    file: std::fs::File,
+    target_path: PathBuf,
+    expected_sha256: [u8; 32],
+}
+
+async fn download_and_stage_binary(
     client: &reqwest::Client,
     asset_url: &Url,
     expected_sha256: &[u8; 32],
-    verified_target: &Path,
-    state_dir: &Path,
-    new_serial: u64,
-) -> anyhow::Result<u64> {
-    let parent = verified_target.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "target binary '{}' has no parent directory",
-            verified_target.display()
-        )
-    })?;
-    // C2: On Windows, enforce owner SID + DACL security on the staging parent directory
-    // before creating temporary update files for atomic rename.
-    verify_windows_staging_dir_acl(parent)?;
-
+    target_path: &Path,
+    parent: &Path,
+    tmp_prefix: &str,
+    label: &str,
+) -> anyhow::Result<StagedBinary> {
     let mut resp = client
         .get(asset_url.clone())
         .send()
         .await
-        .with_context(|| format!("failed downloading release binary from {asset_url}"))?;
+        .with_context(|| format!("failed downloading {label} release binary from {asset_url}"))?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("downloading release binary from {asset_url} returned HTTP {status}");
+        bail!("downloading {label} release binary from {asset_url} returned HTTP {status}");
     }
     if let Some(cl) = resp.content_length()
         && cl > MAX_BINARY_BYTES
     {
-        bail!("release binary Content-Length {cl} exceeds limit of {MAX_BINARY_BYTES} bytes");
+        bail!(
+            "{label} release binary Content-Length {cl} exceeds limit of {MAX_BINARY_BYTES} bytes"
+        );
     }
 
     let mut rand_suffix = [0u8; 8];
     SystemRandom::new()
         .fill(&mut rand_suffix)
         .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating update temp filename"))?;
-    let tmp_path = parent.join(format!(".hogman-update-{}.tmp", hex::encode(rand_suffix)));
+    let tmp_path = parent.join(format!("{tmp_prefix}{}.tmp", hex::encode(rand_suffix)));
 
-    let stage_res: anyhow::Result<u64> = async {
+    let stage_res: anyhow::Result<std::fs::File> = async {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -546,7 +708,7 @@ async fn download_verify_and_commit_binary(
         }
         let mut file = opts.open(&tmp_path).with_context(|| {
             format!(
-                "failed creating temporary update binary '{}'",
+                "failed creating temporary {label} update binary '{}'",
                 tmp_path.display()
             )
         })?;
@@ -561,33 +723,150 @@ async fn download_verify_and_commit_binary(
         while let Some(chunk) = resp
             .chunk()
             .await
-            .context("error streaming release binary download")?
+            .with_context(|| format!("error streaming {label} release binary download"))?
         {
             total_written = total_written
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("release binary size overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("{label} release binary size overflow"))?;
             if total_written > MAX_BINARY_BYTES {
-                bail!("release binary download exceeded maximum limit of {MAX_BINARY_BYTES} bytes");
+                bail!(
+                    "{label} release binary download exceeded maximum limit of {MAX_BINARY_BYTES} bytes"
+                );
             }
             hasher.update(&chunk);
             file.write_all(&chunk)?;
         }
         if total_written == 0 {
-            bail!("downloaded release binary is empty");
+            bail!("downloaded {label} release binary is empty");
         }
         let actual_digest = hasher.finish();
         if !bool::from(actual_digest.as_ref().ct_eq(expected_sha256.as_slice())) {
             bail!(
-                "downloaded binary SHA-256 mismatch (expected {}, got {})",
+                "downloaded {label} binary SHA-256 mismatch (expected {}, got {})",
                 hex::encode(expected_sha256),
                 hex::encode(actual_digest.as_ref())
             );
         }
 
         file.sync_all()?;
+        Ok(file)
+    }
+    .await;
 
+    match stage_res {
+        Ok(file) => Ok(StagedBinary {
+            tmp_path,
+            file,
+            target_path: target_path.to_path_buf(),
+            expected_sha256: *expected_sha256,
+        }),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+fn verify_target_and_staged_before_commit(staged: &mut StagedBinary) -> anyhow::Result<()> {
+    let target_lmeta = std::fs::symlink_metadata(&staged.target_path)?;
+    if target_lmeta.file_type().is_symlink() || !target_lmeta.file_type().is_file() {
+        bail!(
+            "refusing to replace non-regular/symlink binary '{}'",
+            staged.target_path.display()
+        );
+    }
+    verify_open_staged_file_sha256(&mut staged.file, &staged.tmp_path, &staged.expected_sha256)
+}
+
+#[cfg(unix)]
+fn create_unix_rollback_link(target: &Path, parent: &Path) -> Option<PathBuf> {
+    let mut rand_suffix = [0u8; 8];
+    if SystemRandom::new().fill(&mut rand_suffix).is_err() {
+        return None;
+    }
+    let backup = parent.join(format!(".hogman-rollback-{}.tmp", hex::encode(rand_suffix)));
+    if std::fs::hard_link(target, &backup).is_ok() {
+        return Some(backup);
+    }
+    // Fallback for filesystems without hard-link support: copy with O_NOFOLLOW + create_new.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+        .open(target)
+        .ok()?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .custom_flags(crate::state::unix_o_nofollow())
+        .open(&backup)
+        .ok()?;
+    if std::io::copy(&mut src, &mut dst).is_ok() && dst.sync_all().is_ok() {
+        Some(backup)
+    } else {
+        let _ = std::fs::remove_file(&backup);
+        None
+    }
+}
+
+async fn download_verify_and_commit_binaries(
+    client: &reqwest::Client,
+    asset_url: &Url,
+    expected_sha256: &[u8; 32],
+    verified_target: &Path,
+    sibling_hostd: Option<&SiblingBinaryPlan>,
+    state_dir: &Path,
+    new_serial: u64,
+) -> anyhow::Result<u64> {
+    let parent = verified_target.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "target binary '{}' has no parent directory",
+            verified_target.display()
+        )
+    })?;
+    // C2: On Windows, enforce owner SID + DACL security on the staging parent directory
+    // before creating temporary update files for atomic rename.
+    verify_windows_staging_dir_acl(parent)?;
+
+    let mut staged_cli = download_and_stage_binary(
+        client,
+        asset_url,
+        expected_sha256,
+        verified_target,
+        parent,
+        ".hogman-update-",
+        "hogman",
+    )
+    .await?;
+
+    let mut staged_hostd = match sibling_hostd {
+        Some(plan) => match download_and_stage_binary(
+            client,
+            &plan.asset_url,
+            &plan.expected_sha256,
+            &plan.target_path,
+            parent,
+            ".hogman-hostd-update-",
+            "hogman-hostd",
+        )
+        .await
+        {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged_cli.tmp_path);
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
+    let cli_tmp = staged_cli.tmp_path.clone();
+    let hostd_tmp = staged_hostd.as_ref().map(|s| s.tmp_path.clone());
+
+    let commit_res: anyhow::Result<u64> = (|| {
         // Hold ONE exclusive `.state.lock` across the final serial re-check, open-fd re-hash,
-        // atomic binary replacement, and serial watermark persistence so concurrent
+        // atomic binary replacement(s), and serial watermark persistence so concurrent
         // `hogman update` runs can never race a lower serial over a higher serial.
         crate::state::ensure_private_dir(state_dir)?;
         let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
@@ -599,20 +878,74 @@ async fn download_verify_and_commit_binary(
             );
         }
 
-        // Re-verify target is still not a symlink and re-hash the open staged File fd under
-        // `.state.lock` (binding fstat `(dev, ino)` to `tmp_path` on Unix) immediately before
-        // atomic rename (defeats TOCTOU path-swap / staging tamper).
-        let target_lmeta = std::fs::symlink_metadata(verified_target)?;
-        if target_lmeta.file_type().is_symlink() || !target_lmeta.file_type().is_file() {
-            bail!(
-                "refusing to replace non-regular/symlink binary '{}'",
-                verified_target.display()
-            );
+        // Re-verify targets are still regular non-symlinks and re-hash open staged File fds
+        // under `.state.lock` (binding fstat `(dev, ino)` to `tmp_path` on Unix) immediately
+        // before atomic rename (defeats TOCTOU path-swap / staging tamper).
+        verify_target_and_staged_before_commit(&mut staged_cli)?;
+        if let Some(ref mut staged_h) = staged_hostd {
+            verify_target_and_staged_before_commit(staged_h)?;
         }
-        verify_open_staged_file_sha256(&mut file, &tmp_path, expected_sha256)?;
-        drop(file);
 
-        replace_binary_atomic(&tmp_path, verified_target, parent)?;
+        let cli_target = staged_cli.target_path.clone();
+        let hostd_target = staged_hostd.as_ref().map(|s| s.target_path.clone());
+        drop(staged_cli);
+        drop(staged_hostd);
+
+        match (hostd_tmp.as_deref(), hostd_target.as_deref()) {
+            (Some(h_tmp), Some(h_target)) => {
+                #[cfg(unix)]
+                {
+                    let cli_backup = create_unix_rollback_link(&cli_target, parent);
+                    replace_binary_atomic(&cli_tmp, &cli_target, parent)?;
+                    if let Err(err) = replace_binary_atomic(h_tmp, h_target, parent) {
+                        if let Some(ref backup) = cli_backup {
+                            match replace_binary_atomic(backup, &cli_target, parent) {
+                                Ok(()) => {
+                                    return Err(err).context(
+                                        "failed replacing sibling hogman-hostd (rolled back hogman cleanly)",
+                                    );
+                                }
+                                Err(rb_err) => {
+                                    tracing::warn!(
+                                        "failed rolling back hogman after sibling hogman-hostd update error: {rb_err}"
+                                    );
+                                    let _ = std::fs::remove_file(backup);
+                                }
+                            }
+                        }
+                        return Err(err).context("failed replacing sibling hogman-hostd");
+                    }
+                    if let Some(backup) = cli_backup {
+                        let _ = std::fs::remove_file(&backup);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let cli_backup =
+                        replace_binary_atomic_keep_backup(&cli_tmp, &cli_target, parent)?;
+                    if let Err(err) = replace_binary_atomic(h_tmp, h_target, parent) {
+                        match restore_windows_backup(&cli_backup, &cli_target, parent) {
+                            Ok(()) => {
+                                return Err(err).context(
+                                    "failed replacing sibling hogman-hostd.exe (rolled back hogman.exe cleanly)",
+                                );
+                            }
+                            Err(rb_err) => {
+                                tracing::warn!(
+                                    "failed rolling back hogman.exe after sibling hogman-hostd.exe update error: {rb_err}"
+                                );
+                            }
+                        }
+                        return Err(err).context("failed replacing sibling hogman-hostd.exe");
+                    }
+                    let _ = std::fs::remove_file(&cli_backup);
+                }
+            }
+            _ => {
+                replace_binary_atomic(&cli_tmp, &cli_target, parent)?;
+            }
+        }
+
         #[cfg(windows)]
         {
             cleanup_stale_windows_backups(parent);
@@ -628,13 +961,15 @@ async fn download_verify_and_commit_binary(
         }
         write_update_serial_unlocked(state_dir, new_serial)?;
         Ok(latest_serial)
-    }
-    .await;
+    })();
 
-    match stage_res {
+    match commit_res {
         Ok(latest_serial) => Ok(latest_serial),
         Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(&cli_tmp);
+            if let Some(h_tmp) = hostd_tmp {
+                let _ = std::fs::remove_file(&h_tmp);
+            }
             Err(err)
         }
     }
@@ -647,16 +982,16 @@ pub(super) fn verify_open_staged_file_sha256(
 ) -> anyhow::Result<()> {
     let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
-        bail!(
-            "refusing non-regular staged binary '{}'",
-            path.display()
-        );
+        bail!("refusing non-regular staged binary '{}'", path.display());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let pmeta = std::fs::symlink_metadata(path).with_context(|| {
-            format!("failed stating staged binary '{}' before commit", path.display())
+            format!(
+                "failed stating staged binary '{}' before commit",
+                path.display()
+            )
         })?;
         if pmeta.file_type().is_symlink() || !pmeta.file_type().is_file() {
             bail!(
@@ -671,8 +1006,12 @@ pub(super) fn verify_open_staged_file_sha256(
             );
         }
     }
-    file.seek(SeekFrom::Start(0))
-        .with_context(|| format!("failed rewinding staged binary '{}' for re-hash", path.display()))?;
+    file.seek(SeekFrom::Start(0)).with_context(|| {
+        format!(
+            "failed rewinding staged binary '{}' for re-hash",
+            path.display()
+        )
+    })?;
     let mut hasher = DigestContext::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -737,7 +1076,10 @@ pub(super) fn refresh_windows_native_host_copy_if_present(
     expected_sha256: &[u8; 32],
 ) -> anyhow::Result<bool> {
     let bin_dir = state_dir.join("bin");
-    let native_host = bin_dir.join(format!("{}.exe", crate::native_host::NATIVE_HOST_LAUNCHER_NAME));
+    let native_host = bin_dir.join(format!(
+        "{}.exe",
+        crate::native_host::NATIVE_HOST_LAUNCHER_NAME
+    ));
     let meta = match std::fs::symlink_metadata(&native_host) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -805,7 +1147,11 @@ fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyho
 }
 
 #[cfg(not(unix))]
-fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyhow::Result<()> {
+fn replace_binary_atomic_keep_backup(
+    tmp_path: &Path,
+    target: &Path,
+    parent: &Path,
+) -> anyhow::Result<PathBuf> {
     cleanup_stale_windows_backups(parent);
     // On Windows a running executable cannot be overwritten directly, but it can be renamed aside.
     let mut rand_suffix = [0u8; 4];
@@ -830,6 +1176,28 @@ fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyho
             )
         });
     }
+    Ok(backup)
+}
+
+#[cfg(not(unix))]
+fn restore_windows_backup(backup: &Path, target: &Path, parent: &Path) -> anyhow::Result<()> {
+    let mut rand_suffix = [0u8; 4];
+    SystemRandom::new()
+        .fill(&mut rand_suffix)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating rollback filename"))?;
+    let displaced = parent.join(format!(".hogman-old-{}.exe", hex::encode(rand_suffix)));
+    std::fs::rename(target, &displaced)?;
+    if let Err(err) = std::fs::rename(backup, target) {
+        let _ = std::fs::rename(&displaced, target);
+        return Err(err.into());
+    }
+    let _ = std::fs::remove_file(&displaced);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyhow::Result<()> {
+    let backup = replace_binary_atomic_keep_backup(tmp_path, target, parent)?;
     let _ = std::fs::remove_file(&backup);
     Ok(())
 }

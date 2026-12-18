@@ -62,6 +62,7 @@ pub enum PublishShareTarget {
     Folder {
         root_dir: PathBuf,
         allow_directory_listing: bool,
+        download_only: bool,
     },
     Game {
         proto: GameProtocol,
@@ -124,11 +125,15 @@ fn extract_port_from_backend_addr(raw: &str) -> Option<u16> {
     if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
         return Some(sock.port());
     }
-    raw.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    raw.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
 }
 
 type ShareOverrideKey = (Option<String>, String);
-type HostShareOverrides = (BTreeMap<ShareOverrideKey, String>, BTreeMap<ShareOverrideKey, u16>);
+type HostShareOverrides = (
+    BTreeMap<ShareOverrideKey, String>,
+    BTreeMap<ShareOverrideKey, u16>,
+);
 
 fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides {
     let mut display_overrides = BTreeMap::new();
@@ -244,7 +249,10 @@ async fn load_verified_host_context(
     };
 
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", initial_rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen pending RotateOwner",
+            initial_rec.pen_slug
+        );
     }
     if !state.is_host_active(&initial_rec.device_pubkey) {
         bail!(
@@ -314,7 +322,9 @@ async fn sign_save_upload_and_signal(
 
     let mut registry_synced = false;
     if let Some(client) = client_opt {
-        client.put_host_shares(sk_host, &rec.group_id, &signed).await?;
+        client
+            .put_host_shares(sk_host, &rec.group_id, &signed)
+            .await?;
         registry_synced = true;
     }
 
@@ -457,6 +467,7 @@ pub async fn publish_host_share(
                     upstream_server_name,
                     root_dir: None,
                     allow_directory_listing: false,
+                    download_only: false,
                     game_proto: None,
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
@@ -469,6 +480,7 @@ pub async fn publish_host_share(
         PublishShareTarget::Folder {
             root_dir,
             allow_directory_listing,
+            download_only,
         } => {
             let validated_dir = validate_folder_target(&root_dir, &policy)?;
             (
@@ -486,6 +498,7 @@ pub async fn publish_host_share(
                     upstream_server_name: None,
                     root_dir: Some(validated_dir),
                     allow_directory_listing,
+                    download_only,
                     game_proto: None,
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
@@ -524,6 +537,7 @@ pub async fn publish_host_share(
                     upstream_server_name: None,
                     root_dir: None,
                     allow_directory_listing: false,
+                    download_only: false,
                     game_proto: Some(validated_proto.as_str().to_owned()),
                     backend_addr: Some(validated_addr.to_string()),
                     identity_headers: LocalIdentityHeaderConfig::default(),
@@ -622,8 +636,9 @@ pub async fn remove_host_share(
         .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
     let pid_path = pid_file_override.unwrap_or_else(|| default_hostd_pid_path(&shares_path));
 
-    let mut local_file = load_local_shares_file_optional(&shares_path)?
-        .ok_or_else(|| anyhow::anyhow!("no local shares file found at {}", shares_path.display()))?;
+    let mut local_file = load_local_shares_file_optional(&shares_path)?.ok_or_else(|| {
+        anyhow::anyhow!("no local shares file found at {}", shares_path.display())
+    })?;
     if !local_file.remove_share(slug, pen_target.subpen_slug.as_deref()) {
         bail!(
             "share '{}' (subpen={:?}) not found in {}",

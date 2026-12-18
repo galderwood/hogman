@@ -1,5 +1,6 @@
 //! Pen lifecycle command handlers: `init` and `recover`.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
@@ -217,14 +218,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
 
     let gmk = Gmk::generate()?;
     let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let dev_wrap = wrap_gmk(
-        &gmk,
-        &dev_ek,
-        &group_id,
-        1,
-        1,
-        &sk_transport.public_key(),
-    )?;
+    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_transport.public_key())?;
     let rec_wrap = wrap_gmk(
         &gmk,
         &rec_bundle.ek_recovery,
@@ -281,15 +275,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             device_name: device_name.clone(),
         },
     );
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &dir_snap,
-    )?;
+    let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)?;
 
     let genesis_freshness =
         sign_genesis_freshness_attestation(&rec_bundle.sk_recovery, group_id, unix_now_secs())?;
@@ -333,8 +319,11 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     state_check.verify_genesis_and_epoch_pin(&genesis_hash, &sk_owner.public_key(), 1)?;
     state_check.verify_pen_slug_binding(&pen_slug_binding)?;
     // M1: Mint a fresh 90-day recovery-signed FreshnessAttestation while `sk_recovery` is live.
-    let freshness_att =
-        mint_freshness_attestation_for_state(&rec_bundle.sk_recovery, &state_check, unix_now_secs())?;
+    let freshness_att = mint_freshness_attestation_for_state(
+        &rec_bundle.sk_recovery,
+        &state_check,
+        unix_now_secs(),
+    )?;
 
     // Persist keys, pending Genesis (seq=1), authority log, adopted pen slug, and
     // admission_voucher BEFORE calling `POST /v2/pens` so a transient registry failure
@@ -397,10 +386,8 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             }
         };
         store.clear_pending_op(&group_id, genesis.body.seq)?;
-        let registry_relays = parse_and_validate_relays(
-            &create_resp.allowed_relay_urls,
-            ctx.allow_insecure_http,
-        )?;
+        let registry_relays =
+            parse_and_validate_relays(&create_resp.allowed_relay_urls, ctx.allow_insecure_http)?;
         if effective_relays.is_empty() && !registry_relays.is_empty() {
             effective_relays = registry_relays;
             let relays_for_store = effective_relays.clone();
@@ -447,8 +434,17 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         } else {
             println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
         }
-        println!("Write down your 24-word offline recovery phrase (shown ONCE):");
-        println!("  {}", &*words);
+        let use_color = should_use_color(
+            std::io::stdout().is_terminal(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        );
+        let mut callout = format_recovery_phrase_callout(&words, use_color);
+        if use_color {
+            println!("\n{callout}");
+        } else {
+            println!("{callout}");
+        }
+        callout.zeroize();
     }
 
     super::service::maybe_auto_setup_after_enrollment(
@@ -460,6 +456,68 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         server,
     );
     Ok(())
+}
+
+/// Returns `true` only when stdout is an interactive terminal and `NO_COLOR` is unset or empty.
+pub(crate) fn should_use_color(stdout_is_tty: bool, no_color: Option<&OsStr>) -> bool {
+    stdout_is_tty && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// Formats the 24-word offline recovery phrase callout shown once during `hogman init`.
+///
+/// When `use_color` is `true` (interactive TTY with `NO_COLOR` unset/empty), renders a
+/// high-contrast ANSI box with bold bright-yellow border/header and bold bright-white wrapped words.
+/// When `use_color` is `false` (piped output or `NO_COLOR` set), emits clean plain text with
+/// zero ANSI escape sequences.
+pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> String {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    if !use_color {
+        return format!(
+            "Write down your 24-word offline recovery phrase (shown ONCE):\n  {}",
+            words.join(" ")
+        );
+    }
+
+    const HEADER: &str =
+        "IMPORTANT — WRITE DOWN YOUR 24-WORD OFFLINE RECOVERY PHRASE (SHOWN ONCE):";
+    const ANSI_GOLD: &str = "\x1b[1;93m";
+    const ANSI_WHITE: &str = "\x1b[1;97m";
+    const ANSI_RESET: &str = "\x1b[0m";
+
+    let mut wrapped_lines: Vec<String> = Vec::new();
+    for chunk in words.chunks(6) {
+        wrapped_lines.push(chunk.join(" "));
+    }
+    if wrapped_lines.is_empty() {
+        wrapped_lines.push(String::new());
+    }
+
+    let inner_width = wrapped_lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(HEADER.chars().count());
+    let horiz = "═".repeat(inner_width + 2);
+
+    let mut out = String::new();
+    out.push_str(&format!("{ANSI_GOLD}╔{horiz}╗{ANSI_RESET}\n"));
+    let header_pad = " ".repeat(inner_width.saturating_sub(HEADER.chars().count()));
+    out.push_str(&format!(
+        "{ANSI_GOLD}║ {HEADER}{header_pad} ║{ANSI_RESET}\n"
+    ));
+    out.push_str(&format!(
+        "{ANSI_GOLD}║ {} ║{ANSI_RESET}\n",
+        " ".repeat(inner_width)
+    ));
+    for line in &wrapped_lines {
+        let pad = " ".repeat(inner_width.saturating_sub(line.chars().count()));
+        out.push_str(&format!(
+            "{ANSI_GOLD}║ {ANSI_WHITE}{line}{pad}{ANSI_GOLD} ║{ANSI_RESET}\n"
+        ));
+    }
+    out.push_str(&format!("{ANSI_GOLD}╚{horiz}╝{ANSI_RESET}"));
+    out
 }
 
 pub(super) fn run_recover(
@@ -480,9 +538,7 @@ pub(super) fn run_recover(
 
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != rec.pk_recovery {
-        bail!(
-            "derived recovery public key does not match pinned pk_recovery for pen '{pen}'"
-        );
+        bail!("derived recovery public key does not match pinned pk_recovery for pen '{pen}'");
     }
 
     let loaded_state = match authority_log {
@@ -510,11 +566,9 @@ pub(super) fn run_recover(
         )?;
     }
     let reactivated = match loaded_state {
-        Some(ref st) => find_reactivated_devices_on_rollback(
-            st,
-            rollback_to_seq,
-            rec.directory.as_ref(),
-        )?,
+        Some(ref st) => {
+            find_reactivated_devices_on_rollback(st, rollback_to_seq, rec.directory.as_ref())?
+        }
         None => Vec::new(),
     };
     let warning = format_reactivated_devices_warning(&reactivated, rollback_to_seq);
@@ -575,7 +629,11 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                     }))?
                 );
             } else {
-                println!("Pen '{}' (GroupID: {}):", rec.pen_slug, rec.group_id.to_hex());
+                println!(
+                    "Pen '{}' (GroupID: {}):",
+                    rec.pen_slug,
+                    rec.group_id.to_hex()
+                );
                 if owner_signed.is_empty() {
                     println!("  Owner-signed relays: (none — using unsigned registry relays)");
                 } else {
@@ -602,7 +660,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             offline,
         } => {
             if !clear && relays.is_empty() {
-                bail!("pass at least one --relay <https-url> or pass --clear to clear owner-signed relays");
+                bail!(
+                    "pass at least one --relay <https-url> or pass --clear to clear owner-signed relays"
+                );
             }
             let validated_display = if clear {
                 Vec::new()
@@ -666,7 +726,10 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
     }
 }
 
-async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) -> anyhow::Result<()> {
+async fn run_pen_register(
+    ctx: &CliContext,
+    args: super::args::PenRegisterArgs,
+) -> anyhow::Result<()> {
     let super::args::PenRegisterArgs {
         pen,
         registry,
@@ -710,8 +773,7 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
     };
 
     let genesis_state = AuthorityState::from_genesis(genesis_entry.clone())?;
-    if genesis_state.group_id() != rec.group_id
-        || genesis_state.genesis_hash() != rec.genesis_hash
+    if genesis_state.group_id() != rec.group_id || genesis_state.genesis_hash() != rec.genesis_hash
     {
         bail!(
             "local Genesis entry does not match pinned (group_id, genesis_hash) for pen '{}'",
@@ -822,14 +884,9 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
                     rec.pen_slug
                 );
             }
-            let admitted = admit_pen_via_signup(
-                &s_url,
-                &code,
-                &rec.group_id,
-                &rec.pen_slug,
-                &norm_email,
-            )
-            .await?;
+            let admitted =
+                admit_pen_via_signup(&s_url, &code, &rec.group_id, &rec.pen_slug, &norm_email)
+                    .await?;
             (admitted.pen, Some(admitted.voucher))
         }
     };
@@ -849,8 +906,7 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
     dir_snap.pen_slug = effective_pen_slug.clone();
     dir_snap.pen_slug_binding = Some(pen_slug_binding.clone());
     if dir_snap.allowed_relay_urls.is_empty() && !rec.owner_signed_relay_urls.is_empty() {
-        dir_snap.allowed_relay_urls =
-            collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
+        dir_snap.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
 
     // Persist adopted slug, pen_slug_binding, admission_voucher, registry_url, and updated
@@ -875,14 +931,22 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
 
     let (plan_tier, pinned_relay_url, allowed_relay_urls) = if !has_pending_genesis {
         match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
-            Ok(Some(meta)) => (meta.plan_tier, meta.pinned_relay_url, meta.allowed_relay_urls),
+            Ok(Some(meta)) => (
+                meta.plan_tier,
+                meta.pinned_relay_url,
+                meta.allowed_relay_urls,
+            ),
             Ok(None) => match client
                 .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
                 .await
             {
                 Ok(resp) => {
                     let _ = store.clear_pending_op(&rec.group_id, 1);
-                    (resp.plan_tier, resp.pinned_relay_url, resp.allowed_relay_urls)
+                    (
+                        resp.plan_tier,
+                        resp.pinned_relay_url,
+                        resp.allowed_relay_urls,
+                    )
                 }
                 Err(err) => {
                     if has_admission_voucher {
@@ -909,26 +973,35 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
         {
             Ok(resp) => {
                 let _ = store.clear_pending_op(&rec.group_id, 1);
-                (resp.plan_tier, resp.pinned_relay_url, resp.allowed_relay_urls)
+                (
+                    resp.plan_tier,
+                    resp.pinned_relay_url,
+                    resp.allowed_relay_urls,
+                )
             }
-            Err(RegistryClientError::HttpStatus { status: 409, message }) => {
-                match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
-                    Ok(Some(meta))
-                        if meta.head_seq >= 1
-                            && (meta.head_seq > 1 || meta.head_hash == rec.genesis_hash) =>
-                    {
-                        let _ = store.clear_pending_op(&rec.group_id, 1);
-                        (meta.plan_tier, meta.pinned_relay_url, meta.allowed_relay_urls)
-                    }
-                    _ => {
-                        return Err(RegistryClientError::HttpStatus {
-                            status: 409,
-                            message,
-                        }
-                        .into());
-                    }
+            Err(RegistryClientError::HttpStatus {
+                status: 409,
+                message,
+            }) => match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
+                Ok(Some(meta))
+                    if meta.head_seq >= 1
+                        && (meta.head_seq > 1 || meta.head_hash == rec.genesis_hash) =>
+                {
+                    let _ = store.clear_pending_op(&rec.group_id, 1);
+                    (
+                        meta.plan_tier,
+                        meta.pinned_relay_url,
+                        meta.allowed_relay_urls,
+                    )
                 }
-            }
+                _ => {
+                    return Err(RegistryClientError::HttpStatus {
+                        status: 409,
+                        message,
+                    }
+                    .into());
+                }
+            },
             Err(err) => {
                 if has_admission_voucher {
                     bail!(

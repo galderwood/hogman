@@ -82,6 +82,10 @@ pub enum SetCookieGuardMode {
     Reject,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Strictly local-only upstream backend definition for a Hogman share.
 ///
 /// Never accepted from remote Layer-0 or Layer-1 authority payloads.
@@ -127,9 +131,13 @@ pub enum UpstreamTarget {
     /// Confined static folder served via `cap-std` (never follows symlinks outside root).
     StaticFolder {
         root_dir: PathBuf,
-        /// Whether to render a sandboxed directory listing for directories without an index.
-        #[serde(default)]
+        /// Whether to render a directory listing for directories without an `index.html`.
+        #[serde(default = "default_true")]
         allow_directory_listing: bool,
+        /// Strict download-only drop mode: disables `index.html` auto-serving and enforces
+        /// `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
+        #[serde(default)]
+        download_only: bool,
     },
     /// Direct-Only `ALPN_GAME` port share forwarding strictly to a local game server socket.
     Game {
@@ -158,8 +166,9 @@ pub struct ShareConfig {
 impl ShareConfig {
     /// Parses and validates this share's FQDN, scope consistency, and local target invariants.
     pub fn validate(&self, pen_apex: &str, policy: &UpstreamPolicy) -> Result<ShareFqdn> {
-        let parsed = ShareFqdn::parse(&self.fqdn, pen_apex)
-            .map_err(|err| HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn)))?;
+        let parsed = ShareFqdn::parse(&self.fqdn, pen_apex).map_err(|err| {
+            HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn))
+        })?;
 
         match (&self.scope, parsed.subpen()) {
             (ShareScope::RootPen, None) => {}
@@ -260,9 +269,9 @@ fn validate_http_like_url(url: &Url, policy: &UpstreamPolicy) -> Result<()> {
             "upstream URL must not embed username/password credentials".to_owned(),
         ));
     }
-    let host = url.host_str().ok_or_else(|| {
-        HostdError::Config("upstream URL missing host".to_owned())
-    })?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| HostdError::Config("upstream URL missing host".to_owned()))?;
     validate_upstream_hostname(host)?;
     let unbracketed = host
         .strip_prefix('[')
@@ -283,9 +292,8 @@ pub fn parse_spki_sha256_pin(hex_pin: &str) -> Result<[u8; 32]> {
             trimmed.len()
         )));
     }
-    let decoded = hex::decode(trimmed).map_err(|err| {
-        HostdError::Config(format!("invalid hex in upstream_cert_sha256: {err}"))
-    })?;
+    let decoded = hex::decode(trimmed)
+        .map_err(|err| HostdError::Config(format!("invalid hex in upstream_cert_sha256: {err}")))?;
     let mut out = [0u8; 32];
     out.copy_from_slice(&decoded);
     Ok(out)

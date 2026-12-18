@@ -231,7 +231,7 @@ jobs:
           } <<<"$parsed"
 
           # Bind target_commit strictly to origin/main history and exact Cargo workspace version.
-          git fetch --no-tags --depth=0 origin main "refs/tags/${tag}:refs/tags/${tag}"
+          git fetch --no-tags origin main "+refs/tags/${tag}:refs/tags/${tag}"
           tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
           [ "$tag_commit" = "$target_commit" ] \
             || { echo "promote: git tag $tag points to $tag_commit != release targetCommitish $target_commit" >&2; exit 1; }

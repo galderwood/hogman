@@ -76,7 +76,7 @@ jobs:
             exit 1
           fi
           ver="${tag#v}"
-          git fetch --no-tags --depth=0 origin main "refs/tags/${tag}:refs/tags/${tag}"
+          git fetch --no-tags origin main "+refs/tags/${tag}:refs/tags/${tag}"
           full="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
           git merge-base --is-ancestor "$full" origin/main \
             || { echo "release: tag $tag ($full) is not on origin/main" >&2; exit 1; }
@@ -101,13 +101,50 @@ jobs:
           fi
 
           # Working-docs zero-CI release-gate backstop: verify every first-parent
-          # commit since the prior release tag has green ci.yml or a verified
-          # working-docs bypass.
-          python3 -IB deploy/verify-working-docs-backstop.py \
-            --repo "$GITHUB_REPOSITORY" \
-            --sha "$full" \
-            --required-workflow ci.yml \
-            --tag-glob 'v[0-9]*'
+          # commit since the prior published V2 release tag (`v2.*`) has green
+          # ci.yml or a verified working-docs bypass. Strictly for the bootstrap
+          # V2 release (before any published `v2.*` release authored by
+          # github-actions[bot] exists), anchor to the immutable `v1-final`
+          # archive commit so every V2 commit since `v1-final` is verified.
+          V1_FINAL_SHA="730322ad81de5e35c93a3238cc876b72eed904e5"
+          has_v2_release="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | python3 -I -c '
+          import json, sys
+          raw = sys.stdin.read()
+          dec = json.JSONDecoder()
+          i, n = 0, len(raw)
+          found = False
+          while i < n:
+              while i < n and raw[i].isspace():
+                  i += 1
+              if i >= n:
+                  break
+              obj, i = dec.raw_decode(raw, i)
+              items = obj if isinstance(obj, list) else [obj]
+              for r in items:
+                  if not isinstance(r, dict) or r.get("draft"):
+                      continue
+                  t = r.get("tag_name") or ""
+                  author = (r.get("author") or {}).get("login") or ""
+                  if t.startswith("v2.") and author == "github-actions[bot]":
+                      found = True
+                      break
+              if found:
+                  break
+          print("1" if found else "0")
+          ')"
+          if [ "$has_v2_release" = "1" ]; then
+            python3 -IB deploy/verify-working-docs-backstop.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --sha "$full" \
+              --required-workflow ci.yml \
+              --tag-glob 'v2.*'
+          else
+            python3 -IB deploy/verify-working-docs-backstop.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --sha "$full" \
+              --required-workflow ci.yml \
+              --base-ref "$V1_FINAL_SHA"
+          fi
 
           owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           image="ghcr.io/${owner_lc}/hogman-sidecar"

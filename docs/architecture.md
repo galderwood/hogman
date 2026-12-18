@@ -1,0 +1,246 @@
+# Hogman Architecture
+
+Hogman lets a private group ("pen") share HTTPS web apps, static folders, and direct peer-to-peer game servers over direct-first post-quantum QUIC (`iroh` + `aws-lc-rs`). Devices open shared web apps in normal browsers using real single-SAN HTTPS certificates under `*.p.hogpen.network`, without installing an OS-wide VPN client, while the hosted registry and relay services remain payload-blind.
+
+---
+
+## 1. System Overview
+
+```mermaid
+flowchart LR
+    subgraph Client["Client Device (hogman)"]
+        Browser["Browser + MV3 Extension (Read-Only Native Host / PAC)\nPen Home Tab + Local 127.0.0.1 Admin UI\nMobile: VPN-Free Per-(Pen,SubPen) WebView"]
+        Cli["hogman\nLazy Per-Active-Pen iroh::Endpoint\nBlind CONNECT PQ SNI Proxy\nLinear Authority Log + ALPN_GAME Client"]
+        Browser -->|"Per-pen 127.0.0.1 port\n16 KiB PQ CONNECT SNI"| Cli
+    end
+
+    subgraph Hosted["Payload-Blind Hosted Services (Separate Infrastructure)"]
+        Reg["hogman-registry\nLinear Layer-0 Log + Encrypted GMK Wraps\n30-Day Rollback History"]
+        Rel["hogman-relay\nEndpointId-Authed Ciphertext Relay\nPer-GroupID Routing + QAD"]
+        Ns1["ns1 DNS-01 Verifier\npen_slug -> GroupID + CertGrant PoP\nLet's Encrypt / GTS EAB"]
+    end
+
+    subgraph Host["Host Server (hogman-hostd)"]
+        Hostd["hogman-hostd\nPer-Hosted-Pen iroh::Endpoint\nSingle-SAN TLS + RFC 9113 Triple-Lock\nConfined Folders + ALPN_GAME Barrier + Sealed Sidecar"]
+        Apps["Local Web Apps / Folders / Games"]
+        Hostd --> Apps
+    end
+
+    Cli <-->|"Direct PQ QUIC mTLS (Ed25519 + X25519MLKEM768)\nALPN_WEB + Dedicated ALPN_GAME"| Hostd
+    Cli -.->|"Signed log + ~1.2 KB wrap"| Reg
+    Hostd -.->|"Signed log watch stream"| Reg
+    Cli -.->|"Fallback ciphertext"| Rel
+    Rel -.->|"Fallback ciphertext"| Hostd
+    Hostd -.->|"Scoped CertGrant + PoP"| Ns1
+    Ns1 -.->|"Grant verification"| Reg
+```
+
+### Open-Source Boundary
+
+All software that runs on users' machines, servers, browsers, and mobile devices is open source in this repository (`galderwood/hogman`). The hosted payload-blind registry, relay nodes, DNS-01 verifier, and signup service run separately.
+
+| Crate | Type | Responsibility |
+|---|---|---|
+| `crates/hogman-dag` | Library | Canonical RFC 8949 CBOR codec, linear Layer-0 signed authority log, 24-word BIP-39 offline recovery + `RotateOwner` rollback + co-signed `RotateRecoveryKey`, hybrid `X25519 + ML-KEM-768` (`aws-lc-rs`) `GMK` wraps, 1-key `hoginv_` invites, `SignedDirectorySnapshot` & `SignedHostShares`, zero-CBOR UTF-8 `ns1` attestations, and strict single-label URL grammar. |
+| `crates/hogman-net` | Library | Internal transport traits over `iroh` and `noq`, lazy per-active-pen `iroh::Endpoint` manager (`tls-aws-lc-rs`, `platform-verifier`), authenticated `CONNECT`-only loopback corporate proxy forwarder, authoritative relay-URL sync, and dedicated `ALPN_GAME` direct-only barrier + 6-byte UDP framer. |
+| `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs` + `rcgen`): single-SAN certs only, Let's Encrypt primary with lazy Google Trust Services (GTS) EAB failover, directory-checked ARI (RFC 9773) `replaces`, immediate TXT cleanup, atomic storage with NFS/SMB lockfile fallback, and deleted-share cert GC. |
+| `crates/hogman-cli` | Lib + `hogman` | Desktop client CLI and background daemon (`hogman daemon`), per-pen blind `CONNECT` PQ SNI-pinning proxy, per-user service manager (`launchd` / `systemd --user` / Windows Scheduled Task), on-demand `127.0.0.1` Local Admin UI, read-only Native Messaging host, Direct-Only game client, `hogman doctor`, and dual-signed (`Ed25519` + `ML-DSA-87`) self-updater. |
+| `crates/hogman-hostd` | Lib + `hogman-hostd` | Host daemon (`serve`), zero-internet `FROM scratch` sealed sidecar (`sidecar` + `bridge`), single-SAN TLS 1.3 reverse proxy with RFC 9113 triple-lock + `Set-Cookie` guard + SSRF dial checks, `cap-std` confined static folder server, Direct-Only `ALPN_GAME` host barrier, and local-first revocation enforcement. |
+| `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library (`libhogman.a` for iOS 17.0+, 16 KiB-aligned `libhogman.so` for Android) powering VPN-free per-`(pen_id, subpen_id)` `WKWebView` and Android `WebView` isolation over scoped loopback blind `CONNECT` proxies. |
+
+---
+
+## 2. Threat Model & Trust Boundaries
+
+**Trusted components:**
+- Each enrolled device's local private keys and the owner's offline 24-word recovery phrase.
+- Local host configuration (`hostd.json` and `shares.json`), which solely defines what local ports or folders `hogman-hostd` exposes.
+- The local OS and browser profile running the client.
+
+**Untrusted / payload-blind components:**
+- **`hogman-registry`:** Sees only opaque `GroupID`s, public keys, sequence numbers, and encrypted blobs. It never sees member handles, pen display names, Sub-Pen names, or share names, and cannot forge membership changes or read directory contents.
+- **`hogman-relay`:** Authenticates peers by Ed25519 `EndpointId` and routes end-to-end encrypted QUIC ciphertext within each `GroupID` when direct UDP hole-punching is unavailable. It cannot decrypt web payloads and never carries game traffic.
+- **Intermediate networks and corporate proxies:** All peer-to-peer traffic is mutually authenticated post-quantum QUIC/TLS 1.3 (`Ed25519` + `X25519MLKEM768`), and relay connections require `RelayProtocolVersion::V3` with a MITM-safe `SignedChallenge`.
+
+**Explicit boundaries and known limitations:**
+- **Certificate Transparency and link unfurlers:** Because Hogman issues real publicly trusted single-SAN HTTPS certificates, readable `<share>--<pen>.p.hogpen.network` and `<share>--<subpen>--<pen>.p.hogpen.network` hostnames appear in public Certificate Transparency (CT) logs and can be seen if pasted into third-party chat link unfurlers. Authoritative DNS (`ns1`) returns `NXDOMAIN` for share hostnames (`A`/`AAAA`/`HTTPS`/`SVCB`) and does not log share-label queries.
+- **Multi-pen browser isolation prior to Public Suffix List listing:** Until `p.hogpen.network` is listed in the Public Suffix List (PSL), browsers treat subdomains under `p.hogpen.network` as same-site. Hogman defends against cross-share cookie tossing via `hostd`'s `Set-Cookie` wider-domain guard, `Origin-Agent-Cluster: ?1`, per-profile opt-in extension allowlists, and a popup warning whenever more than one pen is enabled in a single browser profile.
+- **Residual truncation window across owner rotation:** Documented in Section 3.4 below.
+- **Static release freeze exposure:** `hogman update` rejects rollbacks, version downgrades, and unpromoted prereleases fail-closed, but static signed GitHub Releases do not carry short-lived online timestamps, so an active network adversary can still withhold newer releases.
+
+---
+
+## 3. Authority Log, Encryption & Recovery (`hogman-dag`)
+
+### 3.1 Linear Layer-0 Authority Log
+
+Each pen has a single linear signed hash chain (`seq = 1, 2, 3, ...`, where each entry commits to `prev_hash`) serialized by `hogman-registry` (`seq == current + 1`; concurrent writes return `409 Conflict`, and the client refreshes and retries).
+
+- **Deterministic pen identity:** `group_id` is derived deterministically from Genesis root authority keys (`pk_owner`, `pk_recovery`) via domain-separated BLAKE3, preventing a malicious registry from substituting a forged Genesis under an unpinned ID.
+- **Zero human names in the auth spine:** Cleartext Layer-0 entries carry only `group_id`, `owner_epoch`, `recovery_epoch`, `pk_owner`, `pk_recovery`, `ek_recovery`, `enc_dk_recovery`, active/revoked per-pen HKDF `device_pubkeys` with Proof-of-Possession-verified `ek_x25519` (small-order points rejected) and FIPS 203-validated `ek_mlkem`, `host_pubkeys`, Sub-Pen membership sets (opaque `device_pubkey` values), owner-delegated `SubPenAdmin` grants with salted `dns_scope_commit` values, `IssueCertGrant` / `RevokeGrant`, `RotateOwner`, `RotateRecoveryKey`, `EmitCheckpoint`, `RaiseAlgFloor`, and `GMK` rotation headers.
+- **Encoding and algorithm agility:** All log entries use canonical RFC 8949 CBOR (unsigned body hash, small integer map keys, no floats, indefinite lengths, tags, or duplicate keys, with canonical round-trip checks on decode), strict Ed25519 verification (`verify_strict`), and monotonic `min_sig_alg` / `min_wrap_alg` floors plus per-key `key_alg` fields to prevent algorithm downgrade.
+- **Sub-Pen Admins:** An owner can delegate a `SubPenAdmin` for a specific Sub-Pen. Sub-Pen Admins may add or remove existing pen members in their delegated Sub-Pen and issue Sub-Pen `CertGrant`s, but **cannot revoke other `SubPenAdmin` grants** — only the Primary Owner can revoke `SubPenAdmin` authority.
+
+### 3.2 Pen Metadata Encryption (`GMK`) & Hybrid Post-Quantum Wraps
+
+- **Layer-1 metadata encryption:** A single 32-byte Group Metadata Key (`GMK`) encrypts human-readable pen state — member handles, device and pen display names, Sub-Pen profiles, share catalogs (`DirectorySnapshot`, plus per-host `SignedHostShares`), and owner-signed relay allowlists — using `XChaCha20-Poly1305` (random 192-bit nonce, domain-separated AAD bound to `group_id`, `owner_epoch`, `gmk_epoch`, `seq`, and `author_pubkey`).
+- **Key rotation on membership or authority changes:** Every `Genesis`, `RevokeDevice`, `Relink`, `RotateOwner`, and `RotateRecoveryKey` rotates `GMK`, embeds a freshly encrypted directory snapshot, commits to `key_commit` (a domain-separated BLAKE3 hash of `group_id || owner_epoch || gmk_epoch || GMK`), and includes a mandatory `recovery_wrap` encrypted to `ek_recovery`.
+- **Hybrid `X25519 + ML-KEM-768` per-device wraps:** Each active device receives a `~1.2 KB` `WrappedGmk` envelope (X-Wing-style hybrid KEM combiner over `aws-lc-rs::agreement::X25519` and `aws-lc-rs::kem::ML_KEM_768`, authenticated with `XChaCha20-Poly1305` AAD), stored out-of-line on `hogman-registry` keyed by `(group_id, gmk_epoch, device_pubkey)`. On `AddDevice`, the owner wraps the current `GMK` inline. Devices fetch only their own envelope and fail closed unless the unwrapped `GMK` matches the signed `key_commit`.
+
+### 3.3 Ownership, 24-Word Recovery & Theft Rollback
+
+- **Device-local key separation:** `sk_owner` is strictly separated from per-pen HKDF transport keys (`sk_transport`) and persisted only in device-local non-syncable storage (`0600` files inside the `0700` local key store under the `ThisDeviceOnlyNonSynchronizable` policy). Before posting a signed Layer-0 operation, the client persists the exact canonical CBOR bytes locally so retries are byte-identical. An owner's second device enrolls as a normal device (or `SubPenAdmin`), never by cloning `sk_owner`.
+- **Offline 24-word recovery phrase:** `hogman init` generates a standard 24-word BIP-39 phrase that derives `sk_recovery` and `KEK_recovery`. `KEK_recovery` AEAD-encrypts the hybrid `dk_recovery` decapsulation key stored in Genesis, allowing full authority and `GMK` recovery without relying on any cloud backup service.
+- **Theft rollback (`RotateOwner`):** Signed by `pk_recovery` (`hogman recover --pen <pen> --rollback-to-seq <seq>`), `RotateOwner(epoch+1, pk_owner_new, rollback_to_seq, revoked_device_pubkeys)` discards all old-epoch entries at `seq > rollback_to_seq` (including any checkpoints emitted by a stolen device), atomically revokes the compromised device key(s), and forces a `GMK` rotation. `hogman-registry` retains superseded log entries and wrap blobs for **30 days** so rollback always has pre-theft history.
+- **Quarantine on self-revocation:** When a client or `hostd` sees `RevokeDevice(self)`, it immediately disconnects, zeroes `GMK`, purges cached directory and WebView state, and enters a **Quarantined** state **without deleting its pen identity keypair or `pk_recovery` pin** until explicit user removal — allowing clean recovery after `RotateOwner`.
+- **Co-signed recovery rotation (`RotateRecoveryKey`):** Requires signatures from **both** `pk_owner` and `pk_recovery`, advances `recovery_epoch`, stores the new recovery keys, and rotates `GMK`.
+- **Equivocation and checkpoints:** Equivocation detection is scoped strictly to the active `owner_epoch`: two valid conflicting entries at the same `seq` freeze the pen until `RotateOwner`, while retired owner keys cannot freeze a newer epoch. Checkpoints reference an out-of-line `CheckpointBlob` holding active roster state, monotonic `revoked_pubkeys`, `revoked_grants`, and active recovery parameters; compaction never prunes `Genesis`, `RotateOwner`, or `RotateRecoveryKey`.
+
+### 3.4 Recovery Epoch Attestations & Residual Truncation Exposure
+
+`Genesis`, `RotateOwner`, and `RotateRecoveryKey` each embed a mandatory recovery-signed `FreshnessAttestation` (carried forward into `CheckpointBlob` and `AcmeGrantProofBundle`) proving recovery-key authorization of every `(group_id, owner_epoch, recovery_epoch)` transition and Genesis anchor. `hogman-cli`, `hogman-hostd`, `hogman-mobile`, and `ns1` enforce strict `(owner_epoch, recovery_epoch)` equality and persisted monotonic `(max_attestation_owner_epoch, max_attestation_recovery_epoch)` high-water marks. Pinned freshness checks **ignore wall-clock expiry** so steady-state syncs and ACME certificate renewals keep working past 90 days without bringing the offline 24-word recovery phrase online.
+
+**Documented residual truncation exposure:** A compromised registry that withholds `RotateOwner(N+1)` and serves a retired epoch-`N` checkpoint or rotation chain can still present epoch `N`'s original embedded attestation to:
+1. An already-enrolled client or `hostd` that was offline across the owner rotation;
+2. `ns1` for any never-seen group, or any group between `RotateOwner(N+1)` and its first post-rotation verified `ns1` request; or
+3. A first-pin verifier whose initial pin `min_owner_epoch` is below the current epoch (for `hogman-mobile`, the first pin comes from the host-supplied `PenGenesisPin`).
+
+New joiners are protected when enrolling via an owner-signed `InviteBundle` minted at the current `owner_epoch` by a non-compromised owner (which pins `owner_epoch`, `active_pk_owner`, and `owner_dir_seq` immediately during `hogman join`; unsigned invites cap `min_owner_epoch` to `1`).
+
+### 3.5 1-Key Invites, `Relink` & Local-First Revocation
+
+- **1-key 2-step invites (`hoginv_`):** `hogman invite` generates a single 32-byte random `InviteSecret` (encoded as `hoginv_<base64url>`), from which domain-separated BLAKE3 KDFs derive:
+  - `invite_id`, `fetch_token`, and `submit_token` (only hashes of the fetch and submit tokens are stored on `hogman-registry`, with a TTL up to 7 days);
+  - `bind_key` (never sent to the registry; computes a keyed BLAKE3 `bind_mac` over the invitee's keys and derives an out-of-band 6-digit SAS verification code);
+  - `invite_meta_key` (never sent to the registry; encrypts `InviteBundle` and `InviteSubmissionMeta` — handle, device name, and server-role request — with fixed-bucket padding under `XChaCha20-Poly1305`).
+  The invitee runs `hogman join` (prompting without echo or reading `--stdin`), submits their Proof-of-Possession-signed public keys, and reads back the 6-digit verify code. The owner runs `hogman approve`, enters the 6-digit code out-of-band (confirming explicitly if `--server` hosting rights were requested), and countersigns `AddDevice`.
+- **Relink:** Strictly owner-signed, appends the previous key to `revoked_pubkeys`, and rotates `GMK`.
+- **Revocation receipts:** `RevocationAck` lives outside the log as a single overwritten signed receipt per `(group_id, host_pubkey)`.
+- **Zero cloud kill-switch:** Online `hostd` instances receive revocations over their persistent SSE watch stream to `hogman-registry`. Offline or LAN-only `hostd` instances also accept direct owner-to-`hostd` revocation pushes (`ALPN_REVOCATION_PUSH`) and automatic peer gossip of self-verifying signed Layer-0 log entries. There is no fail-closed offline timeout, so local LAN shares continue working during ISP or cloud outages.
+
+---
+
+## 4. Direct-First QUIC Transport, Relays & Corporate Proxies (`hogman-net`)
+
+- **Transport stack:** Built on `iroh 1.7` and `noq 1.7` with `default-features = false`, `tls-aws-lc-rs` (default non-FIPS `aws-lc-rs` build — do not claim FIPS validation unless compiled with the `fips` feature), and `platform-verifier`. `iroh` and `noq` are isolated behind internal traits in `hogman-net`.
+- **Endpoint hardening:** Every pen endpoint is constructed via `Endpoint::builder(presets::Minimal)` with public address lookup cleared, `RelayMode::Custom(allowed_relays)` (zero public default relay leakage), `RelayProtocolVersion::V3` minimum (preserving MITM-safe `SignedChallenge` behind SSL-inspecting corporate proxies), `NetReportConfig { https_probes: true, captive_portal_check: false }`, UPnP/NAT-PMP disabled by default, and system CA trust plus optional `SSL_CERT_FILE` roots.
+- **Lazy per-active-pen lifecycle:** `PenEndpointManager` allocates an `iroh::Endpoint` (with its per-pen derived Ed25519 transport key) only for active pens; inactive pens hold zero sockets or runtime memory.
+- **Authenticated blind relays:** Relays authenticate peers via Ed25519 `EndpointId` handshakes against per-`GroupID` routing tables and forward encrypted ciphertext only. When a home relay reports an authentication denial, clients verify Layer-0 revocation before shutting down the pen endpoint.
+- **Authenticated `CONNECT`-only corporate proxy forwarder:** `hogman-net` never calls `iroh`'s `.proxy_from_env()`. Instead, it exposes a local loopback proxy (`http://hogman:<hex64>@127.0.0.1:<ephemeral>`) backed by a 256-bit in-memory secret checked in constant time and stripped before forwarding upstream. It accepts **only** `CONNECT <configured_relay>:443`, rejects plain HTTP, IP literals, loopback, RFC 1918, and link-local/IMDS targets (`<= 64` concurrent sockets), masks credentials in `Debug`/logs, and backs `hogman doctor` `/ping` preflight diagnostics.
+
+---
+
+## 5. Domain Isolation, URL Grammar, Sub-Pens & ACME (`hogman-acme`)
+
+### 5.1 Dedicated Pen Apex & Single-Label URL Grammar
+
+All hosted pens live under the dedicated apex `p.hogpen.network`, which serves no Hogman billing, signup, auth, or documentation pages. Apex CAA records restrict issuance to `dns-01` via Let's Encrypt and Google Trust Services with wildcards forbidden (`0 issuewild ";"`).
+
+Every share URL uses a flattened single DNS label directly beneath the pen apex:
+
+- Root-pen share: `https://<share>--<pen>.p.hogpen.network/`
+- Sub-Pen share: `https://<share>--<subpen>--<pen>.p.hogpen.network/`
+
+All slugs match `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with **no `--` inside any slug**:
+- `3 <= len(share) <= 20` (reserved share slugs blocked: `home`, `admin`, `console`, `ns*`, `_psl`, `_dmarc`)
+- `1 <= len(subpen) <= 19` (when present)
+- `3 <= len(pen) <= 20`
+- Total label `<= 63` octets, total FQDN `<= 253` octets
+
+Because `len(share) >= 3` and `share` contains no `--`, 1-based positions 3–4 of the label are never `--`, mathematically ruling out RFC 5890/5891 R-LDH / `xn--` Punycode collisions.
+
+### 5.2 Sub-Pens & Zero-CBOR `ns1` Authorization
+
+- **Sub-Pen scoping:** Hogman supports 1-level Sub-Pens (`<pen>/<subpen>`). `hogman-hostd` enforces Sub-Pen membership cryptographically on every web and game connection using Layer-0 opaque `device_pubkey` sets.
+- **Cryptographic ACME grants:** `ns1` permanently binds `pen_slug -> GroupID` and verifies zero-CBOR canonical UTF-8 `\n`-terminated Ed25519 attestations directly against the pen's Genesis-anchored key chain (owner and recovery rotation proofs, revocable `CertGrant`s via `RevokeGrant`, salted Layer-0 `dns_scope_commit` for Sub-Pen grants, and action/value/nonce-bound `host_pubkey` Proof-of-Possession).
+
+### 5.3 Pure-Rust Single-SAN ACME Client
+
+`hogman-acme` (`instant-acme` + `rustls` + `aws-lc-rs` + `rcgen`) runs inside `hogman-hostd`:
+- **Single-SAN only:** Validates both outgoing CSRs and issued leaf certificates to carry strictly one validated share FQDN (zero wildcards, zero multi-SAN certificates).
+- **CA accounts and failover:** Maintains one Let's Encrypt account and one lazily registered Google Trust Services account per `hostd`/pen (registered via `ns1` `POST /v1/eab` only when needed). Fails over from Let's Encrypt to GTS strictly on HTTP `429` (excluding duplicate-certificate and failed-authorization limits), `5xx`, or CA transport outages — never on malformed identifiers or authorization failures.
+- **Directory-checked ARI (RFC 9773):** Checks that the CA directory advertises `renewalInfo` before querying ARI or sending `replaces`, sends `replaces` only when `(CA, account)` matches prior certificate metadata, and performs a 1-shot fallback without `replaces` on `400`/`403`/`409`.
+- **Storage and cleanup:** Deletes `_acme-challenge` TXT records immediately on both success and failure, persists certificates via atomic temp-file + `fsync` + rename, falls back to a stale-timed `O_CREAT | O_EXCL` lockfile when `flock` returns `ENOLCK`/`EOPNOTSUPP` on NFS/SMB, warns on ephemeral `tmpfs` storage, and garbage-collects certificates for removed shares.
+
+---
+
+## 6. Client Proxy, Browser Extension & Local Admin UI (`hogman-cli`, `browser-ext`)
+
+### 6.1 Blind Per-Pen `CONNECT` Proxy
+
+For each active pen, `hogman daemon` binds an ephemeral loopback listener (`127.0.0.1:<port>`, with `SO_EXCLUSIVEADDRUSE` on Windows and loopback TCP peer-UID verification):
+- Accepts only `CONNECT <single-label>:443` matching that pen's `<pen>` and `<apex>` (rejecting plain HTTP, non-443 ports, wildcards, IP literals, and labels containing `.` before `.<apex>`).
+- Reads raw client TLS bytes into a bounded tee buffer (`<= 16 KiB`, `<= 16` TLS handshake records, `5 s` timeout) and parses them with `rustls::server::Acceptor` to handle fragmented post-quantum `ClientHello`s (~2.4 KiB).
+- Enforces exact case-insensitive `CONNECT host == ClientHello SNI`, then dials the authorized host over `iroh` (`ALPN_WEB`) and flushes the raw buffered bytes verbatim before starting bidirectional forwarding.
+
+### 6.2 Browser Extension, Pen Home & Background Services
+
+- **Read-only Native Messaging host:** `hogman init` / `hogman join` (or `hogman browser-setup`) registers a per-user Native Messaging host (`hogman-native-host`, `network.hogman.browser`) without `sudo` or UAC. `hogman-native-host` verifies the calling browser extension's origin against the compiled-in official Chrome Web Store and Firefox AMO allowlist before reading snapshots from `daemon.sock` (`0600` owner-verified Unix socket or Windows named pipe).
+- **Minimal MV3 extension (`browser-ext/`):** Receives read-only pen snapshots (`pen`, `apex`, ephemeral loopback port, liveness, and verified HTTP(S) shares), validates every slug, port, and share URL locally, and generates fail-closed routing rules in memory (routing disabled, paused, or unknown `*.p.hogpen.network` names to `127.0.0.1:1`, never `DIRECT`). Each browser profile starts with an empty allowlist (`enabledZones: {}`), proxy conflicts are detected without overwriting corporate or VPN proxies, and the UI surfaces clickable inline share links in the popup plus a bundled searchable **Pen Home** tab (`home.html`) grouped by pen and Sub-Pen — all with zero additional permissions.
+- **PAC fallback and services:** `hogman share pac` generates a static 1-line PAC script for Safari or sandboxed browsers (`hogman doctor` also checks Safari iCloud Private Relay). `hogman service` manages per-user background services (`hogman-daemon` and `hogman-hostd`) without `sudo` or UAC via macOS `launchd` LaunchAgents, Linux `systemd --user`, or Windows Scheduled Tasks.
+
+### 6.3 Local Admin UI (`hogman admin`)
+
+`hogman admin` runs an on-demand management dashboard bound strictly to `http://127.0.0.1:<ephemeral>/` (with Windows `SO_EXCLUSIVEADDRUSE` and loopback TCP peer-UID verification before reading HTTP bytes):
+- **One-shot desktop auto-launch:** On an interactive desktop TTY (not over SSH and without `--no-open`), `hogman admin` writes a `0600` `O_NOFOLLOW` temporary HTML auto-POST launcher file that pairs the browser tab via `POST /pair` and deletes the file immediately upon pairing, after `10 s`, or on shutdown. Passing `--no-open` (or running over SSH) skips auto-launch and prints the URL and single-use pairing code directly on TTY (non-TTY stdout suppresses the pairing code so it never lands in service logs).
+- **Loopback cookie-bomb and header defenses:** Every socket passes through an O(1)-RAM pre-`hyper` streaming `Cookie:` discard filter (`2 MiB` discard cap, `16 KiB` non-Cookie cap, `<= 32` concurrent connections, `5 s` header read timeout). Every response pins `Host == 127.0.0.1:<port>`, sets `X-Frame-Options: DENY`, strict CSP (`frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and sets no cookies.
+- **Authentication and confirmation:** Single-use 80-bit Base32 pairing code (`120 s` default TTL, max 5 global failed attempts across all connections before immediate invalidation and regeneration, constant-time compare). `POST /api/login` requires `Sec-Fetch-Site: same-origin` and exact `Origin`, returning a 256-bit Bearer token stored only in browser `sessionStorage` (`2 h` sliding idle TTL, `12 h` hard absolute cap, max 4 concurrent sessions, cross-process invalidation via `hogman admin --logout-all`). WebSocket `/api/ws` enforces exact `Origin`, `Sec-Fetch-Site: same-origin`, no query parameters, and first-frame Bearer auth (`5 s` timeout). High-privilege owner mutations require explicit terminal confirmation (`OwnerConfirmGate`), including out-of-band 6-digit SAS entry for device approvals and explicit `SERVER` confirmation when granting host rights.
+
+---
+
+## 7. Host Daemon, Confined Folders, Games & Sealed Sidecar (`hogman-hostd`)
+
+### 7.1 Reverse Proxy & Revocation Enforcement
+
+- **Single-SAN TLS & RFC 9113 triple-lock:** Terminates single-SAN TLS 1.3 (`rustls` + `aws-lc-rs`, rejecting missing or unknown SNI during `ClientHello`) and requires `stream_target == SNI == Host == :authority` (`421 Misdirected Request` on mismatch; `400` on missing/duplicate `Host`).
+- **Response and cookie hardening:** Strips `Set-Cookie2`, strips or rejects upstream `Set-Cookie` headers whose `Domain=` is wider than the exact share FQDN, emits `Origin-Agent-Cluster: ?1`, strips `includeSubDomains`/`preload` from upstream HSTS headers, and enforces per-peer/per-share concurrency limits plus `5 s` TLS and `10 s` HTTP header timeouts.
+- **Local-only upstreams and SSRF protection:** Upstream targets are read exclusively from local `0600` config (`hostd.json` / `shares.json`, dynamically reloadable via `SIGHUP`) and are never accepted from remote authority logs. Only loopback (`127.0.0.1` / `::1`) upstreams are permitted by default (LAN and public targets require explicit local opt-in); cloud metadata services (IMDS) and link-local addresses are unconditionally blocked; hostnames are resolved and every returned IP is validated immediately prior to dialing the validated `SocketAddr` directly (anti-DNS-rebinding); and all caller-supplied `X-Hogman-*` / `X_Hogman_*` and trusted-proxy headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`) are stripped unconditionally on ingress before opt-in verified peer identity header injection.
+- **Instant per-`(peer, scope)` teardown:** Every stream registers a `CancellationToken` scoped to `(peer, scope)` before ACL approval. A Sub-Pen removal or Root-Pen kick immediately cancels in-flight HTTP requests, active upgraded `wss://` copy tasks, and upstream handles, firing `iroh` `send.reset()`/`recv.stop()` (and full `conn.close()` on Root-Pen kick).
+
+### 7.2 Confined Static Folder Shares
+
+Static folder shares (`hogman share <name> <dir>`) are served through `cap-std 4.0.3` (`cap_std::fs::Dir`):
+- Pre-rejects `:`, `\`, NUL, `..`, and trailing `/` on regular files before touching the filesystem.
+- Rejects dot-prefixed path components (`.git`, `.env`, etc.) across both request paths and intra-folder symlink targets, and blocks symlinks escaping the root directory as well as sensitive root paths (`$HOME`, system directories).
+- Opens regular files on Unix with `O_NONBLOCK | O_NOFOLLOW` and checks `file_type().is_file()` before reading (preventing FIFO deadlocks and TOCTOU symlink swaps), streaming in bounded `64 KiB` chunks with single-range `Range:` (`206`) support and multi-range rejection (`416`).
+- Supports three explicit serving modes:
+  - **Default sandboxed static-site mode:** Serves `index.html` directly for directory requests (`/` or `/subdir/`), falling back to a directory listing when absent. Applies opaque-origin `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-downloads` (deliberately omitting `allow-same-origin` so folder HTML/JS cannot access cookies or same-site origins) to active web responses and directory listings, along with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
+  - **Strict download mode (`--download-only`):** Never auto-serves `index.html`, forces `Content-Disposition: attachment` on active web types (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`, `.js`, `.mjs`), and applies `Content-Security-Policy: sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'`.
+  - **Trusted static-site mode (`--trusted-site`):** Serves inline without the sandbox CSP while keeping `nosniff`, `X-Frame-Options: DENY`, `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
+
+### 7.3 Direct-Only Game Port Sharing (`ALPN_GAME`)
+
+Game shares (`hogman share <name> <host:port> --game <tcp|udp|tcp_udp>`, connected via `hogman game connect --pen <pen> <name>`) run on a dedicated `ALPN_GAME` QUIC connection over the **same** per-pen `iroh::Endpoint`:
+- **Clamped low-latency transport bounds:** `5 s` idle timeout, `1 s` keepalive, `256 KiB` send/receive windows, `32 KiB` datagram send buffer.
+- **Authoritative Direct-Path Barrier (0 game bytes relayed):** Both client and `hostd` enforce a `5 s` Direct-Path Barrier (with 1 retry at `2.5 s`). If peers cannot punch a direct UDP path (such as symmetric-to-symmetric NAT), the connection fails closed with zero game bytes sent through any relay. Both sides also watch `path_events()` and immediately close the connection if the direct path closes or falls back to a relay, opening a fresh connection to re-establish a direct path.
+- **6-byte app-level UDP framer:** Fragments oversized game UDP datagrams over QUIC datagrams with a 6-byte header `[u32 msg_id (BE)][u8 idx][u8 total]`, supporting up to `16` fragments (`<= 18 KiB` total payload, `chunk_cap = min(mds - 6, 1140)`) with a 64-slot / `256 KiB` O(1) reassembler ring and `250 ms` expiry.
+- **Loopback-only client binding:** `hogman game connect` binds strictly to loopback (`127.0.0.1` / `::1`) and monitors live host authorization in the Layer-0 log.
+
+### 7.4 Zero-Internet Sealed Docker Sidecar
+
+For hosting unmodified Dockerized web applications with zero outbound internet or LAN access (`network_mode: none`), `hogman-hostd` ships as a multi-arch `FROM scratch` static musl container image (`65532:65532`, no shell, baked Mozilla CA bundle with runtime `SSL_CERT_FILE` override). In the default 3-container topology, `hogman-bridge` shares the app container's `network_mode: none` namespace and bridges `127.0.0.1:8080` over a `0700`/`0600` Unix socket (`SO_PEERCRED` UID `65532`) to `hogman-sidecar` (`O_NOFOLLOW` + `SO_PEERCRED`); an optional 2-container `SharedGid` (`0750`/`0660`) topology supports apps that natively speak HTTP over a Unix socket. See [docs/sealed-server.md](sealed-server.md) for deployment details.
+
+---
+
+## 8. Mobile Core (`hogman-mobile`)
+
+`crates/hogman-mobile` compiles into a single C-ABI library (`libhogman.a` for iOS 17.0+, 16 KiB ELF-aligned `libhogman.so` for Android) with all `unsafe` code strictly confined to the FFI boundary. It provides VPN-free isolation for mobile apps by running per-`(pen_id, subpen_id)` scoped loopback blind `CONNECT` proxies paired with isolated `WKWebView` data stores (iOS) and `WebView` multi-profile proxy overrides (Android), along with foreground/background re-binding, pen switching, and quarantined remote-kick teardown.
+
+---
+
+## 9. Signed Releases & Self-Updater (`install.sh`, `install.ps1`, `hogman update`)
+
+- **Installers (`deploy/install.sh`, `deploy/install.ps1`):** Install both `hogman` and `hogman-hostd` into user-writable locations with zero `sudo` or UAC. Before installing, they verify the domain-separated Ed25519 release signature on `hogman-SHA256SUMS`, the dedicated Ed25519 promotion signature on `hogman-PROMOTION` (for `latest` installs), and each binary's SHA-256 digest.
+- **Self-updater (`hogman update`):** Enforces strict-AND dual signatures (`Ed25519` + FIPS 204 `ML-DSA-87`) against compiled-in release and promotion keyrings, restricts HTTPS redirects strictly to official GitHub release hosts, verifies streaming SHA-256 digests, atomically replaces both `hogman` and sibling `hogman-hostd`, and prevents rollback or version downgrade via a `0600` monotonic release serial watermark (`<state_dir>/update_serial`) plus strict SemVer 2.0 comparison.
+
+---
+
+## 10. Formal Verification (`formal/`)
+
+The core authority log, `GMK` wrapping, 24-word recovery, theft rollback, checkpoint compaction, algorithm-floor, and DNS-scope rules are modeled in Quint at [`formal/hogman_v2.qnt`](../formal/hogman_v2.qnt) and cross-checked by Rust scenario tests in [`crates/hogman-dag/tests/quint_scenarios_tests.rs`](../crates/hogman-dag/tests/quint_scenarios_tests.rs). The specification checks five safety invariants across adversarial actors (stolen device, equivocating writer, malicious `SubPenAdmin`, and downgrade attacker):
+
+1. **`InvLinearChainAndEquivocation`:** Strict linear `seq = prev + 1` hash chain; two valid conflicting entries at the same `seq` in the active `owner_epoch` freeze the pen until `RotateOwner`, while retired-epoch forks cannot freeze a newer epoch.
+2. **`InvRecoveryCompleteness`:** Losing the primary owner device still allows `KEK_recovery` + `pk_recovery` to restore `GMK` via the mandatory `recovery_wrap`; co-signed `RotateRecoveryKey` rotates `GMK` and is never pruned by compaction.
+3. **`InvTheftRollbackSafety`:** `RotateOwner(epoch+1, pk_owner_new, rollback_to_seq, revoked_device_pubkeys)` discards all old-epoch entries at `seq > rollback_to_seq` (including thief checkpoints), atomically revokes the stolen device key, rotates `GMK`, and succeeds within the 30-day retention window.
+4. **`InvCheckpointAndRevocationSafety`:** Out-of-line checkpoints preserve monotonic `revoked_pubkeys`, `revoked_grants`, and active recovery parameters; compaction never prunes `Genesis`, `RotateOwner`, or `RotateRecoveryKey` and never resurrects revoked keys outside a valid `RotateOwner` rollback; `SubPenAdmin`s cannot revoke other `SubPenAdmin`s.
+5. **`InvAlgFloorAndDnsScope`:** Monotonic `min_sig_alg` / `min_wrap_alg` floors and per-key `key_alg` prevent downgrade; salted Layer-0 `dns_scope_commit`, Layer-0 `RevokeGrant`, and the `--`-free `<share>--<subpen>--<pen>` grammar (`len(share) >= 3`, `len(pen) >= 3`) prevent cross-pen, cross-Sub-Pen, and deleted-share ACME hijacks.

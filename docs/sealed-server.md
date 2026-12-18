@@ -1,6 +1,6 @@
 # Sealed Pen-Only Server (Docker Sidecar)
 
-Run any Dockerized web application inside a container with **zero internet or LAN access** (`network_mode: none`), reachable only by active members of your Hogman V2 pen over mutually authenticated direct-first QUIC + TLS 1.3 (`ALPN_WEB`).
+Run any Dockerized web application inside a container with **zero internet or LAN access** (`network_mode: none`), reachable only by active members of your Hogman pen over mutually authenticated direct-first QUIC + TLS 1.3 (`ALPN_WEB`).
 
 ## What it guarantees (and what it does not)
 
@@ -26,7 +26,7 @@ The `hogman-sidecar` image (`deploy/sidecar/Dockerfile.sidecar`) is a `FROM scra
    - Verifies every connecting peer with `SO_PEERCRED` (`uid == 65532`) and forwards streams strictly to `127.0.0.1:8080`.
 3. **`hogman-sidecar`** (same `hogman-sidecar` image, normal Docker egress network):
    - Runs `hogman-hostd sidecar --config /etc/hogman/hostd.json` as UID `65532:65532`.
-   - Connects outward to allowed Hogman V2 relays, `hogman-registry` watch streams, and ACME endpoints.
+   - Connects outward to allowed Hogman relays, `hogman-registry` watch streams, and ACME endpoints.
    - Connects to `/run/hogman-in/app.sock` using `O_NOFOLLOW` symlink checks and `SO_PEERCRED` verification (`uid == 65532`).
    - Terminates single-SAN TLS 1.3 (`ALPN_WEB`) with RFC 9113 Triple-Lock (`SNI == HTTP Host == Cert SAN`) and enforces Layer-0 pen/Sub-Pen membership on every request.
 

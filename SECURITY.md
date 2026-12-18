@@ -13,7 +13,7 @@ If you find a security vulnerability in Hogman, please report it privately:
 
 This policy covers:
 
-- [`crates/`](crates/) — the Hogman V2 Rust workspace (`hogman-dag`, `hogman-net`, `hogman-acme`, `hogman-cli`, `hogman-hostd`, `hogman-mobile`)
+- [`crates/`](crates/) — the Hogman Rust workspace (`hogman-dag`, `hogman-net`, `hogman-acme`, `hogman-cli`, `hogman-hostd`, `hogman-mobile`)
 - [`browser-ext/`](browser-ext/) — the Chrome and Firefox browser extension
 - [`mobile/`](mobile/) — the iOS and Android mobile apps
 - Official released client binaries and container images

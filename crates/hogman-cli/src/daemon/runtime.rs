@@ -37,7 +37,7 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) cancel: CancellationToken,
-    pub(super) sse_task: JoinHandle<()>,
+    pub(super) sse_task: Option<JoinHandle<()>>,
     pub(super) sync_task: JoinHandle<()>,
 }
 
@@ -411,7 +411,9 @@ impl DaemonInner {
                 .write()
                 .expect("route table lock poisoned")
                 .clear();
-            running.sse_task.abort();
+            if let Some(sse_task) = running.sse_task {
+                sse_task.abort();
+            }
             running.sync_task.abort();
             running.proxy.shutdown().await;
         }

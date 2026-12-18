@@ -82,6 +82,8 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         auto_renew_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
         pending_notices: Vec::new(),
+        notified_member_devices: std::collections::BTreeSet::new(),
+        notified_member_devices_seeded: false,
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");
@@ -3440,4 +3442,115 @@ fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_flo
             .is_err(),
         "+1 checkpoint lowering min_wrap_alg MUST be rejected by CLI"
     );
+}
+
+#[test]
+fn n4_pending_notices_cap_256_overflow_preserved_notified_set_and_bounded_client_state() {
+    use crate::state::{MAX_PENDING_NOTICES, PendingNotice};
+
+    let group_id = GroupId::generate().unwrap();
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        EntryHash([0x42; 32]),
+        "cappen".to_owned(),
+        "pens.example".to_owned(),
+        dev_sk.public_key(),
+        sk_owner.public_key(),
+        Ed25519SecretKey::generate().unwrap().public_key(),
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x43; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+
+    // 1. Enqueue 260 distinct NewMemberDevice notices -> strictly capped at MAX_PENDING_NOTICES (256),
+    //    folding excess into NewMemberDeviceOverflow without dropping a single notice!
+    for i in 0..260u32 {
+        let mut pk_bytes = [0u8; 32];
+        pk_bytes[..4].copy_from_slice(&i.to_be_bytes());
+        let pk_hex = hex::encode(pk_bytes);
+        assert!(rec.enqueue_pending_notice(PendingNotice::NewMemberDevice {
+            handle: "alice".to_owned(),
+            device_name: format!("dev-{i}"),
+            device_pubkey_hex: pk_hex,
+            fingerprint: format!("0000-{i:04}"),
+        }));
+    }
+    assert_eq!(rec.pending_notices.len(), MAX_PENDING_NOTICES);
+    let individual_count = rec
+        .pending_notices
+        .iter()
+        .filter(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+        .count();
+    let overflow_count: u64 = rec
+        .pending_notices
+        .iter()
+        .filter_map(|n| match n {
+            PendingNotice::NewMemberDeviceOverflow { count } => Some(*count),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(individual_count, MAX_PENDING_NOTICES - 1);
+    assert_eq!(
+        individual_count as u64 + overflow_count,
+        260,
+        "N4: all 260 notices must be accounted for across individual + overflow entries"
+    );
+
+    // Enqueue HostingEnabled on a full 256-entry queue -> still <= 256 and nothing dropped!
+    assert!(rec.enqueue_pending_notice(PendingNotice::HostingEnabled));
+    assert_eq!(rec.pending_notices.len(), MAX_PENDING_NOTICES);
+    assert!(
+        rec.pending_notices
+            .iter()
+            .any(|n| matches!(n, PendingNotice::HostingEnabled))
+    );
+    let individual_after_host = rec
+        .pending_notices
+        .iter()
+        .filter(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+        .count();
+    let overflow_after_host: u64 = rec
+        .pending_notices
+        .iter()
+        .filter_map(|n| match n {
+            PendingNotice::NewMemberDeviceOverflow { count } => Some(*count),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(individual_after_host as u64 + overflow_after_host, 260);
+
+    // 2. zeroize_gmk_and_caches MUST preserve notified_member_devices + seeded flag!
+    rec.notified_member_devices.insert(dev_sk.public_key());
+    rec.notified_member_devices_seeded = true;
+    rec.zeroize_gmk_and_caches();
+    assert!(
+        rec.notified_member_devices_seeded
+            && rec.notified_member_devices.contains(&dev_sk.public_key()),
+        "N4: zeroize_gmk_and_caches must preserve notified_member_devices across Frozen/Quarantine"
+    );
+
+    // 3. client_state.json read is strictly bounded to 32 MiB!
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("hm-state-cap-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("client_state.json");
+    let f = std::fs::File::create(&state_file).unwrap();
+    f.set_len((32 * 1024 * 1024 + 1) as u64).unwrap();
+    drop(f);
+
+    let err = ClientStore::open(dir.clone())
+        .expect_err("N4: client_state.json exceeding 32 MiB must fail closed");
+    assert!(
+        err.to_string().contains("exceeds maximum") && err.to_string().contains("33554432"),
+        "expected 32 MiB cap error for oversized client_state.json, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

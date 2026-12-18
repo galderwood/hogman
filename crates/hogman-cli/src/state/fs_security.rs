@@ -135,24 +135,35 @@ pub(crate) fn read_private_file_bounded_readonly(
     Ok(Some(buf))
 }
 
-/// Opens and reads a user-supplied regular file (such as `--authority-log`) with `O_NOFOLLOW | O_NONBLOCK`
-/// (and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, failing closed on missing
-/// files, symlinks, FIFOs/non-regular files, and oversized inputs.
-pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+/// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK` (and Windows
+/// `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, returning `Ok(None)` when the
+/// file does not exist and failing closed on symlinks, FIFOs/non-regular files, and oversized inputs.
+pub(crate) fn read_regular_file_nofollow_bounded_optional(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let sym = std::fs::symlink_metadata(path).map_err(|err| {
-            CliError::Config(format!("failed inspecting '{}': {err}", path.display()))
-        })?;
-        if sym.file_type().is_symlink()
-            || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(CliError::Config(format!(
-                "refusing symlink or reparse point '{}'",
-                path.display()
-            )));
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(CliError::Config(format!(
+                        "refusing symlink or reparse point '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Config(format!(
+                    "failed inspecting '{}': {err}",
+                    path.display()
+                )));
+            }
         }
     }
 
@@ -163,12 +174,16 @@ pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) 
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
     }
-    let file = opts.open(path).map_err(|err| {
-        CliError::Config(format!(
-            "refusing file '{}' (O_NOFOLLOW open failed): {err}",
-            path.display()
-        ))
-    })?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::Config(format!(
+                "refusing file '{}' (O_NOFOLLOW open failed): {err}",
+                path.display()
+            )));
+        }
+    };
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(CliError::Config(format!(
@@ -201,15 +216,34 @@ pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) 
             path.display()
         )));
     }
-    Ok(buf)
+    Ok(Some(buf))
+}
+
+/// Opens and reads a user-supplied regular file (such as `--authority-log`) with `O_NOFOLLOW | O_NONBLOCK`
+/// (and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, failing closed on missing
+/// files, symlinks, FIFOs/non-regular files, and oversized inputs.
+pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    read_regular_file_nofollow_bounded_optional(path, max_bytes)?.ok_or_else(|| {
+        CliError::Config(format!(
+            "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
+            path.display()
+        ))
+    })
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let existed = std::fs::symlink_metadata(dir).is_ok();
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    if !existed {
+        crate::service::windows_acl::apply_windows_owner_only_dacl(dir)
+            .map_err(|err| CliError::Config(err.to_string()))?;
     }
     Ok(())
 }

@@ -120,10 +120,19 @@ function makeFakePopupDOM() {
 test("toggling a valid pen keeps squatted pen checkboxes disabled after re-render", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const storage = { [STORAGE_KEYS.enabledZones]: {} };
+  const sentMessages = [];
+  const popupStorageWrites = [];
 
   const api = {
     runtime: {
-      async sendMessage() {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const next = { ...(storage[STORAGE_KEYS.enabledZones] || {}) };
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
         const enabled = storage[STORAGE_KEYS.enabledZones] || {};
         return {
           state: {
@@ -165,6 +174,7 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
           return out;
         },
         async set(obj) {
+          popupStorageWrites.push(obj);
           Object.assign(storage, obj);
         },
       },
@@ -179,12 +189,22 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
   assert.equal(boxes[0].disabled, false);
   assert.equal(boxes[1].disabled, true);
 
-  // Enable the valid pen: triggers storageSet + load() -> render() inside try,
-  // followed by setControlsDisabled(false) in finally.
+  // Enable the valid pen: routes through background setZoneEnabled message instead of
+  // writing storage.local directly from the popup.
   boxes[0].checked = true;
   await boxes[0].onchange();
 
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "good.p.hogpen.network",
+    enabled: true,
+  });
+  assert.equal(
+    popupStorageWrites.length,
+    0,
+    "popup checkbox toggle must serialize via background message rather than direct storage.local.set",
+  );
   assert.equal(storage[STORAGE_KEYS.enabledZones]["good.p.hogpen.network"], true);
   assert.equal(boxes[0].checked, true);
   assert.equal(boxes[0].disabled, false);
@@ -1003,9 +1023,19 @@ test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enab
     };
   }
 
+  const sentMessages = [];
+  const popupStorageWrites = [];
   const api = {
     runtime: {
-      async sendMessage() {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const cur = storage[STORAGE_KEYS.enabledZones];
+          const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
         return { state: computeBackgroundState() };
       },
     },
@@ -1017,6 +1047,7 @@ test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enab
           return out;
         },
         async set(obj) {
+          popupStorageWrites.push(obj);
           Object.assign(storage, obj);
         },
       },
@@ -1032,10 +1063,16 @@ test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enab
   assert.equal(boxes.length, 1);
   assert.equal(boxes[0].checked, true);
 
-  // User unchecks sole pen -> popup persists explicit empty object {} (NOT undefined).
+  // User unchecks sole pen -> popup sends setZoneEnabled to background (zero direct storage writes).
   boxes[0].checked = false;
   await boxes[0].onchange();
 
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "alpha.p.hogpen.network",
+    enabled: false,
+  });
+  assert.equal(popupStorageWrites.length, 0);
   assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
   assert.equal(STORAGE_KEYS.enabledZones in storage, true);
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");

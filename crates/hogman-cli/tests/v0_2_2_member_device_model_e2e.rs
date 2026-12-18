@@ -1417,14 +1417,30 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
     let st_after_sp_rm = registry.authority_state(gid).unwrap();
     assert_eq!(
         st_after_sp_rm.head_seq(),
-        seq_before_sp_rm + 1,
-        "SubPenRemoveMember must remove server + revoke Sub-Pen grant in ONE atomic op"
+        seq_before_sp_rm + 2,
+        "N2: subpen remove must emit explicit RevokeGrant + SubPenRemoveMember (2 ops)"
+    );
+    let sp_grant_id = hogman_dag::GrantId::from_hex(&sp_grant_hex).unwrap();
+    assert!(
+        st_after_sp_rm.revoked_grants().contains(&sp_grant_id),
+        "N2: old Sub-Pen grant must be permanently recorded in revoked_grants"
+    );
+    assert!(
+        st_after_sp_rm.active_grants().get(&sp_grant_id).is_none(),
+        "N2: old Sub-Pen grant must be removed from raw active_grants"
+    );
+    assert!(
+        st_after_sp_rm
+            .acme_grant_proof_bundle(&sp_grant_id)
+            .is_err(),
+        "N2: old Sub-Pen grant must fail acme_grant_proof_bundle"
     );
     assert!(st_after_sp_rm.subpen_members()[&sp_id].contains(&alice1_pk));
     assert!(!st_after_sp_rm.subpen_members()[&sp_id].contains(&alice2_pk));
 
-    // Re-add `alice-phone` to Sub-Pen, then verify `hogman server disable alice alice-phone`
-    // atomically revokes BOTH Root-Pen AND Sub-Pen grants + clears auto_renew_grants!
+    // Re-add `alice-phone` to Sub-Pen: prove old `sp_grant_id` STILL fails `acme_grant_proof_bundle`
+    // even after re-adding, then verify `hogman server disable alice alice-phone` revokes BOTH
+    // the Root-Pen grant AND the newly issued Sub-Pen grant (2 total) + clears auto_renew_grants!
     let _ = run_hogman_json(
         &owner_dir,
         &[
@@ -1440,6 +1456,13 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         None,
     )
     .await;
+    let st_after_readd = registry.authority_state(gid).unwrap();
+    assert!(
+        st_after_readd
+            .acme_grant_proof_bundle(&sp_grant_id)
+            .is_err(),
+        "N2: previously revoked Sub-Pen grant MUST stay permanently invalid even after re-adding server"
+    );
     let dis_out = run_hogman_json(
         &owner_dir,
         &[
@@ -1455,11 +1478,9 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         None,
     )
     .await;
-    // R2-A: SubPenRemoveMember leaves earlier Sub-Pen grants inert while non-member rather than
-    // adding them to revoked_grants; re-adding `alice-phone` reactivates the prior Sub-Pen grant
-    // alongside the new Sub-Pen grant and the Root-Pen grant (3 total), all atomically revoked by
-    // SetDeviceHost(false).
-    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 3);
+    // N2: Prior Sub-Pen grant was permanently revoked on `subpen remove`; re-adding issued one
+    // new Sub-Pen grant alongside the Root-Pen grant (2 total), both revoked by SetDeviceHost(false).
+    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 2);
     let st_after_dis = registry.authority_state(gid).unwrap();
     assert!(!st_after_dis.is_host_active(&alice2_pk));
     assert!(
@@ -1882,6 +1903,191 @@ async fn e2e_server_and_subpen_disambiguation_edge_cases() {
     .await;
     assert_eq!(enable_by_pk["device_pubkey"], alice2_pk.to_hex());
 
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn n7_and_s10_subprocess_ignores_ambient_proxy_env_doctor_warns_and_json_warns_argv_code() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let tmp = make_temp_dir("n7-proxy-env");
+    let owner_dir = tmp.join("owner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+
+    // 1. Bind a local trap TCP listener simulating an ambient proxy that MUST NEVER be dialed!
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let trap_hits_bg = std::sync::Arc::clone(&trap_hits);
+    let trap_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = trap_listener.accept().await {
+            trap_hits_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // 2. Bind a loopback relay `/ping` responder + live `MockRegistry`.
+    let ping_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ping_addr = ping_listener.local_addr().unwrap();
+    let ping_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = ping_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    let registry = MockRegistry::start().await;
+
+    let _init = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "proxypen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-mac",
+            "--registry",
+            registry.public_url().as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+
+    let trap_proxy_url = format!("http://trapuser:SECRET_TRAP_PASS@{trap_addr}");
+
+    // 3. Run `hogman sync` subprocess with ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY pointing at trap!
+    let sync_out = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &owner_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("HTTP_PROXY", &trap_proxy_url)
+        .env("HTTPS_PROXY", &trap_proxy_url)
+        .env("ALL_PROXY", &trap_proxy_url)
+        .env("http_proxy", &trap_proxy_url)
+        .env("https_proxy", &trap_proxy_url)
+        .env("all_proxy", &trap_proxy_url)
+        .args([
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "proxypen",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run hogman sync with ambient proxy env");
+    assert!(
+        sync_out.status.success(),
+        "hogman sync must bypass ambient proxy env vars; stderr:\n{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "N7: hogman sync subprocess MUST make ZERO connections to ambient proxy trap"
+    );
+
+    // 4. Run `hogman doctor --json` subprocess with ambient proxy env vars set & config.proxy unset!
+    let doc_out = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &owner_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("HTTP_PROXY", &trap_proxy_url)
+        .env("HTTPS_PROXY", &trap_proxy_url)
+        .env("ALL_PROXY", &trap_proxy_url)
+        .args([
+            "--allow-insecure-http",
+            "--json",
+            "doctor",
+            "--relay",
+            &format!("http://{ping_addr}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run hogman doctor with ambient proxy env");
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    let doc_stderr = String::from_utf8_lossy(&doc_out.stderr);
+    assert!(
+        doc_out.status.success(),
+        "hogman doctor must succeed against loopback ping; stdout:\n{doc_stdout}\nstderr:\n{doc_stderr}"
+    );
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "N7: hogman doctor subprocess MUST make ZERO connections to ambient proxy trap"
+    );
+    let doc_json: Value = serde_json::from_str(&doc_stdout).expect("valid doctor JSON");
+    let env_check = doc_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["name"] == "env_proxy_ignored")
+        .expect("N7: doctor must emit env_proxy_ignored warning when proxy env vars are set");
+    assert_eq!(env_check["status"], "warn");
+    let detail = env_check["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("HTTPS_PROXY")
+            && detail.contains("HTTP_PROXY")
+            && detail.contains("~/.hogman/config.json")
+            && detail.contains("\"proxy\""),
+        "unexpected env_proxy_ignored detail: {detail}"
+    );
+    assert!(
+        !doc_stdout.contains("SECRET_TRAP_PASS")
+            && !doc_stderr.contains("SECRET_TRAP_PASS")
+            && !doc_stdout.contains("trapuser"),
+        "N7: doctor must NEVER echo raw proxy env credentials"
+    );
+
+    // 5. S10: Positional argv claim-code warning MUST be emitted to stderr EVEN when `--json` is set!
+    let s10_dir = tmp.join("s10-json-code");
+    std::fs::create_dir_all(&s10_dir).unwrap();
+    let s10_out = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &s10_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .args([
+            "--json",
+            "init",
+            "PIG-ABCD-EFGH",
+            "--offline",
+            "--pen",
+            "s10pen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-box",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run hogman --json init with positional code");
+    assert!(
+        !s10_out.status.success(),
+        "offline init with claim code must fail before redemption"
+    );
+    let s10_stderr = String::from_utf8_lossy(&s10_out.stderr);
+    assert!(
+        s10_stderr.contains(hogman_cli::cli::POSITIONAL_CLAIM_CODE_ARGV_WARNING),
+        "S10: positional argv claim-code warning MUST be emitted to stderr even under --json, got:\n{s10_stderr}"
+    );
+
+    trap_task.abort();
+    ping_task.abort();
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

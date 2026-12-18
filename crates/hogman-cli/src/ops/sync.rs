@@ -40,10 +40,11 @@ use super::sync_reconstruct::{
 };
 use super::{
     apply_pinned_relay_hint, canonical_relay_url_str, delete_pending_owner_kem_keypair,
-    load_device_hybrid_kem, load_or_init_master_seed, load_owner_kem_keypair_opt,
-    load_owner_secret_key, load_pen_gmk, load_pending_owner_kem_keypair_opt,
-    parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_pen_gmk,
-    store_pending_owner_kem_keypair, unix_now_secs,
+    delete_pending_owner_secret_key, load_device_hybrid_kem, load_or_init_master_seed,
+    load_owner_kem_keypair_opt, load_owner_secret_key, load_pen_gmk,
+    load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt,
+    parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_owner_secret_key,
+    store_pen_gmk, store_pending_owner_kem_keypair, unix_now_secs,
 };
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
@@ -486,6 +487,7 @@ fn apply_pen_sync_result_with_hostd_init(
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
+            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
             keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
             store.save_pen_authority_log(&state)?;
             store.quarantine_pen(
@@ -523,6 +525,7 @@ fn apply_pen_sync_result_with_hostd_init(
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
+            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
             keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
             store.mutate_pen_atomic(&group_id, |frozen_rec| {
                 frozen_rec.verify_authority_state(&state)?;
@@ -570,6 +573,9 @@ fn apply_pen_sync_result_with_hostd_init(
             } = *active;
             // Re-verify against latest on-disk record (guards against concurrent updates / rollback).
             latest_rec.verify_authority_state(&state)?;
+            // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key` against the
+            // verified Layer-0 state BEFORE `maybe_upgrade_legacy_owner_ek` runs!
+            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
             store_pen_gmk(keychain, group_id, &gmk)?;
 
             let prev_is_host = latest_rec.is_host;
@@ -787,24 +793,17 @@ fn apply_pen_sync_result_with_hostd_init(
                     now_unix,
                 )
                 .map_err(|err| crate::CliError::Config(err.to_string()))?;
-                // B2 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
-                // atomically alongside the directory update so daemon syncs never drop them.
+                // B2 + N4 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
+                // atomically using persisted `notified_member_devices` so daemon syncs, lag
+                // between directory and authority log, and post-Frozen recoveries never drop them.
                 let now_is_host_in_lock = state.is_host_active(&updated_rec.device_pubkey);
                 hosting_enabled_notice = !prev_is_host_in_lock && now_is_host_in_lock;
                 new_member_devices = detect_new_member_devices(
                     &state,
-                    &updated_rec.device_pubkey,
+                    updated_rec,
                     prev_dir_in_lock.as_ref(),
                     effective_dir.as_ref(),
                 );
-                for dev in &new_member_devices {
-                    updated_rec.enqueue_pending_notice(PendingNotice::NewMemberDevice {
-                        handle: dev.handle.clone(),
-                        device_name: dev.device_name.clone(),
-                        device_pubkey_hex: dev.device_pubkey.to_hex(),
-                        fingerprint: dev.fingerprint.clone(),
-                    });
-                }
                 if hosting_enabled_notice {
                     updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
                 }
@@ -949,27 +948,87 @@ fn apply_pen_sync_result_with_hostd_init(
     }
 }
 
+/// Reconciles staged `pending_owner_key` and `pending_owner_kem_key` keychain slots against a
+/// verified Layer-0 [`AuthorityState`] (`N5`):
+/// - Promotes `pending_owner_key` -> `owner_key` when it matches `state.pk_owner()`, and deletes
+///   it when definitively retired or superseded by an active `owner_key` already matching
+///   `state.pk_owner()`.
+/// - Promotes `pending_owner_kem_key` -> `owner_kem_key` when its hash matches
+///   `state.owner_ek_hash()`, and deletes it when `state.owner_ek_hash()` already committed a
+///   different hash for this epoch (preserving it while `state.owner_ek_hash().is_none()` so
+///   retried legacy `CommitOwnerEk` can reuse the exact staged keypair).
+fn reconcile_staged_pending_owner_keys(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    state: &AuthorityState,
+) -> anyhow::Result<()> {
+    if let Some(pending_sk) = load_pending_owner_secret_key_opt(keychain, group_id)? {
+        let pending_pk = pending_sk.public_key();
+        if pending_pk == state.pk_owner() {
+            store_owner_secret_key(keychain, group_id, &pending_sk)?;
+            delete_pending_owner_secret_key(keychain, group_id)?;
+        } else {
+            let holds_matching_active_owner = load_owner_secret_key(keychain, group_id)
+                .ok()
+                .is_some_and(|active_sk| active_sk.public_key() == state.pk_owner());
+            if state.retired_owner_pks().contains(&pending_pk) || holds_matching_active_owner {
+                delete_pending_owner_secret_key(keychain, group_id)?;
+            }
+        }
+    }
+
+    if let Some(pending_kem) = load_pending_owner_kem_keypair_opt(keychain, group_id)?
+        && let Some(expected_hash) = state.owner_ek_hash()
+    {
+        let pending_ek = pending_kem.public_key()?;
+        if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
+            store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
+            delete_pending_owner_kem_keypair(keychain, group_id)?;
+        } else {
+            delete_pending_owner_kem_keypair(keychain, group_id)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn detect_new_member_devices(
     state: &AuthorityState,
-    my_device_pubkey: &Ed25519PublicKey,
+    rec: &mut PenClientRecord,
     prev_dir: Option<&DirectorySnapshot>,
     new_dir: Option<&DirectorySnapshot>,
 ) -> Vec<NewMemberDeviceNotice> {
-    let (Some(prev), Some(next)) = (prev_dir, new_dir) else {
+    let Some(current_dir) = new_dir.or(prev_dir) else {
         return Vec::new();
     };
-    let my_handle = next
+    let my_device_pubkey = rec.device_pubkey;
+    let my_handle = current_dir
         .members
-        .get(my_device_pubkey)
-        .or_else(|| prev.members.get(my_device_pubkey))
+        .get(&my_device_pubkey)
+        .or_else(|| prev_dir.and_then(|d| d.members.get(&my_device_pubkey)))
         .and_then(|p| normalize_member_handle(&p.handle).ok());
     let Some(my_norm_handle) = my_handle else {
         return Vec::new();
     };
 
+    if !rec.notified_member_devices_seeded {
+        for (pk, profile) in &current_dir.members {
+            if !state.active_devices().contains_key(pk) {
+                continue;
+            }
+            if normalize_member_handle(&profile.handle).ok().as_deref()
+                == Some(my_norm_handle.as_str())
+            {
+                rec.notified_member_devices.insert(*pk);
+            }
+        }
+        rec.notified_member_devices_seeded = true;
+        return Vec::new();
+    }
+
     let mut notices = Vec::new();
-    for (pk, profile) in &next.members {
-        if pk == my_device_pubkey || prev.members.contains_key(pk) {
+    for (pk, profile) in &current_dir.members {
+        if *pk == my_device_pubkey || rec.notified_member_devices.contains(pk) {
             continue;
         }
         if !state.active_devices().contains_key(pk) {
@@ -977,12 +1036,22 @@ fn detect_new_member_devices(
         }
         if normalize_member_handle(&profile.handle).ok().as_deref() == Some(my_norm_handle.as_str())
         {
-            notices.push(NewMemberDeviceNotice {
+            let device_name = format_device_name_for_render(&profile.device_name, pk);
+            let fingerprint = format_device_fingerprint(pk);
+            if rec.enqueue_pending_notice(PendingNotice::NewMemberDevice {
                 handle: my_norm_handle.clone(),
-                device_name: format_device_name_for_render(&profile.device_name, pk),
-                device_pubkey: *pk,
-                fingerprint: format_device_fingerprint(pk),
-            });
+                device_name: device_name.clone(),
+                device_pubkey_hex: pk.to_hex(),
+                fingerprint: fingerprint.clone(),
+            }) {
+                rec.notified_member_devices.insert(*pk);
+                notices.push(NewMemberDeviceNotice {
+                    handle: my_norm_handle.clone(),
+                    device_name,
+                    device_pubkey: *pk,
+                    fingerprint,
+                });
+            }
         }
     }
     notices.sort_by_key(|n| n.device_pubkey);
@@ -1035,14 +1104,18 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
     if outcome.revoked || outcome.frozen || outcome.registry_access_denied || state.is_frozen() {
         return Ok(());
     }
-    let Some(ref sk_owner) = prepared.owner_sk_opt else {
+    let group_id = state.group_id();
+    // Reload `owner_key` from keychain so a freshly promoted `pending_owner_key` (N5) is seen immediately.
+    let sk_owner_loaded = load_owner_secret_key(keychain, group_id)
+        .ok()
+        .or_else(|| prepared.owner_sk_opt.clone());
+    let Some(ref sk_owner) = sk_owner_loaded else {
         return Ok(());
     };
     if sk_owner.public_key() != state.pk_owner() {
         return Ok(());
     }
 
-    let group_id = state.group_id();
     let client = RegistryClient::new_with_proxy(
         prepared.target_registry.clone(),
         prepared.allow_insecure_http,
@@ -1146,6 +1219,19 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
                         } else {
                             None
                         };
+                        if matched_ek.is_none() {
+                            let _ = delete_pending_owner_kem_keypair(keychain, group_id);
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                pen = %outcome.pen_slug,
+                                committed_owner_ek_hash = %hex::encode(committed_hash),
+                                "Layer-0 committed owner_ek_hash matches neither local active nor pending owner_kem_key; run `hogman recover` to re-key owner_ek"
+                            );
+                            eprintln!(
+                                "Warning: pen '{}' already committed a Layer-0 owner_ek_hash that matches neither your active nor pending owner KEM key; run `hogman recover` to re-key owner_ek.",
+                                crate::cli::sanitize_cli_display(&outcome.pen_slug),
+                            );
+                        }
                         if let Some(ek) = matched_ek
                             && outcome
                                 .directory

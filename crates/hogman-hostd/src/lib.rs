@@ -791,13 +791,15 @@ impl HostdServer {
 }
 
 /// Builds the hardened `reqwest::Client` used by `HostdServer::run` for `hogman-registry`
-/// watch/refetch traffic: disables HTTP redirects so signed `x-hogman-*` auth headers are
-/// never forwarded across redirects and enforces a 10-second TCP/TLS connect timeout.
+/// watch/refetch traffic: ignores ambient proxy env vars (`.no_proxy()`), disables HTTP
+/// redirects so signed `x-hogman-*` auth headers are never forwarded across redirects, and
+/// enforces a 10-second TCP/TLS connect timeout.
 pub(crate) fn build_registry_watch_http_client(
     watch_cfg: &crate::config::RegistryWatchConfig,
     loaded_pem_certs: &[rustls_pki_types::CertificateDer<'static>],
 ) -> Result<reqwest::Client> {
     let mut client_builder = reqwest::Client::builder()
+        .no_proxy()
         .https_only(!watch_cfg.allow_insecure_http)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10));

@@ -444,3 +444,68 @@ test("Firefox auto-enable aborts and recomputes routes if popup untick persists 
     FAIL_CLOSED_FIREFOX,
   );
 });
+
+test("Firefox setZoneEnabled message fully serializes popup untick against in-flight sole-pen auto-enable", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  const fake = makeFakeBrowser({
+    emitStorageChanged: true,
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54310, up: true }],
+    }),
+  });
+
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+
+  // Inject a serialized setZoneEnabled(alpha, false) message right while
+  // rebuildRoutesFromCacheOnce() is awaiting permissions.contains() after loadPrefs().
+  const origContains = fake.browserApi.permissions.contains.bind(fake.browserApi.permissions);
+  let untickPromise = null;
+  fake.browserApi.permissions.contains = async (query) => {
+    if (!untickPromise) {
+      untickPromise = ctrl.handleMessage({
+        type: "setZoneEnabled",
+        zone: "alpha.p.hogpen.network",
+        enabled: false,
+      });
+    }
+    return origContains(query);
+  };
+
+  await ctrl.refreshSnapshot(true);
+  assert.ok(untickPromise, "expected concurrent setZoneEnabled message to be triggered");
+  const resp = await untickPromise;
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+    "serialized runner must persist only {} and never interleave an auto-enable write",
+  );
+  assert.equal(resp.state.entries[0].allowedByProfile, false);
+  assert.equal(resp.state.entries[0].routeStatus, "disabled");
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--alpha.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+
+  // Re-enabling via setZoneEnabled routes alpha cleanly; invalid zones are ignored.
+  const enableResp = await ctrl.handleMessage({
+    type: "setZoneEnabled",
+    zone: "alpha.p.hogpen.network",
+    enabled: true,
+  });
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+  assert.equal(enableResp.state.entries[0].allowedByProfile, true);
+  assert.equal(enableResp.state.entries[0].routeStatus, "active");
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--alpha.p.hogpen.network/" }),
+    { type: "http", host: "127.0.0.1", port: 54310 },
+  );
+
+  await ctrl.handleMessage({ type: "setZoneEnabled", zone: "__proto__", enabled: true });
+  await ctrl.handleMessage({ type: "setZoneEnabled", zone: "evil.example", enabled: true });
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+});

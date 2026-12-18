@@ -23,14 +23,6 @@ export function createPopupController(doc, api) {
     }
   }
 
-  async function storageGet(keys) {
-    try {
-      return (await api.storage.local.get(keys)) || {};
-    } catch (_) {
-      return {};
-    }
-  }
-
   async function storageSet(obj) {
     try {
       await api.storage.local.set(obj);
@@ -193,16 +185,13 @@ export function createPopupController(doc, api) {
       toggle.onchange = async () => {
         setControlsDisabled(true);
         try {
-          const prefs = await storageGet([STORAGE_KEYS.enabledZones]);
-          const rawEnabled = prefs[STORAGE_KEYS.enabledZones];
-          const enabled =
-            rawEnabled && typeof rawEnabled === "object" && !Array.isArray(rawEnabled)
-              ? { ...rawEnabled }
-              : {};
-          if (toggle.checked) enabled[e.zone] = true;
-          else delete enabled[e.zone];
-          await storageSet({ [STORAGE_KEYS.enabledZones]: enabled });
-          await load();
+          const resp = await sendMessage({
+            type: "setZoneEnabled",
+            zone: e.zone,
+            enabled: Boolean(toggle.checked),
+          });
+          if (resp && resp.state) render(resp.state);
+          else await load();
         } finally {
           setControlsDisabled(false);
         }

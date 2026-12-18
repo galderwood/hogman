@@ -4610,7 +4610,10 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     std::fs::create_dir_all(&joiner_dir).unwrap();
 
     // 1. Offline `join`: invalid `--group-id`, invalid/all-zero `--genesis-hash`, invalid `--pk-owner`.
-    let valid_gid = "11".repeat(16);
+    let valid_token = hogman_dag::InviteSecret::generate()
+        .unwrap()
+        .to_token_string();
+    let valid_gid = "11".repeat(32);
     let valid_hash = "22".repeat(32);
     let valid_pk = hogman_dag::Ed25519SecretKey::generate()
         .unwrap()
@@ -4618,25 +4621,45 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
         .to_hex();
     let zero_hash = "00".repeat(32);
 
-    let bad_join_cases: &[(&str, &str, &str, &str)] = &[
-        ("not-hex-gid", &valid_hash, &valid_pk, "invalid --group-id"),
+    let bad_join_cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "not-hex-gid",
+            &valid_hash,
+            &valid_pk,
+            "invalid --group-id",
+            "GroupId",
+        ),
         (
             &valid_gid,
             "zz-bad-hash",
             &valid_pk,
             "invalid --genesis-hash",
+            "EntryHash",
         ),
-        (&valid_gid, &zero_hash, &valid_pk, "all-zero --genesis-hash"),
-        (&valid_gid, &valid_hash, "short-pk", "invalid --pk-owner"),
+        (
+            &valid_gid,
+            &zero_hash,
+            &valid_pk,
+            "all-zero --genesis-hash",
+            "--genesis-hash must be a non-zero",
+        ),
+        (
+            &valid_gid,
+            &valid_hash,
+            "short-pk",
+            "invalid --pk-owner",
+            "Ed25519PublicKey",
+        ),
     ];
-    for (gid, gh, pk, label) in bad_join_cases {
-        let res = run_cli(
+    for (gid, gh, pk, label, expected_substr) in bad_join_cases {
+        let err = run_cli(
             Cli::try_parse_from([
                 "hogman",
                 "--json",
                 "--state-dir",
                 joiner_dir.to_str().unwrap(),
                 "join",
+                &valid_token,
                 "--offline",
                 "--group-id",
                 gid,
@@ -4653,10 +4676,11 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
             ])
             .unwrap(),
         )
-        .await;
+        .await
+        .expect_err(&format!("S12: offline join with {label} must fail closed"));
         assert!(
-            res.is_err(),
-            "S12: offline join with {label} must fail closed"
+            err.to_string().contains(expected_substr),
+            "S12: offline join with {label} expected error containing {expected_substr:?}, got: {err}"
         );
     }
 
@@ -4778,7 +4802,11 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     )
     .await
     .expect_err("S12: invalid --scope-salt hex on Sub-Pen issue-grant must fail closed");
-    assert!(!invalid_salt_err.to_string().is_empty());
+    assert!(
+        invalid_salt_err.to_string().contains("ScopeSalt")
+            || invalid_salt_err.to_string().contains("invalid hex"),
+        "expected ScopeSalt/hex parse error for invalid --scope-salt, got: {invalid_salt_err}"
+    );
 
     // 2d. Mismatched (wrong) `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
     let wrong_salt_err = crate::ops::issue_cert_grant(
@@ -4985,6 +5013,30 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
             "expected O_NOFOLLOW symlink rejection, got: {sym_err}"
         );
     }
+
+    // 3d. Oversized (> 32 MiB) `--authority-log` MUST fail closed via bounded reader!
+    let oversize_log = work.join("oversize-authority.json");
+    let oversize_f = std::fs::File::create(&oversize_log).unwrap();
+    oversize_f.set_len((32 * 1024 * 1024 + 1) as u64).unwrap();
+    drop(oversize_f);
+    let oversize_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&oversize_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: oversized (> 32 MiB) --authority-log on recover must fail closed");
+    assert!(
+        oversize_err.to_string().contains("exceeds maximum")
+            && oversize_err.to_string().contains("33554432"),
+        "expected 32 MiB limit error for oversized --authority-log, got: {oversize_err}"
+    );
 
     let _ = std::fs::remove_dir_all(&work);
 }

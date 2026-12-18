@@ -237,14 +237,14 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         signup_url,
     } = args;
 
-    if code.is_some() && !ctx.json {
+    if code.is_some() {
         eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
     }
-    let claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
+    let mut claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
 
     // Pre-redemption validation & setup phase: ANY failure here happens BEFORE the sign-up
     // code is sent to the signup server, so we inform the user their code is still valid.
-    let pre = async {
+    let pre_res = async {
         // Validate positional/flag `PIG-XXXX-XXXX` code and all explicit flags FIRST before
         // prompting interactively or hitting the network.
         let validated_inline_code = match code {
@@ -338,6 +338,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             offline,
         )
         .await?;
+        if matches!(admission_input, AdmissionInput::ClaimCode { .. }) {
+            claim_code_supplied = true;
+        }
 
         let store = ClientStore::open(ctx.state_dir.clone())?;
         let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
@@ -394,8 +397,8 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             rec_wrap,
         ))
     }
-    .await
-    .map_err(|err| attach_unused_code_notice(ctx, claim_code_supplied, err))?;
+    .await;
+    let pre = pre_res.map_err(|err| attach_unused_code_notice(ctx, claim_code_supplied, err))?;
 
     let (
         pen,

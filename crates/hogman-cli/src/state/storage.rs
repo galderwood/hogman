@@ -19,7 +19,7 @@ use crate::{CliError, Result};
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, wipe_and_remove_private_file,
+    ensure_private_dir, read_regular_file_nofollow_bounded_optional, wipe_and_remove_private_file,
 };
 use super::types::{
     KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
@@ -350,15 +350,18 @@ fn validate_and_merge_pen_transition(
     Ok(candidate)
 }
 
+/// Maximum permitted byte size of `<state_dir>/client_state.json` (`32 MiB`, `N4`).
+const MAX_CLIENT_STATE_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Reads and validates `client_state.json` from `root_dir` (caller MUST hold at least a
 /// shared advisory lock on `<root_dir>/.state.lock`).
 pub(super) fn read_persisted_pens(root_dir: &Path) -> Result<BTreeMap<GroupId, PenClientRecord>> {
     let state_path = root_dir.join("client_state.json");
     let mut pens = BTreeMap::new();
-    let bytes = match std::fs::read(&state_path) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(pens),
-        Err(err) => return Err(CliError::Io(err)),
+    let Some(bytes) =
+        read_regular_file_nofollow_bounded_optional(&state_path, MAX_CLIENT_STATE_FILE_BYTES)?
+    else {
+        return Ok(pens);
     };
     let parsed: PersistedStoreFile = serde_json::from_slice(&bytes)
         .map_err(|err| CliError::Config(format!("corrupt client_state.json: {err}")))?;

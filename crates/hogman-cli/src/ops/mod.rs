@@ -157,6 +157,20 @@ pub fn parse_invite_id_hex(raw: &str) -> anyhow::Result<InviteId> {
     Ok(InviteId(id_arr))
 }
 
+/// Persists this pen's active cold non-syncable `sk_owner` signing key into `keychain`.
+pub fn store_owner_secret_key(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    sk: &Ed25519SecretKey,
+) -> anyhow::Result<()> {
+    keychain.store_secret(
+        &KeychainSlot::owner_key(group_id),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        sk.as_bytes(),
+    )?;
+    Ok(())
+}
+
 /// Loads this pen's cold non-syncable `sk_owner` signing key from `keychain`.
 pub fn load_owner_secret_key(
     keychain: &dyn KeychainStore,
@@ -267,6 +281,21 @@ pub fn store_pending_owner_secret_key(
         sk.as_bytes(),
     )?;
     Ok(())
+}
+
+/// Loads any staged pending Owner Ed25519 signing key (`pending_owner_key`), if present.
+pub fn load_pending_owner_secret_key_opt(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<Ed25519SecretKey>> {
+    let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_key(group_id))? else {
+        return Ok(None);
+    };
+    let arr: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("corrupt pending_owner_key length in local keychain"))?;
+    Ok(Some(Ed25519SecretKey::from_bytes(arr)))
 }
 
 /// Deletes any staged pending Owner Ed25519 signing key slot.

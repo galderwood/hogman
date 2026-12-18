@@ -63,6 +63,8 @@ pub struct PendingNoticeStatusView {
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow_count: Option<u64>,
 }
 
 /// Member-grouped device summary in [`PenStatusView`].
@@ -303,13 +305,22 @@ fn build_pen_status_view(
                     handle: Some(sanitize_render(handle)),
                     device_name: Some(safe_dn),
                     short_fingerprint: Some(short_fp),
+                    overflow_count: None,
                 }
             }
+            PendingNotice::NewMemberDeviceOverflow { count } => PendingNoticeStatusView {
+                kind: "new_member_device_overflow",
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+                overflow_count: Some(*count),
+            },
             PendingNotice::HostingEnabled => PendingNoticeStatusView {
                 kind: "hosting_enabled",
                 handle: None,
                 device_name: None,
                 short_fingerprint: None,
+                overflow_count: None,
             },
         })
         .collect();
@@ -458,6 +469,12 @@ pub fn render_status_plain(report: &StatusReport) -> String {
                         let handle = notice.handle.as_deref().unwrap_or("your account");
                         out.push_str(&format!(
                             "    ! Notice: new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner.\n"
+                        ));
+                    }
+                    "new_member_device_overflow" => {
+                        let count = notice.overflow_count.unwrap_or(0);
+                        out.push_str(&format!(
+                            "    ! Notice: {count} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner.\n"
                         ));
                     }
                     "hosting_enabled" => {

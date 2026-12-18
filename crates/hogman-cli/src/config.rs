@@ -545,58 +545,12 @@ fn verify_existing_state_dir_other(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies an owner-only protected Windows DACL on `path` without `unsafe` code (`#4651` #1).
+/// Applies an owner-only protected Windows DACL (current user + `SYSTEM` + `Administrators`)
+/// on `path` without `unsafe` code (`#4651` #1, `N6`).
 #[cfg(windows)]
 fn apply_windows_owner_only_dacl(path: &Path) -> Result<()> {
-    let clean = crate::service::strip_windows_verbatim_prefix(path);
-    let path_str = clean.to_str().ok_or_else(|| {
-        CliError::Config(format!(
-            "refusing non-UTF-8 Windows config path '{}'",
-            clean.display()
-        ))
-    })?;
-    let powershell_exe =
-        if let Some(sys_root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
-            let candidate = PathBuf::from(sys_root)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-            if candidate.is_file() {
-                candidate
-            } else {
-                PathBuf::from("powershell.exe")
-            }
-        } else {
-            PathBuf::from("powershell.exe")
-        };
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = Get-Acl -LiteralPath $env:HOGMAN_CFG_PATH
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.Access)) {
-    [void]$acl.RemoveAccessRule($rule)
-}
-$ownerRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-    $user,
-    [System.Security.AccessControl.FileSystemRights]::FullControl,
-    [System.Security.AccessControl.AccessControlType]::Allow
-)
-$acl.SetAccessRule($ownerRule)
-Set-Acl -LiteralPath $env:HOGMAN_CFG_PATH -AclObject $acl
-"#;
-    let output = std::process::Command::new(&powershell_exe)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("HOGMAN_CFG_PATH", path_str)
-        .output()?;
-    if !output.status.success() {
-        return Err(CliError::Config(format!(
-            "failed applying owner-only Windows DACL to '{}'",
-            clean.display()
-        )));
-    }
-    Ok(())
+    crate::service::windows_acl::apply_windows_owner_only_dacl(path)
+        .map_err(|err| CliError::Config(err.to_string()))
 }
 
 /// Formats a `serde_json::Error` reporting ONLY error category and line/column — strictly

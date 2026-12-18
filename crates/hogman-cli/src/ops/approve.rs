@@ -204,9 +204,16 @@ pub struct ApproveInviteOutcome {
 
 /// Validates an incoming join submission's `device_name` fail-closed on owner ingestion (`#4675`).
 pub(super) fn validate_owner_ingested_device_name(raw: &str) -> anyhow::Result<String> {
-    let canonical = normalize_and_validate_device_name(raw)?;
+    let safe_display = sanitize_device_name_for_render(raw);
+    let canonical = normalize_and_validate_device_name(raw).map_err(|_| {
+        anyhow::anyhow!(
+            "submitted device name '{safe_display}' does not meet v0.2.2 naming rules (lowercase letters, digits, hyphens, max 32 chars); ask them to upgrade Hogman or re-join with --device-name <name>"
+        )
+    })?;
     if canonical != raw {
-        bail!("submission device_name {raw:?} is not in canonical normalized form {canonical:?}");
+        bail!(
+            "submitted device name '{safe_display}' does not meet v0.2.2 naming rules (lowercase letters, digits, hyphens, max 32 chars); ask them to upgrade Hogman or re-join with --device-name <name>"
+        );
     }
     Ok(canonical)
 }

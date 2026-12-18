@@ -451,7 +451,6 @@ module hogman_v2 {
       else (
         subPen.in(VALID_SUBPENS) and roster.subPenCommit.get(subPen) != 0
         and presentedCommit == roster.subPenCommit.get(subPen)
-        and hostDev.in(roster.subPenMembers.get(subPen))
         and (actor == auth.pkOwner or isSubPenAdminActive(roster, auth, actor, subPen))
       )
     if (
@@ -1078,10 +1077,12 @@ module hogman_v2 {
       .then(issueCertGrant("own1", "g1", "pen1", "", "x--y", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
       .then(issueCertGrant("own1", "g1", "pen1", "", "a.b", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
       .then(issueCertGrant("own1", "g1", "pen1", "", "home", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      // S3: Sub-Pen IssueCertGrant for host NOT in sub1 members MUST be rejected!
-      .then(issueCertGrant("d2", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1)).expect(ghost.lastResult == "rejected")
-      .then(subPenAddMember("d2", "sub1", "h1", 1)).expect(ghost.lastResult == "ok")
-      .then(issueCertGrant("d2", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1)).expect(ghost.lastResult == "ok")
+      // N1: Legacy v0.2.1 Sub-Pen IssueCertGrant for host NOT in sub1 replays in Layer-0,
+      // while isGrantValid and ns1ValidateAcme reject it fail-closed until membership is granted!
+      .then(issueCertGrant("d2", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
+      .expect(ghost.lastResult == "ok" and "g1".in(roster.grants.keys()) and not(isGrantValid(roster, auth, "g1")))
+      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10)).expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set())
+      .then(subPenAddMember("d2", "sub1", "h1", 1)).expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
       .then(revokeGrant("d2", "g1", 1)).expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants))
       .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10)).expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set() and AllInvariants)
 
@@ -1133,12 +1134,13 @@ module hogman_v2 {
       .then(setDeviceHost("own1", "d2", false, 1)).expect(ghost.lastResult == "rejected")
       .then(setDeviceHost("own1", "d2", true, 1))
       .expect(ghost.lastResult == "ok" and "d2".in(roster.hostPubkeys) and not("d2".in(roster.subPenMembers.get("sub1"))))
-      // S3: Sub-Pen grant requires explicit Sub-Pen membership first!
-      .then(issueCertGrant("own1", "g2", "pen1", "sub1", "web2", "d2", calcScopeCommit("pen1", "sub1", 10), 1)).expect(ghost.lastResult == "rejected")
-      .then(subPenAddMember("own1", "sub1", "d2", 1)).expect(ghost.lastResult == "ok")
-      // Issue RootPen + SubPen grants for d2, accept HostShares, then disable host role!
+      // N1: Legacy Sub-Pen grant issued before Sub-Pen membership stays inert until SubPenAddMember!
+      .then(issueCertGrant("own1", "g2", "pen1", "sub1", "web2", "d2", calcScopeCommit("pen1", "sub1", 10), 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g2")))
+      .then(ns1ValidateAcme("pen1", "sub1", "web2", "g2", "d2", true, 10)).expect(ghost.lastResult == "rejected")
+      .then(subPenAddMember("own1", "sub1", "d2", 1)).expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      // Issue RootPen grant for d2, accept HostShares, then disable host role!
       .then(issueCertGrant("own1", "g1", "pen1", "", "app1", "d2", 0, 1)).expect(ghost.lastResult == "ok")
-      .then(issueCertGrant("own1", "g2", "pen1", "sub1", "web2", "d2", calcScopeCommit("pen1", "sub1", 10), 1)).expect(ghost.lastResult == "ok")
       .then(acceptHostShares("d2")).expect(ghost.lastResult == "ok")
       .then(setDeviceHost("own1", "d2", false, 1))
       .expect(ghost.lastResult == "ok" and not("d2".in(roster.hostPubkeys)) and not("g1".in(roster.grants.keys())) and not("g2".in(roster.grants.keys())) and "g1".in(roster.revokedGrants) and "g2".in(roster.revokedGrants))
@@ -1163,6 +1165,26 @@ module hogman_v2 {
       .then(emitCheckpoint("own1", 1)).expect(ghost.lastResult == "ok")
       .then(revokeGrant("own1", "g1", 1)).expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants))
       .expect(AllInvariants)
+
+  run testSubPenRemoveAndRevokeGrantStaysInvalidAfterReAddTest =
+    initWithGenesis(true, "")
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1))
+      .then(subPenAddMember("own1", "sub1", "h1", 1)).expect(ghost.lastResult == "ok")
+      .then(issueCertGrant("own1", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      // N2: Remove host from Sub-Pen + explicitly revoke grant, then re-add host to Sub-Pen.
+      // The old revoked grant MUST stay permanently invalid and cannot be re-activated or reused.
+      .then(subPenRemoveMember("own1", "sub1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g1")))
+      .then(revokeGrant("own1", "g1", 1))
+      .expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants) and not("g1".in(roster.grants.keys())))
+      .then(subPenAddMember("own1", "sub1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and "h1".in(roster.subPenMembers.get("sub1")) and not(isGrantValid(roster, auth, "g1")) and "g1".in(roster.revokedGrants))
+      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10))
+      .expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set())
+      .then(issueCertGrant("own1", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
+      .expect(ghost.lastResult == "rejected" and not(isGrantValid(roster, auth, "g1")) and AllInvariants)
 
   // =========================================================================
   // 9. Negative Tests (Broken-Safeguard Mutants — NOT Reachable From `step`)

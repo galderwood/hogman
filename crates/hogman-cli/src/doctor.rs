@@ -24,6 +24,47 @@ use crate::state::{
 /// Default per-relay preflight `/ping` timeout (5 s).
 pub const DOCTOR_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
+const AMBIENT_PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+fn collect_non_empty_env_proxy_vars() -> Vec<&'static str> {
+    AMBIENT_PROXY_ENV_VARS
+        .iter()
+        .copied()
+        .filter(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+        .collect()
+}
+
+/// Emits `[WARN]` (`env_proxy_ignored`) whenever ambient proxy env vars are set non-empty
+/// and no explicit proxy is configured (`config.proxy` / `--proxy`), naming ONLY env var
+/// keys (never raw values which may contain credentials, `N7`).
+fn check_ambient_env_proxy(
+    env_vars: &[&'static str],
+    has_configured_proxy: bool,
+) -> Option<DoctorCheck> {
+    if has_configured_proxy || env_vars.is_empty() {
+        return None;
+    }
+    Some(DoctorCheck {
+        name: "env_proxy_ignored".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "ambient proxy environment variable(s) set ({}) but ignored by hogman; set \"proxy\" in ~/.hogman/config.json if a proxy is required",
+            env_vars.join(", ")
+        ),
+        remediation: Some(
+            "Configure `\"proxy\"` in ~/.hogman/config.json (e.g. `\"proxy\": \"https://proxy.example:8443\"`) if outbound HTTPS requires a proxy, or unset these environment variables."
+                .to_string(),
+        ),
+    })
+}
+
 /// Outcome severity for one diagnostic check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -312,6 +353,13 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
         None => None,
     };
 
+    if let Some(env_warn) = check_ambient_env_proxy(
+        &collect_non_empty_env_proxy_vars(),
+        raw_effective_proxy.is_some(),
+    ) {
+        checks.push(env_warn);
+    }
+
     // 1. Relay V3 & corporate proxy preflight checks.
     // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens,
     // falling back to local preference `config.relays` when no active pen relays exist.
@@ -426,7 +474,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                             authenticate_headers.join(", ")
                         ),
                         remediation: Some(
-                            "Configure explicit corporate proxy credentials or bypass the relay host in NO_PROXY."
+                            "Set `\"proxy\"` in ~/.hogman/config.json (use `https://user:pass@proxy:port` for authenticated remote proxies), or remove `\"proxy\"` from ~/.hogman/config.json if direct outbound HTTPS is available."
                                 .to_string(),
                         ),
                     });
@@ -1486,5 +1534,30 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[test]
+    fn n7_ambient_env_proxy_warning_emits_only_when_config_proxy_unset() {
+        assert!(
+            check_ambient_env_proxy(&[], false).is_none(),
+            "no warning when no proxy env vars are set"
+        );
+        assert!(
+            check_ambient_env_proxy(&["HTTPS_PROXY", "http_proxy"], true).is_none(),
+            "no warning when explicit proxy is configured"
+        );
+        let warn = check_ambient_env_proxy(&["HTTPS_PROXY", "HTTP_PROXY"], false)
+            .expect("must warn when ambient proxy env vars are set and config.proxy is None");
+        assert_eq!(warn.name, "env_proxy_ignored");
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert!(warn.detail.contains("HTTPS_PROXY"));
+        assert!(warn.detail.contains("HTTP_PROXY"));
+        assert!(warn.detail.contains("~/.hogman/config.json"));
+        assert!(warn.detail.contains("\"proxy\""));
+        assert!(
+            warn.remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("~/.hogman/config.json") && r.contains("\"proxy\""))
+        );
     }
 }

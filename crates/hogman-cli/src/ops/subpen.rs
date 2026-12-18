@@ -8,9 +8,10 @@
 //! - `SubpenTargetSelector::ServerDevice(device)` explicitly selects ONE active `is_host` server
 //!   device (failing closed on non-host devices or ambiguous names across members), adds it to
 //!   `subpen_members`, and issues a scoped 90-day `CertGrantScope::SubPen` cert grant.
-//! - `subpen_remove_target` uses atomic `LogOp::SubPenRemoveMember` (which simultaneously removes
-//!   membership and invalidates all Sub-Pen `CertGrant`s in Layer-0 state) and clears matching
-//!   local `auto_renew_grants`.
+//! - `subpen_remove_target` appends explicit `LogOp::RevokeGrant` entries for every matching
+//!   raw Sub-Pen `CertGrant` (permanently revoking them in Layer-0 state so re-adding the server
+//!   can never reactivate an old grant), appends `LogOp::SubPenRemoveMember` to remove Sub-Pen
+//!   membership, and clears matching local `auto_renew_grants`.
 
 use anyhow::bail;
 use serde::Serialize;
@@ -225,7 +226,7 @@ fn resolve_subpen_selector_devices(
                     .filter(|cand| {
                         let in_subpen = members_set
                             .is_some_and(|set| set.contains(&cand.device_pubkey));
-                        let has_grant = state.effective_active_grants().any(|(_, g)| {
+                        let has_grant = state.active_grants().values().any(|g| {
                             g.host_pubkey == cand.device_pubkey
                                 && matches!(
                                     g.scope,
@@ -344,7 +345,7 @@ fn resolve_subpen_selector_devices(
                     .subpen_members()
                     .get(&subpen_id)
                     .is_some_and(|set| set.contains(&cand.device_pubkey));
-                let has_subpen_grant = state.effective_active_grants().any(|(_, g)| {
+                let has_subpen_grant = state.active_grants().values().any(|g| {
                     g.host_pubkey == cand.device_pubkey
                         && matches!(
                             g.scope,
@@ -606,12 +607,12 @@ pub async fn subpen_add_target(
     })
 }
 
-/// Removes a member's personal devices (`SubpenTargetSelector::MemberHandle`) OR a specific
-/// server device (`SubpenTargetSelector::ServerDevice`) from `<pen>/<subpen>`.
+/// Removes a member's devices (`SubpenTargetSelector::MemberHandle`) OR a specific server
+/// device (`SubpenTargetSelector::ServerDevice`) from `<pen>/<subpen>`.
 ///
-/// Uses atomic `LogOp::SubPenRemoveMember`, which simultaneously removes the device from
-/// `subpen_members` AND revokes all active Sub-Pen `CertGrant`s for that device in Layer-0 state,
-/// and clears matching local `auto_renew_grants`.
+/// Appends explicit `LogOp::RevokeGrant` entries for every matching raw Sub-Pen `CertGrant`
+/// (permanently revoking them in Layer-0 state), appends `LogOp::SubPenRemoveMember` to remove
+/// Sub-Pen membership, and clears matching local `auto_renew_grants`.
 #[allow(clippy::too_many_arguments)]
 pub async fn subpen_remove_target(
     store: &mut ClientStore,
@@ -660,8 +661,33 @@ pub async fn subpen_remove_target(
     for cand in devices {
         target_devices.push(cand.device_pubkey);
 
-        let mut active_subpen_grants: Vec<GrantId> = state
-            .effective_active_grants()
+        let is_member = state
+            .subpen_members()
+            .get(&subpen_id)
+            .is_some_and(|set| set.contains(&cand.device_pubkey));
+
+        if is_member && state.is_subpen_admin_active(&cand.device_pubkey, &subpen_id) {
+            if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                let _ = persist_subpen_remove_state(
+                    store,
+                    &rec.group_id,
+                    &subpen_id,
+                    &state,
+                    &removed_devices,
+                    &revoked_grants,
+                );
+            }
+            bail!(
+                "SubPenRemoveMember cannot remove an active SubPenAdmin (Owner must RevokeSubPenAdmin first)"
+            );
+        }
+
+        // Scan raw `state.active_grants()` (not only `effective_active_grants()`) so every
+        // Sub-Pen `CertGrant` for `(cand.device_pubkey, subpen_id)` is permanently revoked via
+        // explicit `LogOp::RevokeGrant` and can NEVER be reactivated if the server is later re-added.
+        let mut raw_subpen_grants: Vec<GrantId> = state
+            .active_grants()
+            .iter()
             .filter(|(_, g)| {
                 g.host_pubkey == cand.device_pubkey
                     && matches!(
@@ -671,16 +697,67 @@ pub async fn subpen_remove_target(
             })
             .map(|(gid, _)| *gid)
             .collect();
-        active_subpen_grants.sort();
+        raw_subpen_grants.sort();
 
-        let is_member = state
-            .subpen_members()
-            .get(&subpen_id)
-            .is_some_and(|set| set.contains(&cand.device_pubkey));
+        for grant_id in raw_subpen_grants {
+            let revoke_entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: rec.group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: signer_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+            }
+            .sign(&signer_sk)?;
+
+            let mut next_state = state.clone();
+            if let Err(err) = next_state.apply_entry(revoke_entry.clone(), None) {
+                if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                    let _ = persist_subpen_remove_state(
+                        store,
+                        &rec.group_id,
+                        &subpen_id,
+                        &state,
+                        &removed_devices,
+                        &revoked_grants,
+                    );
+                }
+                return Err(err.into());
+            }
+            store.persist_pending_op(&revoke_entry)?;
+            if let Some(ref client) = client_opt {
+                if let Err(err) = client
+                    .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
+                    .await
+                {
+                    let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
+                    if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                        let _ = persist_subpen_remove_state(
+                            store,
+                            &rec.group_id,
+                            &subpen_id,
+                            &state,
+                            &removed_devices,
+                            &revoked_grants,
+                        );
+                    }
+                    return Err(err.into());
+                }
+                store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
+                registry_synced = true;
+            }
+            state = next_state;
+            revoked_grants.push(grant_id);
+        }
 
         if is_member {
-            // Layer-0 `SubPenRemoveMember` atomically removes membership AND revokes all active
-            // Sub-Pen `CertGrant`s for `(cand.device_pubkey, subpen_id)` in a single log op.
+            // Layer-0 `SubPenRemoveMember` removes Sub-Pen membership; all matching Sub-Pen
+            // `CertGrant`s were explicitly and permanently revoked via `LogOp::RevokeGrant` above.
             let remove_entry = UnsignedLogEntry {
                 protocol_version: PROTOCOL_VERSION,
                 group_id: rec.group_id,
@@ -737,52 +814,6 @@ pub async fn subpen_remove_target(
             }
             state = next_state;
             removed_devices.push(cand.device_pubkey);
-            revoked_grants.extend(active_subpen_grants);
-        } else {
-            // Handle any stray Sub-Pen grants for a host not currently in `subpen_members`.
-            for grant_id in active_subpen_grants {
-                let revoke_entry = UnsignedLogEntry {
-                    protocol_version: PROTOCOL_VERSION,
-                    group_id: rec.group_id,
-                    seq: state.head_seq() + 1,
-                    prev_hash: state.head_hash(),
-                    owner_epoch: state.owner_epoch(),
-                    recovery_epoch: state.recovery_epoch(),
-                    author: signer_sk.public_key(),
-                    co_signer: None,
-                    sig_alg: SigAlg::Ed25519,
-                    wrap_alg: None,
-                    op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
-                }
-                .sign(&signer_sk)?;
-
-                let mut next_state = state.clone();
-                next_state.apply_entry(revoke_entry.clone(), None)?;
-                store.persist_pending_op(&revoke_entry)?;
-                if let Some(ref client) = client_opt {
-                    if let Err(err) = client
-                        .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
-                        .await
-                    {
-                        let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
-                        if !revoked_grants.is_empty() || !removed_devices.is_empty() {
-                            let _ = persist_subpen_remove_state(
-                                store,
-                                &rec.group_id,
-                                &subpen_id,
-                                &state,
-                                &removed_devices,
-                                &revoked_grants,
-                            );
-                        }
-                        return Err(err.into());
-                    }
-                    store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
-                    registry_synced = true;
-                }
-                state = next_state;
-                revoked_grants.push(grant_id);
-            }
         }
     }
 

@@ -20,7 +20,7 @@ use crate::cbor::{
 use crate::crypto::{
     DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId,
     HybridKemPublicKey, SigAlg, normalize_and_validate_device_name, pad_to_buckets, random_bytes,
-    sign_device_pop, unpad_from_buckets, verify_device_pop,
+    sign_device_pop, unpad_from_buckets, validate_directory_display_str, verify_device_pop,
 };
 use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, INVITE_ID_LEN, INVITE_POP_DOMAIN,
@@ -50,17 +50,14 @@ impl InviteSubmissionMeta {
         Ok(meta)
     }
 
-    /// Validates that `handle` is canonical normalized form and `device_name` strictly
-    /// satisfies canonical [`normalize_and_validate_device_name`] (`^[a-z0-9][a-z0-9-]{0,31}$`).
+    /// Validates that `handle` is canonical normalized form and `device_name` satisfies
+    /// display string rules (`validate_directory_display_str`, rejecting controls, BiDi, and
+    /// zero-width characters while allowing legacy `v0.2.1` joiner device names to decode
+    /// cleanly so approval can surface a clear upgrade prompt). New `v0.2.2` joiners enforce
+    /// strict canonical `device_name` via [`Self::new`].
     pub fn validate(&self) -> Result<()> {
         validate_canonical_handle("InviteSubmissionMeta handle", &self.handle)?;
-        let canonical_device_name = normalize_and_validate_device_name(&self.device_name)?;
-        if canonical_device_name != self.device_name {
-            return Err(DagError::InvalidInvite(format!(
-                "InviteSubmissionMeta device_name {:?} must be canonical normalized form {canonical_device_name:?}",
-                self.device_name
-            )));
-        }
+        validate_directory_display_str("invite.device_name", &self.device_name)?;
         Ok(())
     }
 }

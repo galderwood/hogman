@@ -298,6 +298,11 @@ pub enum PenLifecycleStatus {
 /// Maximum number of local `auto_renew_audit` entries retained per pen (`#4416`).
 pub const MAX_AUTO_RENEW_AUDIT_ENTRIES: usize = 64;
 
+/// Maximum number of persisted [`PendingNotice`] entries retained per pen (`N4`).
+/// Additional `NewMemberDevice` notices beyond this cap fold into
+/// [`PendingNotice::NewMemberDeviceOverflow`] so no notice is ever silently dropped.
+pub const MAX_PENDING_NOTICES: usize = 256;
+
 /// Builds the canonical anti-hijack share scope key (`"<slug>"` for Root-Pen shares,
 /// `"<subpen>/<slug>"` for Sub-Pen shares).
 pub fn canonical_share_scope_key(subpen_slug: Option<&str>, share_slug: &str) -> String {
@@ -393,6 +398,9 @@ pub enum PendingNotice {
         device_pubkey_hex: String,
         fingerprint: String,
     },
+    /// Overflow marker counting additional `NewMemberDevice` notices once
+    /// [`MAX_PENDING_NOTICES`] is reached (never silently drops notices, `N4`).
+    NewMemberDeviceOverflow { count: u64 },
     /// Hosting (`is_host`) transitioned `false -> true` for this device (`#4665` §3).
     HostingEnabled,
 }
@@ -527,6 +535,15 @@ pub struct PenClientRecord {
     /// Persistent queue of unread security/lifecycle notices recorded during sync (`#4665` §2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_notices: Vec<PendingNotice>,
+    /// Persisted set of member device public keys already observed/notified under this device's
+    /// own handle (preserved across `Frozen`/`Quarantine` recovery so devices added while frozen
+    /// or compromised are still announced, `N4`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub notified_member_devices: BTreeSet<Ed25519PublicKey>,
+    /// Whether [`Self::notified_member_devices`] has been seeded from an initial verified
+    /// directory + authority baseline (`N4`).
+    #[serde(default)]
+    pub notified_member_devices_seeded: bool,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -573,6 +590,14 @@ impl fmt::Debug for PenClientRecord {
             .field("local_host_shares_seq", &self.local_host_shares_seq)
             .field("auto_renew_grants_count", &self.auto_renew_grants.len())
             .field("pending_notices_count", &self.pending_notices.len())
+            .field(
+                "notified_member_devices_count",
+                &self.notified_member_devices.len(),
+            )
+            .field(
+                "notified_member_devices_seeded",
+                &self.notified_member_devices_seeded,
+            )
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -643,6 +668,8 @@ impl PenClientRecord {
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
+            notified_member_devices: BTreeSet::new(),
+            notified_member_devices_seeded: false,
             gmk: None,
         }
     }
@@ -701,6 +728,8 @@ impl PenClientRecord {
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
+            notified_member_devices: BTreeSet::new(),
+            notified_member_devices_seeded: false,
             gmk: None,
         }
     }
@@ -772,6 +801,8 @@ impl PenClientRecord {
     }
 
     /// Zeroes and drops any in-memory `GMK`, cached directory/host shares, and local auto-renew grants.
+    /// Intentionally preserves `notified_member_devices` and `notified_member_devices_seeded` so
+    /// devices added while `Frozen`/`Quarantined` are still detected and announced on recovery (`N4`).
     pub fn zeroize_gmk_and_caches(&mut self) {
         // Dropping `Gmk` executes its `ZeroizeOnDrop` implementation.
         let _ = self.gmk.take();
@@ -836,30 +867,119 @@ impl PenClientRecord {
     }
 
     /// Enqueues a [`PendingNotice`] deduplicated by identity (`device_pubkey_hex` for
-    /// `NewMemberDevice`, singleton for `HostingEnabled`). Returns `true` iff newly queued.
+    /// `NewMemberDevice`, singleton for `HostingEnabled`) while bounding `pending_notices` to
+    /// [`MAX_PENDING_NOTICES`] by folding excess `NewMemberDevice` entries into
+    /// [`PendingNotice::NewMemberDeviceOverflow`] (never silently dropping a notice, `N4`).
+    /// Returns `true` iff newly queued or folded.
     pub fn enqueue_pending_notice(&mut self, notice: PendingNotice) -> bool {
-        let already_present = match &notice {
+        match notice {
             PendingNotice::NewMemberDevice {
-                device_pubkey_hex, ..
-            } => self.pending_notices.iter().any(|existing| {
-                matches!(
-                    existing,
-                    PendingNotice::NewMemberDevice {
-                        device_pubkey_hex: ex_pk,
-                        ..
-                    } if ex_pk == device_pubkey_hex
-                )
-            }),
-            PendingNotice::HostingEnabled => self
-                .pending_notices
-                .iter()
-                .any(|existing| matches!(existing, PendingNotice::HostingEnabled)),
-        };
-        if already_present {
-            false
-        } else {
-            self.pending_notices.push(notice);
-            true
+                ref device_pubkey_hex,
+                ..
+            } => {
+                let already_present = self.pending_notices.iter().any(|existing| {
+                    matches!(
+                        existing,
+                        PendingNotice::NewMemberDevice {
+                            device_pubkey_hex: ex_pk,
+                            ..
+                        } if ex_pk == device_pubkey_hex
+                    )
+                });
+                if already_present {
+                    return false;
+                }
+                if self.pending_notices.len() < MAX_PENDING_NOTICES {
+                    self.pending_notices.push(notice);
+                    return true;
+                }
+                if let Some(PendingNotice::NewMemberDeviceOverflow { count }) = self
+                    .pending_notices
+                    .iter_mut()
+                    .find(|n| matches!(n, PendingNotice::NewMemberDeviceOverflow { .. }))
+                {
+                    *count = count.saturating_add(1);
+                    return true;
+                }
+                if let Some(pos) = self
+                    .pending_notices
+                    .iter()
+                    .rposition(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+                {
+                    self.pending_notices[pos] = PendingNotice::NewMemberDeviceOverflow { count: 2 };
+                    return true;
+                }
+                self.pending_notices
+                    .push(PendingNotice::NewMemberDeviceOverflow { count: 1 });
+                true
+            }
+            PendingNotice::NewMemberDeviceOverflow { count } => {
+                if count == 0 {
+                    return false;
+                }
+                if let Some(PendingNotice::NewMemberDeviceOverflow { count: existing }) = self
+                    .pending_notices
+                    .iter_mut()
+                    .find(|n| matches!(n, PendingNotice::NewMemberDeviceOverflow { .. }))
+                {
+                    *existing = existing.saturating_add(count);
+                    return true;
+                }
+                if self.pending_notices.len() < MAX_PENDING_NOTICES {
+                    self.pending_notices
+                        .push(PendingNotice::NewMemberDeviceOverflow { count });
+                    return true;
+                }
+                if let Some(pos) = self
+                    .pending_notices
+                    .iter()
+                    .rposition(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+                {
+                    self.pending_notices[pos] = PendingNotice::NewMemberDeviceOverflow {
+                        count: count.saturating_add(1),
+                    };
+                    return true;
+                }
+                self.pending_notices
+                    .push(PendingNotice::NewMemberDeviceOverflow { count });
+                true
+            }
+            PendingNotice::HostingEnabled => {
+                if self
+                    .pending_notices
+                    .iter()
+                    .any(|existing| matches!(existing, PendingNotice::HostingEnabled))
+                {
+                    return false;
+                }
+                if self.pending_notices.len() >= MAX_PENDING_NOTICES
+                    && let Some(pos) = self
+                        .pending_notices
+                        .iter()
+                        .rposition(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+                {
+                    self.pending_notices.remove(pos);
+                    if let Some(PendingNotice::NewMemberDeviceOverflow { count }) = self
+                        .pending_notices
+                        .iter_mut()
+                        .find(|n| matches!(n, PendingNotice::NewMemberDeviceOverflow { .. }))
+                    {
+                        *count = count.saturating_add(1);
+                    } else if let Some(pos2) = self
+                        .pending_notices
+                        .iter()
+                        .rposition(|n| matches!(n, PendingNotice::NewMemberDevice { .. }))
+                    {
+                        self.pending_notices[pos2] =
+                            PendingNotice::NewMemberDeviceOverflow { count: 2 };
+                    } else {
+                        self.pending_notices
+                            .push(PendingNotice::NewMemberDeviceOverflow { count: 1 });
+                    }
+                }
+                self.pending_notices.push(PendingNotice::HostingEnabled);
+                true
+            }
         }
     }
 

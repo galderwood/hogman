@@ -376,35 +376,60 @@ pub fn verify_windows_sddl_security(
     Ok(())
 }
 
-/// Verifies a Windows SDDL string for strict owner-only confidentiality/integrity (`#4651` #1):
-/// - Owner (`O:`) MUST equal `current_user_sid` (case-insensitive).
+fn is_private_windows_owner(sid: &str, current_user_sid: &str) -> bool {
+    (!current_user_sid.is_empty() && sid.eq_ignore_ascii_case(current_user_sid))
+        || sid.eq_ignore_ascii_case("SY")
+        || sid.eq_ignore_ascii_case("S-1-5-18")
+        || sid.eq_ignore_ascii_case("BA")
+        || sid.eq_ignore_ascii_case("S-1-5-32-544")
+}
+
+/// Actionable `icacls` remediation command for fixing overly permissive Windows private
+/// state-directory / config-file DACLs (`N6`).
+pub(crate) fn windows_owner_only_icacls_hint(path_display: &str) -> String {
+    format!(
+        r#"icacls "{path_display}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F""#
+    )
+}
+
+/// Verifies a Windows SDDL string for owner-only confidentiality/integrity matching OpenSSH
+/// for Windows' key permission check (`#4651` #1, `N6`):
+/// - Owner (`O:`) MUST be `current_user_sid`, `SY` (`S-1-5-18`, LocalSystem), or `BA`
+///   (`S-1-5-32-544`, BUILTIN\Administrators, e.g. elevated admin sessions).
 /// - DACL (`D:`) MUST be present, MUST NOT contain `NO_DACL`, and MUST contain at least one ACE.
-/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee strictly equal to
-///   `current_user_sid` (or `OW`/`S-1-3-4` Owner Rights, or inherit-only `CO`/`S-1-3-0` with `IO`).
-///   ANY non-owner Allow ACE (including `Everyone`, `Authenticated Users`, `Users`,
-///   `Administrators`, `SYSTEM`, or any foreign SID) fails closed!
+/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee in `{current_user_sid, SY, BA}`
+///   (or `OW`/`S-1-3-4` Owner Rights, or inherit-only `CO`/`S-1-3-0` with `IO`).
+///   ANY other Allow ACE (`WD` Everyone, `AU` Authenticated Users, `BU` Users, `TI`, or any
+///   foreign SID — whether read, write, or full control) fails closed with an `icacls` hint!
 pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> anyhow::Result<()> {
     let trimmed_sid = current_user_sid.trim();
     if trimmed_sid.is_empty() || trimmed_sid.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("invalid current_user_sid for owner-only Windows DACL check");
     }
+    let hint = windows_owner_only_icacls_hint("<path>");
     let parsed = parse_sddl_sections(sddl.trim())?;
 
     let Some(owner) = parsed.owner.map(str::trim).filter(|s| !s.is_empty()) else {
-        bail!("refusing Windows private object with missing owner SID (O:) in SDDL");
-    };
-    if !owner.eq_ignore_ascii_case(trimmed_sid) {
         bail!(
-            "refusing Windows private object owned by SID '{owner}' (expected current user '{trimmed_sid}')"
+            "refusing Windows private object with missing owner SID (O:) in SDDL; fix permissions with: {hint}"
+        );
+    };
+    if !is_private_windows_owner(owner, trimmed_sid) {
+        bail!(
+            "refusing Windows private object owned by untrusted SID '{owner}' (expected current user '{trimmed_sid}', SYSTEM, or Administrators); fix permissions with: {hint}"
         );
     }
 
     let Some(dacl) = parsed.dacl else {
-        bail!("refusing Windows private object with missing DACL (D:) in SDDL");
+        bail!(
+            "refusing Windows private object with missing DACL (D:) in SDDL; fix permissions with: {hint}"
+        );
     };
     let (flags, aces) = parse_dacl_flags_and_aces(dacl)?;
     if flags.to_ascii_uppercase().contains("NO_DACL") || aces.is_empty() {
-        bail!("refusing Windows private object with empty or NO_DACL DACL");
+        bail!(
+            "refusing Windows private object with empty or NO_DACL DACL; fix permissions with: {hint}"
+        );
     }
 
     for ace in aces {
@@ -425,20 +450,83 @@ pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> any
             other => bail!("malformed Windows ACE with unrecognized type '{other}'"),
         };
         if is_allow {
-            let is_owner_trustee = trustee.eq_ignore_ascii_case(trimmed_sid)
+            let is_allowed_trustee = is_private_windows_owner(trustee, trimmed_sid)
                 || trustee.eq_ignore_ascii_case("OW")
                 || trustee.eq_ignore_ascii_case("S-1-3-4")
                 || ((trustee.eq_ignore_ascii_case("CO")
                     || trustee.eq_ignore_ascii_case("S-1-3-0"))
                     && ace_flags_contains_flag(ace_flags, "IO"));
-            if !is_owner_trustee {
+            if !is_allowed_trustee {
                 bail!(
-                    "refusing Windows private object with non-owner Allow ACE for trustee '{trustee}' (must be owner-only '{trimmed_sid}')"
+                    "refusing Windows private object with untrusted Allow ACE for trustee '{trustee}' (only current user '{trimmed_sid}', SYSTEM, and Administrators are permitted); fix permissions with: {hint}"
                 );
             }
         }
     }
 
+    Ok(())
+}
+
+/// On Windows, applies a protected owner-only DACL on `path` granting FullControl strictly to
+/// current user, `SYSTEM` (`SY`), and `BUILTIN\Administrators` (`BA`) (with `(OI)(CI)`
+/// inheritance flags on directories), without `unsafe` code (`#4651` #1, `N6`).
+#[cfg(windows)]
+pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let clean = strip_windows_verbatim_prefix(path);
+    let path_str = clean.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "refusing non-UTF-8 Windows private path '{}'",
+            clean.display()
+        )
+    })?;
+    let powershell_exe = resolve_windows_powershell_exe();
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$target = $env:HOGMAN_ACL_PATH
+$isDir = Test-Path -LiteralPath $target -PathType Container
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$system = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+$admins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+$acl = Get-Acl -LiteralPath $target
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($rule in @($acl.Access)) {
+    [void]$acl.RemoveAccessRule($rule)
+}
+$inherit = if ($isDir) {
+    [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+} else {
+    [System.Security.AccessControl.InheritanceFlags]::None
+}
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+$allow = [System.Security.AccessControl.AccessControlType]::Allow
+foreach ($sid in @($user, $system, $admins)) {
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $prop, $allow)
+    $acl.SetAccessRule($rule)
+}
+Set-Acl -LiteralPath $target -AclObject $acl
+"#;
+    let output = std::process::Command::new(&powershell_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("HOGMAN_ACL_PATH", path_str)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed invoking {} to apply owner-only Windows DACL to '{}'",
+                powershell_exe.display(),
+                clean.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "failed applying owner-only Windows DACL to '{}': {}",
+            clean.display(),
+            stderr.trim()
+        );
+    }
     Ok(())
 }
 
@@ -503,8 +591,9 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
     })?;
     verify_windows_owner_only_sddl(sddl, current_sid).with_context(|| {
         format!(
-            "Windows owner-only DACL check failed for '{}'",
-            clean_target.display()
+            "Windows owner-only DACL check failed for '{}'. Fix permissions with: {}",
+            clean_target.display(),
+            windows_owner_only_icacls_hint(&clean_target.display().to_string())
         )
     })
 }
@@ -642,52 +731,89 @@ mod tests {
     const OWNER_SID: &str = "S-1-5-21-1000-2000-3000-1001";
 
     #[test]
-    fn s11_verify_windows_owner_only_sddl_enforces_strict_owner_only_dacl() {
-        // Valid owner-only protected DACLs (exact SID, OI/CI flags, or OW alias).
+    fn s11_verify_windows_owner_only_sddl_enforces_owner_system_admin_dacl() {
+        // Valid owner-only protected DACLs: current user, SYSTEM (SY/S-1-5-18),
+        // BUILTIN\Administrators (BA/S-1-5-32-544), OI/CI flags, OW alias, and CO+IO.
         verify_windows_owner_only_sddl(
             &format!("O:{OWNER_SID}G:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})"),
             OWNER_SID,
         )
         .expect("exact owner SID FA must pass");
         verify_windows_owner_only_sddl(
-            &format!("O:{OWNER_SID}D:PAI(A;OICI;FA;;;{OWNER_SID})"),
+            &format!("O:{OWNER_SID}D:PAI(A;OICI;FA;;;{OWNER_SID})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
             OWNER_SID,
         )
-        .expect("owner SID with OICI inheritance flags must pass");
+        .expect("N6: user + SY + BA with OICI inheritance flags must pass");
+        verify_windows_owner_only_sddl(
+            &format!(
+                "O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)"
+            ),
+            OWNER_SID,
+        )
+        .expect("N6: user + numeric SY/BA SIDs must pass");
+        verify_windows_owner_only_sddl(
+            &format!("O:BAD:PAI(A;OICI;FA;;;{OWNER_SID})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            OWNER_SID,
+        )
+        .expect("N6: elevated BUILTIN\\Administrators (BA) owner with user+SY+BA must pass");
+        verify_windows_owner_only_sddl(
+            &format!("O:SYD:P(A;;FA;;;{OWNER_SID})(A;;FA;;;SY)(A;;FA;;;BA)"),
+            OWNER_SID,
+        )
+        .expect("N6: SYSTEM (SY) owner with user+SY+BA must pass");
         verify_windows_owner_only_sddl(&format!("O:{OWNER_SID}D:P(A;;FRFW;;;OW)"), OWNER_SID)
             .expect("OW alias must pass");
+        verify_windows_owner_only_sddl(
+            &format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;IO;FA;;;CO)"),
+            OWNER_SID,
+        )
+        .expect("Creator Owner with IO inherit-only flag must pass");
 
-        // Must reject ANY non-owner Allow ACE (even read-only!) and missing/unprotected/wrong-owner DACLs.
-        let bad_cases = [
-            // Everyone / World (WD) read-only
+        // Must reject ANY untrusted Allow ACE (WD/AU/BU/TI/other-user, read OR write) and
+        // missing/empty/NO_DACL/wrong-owner DACLs, including an actionable `icacls` hint!
+        let bad_cases_with_icacls_hint = [
+            // Everyone / World (WD) read-only and write
             format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FR;;;WD)"),
-            // Authenticated Users (AU) read-only
+            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;WD)"),
+            // Authenticated Users (AU) read-only and write
             format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FR;;;AU)"),
+            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FW;;;AU)"),
             // Built-in Users (BU)
             format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;GR;;;BU)"),
-            // Built-in Administrators (BA) — config.json must be strict owner-only
-            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;BA)"),
-            // SYSTEM (SY) — strict owner-only
-            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;SY)"),
-            // Foreign user SID read-only
+            // TrustedInstaller (TI) — not allowed on private user state/config
+            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;TI)"),
+            // Foreign user SID (read-only and FullControl)
             format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FR;;;S-1-5-21-999-888-777-1002)"),
+            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;S-1-5-21-999-888-777-1002)"),
+            // Creator Owner WITHOUT IO flag
+            format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})(A;;FA;;;CO)"),
             // Wrong owner SID
             format!("O:S-1-5-21-999-888-777-1002D:P(A;;FA;;;{OWNER_SID})"),
             // Missing DACL
             format!("O:{OWNER_SID}G:{OWNER_SID}"),
             // NO_DACL (grants Everyone full control)
             format!("O:{OWNER_SID}D:NO_DACL"),
-            // Empty DACL (no owner Allow ACE)
+            // Empty DACL (no Allow ACE)
             format!("O:{OWNER_SID}D:P"),
-            // Malformed empty string
-            String::new(),
         ];
 
-        for bad in &bad_cases {
+        for bad in &bad_cases_with_icacls_hint {
+            let err = verify_windows_owner_only_sddl(bad, OWNER_SID)
+                .expect_err(&format!("N6/S11: must reject: {bad}"));
+            let msg = err.to_string();
             assert!(
-                verify_windows_owner_only_sddl(bad, OWNER_SID).is_err(),
-                "S11: verify_windows_owner_only_sddl must reject: {bad}"
+                msg.contains("icacls")
+                    && msg.contains("/inheritance:r")
+                    && msg.contains("\"%USERNAME%:(OI)(CI)F\"")
+                    && msg.contains("\"SYSTEM:(OI)(CI)F\"")
+                    && msg.contains("\"Administrators:(OI)(CI)F\""),
+                "N6: rejection error for `{bad}` must include actionable icacls hint, got: {msg}"
             );
         }
+
+        assert!(
+            verify_windows_owner_only_sddl("", OWNER_SID).is_err(),
+            "malformed empty SDDL must fail closed"
+        );
     }
 }

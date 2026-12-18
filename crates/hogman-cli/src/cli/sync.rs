@@ -70,8 +70,10 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             ctx.allow_insecure_http,
         )
         .await?;
-        emit_single_sync_output(ctx.json, &out, auto_init.as_deref(), io)?;
-        clear_printed_pending_notices(&mut store, &out)?;
+        let notices_rendered = emit_single_sync_output(ctx.json, &out, auto_init.as_deref(), io)?;
+        if notices_rendered {
+            clear_printed_pending_notices(&mut store, &out)?;
+        }
         return Ok(());
     }
 
@@ -101,8 +103,12 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         {
             Ok((out, auto_init)) => {
                 if !ctx.json {
-                    io.write_output(&format_sync_outcome_plain(&out, auto_init.as_deref()))?;
-                    clear_printed_pending_notices(&mut store, &out)?;
+                    let (rendered, notices_rendered) =
+                        format_sync_outcome_plain(&out, auto_init.as_deref());
+                    io.write_output(&rendered)?;
+                    if notices_rendered {
+                        clear_printed_pending_notices(&mut store, &out)?;
+                    }
                 }
                 outcomes.push((out, auto_init));
             }
@@ -128,7 +134,9 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             }))?
         ))?;
         for (out, _) in &outcomes {
-            clear_printed_pending_notices(&mut store, out)?;
+            if can_clear_pending_notices_after_sync(out) {
+                clear_printed_pending_notices(&mut store, out)?;
+            }
         }
     }
 
@@ -142,18 +150,42 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     Ok(())
 }
 
-/// Clears ONLY the exact [`PendingNotice`] items that were just printed by `hogman sync`
-/// atomically (leaving any concurrently queued newer notices intact, `#4665` §2).
+/// Returns `true` iff `out` represents a clean verified sync display where clearing
+/// `pending_notices` is safe (`N3`: NEVER clear notices on `registry_access_denied`, `revoked`,
+/// or `frozen` outcomes).
+fn can_clear_pending_notices_after_sync(out: &SyncPenOutcome) -> bool {
+    !out.pending_notices.is_empty() && !out.revoked && !out.frozen && !out.registry_access_denied
+}
+
+/// Clears ONLY the exact [`PendingNotice`] items that were just rendered by `hogman sync`
+/// atomically (leaving any concurrently queued newer notices intact, `#4665` §2, `N3`).
 fn clear_printed_pending_notices(
     store: &mut ClientStore,
     out: &SyncPenOutcome,
 ) -> anyhow::Result<()> {
-    if out.pending_notices.is_empty() {
+    if !can_clear_pending_notices_after_sync(out) {
         return Ok(());
     }
     let printed = out.pending_notices.clone();
+    let printed_overflow_count: u64 = printed
+        .iter()
+        .filter_map(|n| match n {
+            PendingNotice::NewMemberDeviceOverflow { count } => Some(*count),
+            _ => None,
+        })
+        .fold(0u64, u64::saturating_add);
     store.mutate_pen_atomic(&out.group_id, |rec| {
-        rec.pending_notices.retain(|n| !printed.contains(n));
+        rec.pending_notices.retain_mut(|n| match n {
+            PendingNotice::NewMemberDeviceOverflow { count } if printed_overflow_count > 0 => {
+                if *count > printed_overflow_count {
+                    *count -= printed_overflow_count;
+                    true
+                } else {
+                    false
+                }
+            }
+            other => !printed.contains(other),
+        });
         Ok(())
     })?;
     Ok(())
@@ -195,16 +227,18 @@ fn emit_single_sync_output<IO: ApprovePromptIo>(
     out: &SyncPenOutcome,
     auto_init_path: Option<&Path>,
     io: &mut IO,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if json {
         io.write_output(&format!(
             "{}\n",
             serde_json::to_string_pretty(&sync_outcome_json(out, auto_init_path))?
         ))?;
+        Ok(can_clear_pending_notices_after_sync(out))
     } else {
-        io.write_output(&format_sync_outcome_plain(out, auto_init_path))?;
+        let (rendered, notices_rendered) = format_sync_outcome_plain(out, auto_init_path);
+        io.write_output(&rendered)?;
+        Ok(notices_rendered)
     }
-    Ok(())
 }
 
 fn format_notice_device_name(raw: &str, pk_hex: &str) -> String {
@@ -214,8 +248,15 @@ fn format_notice_device_name(raw: &str, pk_hex: &str) -> String {
     }
 }
 
-fn format_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> String {
+/// Renders a plain-text sync summary and returns `(rendered, notices_rendered)` where
+/// `notices_rendered` is `true` ONLY when `out.pending_notices` were actually rendered on a
+/// clean verified sync (NEVER on `revoked`, `frozen`, or `registry_access_denied` outcomes, `N3`).
+fn format_sync_outcome_plain(
+    out: &SyncPenOutcome,
+    auto_init_path: Option<&Path>,
+) -> (String, bool) {
     let mut rendered = String::new();
+    let mut notices_rendered = false;
     if out.revoked {
         rendered.push_str(&format!(
             "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).\n",
@@ -268,6 +309,12 @@ fn format_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>
                         sanitize_cli_display(&out.pen_slug),
                     ));
                 }
+                PendingNotice::NewMemberDeviceOverflow { count } => {
+                    rendered.push_str(&format!(
+                        "Notice: {count} additional new device(s) were added to your account in pen '{}' (notice queue cap reached). Run 'hogman status' and contact your pen owner if unrecognized.\n",
+                        sanitize_cli_display(&out.pen_slug),
+                    ));
+                }
                 PendingNotice::HostingEnabled => {
                     rendered.push_str(&format!(
                         "Hosting enabled for this device in pen '{}'; run 'hogman share' to start.\n",
@@ -276,6 +323,7 @@ fn format_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>
                 }
             }
         }
+        notices_rendered = !out.pending_notices.is_empty();
         if let Some(cfg_path) = auto_init_path {
             rendered.push_str(&format!(
                 "Initialized hostd config {} — hogman-hostd will start automatically.\n",
@@ -283,7 +331,7 @@ fn format_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>
             ));
         }
     }
-    rendered
+    (rendered, notices_rendered)
 }
 
 fn resolve_sync_selector(

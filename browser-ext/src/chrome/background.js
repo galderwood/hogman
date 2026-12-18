@@ -2,7 +2,9 @@ import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
 import {
   buildPACScript,
   computeEffectiveRoutes,
+  isValidV2Zone,
   maybeAutoEnableSolePen,
+  normalizeHost,
   sanitizeNativeSnapshot,
   shouldWarnMultiPenPrePsl,
 } from "./pac.js";
@@ -37,6 +39,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   let lastProxyErrorRefreshAt = 0;
   let nativeReplySeq = 0;
   let pendingRefreshWaiters = [];
+  const pendingZoneToggles = [];
   let destroyed = false;
   const state = createInitialState("chrome");
 
@@ -116,6 +119,21 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
   async function applyProxyConfigOnce() {
     const prefs = await loadPrefs();
+    if (pendingZoneToggles.length > 0) {
+      const toggles = pendingZoneToggles.splice(0, pendingZoneToggles.length);
+      const nextEnabled =
+        prefs.enabledZones &&
+        typeof prefs.enabledZones === "object" &&
+        !Array.isArray(prefs.enabledZones)
+          ? { ...prefs.enabledZones }
+          : {};
+      for (const toggle of toggles) {
+        if (toggle.enabled) nextEnabled[toggle.zone] = true;
+        else delete nextEnabled[toggle.zone];
+      }
+      await chromeApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: nextEnabled });
+      prefs.enabledZones = nextEnabled;
+    }
     state.paused = prefs.paused;
     state.allowOSProxyOverride = prefs.allowOSProxyOverride;
 
@@ -139,16 +157,24 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
       let effectiveEnabledZones = autoEnable.enabledZones;
       if (autoEnable.shouldPersist) {
-        // Re-read enabledZones right before writing so a concurrent popup untick
-        // (persisting `{}`) cannot be overwritten by an in-flight auto-enable.
-        const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
-        const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
-        if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
-          effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+        if (pendingZoneToggles.length > 0) {
+          // A serialized popup toggle arrived while this pass was awaiting I/O;
+          // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
+          effectiveEnabledZones = {};
         } else {
-          await chromeApi.storage.local.set({
-            [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
-          });
+          // Re-read enabledZones right before writing as defense in depth against
+          // any external storage write racing with an in-flight auto-enable.
+          const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+          const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+          if (pendingZoneToggles.length > 0) {
+            effectiveEnabledZones = {};
+          } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+            effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+          } else {
+            await chromeApi.storage.local.set({
+              [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+            });
+          }
         }
       }
 
@@ -341,6 +367,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     await applyProxyConfig();
   }
 
+  function setZoneEnabled(zone, enabled) {
+    const normZone = normalizeHost(zone);
+    if (normZone && isValidV2Zone(normZone)) {
+      pendingZoneToggles.push({ zone: normZone, enabled: Boolean(enabled) });
+    }
+    return applyProxyConfig();
+  }
+
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== "object") return false;
     if (msg.type === "get_state") {
@@ -352,6 +386,12 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     if (msg.type === "refresh") {
       refreshNow()
         .then(() => applyProxyConfig())
+        .then(() => sendResponse({ state }))
+        .catch(() => sendResponse({ state }));
+      return true;
+    }
+    if (msg.type === "setZoneEnabled") {
+      setZoneEnabled(msg.zone, msg.enabled)
         .then(() => sendResponse({ state }))
         .catch(() => sendResponse({ state }));
       return true;
@@ -413,6 +453,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     applyProxyConfig,
     connectWatch,
     refreshNow,
+    setZoneEnabled,
     handleMessage,
     handleProxyError,
     start,

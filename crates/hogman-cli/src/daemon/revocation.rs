@@ -89,6 +89,14 @@ impl Layer0RevocationVerifier {
         self
     }
 
+    /// Expires the per-pen deny recheck cooldown deterministically for unit tests without
+    /// wall-clock sleeps.
+    #[cfg(test)]
+    pub fn reset_cooldown_for_test(&self) {
+        let expired = Instant::now().checked_sub(self.cooldown + Duration::from_secs(1));
+        *self.last_recheck.lock().expect("cooldown mutex poisoned") = expired;
+    }
+
     async fn check_layer0_revocation(&self) -> RevocationAction {
         // Enforce per-pen cooldown BEFORE acquiring store_lock or hitting hogman-registry (C5).
         if !self.cooldown.is_zero() {

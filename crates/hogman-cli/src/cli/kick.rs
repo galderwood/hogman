@@ -107,15 +107,23 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
 
     // S1 (`#4680` §4): Refuse `hogman kick <owner-handle> --all` (both interactive and `--yes`)
     // so secondary owner devices can only be revoked individually with `--device <name>`.
-    if all
-        && let ResolvedDeviceMatch::Handle { ref handle, .. } = resolved
-        && owner_handle.as_deref() == Some(handle.as_str())
-    {
-        bail!(
-            "refusing `hogman kick {} --all` against the owner's own handle; revoke individual secondary owner devices explicitly via `hogman kick {} --device <name>`",
-            sanitize_cli_display(handle),
-            sanitize_cli_display(handle),
-        );
+    // Fail closed if `all == true` and the owner's own handle cannot be resolved from the
+    // verified directory.
+    if all {
+        let Some(ref resolved_owner_handle) = owner_handle else {
+            bail!(
+                "refusing `hogman kick --all`: unable to verify the owner's own handle from the pen directory; revoke devices individually via `hogman kick <target> --device <name>`"
+            );
+        };
+        if let ResolvedDeviceMatch::Handle { ref handle, .. } = resolved
+            && resolved_owner_handle == handle
+        {
+            bail!(
+                "refusing `hogman kick {} --all` against the owner's own handle; revoke individual secondary owner devices explicitly via `hogman kick {} --device <name>`",
+                sanitize_cli_display(handle),
+                sanitize_cli_display(handle),
+            );
+        }
     }
 
     let mut candidates = match resolved {

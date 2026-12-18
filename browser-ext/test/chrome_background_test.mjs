@@ -609,3 +609,87 @@ test("Chrome auto-enable aborts and recomputes routes if popup untick persists {
     "PROXY 127.0.0.1:1",
   );
 });
+
+test("Chrome setZoneEnabled message fully serializes popup untick against in-flight sole-pen auto-enable", async (t) => {
+  const vm = await import("node:vm");
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+
+  const fake = makeFakeChrome({ emitStorageChanged: true });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+  ctrl.start();
+  await ctrl.applyProxyConfig();
+
+  function sendMsg(msg) {
+    return new Promise((resolve) => {
+      const keepOpen = ctrl.handleMessage(msg, {}, resolve);
+      assert.equal(keepOpen, true);
+    });
+  }
+
+  // Trigger a setZoneEnabled(alpha, false) message right while loadPrefs() observes
+  // undefined enabledZones during an in-flight sole-pen auto-enable pass.
+  const origGet = fake.chromeApi.storage.local.get.bind(fake.chromeApi.storage.local);
+  let untickPromise = null;
+  fake.chromeApi.storage.local.get = async (keys) => {
+    const out = await origGet(keys);
+    if (
+      !untickPromise &&
+      keys.includes(STORAGE_KEYS.paused) &&
+      keys.includes(STORAGE_KEYS.enabledZones) &&
+      out[STORAGE_KEYS.enabledZones] === undefined
+    ) {
+      untickPromise = sendMsg({
+        type: "setZoneEnabled",
+        zone: "alpha.p.hogpen.network",
+        enabled: false,
+      });
+    }
+    return out;
+  };
+
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54301, up: true }],
+  });
+  await ctrl.applyProxyConfig();
+  assert.ok(untickPromise, "expected concurrent setZoneEnabled message to be triggered");
+  const resp = await untickPromise;
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+    "serialized runner must persist only {} and never interleave an auto-enable write",
+  );
+  assert.equal(resp.state.entries[0].allowedByProfile, false);
+  assert.equal(resp.state.entries[0].routeStatus, "disabled");
+  assert.equal(
+    fake.pacCalls.some((c) => c.value.pacScript.data.includes("54301")),
+    false,
+    "alpha must never be transiently routed when unticked in flight",
+  );
+
+  // Re-enabling via setZoneEnabled routes alpha cleanly; invalid zones are ignored.
+  const enableResp = await sendMsg({
+    type: "setZoneEnabled",
+    zone: "alpha.p.hogpen.network",
+    enabled: true,
+  });
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+  assert.equal(enableResp.state.entries[0].allowedByProfile, true);
+  assert.equal(enableResp.state.entries[0].routeStatus, "active");
+
+  const ctx = {};
+  vm.runInNewContext(fake.pacCalls.at(-1).value.pacScript.data, ctx);
+  assert.equal(
+    ctx.FindProxyForURL("https://app--alpha.p.hogpen.network/", "app--alpha.p.hogpen.network"),
+    "PROXY 127.0.0.1:54301",
+  );
+
+  await sendMsg({ type: "setZoneEnabled", zone: "__proto__", enabled: true });
+  await sendMsg({ type: "setZoneEnabled", zone: "evil.example", enabled: true });
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+});

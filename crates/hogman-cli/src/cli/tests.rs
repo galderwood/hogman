@@ -1807,7 +1807,7 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
     .unwrap();
     let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
     reg_client
-        .create_pen(&owner1, &genesis, &[])
+        .create_pen(&owner1, &genesis, &[], None)
         .await
         .expect("register genesis");
 
@@ -1900,7 +1900,36 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
         .await
         .expect("append RotateOwner(2)");
 
-    // Publish an epoch-2 signed directory with empty allowed_relay_urls at dir_seq=1.
+    // 2a. Before owner2 publishes any epoch-2 SignedDirectorySnapshot (GET /directory = 404),
+    //     an existing member syncing across RotateOwner (1 -> 2) MUST preserve its pinned relays
+    //     so a rogue registry hiding GET /directory cannot clear owner_signed_relay_urls.
+    let member_dir_no_dir = work.join("existing-member-no-dir");
+    let mut member_store_no_dir = ClientStore::open(member_dir_no_dir.clone()).unwrap();
+    member_store_no_dir
+        .upsert_pen(member_store.get_pen(&gid).unwrap().clone())
+        .unwrap();
+    sync_pen_once(
+        &mut member_store_no_dir,
+        &member_kc,
+        "rotpen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("existing member syncs to epoch 2 without published epoch-2 directory");
+    assert_eq!(
+        member_store_no_dir
+            .get_pen(&gid)
+            .unwrap()
+            .owner_signed_relay_urls,
+        vec![Url::parse("https://member-pinned.hogman.example").unwrap()],
+        "missing epoch-2 directory (404) MUST NOT clear existing member's owner_signed_relay_urls"
+    );
+
+    // 2b. Publish an epoch-2 signed directory with empty allowed_relay_urls at dir_seq=1:
+    //     because it is cryptographically signed by the new epoch-2 pk_owner, an epoch-1 member
+    //     syncing across epoch 1 -> 2 treats it as authoritative and clears retired epoch-1 pins (#4487).
     let ep2_empty_dir = SignedDirectorySnapshot::sign(
         &owner2,
         gid,
@@ -1922,17 +1951,14 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
         .await
         .expect("put epoch-2 empty directory");
 
-    // 2. Existing member syncs across RotateOwner (owner_epoch 1 -> 2): an epoch change with an
-    //    empty directory MUST NOT clear existing owner_signed_relay_urls!
     sync_pen_once(&mut member_store, &member_kc, "rotpen", None, false, true)
         .await
-        .expect("existing member syncs to epoch 2");
+        .expect("existing member syncs to epoch 2 with authoritative epoch-2 empty directory");
     let member_after = member_store.get_pen(&gid).unwrap();
     assert_eq!(member_after.owner_epoch, 2);
-    assert_eq!(
-        member_after.owner_signed_relay_urls,
-        vec![Url::parse("https://member-pinned.hogman.example").unwrap()],
-        "epoch change (1 -> 2) MUST NOT clear existing member's owner_signed_relay_urls"
+    assert!(
+        member_after.owner_signed_relay_urls.is_empty(),
+        "verified epoch-2 SignedDirectorySnapshot with [] MUST clear retired epoch-1 owner_signed_relay_urls"
     );
 
     // 3. Retired epoch-1 genesis key (owner1) bundle is NOT accepted as owner-signed against
@@ -2172,4 +2198,349 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, LogOp, PROTOCOL_VERSION, SigAlg,
+        UnsignedLogEntry, WrapAlg, compute_key_commit, compute_submit_token_hash,
+        encrypt_directory, encrypt_invite_bundle, hash_fetch_token, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{load_device_hybrid_kem, sync_pen_once};
+    use crate::registry_client::RegistryClient;
+    use crate::state::LocalFileKeychain;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-4487-unsigned-inv-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work).unwrap();
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let now = crate::ops::unix_now_secs();
+    let owner_dev = Ed25519SecretKey::generate().unwrap();
+    let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+    let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: owner_dev.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: owner_dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&owner_dev, &gid, &owner_dev_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(
+                &gmk,
+                &owner_dev_ek,
+                &gid,
+                1,
+                1,
+                &owner_dev.public_key(),
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
+            key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &gid,
+                1,
+                1,
+                1,
+                &owner_sk.public_key(),
+                &DirectorySnapshot {
+                    pen_name: "Unsigned Invite Pen".to_owned(),
+                    pen_slug: "uinvpen".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                gid,
+                now - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    reg_client
+        .create_pen(&owner_sk, &genesis, &[], None)
+        .await
+        .expect("register epoch-1 pen");
+
+    // Craft an UNSIGNED InviteBundle with inflated untrusted owner_epoch = 999_999.
+    let inv_secret = InviteSecret::generate().unwrap();
+    let inv_id = inv_secret.invite_id();
+    let inflated_unsigned_bundle = InviteBundle {
+        group_id: gid,
+        genesis_hash: state.genesis_hash(),
+        pk_owner: owner_sk.public_key(),
+        pen_slug: "uinvpen".to_owned(),
+        pen_apex: "p.hogpen.network".to_owned(),
+        expires_at_unix: now + 3600,
+        registry_url: Some(reg_url.to_string()),
+        relay_urls: Vec::new(),
+        pinned_handle: None,
+        owner_sig: None,
+        owner_epoch: 999_999,
+        owner_dir_seq: 42,
+        active_pk_owner: Some(Ed25519SecretKey::generate().unwrap().public_key()),
+    };
+    assert!(!inflated_unsigned_bundle.has_verified_owner_signature(&inv_id));
+
+    let enc =
+        encrypt_invite_bundle(&inv_secret, &inv_id, &inflated_unsigned_bundle, now).unwrap();
+    reg_client
+        .register_invite(
+            &owner_sk,
+            &gid,
+            &inv_id,
+            &compute_submit_token_hash(&inv_secret.submit_token()),
+            3600,
+            Some((&hash_fetch_token(&inv_secret.fetch_token()), &enc)),
+        )
+        .await
+        .unwrap();
+
+    let joiner_dir = work.join("joiner");
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            joiner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &inv_secret.to_token_string(),
+            "--handle",
+            "bob",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("join with unsigned inflated bundle succeeds without self-bricking");
+
+    let mut joiner_store = ClientStore::open(joiner_dir.clone()).unwrap();
+    let joiner_rec = joiner_store.get_pen(&gid).unwrap().clone();
+    assert_eq!(
+        joiner_rec.min_owner_epoch, 1,
+        "unsigned InviteBundle MUST cap min_owner_epoch to 1"
+    );
+    assert_eq!(
+        joiner_rec.owner_epoch, 1,
+        "unsigned InviteBundle MUST cap owner_epoch to 1"
+    );
+    assert_eq!(
+        joiner_rec.max_attestation_owner_epoch, 1,
+        "unsigned InviteBundle MUST cap max_attestation_owner_epoch to 1"
+    );
+    assert_eq!(
+        joiner_rec.pk_owner,
+        owner_sk.public_key(),
+        "unsigned InviteBundle MUST ignore unauthenticated active_pk_owner"
+    );
+    assert!(joiner_rec.pending_invite_owner_pin.is_none());
+
+    // Approve joiner in epoch 1 and verify sync succeeds cleanly (not self-bricked!).
+    let joiner_kc = LocalFileKeychain::open(joiner_dir.join("keys")).unwrap();
+    let joiner_seed = super::load_or_init_master_seed(&joiner_kc).unwrap();
+    let joiner_sk = hogman_dag::derive_pen_transport_key(&joiner_seed, &gid);
+    let joiner_ek = load_device_hybrid_kem(&joiner_kc, gid)
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let add_bob = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: joiner_rec.device_pubkey,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: joiner_ek.clone(),
+            device_pop: sign_device_pop(&joiner_sk, &gid, &joiner_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(&gmk, &joiner_ek, &gid, 1, 1, &joiner_rec.device_pubkey)
+                .unwrap(),
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(add_bob.clone(), None).unwrap();
+    reg_client
+        .append_entry(&owner_sk, &gid, &add_bob, None, &[])
+        .await
+        .expect("append AddDevice(bob) in epoch 1");
+
+    let synced = sync_pen_once(&mut joiner_store, &joiner_kc, "uinvpen", None, false, true)
+        .await
+        .expect("joiner MUST sync cleanly at epoch 1 instead of self-bricking at 999999");
+    assert_eq!(synced.owner_epoch, 1);
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn admission_cli_forbids_argv_secrets_and_enforces_mutual_exclusion() {
+    // Raw argv secret flags (--claim-code, --admission-voucher) MUST NOT exist (#4501).
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--claim-code",
+            "PIG-AAAA-BBBB",
+        ])
+        .is_err(),
+        "--claim-code argv flag MUST NOT exist"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--admission-voucher",
+            "{}",
+        ])
+        .is_err(),
+        "--admission-voucher argv flag MUST NOT exist"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "pen",
+            "register",
+            "myfarm",
+            "--claim-code",
+            "PIG-AAAA-BBBB",
+        ])
+        .is_err(),
+        "pen register --claim-code argv flag MUST NOT exist"
+    );
+
+    // Mutual exclusion between --admission-voucher-file and --claim-code-file / --claim-code-stdin.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--admission-voucher-file",
+            "voucher.json",
+            "--claim-code-file",
+            "code.txt",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "pen",
+            "register",
+            "myfarm",
+            "--admission-voucher-file",
+            "-",
+            "--claim-code-stdin",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--claim-code-file",
+            "code.txt",
+            "--claim-code-stdin",
+        ])
+        .is_err()
+    );
+
+    // Valid safe invocations parse cleanly.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "pen",
+            "register",
+            "myfarm",
+            "--registry",
+            "https://registry.hogman.example",
+            "--admission-voucher-file",
+            "-",
+            "--json",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--claim-code-file",
+            "code.txt",
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            "https://get.hogman.example",
+        ])
+        .is_ok()
+    );
 }

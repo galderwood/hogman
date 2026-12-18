@@ -494,6 +494,7 @@ impl HostdServer {
                     cert_status_file: self.config.effective_cert_status_file(),
                     acme_config: acme_cfg.clone(),
                     pen_slug_binding: Arc::clone(&self.pen_slug_binding),
+                    admission_voucher: self.config.admission_voucher.clone(),
                     shares: initial_shares.clone(),
                     shares_watch: Some(self.shares_tx.subscribe()),
                     host_secret_key_bytes,

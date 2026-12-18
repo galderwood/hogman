@@ -943,7 +943,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     assert_eq!(proof.subpen_id, Some(sub1));
     assert_eq!(proof.key_rotations.len(), 2);
     proof
-        .verify(
+        .verify_unpinned_no_rollback_protection(
             &fx.group_id,
             &g2,
             &host.pk,

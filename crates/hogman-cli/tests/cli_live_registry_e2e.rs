@@ -30,7 +30,7 @@ use hogman_cli::state::{
 use hogman_dag::{
     AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
     GrantId, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, ScopeSalt,
-    SigAlg,
+    SigAlg, SignupAdmissionVoucher,
 };
 use http::{StatusCode, header};
 use serde_json::Value;
@@ -2364,6 +2364,635 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
 
     rogue_cancel.cancel();
     let _ = rogue_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_offline_init_pen_register_with_admission_voucher_file_and_hostd_config() {
+    let tmp = make_temp_dir("voucher-pen-register");
+    let owner_dir = tmp.join("owner");
+    let owner_stdin_dir = tmp.join("owner-stdin");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // 1. Offline init prints both `group_id` and `pen` (and `pen_slug`) cleanly for staging scripts!
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "stagepen-k7m2",
+            "--handle",
+            "alice",
+            "--server",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    assert_eq!(init_json["pen"], "stagepen-k7m2");
+    assert_eq!(init_json["pen_slug"], "stagepen-k7m2");
+    assert_eq!(init_json["registry_synced"], false);
+    let gid = GroupId::from_hex(&gid_hex).unwrap();
+
+    // Registering WITHOUT a voucher against a voucher-enforcing registry MUST fail closed (403).
+    let (no_voucher_ok, _, no_voucher_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "stagepen-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!no_voucher_ok, "pen register without voucher must fail closed");
+    assert!(no_voucher_err.contains("403"), "stderr: {no_voucher_err}");
+
+    // 2. Mint signed voucher for (group_id, stagepen-k7m2, free) into a regular file.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid_hex.clone(),
+        pen_slug: "stagepen-k7m2".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "de".repeat(64),
+    };
+    let voucher_path = tmp.join("voucher.json");
+    std::fs::write(&voucher_path, serde_json::to_vec_pretty(&voucher).unwrap()).unwrap();
+
+    // 3. `hogman pen register <slug> --registry <url> --admission-voucher-file <path> --json`
+    let reg_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "stagepen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            voucher_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reg_json["group_id"], gid_hex);
+    assert_eq!(reg_json["pen"], "stagepen-k7m2");
+    assert_eq!(reg_json["pen_slug"], "stagepen-k7m2");
+    assert_eq!(reg_json["registry_synced"], true);
+    assert_eq!(reg_json["has_admission_voucher"], true);
+    assert_eq!(reg_json["dir_seq"], 1);
+
+    // Verify POST /v2/pens captured exact admission_voucher and initial directory was published!
+    assert_eq!(registry.pen_admission_voucher(gid), Some(voucher.clone()));
+    assert!(
+        registry.get_directory_snapshot(&gid).is_some(),
+        "pen register must publish initial SignedDirectorySnapshot"
+    );
+
+    // Verify PenClientRecord persisted admission_voucher and registry_url!
+    let store = ClientStore::open(owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&gid).unwrap();
+    assert_eq!(rec.admission_voucher, Some(voucher.clone()));
+    assert_eq!(
+        rec.registry_url.as_str().trim_end_matches('/'),
+        reg_url.trim_end_matches('/')
+    );
+
+    // 4. Verify `hogman hostd init-config` writes the exact admission_voucher into hostd.json!
+    let hostd_cfg_path = tmp.join("hostd.json");
+    let hostd_key_path = tmp.join("hostd.key");
+    let _hostd_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "init-config",
+            "--pen",
+            "stagepen-k7m2",
+            "--out",
+            hostd_cfg_path.to_str().unwrap(),
+            "--key-out",
+            hostd_key_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    let hostd_doc: Value =
+        serde_json::from_slice(&std::fs::read(&hostd_cfg_path).unwrap()).unwrap();
+    let cfg_voucher: SignupAdmissionVoucher =
+        serde_json::from_value(hostd_doc["admission_voucher"].clone()).unwrap();
+    assert_eq!(cfg_voucher, voucher);
+
+    // 5. Verify `--admission-voucher-file -` (stdin) works identically!
+    let init_stdin = run_hogman_json(
+        &owner_stdin_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "paidfarm",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid2_hex = init_stdin["group_id"].as_str().unwrap().to_owned();
+    let gid2 = GroupId::from_hex(&gid2_hex).unwrap();
+    let voucher2 = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid2_hex.clone(),
+        pen_slug: "paidfarm".to_owned(),
+        tier: "paid".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "fedcba9876543210fedcba9876543210".to_owned(),
+        signature_hex: "ef".repeat(64),
+    };
+    let voucher2_json = serde_json::to_string(&voucher2).unwrap();
+    let reg2_json = run_hogman_json(
+        &owner_stdin_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "paidfarm",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            "-",
+        ],
+        Some(&voucher2_json),
+    )
+    .await;
+    assert_eq!(reg2_json["plan_tier"], "paid");
+    assert_eq!(registry.pen_admission_voucher(gid2), Some(voucher2));
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_init_and_pen_register_with_claim_code_signup_adopts_free_slug_and_voucher() {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::Mutex;
+
+    let tmp = make_temp_dir("claim-code-signup");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // Start loopback mock signup server implementing `POST /api/v2/admit-pen` byte-for-byte
+    // with `deploy/signup/v2_admission.go`.
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(req): Json<Value>| {
+            let captured = Arc::clone(&captured_srv);
+            async move {
+                captured.lock().unwrap().push(req.clone());
+                let code = req["code"].as_str().unwrap_or("");
+                let gid = req["group_id"].as_str().unwrap_or("");
+                let base_pen = req["pen"].as_str().unwrap_or("");
+                let _email = req["email"].as_str().unwrap_or("");
+                if code != "PIG-AAAA-BBBB" && code != "PIG-CCCC-DDDD" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "invalid sign-up code" })),
+                    );
+                }
+                let assigned_pen = format!("{base_pen}-k7m2");
+                let voucher = SignupAdmissionVoucher {
+                    version: "v1".to_owned(),
+                    group_id: gid.to_owned(),
+                    pen_slug: assigned_pen.clone(),
+                    tier: "free".to_owned(),
+                    issued_at: now - 5,
+                    expires_at: now + 900,
+                    nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                    signature_hex: "aa".repeat(64),
+                };
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "group_id": gid,
+                        "pen": assigned_pen,
+                        "tier": "free",
+                        "vanity": false,
+                        "voucher": voucher,
+                    })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 1. `hogman init` with `--claim-code-file` + `--email` + `--signup-url`
+    let init_dir = tmp.join("init-claim");
+    let code_file = tmp.join("claim-code.txt");
+    std::fs::write(&code_file, "PIG-AAAA-BBBB\n").unwrap();
+
+    let init_out = run_hogman_json(
+        &init_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "myhouse",
+            "--handle",
+            "alice",
+            "--server",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "Alice@Example.COM",
+            "--signup-url",
+            &signup_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid1_hex = init_out["group_id"].as_str().unwrap().to_owned();
+    let gid1 = GroupId::from_hex(&gid1_hex).unwrap();
+    assert_eq!(init_out["pen"], "myhouse-k7m2");
+    assert_eq!(init_out["pen_slug"], "myhouse-k7m2");
+    assert_eq!(init_out["registry_synced"], true);
+    assert_eq!(init_out["has_admission_voucher"], true);
+
+    // Verify exact signup request JSON fields and lowercase email normalization!
+    {
+        let reqs = captured_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["code"], "PIG-AAAA-BBBB");
+        assert_eq!(reqs[0]["group_id"], gid1_hex);
+        assert_eq!(reqs[0]["pen"], "myhouse");
+        assert_eq!(reqs[0]["email"], "alice@example.com");
+    }
+
+    // Verify PenSlugBinding was signed for the server-assigned `myhouse-k7m2` and
+    // POST /v2/pens received the exact signed voucher!
+    let store1 = ClientStore::open(init_dir.clone()).unwrap();
+    let rec1 = store1.get_pen(&gid1).unwrap();
+    assert_eq!(rec1.pen_slug, "myhouse-k7m2");
+    let binding1 = rec1.pen_slug_binding.as_ref().expect("pen_slug_binding signed");
+    assert_eq!(binding1.pen_slug, "myhouse-k7m2");
+    let reg_state1 = registry.authority_state(gid1).unwrap();
+    reg_state1
+        .verify_pen_slug_binding(binding1)
+        .expect("PenSlugBinding must verify against Layer-0 AuthorityState");
+    let reg_voucher1 = registry
+        .pen_admission_voucher(gid1)
+        .expect("registry captured admission_voucher");
+    assert_eq!(reg_voucher1.pen_slug, "myhouse-k7m2");
+    assert_eq!(reg_voucher1.group_id, gid1_hex);
+    assert_eq!(rec1.admission_voucher, Some(reg_voucher1));
+
+    // 2. `hogman init --offline` -> `hogman pen register --claim-code-stdin` adopts server-assigned
+    //    `<base>-<4char>` slug, re-signs `PenSlugBinding`, and publishes updated `DirectorySnapshot`!
+    let reg_dir = tmp.join("offline-then-claim");
+    let off_out = run_hogman_json(
+        &reg_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "cabin",
+            "--handle",
+            "bob",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid2_hex = off_out["group_id"].as_str().unwrap().to_owned();
+    let gid2 = GroupId::from_hex(&gid2_hex).unwrap();
+
+    let reg_out = run_hogman_json(
+        &reg_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "cabin",
+            "--registry",
+            reg_url,
+            "--claim-code-stdin",
+            "--email",
+            "bob@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        Some("PIG-CCCC-DDDD\n"),
+    )
+    .await;
+    assert_eq!(reg_out["pen"], "cabin-k7m2");
+    assert_eq!(reg_out["pen_slug"], "cabin-k7m2");
+    assert_eq!(reg_out["has_admission_voucher"], true);
+
+    let store2 = ClientStore::open(reg_dir.clone()).unwrap();
+    let rec2 = store2.get_pen(&gid2).unwrap();
+    assert_eq!(rec2.pen_slug, "cabin-k7m2");
+    let binding2 = rec2.pen_slug_binding.as_ref().expect("re-signed binding");
+    assert_eq!(binding2.pen_slug, "cabin-k7m2");
+    registry
+        .authority_state(gid2)
+        .unwrap()
+        .verify_pen_slug_binding(binding2)
+        .expect("re-signed PenSlugBinding verifies");
+    assert_eq!(
+        registry.pen_admission_voucher(gid2).unwrap().pen_slug,
+        "cabin-k7m2"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_admission_voucher_and_claim_code_fail_closed_on_mismatch_symlink_and_oversized() {
+    let tmp = make_temp_dir("voucher-fail-closed");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "guardpen-k7m2",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let valid_voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid_hex,
+        pen_slug: "guardpen-k7m2".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "bb".repeat(64),
+    };
+
+    // 1. Mismatched group_id fails closed BEFORE touching registry.
+    let mut wrong_gid = valid_voucher.clone();
+    wrong_gid.group_id = "99".repeat(32);
+    let wrong_gid_path = tmp.join("wrong-gid.json");
+    std::fs::write(&wrong_gid_path, serde_json::to_vec(&wrong_gid).unwrap()).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            wrong_gid_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "mismatched voucher group_id MUST fail closed");
+    assert!(err.contains("group_id"), "stderr: {err}");
+
+    // 2. Mismatched pen_slug fails closed.
+    let mut wrong_slug = valid_voucher.clone();
+    wrong_slug.pen_slug = "otherpen-k7m2".to_owned();
+    let wrong_slug_path = tmp.join("wrong-slug.json");
+    std::fs::write(&wrong_slug_path, serde_json::to_vec(&wrong_slug).unwrap()).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            wrong_slug_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "mismatched voucher pen_slug MUST fail closed");
+    assert!(err.contains("pen_slug"), "stderr: {err}");
+
+    // 3. Symlinked voucher file fails closed (O_NOFOLLOW).
+    let real_voucher_path = tmp.join("real-voucher.json");
+    std::fs::write(&real_voucher_path, serde_json::to_vec(&valid_voucher).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        let sym_voucher_path = tmp.join("sym-voucher.json");
+        std::os::unix::fs::symlink(&real_voucher_path, &sym_voucher_path).unwrap();
+        let (ok, _, err) = run_hogman(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "pen",
+                "register",
+                "guardpen-k7m2",
+                "--registry",
+                reg_url,
+                "--admission-voucher-file",
+                sym_voucher_path.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+        assert!(!ok, "symlinked voucher file MUST fail closed via O_NOFOLLOW");
+        assert!(err.contains("O_NOFOLLOW") || err.contains("symlink"), "stderr: {err}");
+    }
+
+    // 4. Oversized (> 16 KiB) voucher file fails closed.
+    let big_voucher_path = tmp.join("big-voucher.json");
+    std::fs::write(&big_voucher_path, vec![b' '; 16 * 1024 + 1]).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            big_voucher_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "oversized (>16 KiB) voucher file MUST fail closed");
+    assert!(err.contains("size") || err.contains("limit"), "stderr: {err}");
+
+    // 5. Symlinked & oversized (> 256 B) claim-code files fail closed.
+    let big_code_path = tmp.join("big-code.txt");
+    std::fs::write(&big_code_path, "A".repeat(257)).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            big_code_path.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            "http://127.0.0.1:9",
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "oversized (>256 B) claim-code file MUST fail closed");
+    assert!(err.contains("size") || err.contains("limit"), "stderr: {err}");
+
+    #[cfg(unix)]
+    {
+        let real_code = tmp.join("real-code.txt");
+        std::fs::write(&real_code, "PIG-AAAA-BBBB\n").unwrap();
+        let sym_code = tmp.join("sym-code.txt");
+        std::os::unix::fs::symlink(&real_code, &sym_code).unwrap();
+        let (ok, _, err) = run_hogman(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "pen",
+                "register",
+                "guardpen-k7m2",
+                "--registry",
+                reg_url,
+                "--claim-code-file",
+                sym_code.to_str().unwrap(),
+                "--email",
+                "alice@example.com",
+                "--signup-url",
+                "http://127.0.0.1:9",
+            ],
+            None,
+        )
+        .await;
+        assert!(!ok, "symlinked claim-code file MUST fail closed via O_NOFOLLOW");
+        assert!(err.contains("O_NOFOLLOW") || err.contains("symlink"), "stderr: {err}");
+    }
+
+    // 6. Redirect (302) from signup server fails closed without following redirects!
+    let redir_app = axum::Router::new().route(
+        "/api/v2/admit-pen",
+        axum::routing::post(|| async {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, "http://127.0.0.1:9/evil")],
+            )
+        }),
+    );
+    let redir_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_url = format!("http://{redir_addr}");
+    let redir_cancel = CancellationToken::new();
+    let redir_cancel_srv = redir_cancel.clone();
+    let redir_task = tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redir_app)
+            .with_graceful_shutdown(async move { redir_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-stdin",
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &redir_url,
+        ],
+        Some("PIG-AAAA-BBBB\n"),
+    )
+    .await;
+    assert!(!ok, "redirect from /api/v2/admit-pen MUST fail closed");
+    assert!(err.contains("redirect"), "stderr: {err}");
+
+    redir_cancel.cancel();
+    let _ = redir_task.await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

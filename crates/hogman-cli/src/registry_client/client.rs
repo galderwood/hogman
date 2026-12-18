@@ -3,7 +3,7 @@
 
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId,
-    HOST_SHARES_MAX_BYTES, SignedHostShares, SignedLogEntry, WrappedGmk,
+    HOST_SHARES_MAX_BYTES, SignedHostShares, SignedLogEntry, SignupAdmissionVoucher, WrappedGmk,
 };
 use http::{Method, StatusCode, header};
 use url::Url;
@@ -167,11 +167,13 @@ impl RegistryClient {
         sk_owner: &Ed25519SecretKey,
         genesis_entry: &SignedLogEntry,
         genesis_wraps: &[WrapUpload],
+        admission_voucher: Option<&SignupAdmissionVoucher>,
     ) -> Result<CreatePenResponse> {
         let entry_cbor = genesis_entry.to_canonical_cbor()?;
         let payload = CreatePenRequest {
             entry_cbor_hex: hex::encode(&entry_cbor),
             wraps: genesis_wraps,
+            admission_voucher,
         };
         let body = serde_json::to_vec(&payload).map_err(|err| {
             RegistryClientError::Protocol(format!("failed serializing CreatePenRequest: {err}"))

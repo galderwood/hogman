@@ -114,6 +114,7 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
         fqdn: fqdn.to_owned(),
         value: value.to_owned(),
         auth: pop,
+        admission_voucher: None,
         pen_slug_binding: None,
     })
     .unwrap();
@@ -272,6 +273,7 @@ fn ns1_client_rejects_plaintext_http_by_default_and_allows_explicit_opt_in() {
         grant_id: "33".repeat(16),
         scope_salt: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
         custom_root_pem: None,
         request_timeout: Duration::from_secs(5),
@@ -339,6 +341,7 @@ async fn ns1_429_json_retry_after_unix_is_clamped_to_30_days() {
                 grant_id: "33".repeat(16),
                 scope_salt: None,
                 pen_slug_binding: None,
+                admission_voucher: None,
                 host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
                 custom_root_pem: None,
                 request_timeout: Duration::from_secs(5),
@@ -480,15 +483,18 @@ async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
         fqdn: "_acme-challenge.app--myfarm.hogmanpens.example".to_owned(),
         value: "0123456789abcdef0123456789abcdef".to_owned(),
         auth: pop.clone(),
+        admission_voucher: None,
         pen_slug_binding: None,
     })
     .unwrap();
     assert!(req_without.get("pen_slug_binding").is_none());
+    assert!(req_without.get("voucher").is_none());
 
     let req_with = serde_json::to_value(TxtRecordRequest {
         fqdn: "_acme-challenge.app--myfarm.hogmanpens.example".to_owned(),
         value: "0123456789abcdef0123456789abcdef".to_owned(),
         auth: pop,
+        admission_voucher: None,
         pen_slug_binding: Some(binding.clone()),
     })
     .unwrap();
@@ -503,6 +509,7 @@ async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
         grant_id: "33".repeat(16),
         scope_salt: None,
         pen_slug_binding: b,
+        admission_voucher: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
         custom_root_pem: None,
         request_timeout: Duration::from_secs(5),
@@ -736,6 +743,7 @@ async fn eab_request_forwards_pen_slug_binding_only_when_fqdn_is_present() {
             grant_id: "33".repeat(16),
             scope_salt: None,
             pen_slug_binding: Some(binding.clone()),
+            admission_voucher: None,
             host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
             custom_root_pem: None,
             request_timeout: Duration::from_secs(5),
@@ -790,4 +798,215 @@ async fn eab_request_forwards_pen_slug_binding_only_when_fqdn_is_present() {
         recorded[1].2.get("pen_slug_binding").is_none(),
         "pen_slug_binding must be omitted when fqdn is absent"
     );
+}
+
+#[tokio::test]
+async fn admission_voucher_wire_json_parity_and_ns1_forwarding() {
+    use std::sync::Mutex;
+
+    use hogman_dag::{Ed25519SecretKey, GroupId, SignupAdmissionVoucher, sign_pen_slug_binding};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let group_id = GroupId([0x77; 32]);
+    let pen_slug = "myfarm-k7m2";
+    let binding = sign_pen_slug_binding(&owner_sk, group_id, 1, pen_slug).unwrap();
+    let voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: group_id.to_hex(),
+        pen_slug: pen_slug.to_owned(),
+        tier: "free".to_owned(),
+        issued_at: 1_750_000_000,
+        expires_at: 1_750_000_900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "ab".repeat(64),
+    };
+    let signer = Arc::new(Ed25519HostSigner::from_seed(&[0x66; 32]).unwrap());
+
+    // 1. Verify exact Go challenge-dns/api.go wire JSON key `"voucher"` (NOT `"admission_voucher"`).
+    let pop = sign_host_pop(
+        signer.as_ref(),
+        Ns1Action::PutTxt,
+        "_acme-challenge.app--myfarm-k7m2.hogmanpens.example",
+        "0123456789abcdef0123456789abcdef",
+        &group_id.to_hex(),
+        &hex::encode(owner_sk.public_key().as_bytes()),
+        &"33".repeat(16),
+        None,
+        1_750_000_000,
+    )
+    .unwrap();
+    let txt_json = serde_json::to_value(TxtRecordRequest {
+        fqdn: "_acme-challenge.app--myfarm-k7m2.hogmanpens.example".to_owned(),
+        value: "0123456789abcdef0123456789abcdef".to_owned(),
+        auth: pop.clone(),
+        admission_voucher: Some(voucher.clone()),
+        pen_slug_binding: Some(binding.clone()),
+    })
+    .unwrap();
+    assert!(txt_json.get("admission_voucher").is_none());
+    assert_eq!(txt_json["voucher"]["version"], "v1");
+    assert_eq!(txt_json["voucher"]["group_id"], group_id.to_hex());
+    assert_eq!(txt_json["voucher"]["pen_slug"], pen_slug);
+    assert_eq!(txt_json["voucher"]["tier"], "free");
+    assert_eq!(txt_json["voucher"]["issued_at"], 1_750_000_000);
+    assert_eq!(txt_json["voucher"]["expires_at"], 1_750_000_900);
+    assert_eq!(txt_json["voucher"]["nonce"], voucher.nonce);
+    assert_eq!(txt_json["voucher"]["signature_hex"], voucher.signature_hex);
+
+    // 2. Constructor rejects invalid voucher, wrong group_id, and pen_slug mismatch vs binding.
+    let mk_cfg = |base_url: String, v: Option<SignupAdmissionVoucher>| Ns1ClientConfig {
+        base_url,
+        pen_apex: "hogmanpens.example".to_owned(),
+        group_id: group_id.to_hex(),
+        signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
+        grant_id: "33".repeat(16),
+        scope_salt: None,
+        pen_slug_binding: Some(binding.clone()),
+        admission_voucher: v,
+        host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+        custom_root_pem: None,
+        request_timeout: Duration::from_secs(5),
+        clock: Some(Arc::new(|| 1_750_000_000)),
+    };
+    let mut bad_gid = voucher.clone();
+    bad_gid.group_id = "99".repeat(32);
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(bad_gid))).is_err());
+    let mut bad_slug = voucher.clone();
+    bad_slug.pen_slug = "other-k7m2".to_owned();
+    assert!(Ns1HttpClient::new(mk_cfg("https://ns1.example".into(), Some(bad_slug))).is_err());
+
+    // 3. Live mock ns1 capturing POST /v1/txt, POST /v1/check, DELETE /v1/txt,
+    //    POST /v1/eab (with fqdn), and POST /v1/eab (without fqdn).
+    let captured: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let first_line = header_str.lines().next().unwrap();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap().to_owned();
+            let path = parts.next().unwrap().to_owned();
+            let content_len = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_len);
+            let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            captured_srv
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone(), json_body));
+
+            let (status, resp_body) = if path == "/v1/eab" {
+                (
+                    "201 Created",
+                    r#"{"kid":"gts-kid-1","hmac_b64url":"AQIDBAUGBwg","contact":"mailto:ops@hogman.example"}"#,
+                )
+            } else if path == "/v1/check" {
+                ("200 OK", r#"{"ok":true}"#)
+            } else if method == "DELETE" {
+                ("204 No Content", "")
+            } else {
+                ("201 Created", r#"{"ok":true}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = Ns1HttpClient::new_with_insecure_http(
+        mk_cfg(format!("http://{addr}"), Some(voucher.clone())),
+        true,
+    )
+    .unwrap();
+
+    client
+        .present_txt(
+            "_acme-challenge.app--myfarm-k7m2.hogmanpens.example",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .await
+        .unwrap();
+    client
+        .check_txt("_acme-challenge.app--myfarm-k7m2.hogmanpens.example")
+        .await
+        .unwrap();
+    client
+        .delete_txt(
+            "_acme-challenge.app--myfarm-k7m2.hogmanpens.example",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .request_gts_eab_for(Some("_acme-challenge.app--myfarm-k7m2.hogmanpens.example"))
+        .await
+        .unwrap();
+    let _ = client.request_gts_eab_for(None).await.unwrap();
+    server.await.unwrap();
+
+    let recorded = captured.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    // POST /v1/txt -> carries "voucher"
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[0].1, "/v1/txt");
+    assert_eq!(
+        serde_json::from_value::<SignupAdmissionVoucher>(recorded[0].2["voucher"].clone()).unwrap(),
+        voucher
+    );
+    // POST /v1/check -> carries "voucher"
+    assert_eq!(recorded[1].0, "POST");
+    assert_eq!(recorded[1].1, "/v1/check");
+    assert_eq!(
+        serde_json::from_value::<SignupAdmissionVoucher>(recorded[1].2["voucher"].clone()).unwrap(),
+        voucher
+    );
+    // DELETE /v1/txt -> omits "voucher"
+    assert_eq!(recorded[2].0, "DELETE");
+    assert_eq!(recorded[2].1, "/v1/txt");
+    assert!(recorded[2].2.get("voucher").is_none());
+    // POST /v1/eab (with fqdn) -> carries "voucher"
+    assert_eq!(recorded[3].0, "POST");
+    assert_eq!(recorded[3].1, "/v1/eab");
+    assert_eq!(
+        serde_json::from_value::<SignupAdmissionVoucher>(recorded[3].2["voucher"].clone()).unwrap(),
+        voucher
+    );
+    // POST /v1/eab (without fqdn) -> omits "voucher"
+    assert_eq!(recorded[4].0, "POST");
+    assert_eq!(recorded[4].1, "/v1/eab");
+    assert!(recorded[4].2.get("voucher").is_none());
 }

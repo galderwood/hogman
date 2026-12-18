@@ -58,6 +58,89 @@ pub const FRESHNESS_MAX_TTL_SECS: i64 = 90 * 86_400;
 /// Domain line (line 1) for owner-signed `pen_slug` ACME bindings (`R3-ops-2`).
 pub const ACME_PEN_SLUG_BINDING_DOMAIN: &str = "hogman-v2-acme-pen-slug/v1";
 
+/// Current wire version of [`SignupAdmissionVoucher`].
+pub const ADMISSION_VOUCHER_VERSION: &str = "v1";
+
+/// Ed25519-signed V2 signup admission voucher minted by `deploy/signup` and verified
+/// identically by `hogman-registry` (`POST /v2/pens`) and `ns1` (`challenge-dns`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignupAdmissionVoucher {
+    pub version: String,
+    pub group_id: String,
+    pub pen_slug: String,
+    pub tier: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub nonce: String,
+    pub signature_hex: String,
+}
+
+impl SignupAdmissionVoucher {
+    /// Performs strict fail-closed structural validation matching `hogman-registry` and
+    /// `challenge-dns` wire rules (without checking wall-clock expiry, so already-bound
+    /// pens continue restarting and renewing after the initial voucher TTL lapses).
+    pub fn validate(&self) -> Result<()> {
+        fn has_crlf(s: &str) -> bool {
+            s.bytes().any(|b| b == b'\r' || b == b'\n')
+        }
+        fn is_lower_hex(s: &str) -> bool {
+            s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+
+        if has_crlf(&self.version)
+            || has_crlf(&self.group_id)
+            || has_crlf(&self.pen_slug)
+            || has_crlf(&self.tier)
+            || has_crlf(&self.nonce)
+            || has_crlf(&self.signature_hex)
+        {
+            return Err(DagError::Unauthorized(
+                "invalid admission voucher: CR/LF control characters are not allowed".to_owned(),
+            ));
+        }
+        if self.version != ADMISSION_VOUCHER_VERSION {
+            return Err(DagError::Unauthorized(format!(
+                "invalid admission voucher: unsupported version {:?} (expected {:?})",
+                self.version, ADMISSION_VOUCHER_VERSION
+            )));
+        }
+        if self.group_id.len() != GROUP_ID_LEN * 2 || !is_lower_hex(&self.group_id) {
+            return Err(DagError::Unauthorized(
+                "invalid admission voucher: group_id must be 64 lowercase hex characters"
+                    .to_owned(),
+            ));
+        }
+        let _ = GroupId::from_hex(&self.group_id)?;
+        validate_pen_slug(&self.pen_slug)?;
+        if !matches!(self.tier.as_str(), "free" | "paid" | "work") {
+            return Err(DagError::Unauthorized(format!(
+                "invalid admission voucher: unsupported tier {:?} (expected free, paid, or work)",
+                self.tier
+            )));
+        }
+        if !(32..=64).contains(&self.nonce.len()) || !is_lower_hex(&self.nonce) {
+            return Err(DagError::Unauthorized(
+                "invalid admission voucher: nonce must be 32..=64 lowercase hex characters"
+                    .to_owned(),
+            ));
+        }
+        if self.signature_hex.len() != ED25519_SIG_LEN * 2 || !is_lower_hex(&self.signature_hex) {
+            return Err(DagError::Unauthorized(
+                "invalid admission voucher: signature_hex must be 128 lowercase hex characters"
+                    .to_owned(),
+            ));
+        }
+        if self.issued_at <= 0 || self.expires_at <= self.issued_at {
+            return Err(DagError::Unauthorized(
+                "invalid admission voucher: timestamps must satisfy issued_at > 0 and expires_at > issued_at"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Recovery-signed zero-CBOR freshness attestation proving the minimum `owner_epoch`
 /// and canonical head `(head_seq, head_hash)` at `issued_at_unix` until `expires_at_unix` (`M1`).
 ///
@@ -459,9 +542,10 @@ pub struct AcmeGrantProofBundle {
 }
 
 impl AcmeGrantProofBundle {
-    /// End-to-end zero-CBOR verification of this proof bundle anchored to `group_id`
+    /// Unpinned end-to-end zero-CBOR verification of this proof bundle anchored to `group_id`
     /// (`BLAKE3("hogman-v2-group-id" || genesis_pk_owner || genesis_pk_recovery) == group_id`),
-    /// matching Go `challenge-dns` verification rules byte-for-byte.
+    /// with **NO cross-call rollback protection** (`min_att_owner_epoch = 1`,
+    /// `min_att_recovery_epoch = 1`).
     ///
     /// Pass `dns_scope_commit = None` for RootPen grants and `Some(&commit)` for Sub-Pen grants.
     /// Requires `now_unix = Some(now)` and enforces:
@@ -473,10 +557,11 @@ impl AcmeGrantProofBundle {
     ///   `now >= attestation.expires_at_unix` so Day-91+ steady-state ACME renewals keep working
     ///   without rotating or bringing the offline 24-word recovery phrase online (`R2-C2`).
     ///
-    /// Verifiers persisting monotonic `(max_attestation_owner_epoch, max_attestation_recovery_epoch)`
-    /// high-water marks should use [`Self::verify_pinned`]; callers explicitly requiring a
-    /// short-lived unexpired freshness attestation should use [`Self::verify_with_freshness`].
-    pub fn verify(
+    /// **WARNING:** Because this method does not enforce persisted high-water marks, production
+    /// verifiers (`ns1`, `hostd`, `hogman-cli`, `hogman-mobile`) MUST use [`Self::verify_pinned`]
+    /// (with persisted `(max_attestation_owner_epoch, max_attestation_recovery_epoch)`) or
+    /// [`Self::verify_with_freshness`] when requiring an unexpired short-lived attestation.
+    pub fn verify_unpinned_no_rollback_protection(
         &self,
         group_id: &GroupId,
         grant_id: &GrantId,
@@ -1593,4 +1678,105 @@ pub fn verify_acme_recovery_rotate(
             )
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod voucher_tests {
+    use super::*;
+
+    fn valid_voucher() -> SignupAdmissionVoucher {
+        SignupAdmissionVoucher {
+            version: "v1".to_owned(),
+            group_id: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_owned(),
+            pen_slug: "myhouse-k7m2".to_owned(),
+            tier: "free".to_owned(),
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_900,
+            nonce: "abcdef0123456789abcdef0123456789".to_owned(),
+            signature_hex: "f7e6b21decee9cd4d2017104b3b2d82b1c6aaa4986c4b5b8b67712b93d3e87dc6dd250fadbf6ed3d2649c4be629210c5646fb2394ef5490a4964adff622e9f08".to_owned(),
+        }
+    }
+
+    #[test]
+    fn signup_admission_voucher_serde_and_structural_validation() {
+        let base = valid_voucher();
+        base.validate().expect("valid free voucher passes");
+
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&base, &mut encoded).unwrap();
+        let decoded: SignupAdmissionVoucher = ciborium::from_reader(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, base);
+
+        // paid & work tiers accepted
+        for tier in ["paid", "work"] {
+            let mut v = base.clone();
+            v.tier = tier.to_owned();
+            v.pen_slug = "myfarm".to_owned();
+            v.validate().expect("paid/work voucher passes");
+        }
+
+        // Unknown field rejected via #[serde(deny_unknown_fields)]
+        let mut val = ciborium::Value::serialized(&base).unwrap();
+        if let ciborium::Value::Map(ref mut entries) = val {
+            entries.push((
+                ciborium::Value::Text("extra".to_owned()),
+                ciborium::Value::Bool(true),
+            ));
+        }
+        assert!(val.deserialized::<SignupAdmissionVoucher>().is_err());
+
+        // Bad version
+        let mut v = base.clone();
+        v.version = "v2".to_owned();
+        assert!(v.validate().is_err());
+
+        // Uppercase or short group_id
+        let mut v = base.clone();
+        v.group_id = base.group_id.to_ascii_uppercase();
+        assert!(v.validate().is_err());
+        v.group_id = "ab".repeat(31);
+        assert!(v.validate().is_err());
+
+        // Invalid pen_slug (too short, double dash, CR/LF)
+        for bad_slug in ["ab", "bad--slug", "myhouse\n", "myhouse\r"] {
+            let mut v = base.clone();
+            v.pen_slug = bad_slug.to_owned();
+            assert!(v.validate().is_err(), "slug {bad_slug:?} must fail");
+        }
+
+        // Invalid tier
+        let mut v = base.clone();
+        v.tier = "enterprise".to_owned();
+        assert!(v.validate().is_err());
+
+        // Invalid nonce (too short, too long, uppercase, non-hex)
+        for bad_nonce in [
+            "a".repeat(31),
+            "a".repeat(65),
+            "A".repeat(32),
+            format!("{}\n", "a".repeat(32)),
+        ] {
+            let mut v = base.clone();
+            v.nonce = bad_nonce;
+            assert!(v.validate().is_err());
+        }
+
+        // Invalid signature_hex (wrong length, uppercase)
+        let mut v = base.clone();
+        v.signature_hex = "a".repeat(126);
+        assert!(v.validate().is_err());
+        v.signature_hex = "A".repeat(128);
+        assert!(v.validate().is_err());
+
+        // Invalid timestamps
+        let mut v = base.clone();
+        v.issued_at = 0;
+        assert!(v.validate().is_err());
+        let mut v = base.clone();
+        v.expires_at = v.issued_at;
+        assert!(v.validate().is_err());
+        let mut v = base;
+        v.expires_at = v.issued_at - 1;
+        assert!(v.validate().is_err());
+    }
 }

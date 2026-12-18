@@ -41,6 +41,9 @@ pub struct Ns1ClientConfig {
     pub scope_salt: Option<String>,
     /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
     pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
+    /// Optional Ed25519-signed V2 signup admission voucher forwarded to `ns1` (`POST /v1/txt`,
+    /// `POST /v1/check`, and `POST /v1/eab` when `fqdn` is present).
+    pub admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     /// Ed25519 host identity signer (`host_pubkey`).
     pub host_signer: Arc<dyn HostKeySigner>,
     /// Optional custom root CA PEM bytes (for local/staging PKI or tests).
@@ -61,6 +64,7 @@ impl fmt::Debug for Ns1ClientConfig {
             .field("grant_id", &self.grant_id)
             .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .field("request_timeout", &self.request_timeout)
@@ -79,6 +83,7 @@ pub struct Ns1HttpClient {
     grant_id: String,
     scope_salt: Option<String>,
     pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
+    admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     host_signer: Arc<dyn HostKeySigner>,
     clock: ClockFn,
 }
@@ -93,6 +98,7 @@ impl fmt::Debug for Ns1HttpClient {
             .field("grant_id", &self.grant_id)
             .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .finish()
     }
@@ -159,6 +165,23 @@ impl Ns1HttpClient {
                 )));
             }
         }
+        if let Some(ref voucher) = config.admission_voucher {
+            voucher.validate().map_err(|err| {
+                AcmeError::DnsChallenge(format!("invalid admission_voucher: {err}"))
+            })?;
+            if voucher.group_id != config.group_id {
+                return Err(AcmeError::DnsChallenge(
+                    "admission_voucher group_id does not match Ns1ClientConfig group_id".into(),
+                ));
+            }
+            if let Some(ref binding) = config.pen_slug_binding
+                && voucher.pen_slug != binding.pen_slug
+            {
+                return Err(AcmeError::DnsChallenge(
+                    "admission_voucher pen_slug does not match pen_slug_binding.pen_slug".into(),
+                ));
+            }
+        }
         if is_all_zero(&config.host_signer.public_key_bytes()) {
             return Err(AcmeError::DnsChallenge(
                 "host_pubkey must not be all-zero".into(),
@@ -211,6 +234,7 @@ impl Ns1HttpClient {
             grant_id: config.grant_id,
             scope_salt: config.scope_salt,
             pen_slug_binding: config.pen_slug_binding,
+            admission_voucher: config.admission_voucher,
             host_signer: config.host_signer,
             clock: config.clock.unwrap_or_else(|| Arc::new(system_unix_secs)),
         })
@@ -260,6 +284,16 @@ impl Ns1HttpClient {
                 binding.pen_slug
             )));
         }
+        if matches!(action, Ns1Action::PutTxt)
+            && let Some(ref voucher) = self.admission_voucher
+            && parsed.pen() != voucher.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
+                parsed.pen(),
+                voucher.pen_slug
+            )));
+        }
 
         let ts = (self.clock)();
         let auth = sign_host_pop(
@@ -279,6 +313,11 @@ impl Ns1HttpClient {
             fqdn: canonical_challenge,
             value: txt_value.to_owned(),
             auth,
+            admission_voucher: if matches!(action, Ns1Action::PutTxt) {
+                self.admission_voucher.clone()
+            } else {
+                None
+            },
             pen_slug_binding: if matches!(action, Ns1Action::PutTxt) {
                 self.pen_slug_binding.clone()
             } else {
@@ -316,6 +355,15 @@ impl Ns1HttpClient {
                 binding.pen_slug
             )));
         }
+        if let Some(ref voucher) = self.admission_voucher
+            && parsed.pen() != voucher.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
+                parsed.pen(),
+                voucher.pen_slug
+            )));
+        }
 
         let ts = (self.clock)();
         let auth = sign_host_pop(
@@ -334,6 +382,7 @@ impl Ns1HttpClient {
         let req_body = CheckTxtRequest {
             fqdn: canonical_challenge,
             auth,
+            admission_voucher: self.admission_voucher.clone(),
             pen_slug_binding: self.pen_slug_binding.clone(),
         };
 
@@ -432,6 +481,15 @@ impl Ns1HttpClient {
                         binding.pen_slug
                     )));
                 }
+                if let Some(ref voucher) = self.admission_voucher
+                    && parsed.pen() != voucher.pen_slug
+                {
+                    return Err(AcmeError::DnsChallenge(format!(
+                        "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
+                        parsed.pen(),
+                        voucher.pen_slug
+                    )));
+                }
                 let salt = self.scope_salt_for_share(&parsed)?;
                 (Some(parsed.challenge_fqdn()), salt)
             }
@@ -451,10 +509,10 @@ impl Ns1HttpClient {
             ts,
         )?;
 
-        let pen_slug_binding = if canonical_fqdn.is_some() {
-            self.pen_slug_binding.clone()
+        let (admission_voucher, pen_slug_binding) = if canonical_fqdn.is_some() {
+            (self.admission_voucher.clone(), self.pen_slug_binding.clone())
         } else {
-            None
+            (None, None)
         };
         let url = self.endpoint("/v1/eab")?;
         let resp = self
@@ -463,6 +521,7 @@ impl Ns1HttpClient {
             .json(&EabRequest {
                 fqdn: canonical_fqdn,
                 auth,
+                admission_voucher,
                 pen_slug_binding,
             })
             .send()

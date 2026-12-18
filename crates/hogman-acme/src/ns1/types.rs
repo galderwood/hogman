@@ -87,6 +87,10 @@ pub struct TxtRecordRequest {
     pub fqdn: String,
     pub value: String,
     pub auth: HostPoP,
+    /// Optional Ed25519-signed V2 signup admission voucher (wire JSON key `"voucher"`,
+    /// matching Go `challenge-dns/api.go` `txtReq`).
+    #[serde(rename = "voucher", default, skip_serializing_if = "Option::is_none")]
+    pub admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }
@@ -97,6 +101,10 @@ pub struct TxtRecordRequest {
 pub struct CheckTxtRequest {
     pub fqdn: String,
     pub auth: HostPoP,
+    /// Optional Ed25519-signed V2 signup admission voucher (wire JSON key `"voucher"`,
+    /// matching Go `challenge-dns/api.go` `checkReq`).
+    #[serde(rename = "voucher", default, skip_serializing_if = "Option::is_none")]
+    pub admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }
@@ -117,6 +125,10 @@ pub struct EabRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
     pub auth: HostPoP,
+    /// Optional Ed25519-signed V2 signup admission voucher (wire JSON key `"voucher"`,
+    /// matching Go `challenge-dns/api.go` `eabReq`).
+    #[serde(rename = "voucher", default, skip_serializing_if = "Option::is_none")]
+    pub admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
 }

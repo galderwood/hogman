@@ -480,7 +480,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     assert_eq!(ep2_bundle.freshness_attestation.owner_epoch, 2);
     assert_eq!(ep2_bundle.freshness_attestation.recovery_epoch, 2);
     ep2_bundle
-        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
         .expect("bundle automatically verifies with embedded Layer-0 freshness attestation");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
@@ -495,7 +495,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     // Replacing with head-anchored attestation also verifies.
     ep2_bundle.freshness_attestation = att.clone();
     ep2_bundle
-        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
         .expect("bundle with head-anchored freshness verifies");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
@@ -509,7 +509,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     // Unpinned verify MUST fail closed when now_unix is None!
     assert!(
         ep2_bundle
-            .verify(&pen.group_id, &grant_ep2, &host_pk, None, None)
+            .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, None)
             .is_err()
     );
 
@@ -547,7 +547,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     ));
     trunc_ep1_bundle.freshness_attestation = att_ep2_rec1;
     assert!(matches!(
-        trunc_ep1_bundle.verify(
+        trunc_ep1_bundle.verify_unpinned_no_rollback_protection(
             &pen_trunc.group_id,
             &g_trunc,
             &h_trunc.public_key(),
@@ -563,7 +563,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     bad_ep1_bundle.freshness_attestation = att.clone();
     assert!(
         bad_ep1_bundle
-            .verify(&pen.group_id, &grant_ep1, &host_pk, None, Some(now_unix))
+            .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep1, &host_pk, None, Some(now_unix))
             .is_err()
     );
 
@@ -1317,13 +1317,14 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
     pen.state.apply_entry(renewed_grant_entry, None).unwrap();
     let ep2_bundle = pen.state.acme_grant_proof_bundle(&grant_ep2).unwrap();
 
-    // R2-C2: Day-91+ steady-state renewal MUST keep working through BOTH `verify` and
-    // `verify_pinned` without rotating or bringing the offline 24-word recovery phrase online,
-    // while explicit short-lived TTL helpers (`verify_with_freshness` /
-    // `verify_freshness_attestation_with_ttl`) still reject expired attestations!
+    // R2-C2: Day-91+ steady-state renewal MUST keep working through BOTH
+    // `verify_unpinned_no_rollback_protection` and `verify_pinned` without rotating or bringing
+    // the offline 24-word recovery phrase online, while explicit short-lived TTL helpers
+    // (`verify_with_freshness` / `verify_freshness_attestation_with_ttl`) still reject expired
+    // attestations!
     ep2_bundle
-        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
-        .expect("R2-C2: AcmeGrantProofBundle::verify MUST succeed past Day 90 without rotation");
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
+        .expect("R2-C2: AcmeGrantProofBundle::verify_unpinned_no_rollback_protection MUST succeed past Day 90 without rotation");
     ep2_bundle
         .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, None, day_91, 2, 2)
         .expect("pinned steady-state verify MUST succeed past Day 90 without offline recovery");
@@ -1347,7 +1348,7 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
     // Grant expiry ITSELF is still strictly enforced past Day 90!
     assert!(
         ep2_bundle
-            .verify(
+            .verify_unpinned_no_rollback_protection(
                 &pen.group_id,
                 &grant_ep2,
                 &host_pk,
@@ -1355,7 +1356,7 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
                 Some(day_91 + 7 * 86_400),
             )
             .is_err(),
-        "AcmeGrantProofBundle::verify MUST still reject expired CertGrant"
+        "AcmeGrantProofBundle::verify_unpinned_no_rollback_protection MUST still reject expired CertGrant"
     );
     // Pinned verifier at high-water mark (2, 1) MUST reject old epoch-1 bundle even before expiry!
     assert!(matches!(

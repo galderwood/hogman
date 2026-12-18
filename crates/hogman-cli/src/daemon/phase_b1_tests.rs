@@ -168,7 +168,7 @@ impl DaemonFixture {
         .unwrap();
 
         let client = RegistryClient::new(reg_url.clone(), true).unwrap();
-        client.create_pen(&owner_sk, &genesis, &[]).await.unwrap();
+        client.create_pen(&owner_sk, &genesis, &[], None).await.unwrap();
         let state = AuthorityState::from_genesis(genesis).unwrap();
         let rec = PenClientRecord::new_active(
             group_id,

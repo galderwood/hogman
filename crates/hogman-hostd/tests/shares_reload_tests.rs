@@ -212,6 +212,7 @@ fn make_hostd_config(
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,

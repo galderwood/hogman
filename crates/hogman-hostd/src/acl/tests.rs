@@ -1335,6 +1335,7 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -1797,6 +1798,7 @@ async fn bootstrap_and_refetch_reject_forged_checkpoint_bad_blob_hash_and_cumula
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -2418,6 +2420,7 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             initial_backoff_ms: 100,
@@ -2584,6 +2587,7 @@ async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guard
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: url::Url::parse("http://127.0.0.1:9").unwrap(),
             initial_backoff_ms: 100,

@@ -4,7 +4,7 @@ use std::fmt;
 
 use hogman_dag::{
     CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedHostShares, SignedLogEntry,
-    WrappedGmk,
+    SignupAdmissionVoucher, WrappedGmk,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -73,6 +73,8 @@ impl WrapUpload {
 pub(super) struct CreatePenRequest<'a> {
     pub(super) entry_cbor_hex: String,
     pub(super) wraps: &'a [WrapUpload],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) admission_voucher: Option<&'a SignupAdmissionVoucher>,
 }
 
 /// Wire request body for `POST /v2/pens/{group_id}/entries`.

@@ -10,7 +10,7 @@ use hogman_acme::ns1::validate_contact_mailto;
 use hogman_acme::{DEFAULT_GTS_DIRECTORY_URL, validate_pen_apex};
 use hogman_dag::{
     ED25519_SIG_LEN, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId, PenSlugBinding,
-    SigAlg, validate_pen_slug,
+    SigAlg, SignupAdmissionVoucher, validate_pen_slug,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -243,6 +243,10 @@ pub struct HostdConfig {
     /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<PenSlugBinding>,
+    /// Optional Ed25519-signed V2 signup admission voucher forwarded to `ns1` (`challenge-dns`)
+    /// during initial pen-slug binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_voucher: Option<SignupAdmissionVoucher>,
     /// Optional `hogman-registry` watch stream configuration.
     #[serde(default)]
     pub registry_watch: Option<RegistryWatchConfig>,
@@ -328,6 +332,7 @@ impl fmt::Debug for HostdConfig {
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("acme", &self.acme)
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field("config_path", &self.config_path)
             .field("sealed_sidecar", &self.sealed_sidecar)
             .field("upstream_policy", &self.upstream_policy)
@@ -693,6 +698,26 @@ impl HostdConfig {
                 )));
             }
         }
+        if let Some(ref voucher) = self.admission_voucher {
+            voucher.validate().map_err(|err| {
+                HostdError::Config(format!("invalid admission_voucher: {err}"))
+            })?;
+            if voucher.group_id != self.group_id.to_hex() {
+                return Err(HostdError::Config(format!(
+                    "admission_voucher group_id {} does not match hostd config group_id {}",
+                    voucher.group_id,
+                    self.group_id.to_hex()
+                )));
+            }
+            if let Some(ref binding) = self.pen_slug_binding
+                && voucher.pen_slug != binding.pen_slug
+            {
+                return Err(HostdError::Config(format!(
+                    "admission_voucher pen_slug {:?} does not match pen_slug_binding.pen_slug {:?}",
+                    voucher.pen_slug, binding.pen_slug
+                )));
+            }
+        }
 
         if self.max_streams_per_peer == 0 || self.max_requests_per_share == 0 {
             return Err(HostdError::Config(
@@ -731,6 +756,16 @@ impl HostdConfig {
                 )));
             }
             let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
+            if let Some(ref voucher) = self.admission_voucher
+                && parsed.pen() != voucher.pen_slug
+            {
+                return Err(HostdError::Config(format!(
+                    "share FQDN {:?} pen {:?} does not match admission_voucher.pen_slug {:?}",
+                    parsed.as_str(),
+                    parsed.pen(),
+                    voucher.pen_slug
+                )));
+            }
             enforce_inline_share_policy(share, &self_policy, false)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
                 return Err(HostdError::Config(format!(

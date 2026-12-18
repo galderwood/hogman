@@ -1,5 +1,6 @@
 //! `clap` command-line interface definition and command execution for `hogman` V2.
 
+mod admission;
 mod approve;
 mod args;
 mod browser_setup;
@@ -27,6 +28,9 @@ use crate::ops::{
     load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
 };
 
+pub use admission::{
+    DEFAULT_SIGNUP_URL, read_admission_voucher_file, read_claim_code_file, validate_signup_url,
+};
 pub use approve::{
     ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
 };
@@ -134,21 +138,32 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             offline,
             no_service,
             no_browser_setup,
+            admission_voucher_file,
+            claim_code_file,
+            claim_code_stdin,
+            email,
+            signup_url,
         } => {
-            let display_name = name.unwrap_or_else(|| pen.clone());
             pen::run_init(
                 &ctx,
-                pen,
-                display_name,
-                apex,
-                handle,
-                device_name,
-                registry,
-                relays,
-                server,
-                offline,
-                no_service,
-                no_browser_setup,
+                pen::InitCommandArgs {
+                    pen,
+                    name,
+                    apex,
+                    handle,
+                    device_name,
+                    registry,
+                    relays,
+                    server,
+                    offline,
+                    no_service,
+                    no_browser_setup,
+                    admission_voucher_file,
+                    claim_code_file,
+                    claim_code_stdin,
+                    email,
+                    signup_url,
+                },
             )
             .await
         }

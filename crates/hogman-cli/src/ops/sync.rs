@@ -322,10 +322,16 @@ pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Resul
         .pending_invite_owner_pin
         .as_ref()
         .is_some_and(|pin| state.owner_epoch() > pin.owner_epoch);
+    let epoch_advanced_with_signed_dir = state.owner_epoch() > rec.owner_epoch
+        && from_signed_directory
+        && resolved_dir.is_some()
+        && new_dir_seq > 0;
     let has_owner_relays = resolved_dir
         .as_ref()
         .is_some_and(|d| !d.allowed_relay_urls.is_empty())
-        || (!invite_pin_retired && !rec.owner_signed_relay_urls.is_empty());
+        || (!invite_pin_retired
+            && !epoch_advanced_with_signed_dir
+            && !rec.owner_signed_relay_urls.is_empty());
     let allowed_relays = match parse_and_validate_relays(
         &meta.allowed_relay_urls,
         prepared.allow_insecure_http,
@@ -507,18 +513,23 @@ pub fn apply_pen_sync_result(
                     } else {
                         (resolved_dir, new_dir_seq, from_signed_directory)
                     };
-                // R2-1: Never clear `owner_signed_relay_urls` on an epoch change
-                // (`prev_owner_epoch != state.owner_epoch()`) or when `dir_seq <= prev_pinned_dir_seq`.
-                // Only an owner-signed directory snapshot strictly advancing `dir_seq` within the
-                // same `owner_epoch` (or establishing `dir_seq > 0` when the record did not come from
-                // an owner-signed invite with `owner_dir_seq > 0`) may explicitly clear relays.
+                // R2-1 + #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
+                // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
+                // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
+                // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
+                // missing/unsigned directory (404). Within the same epoch, only a signed directory
+                // strictly advancing `dir_seq` (or establishing `dir_seq > 0` when not from an
+                // owner-signed invite with `owner_dir_seq > 0`) may explicitly clear relays.
+                let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
                 let can_clear_owner_relays = effective_from_signed_dir
                     && effective_dir.is_some()
                     && effective_dir_seq > 0
-                    && same_owner_epoch
-                    && same_gmk_or_first_sync
-                    && ((prev_pinned_dir_seq > 0 && effective_dir_seq > prev_pinned_dir_seq)
-                        || (prev_pinned_dir_seq == 0 && !came_from_owner_invite_with_dir_seq));
+                    && (owner_epoch_advanced
+                        || (same_owner_epoch
+                            && same_gmk_or_first_sync
+                            && ((prev_pinned_dir_seq > 0 && effective_dir_seq > prev_pinned_dir_seq)
+                                || (prev_pinned_dir_seq == 0
+                                    && !came_from_owner_invite_with_dir_seq))));
 
                 updated_rec.record_verified_authority_head(&state);
                 updated_rec.owner_epoch = state.owner_epoch();
@@ -574,13 +585,16 @@ pub fn apply_pen_sync_result(
                     apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
                     updated_rec.allowed_relay_urls = dir_relays;
                 } else if can_clear_owner_relays {
-                    // Owner explicitly published a newer SignedDirectorySnapshot with an empty
+                    // Owner explicitly published a newer SignedDirectorySnapshot (or the first
+                    // verified SignedDirectorySnapshot of a new owner_epoch) with an empty
                     // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
                     updated_rec.owner_signed_relay_urls.clear();
                     if !allowed_relays.is_empty() {
                         let mut fallback = allowed_relays;
                         apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
                         updated_rec.allowed_relay_urls = fallback;
+                    } else if owner_epoch_advanced {
+                        updated_rec.allowed_relay_urls.clear();
                     }
                 } else if !updated_rec.owner_signed_relay_urls.is_empty() {
                     if !meta.allowed_relay_urls.is_empty() {

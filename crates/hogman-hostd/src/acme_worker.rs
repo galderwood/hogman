@@ -27,7 +27,7 @@ use hogman_acme::{
     AcmeConfig, AcmeError, CertManager, Dns01Client, Ed25519HostSigner, GtsEabCredentials,
     HostKeySigner, Ns1ClientConfig, Ns1HttpClient, RenewalDecision, ShareFqdn,
 };
-use hogman_dag::{PenSlugBinding, PenSlugBindingStatus};
+use hogman_dag::{PenSlugBinding, PenSlugBindingStatus, SignupAdmissionVoucher};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -62,6 +62,7 @@ pub struct AclBackedNs1Client {
     share_scopes: ArcSwap<HashMap<String, ShareScope>>,
     acme_config: AcmeHostdConfig,
     pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
+    admission_voucher: Option<SignupAdmissionVoucher>,
     allow_insecure_http: bool,
     custom_root_pem: Option<Vec<u8>>,
     clock: Option<ClockFn>,
@@ -79,6 +80,7 @@ impl fmt::Debug for AclBackedNs1Client {
                 "has_pen_slug_binding",
                 &self.pen_slug_binding.load().is_some(),
             )
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .finish()
@@ -96,6 +98,7 @@ impl AclBackedNs1Client {
         share_scopes: HashMap<String, ShareScope>,
         acme_config: AcmeHostdConfig,
         pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
+        admission_voucher: Option<SignupAdmissionVoucher>,
         allow_insecure_http: bool,
         custom_root_pem: Option<Vec<u8>>,
         clock: Option<ClockFn>,
@@ -113,6 +116,7 @@ impl AclBackedNs1Client {
             share_scopes: ArcSwap::from_pointee(normalized_scopes),
             acme_config,
             pen_slug_binding,
+            admission_voucher,
             allow_insecure_http,
             custom_root_pem,
             clock,
@@ -260,6 +264,7 @@ impl AclBackedNs1Client {
             grant_id: grant.grant_id.to_hex(),
             scope_salt,
             pen_slug_binding: active_binding,
+            admission_voucher: self.admission_voucher.clone(),
             host_signer: Arc::clone(&self.host_signer) as Arc<dyn HostKeySigner>,
             custom_root_pem: self.custom_root_pem.clone(),
             request_timeout: DEFAULT_NS1_REQUEST_TIMEOUT,
@@ -337,6 +342,8 @@ pub struct AcmeWorkerParams {
     /// Shared reloadable owner-signed zero-CBOR `pen_slug` binding slot forwarded to `ns1`
     /// (`R3-ops-2`), updated live on `SIGHUP` when `hostd.json` refreshes after `RotateOwner`.
     pub pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
+    /// Optional Ed25519-signed V2 signup admission voucher forwarded to `ns1` (`challenge-dns`).
+    pub admission_voucher: Option<SignupAdmissionVoucher>,
     pub shares: Vec<ShareConfig>,
     /// Optional watch channel publishing dynamically reloaded share tables from `HostdServer`
     /// (`SIGHUP` / `reload_shares`). When `Some`, the worker stays alive even with 0 initial
@@ -359,6 +366,7 @@ impl fmt::Debug for AcmeWorkerParams {
                 "has_pen_slug_binding",
                 &self.pen_slug_binding.load().is_some(),
             )
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field("shares_count", &self.shares.len())
             .field("has_shares_watch", &self.shares_watch.is_some())
             .field("host_secret_key_bytes", &"<redacted>")
@@ -401,6 +409,7 @@ pub fn spawn_acme_worker(
         share_scopes,
         params.acme_config.clone(),
         params.pen_slug_binding.clone(),
+        params.admission_voucher.clone(),
         params.allow_insecure_http,
         custom_root_pem.clone(),
         params.clock.clone(),

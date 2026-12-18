@@ -364,7 +364,8 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     assert!(st.enabled);
     assert_eq!(st.pid, Some(4242));
 
-    // Install hostd.
+    // Install hostd BEFORE hostd.json exists: KeepAlive.PathState waits for hostd.json,
+    // so launchd install MUST report started=false and an explanatory note (#4487).
     let hostd_runner = MockRunner::with_outputs(vec![
         MockRunner::err(3, "Could not find service"),
         MockRunner::ok(""),
@@ -374,7 +375,7 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         &hostd_runner,
         &ServiceInstallRequest {
             kind: ServiceKind::Hostd,
-            binary_path: hostd_bin,
+            binary_path: hostd_bin.clone(),
             hostd_config: None,
         },
     )
@@ -383,9 +384,40 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         hostd_out,
         ServiceInstallOutcome::Installed {
             kind: ServiceKind::Hostd,
+            started: false,
+            note: Some(_),
             ..
         }
     ));
+
+    // Once hostd.json exists on disk, installing hostd reports started=true and note=None.
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let hostd_cfg_path = state_dir.join("hostd.json");
+    std::fs::write(&hostd_cfg_path, b"{}").unwrap();
+    let hostd_ready_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+    ]);
+    let hostd_ready_out = install_service(
+        &env,
+        &hostd_ready_runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Hostd,
+            binary_path: hostd_bin,
+            hostd_config: None,
+        },
+    )
+    .expect("install launchd hostd when hostd.json exists");
+    assert!(matches!(
+        hostd_ready_out,
+        ServiceInstallOutcome::Installed {
+            kind: ServiceKind::Hostd,
+            started: true,
+            note: None,
+            ..
+        }
+    ));
+    let _ = std::fs::remove_file(&hostd_cfg_path);
     let hostd_plist = std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
     let expected_hostd_cfg =
         super::resolve_clean_absolute_path(&state_dir.join("hostd.json")).unwrap();

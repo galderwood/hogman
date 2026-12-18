@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::game_client::GameProtocol;
 
-use super::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL};
+use super::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -81,6 +81,30 @@ pub enum Commands {
         /// Skip automatic browser Native Messaging host registration.
         #[arg(long)]
         no_browser_setup: bool,
+
+        /// Path to a JSON `SignupAdmissionVoucher` file (`-` for stdin; never passed directly on argv).
+        #[arg(
+            long,
+            env = "HOGMAN_ADMISSION_VOUCHER_FILE",
+            conflicts_with_all = ["claim_code_file", "claim_code_stdin", "email"]
+        )]
+        admission_voucher_file: Option<PathBuf>,
+
+        /// Path to a file containing a single-use `PIG-XXXX-XXXX` signup claim code (`<= 256 B`, `O_NOFOLLOW`).
+        #[arg(long, conflicts_with_all = ["claim_code_stdin", "admission_voucher_file"])]
+        claim_code_file: Option<PathBuf>,
+
+        /// Read a single-use `PIG-XXXX-XXXX` signup claim code from stdin (or interactive no-echo prompt).
+        #[arg(long, conflicts_with_all = ["claim_code_file", "admission_voucher_file"])]
+        claim_code_stdin: bool,
+
+        /// Email address for claim-code signup admission (required with `--claim-code-file` / `--claim-code-stdin`).
+        #[arg(long, conflicts_with = "admission_voucher_file")]
+        email: Option<String>,
+
+        /// Signup admission service base URL (strictly `https://` in release builds).
+        #[arg(long, default_value = DEFAULT_SIGNUP_URL)]
+        signup_url: Url,
     },
 
     /// Create a 1-key `hoginv_` invite (encrypted bundle + registry-blind local `0600` record).
@@ -541,6 +565,43 @@ pub enum PenCommand {
         #[arg(long)]
         offline: bool,
     },
+
+    /// Register an offline-initialized local pen on `hogman-registry` with an admission voucher or claim code.
+    Register(Box<PenRegisterArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct PenRegisterArgs {
+    /// Existing local pen slug or 64-hex `GroupID`.
+    pub pen: String,
+
+    /// Optional registry base URL override (defaults to the pen's stored `registry_url`).
+    #[arg(long)]
+    pub registry: Option<Url>,
+
+    /// Path to a JSON `SignupAdmissionVoucher` file (`-` for stdin; never passed directly on argv).
+    #[arg(
+        long,
+        env = "HOGMAN_ADMISSION_VOUCHER_FILE",
+        conflicts_with_all = ["claim_code_file", "claim_code_stdin", "email"]
+    )]
+    pub admission_voucher_file: Option<PathBuf>,
+
+    /// Path to a file containing a single-use `PIG-XXXX-XXXX` signup claim code (`<= 256 B`, `O_NOFOLLOW`).
+    #[arg(long, conflicts_with_all = ["claim_code_stdin", "admission_voucher_file"])]
+    pub claim_code_file: Option<PathBuf>,
+
+    /// Read a single-use `PIG-XXXX-XXXX` signup claim code from stdin (or interactive no-echo prompt).
+    #[arg(long, conflicts_with_all = ["claim_code_file", "admission_voucher_file"])]
+    pub claim_code_stdin: bool,
+
+    /// Email address for claim-code signup admission (required with `--claim-code-file` / `--claim-code-stdin`).
+    #[arg(long, conflicts_with = "admission_voucher_file")]
+    pub email: Option<String>,
+
+    /// Signup admission service base URL (strictly `https://` in release builds).
+    #[arg(long, default_value = DEFAULT_SIGNUP_URL)]
+    pub signup_url: Url,
 }
 
 #[derive(Debug, Subcommand)]

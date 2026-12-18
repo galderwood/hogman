@@ -361,6 +361,7 @@ struct MockNs1State {
     delete_count: usize,
     issued_fqdns: Vec<String>,
     seen_pen_slug_bindings: Vec<Option<hogman_dag::PenSlugBinding>>,
+    seen_admission_vouchers: Vec<Option<hogman_dag::SignupAdmissionVoucher>>,
     /// Optional `(retry_after_secs, scope)` injected HTTP 429 response on `POST /v1/txt`.
     rate_limit_txt: Option<(Option<u64>, String)>,
 }
@@ -389,6 +390,7 @@ impl MockNs1Server {
             delete_count: 0,
             issued_fqdns: Vec::new(),
             seen_pen_slug_bindings: Vec::new(),
+            seen_admission_vouchers: Vec::new(),
             rate_limit_txt: None,
         }));
 
@@ -436,6 +438,7 @@ impl MockNs1Server {
                         return resp;
                     }
                     st.seen_pen_slug_bindings.push(body.pen_slug_binding);
+                    st.seen_admission_vouchers.push(body.admission_voucher);
                     st.active_txt.insert(body.fqdn, body.value);
                     st.present_count += 1;
                     HttpResp::json(201, "Created", &json!({"ok": true}))
@@ -887,7 +890,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1177,7 +1180,7 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares: vec![ShareConfig {
                 fqdn: fqdn.to_owned(),
                 scope: ShareScope::RootPen,
@@ -1277,6 +1280,7 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
             propagation_delay_ms: 0,
         }),
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1449,7 +1453,7 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
             storage_dir,
             cert_status_file: None,
             acme_config: acme_cfg,
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1691,7 +1695,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1883,6 +1887,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
             propagation_delay_ms: 0,
         }),
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -2092,6 +2097,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
             propagation_delay_ms: 0,
         }),
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -2338,7 +2344,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
                 renewal_check_interval_secs: 3_600,
                 propagation_delay_ms: 0,
             },
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares: vec![mk_share(fqdn_rl)],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -2398,7 +2404,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
                 renewal_check_interval_secs: 3_600,
                 propagation_delay_ms: 0,
             },
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares: vec![mk_share(fqdn_no_ra)],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -2509,6 +2515,16 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
     let acl = test_pinned_acl(state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
     let cancel = CancellationToken::new();
+    let voucher = hogman_dag::SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: group_id.to_hex(),
+        pen_slug: "mypen".to_owned(),
+        tier: "paid".to_owned(),
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_000_900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "dd".repeat(64),
+    };
 
     let worker = spawn_acme_worker(
         AcmeWorkerParams {
@@ -2527,9 +2543,10 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
                 renewal_check_interval_secs: 3_600,
                 propagation_delay_ms: 0,
             },
-            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(Some(
-                binding.clone(),
-            )),
+            pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(
+                Some(binding.clone()),
+                Some(voucher.clone()),
+            ),
             shares: vec![share],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -2552,6 +2569,7 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
     let _ = worker.await;
 
     let seen = ns1.state.lock().unwrap().seen_pen_slug_bindings.clone();
+    let seen_vouchers = ns1.state.lock().unwrap().seen_admission_vouchers.clone();
     assert!(
         !seen.is_empty(),
         "mock ns1 must receive at least one POST /v1/txt"
@@ -2559,6 +2577,10 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
     assert!(
         seen.iter().all(|b| b.as_ref() == Some(&binding)),
         "every POST /v1/txt must carry the configured owner-signed pen_slug_binding: {seen:?}"
+    );
+    assert!(
+        seen_vouchers.iter().all(|v| v.as_ref() == Some(&voucher)),
+        "every POST /v1/txt must carry the configured admission_voucher: {seen_vouchers:?}"
     );
 
     // Forged pen_slug_binding (signed by a non-owner key) MUST fail HostdServer::start!
@@ -2581,6 +2603,7 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: Some(forged),
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: hogman_hostd::sidecar::CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -2698,6 +2721,7 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: binding,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,

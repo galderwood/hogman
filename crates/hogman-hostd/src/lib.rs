@@ -34,10 +34,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use hogman_dag::{
     ALPN_GAME, ALPN_WEB, AuthorityState, ED25519_SIG_LEN, Ed25519PublicKey, Ed25519SecretKey,
-    GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg, validate_pen_slug,
+    GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg, SignupAdmissionVoucher,
+    validate_pen_slug,
 };
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
@@ -50,7 +51,9 @@ use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, HOSTD_CLOSE_CODE_REVOKED,
     MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
-use crate::acme_worker::{AcmeWorkerParams, new_pen_slug_binding_slot, spawn_acme_worker};
+use crate::acme_worker::{
+    AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
+};
 use crate::config::{
     HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, write_pid_file,
 };
@@ -115,7 +118,7 @@ pub struct HostdServer {
     ca_report: CaBundleReport,
     revocation_push_sem: Arc<Semaphore>,
     shares_tx: watch::Sender<Vec<ShareConfig>>,
-    pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
+    pen_admission: Arc<ArcSwap<PenAdmissionState>>,
     reload_lock: Mutex<()>,
     #[cfg(unix)]
     sighup: Mutex<Option<tokio::signal::unix::Signal>>,
@@ -163,7 +166,8 @@ impl HostdServer {
             config.group_id,
             config.pen_slug_binding.as_ref(),
         )?;
-        let pen_slug_binding = new_pen_slug_binding_slot(initial_pen_slug_binding);
+        let pen_admission =
+            new_pen_admission_slot(initial_pen_slug_binding, config.admission_voucher.clone());
 
         let secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
@@ -253,7 +257,7 @@ impl HostdServer {
             ca_report,
             revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
             shares_tx,
-            pen_slug_binding,
+            pen_admission,
             reload_lock: Mutex::new(()),
             #[cfg(unix)]
             sighup: Mutex::new(Some(sighup)),
@@ -317,19 +321,34 @@ impl HostdServer {
 
     /// Returns the currently active verified [`PenSlugBinding`] held in memory, if any (`C5`).
     pub fn active_pen_slug_binding(&self) -> Option<PenSlugBinding> {
-        self.pen_slug_binding.load_full().map(|b| (*b).clone())
+        self.pen_admission.load().pen_slug_binding.clone()
     }
 
-    /// Reloads `pen_slug_binding` from `config.config_path` (`hostd.json`) if configured,
-    /// verifying it against the current live Layer-0 [`AuthorityState`] (`C5`):
-    /// - Valid active-epoch binding -> swaps into the live ACME worker slot and wakes ACME.
+    /// Returns the currently active [`SignupAdmissionVoucher`] held in memory, if any (`L1`).
+    pub fn active_admission_voucher(&self) -> Option<SignupAdmissionVoucher> {
+        self.pen_admission.load().admission_voucher.clone()
+    }
+
+    /// Returns a consistent snapshot of the currently active `(pen_slug_binding, admission_voucher)` pair.
+    pub fn active_pen_admission(&self) -> PenAdmissionState {
+        (**self.pen_admission.load()).clone()
+    }
+
+    /// Atomically reloads both `pen_slug_binding` and `admission_voucher` from
+    /// `config.config_path` (`hostd.json`) if configured, verifying them together against the
+    /// current live Layer-0 [`AuthorityState`] (`C5`, `L1`):
+    /// - Valid active-epoch binding and structurally valid matching voucher -> swaps the pair
+    ///   atomically into the live ACME worker slot and wakes ACME.
     /// - Stale prior-epoch binding (`binding.owner_epoch < state.owner_epoch()`) -> logs a
-    ///   warning and clears the in-memory slot to `None` without stopping `hostd`.
-    /// - Forged signature, wrong `group_id`, invalid slug, or future `owner_epoch` -> fails
-    ///   closed WITHOUT modifying the existing live slot.
-    pub async fn reload_pen_slug_binding(&self) -> Result<Option<PenSlugBinding>> {
+    ///   warning and clears `pen_slug_binding` to `None` while preserving the valid voucher and
+    ///   keeping `hostd` online.
+    /// - Forged signature, wrong `group_id`, invalid slug, future `owner_epoch`, structurally
+    ///   invalid voucher, or `voucher.pen_slug != binding.pen_slug` -> fails closed WITHOUT
+    ///   mutating either live `pen_slug_binding` or live `admission_voucher`.
+    pub async fn reload_pen_admission(&self) -> Result<PenAdmissionState> {
         let _guard = self.reload_lock.lock().await;
-        let candidate_binding = if let Some(ref cfg_path) = self.config.config_path {
+        let (candidate_binding, candidate_voucher) = if let Some(ref cfg_path) = self.config.config_path
+        {
             let path = cfg_path.clone();
             let expected_gid = self.config.group_id;
             tokio::task::spawn_blocking(move || {
@@ -344,17 +363,36 @@ impl HostdServer {
                 if let Some(ref binding) = reloaded.pen_slug_binding {
                     validate_pen_slug_binding_shape(expected_gid, binding)?;
                 }
-                Ok::<_, HostdError>(reloaded.pen_slug_binding)
+                if let Some(ref voucher) = reloaded.admission_voucher {
+                    validate_admission_voucher_for_hostd(
+                        expected_gid,
+                        reloaded.pen_slug_binding.as_ref(),
+                        voucher,
+                    )?;
+                }
+                Ok::<_, HostdError>((reloaded.pen_slug_binding, reloaded.admission_voucher))
             })
             .await
             .map_err(|err| {
-                HostdError::Config(format!("pen_slug_binding reload task panicked: {err}"))
+                HostdError::Config(format!("pen admission reload task panicked: {err}"))
             })??
         } else {
-            self.pen_slug_binding.load_full().map(|b| (*b).clone())
+            let current = self.pen_admission.load_full();
+            (
+                current.pen_slug_binding.clone(),
+                current.admission_voucher.clone(),
+            )
         };
 
-        let resolved = match candidate_binding {
+        if let Some(ref voucher) = candidate_voucher {
+            validate_admission_voucher_for_hostd(
+                self.config.group_id,
+                candidate_binding.as_ref(),
+                voucher,
+            )?;
+        }
+
+        let resolved_binding = match candidate_binding {
             None => None,
             Some(binding) => {
                 validate_pen_slug_binding_shape(self.config.group_id, &binding)?;
@@ -375,9 +413,13 @@ impl HostdServer {
             }
         };
 
-        self.pen_slug_binding.store(resolved.clone().map(Arc::new));
+        let next = PenAdmissionState {
+            pen_slug_binding: resolved_binding,
+            admission_voucher: candidate_voucher,
+        };
+        self.pen_admission.store(Arc::new(next.clone()));
         self.acl.notify_state_changed();
-        Ok(resolved)
+        Ok(next)
     }
 
     /// Atomically reloads local shares from `config.shares_file` (merged with inline
@@ -493,7 +535,7 @@ impl HostdServer {
                     storage_dir: storage_dir.clone(),
                     cert_status_file: self.config.effective_cert_status_file(),
                     acme_config: acme_cfg.clone(),
-                    pen_slug_binding: Arc::clone(&self.pen_slug_binding),
+                    pen_admission: Arc::clone(&self.pen_admission),
                     shares: initial_shares.clone(),
                     shares_watch: Some(self.shares_tx.subscribe()),
                     host_secret_key_bytes,
@@ -537,7 +579,7 @@ impl HostdServer {
                 }
                 _ = cancel.cancelled() => break,
                 _ = sighup_watcher.recv() => {
-                    info!("SIGHUP received; reloading hogman-hostd local shares and pen_slug_binding");
+                    info!("SIGHUP received; reloading hogman-hostd local shares, pen_slug_binding, and admission_voucher");
                     match self.reload_shares().await {
                         Ok(count) => {
                             info!(shares = count, "SIGHUP live share reload succeeded");
@@ -549,21 +591,26 @@ impl HostdServer {
                             );
                         }
                     }
-                    match self.reload_pen_slug_binding().await {
-                        Ok(Some(binding)) => {
-                            info!(
-                                owner_epoch = binding.owner_epoch,
-                                pen_slug = %binding.pen_slug,
-                                "SIGHUP live pen_slug_binding reload succeeded"
-                            );
-                        }
-                        Ok(None) => {
-                            info!("SIGHUP pen_slug_binding reload completed with no active binding");
+                    match self.reload_pen_admission().await {
+                        Ok(state) => {
+                            if let Some(ref binding) = state.pen_slug_binding {
+                                info!(
+                                    owner_epoch = binding.owner_epoch,
+                                    pen_slug = %binding.pen_slug,
+                                    has_admission_voucher = state.admission_voucher.is_some(),
+                                    "SIGHUP live pen_slug_binding and admission_voucher reload succeeded"
+                                );
+                            } else {
+                                info!(
+                                    has_admission_voucher = state.admission_voucher.is_some(),
+                                    "SIGHUP pen admission reload completed with no active pen_slug_binding"
+                                );
+                            }
                         }
                         Err(err) => {
                             warn!(
                                 %err,
-                                "SIGHUP pen_slug_binding reload failed validation; keeping existing verified binding"
+                                "SIGHUP pen_slug_binding/admission_voucher reload failed validation; keeping existing verified admission state"
                             );
                         }
                     }
@@ -827,6 +874,32 @@ fn validate_pen_slug_binding_shape(
         return Err(HostdError::Config(format!(
             "pen_slug_binding signature must be {ED25519_SIG_LEN} bytes, got {}",
             binding.signature.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_admission_voucher_for_hostd(
+    expected_group_id: GroupId,
+    binding: Option<&PenSlugBinding>,
+    voucher: &SignupAdmissionVoucher,
+) -> Result<()> {
+    voucher
+        .validate()
+        .map_err(|err| HostdError::Config(format!("invalid admission_voucher: {err}")))?;
+    if voucher.group_id != expected_group_id.to_hex() {
+        return Err(HostdError::Config(format!(
+            "admission_voucher group_id {} does not match hostd config group_id {}",
+            voucher.group_id,
+            expected_group_id.to_hex()
+        )));
+    }
+    if let Some(binding) = binding
+        && voucher.pen_slug != binding.pen_slug
+    {
+        return Err(HostdError::Config(format!(
+            "admission_voucher pen_slug {:?} does not match pen_slug_binding.pen_slug {:?}",
+            voucher.pen_slug, binding.pen_slug
         )));
     }
     Ok(())

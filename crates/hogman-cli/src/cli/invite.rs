@@ -191,8 +191,18 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     let effective_registry = bundle_registry_url.unwrap_or(args.registry);
     let validated_relays = parse_and_validate_relays(&bundle.relay_urls, ctx.allow_insecure_http)?;
     let owner_sig_verified = bundle.has_verified_owner_signature(&invite_id);
-    let active_pk_owner = bundle.effective_active_pk_owner();
-    let bundle_owner_epoch = bundle.owner_epoch.max(1);
+    // #4487: Never trust an unsigned InviteBundle's owner_epoch or active_pk_owner; cap
+    // unsigned invites to epoch 1 so a forged unsigned bundle cannot self-brick the invitee.
+    let active_pk_owner = if owner_sig_verified {
+        bundle.effective_active_pk_owner()
+    } else {
+        bundle.pk_owner
+    };
+    let bundle_owner_epoch = if owner_sig_verified {
+        bundle.owner_epoch.max(1)
+    } else {
+        1
+    };
     let bundle_owner_dir_seq = if owner_sig_verified {
         bundle.owner_dir_seq
     } else {
@@ -602,8 +612,10 @@ fn prepare_join_submission(
             apex,
             None,
         )?
-    } else {
+    } else if owner_sig_verified {
         bundle_owner_epoch.max(1)
+    } else {
+        1
     };
 
     Ok(PreparedJoin {
@@ -650,11 +662,19 @@ fn persist_joined_pen_record(
         pinned_pk_owner,
         device_pubkey,
     );
-    let pinned_owner_epoch = bundle_owner_epoch.max(1);
+    let pinned_owner_epoch = if owner_sig_verified {
+        bundle_owner_epoch.max(1)
+    } else {
+        1
+    };
     rec.owner_epoch = pinned_owner_epoch;
     rec.min_owner_epoch = pinned_owner_epoch;
     rec.max_attestation_owner_epoch = pinned_owner_epoch;
-    rec.pk_owner = active_pk_owner;
+    rec.pk_owner = if owner_sig_verified {
+        active_pk_owner
+    } else {
+        pinned_pk_owner
+    };
     rec.registry_url = registry;
     if owner_sig_verified {
         rec.directory_seq = bundle_owner_dir_seq;

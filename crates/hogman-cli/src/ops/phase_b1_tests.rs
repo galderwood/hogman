@@ -167,7 +167,7 @@ impl LivePenFixture {
 
         let client = RegistryClient::new(reg_url.clone(), true).unwrap();
         client
-            .create_pen(&owner_sk, &genesis, &[])
+            .create_pen(&owner_sk, &genesis, &[], None)
             .await
             .unwrap();
         let state = AuthorityState::from_genesis(genesis).unwrap();

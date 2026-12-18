@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use hogman_dag::{
     AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
     EntryHash, FreshnessAttestation, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair,
-    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SigAlg, SubPenId,
-    WrapAlg, X25519_KEY_LEN,
+    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SigAlg,
+    SignupAdmissionVoucher, SubPenId, WrapAlg, X25519_KEY_LEN,
 };
 
 use crate::{CliError, Result};
@@ -427,6 +427,10 @@ pub struct PenClientRecord {
     /// for `ns1` (`challenge-dns`) ACME DNS-01 issuance (`R3-ops-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<PenSlugBinding>,
+    /// Optional Ed25519-signed V2 signup admission voucher persisted for `hostd.json`
+    /// (`ns1` initial pen-slug binding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_voucher: Option<SignupAdmissionVoucher>,
     /// Latest recovery-signed zero-CBOR [`FreshnessAttestation`] (`M1`, 90-day TTL)
     /// proving minimum `(owner_epoch, recovery_epoch, head_seq, head_hash)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,6 +513,7 @@ impl fmt::Debug for PenClientRecord {
                 &self.owner_signed_relay_urls.len(),
             )
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field(
                 "has_freshness_attestation",
                 &self.freshness_attestation.is_some(),
@@ -571,6 +576,7 @@ impl PenClientRecord {
             allowed_relay_urls,
             owner_signed_relay_urls: Vec::new(),
             pen_slug_binding: None,
+            admission_voucher: None,
             freshness_attestation: None,
             hostd_config_path: None,
             status: PenLifecycleStatus::Active,
@@ -627,6 +633,7 @@ impl PenClientRecord {
             allowed_relay_urls: Vec::new(),
             owner_signed_relay_urls: Vec::new(),
             pen_slug_binding: None,
+            admission_voucher: None,
             freshness_attestation: None,
             hostd_config_path: None,
             status: PenLifecycleStatus::Active,

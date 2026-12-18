@@ -203,21 +203,23 @@ pub(super) fn install(
         }
     }
 
-    let note = if req.kind == ServiceKind::Hostd {
+    let (started, note) = if req.kind == ServiceKind::Hostd {
         let cfg_path = req
             .hostd_config
             .clone()
             .unwrap_or_else(|| env.state_dir.join("hostd.json"));
-        if !cfg_path.exists() {
+        let cfg_exists = cfg_path.exists();
+        let note = if !cfg_exists {
             Some(format!(
                 "hostd config {} does not exist yet; run `hogman hostd init-config` once approved",
                 cfg_path.display()
             ))
         } else {
             None
-        }
+        };
+        (cfg_exists, note)
     } else {
-        None
+        (true, None)
     };
 
     Ok(ServiceInstallOutcome::Installed {
@@ -227,7 +229,7 @@ pub(super) fn install(
         unit_path: path_str,
         wants_symlink_path: None,
         binary_path: verified_bin.display().to_string(),
-        started: true,
+        started,
         note,
     })
 }

@@ -895,7 +895,7 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     ));
 
     root_bundle
-        .verify(
+        .verify_unpinned_no_rollback_protection(
             &pen.group_id,
             &root_gid,
             &host_pk,
@@ -906,7 +906,7 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
 
     let sub_bundle = pen.state.acme_grant_proof_bundle(&sub_gid).unwrap();
     sub_bundle
-        .verify(
+        .verify_unpinned_no_rollback_protection(
             &pen.group_id,
             &sub_gid,
             &host_pk,
@@ -918,7 +918,7 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     // Expiry enforcement at both AuthorityState and AcmeGrantProofBundle layers!
     assert!(
         root_bundle
-            .verify(
+            .verify_unpinned_no_rollback_protection(
                 &pen.group_id,
                 &root_gid,
                 &host_pk,
@@ -981,7 +981,13 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     let att_bundle = attacker_pen.state.acme_grant_proof_bundle(&att_gid).unwrap();
     assert!(
         att_bundle
-            .verify(&pen.group_id, &att_gid, &att_host.public_key(), None, None)
+            .verify_unpinned_no_rollback_protection(
+                &pen.group_id,
+                &att_gid,
+                &att_host.public_key(),
+                None,
+                None
+            )
             .is_err(),
         "forged bundle with different Genesis keys must fail deterministic group_id check"
     );

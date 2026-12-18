@@ -11,8 +11,8 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::{
-    Ed25519PublicKey, EntryHash, GroupId, PenSlugBinding, derive_pen_transport_key,
-    sign_pen_slug_binding,
+    Ed25519PublicKey, EntryHash, GroupId, PenSlugBinding, SignupAdmissionVoucher,
+    derive_pen_transport_key, sign_pen_slug_binding,
 };
 
 use crate::state::{ClientStore, KeychainStore, validate_control_plane_url};
@@ -89,6 +89,8 @@ struct HostdConfigJson {
     acme: Option<HostdAcmeJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pen_slug_binding: Option<PenSlugBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_voucher: Option<SignupAdmissionVoucher>,
     registry_watch: HostdRegistryWatchJson,
     shares: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +234,28 @@ pub fn init_hostd_config(
         }
     }
 
+    let admission_voucher = match rec.admission_voucher {
+        Some(ref v) => {
+            v.validate().map_err(|err| {
+                anyhow::anyhow!(
+                    "stored admission_voucher for pen '{}' failed validation: {err}",
+                    rec.pen_slug
+                )
+            })?;
+            if v.group_id != rec.group_id.to_hex() || v.pen_slug != rec.pen_slug {
+                bail!(
+                    "stored admission_voucher (group_id={}, pen_slug={:?}) does not match pen '{}' ({})",
+                    v.group_id,
+                    v.pen_slug,
+                    rec.pen_slug,
+                    rec.group_id.to_hex()
+                );
+            }
+            Some(v.clone())
+        }
+        None => None,
+    };
+
     let cfg = HostdConfigJson {
         group_id: rec.group_id,
         pen_apex: rec.pen_apex.clone(),
@@ -247,6 +271,7 @@ pub fn init_hostd_config(
         acme_storage_dir,
         acme: acme_block,
         pen_slug_binding: pen_slug_binding.clone(),
+        admission_voucher,
         registry_watch: HostdRegistryWatchJson {
             registry_url: rec.registry_url,
             initial_backoff_ms: 1_000,

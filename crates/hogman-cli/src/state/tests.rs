@@ -62,6 +62,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         allowed_relay_urls: vec![Url::parse("https://relay.example").unwrap()],
         owner_signed_relay_urls: Vec::new(),
         pen_slug_binding: None,
+        admission_voucher: None,
         freshness_attestation: None,
         hostd_config_path: None,
         status: PenLifecycleStatus::Active,

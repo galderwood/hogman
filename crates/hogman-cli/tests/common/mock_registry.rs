@@ -25,8 +25,9 @@ use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature,
     EncryptedInviteBundle, EntryHash, EquivocationOutcome, FetchToken, FetchTokenHash, GroupId,
     HOST_SHARES_MAX_BYTES, INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, LogOp,
-    RevocationAck, SignedDirectorySnapshot, SignedHostShares, SignedLogEntry, StrictV2Verifier,
-    SubmitToken, SubmitTokenHash, WrapBlobKey, WrappedGmk, hash_fetch_token, verify_submit_token,
+    RevocationAck, SignedDirectorySnapshot, SignedHostShares, SignedLogEntry,
+    SignupAdmissionVoucher, StrictV2Verifier, SubmitToken, SubmitTokenHash, WrapBlobKey,
+    WrappedGmk, hash_fetch_token, verify_submit_token,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -63,6 +64,13 @@ pub struct MockFaults {
     pub directory_status: Option<(StatusCode, String)>,
     /// If set, `GET /v2/pens/{group_id}/directory` returns `200 OK` with this raw CBOR body.
     pub directory_raw_body: Option<Vec<u8>>,
+    /// If `true`, `POST /v2/pens` requires a structurally valid `admission_voucher` whose
+    /// `group_id` matches the submitted Genesis entry (failing closed with `403 Forbidden`).
+    pub require_admission_voucher: bool,
+    /// If set, `POST /v2/pens` immediately returns `(status, json_error)`.
+    pub create_pen_status: Option<(StatusCode, String)>,
+    /// If set, `PUT /v2/pens/{group_id}/directory` immediately returns `(status, json_error)`.
+    pub put_directory_status: Option<(StatusCode, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +145,8 @@ struct MockPen {
     /// `host_pubkey -> (gmk_epoch, shares_seq, canonical_cbor)`
     host_shares: HashMap<Ed25519PublicKey, (u64, u64, Vec<u8>)>,
     revocation_acks: HashMap<Ed25519PublicKey, (i64, Vec<u8>)>,
+    admission_voucher: Option<SignupAdmissionVoucher>,
+    plan_tier: String,
     watch_tx: broadcast::Sender<WatchEvent>,
     dir_watch_tx: watch::Sender<Option<DirectoryUpdateEvent>>,
     host_shares_watch_tx: watch::Sender<Option<HostSharesUpdateEvent>>,
@@ -239,6 +249,31 @@ impl MockRegistry {
     /// Updates fault-injection hooks atomically.
     pub fn set_faults(&self, faults: MockFaults) {
         self.inner.lock().unwrap().faults = faults;
+    }
+
+    /// Requires a structurally valid matching `admission_voucher` on `POST /v2/pens`.
+    pub fn set_require_admission_voucher(&self, required: bool) {
+        self.inner.lock().unwrap().faults.require_admission_voucher = required;
+    }
+
+    /// Injects (or clears) an HTTP error fault on `POST /v2/pens`.
+    pub fn set_create_pen_status(&self, fault: Option<(StatusCode, String)>) {
+        self.inner.lock().unwrap().faults.create_pen_status = fault;
+    }
+
+    /// Injects (or clears) an HTTP error fault on `PUT /v2/pens/{group_id}/directory`.
+    pub fn set_put_directory_status(&self, fault: Option<(StatusCode, String)>) {
+        self.inner.lock().unwrap().faults.put_directory_status = fault;
+    }
+
+    /// Returns the `SignupAdmissionVoucher` captured on `POST /v2/pens` for `group_id`, if any.
+    pub fn pen_admission_voucher(&self, group_id: GroupId) -> Option<SignupAdmissionVoucher> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pens
+            .get(&group_id)
+            .and_then(|p| p.admission_voucher.clone())
     }
 
     /// Returns the number of active log entries stored for `group_id`.
@@ -414,10 +449,13 @@ struct WrapUpload {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePenRequest {
     entry_cbor_hex: String,
     #[serde(default)]
     wraps: Vec<WrapUpload>,
+    #[serde(default)]
+    admission_voucher: Option<SignupAdmissionVoucher>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,7 +793,7 @@ fn build_entries_page_json(
         "recovery_epoch": pen.state.recovery_epoch(),
         "gmk_epoch": pen.state.gmk_epoch(),
         "frozen": pen.state.is_frozen(),
-        "plan_tier": "free",
+        "plan_tier": pen.plan_tier,
         "pinned_relay_url": pinned_relay_url,
         "allowed_relay_urls": allowed_relay_urls,
         "entries": wire_entries,
@@ -851,6 +889,29 @@ async fn handle_create_pen(
     };
 
     let mut guard = st.inner.lock().unwrap();
+    if let Some((status, ref msg)) = guard.faults.create_pen_status {
+        return err_resp(status, msg.clone());
+    }
+    if let Some(ref voucher) = req.admission_voucher {
+        if let Err(err) = voucher.validate() {
+            return err_resp(StatusCode::FORBIDDEN, format!("invalid admission_voucher: {err}"));
+        }
+        if voucher.group_id != group_id.to_hex() {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "admission voucher group_id does not match Genesis group_id",
+            );
+        }
+    } else if guard.faults.require_admission_voucher {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "signed signup admission voucher is required",
+        );
+    }
+    let plan_tier = match req.admission_voucher.as_ref().map(|v| v.tier.as_str()) {
+        Some("paid" | "work") => "paid".to_owned(),
+        _ => "free".to_owned(),
+    };
     if guard.pens.contains_key(&group_id) {
         return err_resp(StatusCode::CONFLICT, "pen already exists");
     }
@@ -881,7 +942,8 @@ async fn handle_create_pen(
     let (host_shares_watch_tx, _) = watch::channel(None);
     let (watch_auth_tx, _) = watch::channel(0u64);
 
-    let resp_json = commit_response_json(&state, entry_hash, &guard.fleet_relay_urls);
+    let mut resp_json = commit_response_json(&state, entry_hash, &guard.fleet_relay_urls);
+    resp_json["plan_tier"] = serde_json::json!(plan_tier);
     guard.pens.insert(
         group_id,
         MockPen {
@@ -893,6 +955,8 @@ async fn handle_create_pen(
             directory: None,
             host_shares: HashMap::new(),
             revocation_acks: HashMap::new(),
+            admission_voucher: req.admission_voucher,
+            plan_tier,
             watch_tx,
             dir_watch_tx,
             host_shares_watch_tx,
@@ -1362,6 +1426,9 @@ async fn handle_put_directory(
     }
 
     let mut guard = st.inner.lock().unwrap();
+    if let Some((status, ref msg)) = guard.faults.put_directory_status {
+        return err_resp(status, msg.clone());
+    }
     let Some(pen) = guard.pens.get_mut(&group_id) else {
         return err_resp(StatusCode::NOT_FOUND, "pen not found");
     };

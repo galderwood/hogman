@@ -214,6 +214,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: Url::parse("https://registry.example").unwrap(),
             initial_backoff_ms: 1_000,
@@ -1532,4 +1533,64 @@ fn hostd_config_validates_pen_slug_binding_and_round_trips_json() {
         .truncate(32);
     assert!(bad_sig.validate().is_err());
     let _: PenSlugBinding = binding;
+}
+
+#[test]
+fn hostd_config_validates_admission_voucher_and_round_trips_json() {
+    use hogman_dag::{Ed25519SecretKey, GroupId, SignupAdmissionVoucher, sign_pen_slug_binding};
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let mut cfg = base_test_config(&"22".repeat(32));
+    let gid = cfg.group_id;
+    let binding = sign_pen_slug_binding(&owner_sk, gid, 1, "myfarm-k7m2").unwrap();
+    let voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid.to_hex(),
+        pen_slug: "myfarm-k7m2".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: 1_750_000_000,
+        expires_at: 1_750_000_900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "cd".repeat(64),
+    };
+
+    cfg.pen_slug_binding = Some(binding);
+    cfg.admission_voucher = Some(voucher.clone());
+    cfg.validate()
+        .expect("matching admission_voucher must pass HostdConfig::validate");
+
+    // JSON round-trip preserves admission_voucher cleanly.
+    let json_str = serde_json::to_string(&cfg).unwrap();
+    let parsed: HostdConfig = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed.admission_voucher, Some(voucher.clone()));
+
+    // Mismatched group_id fails closed.
+    let mut wrong_gid = cfg.clone();
+    wrong_gid.admission_voucher.as_mut().unwrap().group_id = GroupId([0x99; 32]).to_hex();
+    assert!(wrong_gid.validate().is_err());
+
+    // Mismatched pen_slug vs pen_slug_binding fails closed.
+    let mut wrong_slug = cfg.clone();
+    wrong_slug.admission_voucher.as_mut().unwrap().pen_slug = "other-k7m2".to_owned();
+    assert!(wrong_slug.validate().is_err());
+
+    // Mismatched pen_slug vs inline share FQDN fails closed even when pen_slug_binding is None.
+    let mut wrong_share_slug = cfg.clone();
+    wrong_share_slug.pen_slug_binding = None;
+    wrong_share_slug.shares.push(ShareConfig {
+        fqdn: "app--other-k7m2.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: Url::parse("http://127.0.0.1:8080").unwrap(),
+            upstream_host: None,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+    });
+    assert!(wrong_share_slug.validate().is_err());
+
+    // Structurally malformed voucher fails closed.
+    let mut bad_tier = cfg;
+    bad_tier.admission_voucher.as_mut().unwrap().tier = "invalid".to_owned();
+    assert!(bad_tier.validate().is_err());
 }

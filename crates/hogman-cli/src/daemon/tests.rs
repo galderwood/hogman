@@ -810,7 +810,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     state.apply_entry(add_alice.clone(), None).unwrap();
 
     let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    reg_client.create_pen(&sk_owner, &genesis, &[]).await.unwrap();
+    reg_client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
     reg_client
         .append_entry(&sk_owner, &group_id, &add_alice, None, &[])
         .await
@@ -1645,7 +1645,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
     let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
     reg_client
-        .create_pen(&sk_owner, &genesis, &[])
+        .create_pen(&sk_owner, &genesis, &[], None)
         .await
         .expect("create pen");
     use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore};

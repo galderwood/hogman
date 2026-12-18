@@ -538,7 +538,7 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     let client = RegistryClient::new(registry_url, true).unwrap();
     let genesis_entry = fix.state.entry(1).unwrap().clone();
     client
-        .create_pen(&fix.sk_owner, &genesis_entry, &[])
+        .create_pen(&fix.sk_owner, &genesis_entry, &[], None)
         .await
         .unwrap();
 
@@ -893,7 +893,7 @@ async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pin
     let client = RegistryClient::new(rogue_url, true).unwrap();
     let genesis = fix.state.entry(1).unwrap().clone();
     client
-        .create_pen(&fix.sk_owner, &genesis, &[])
+        .create_pen(&fix.sk_owner, &genesis, &[], None)
         .await
         .expect("register genesis");
 
@@ -1513,4 +1513,334 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
             .allowed_relay_urls
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_on_sync() {
+    use hogman_dag::{
+        AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION,
+        RotateOwnerOp, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+        compute_key_commit, derive_pen_transport_key, encrypt_directory, sign_acme_owner_rotate,
+        sign_device_pop, sign_epoch_freshness_attestation, sign_genesis_freshness_attestation,
+        sign_pen_slug_binding, wrap_gmk,
+    };
+
+    use crate::registry_client::WrapUpload;
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
+    use super::{
+        load_or_init_master_seed, set_pen_relays, store_device_hybrid_kem, store_pen_gmk,
+        sync_pen_once, unix_now_secs,
+    };
+
+    let work = TempDirGuard::new("cutover-4487-epoch-clear");
+    let owner_dir = work.path().join("owner");
+    let client_a_dir = work.path().join("client-clear");
+    let client_b_dir = work.path().join("client-replace");
+    let registry =
+        MockRegistry::start_with_relays(vec!["https://fallback-relay.hogman.example".to_owned()])
+            .await;
+    let reg_url = registry.public_url().clone();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+
+    let owner1 = Ed25519SecretKey::generate().unwrap();
+    let owner2 = Ed25519SecretKey::generate().unwrap();
+    let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner1.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let now = unix_now_secs();
+
+    // Provision founding client device A (will sync across epoch 1 -> 2 when epoch-2 owner runs --clear).
+    let kc_a = LocalFileKeychain::open(client_a_dir.join("keys")).unwrap();
+    let seed_a = load_or_init_master_seed(&kc_a).unwrap();
+    let sk_a = derive_pen_transport_key(&seed_a, &gid);
+    let kem_a = HybridKemKeyPair::generate().unwrap();
+    let ek_a = kem_a.public_key().unwrap();
+    store_device_hybrid_kem(&kc_a, gid, &kem_a).unwrap();
+
+    let gmk1 = Gmk::generate().unwrap();
+    let epoch1_relays = vec![Url::parse("https://epoch1-relay.hogman.example").unwrap()];
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner1.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner1.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: sk_a.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: ek_a.clone(),
+            initial_device_pop: sign_device_pop(&sk_a, &gid, &ek_a).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(&gmk1, &ek_a, &gid, 1, 1, &sk_a.public_key()).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
+            key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &gid,
+                1,
+                1,
+                1,
+                &owner1.public_key(),
+                &DirectorySnapshot {
+                    pen_name: "Clear Epoch Pen".to_owned(),
+                    pen_slug: "clearpen".to_owned(),
+                    pen_slug_binding: Some(
+                        sign_pen_slug_binding(&owner1, gid, 1, "clearpen").unwrap(),
+                    ),
+                    allowed_relay_urls: vec!["https://epoch1-relay.hogman.example".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                gid,
+                now - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner1)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    reg_client
+        .create_pen(&owner1, &genesis, &[], None)
+        .await
+        .expect("register genesis");
+
+    // Epoch-1 owner explicitly sets relays R at dir_seq=1.
+    let ep1_dir = SignedDirectorySnapshot::sign(
+        &owner1,
+        gid,
+        1,
+        1,
+        1,
+        &gmk1,
+        &DirectorySnapshot {
+            pen_name: "Clear Epoch Pen".to_owned(),
+            pen_slug: "clearpen".to_owned(),
+            pen_slug_binding: Some(sign_pen_slug_binding(&owner1, gid, 1, "clearpen").unwrap()),
+            allowed_relay_urls: vec!["https://epoch1-relay.hogman.example".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    reg_client
+        .put_directory(&gid, &owner1, &ep1_dir.to_canonical_cbor().unwrap())
+        .await
+        .expect("put epoch-1 signed directory");
+
+    // Persist client A synced at epoch 1 with owner_signed_relay_urls = [epoch1-relay].
+    let mut store_a = ClientStore::open(client_a_dir.clone()).unwrap();
+    let mut rec_a = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "clearpen".to_owned(),
+        "p.hogpen.network".to_owned(),
+        sk_a.public_key(),
+        owner1.public_key(),
+        rb.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        state.head_hash(),
+        reg_url.clone(),
+        epoch1_relays.clone(),
+        None,
+    );
+    rec_a.owner_signed_relay_urls = epoch1_relays.clone();
+    rec_a.directory_seq = 1;
+    store_a.upsert_pen(rec_a).unwrap();
+
+    // RotateOwner (epoch 1 -> epoch 2) with gmk2 and wrap for client A.
+    let gmk2 = Gmk::generate().unwrap();
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rb.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&gid, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &gid, 2, 2, &rb.pk_recovery).unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &gid,
+                2,
+                2,
+                2,
+                &owner2.public_key(),
+                &DirectorySnapshot {
+                    pen_name: "Clear Epoch Pen".to_owned(),
+                    pen_slug: "clearpen".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(&rb.sk_recovery, &gid, 2, &owner2.public_key()),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rb.sk_recovery,
+                gid,
+                2,
+                1,
+                1,
+                *state.head_hash().as_bytes(),
+                now - 30,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&rb.sk_recovery)
+    .unwrap();
+    state.apply_entry(rot_entry.clone(), None).unwrap();
+    let wrap_a_ep2 = wrap_gmk(&gmk2, &ek_a, &gid, 2, 2, &sk_a.public_key()).unwrap();
+    reg_client
+        .append_entry(
+            &rb.sk_recovery,
+            &gid,
+            &rot_entry,
+            None,
+            &[WrapUpload::from_wrapped_gmk(2, 2, &sk_a.public_key(), &wrap_a_ep2).unwrap()],
+        )
+        .await
+        .expect("append RotateOwner(2)");
+
+    // Epoch-2 owner runs `set_pen_relays(..., &[], ...)` (`--clear`), publishing `[]` at epoch 2 dir_seq=1.
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    owner_kc
+        .store_secret(
+            &KeychainSlot::owner_key(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            owner2.as_bytes(),
+        )
+        .unwrap();
+    store_pen_gmk(&owner_kc, gid, &gmk2).unwrap();
+    let mut owner_rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "clearpen".to_owned(),
+        "p.hogpen.network".to_owned(),
+        sk_a.public_key(),
+        owner1.public_key(),
+        rb.pk_recovery,
+        2,
+        1,
+        2,
+        2,
+        state.head_hash(),
+        reg_url.clone(),
+        epoch1_relays.clone(),
+        None,
+    );
+    owner_rec.pk_owner = owner2.public_key();
+    owner_rec.owner_signed_relay_urls = epoch1_relays.clone();
+    owner_store.upsert_pen(owner_rec).unwrap();
+    owner_store.save_pen_authority_log(&state).unwrap();
+
+    let clear_out = set_pen_relays(&mut owner_store, &owner_kc, "clearpen", &[], false, true)
+        .await
+        .expect("epoch-2 owner --clear publishes empty relay list");
+    assert_eq!(clear_out.owner_epoch, 2);
+    assert_eq!(clear_out.dir_seq, 1);
+    assert!(clear_out.owner_signed_relay_urls.is_empty());
+
+    // Client A (still on epoch 1 with retired owner_signed_relay_urls = R) syncs directly across
+    // epoch 1 -> epoch 2 and MUST clear owner_signed_relay_urls cleanly and adopt fallback relays!
+    let synced_a = sync_pen_once(&mut store_a, &kc_a, "clearpen", None, false, true)
+        .await
+        .expect("client syncing across epoch 1 -> 2 succeeds");
+    assert_eq!(synced_a.owner_epoch, 2);
+    assert_eq!(synced_a.directory_seq, 1);
+    assert_eq!(
+        synced_a.allowed_relay_urls,
+        vec!["https://fallback-relay.hogman.example".to_owned()]
+    );
+    let rec_a_after = store_a.get_pen(&gid).unwrap();
+    assert!(
+        rec_a_after.owner_signed_relay_urls.is_empty(),
+        "epoch-2 owner --clear MUST clear retired epoch-1 owner_signed_relay_urls on epoch 1 -> 2 sync"
+    );
+    assert_eq!(
+        rec_a_after.allowed_relay_urls,
+        vec![Url::parse("https://fallback-relay.hogman.example").unwrap()]
+    );
+
+    // Also verify replacing with non-empty epoch-2 relays on an epoch 1 -> 2 jump.
+    let epoch2_relays = vec![Url::parse("https://epoch2-relay.hogman.example").unwrap()];
+    set_pen_relays(
+        &mut owner_store,
+        &owner_kc,
+        "clearpen",
+        &epoch2_relays,
+        false,
+        true,
+    )
+    .await
+    .expect("epoch-2 owner publishes new relays");
+
+    // Seed client B on epoch 1 sharing client A's enrolled keys, then sync directly to epoch 2.
+    let mut store_b = ClientStore::open(client_b_dir.clone()).unwrap();
+    let mut rec_b = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "clearpen".to_owned(),
+        "p.hogpen.network".to_owned(),
+        sk_a.public_key(),
+        owner1.public_key(),
+        rb.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        genesis.entry_hash().unwrap(),
+        reg_url,
+        epoch1_relays.clone(),
+        None,
+    );
+    rec_b.owner_signed_relay_urls = epoch1_relays;
+    rec_b.directory_seq = 1;
+    store_b.upsert_pen(rec_b).unwrap();
+
+    let synced_b = sync_pen_once(&mut store_b, &kc_a, "clearpen", None, false, true)
+        .await
+        .expect("client B syncing epoch 1 -> 2 replaces retired relays with epoch-2 relays");
+    assert_eq!(
+        synced_b.allowed_relay_urls,
+        vec!["https://epoch2-relay.hogman.example".to_owned()]
+    );
+    assert_eq!(
+        store_b.get_pen(&gid).unwrap().owner_signed_relay_urls,
+        epoch2_relays
+    );
+
+    registry.shutdown().await;
 }

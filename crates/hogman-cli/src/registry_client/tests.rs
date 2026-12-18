@@ -618,7 +618,7 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
     .sign(&sk_owner)
     .unwrap();
     let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
-    let created = client.create_pen(&sk_owner, &genesis, &[]).await.unwrap();
+    let created = client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
     assert_eq!(created.seq, 1);
 
     // 2. Register 1-key invite with encrypted bundle.
@@ -831,7 +831,7 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
     .sign(&sk_owner)
     .unwrap();
 
-    client.create_pen(&sk_owner, &genesis, &[]).await.unwrap();
+    client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
 
     let payload = HostSharesPayload {
         group_id,

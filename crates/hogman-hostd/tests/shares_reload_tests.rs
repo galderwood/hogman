@@ -212,6 +212,7 @@ fn make_hostd_config(
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
+        admission_voucher: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -883,7 +884,7 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
     let forged_ep2 = sign_pen_slug_binding(&attacker_sk, group_id, 2, "mypen").unwrap();
     write_cfg_json(Some(&forged_ep2));
     assert!(
-        hostd.reload_pen_slug_binding().await.is_err(),
+        hostd.reload_pen_admission().await.is_err(),
         "forged pen_slug_binding MUST fail closed on reload"
     );
     assert_eq!(
@@ -895,4 +896,181 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
     cancel.cancel();
     run_task.await.unwrap().unwrap();
     up_cancel.cancel();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and_rejects_mismatched_pairs()
+{
+    use hogman_dag::{SignupAdmissionVoucher, sign_pen_slug_binding};
+
+    let tmp = TempTestDir::new("l1-sighup-admission-pair");
+    let shares_path = tmp.0.join("shares.json");
+    let pid_path = tmp.0.join("hostd.pid");
+    let cfg_path = tmp.0.join("hostd.json");
+    let key_path = tmp.0.join("hostd.key");
+
+    let (group_id, owner_sk, host_sk, state) = make_test_pen();
+    let owner_pk = owner_sk.public_key();
+    let genesis_hash_hex = state.genesis_hash().to_hex();
+
+    write_strict_owner_file(
+        &key_path,
+        format!("{}\n", hex::encode(host_sk.as_bytes())).as_bytes(),
+        4096,
+    )
+    .unwrap();
+
+    let binding_a = sign_pen_slug_binding(&owner_sk, group_id, 1, "penone").unwrap();
+    let voucher_a = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: group_id.to_hex(),
+        pen_slug: "penone".to_owned(),
+        tier: "paid".to_owned(),
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_000_900,
+        nonce: "11".repeat(16),
+        signature_hex: "aa".repeat(64),
+    };
+    let binding_b = sign_pen_slug_binding(&owner_sk, group_id, 1, "pentwo").unwrap();
+    let voucher_b = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: group_id.to_hex(),
+        pen_slug: "pentwo".to_owned(),
+        tier: "work".to_owned(),
+        issued_at: 1_700_001_000,
+        expires_at: 1_700_001_900,
+        nonce: "22".repeat(16),
+        signature_hex: "bb".repeat(64),
+    };
+
+    let write_cfg_json = |binding: Option<&hogman_dag::PenSlugBinding>,
+                          voucher: Option<&SignupAdmissionVoucher>| {
+        let json = serde_json::json!({
+            "group_id": group_id.to_hex(),
+            "pen_apex": TEST_APEX,
+            "host_secret_key_file": key_path,
+            "pinned_genesis_hash": genesis_hash_hex,
+            "pinned_pk_owner": owner_pk.to_hex(),
+            "min_owner_epoch": 1,
+            "allowed_relay_urls": [],
+            "allow_relay_disabled": true,
+            "allow_insecure_http": false,
+            "bind_addrs": ["127.0.0.1:0"],
+            "pen_slug_binding": binding,
+            "admission_voucher": voucher,
+            "shares": [],
+            "shares_file": shares_path,
+            "pid_file": pid_path,
+        });
+        write_strict_owner_file(
+            &cfg_path,
+            serde_json::to_vec_pretty(&json).unwrap().as_slice(),
+            1024 * 1024,
+        )
+        .unwrap();
+    };
+
+    // 1. Start hostd with no pen_slug_binding and no admission_voucher.
+    write_cfg_json(None, None);
+    let loaded_cfg = HostdConfig::load_from_file(&cfg_path).expect("load initial hostd.json");
+    let hostd = HostdServer::start(loaded_cfg, state, ShareCertResolver::new())
+        .await
+        .expect("start hostd");
+    assert_eq!(hostd.active_pen_slug_binding(), None);
+    assert_eq!(hostd.active_admission_voucher(), None);
+
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&hostd);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Write valid matching (binding_a, voucher_a) and send real SIGHUP -> BOTH reload atomically!
+    write_cfg_json(Some(&binding_a), Some(&voucher_a));
+    let pid = read_pid_file(&pid_path).expect("read hostd.pid");
+    assert!(
+        std::process::Command::new("/bin/kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .expect("send SIGHUP")
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_a)
+            || hostd.active_admission_voucher().as_ref() != Some(&voucher_a)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SIGHUP MUST reload both pen_slug_binding and admission_voucher atomically");
+
+    // 3a. Mismatched pen_slug between binding_b ("pentwo") and voucher_a ("penone") MUST fail closed
+    //     WITHOUT mutating EITHER live pen_slug_binding OR live admission_voucher!
+    write_cfg_json(Some(&binding_b), Some(&voucher_a));
+    assert!(
+        hostd.reload_pen_admission().await.is_err(),
+        "mismatched (pen_slug_binding, admission_voucher) pair MUST fail closed"
+    );
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
+
+    // 3b. Structurally invalid voucher (bad version) paired with valid binding_b MUST fail closed
+    //     WITHOUT mutating live state!
+    let mut bad_voucher = voucher_b.clone();
+    bad_voucher.version = "v99".to_owned();
+    write_cfg_json(Some(&binding_b), Some(&bad_voucher));
+    assert!(
+        hostd.reload_pen_admission().await.is_err(),
+        "structurally invalid admission_voucher MUST fail closed"
+    );
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
+
+    // 3c. Voucher with wrong group_id paired with valid binding_b MUST fail closed!
+    let mut wrong_gid_voucher = voucher_b.clone();
+    wrong_gid_voucher.group_id = "ff".repeat(32);
+    write_cfg_json(Some(&binding_b), Some(&wrong_gid_voucher));
+    assert!(
+        hostd.reload_pen_admission().await.is_err(),
+        "admission_voucher with mismatched group_id MUST fail closed"
+    );
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
+
+    // 3d. Forged pen_slug_binding paired with valid voucher_b MUST fail closed WITHOUT swapping voucher_b!
+    let attacker_sk = Ed25519SecretKey::generate().unwrap();
+    let forged_binding_b = sign_pen_slug_binding(&attacker_sk, group_id, 1, "pentwo").unwrap();
+    write_cfg_json(Some(&forged_binding_b), Some(&voucher_b));
+    assert!(
+        hostd.reload_pen_admission().await.is_err(),
+        "forged pen_slug_binding paired with valid voucher MUST fail closed atomically"
+    );
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
+
+    // 4. Write valid matching (binding_b, voucher_b) and send SIGHUP -> BOTH swap atomically!
+    write_cfg_json(Some(&binding_b), Some(&voucher_b));
+    assert!(
+        std::process::Command::new("/bin/kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .expect("send second SIGHUP")
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_b)
+            || hostd.active_admission_voucher().as_ref() != Some(&voucher_b)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SIGHUP MUST atomically swap updated matching (binding_b, voucher_b) pair");
+
+    cancel.cancel();
+    run_task.await.unwrap().unwrap();
 }

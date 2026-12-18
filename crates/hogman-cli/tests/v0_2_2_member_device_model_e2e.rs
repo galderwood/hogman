@@ -1455,7 +1455,11 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         None,
     )
     .await;
-    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 2);
+    // R2-A: SubPenRemoveMember leaves earlier Sub-Pen grants inert while non-member rather than
+    // adding them to revoked_grants; re-adding `alice-phone` reactivates the prior Sub-Pen grant
+    // alongside the new Sub-Pen grant and the Root-Pen grant (3 total), all atomically revoked by
+    // SetDeviceHost(false).
+    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 3);
     let st_after_dis = registry.authority_state(gid).unwrap();
     assert!(!st_after_dis.is_host_active(&alice2_pk));
     assert!(
@@ -1584,10 +1588,9 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
     assert!(st_post_kick.active_devices().contains_key(&bob_pk));
     assert!(
         !st_post_kick
-            .active_grants()
-            .values()
-            .any(|g| g.host_pubkey == alice2_pk),
-        "atomic kick --all must revoke server CertGrants"
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == alice2_pk),
+        "atomic kick --all must invalidate server CertGrants"
     );
 
     // Verify `owner_ek` survived the kick directory update and surviving member `bob` syncs cleanly!

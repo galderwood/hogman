@@ -14,12 +14,12 @@ use hogman_dag::{
     AuthorityState, CanonicalCbor, CommitOwnerEkOp, DirectorySnapshot, Ed25519PublicKey,
     Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg,
     SignedDirectorySnapshot, SignedHostShares, UnsignedLogEntry, compute_owner_ek_hash,
-    derive_pen_transport_key, normalize_member_handle, sanitize_device_name_for_render, unwrap_gmk,
+    derive_pen_transport_key, format_device_name_for_render, normalize_member_handle, unwrap_gmk,
 };
 
 use crate::registry_client::{EntriesMeta, RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
+    ClientStore, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
     validate_control_plane_url,
 };
 
@@ -39,9 +39,11 @@ use super::sync_reconstruct::{
     reconstruct_verified_state_for_record,
 };
 use super::{
-    apply_pinned_relay_hint, canonical_relay_url_str, load_device_hybrid_kem,
-    load_or_init_master_seed, load_owner_kem_keypair_opt, load_owner_secret_key, load_pen_gmk,
-    parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_pen_gmk, unix_now_secs,
+    apply_pinned_relay_hint, canonical_relay_url_str, delete_pending_owner_kem_keypair,
+    load_device_hybrid_kem, load_or_init_master_seed, load_owner_kem_keypair_opt,
+    load_owner_secret_key, load_pen_gmk, load_pending_owner_kem_keypair_opt,
+    parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_pen_gmk,
+    store_pending_owner_kem_keypair, unix_now_secs,
 };
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
@@ -78,12 +80,38 @@ pub struct SyncPenOutcome {
     /// NEVER triggers automatic `hogman-hostd` installation or startup.
     #[serde(default)]
     pub hosting_enabled_notice: bool,
+    /// Full persisted queue of unread [`PendingNotice`] items for this pen (both newly detected
+    /// and previously queued by background daemon syncs, `#4665` §2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_notices: Vec<PendingNotice>,
     /// True iff this Owner sync automatically upgraded a legacy pre-v0.2.2 pen by committing
     /// `CommitOwnerEk` and publishing `DirectorySnapshot.owner_ek`.
     #[serde(default)]
     pub committed_owner_ek: bool,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
+}
+
+/// Emits loud `tracing::warn!` entries in daemon sync paths whenever new security or lifecycle
+/// notices are recorded, WITHOUT clearing `PenClientRecord.pending_notices` (`#4665` §2).
+pub fn log_sync_pending_notices_warn(outcome: &SyncPenOutcome) {
+    for dev in &outcome.new_member_devices {
+        warn!(
+            pen = %outcome.pen_slug,
+            group_id = %outcome.group_id.to_hex(),
+            handle = %dev.handle,
+            device_name = %dev.device_name,
+            fingerprint = %dev.fingerprint,
+            "SECURITY NOTICE: new device added to your member account; run `hogman status` or `hogman sync` to inspect and contact your pen owner if unrecognized"
+        );
+    }
+    if outcome.hosting_enabled_notice {
+        warn!(
+            pen = %outcome.pen_slug,
+            group_id = %outcome.group_id.to_hex(),
+            "NOTICE: hosting was enabled for this device; run `hogman share` to start sharing"
+        );
+    }
 }
 
 /// Snapshot of local pen pins and keys loaded briefly under `store_lock` before lock-free
@@ -451,6 +479,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 &latest_rec,
                 err,
                 treat_pending_403_as_pending,
+                prepared.allow_insecure_http,
             )?;
             let state = store.load_pen_authority_log(&group_id).ok().flatten();
             Ok((outcome, state, None))
@@ -486,6 +515,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 allowed_relay_urls: Vec::new(),
                 new_member_devices: Vec::new(),
                 hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 directory: None,
             };
@@ -520,6 +550,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 allowed_relay_urls: Vec::new(),
                 new_member_devices: Vec::new(),
                 hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 directory: None,
             };
@@ -543,19 +574,21 @@ fn apply_pen_sync_result_with_hostd_init(
 
             let prev_is_host = latest_rec.is_host;
             let prev_head_seq = latest_rec.head_seq;
-            let prev_dir_snapshot = latest_rec.directory.clone();
             let now_is_host = state.is_host_active(&latest_rec.device_pubkey);
-            let hosting_enabled_notice = !prev_is_host && now_is_host;
 
             let now_unix = unix_now_secs();
             let target_registry = prepared.target_registry.clone();
             let mut outcome_dir = None;
             let mut outcome_dir_seq = 0u64;
             let mut refreshed_binding: Option<hogman_dag::PenSlugBinding> = None;
+            let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
+            let mut hosting_enabled_notice = false;
             let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
                 updated_rec.verify_authority_state(&state)?;
                 let prev_owner_epoch = updated_rec.owner_epoch;
                 let prev_gmk_epoch = updated_rec.gmk_epoch;
+                let prev_is_host_in_lock = updated_rec.is_host;
+                let prev_dir_in_lock = updated_rec.directory.clone();
                 let pending_invite_pin = updated_rec.pending_invite_owner_pin.clone();
                 if save_registry {
                     updated_rec.registry_url = target_registry;
@@ -754,11 +787,34 @@ fn apply_pen_sync_result_with_hostd_init(
                     now_unix,
                 )
                 .map_err(|err| crate::CliError::Config(err.to_string()))?;
+                // B2 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
+                // atomically alongside the directory update so daemon syncs never drop them.
+                let now_is_host_in_lock = state.is_host_active(&updated_rec.device_pubkey);
+                hosting_enabled_notice = !prev_is_host_in_lock && now_is_host_in_lock;
+                new_member_devices = detect_new_member_devices(
+                    &state,
+                    &updated_rec.device_pubkey,
+                    prev_dir_in_lock.as_ref(),
+                    effective_dir.as_ref(),
+                );
+                for dev in &new_member_devices {
+                    updated_rec.enqueue_pending_notice(PendingNotice::NewMemberDevice {
+                        handle: dev.handle.clone(),
+                        device_name: dev.device_name.clone(),
+                        device_pubkey_hex: dev.device_pubkey.to_hex(),
+                        fingerprint: dev.fingerprint.clone(),
+                    });
+                }
+                if hosting_enabled_notice {
+                    updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
+                }
+
                 outcome_dir = effective_dir;
                 outcome_dir_seq = effective_dir_seq;
                 Ok(())
             })?;
             let final_slug = persisted.pen_slug;
+            let persisted_pending_notices = persisted.pending_notices;
             let effective_relay_strings: Vec<String> = persisted
                 .allowed_relay_urls
                 .iter()
@@ -867,13 +923,6 @@ fn apply_pen_sync_result_with_hostd_init(
                 }
             }
 
-            let new_member_devices = detect_new_member_devices(
-                &state,
-                &latest_rec.device_pubkey,
-                prev_dir_snapshot.as_ref(),
-                outcome_dir.as_ref(),
-            );
-
             let outcome = SyncPenOutcome {
                 group_id,
                 pen_slug: final_slug,
@@ -891,6 +940,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 allowed_relay_urls: effective_relay_strings,
                 new_member_devices,
                 hosting_enabled_notice,
+                pending_notices: persisted_pending_notices,
                 committed_owner_ek: false,
                 directory: outcome_dir,
             };
@@ -929,7 +979,7 @@ fn detect_new_member_devices(
         {
             notices.push(NewMemberDeviceNotice {
                 handle: my_norm_handle.clone(),
-                device_name: sanitize_device_name_for_render(&profile.device_name),
+                device_name: format_device_name_for_render(&profile.device_name, pk),
                 device_pubkey: *pk,
                 fingerprint: format_device_fingerprint(pk),
             });
@@ -941,7 +991,41 @@ fn detect_new_member_devices(
 
 /// Automatically upgrades a legacy pre-v0.2.2 pen on Owner sync when `state.owner_ek_hash()` is
 /// `None` (or publishes missing `DirectorySnapshot.owner_ek` if already committed in Layer-0).
+///
+/// S8 safety contract:
+/// - Stages new `owner_kem` ONLY in `KeychainSlot::pending_owner_kem_key(group_id)` before posting
+///   `CommitOwnerEk` (reusing any already-staged key), promoting to `owner_kem_key` and deleting
+///   the pending slot ONLY after registry acceptance.
+/// - On HTTP 409 conflict, re-syncs the authority log and reconciles `state.owner_ek_hash()`
+///   against both pending and active KEM slots.
+/// - Best-effort / warn-only: ANY transient failure (402, conflict, pre-v0.2.2 registry rejecting
+///   op 16, network error) logs a warning and NEVER fails `hogman sync`.
 async fn maybe_upgrade_legacy_owner_ek(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    prepared: &PreparedPenSync,
+    outcome: &mut SyncPenOutcome,
+    state: &mut AuthorityState,
+) {
+    if let Err(err) = Box::pin(maybe_upgrade_legacy_owner_ek_inner(
+        store, keychain, prepared, outcome, state,
+    ))
+    .await
+    {
+        warn!(
+            group_id = %state.group_id().to_hex(),
+            pen = %outcome.pen_slug,
+            %err,
+            "legacy owner_ek auto-upgrade deferred; continuing sync"
+        );
+        eprintln!(
+            "Warning: legacy owner_ek upgrade deferred for pen '{}': {err}",
+            crate::cli::sanitize_cli_display(&outcome.pen_slug)
+        );
+    }
+}
+
+async fn maybe_upgrade_legacy_owner_ek_inner(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     prepared: &PreparedPenSync,
@@ -966,13 +1050,17 @@ async fn maybe_upgrade_legacy_owner_ek(
     )?;
 
     if state.owner_ek_hash().is_none() {
-        let owner_kem = HybridKemKeyPair::generate()?;
+        // Reuse any already-staged pending KEM keypair, or generate and stage in pending slot ONLY.
+        let owner_kem = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+            Some(staged) => staged,
+            None => {
+                let fresh = HybridKemKeyPair::generate()?;
+                store_pending_owner_kem_keypair(keychain, group_id, &fresh)?;
+                fresh
+            }
+        };
         let owner_ek = owner_kem.public_key()?;
         let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
-
-        // Persist `owner_dk` locally BEFORE appending `CommitOwnerEk` so a crash mid-flight
-        // never strands the pen with an unreachable committed `owner_ek_hash`.
-        store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
 
         let commit_entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
@@ -989,65 +1077,152 @@ async fn maybe_upgrade_legacy_owner_ek(
         }
         .sign(sk_owner)?;
 
-        state.apply_entry(commit_entry.clone(), None)?;
+        let mut next_state = state.clone();
+        next_state.apply_entry(commit_entry.clone(), None)?;
         store.persist_pending_op(&commit_entry)?;
-        client
+        match client
             .append_entry(sk_owner, &group_id, &commit_entry, None, &[])
-            .await?;
-        store.clear_pending_op(&group_id, commit_entry.body.seq)?;
-        store.mutate_pen_atomic(&group_id, |updated_rec| {
-            updated_rec.record_verified_authority_head(state);
-            Ok(())
-        })?;
-        store.save_pen_authority_log(state)?;
+            .await
+        {
+            Ok(_) => {
+                store.clear_pending_op(&group_id, commit_entry.body.seq)?;
+                // Promote pending -> active ONLY after registry accepted CommitOwnerEk!
+                store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+                delete_pending_owner_kem_keypair(keychain, group_id)?;
 
-        let hydrated =
-            load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner).await?;
-        let mut dir = hydrated.snapshot;
-        dir.owner_ek = Some(owner_ek);
-        let pub_out = publish_directory_with_state(
-            store,
-            keychain,
-            state,
-            Some(&client),
-            sk_owner,
-            dir,
-            hydrated.dir_seq.max(outcome.directory_seq),
-        )
-        .await?;
+                *state = next_state;
+                store.mutate_pen_atomic(&group_id, |updated_rec| {
+                    updated_rec.record_verified_authority_head(state);
+                    Ok(())
+                })?;
+                store.save_pen_authority_log(state)?;
 
-        outcome.head_seq = state.head_seq();
-        outcome.directory_seq = pub_out.dir_seq;
-        outcome.committed_owner_ek = true;
-        outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
-    } else if let Some(expected_hash) = state.owner_ek_hash()
-        && outcome
+                let hydrated =
+                    load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner)
+                        .await?;
+                let mut dir = hydrated.snapshot;
+                dir.owner_ek = Some(owner_ek);
+                let pub_out = publish_directory_with_state(
+                    store,
+                    keychain,
+                    state,
+                    Some(&client),
+                    sk_owner,
+                    dir,
+                    hydrated.dir_seq.max(outcome.directory_seq),
+                )
+                .await?;
+
+                outcome.head_seq = state.head_seq();
+                outcome.directory_seq = pub_out.dir_seq;
+                outcome.committed_owner_ek = true;
+                outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+            }
+            Err(append_err) => {
+                let _ = store.clear_pending_op(&group_id, commit_entry.body.seq);
+                if append_err.http_status() == Some(409) {
+                    // Concurrent CLI/daemon sync may have already committed CommitOwnerEk:
+                    // re-sync authority log and reconcile pending/active owner_kem slots.
+                    let (resynced_state, _) =
+                        sync_authority_state_from_registry(store, &client, sk_owner, &group_id)
+                            .await?;
+                    *state = resynced_state;
+                    outcome.head_seq = state.head_seq();
+                    if let Some(committed_hash) = state.owner_ek_hash() {
+                        let matched_ek = if compute_owner_ek_hash(&owner_ek)? == *committed_hash {
+                            store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+                            delete_pending_owner_kem_keypair(keychain, group_id)?;
+                            Some(owner_ek)
+                        } else if let Some(active_kem) =
+                            load_owner_kem_keypair_opt(keychain, group_id)?
+                        {
+                            let active_ek = active_kem.public_key()?;
+                            if compute_owner_ek_hash(&active_ek)? == *committed_hash {
+                                delete_pending_owner_kem_keypair(keychain, group_id)?;
+                                Some(active_ek)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ek) = matched_ek
+                            && outcome
+                                .directory
+                                .as_ref()
+                                .and_then(|d| d.owner_ek.as_ref())
+                                .and_then(|d_ek| compute_owner_ek_hash(d_ek).ok())
+                                .as_ref()
+                                != Some(committed_hash)
+                        {
+                            let hydrated = load_or_hydrate_directory(
+                                store,
+                                keychain,
+                                state,
+                                Some(&client),
+                                sk_owner,
+                            )
+                            .await?;
+                            let mut dir = hydrated.snapshot;
+                            dir.owner_ek = Some(ek);
+                            let pub_out = publish_directory_with_state(
+                                store,
+                                keychain,
+                                state,
+                                Some(&client),
+                                sk_owner,
+                                dir,
+                                hydrated.dir_seq.max(outcome.directory_seq),
+                            )
+                            .await?;
+                            outcome.directory_seq = pub_out.dir_seq;
+                            outcome.directory =
+                                store.get_pen(&group_id).and_then(|r| r.directory.clone());
+                        }
+                        return Ok(());
+                    }
+                }
+                return Err(append_err.into());
+            }
+        }
+    } else if let Some(expected_hash) = state.owner_ek_hash() {
+        // Recover from a crash between registry accept and local promotion of pending_owner_kem_key.
+        if let Some(pending_kem) = load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+            let pending_ek = pending_kem.public_key()?;
+            if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
+                store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
+                delete_pending_owner_kem_keypair(keychain, group_id)?;
+            }
+        }
+        if outcome
             .directory
             .as_ref()
             .and_then(|d| d.owner_ek.as_ref())
             .and_then(|ek| compute_owner_ek_hash(ek).ok())
             .as_ref()
             != Some(expected_hash)
-        && let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
-    {
-        let owner_ek = owner_kem.public_key()?;
-        if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
-            let hydrated =
-                load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner).await?;
-            let mut dir = hydrated.snapshot;
-            dir.owner_ek = Some(owner_ek);
-            let pub_out = publish_directory_with_state(
-                store,
-                keychain,
-                state,
-                Some(&client),
-                sk_owner,
-                dir,
-                hydrated.dir_seq.max(outcome.directory_seq),
-            )
-            .await?;
-            outcome.directory_seq = pub_out.dir_seq;
-            outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+            && let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
+        {
+            let owner_ek = owner_kem.public_key()?;
+            if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
+                let hydrated =
+                    load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner)
+                        .await?;
+                let mut dir = hydrated.snapshot;
+                dir.owner_ek = Some(owner_ek);
+                let pub_out = publish_directory_with_state(
+                    store,
+                    keychain,
+                    state,
+                    Some(&client),
+                    sk_owner,
+                    dir,
+                    hydrated.dir_seq.max(outcome.directory_seq),
+                )
+                .await?;
+                outcome.directory_seq = pub_out.dir_seq;
+                outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+            }
         }
     }
 
@@ -1089,7 +1264,7 @@ pub async fn sync_pen_once_with_hostd_init(
             &mut outcome,
             &mut state,
         ))
-        .await?;
+        .await;
     }
     Ok((outcome, auto_init))
 }
@@ -1125,6 +1300,7 @@ fn handle_registry_403_local(
     rec: &PenClientRecord,
     err: RegistryClientError,
     treat_pending_403_as_pending: bool,
+    allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
     let previously_active = rec.head_seq > 0
         || rec.gmk_epoch > 0
@@ -1156,6 +1332,7 @@ fn handle_registry_403_local(
                 allowed_relay_urls: preserved_relays,
                 new_member_devices: Vec::new(),
                 hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 directory: None,
             });
@@ -1171,6 +1348,11 @@ fn handle_registry_403_local(
                 "RevokeDevice(self) confirmed in verified Layer-0 authority log",
                 Some(local_state.head_seq()),
             )?;
+            crate::config::clear_default_pen_if_matches(
+                store.root_dir(),
+                &rec.pen_slug,
+                allow_insecure_http,
+            );
             return Ok(SyncPenOutcome {
                 group_id: rec.group_id,
                 pen_slug: rec.pen_slug.clone(),
@@ -1188,6 +1370,7 @@ fn handle_registry_403_local(
                 allowed_relay_urls: Vec::new(),
                 new_member_devices: Vec::new(),
                 hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 directory: None,
             });
@@ -1218,6 +1401,7 @@ fn handle_registry_403_local(
                 allowed_relay_urls: Vec::new(),
                 new_member_devices: Vec::new(),
                 hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 directory: None,
             });
@@ -1247,6 +1431,7 @@ fn handle_registry_403_local(
         allowed_relay_urls: preserved_relays,
         new_member_devices: Vec::new(),
         hosting_enabled_notice: false,
+        pending_notices: rec.pending_notices.clone(),
         committed_owner_ek: false,
         directory: rec.directory.clone(),
     })

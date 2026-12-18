@@ -21,18 +21,20 @@ use hogman_dag::cbor::{
 };
 use hogman_dag::{
     AcmeGrantCheck, AddDeviceOp, AuthorityState, CertGrantScope, CheckpointBlob, CommitOwnerEkOp,
-    DEFAULT_PEN_APEX, DagError, DeviceAddOwnerSecrets, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
-    GrantId, GrantSubPenAdminOp, GroupId, HostShareEntry, HostShareKind, HostSharesPayload,
-    HybridKemKeyPair, HybridKemPublicKey, InviteBundle, InviteId, InviteSecret, InviteSubmission,
-    InviteSubmissionMeta, IssueCertGrantOp, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES,
-    MAX_DEVICE_NAME_LEN, MAX_IN_MEMORY_SNAPSHOTS, MemberProfile, MlKem768EncapsulationKey,
-    OWNER_EK_HASH_DOMAIN, PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp, RotateOwnerOp, ScopeSalt,
-    SealedDeviceAddEnvelope, SetDeviceHostOp, SigAlg, SignedLogEntry, SubPenAddMemberOp, SubPenId,
-    SubPenRemoveMemberOp, SubmitToken, UnsignedLogEntry, WrapAlg, X25519PublicKey,
-    compute_dns_scope_commit, compute_key_commit, compute_owner_ek_hash, decrypt_directory,
-    decrypt_invite_bundle, encrypt_and_sign_host_shares, encrypt_directory, encrypt_invite_bundle,
-    is_safe_device_name_display, normalize_and_validate_device_name,
+    DEFAULT_PEN_APEX, DagError, DefaultDeviceNameProposal, DeviceAddOwnerSecrets,
+    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EmitCheckpointOp, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HostShareEntry,
+    HostShareKind, HostSharesPayload, HybridKemKeyPair, HybridKemPublicKey, InviteBundle, InviteId,
+    InviteSecret, InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, LogOp,
+    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MAX_IN_MEMORY_SNAPSHOTS, MemberProfile,
+    MlKem768EncapsulationKey, OWNER_EK_HASH_DOMAIN, PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp,
+    RevokeGrantOp, RotateOwnerOp, ScopeSalt, SealedDeviceAddEnvelope, SetDeviceHostOp, SigAlg,
+    SignedLogEntry, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp, SubmitToken,
+    UnsignedLogEntry, WrapAlg, X25519PublicKey, compute_dns_scope_commit, compute_key_commit,
+    compute_owner_ek_hash, decrypt_directory, decrypt_invite_bundle, decrypt_submission_meta,
+    encrypt_and_sign_host_shares, encrypt_directory, encrypt_invite_bundle,
+    format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
+    normalize_and_validate_device_name, propose_default_device_name_from_hostname,
     sanitize_default_device_name_from_hostname, sanitize_device_name_for_render,
     seal_device_add_envelope, sign_device_pop, verify_submit_token, wrap_gmk,
 };
@@ -557,7 +559,18 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         Err(DagError::InvalidLog(_))
     ));
 
-    // Issue BOTH a RootPen and a SubPen CertGrant to d2, and sign HostShares.
+    // Add d2 to sub1 explicitly (S3: Sub-Pen IssueCertGrant requires Sub-Pen membership),
+    // then issue BOTH a RootPen and a SubPen CertGrant to d2, and sign HostShares.
+    let add_d2_sp = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: d2.pk,
+        }),
+    );
+    pen.state.apply_entry(add_d2_sp, None).unwrap();
+
     let g_root = pen.issue_root_grant(d2.pk);
     let g_sub = pen.issue_subpen_grant(d2.pk, sub1, commit1);
     let seq_with_grants = pen.state.head_seq();
@@ -1054,12 +1067,24 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
         assert!(!pen.state.subpen_members()[&sub1].contains(&rev_pk));
         assert!(!pen.state.subpen_admins()[&sub1].contains(&rev_pk));
     }
-    // Every grant of h1 and h2 atomically revoked; d1's grant preserved!
+    // Every grant of h1 and h2 is immediately operationally invalid (B1: raw grants map
+    // preserved for v0.2.1 replay compatibility, while is_grant_valid / effective_active_grants /
+    // acme_grant_proof_bundle fail closed); d1's grant remains valid!
     for gid in [g_h1_root, g_h1_sub, g_h2_root] {
-        assert!(!pen.state.active_grants().contains_key(&gid));
-        assert!(pen.state.revoked_grants().contains(&gid));
+        let g = &pen.state.active_grants()[&gid];
+        assert!(!pen.state.is_grant_valid(g));
+        assert!(pen.state.acme_grant_proof_bundle(&gid).is_err());
     }
-    assert!(pen.state.active_grants().contains_key(&g_d1_root));
+    let effective_ids: BTreeSet<GrantId> = pen
+        .state
+        .effective_active_grants()
+        .map(|(&gid, _)| gid)
+        .collect();
+    assert_eq!(effective_ids, BTreeSet::from([g_d1_root]));
+    assert!(
+        pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_d1_root])
+    );
     pen.state.check_invariants().unwrap();
 
     // 3. Exact boundary test: 64 additional devices (65 total revoked in 1 batch) succeeds!
@@ -1115,7 +1140,8 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
     let g_h2_sub1 = pen.issue_subpen_grant(h2.pk, sub1, commit1);
     let seq_before_mutations = pen.state.head_seq();
 
-    // 1. SubPenRemoveMember(sub1, h1) atomically revokes ONLY h1's sub1 grant!
+    // 1. SubPenRemoveMember(sub1, h1) immediately invalidates ONLY h1's sub1 grant
+    //    (B1: raw grants map preserves inert entry for legacy replay compatibility).
     let rem_h1_sub1 = pen.sign_next(
         &pen.owner_sk,
         None,
@@ -1125,13 +1151,25 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
         }),
     );
     pen.state.apply_entry(rem_h1_sub1, None).unwrap();
-    assert!(!pen.state.active_grants().contains_key(&g_h1_sub1));
-    assert!(pen.state.revoked_grants().contains(&g_h1_sub1));
-    assert!(pen.state.active_grants().contains_key(&g_h1_root));
-    assert!(pen.state.active_grants().contains_key(&g_h1_sub2));
-    assert!(pen.state.active_grants().contains_key(&g_h2_sub1));
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub1])
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&g_h1_sub1).is_err());
+    assert!(
+        pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h1_root])
+    );
+    assert!(
+        pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub2])
+    );
+    assert!(
+        pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h2_sub1])
+    );
 
-    // 2. Relink(h1 -> h1_new) atomically revokes all remaining grants of h1!
+    // 2. Relink(h1 -> h1_new) immediately invalidates all remaining grants of h1!
     let new_gmk = Gmk::generate().unwrap();
     let new_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
     let kc = compute_key_commit(
@@ -1179,23 +1217,36 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
     );
     pen.state.apply_entry(relink_e, None).unwrap();
     pen.gmk = new_gmk;
-    assert!(!pen.state.active_grants().contains_key(&g_h1_root));
-    assert!(!pen.state.active_grants().contains_key(&g_h1_sub2));
-    assert!(pen.state.revoked_grants().contains(&g_h1_root));
-    assert!(pen.state.revoked_grants().contains(&g_h1_sub2));
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h1_root])
+    );
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub2])
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&g_h1_root).is_err());
+    assert!(pen.state.acme_grant_proof_bundle(&g_h1_sub2).is_err());
     assert!(pen.state.is_host_active(&h1_new.pk));
     pen.state.check_invariants().unwrap();
 
     // 3. RotateOwner rolling back to `seq_before_mutations` while revoking `h2` MUST
-    //    atomically revoke h2's grants from the restored snapshot!
+    //    immediately invalidate h2's grants (and all superseded epoch-1 grants)!
     let mut rev_h2 = BTreeSet::new();
     rev_h2.insert(h2.pk);
     pen.rotate_owner(seq_before_mutations, rev_h2, None);
     assert!(!pen.state.active_devices().contains_key(&h2.pk));
-    assert!(!pen.state.active_grants().contains_key(&g_h2_root));
-    assert!(!pen.state.active_grants().contains_key(&g_h2_sub1));
-    assert!(pen.state.revoked_grants().contains(&g_h2_root));
-    assert!(pen.state.revoked_grants().contains(&g_h2_sub1));
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h2_root])
+    );
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_h2_sub1])
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&g_h2_root).is_err());
+    assert!(pen.state.acme_grant_proof_bundle(&g_h2_sub1).is_err());
+    assert_eq!(pen.state.effective_active_grants().count(), 0);
     pen.state.check_invariants().unwrap();
 }
 
@@ -1277,9 +1328,26 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
         bind_key: *secret.bind_key().as_bytes(),
         invite_meta_key: secret.meta_key(),
     };
+    // Mismatched expected_owner_ek_hash rejected inside seal_device_add_envelope (#4680 §2).
+    let wrong_ek_hash = [0xAA; 32];
+    assert!(
+        seal_device_add_envelope(
+            &secrets,
+            &owner_ek,
+            &wrong_ek_hash,
+            group_id,
+            2,
+            invite_id,
+            &requester_sk,
+            expires,
+        )
+        .is_err()
+    );
+
     let env = seal_device_add_envelope(
         &secrets,
         &owner_ek,
+        &ek_hash,
         group_id,
         2,
         invite_id,
@@ -1295,6 +1363,17 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
     let env_serde_bytes = encode_canonical(&env).unwrap();
     let env_from_serde: SealedDeviceAddEnvelope = decode_canonical(&env_serde_bytes).unwrap();
     assert_eq!(env_from_serde, env);
+
+    // Custom serde Deserialize enforces validate_envelope_shape() (bad version, low-order X25519).
+    let mut bad_ver_env = env.clone();
+    bad_ver_env.version = 2;
+    let bad_ver_serde = encode_canonical(&bad_ver_env).unwrap();
+    assert!(decode_canonical::<SealedDeviceAddEnvelope>(&bad_ver_serde).is_err());
+
+    let mut bad_eph_env = env.clone();
+    bad_eph_env.eph_x25519_pk = X25519PublicKey([0u8; 32]);
+    let bad_eph_serde = encode_canonical(&bad_eph_env).unwrap();
+    assert!(decode_canonical::<SealedDeviceAddEnvelope>(&bad_eph_serde).is_err());
 
     // Blind registry sig check + owner open round-trip.
     env_dec.verify_device_add_envelope_sig().unwrap();
@@ -1364,6 +1443,7 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
 
     let mut bad_nonce = env_dec.clone();
     bad_nonce.nonce[0] ^= 0x80;
+    assert!(bad_nonce.verify_device_add_envelope_sig().is_err());
     assert!(
         bad_nonce
             .open_device_add_envelope(&owner_kem, &group_id, 2, &invite_id)
@@ -1372,8 +1452,22 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
 
     let mut bad_mlkem_ct = env_dec.clone();
     bad_mlkem_ct.ct_mlkem[0] ^= 0x40;
+    assert!(bad_mlkem_ct.verify_device_add_envelope_sig().is_err());
     assert!(
         bad_mlkem_ct
+            .open_device_add_envelope(&owner_kem, &group_id, 2, &invite_id)
+            .is_err()
+    );
+
+    let mut bad_eph_pk = env_dec.clone();
+    bad_eph_pk.eph_x25519_pk = HybridKemKeyPair::generate()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .ek_x25519;
+    assert!(bad_eph_pk.verify_device_add_envelope_sig().is_err());
+    assert!(
+        bad_eph_pk
             .open_device_add_envelope(&owner_kem, &group_id, 2, &invite_id)
             .is_err()
     );
@@ -1573,22 +1667,26 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         );
     }
 
-    // 2. OS hostname default sanitizer always produces a strictly valid device name.
-    let cases = [
+    // 2. OS hostname default proposal: UTF-8-safe (S4) & NEVER silently truncates (S6/D-56).
+    let valid_cases = [
         ("Alice-MacBook-Air.local", "alice-macbook-air"),
         ("Workstation-Pro.LOCAL.", "workstation-pro"),
         ("Bob's Studio Mac.local", "bob-s-studio-mac"),
         ("server_01.internal.lan", "server-01-internal-lan"),
-        ("   ---!!!.local  ", "device"),
-        ("", "device"),
         ("\x1b[31mEvilHost\x1b[0m.local", "evilhost"),
-        (
-            "very-long-workstation-hostname-exceeding-32-chars.local",
-            "very-long-workstation-hostname-e",
-        ),
+        // S4 non-ASCII UTF-8 char-boundary panic regressions:
+        ("Jane\u{2019}s Mac", "jane-s-mac"),
+        ("Jane\u{2019}s Mac.local", "jane-s-mac"),
+        ("\u{20AC}abcde", "abcde"),
+        ("\u{20AC}abcde.LOCAL.", "abcde"),
     ];
-    for (raw, expected) in cases {
-        let got = sanitize_default_device_name_from_hostname(raw);
+    for (raw, expected) in valid_cases {
+        assert_eq!(
+            propose_default_device_name_from_hostname(raw),
+            DefaultDeviceNameProposal::Valid(expected.to_owned()),
+            "hostname {raw:?} proposed unexpectedly"
+        );
+        let got = sanitize_default_device_name_from_hostname(raw).unwrap();
         assert_eq!(got, expected, "hostname {raw:?} sanitized unexpectedly");
         assert_eq!(
             normalize_and_validate_device_name(&got).unwrap(),
@@ -1597,41 +1695,168 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         );
     }
 
-    // 3. Render-time defense + legacy DirectorySnapshot compatibility.
+    // Overlong hostname MUST return TooLong(full_slug) (never slice [..32]) and fail closed in sanitize!
+    let long_host = "very-long-workstation-hostname-exceeding-32-chars.local";
+    assert_eq!(
+        propose_default_device_name_from_hostname(long_host),
+        DefaultDeviceNameProposal::TooLong(
+            "very-long-workstation-hostname-exceeding-32-chars".to_owned()
+        )
+    );
+    assert!(sanitize_default_device_name_from_hostname(long_host).is_err());
+
+    // Empty / punctuation-only hostnames return Empty and fail closed in sanitize!
+    for empty_host in ["   ---!!!.local  ", ""] {
+        assert_eq!(
+            propose_default_device_name_from_hostname(empty_host),
+            DefaultDeviceNameProposal::Empty
+        );
+        assert!(sanitize_default_device_name_from_hostname(empty_host).is_err());
+    }
+
+    // 3. Exported shared forbidden-char predicate (S5) + render-time defense without truncation (S6).
+    for forbidden in [
+        '\x00',
+        '\x1b',
+        '\x7f',
+        '\u{0085}',
+        '\u{009B}',
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{061C}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200E}',
+        '\u{200F}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{FE0F}',
+        '\u{FEFF}',
+        '\u{E0001}',
+        '\u{E0100}',
+    ] {
+        assert!(
+            is_forbidden_display_char(forbidden),
+            "U+{:04X} must be classified forbidden",
+            forbidden as u32
+        );
+    }
+    assert!(!is_forbidden_display_char('a'));
+    assert!(!is_forbidden_display_char(' '));
+    assert!(!is_forbidden_display_char('-'));
+
     assert!(is_safe_device_name_display("Workstation-Mini.local"));
     assert!(!is_safe_device_name_display("\x1b[31mred\x1b[0m"));
     assert!(!is_safe_device_name_display("evil\u{202E}txt"));
     assert!(!is_safe_device_name_display("zero\u{200B}width"));
+    assert!(!is_safe_device_name_display("macbook-pr\u{043e}"));
+    assert!(!is_safe_device_name_display(&"x".repeat(65)));
 
     assert_eq!(
         sanitize_device_name_for_render("Workstation-Mini.local"),
         "Workstation-Mini.local"
     );
-    assert_eq!(sanitize_device_name_for_render("\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(
+        sanitize_device_name_for_render("\x1b[31mred\x1b[0m"),
+        "\\u{001B}[31mred\\u{001B}[0m"
+    );
     assert_eq!(
         sanitize_device_name_for_render("\x1b]0;spoofed-title\x07safe-host"),
-        "safe-host"
+        "\\u{001B}]0;spoofed-title\\u{0007}safe-host"
     );
     assert_eq!(
         sanitize_device_name_for_render("\u{009B}32mgreen\u{202E}\u{200B}\x00\n"),
-        "green"
+        "\\u{009B}32mgreen\\u{202E}\\u{200B}\\u{0000}\\u{000A}"
+    );
+    assert_eq!(
+        sanitize_device_name_for_render("macbook-pr\u{043e}"),
+        "macbook-pr\\u{043E}"
+    );
+    // D-56: zero silent truncation for overlong names!
+    let long_120 = "x".repeat(120);
+    assert_eq!(sanitize_device_name_for_render(&long_120), long_120);
+
+    let dev_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let short_fp = hex::encode(&dev_pk.as_bytes()[..6]);
+    assert_eq!(
+        format_device_name_for_render("Workstation-Mini.local", &dev_pk),
+        "Workstation-Mini.local"
     );
     for hostile in [
         "\x1b[31mred\x1b[0m",
         "\x1b]2;title\x1b\\host",
         "a\u{202E}b\u{200B}c\u{FEFF}d\x07",
-        &"x".repeat(120),
+        "macbook-pr\u{043e}",
+        &long_120,
     ] {
         let rendered = sanitize_device_name_for_render(hostile);
         assert!(
-            is_safe_device_name_display(&rendered),
-            "sanitized output {rendered:?} must always be display-safe"
+            rendered
+                .chars()
+                .all(|c| c.is_ascii() && !is_forbidden_display_char(c)),
+            "sanitized output {rendered:?} must contain strictly printable ASCII"
         );
+        let formatted = format_device_name_for_render(hostile, &dev_pk);
+        assert_eq!(formatted, format!("[non-standard-name:{short_fp}]"));
+        assert!(is_safe_device_name_display(&formatted));
     }
+
+    // S5: InviteSubmissionMeta::validate rejects Cyrillic homoglyphs, spaces/dots, and
+    // non-canonical uppercase device_name on owner ingestion!
+    assert!(InviteSubmissionMeta::new("alice", "macbook-pr\u{043e}", false).is_err());
+    assert!(InviteSubmissionMeta::new("alice", "workstation.local", false).is_err());
+    assert!(InviteSubmissionMeta::new("alice", "my laptop", false).is_err());
+    let non_canonical_meta = InviteSubmissionMeta {
+        handle: "alice".to_owned(),
+        device_name: "LAPTOP".to_owned(),
+        requested_server: false,
+    };
+    assert!(non_canonical_meta.validate().is_err());
+
+    // Raw CBOR homoglyph encrypted by a modified joiner MUST fail closed on owner decrypt_submission_meta!
+    let invite_secret = InviteSecret::generate().unwrap();
+    let invite_id = invite_secret.invite_id();
+    let meta_key = invite_secret.meta_key();
+    let mut forged_meta_map = CborMapBuilder::new();
+    forged_meta_map
+        .insert(0, cbor_text("alice"))
+        .insert(1, cbor_text("macbook-pr\u{043e}"))
+        .insert(2, Value::Bool(false));
+    let forged_meta_cbor = encode_canonical_value_int_keys(&forged_meta_map.build()).unwrap();
+    assert!(InviteSubmissionMeta::from_canonical_cbor(&forged_meta_cbor).is_err());
+    let padded = hogman_dag::pad_to_buckets(
+        &forged_meta_cbor,
+        hogman_dag::INVITE_SUBMISSION_META_PAD_BUCKETS,
+    )
+    .unwrap();
+    let nonce = [0x55u8; 24];
+    let mut aad = Vec::new();
+    aad.extend_from_slice(hogman_dag::INVITE_SUBMISSION_META_AAD_DOMAIN);
+    aad.push(hogman_dag::INVITE_TOKEN_VERSION_V1);
+    aad.extend_from_slice(invite_id.as_bytes());
+    aad.extend_from_slice(dev_pk.as_bytes());
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&meta_key).unwrap();
+    let ct = cipher
+        .encrypt(
+            &chacha20poly1305::XNonce::from(nonce),
+            Payload {
+                msg: &padded,
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    let forged_enc = hogman_dag::EncryptedSubmissionMeta {
+        version: hogman_dag::INVITE_TOKEN_VERSION_V1,
+        nonce,
+        ciphertext: ct,
+    };
+    assert!(decrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &forged_enc).is_err());
 
     // Legacy DirectorySnapshot device name (dots + uppercase) stays valid while zero-width /
     // ANSI / BiDi characters are rejected fail-closed!
-    let dev_pk = Ed25519SecretKey::generate().unwrap().public_key();
     let mut legacy_members = BTreeMap::new();
     legacy_members.insert(
         dev_pk,
@@ -1660,4 +1885,298 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
             "DirectorySnapshot must reject poisoned display string {poisoned_name:?}"
         );
     }
+}
+
+#[test]
+fn b1_legacy_log_replay_revoke_device_and_subpen_remove_member_compatibility() {
+    // Regression 1: Base-format (v0.2.1) log:
+    //   IssueCertGrant(h) -> RevokeDevice(h) -> EmitCheckpoint
+    // Both live replay and checkpoint cold-start MUST PASS while is_grant_valid /
+    // acme_grant_proof_bundle / verify_acme_grant_at IMMEDIATELY fail closed!
+    let mut pen = TestPen::new(true, None);
+    let h = Dev::new();
+    let e_add_h = pen.add_device(&h, true);
+    let g_root = pen.issue_root_grant(h.pk);
+    let e_issue_root = pen.state.entry(pen.state.head_seq()).unwrap().clone();
+    assert!(
+        pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_root])
+    );
+    pen.state.acme_grant_proof_bundle(&g_root).unwrap();
+
+    let (rev_h_op, gmk2) = pen.make_revoke_op(h.pk, BTreeSet::new());
+    let e_rev_h = pen.sign_next(
+        &pen.owner_sk,
+        Some(WrapAlg::X25519MlKem768),
+        LogOp::RevokeDevice(Box::new(rev_h_op)),
+    );
+    pen.state.apply_entry(e_rev_h.clone(), None).unwrap();
+    pen.gmk = gmk2;
+
+    // Raw grants map preserves the inert v0.2.1 grant entry (no blob hash drift!),
+    // while operational validity and ACME proofs fail closed immediately!
+    assert!(pen.state.active_grants().contains_key(&g_root));
+    assert!(!pen.state.revoked_grants().contains(&g_root));
+    assert!(
+        !pen.state
+            .is_grant_valid(&pen.state.active_grants()[&g_root])
+    );
+    assert!(
+        pen.state
+            .effective_active_grants()
+            .all(|(&gid, _)| gid != g_root)
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&g_root).is_err());
+    assert!(
+        pen.state
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: pen.group_id,
+                    bound_pen_slug: "homelab",
+                    share_label: "app--homelab",
+                    grant_id: g_root,
+                    host_pubkey: h.pk,
+                    scope_salt: None,
+                },
+                TEST_GRANT_EXPIRY_UNIX - 1,
+            )
+            .is_err()
+    );
+
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+    assert!(cp_blob.active_grants.contains_key(&g_root));
+    assert!(!cp_blob.revoked_grants.contains(&g_root));
+    pen.state.check_invariants().unwrap();
+
+    // Full live replay from Genesis through EmitCheckpoint passes cleanly.
+    let mut replayed = AuthorityState::from_genesis(pen.genesis.clone()).unwrap();
+    replayed.apply_entry(e_add_h, None).unwrap();
+    replayed.apply_entry(e_issue_root, None).unwrap();
+    replayed.apply_entry(e_rev_h, None).unwrap();
+    replayed
+        .apply_entry(cp_entry.clone(), Some(cp_blob.clone()))
+        .unwrap();
+    replayed.check_invariants().unwrap();
+    assert!(!replayed.is_grant_valid(&replayed.active_grants()[&g_root]));
+    assert!(replayed.acme_grant_proof_bundle(&g_root).is_err());
+
+    // Cold-start from Genesis + EmitCheckpoint passes cleanly and fails closed on inert grant.
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&pen.genesis),
+        Some(&cp_entry),
+        Some(&cp_blob),
+        &pen.state.genesis_hash(),
+        &pen.state.genesis_pk_owner(),
+        1,
+        &[],
+    )
+    .unwrap();
+    cold.check_invariants().unwrap();
+    assert!(!cold.is_grant_valid(&cold.active_grants()[&g_root]));
+    assert!(cold.acme_grant_proof_bundle(&g_root).is_err());
+
+    // Regression 2: Base-format log: IssueCertGrant(h) -> RevokeDevice(h) -> RevokeGrant(g) PASSES!
+    let e_revoke_g = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_root }),
+    );
+    pen.state.apply_entry(e_revoke_g, None).unwrap();
+    assert!(!pen.state.active_grants().contains_key(&g_root));
+    assert!(pen.state.revoked_grants().contains(&g_root));
+    // Second explicit RevokeGrant(g_root) still fails closed.
+    let e_double_revoke = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_root }),
+    );
+    assert!(pen.state.apply_entry(e_double_revoke, None).is_err());
+    pen.state.check_invariants().unwrap();
+
+    // Regression 3: Base-format log:
+    //   IssueCertGrant(h2, subpen) -> SubPenRemoveMember(subpen, h2) -> EmitCheckpoint -> RevokeGrant(g_sub)
+    let h2 = Dev::new();
+    pen.add_device(&h2, true);
+    let (sub1, salt1, commit1) = pen.create_subpen("ops", pen.d1.pk);
+    let e_add_sp = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: h2.pk,
+        }),
+    );
+    pen.state.apply_entry(e_add_sp, None).unwrap();
+    let g_sub = pen.issue_subpen_grant(h2.pk, sub1, commit1);
+    assert!(pen.state.is_grant_valid(&pen.state.active_grants()[&g_sub]));
+    pen.state.acme_grant_proof_bundle(&g_sub).unwrap();
+
+    let e_rem_sp = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
+            subpen_id: sub1,
+            device_pubkey: h2.pk,
+        }),
+    );
+    pen.state.apply_entry(e_rem_sp, None).unwrap();
+
+    // Immediately invalid for ACME and proof bundles, while raw grants preserves v0.2.1 state!
+    assert!(pen.state.active_grants().contains_key(&g_sub));
+    assert!(!pen.state.revoked_grants().contains(&g_sub));
+    assert!(!pen.state.is_grant_valid(&pen.state.active_grants()[&g_sub]));
+    assert!(
+        pen.state
+            .effective_active_grants()
+            .all(|(&gid, _)| gid != g_sub)
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&g_sub).is_err());
+    assert!(
+        pen.state
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: pen.group_id,
+                    bound_pen_slug: "homelab",
+                    share_label: "app--ops--homelab",
+                    grant_id: g_sub,
+                    host_pubkey: h2.pk,
+                    scope_salt: Some(salt1),
+                },
+                TEST_GRANT_EXPIRY_UNIX - 1,
+            )
+            .is_err()
+    );
+
+    // EmitCheckpoint + cold-start PASS cleanly.
+    let (cp2_entry, cp2_blob) = pen.emit_checkpoint();
+    let cold2 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&pen.genesis),
+        Some(&cp2_entry),
+        Some(&cp2_blob),
+        &pen.state.genesis_hash(),
+        &pen.state.genesis_pk_owner(),
+        1,
+        &[],
+    )
+    .unwrap();
+    cold2.check_invariants().unwrap();
+    assert!(!cold2.is_grant_valid(&cold2.active_grants()[&g_sub]));
+    assert!(cold2.acme_grant_proof_bundle(&g_sub).is_err());
+
+    // Subsequent explicit RevokeGrant(g_sub) PASSES!
+    let e_revoke_sub = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_sub }),
+    );
+    pen.state.apply_entry(e_revoke_sub, None).unwrap();
+    assert!(!pen.state.active_grants().contains_key(&g_sub));
+    assert!(pen.state.revoked_grants().contains(&g_sub));
+    pen.state.check_invariants().unwrap();
+
+    // Regression 4: CheckpointBlob forging an un-evicted grant on an ACTIVE non-host device
+    // (is_host == false) MUST still be rejected fail-closed!
+    let g_d1 = pen.issue_root_grant(pen.d1.pk);
+    let mut forged_blob = pen.state.build_checkpoint_blob().unwrap();
+    forged_blob
+        .active_devices
+        .get_mut(&pen.d1.pk)
+        .unwrap()
+        .is_host = false;
+    assert!(forged_blob.active_grants.contains_key(&g_d1));
+    let forged_cp_entry = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: forged_blob.blob_hash().unwrap(),
+        }),
+    );
+    assert!(
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            std::slice::from_ref(&pen.genesis),
+            Some(&forged_cp_entry),
+            Some(&forged_blob),
+            &pen.state.genesis_hash(),
+            &pen.state.genesis_pk_owner(),
+            1,
+            &[],
+        )
+        .is_err(),
+        "CheckpointBlob with grant on active non-host device must fail closed"
+    );
+}
+
+#[test]
+fn s3_subpen_issue_cert_grant_requires_subpen_membership() {
+    let mut pen = TestPen::new(true, None);
+    let admin = Dev::new();
+    let outsider_host = Dev::new();
+    pen.add_device(&admin, false);
+    pen.add_device(&outsider_host, true);
+
+    let (sub1, salt1, commit1) = pen.create_subpen("ops", admin.pk);
+    assert!(!pen.state.subpen_members()[&sub1].contains(&outsider_host.pk));
+
+    // Neither Owner nor SubPenAdmin may issue a Sub-Pen CertGrant to a host that is NOT
+    // a member of that Sub-Pen (#4665 §4)!
+    for signer_sk in [&pen.owner_sk, &admin.sk] {
+        let gid = GrantId::generate().unwrap();
+        let bad_grant = pen.sign_next(
+            signer_sk,
+            None,
+            LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: gid,
+                host_pubkey: outsider_host.pk,
+                scope: CertGrantScope::SubPen {
+                    subpen_id: sub1,
+                    dns_scope_commit: commit1,
+                },
+                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
+                ns1_grant_sig: sign_acme_subpen_grant(
+                    signer_sk,
+                    &pen.group_id,
+                    pen.state.owner_epoch(),
+                    &gid,
+                    &outsider_host.pk,
+                    &commit1,
+                    TEST_GRANT_EXPIRY_UNIX,
+                ),
+            }),
+        );
+        assert!(
+            matches!(
+                pen.state.apply_entry(bad_grant, None),
+                Err(DagError::Unauthorized(_))
+            ),
+            "Sub-Pen IssueCertGrant for non-member host must be rejected"
+        );
+    }
+
+    // Adding outsider_host to sub1 permits issuing the Sub-Pen CertGrant and ACME validation.
+    let e_join = pen.sign_next(
+        &admin.sk,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: outsider_host.pk,
+        }),
+    );
+    pen.state.apply_entry(e_join, None).unwrap();
+    let gid = pen.issue_subpen_grant(outsider_host.pk, sub1, commit1);
+    assert!(pen.state.is_grant_valid(&pen.state.active_grants()[&gid]));
+    pen.state.acme_grant_proof_bundle(&gid).unwrap();
+    pen.state
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: pen.group_id,
+                bound_pen_slug: "homelab",
+                share_label: "svc--ops--homelab",
+                grant_id: gid,
+                host_pubkey: outsider_host.pk,
+                scope_salt: Some(salt1),
+            },
+            TEST_GRANT_EXPIRY_UNIX - 1,
+        )
+        .unwrap();
+    pen.state.check_invariants().unwrap();
 }

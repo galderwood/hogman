@@ -81,6 +81,7 @@ pub use local_shares_io::{
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
+    prepare_kick_targets_with_owner_info,
 };
 pub use recovery::{
     RecoverRotateOwnerOutcome, mint_and_store_freshness_attestation,
@@ -120,9 +121,9 @@ pub use subpen_grants::{
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, decrypt_latest_directory,
-    fetch_pen_sync_network, is_canonical_cbor_error, map_canonical_cbor_upgrade_error,
-    prepare_pen_sync, sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
-    sync_pen_once_with_hostd_init,
+    fetch_pen_sync_network, is_canonical_cbor_error, log_sync_pending_notices_warn,
+    map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
+    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_hostd_init,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {
@@ -216,6 +217,65 @@ pub fn load_owner_kem_keypair(
             group_id.to_hex()
         )
     })
+}
+
+/// Persists a staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) prior to
+/// committing `CommitOwnerEk` or `RotateOwner`.
+pub fn store_pending_owner_kem_keypair(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    kem: &HybridKemKeyPair,
+) -> anyhow::Result<()> {
+    let encoded = encode_hybrid_kem_keypair(kem)?;
+    keychain.store_secret(
+        &KeychainSlot::pending_owner_kem_key(group_id),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        &encoded,
+    )?;
+    Ok(())
+}
+
+/// Loads any staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`), if present.
+pub fn load_pending_owner_kem_keypair_opt(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<HybridKemKeyPair>> {
+    let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_kem_key(group_id))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_hybrid_kem_keypair(&raw)?))
+}
+
+/// Deletes any staged pending Owner hybrid KEM keypair slot.
+pub fn delete_pending_owner_kem_keypair(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<()> {
+    keychain.delete_secret(&KeychainSlot::pending_owner_kem_key(group_id))?;
+    Ok(())
+}
+
+/// Persists a staged pending Owner Ed25519 signing key prior to `RotateOwner` commit.
+pub fn store_pending_owner_secret_key(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    sk: &Ed25519SecretKey,
+) -> anyhow::Result<()> {
+    keychain.store_secret(
+        &KeychainSlot::pending_owner_key(group_id),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        sk.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Deletes any staged pending Owner Ed25519 signing key slot.
+pub fn delete_pending_owner_secret_key(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<()> {
+    keychain.delete_secret(&KeychainSlot::pending_owner_key(group_id))?;
+    Ok(())
 }
 
 /// Ensures an Owner-published [`DirectorySnapshot`] preserves or populates `owner_ek` matching

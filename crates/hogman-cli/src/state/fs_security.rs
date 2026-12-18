@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
 
@@ -26,6 +26,182 @@ pub(crate) const fn unix_o_nonblock() -> i32 {
 #[inline]
 pub(crate) const fn unix_o_nofollow() -> i32 {
     libc::O_NOFOLLOW
+}
+
+/// Platform-exact `O_DIRECTORY` flag value for Unix `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+pub(crate) const fn unix_o_directory() -> i32 {
+    libc::O_DIRECTORY
+}
+
+/// Strictly read-only hardened private-file reader (`O_NOFOLLOW | O_NONBLOCK`, regular file,
+/// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).
+/// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
+/// oversized files, or unsafe ownership/permissions without mutating disk state.
+pub(crate) fn read_private_file_bounded_readonly(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(CliError::Config(format!(
+                        "refusing symlink or reparse point '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::Config(format!(
+                "refusing private file '{}' (O_NOFOLLOW open failed): {err}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing non-regular private file '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing reparse point private file '{}'",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+        if meta.uid() != expected_uid {
+            return Err(CliError::Config(format!(
+                "refusing private file '{}' owned by UID {} (expected UID {expected_uid})",
+                path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing private file '{}' with unsafe mode {:04o} (require 0600 or 0400)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(CliError::Config(format!(
+            "private file '{}' exceeds maximum {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "private file '{}' exceeds maximum {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    Ok(Some(buf))
+}
+
+/// Opens and reads a user-supplied regular file (such as `--authority-log`) with `O_NOFOLLOW | O_NONBLOCK`
+/// (and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, failing closed on missing
+/// files, symlinks, FIFOs/non-regular files, and oversized inputs.
+pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let sym = std::fs::symlink_metadata(path).map_err(|err| {
+            CliError::Config(format!("failed inspecting '{}': {err}", path.display()))
+        })?;
+        if sym.file_type().is_symlink()
+            || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(CliError::Config(format!(
+                "refusing symlink or reparse point '{}'",
+                path.display()
+            )));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = opts.open(path).map_err(|err| {
+        CliError::Config(format!(
+            "refusing file '{}' (O_NOFOLLOW open failed): {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing non-regular file '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing reparse point file '{}'",
+                path.display()
+            )));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(CliError::Config(format!(
+            "file '{}' exceeds maximum {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "file '{}' exceeds maximum {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    Ok(buf)
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -247,9 +423,8 @@ fn read_admin_logout_epoch_unlocked(state_dir: &Path) -> Result<u64> {
             path.display()
         )));
     }
-    let raw = String::from_utf8(bytes).map_err(|err| {
-        CliError::Config(format!("invalid UTF-8 in {}: {err}", path.display()))
-    })?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|err| CliError::Config(format!("invalid UTF-8 in {}: {err}", path.display())))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(CliError::Config(format!(
@@ -257,12 +432,9 @@ fn read_admin_logout_epoch_unlocked(state_dir: &Path) -> Result<u64> {
             path.display()
         )));
     }
-    trimmed.parse::<u64>().map_err(|err| {
-        CliError::Config(format!(
-            "invalid u64 in {}: {err}",
-            path.display()
-        ))
-    })
+    trimmed
+        .parse::<u64>()
+        .map_err(|err| CliError::Config(format!("invalid u64 in {}: {err}", path.display())))
 }
 
 /// Reads the cross-process `0600` `O_NOFOLLOW` Admin UI logout epoch from
@@ -296,9 +468,9 @@ pub fn bump_admin_logout_epoch(state_dir: &Path) -> Result<u64> {
         Err(err) => return Err(CliError::Io(err)),
     }
     let current = read_admin_logout_epoch_unlocked(state_dir)?;
-    let next = current.checked_add(1).ok_or_else(|| {
-        CliError::Config("admin_logout_epoch counter overflow".to_string())
-    })?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| CliError::Config("admin_logout_epoch counter overflow".to_string()))?;
     let payload = format!("{next}\n");
     atomic_write_private(&path, payload.as_bytes())?;
     Ok(next)

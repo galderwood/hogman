@@ -7,11 +7,12 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use hogman_dag::Ed25519PublicKey;
+use hogman_dag::{Ed25519PublicKey, format_device_name_for_render};
 
 use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
-    ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices, prepare_kick_targets,
+    ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
+    prepare_kick_targets_with_owner_info,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
@@ -95,7 +96,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let resolved = prepare_kick_targets(
+    let (resolved, owner_device_pubkey, owner_handle) = prepare_kick_targets_with_owner_info(
         &mut store,
         &keychain,
         &pen,
@@ -103,6 +104,19 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ctx.allow_insecure_http,
     )
     .await?;
+
+    // S1 (`#4680` §4): Refuse `hogman kick <owner-handle> --all` (both interactive and `--yes`)
+    // so secondary owner devices can only be revoked individually with `--device <name>`.
+    if all
+        && let ResolvedDeviceMatch::Handle { ref handle, .. } = resolved
+        && owner_handle.as_deref() == Some(handle.as_str())
+    {
+        bail!(
+            "refusing `hogman kick {} --all` against the owner's own handle; revoke individual secondary owner devices explicitly via `hogman kick {} --device <name>`",
+            sanitize_cli_display(handle),
+            sanitize_cli_display(handle),
+        );
+    }
 
     let mut candidates = match resolved {
         ResolvedDeviceMatch::ExactPubkey(c) | ResolvedDeviceMatch::UniqueDeviceName(c) => vec![c],
@@ -130,6 +144,12 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
             "no revocable active devices matched '{}'",
             sanitize_cli_display(&primary_query)
         );
+    }
+    if candidates
+        .iter()
+        .any(|c| c.device_pubkey == owner_device_pubkey)
+    {
+        bail!("cannot kick the active owner device; use 'hogman recover' to rotate owner keys");
     }
 
     let interactive_flow = interactive && !confirm;
@@ -329,20 +349,30 @@ fn format_kick_role(cand: &ResolvedDeviceCandidate) -> &'static str {
 }
 
 fn format_kick_candidate_line(cand: &ResolvedDeviceCandidate) -> String {
+    let device_display = cand
+        .device_name
+        .as_deref()
+        .map(|raw| format_device_name_for_render(raw, &cand.device_pubkey))
+        .unwrap_or_else(|| "<unknown>".to_owned());
     format!(
         "handle={} | device={} | role={} | fingerprint={}",
         sanitize_cli_display(cand.handle.as_deref().unwrap_or("<unknown>")),
-        sanitize_cli_display(cand.device_name.as_deref().unwrap_or("<unknown>")),
+        sanitize_cli_display(&device_display),
         format_kick_role(cand),
         cand.fingerprint,
     )
 }
 
 fn format_kick_candidate_inline(cand: &ResolvedDeviceCandidate) -> String {
+    let device_display = cand
+        .device_name
+        .as_deref()
+        .map(|raw| format_device_name_for_render(raw, &cand.device_pubkey))
+        .unwrap_or_else(|| "<unknown>".to_owned());
     format!(
         "{} ({}, {}, {})",
         sanitize_cli_display(cand.handle.as_deref().unwrap_or("<unknown>")),
-        sanitize_cli_display(cand.device_name.as_deref().unwrap_or("<unknown>")),
+        sanitize_cli_display(&device_display),
         format_kick_role(cand),
         cand.fingerprint,
     )

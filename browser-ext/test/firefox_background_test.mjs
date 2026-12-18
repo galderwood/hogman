@@ -402,3 +402,45 @@ test("Firefox fresh profile handles 0 pens -> 1 pen transition, 2+ pens fail-clo
     );
   }
 });
+
+test("Firefox auto-enable aborts and recomputes routes if popup untick persists {} in flight", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  const fake = makeFakeBrowser({
+    emitStorageChanged: false,
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54310, up: true }],
+    }),
+  });
+
+  // Simulate a popup untick writing {} while rebuildRoutesFromCacheOnce() is awaiting
+  // checkHostPermission() after loadPrefs() observed undefined enabledZones.
+  const origContains = fake.browserApi.permissions.contains.bind(fake.browserApi.permissions);
+  let raceInjected = false;
+  fake.browserApi.permissions.contains = async (query) => {
+    if (!raceInjected) {
+      raceInjected = true;
+      await fake.browserApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: {} });
+    }
+    return origContains(query);
+  };
+
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+  await ctrl.refreshSnapshot(true);
+
+  assert.equal(raceInjected, true);
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+    "background auto-enable must NOT overwrite popup untick {}",
+  );
+  assert.equal(ctrl.state.entries[0].allowedByProfile, false);
+  assert.equal(ctrl.state.entries[0].routeStatus, "disabled");
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--alpha.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+});

@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use hogman_dag::{
     Ed25519PublicKey, Gmk, GroupId, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, PROTOCOL_VERSION,
-    RevokeDeviceOp, SigAlg, UnsignedLogEntry, compute_key_commit, encrypt_directory, wrap_gmk,
+    RevokeDeviceOp, SigAlg, UnsignedLogEntry, compute_key_commit, encrypt_directory,
+    normalize_member_handle, wrap_gmk,
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
@@ -47,15 +48,16 @@ pub struct KickDeviceOutcome {
 }
 
 /// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
-/// for `hogman kick`, excluding the owner's own device on handle/name matches unless explicitly
-/// specified by exact 64-hex pubkey (`#4416`, `#4429`).
-pub async fn prepare_kick_targets(
+/// for `hogman kick`, excluding the owner's own device on handle/name matches, and also returns
+/// `(local_owner_device_pubkey, normalized_owner_handle_opt)` from the verified directory so the
+/// CLI can refuse `--all` against the owner's own handle (`#4680` §4).
+pub async fn prepare_kick_targets_with_owner_info(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_slug: &str,
     query: &str,
     allow_insecure_http: bool,
-) -> anyhow::Result<ResolvedDeviceMatch> {
+) -> anyhow::Result<(ResolvedDeviceMatch, Ed25519PublicKey, Option<String>)> {
     let rec = resolve_pen(store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
@@ -67,7 +69,12 @@ pub async fn prepare_kick_targets(
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
-    resolve_target_devices(
+    let owner_handle = hydrated
+        .snapshot
+        .members
+        .get(&rec.device_pubkey)
+        .and_then(|p| normalize_member_handle(&p.handle).ok());
+    let matched = resolve_target_devices(
         &state,
         &hydrated.snapshot,
         query,
@@ -75,7 +82,23 @@ pub async fn prepare_kick_targets(
             require_host: false,
             exclude_device: Some(rec.device_pubkey),
         },
-    )
+    )?;
+    Ok((matched, rec.device_pubkey, owner_handle))
+}
+
+/// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
+/// for `hogman kick`, excluding the owner's own device on handle/name matches (`#4416`, `#4429`).
+pub async fn prepare_kick_targets(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    query: &str,
+    allow_insecure_http: bool,
+) -> anyhow::Result<ResolvedDeviceMatch> {
+    let (matched, _, _) =
+        prepare_kick_targets_with_owner_info(store, keychain, pen_slug, query, allow_insecure_http)
+            .await?;
+    Ok(matched)
 }
 
 /// Atomically revokes one or more devices (`1..=65`) from `pen_slug` in ONE single
@@ -110,6 +133,10 @@ pub async fn kick_devices(
     }
 
     let rec = resolve_pen(store, pen_slug)?.clone();
+    // S1 (`#4680` §4): Refuse revoking the active local owner device even by explicit 64-hex pubkey.
+    if unique_pks.contains(&rec.device_pubkey) {
+        bail!("cannot kick the active owner device; use 'hogman recover' to rotate owner keys");
+    }
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
 
     let client = RegistryClient::for_state_dir(

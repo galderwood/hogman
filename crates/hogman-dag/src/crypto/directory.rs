@@ -161,7 +161,7 @@ pub fn validate_relay_url(raw: &str) -> Result<()> {
 /// (`U+0080..=U+009F`), Unicode BiDi/line/paragraph controls, zero-width / invisible
 /// format characters (`U+00AD`, `U+034F`, `U+180E`, `U+200B..=U+200D`, `U+2060..=U+2064`,
 /// `U+FEFF`, variation selectors, Unicode tag characters), and any other Unicode control char.
-fn is_forbidden_display_char(ch: char) -> bool {
+pub fn is_forbidden_display_char(ch: char) -> bool {
     let cp = ch as u32;
     cp < 0x20
         || cp == 0x7F
@@ -304,33 +304,44 @@ pub fn normalize_and_validate_device_name(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
-/// Converts an arbitrary OS hostname (e.g. `Workstation-Pro.local`) into a valid default
-/// device name proposal satisfying `^[a-z0-9][a-z0-9-]{0,31}$` (`#4675`):
+/// Result of deriving a default device name proposal from an OS hostname without
+/// silent truncation (`D-56`, `#4675`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultDeviceNameProposal {
+    /// Cleaned ASCII slug is strictly valid (`1..=32` chars, `^[a-z0-9][a-z0-9-]{0,31}$`).
+    Valid(String),
+    /// Cleaned ASCII slug exceeds [`MAX_DEVICE_NAME_LEN`] (32 chars); carries the full
+    /// un-truncated slug so interactive prompts can display it and ask the user to shorten
+    /// it while non-interactive callers fail closed.
+    TooLong(String),
+    /// Hostname contained no usable ASCII alphanumeric characters.
+    Empty,
+}
+
+/// Derives a default device name proposal from an arbitrary OS hostname
+/// (e.g. `Workstation-Pro.local`) without ever silently truncating (`D-56`, `#4675`):
 /// - Strips ANSI escape sequences and forbidden display characters
-/// - Strips a trailing `.` and case-insensitive `.local` suffix
+/// - Strips a trailing `.` and case-insensitive `.local` suffix (UTF-8-safe)
 /// - Lowercases ASCII, replaces runs of non-`[a-z0-9]` characters with a single `-`
-/// - Trims leading/trailing `-` and bounds to [`MAX_DEVICE_NAME_LEN`] (32 chars)
-/// - Falls back to `"device"` if the sanitized result is empty.
-pub fn sanitize_default_device_name_from_hostname(raw: &str) -> String {
+/// - Trims leading/trailing `-`
+/// - Returns [`DefaultDeviceNameProposal::Valid`] when `1..=32` chars,
+///   [`DefaultDeviceNameProposal::TooLong`] with the full un-truncated slug when `> 32` chars,
+///   or [`DefaultDeviceNameProposal::Empty`] when empty.
+pub fn propose_default_device_name_from_hostname(raw: &str) -> DefaultDeviceNameProposal {
     let cleaned = strip_ansi_sequences(raw);
     let filtered: String = cleaned
         .chars()
         .filter(|&ch| !is_forbidden_display_char(ch))
         .collect();
     let trimmed = filtered.trim().trim_end_matches('.');
-    let without_local =
-        if trimmed.len() >= 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".local") {
-            &trimmed[..trimmed.len() - 6]
-        } else {
-            trimmed
-        };
+    let lower = trimmed.to_ascii_lowercase();
+    let without_local = lower.strip_suffix(".local").unwrap_or(&lower);
 
-    let mut out = String::with_capacity(MAX_DEVICE_NAME_LEN);
+    let mut out = String::with_capacity(without_local.len());
     let mut prev_dash = false;
     for ch in without_local.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
-            out.push(lower);
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
             prev_dash = false;
         } else if !out.is_empty() && !prev_dash {
             out.push('-');
@@ -338,32 +349,74 @@ pub fn sanitize_default_device_name_from_hostname(raw: &str) -> String {
         }
     }
 
-    let mut bounded = out.trim_matches('-');
-    if bounded.len() > MAX_DEVICE_NAME_LEN {
-        bounded = bounded[..MAX_DEVICE_NAME_LEN].trim_end_matches('-');
-    }
-    if bounded.is_empty() {
-        "device".to_owned()
+    let slug = out.trim_matches('-');
+    if slug.is_empty() {
+        DefaultDeviceNameProposal::Empty
+    } else if slug.len() > MAX_DEVICE_NAME_LEN {
+        DefaultDeviceNameProposal::TooLong(slug.to_owned())
     } else {
-        bounded.to_owned()
+        DefaultDeviceNameProposal::Valid(slug.to_owned())
     }
 }
 
-/// Returns `true` iff `s` is safe to display verbatim in a terminal/UI without control,
-/// ANSI escape, BiDi, or zero-width character injection and within [`MAX_DIRECTORY_DISPLAY_LEN`].
-pub fn is_safe_device_name_display(s: &str) -> bool {
-    validate_directory_display_str("device_name", s).is_ok()
+/// Strictly converts an OS hostname into a valid default device name
+/// (`^[a-z0-9][a-z0-9-]{0,31}$`), failing closed with [`DagError::InvalidName`] when the
+/// cleaned slug exceeds [`MAX_DEVICE_NAME_LEN`] (NEVER silently truncates, `D-56`) or is empty.
+pub fn sanitize_default_device_name_from_hostname(raw: &str) -> Result<String> {
+    match propose_default_device_name_from_hostname(raw) {
+        DefaultDeviceNameProposal::Valid(slug) => Ok(slug),
+        DefaultDeviceNameProposal::TooLong(full_slug) => Err(DagError::InvalidName(format!(
+            "derived default device name {full_slug:?} exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters (got {})",
+            full_slug.len()
+        ))),
+        DefaultDeviceNameProposal::Empty => Err(DagError::InvalidName(
+            "hostname contains no valid ASCII alphanumeric characters for a device name".to_owned(),
+        )),
+    }
 }
 
-/// Render-time defense against legacy or hostile directory strings: strips ANSI escape
-/// sequences and all control, BiDi, and zero-width characters, bounding output to
-/// [`MAX_DIRECTORY_DISPLAY_LEN`] characters.
-pub fn sanitize_device_name_for_render(s: &str) -> String {
-    strip_ansi_sequences(s)
-        .chars()
-        .filter(|&ch| !is_forbidden_display_char(ch))
-        .take(MAX_DIRECTORY_DISPLAY_LEN)
-        .collect()
+/// Returns `true` iff `s` is strictly printable ASCII (`0x20..=0x7E`), contains zero
+/// forbidden control/ANSI/BiDi/zero-width/non-ASCII characters, and is at most
+/// [`MAX_DIRECTORY_DISPLAY_LEN`] bytes.
+pub fn is_safe_device_name_display(s: &str) -> bool {
+    s.len() <= MAX_DIRECTORY_DISPLAY_LEN
+        && s.chars()
+            .all(|ch| ch.is_ascii() && !is_forbidden_display_char(ch))
+}
+
+/// Render-time defense against legacy or hostile directory strings without silent
+/// truncation (`D-56`):
+/// - If `raw` satisfies [`is_safe_device_name_display`], returns `raw.to_owned()` verbatim.
+/// - Otherwise, NEVER silently truncates; escapes every non-ASCII or forbidden control /
+///   ANSI / BiDi / zero-width character as `\u{XXXX}` so output is strictly printable ASCII.
+pub fn sanitize_device_name_for_render(raw: &str) -> String {
+    if is_safe_device_name_display(raw) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && !is_forbidden_display_char(ch) {
+            out.push(ch);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "\\u{{{:04X}}}", ch as u32);
+        }
+    }
+    out
+}
+
+/// Formats a device display name for terminal/UI rendering without silent truncation (`D-56`):
+/// - If `raw` satisfies [`is_safe_device_name_display`], returns `raw.to_owned()` verbatim.
+/// - Otherwise (non-ASCII, control/ANSI/BiDi/zero-width, or overlong legacy names), returns
+///   a safe marker bound to the device's short public-key fingerprint
+///   `"[non-standard-name:<12-hex-chars>]"`.
+pub fn format_device_name_for_render(raw: &str, pk: &Ed25519PublicKey) -> String {
+    if is_safe_device_name_display(raw) {
+        raw.to_owned()
+    } else {
+        let short_fp = hex::encode(&pk.as_bytes()[..6]);
+        format!("[non-standard-name:{short_fp}]")
+    }
 }
 
 /// Layer-1 human-readable member/device metadata (encrypted under `GMK`, never in Layer-0).

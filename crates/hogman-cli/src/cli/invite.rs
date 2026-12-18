@@ -9,9 +9,9 @@ use zeroize::Zeroizing;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, InviteSubmissionMeta, SigAlg, decrypt_invite_bundle,
-    derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
+    CanonicalCbor, DefaultDeviceNameProposal, Ed25519PublicKey, EntryHash, GroupId,
+    HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, SigAlg,
+    decrypt_invite_bundle, derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
     normalize_and_validate_device_name, normalize_member_handle, parse_invite_token,
 };
 
@@ -29,8 +29,9 @@ use crate::state::{
 
 use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::terminal::{
-    default_device_name, default_device_name_with_config, prompt_device_name_with_io,
-    prompt_handle_with_io, read_secret_line_no_echo, sanitize_cli_display,
+    default_device_name, default_device_name_with_config, prompt_device_name_proposal_with_io,
+    prompt_handle_with_io, propose_default_device_name_with_config, read_secret_line_no_echo,
+    resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 use super::{
     CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, load_or_init_master_seed,
@@ -154,17 +155,16 @@ pub(super) async fn run_join(ctx: &CliContext, args: JoinCommandArgs) -> anyhow:
         .map_err(|err| anyhow::anyhow!("{}", redact_invite_tokens(&format!("{err:#}"))))
 }
 
-/// Resolves `(handle, device_name)` for `hogman join`, prompting interactively in a TTY for
-/// `Your handle:` (new-member invites only) and `Device name [<default>]:` with strict
-/// `normalize_and_validate_device_name` validation (`#4649`, `#4665` §2, `#4675`).
+/// Resolves `(handle, device_name)` for `hogman join` using an explicit
+/// [`DefaultDeviceNameProposal`] without silent truncation (`D-56`, `#4649`, `#4665` §2, `#4675`).
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_join_prompts_with_io<IO: ApprovePromptIo>(
+pub fn resolve_join_prompts_with_proposal_io<IO: ApprovePromptIo>(
     is_device_add: bool,
     pinned_handle: Option<&str>,
     requested_server: bool,
     explicit_handle: Option<&str>,
     explicit_device_name: Option<&str>,
-    config: &HogmanConfig,
+    default_proposal: &DefaultDeviceNameProposal,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String)> {
@@ -204,13 +204,39 @@ pub fn resolve_join_prompts_with_io<IO: ApprovePromptIo>(
         }
     };
 
-    let default_dn = default_device_name_with_config(config);
     let resolved_device_name = match explicit_device_name {
         Some(raw_dn) => normalize_and_validate_device_name(raw_dn)?,
-        None if interactive => prompt_device_name_with_io(&default_dn, io)?,
-        None => normalize_and_validate_device_name(&default_dn)?,
+        None if interactive => prompt_device_name_proposal_with_io(default_proposal, io)?,
+        None => resolve_default_device_name_non_interactive(default_proposal)?,
     };
     Ok((resolved_handle, resolved_device_name))
+}
+
+/// Resolves `(handle, device_name)` for `hogman join`, prompting interactively in a TTY for
+/// `Your handle:` (new-member invites only) and `Device name [<default>]:` with strict
+/// `normalize_and_validate_device_name` validation (`#4649`, `#4665` §2, `#4675`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_join_prompts_with_io<IO: ApprovePromptIo>(
+    is_device_add: bool,
+    pinned_handle: Option<&str>,
+    requested_server: bool,
+    explicit_handle: Option<&str>,
+    explicit_device_name: Option<&str>,
+    config: &HogmanConfig,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String)> {
+    let proposal = propose_default_device_name_with_config(config);
+    resolve_join_prompts_with_proposal_io(
+        is_device_add,
+        pinned_handle,
+        requested_server,
+        explicit_handle,
+        explicit_device_name,
+        &proposal,
+        interactive,
+        io,
+    )
 }
 
 async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::Result<()> {
@@ -461,7 +487,7 @@ fn run_join_offline(
 
     let resolved_device_name = match args.device_name {
         Some(raw) => normalize_and_validate_device_name(&raw)?,
-        None => default_device_name_with_config(&ctx.config),
+        None => default_device_name_with_config(&ctx.config)?,
     };
     let meta = InviteSubmissionMeta::new(raw_handle, &resolved_device_name, args.server)?;
     let bind_key = secret.bind_key();
@@ -815,9 +841,10 @@ pub fn execute_join_with_secret(
     let pinned_pk_owner = Ed25519PublicKey::from_hex(pk_owner)?;
     pinned_pk_owner.validate()?;
     let inv_id = parse_invite_id_hex(invite_id)?;
-    let dev_name = device_name
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(default_device_name);
+    let dev_name = match device_name {
+        Some(raw) => normalize_and_validate_device_name(raw)?,
+        None => default_device_name()?,
+    };
     let meta = InviteSubmissionMeta::new(handle, &dev_name, requested_server)?;
     let bind_key = invite_secret.bind_key();
 

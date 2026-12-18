@@ -422,10 +422,12 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                         .map_err(|e| map_ops_err(e.into()))?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                         .map_err(|e| map_ops_err(e.into()))?;
-                    ops::apply_pen_sync_result(
+                    let res = ops::apply_pen_sync_result(
                         &mut store, &keychain, &prepared, fetched, false, false,
                     )
-                    .map_err(map_ops_err)?
+                    .map_err(map_ops_err)?;
+                    ops::log_sync_pending_notices_warn(&res.0);
+                    res
                 };
                 self.refresh_live_state().await;
                 out

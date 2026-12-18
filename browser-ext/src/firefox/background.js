@@ -146,14 +146,23 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     }
     const snap = sanitizeNativeSnapshot(cachedSnapshot);
     const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+    let effectiveEnabledZones = autoEnable.enabledZones;
     if (autoEnable.shouldPersist) {
-      await browserApi.storage.local.set({
-        [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
-      });
+      // Re-read enabledZones right before writing so a concurrent popup untick
+      // (persisting `{}`) cannot be overwritten by an in-flight auto-enable.
+      const freshStored = await browserApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+      const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+      if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+        effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+      } else {
+        await browserApi.storage.local.set({
+          [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+        });
+      }
     }
     const { routes, entries } = computeEffectiveRoutes(snap.pens, {
       ...prefs,
-      enabledZones: autoEnable.enabledZones,
+      enabledZones: effectiveEnabledZones,
     });
     cachedRoutes = prefs.paused ? {} : routes;
     state.pslListed = Boolean(snap.pslListed);

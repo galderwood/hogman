@@ -207,6 +207,7 @@ pub async fn create_device_add_invite(
     let sealed_envelope = seal_device_add_envelope(
         &secrets,
         owner_ek,
+        expected_owner_ek_hash,
         rec.group_id,
         state.owner_epoch(),
         invite_id,

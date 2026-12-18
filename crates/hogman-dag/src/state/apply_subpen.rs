@@ -1,4 +1,4 @@
-use super::{AuthorityState, revoke_subpen_grants_for_device};
+use super::AuthorityState;
 use crate::acme_proof::{
     verify_acme_root_grant, verify_acme_subpen_delegation, verify_acme_subpen_grant,
 };
@@ -171,12 +171,6 @@ impl AuthorityState {
         if let Some(set) = self.subpen_members.get_mut(&op.subpen_id) {
             set.remove(&op.device_pubkey);
         }
-        revoke_subpen_grants_for_device(
-            &mut self.grants,
-            &mut self.revoked_grants,
-            &op.device_pubkey,
-            &op.subpen_id,
-        );
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }
@@ -231,6 +225,16 @@ impl AuthorityState {
                 if !expected_commit.ct_eq(dns_scope_commit) {
                     return Err(DagError::Unauthorized(
                         "IssueCertGrant dns_scope_commit does not match Sub-Pen commitment"
+                            .to_owned(),
+                    ));
+                }
+                if !self
+                    .subpen_members
+                    .get(subpen_id)
+                    .is_some_and(|members| members.contains(&op.host_pubkey))
+                {
+                    return Err(DagError::Unauthorized(
+                        "Sub-Pen IssueCertGrant target host_pubkey is not a member of that Sub-Pen"
                             .to_owned(),
                     ));
                 }

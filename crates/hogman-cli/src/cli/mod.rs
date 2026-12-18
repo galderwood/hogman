@@ -46,23 +46,29 @@ pub use args::{
 };
 pub use invite::{
     POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret, resolve_join_prompts_with_io,
+    resolve_join_prompts_with_proposal_io,
 };
 pub use kick::execute_kick_with_io;
-pub use pen::{CLAIM_CODE_UNUSED_NOTICE, resolve_init_prompts_with_io};
+pub use pen::{
+    CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING, resolve_init_prompts_with_io,
+    resolve_init_prompts_with_proposal_io,
+};
 pub use runtime::run_native_host_multicall;
 #[cfg(test)]
 pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
-    DeviceStatusView, MemberStatusView, PenStatusView, StatusReport, SubpenStatusView,
-    build_status_report, render_status_plain,
+    DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
+    SubpenStatusView, build_status_report, render_status_plain,
 };
 pub use subpen::execute_subpen_with_io;
+pub use sync::execute_sync_with_io;
 pub use terminal::{
     DEVICE_NAME_VISIBILITY_HINT, default_device_name, default_device_name_with_config,
-    prompt_device_name_with_io, prompt_handle_with_io, prompt_pen_name_with_io,
-    sanitize_cli_display,
+    prompt_device_name_proposal_with_io, prompt_device_name_with_io, prompt_handle_with_io,
+    prompt_pen_name_with_io, propose_default_device_name, propose_default_device_name_with_config,
+    resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
@@ -148,10 +154,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     } else {
         load_config(&state_dir, cli.allow_insecure_http)?
     };
-    if !cli.json
-        && !is_doctor
-        && let Some(notice) = config.format_non_default_endpoint_notice()
-    {
+    if !is_doctor && let Some(notice) = config.format_non_default_endpoint_notice() {
         eprintln!("{notice}");
     }
     let default_sock = config

@@ -5,12 +5,13 @@ use std::path::Path;
 use anyhow::bail;
 use url::Url;
 
-use hogman_dag::GroupId;
+use hogman_dag::{Ed25519PublicKey, GroupId, format_device_name_for_render};
 
 use crate::ops::{SyncPenOutcome, sync_pen_once_with_hostd_init};
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
 
 use super::CliContext;
+use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::terminal::sanitize_cli_display;
 
 pub(super) async fn run_sync(
@@ -19,6 +20,41 @@ pub(super) async fn run_sync(
     pen: Option<String>,
     registry: Option<Url>,
     save_registry: bool,
+) -> anyhow::Result<()> {
+    let mut std_io = StdApproveIo;
+    run_sync_with_io(ctx, group_id, pen, registry, save_registry, &mut std_io).await
+}
+
+/// Executes `hogman sync` against an explicit [`ApprovePromptIo`] for deterministic tests
+/// verifying pending-notice surfacing and post-print atomic clearing (`#4665` §2).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sync_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    group_id: Option<String>,
+    pen: Option<String>,
+    registry: Option<Url>,
+    save_registry: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let ctx = CliContext {
+        state_dir: state_dir.to_path_buf(),
+        using_default_state_dir: false,
+        json,
+        allow_insecure_http,
+        config: crate::config::load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+    };
+    run_sync_with_io(&ctx, group_id, pen, registry, save_registry, io).await
+}
+
+async fn run_sync_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    group_id: Option<String>,
+    pen: Option<String>,
+    registry: Option<Url>,
+    save_registry: bool,
+    io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
@@ -34,7 +70,8 @@ pub(super) async fn run_sync(
             ctx.allow_insecure_http,
         )
         .await?;
-        emit_single_sync_output(ctx.json, &out, auto_init.as_deref())?;
+        emit_single_sync_output(ctx.json, &out, auto_init.as_deref(), io)?;
+        clear_printed_pending_notices(&mut store, &out)?;
         return Ok(());
     }
 
@@ -64,7 +101,8 @@ pub(super) async fn run_sync(
         {
             Ok((out, auto_init)) => {
                 if !ctx.json {
-                    print_sync_outcome_plain(&out, auto_init.as_deref());
+                    io.write_output(&format_sync_outcome_plain(&out, auto_init.as_deref()))?;
+                    clear_printed_pending_notices(&mut store, &out)?;
                 }
                 outcomes.push((out, auto_init));
             }
@@ -83,12 +121,15 @@ pub(super) async fn run_sync(
             .iter()
             .map(|(out, auto_init)| sync_outcome_json(out, auto_init.as_deref()))
             .collect();
-        println!(
-            "{}",
+        io.write_output(&format!(
+            "{}\n",
             serde_json::to_string_pretty(&serde_json::json!({
                 "pens": rows,
             }))?
-        );
+        ))?;
+        for (out, _) in &outcomes {
+            clear_printed_pending_notices(&mut store, out)?;
+        }
     }
 
     if !failures.is_empty() {
@@ -98,6 +139,23 @@ pub(super) async fn run_sync(
             failures.join("; ")
         );
     }
+    Ok(())
+}
+
+/// Clears ONLY the exact [`PendingNotice`] items that were just printed by `hogman sync`
+/// atomically (leaving any concurrently queued newer notices intact, `#4665` §2).
+fn clear_printed_pending_notices(
+    store: &mut ClientStore,
+    out: &SyncPenOutcome,
+) -> anyhow::Result<()> {
+    if out.pending_notices.is_empty() {
+        return Ok(());
+    }
+    let printed = out.pending_notices.clone();
+    store.mutate_pen_atomic(&out.group_id, |rec| {
+        rec.pending_notices.retain(|n| !printed.contains(n));
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -118,6 +176,7 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "allowed_relay_urls": out.allowed_relay_urls,
         "new_member_devices": out.new_member_devices,
         "hosting_enabled_notice": out.hosting_enabled_notice,
+        "pending_notices": out.pending_notices,
         "committed_owner_ek": out.committed_owner_ek,
     });
     if let Some(cfg_path) = auto_init_path
@@ -131,44 +190,53 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
     obj
 }
 
-fn emit_single_sync_output(
+fn emit_single_sync_output<IO: ApprovePromptIo>(
     json: bool,
     out: &SyncPenOutcome,
     auto_init_path: Option<&Path>,
+    io: &mut IO,
 ) -> anyhow::Result<()> {
     if json {
-        println!(
-            "{}",
+        io.write_output(&format!(
+            "{}\n",
             serde_json::to_string_pretty(&sync_outcome_json(out, auto_init_path))?
-        );
+        ))?;
     } else {
-        print_sync_outcome_plain(out, auto_init_path);
+        io.write_output(&format_sync_outcome_plain(out, auto_init_path))?;
     }
     Ok(())
 }
 
-fn print_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>) {
+fn format_notice_device_name(raw: &str, pk_hex: &str) -> String {
+    match Ed25519PublicKey::from_hex(pk_hex) {
+        Ok(pk) => sanitize_cli_display(&format_device_name_for_render(raw, &pk)),
+        Err(_) => sanitize_cli_display(raw),
+    }
+}
+
+fn format_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> String {
+    let mut rendered = String::new();
     if out.revoked {
-        println!(
-            "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).",
+        rendered.push_str(&format!(
+            "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).\n",
             out.device_pubkey.to_hex(),
             out.head_seq
-        );
+        ));
     } else if out.frozen {
-        println!(
-            "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).",
+        rendered.push_str(&format!(
+            "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).\n",
             out.group_id.to_hex(),
             out.head_seq
-        );
+        ));
     } else if out.registry_access_denied {
-        println!(
-            "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.",
+        rendered.push_str(&format!(
+            "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.\n",
             out.device_pubkey.to_hex(),
             out.group_id.to_hex()
-        );
+        ));
     } else {
-        println!(
-            "Synced pen '{}' ({}, head_seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}, wrap={} B, GMK unwrapped OK).",
+        rendered.push_str(&format!(
+            "Synced pen '{}' ({}, head_seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}, wrap={} B, GMK unwrapped OK).\n",
             out.pen_slug,
             out.group_id.to_hex(),
             out.head_seq,
@@ -176,35 +244,46 @@ fn print_sync_outcome_plain(out: &SyncPenOutcome, auto_init_path: Option<&Path>)
             out.gmk_epoch,
             out.directory_seq,
             out.wrapped_gmk_bytes,
-        );
+        ));
         if out.committed_owner_ek {
-            println!(
-                "Upgraded pen '{}' with Layer-0 owner_ek commitment (enables 'hogman device add').",
+            rendered.push_str(&format!(
+                "Upgraded pen '{}' with Layer-0 owner_ek commitment (enables 'hogman device add').\n",
                 sanitize_cli_display(&out.pen_slug),
-            );
+            ));
         }
-        for dev in &out.new_member_devices {
-            println!(
-                "Notice: new device \"{}\" ({}) was added to your account '{}' in pen '{}'. If you did not request this, contact your pen owner.",
-                sanitize_cli_display(&dev.device_name),
-                dev.fingerprint,
-                sanitize_cli_display(&dev.handle),
-                sanitize_cli_display(&out.pen_slug),
-            );
-        }
-        if out.hosting_enabled_notice {
-            println!(
-                "Hosting enabled for this device in pen '{}'; run 'hogman share' to start.",
-                sanitize_cli_display(&out.pen_slug),
-            );
+        // Surface ALL persisted pending notices (both newly detected and previously queued by daemon).
+        for notice in &out.pending_notices {
+            match notice {
+                PendingNotice::NewMemberDevice {
+                    handle,
+                    device_name,
+                    device_pubkey_hex,
+                    fingerprint,
+                } => {
+                    rendered.push_str(&format!(
+                        "Notice: new device \"{}\" ({}) was added to your account '{}' in pen '{}'. If you did not request this, contact your pen owner.\n",
+                        format_notice_device_name(device_name, device_pubkey_hex),
+                        sanitize_cli_display(fingerprint),
+                        sanitize_cli_display(handle),
+                        sanitize_cli_display(&out.pen_slug),
+                    ));
+                }
+                PendingNotice::HostingEnabled => {
+                    rendered.push_str(&format!(
+                        "Hosting enabled for this device in pen '{}'; run 'hogman share' to start.\n",
+                        sanitize_cli_display(&out.pen_slug),
+                    ));
+                }
+            }
         }
         if let Some(cfg_path) = auto_init_path {
-            println!(
-                "Initialized hostd config {} — hogman-hostd will start automatically.",
+            rendered.push_str(&format!(
+                "Initialized hostd config {} — hogman-hostd will start automatically.\n",
                 cfg_path.display()
-            );
+            ));
         }
     }
+    rendered
 }
 
 fn resolve_sync_selector(

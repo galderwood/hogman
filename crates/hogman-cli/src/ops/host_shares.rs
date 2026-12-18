@@ -12,7 +12,8 @@ use hogman_dag::names::{ShareLabel, validate_share_slug};
 use hogman_dag::{
     AuthorityState, Ed25519SecretKey, GameProtocol, GroupId, HOST_SHARES_MIN_GAME_PORT,
     HostShareEntry, HostShareKind, HostSharesPayload, derive_pen_transport_key,
-    encrypt_and_sign_host_shares, sanitize_device_name_for_render, validate_directory_display_str,
+    encrypt_and_sign_host_shares, format_device_name_for_render, sanitize_device_name_for_render,
+    validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -266,7 +267,7 @@ async fn load_verified_host_context(
             .as_ref()
             .and_then(|d| d.members.get(&initial_rec.device_pubkey));
         let device_display = profile
-            .map(|p| sanitize_device_name_for_render(&p.device_name))
+            .map(|p| format_device_name_for_render(&p.device_name, &initial_rec.device_pubkey))
             .unwrap_or_else(|| format_short_device_fingerprint(&initial_rec.device_pubkey));
         let handle_display = profile
             .map(|p| sanitize_device_name_for_render(&p.handle))

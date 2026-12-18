@@ -16,8 +16,8 @@ use hogman_dag::{
     DagError, DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GROUP_ID_DOMAIN,
     GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId,
     HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, PROTOCOL_VERSION, RotateOwnerOp,
-    RotateRecoveryKeyOp, ScopeSalt, SigAlg, SignedLogEntry, StrictV2Verifier, SubPenId,
-    UnsignedLogEntry, WrapAlg, acme_recovery_rotate_payload, acme_root_grant_payload,
+    RotateRecoveryKeyOp, ScopeSalt, SigAlg, SignedLogEntry, StrictV2Verifier, SubPenAddMemberOp,
+    SubPenId, UnsignedLogEntry, WrapAlg, acme_recovery_rotate_payload, acme_root_grant_payload,
     acme_subpen_grant_payload, compute_dns_scope_commit, compute_key_commit, encrypt_directory,
     sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
     sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
@@ -822,6 +822,27 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     .sign(&o3_sk)
     .unwrap();
     pen.state.apply_entry(root_entry, None).unwrap();
+
+    // Add host_pk to subpen_id before issuing Sub-Pen CertGrant (S3).
+    let add_host_sp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 3,
+        recovery_epoch: 2,
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&admin_sk)
+    .unwrap();
+    pen.state.apply_entry(add_host_sp, None).unwrap();
 
     let sub_gid = GrantId([0x20; 16]);
     let sub_entry = UnsignedLogEntry {

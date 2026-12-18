@@ -11,12 +11,14 @@
 //! 4. `#[serde(deny_unknown_fields)]` — JSON parse errors report only category and line/column
 //!    without echoing raw file contents (no credential/secret leaks).
 //! 5. Exact same HTTPS-only validators as CLI flags for all URL overrides (`registry_url`,
-//!    `signup_url`, `acme_ns1`, `acme_dir`, `relays`).
-//! 6. Non-default endpoint overrides produce a concise 1-line notice on stderr and in `doctor`.
-//! 7. `proxy` accepts only `http://`, `https://`, `socks5://`, `socks5h://`; requires `https://`
-//!    when userinfo credentials are present on a non-loopback host; applied strictly to upstream
-//!    HTTPS clients (never loopback/sidecar/daemon socket/admin UI); redacted as
-//!    `scheme://***@host:port` in logs, stderr, doctor, and JSON.
+//!    `signup_url`, `relays`).
+//! 6. Non-default overrides (`registry_url`, `signup_url`, `apex`, `socket`, `relays`, redacted
+//!    `proxy`) produce a concise 1-line notice on stderr (including under `--json`) and in `doctor`.
+//! 7. `proxy` accepts only `http://` and `https://`; requires `https://` when userinfo
+//!    credentials are present on a non-loopback host; applied strictly to upstream HTTPS clients
+//!    (never loopback/sidecar/daemon socket/admin UI, and `.no_proxy()` when unset so ambient
+//!    proxy env vars are never silently used); redacted as `scheme://***@host:port` in logs,
+//!    stderr, doctor, and JSON.
 //! 8. Precedence: explicit CLI flag > env var > `config.json` > built-in default.
 //! 9. Never exposes `allow_insecure_http`, trust anchors, or pinned keys as config keys.
 
@@ -33,7 +35,6 @@ use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{DEFAULT_PEN_APEX, MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name};
 
 use crate::cli::{DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
-use crate::ops::DEFAULT_ACME_NS1_URL;
 use crate::state::{
     ClientStore, PenLifecycleStatus, is_loopback_control_plane_host, validate_control_plane_url,
 };
@@ -68,8 +69,8 @@ pub struct HogmanConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_browser_setup: Option<bool>,
 
-    /// Optional upstream proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`) applied
-    /// strictly to upstream HTTPS clients (registry, signup, updater) — never to loopback/IPC/Admin UI.
+    /// Optional upstream proxy URL (`http://` or `https://`) applied strictly to upstream HTTPS
+    /// clients (registry, signup, updater, daemon SSE) — never to loopback/IPC/Admin UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
 
@@ -84,22 +85,6 @@ pub struct HogmanConfig {
     /// Optional dedicated pen apex domain override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apex: Option<String>,
-
-    /// Optional ACME DNS-01 `ns1` HTTPS URL override (validated strictly; never read by `hogman-hostd`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acme_ns1: Option<String>,
-
-    /// Optional ACME CA directory HTTPS URL override (validated strictly; never read by `hogman-hostd`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acme_dir: Option<String>,
-
-    /// Optional ACME storage directory path string (validated; never read by `hogman-hostd`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acme_storage_dir: Option<String>,
-
-    /// Optional ACME contact URI (`mailto:...`, validated; never read by `hogman-hostd`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acme_contact: Option<String>,
 
     /// Optional local daemon socket path override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,10 +108,6 @@ impl fmt::Debug for HogmanConfig {
             .field("registry_url", &self.registry_url)
             .field("signup_url", &self.signup_url)
             .field("apex", &self.apex)
-            .field("acme_ns1", &self.acme_ns1)
-            .field("acme_dir", &self.acme_dir)
-            .field("acme_storage_dir", &self.acme_storage_dir)
-            .field("acme_contact", &self.acme_contact)
             .field("socket", &self.socket)
             .field("relays", &self.relays)
             .finish()
@@ -169,7 +150,8 @@ pub fn redact_proxy_str(raw: &str) -> String {
 /// Strictly validates a proxy URL according to `#4651` Invariant 7:
 /// - Must be valid URL without surrounding whitespace, control characters, query, or fragment
 /// - Must have a host
-/// - Scheme MUST be `http`, `https`, `socks5`, or `socks5h`
+/// - Scheme MUST be `http` or `https` (SOCKS schemes are rejected because `reqwest` does not
+///   enable the `socks` feature)
 /// - If userinfo credentials (`username` or `password`) are present AND host is NOT loopback
 ///   (`127.0.0.1`, `::1`, `localhost`), scheme MUST be `https://`.
 ///
@@ -199,9 +181,9 @@ pub fn validate_proxy_url(raw: &str) -> Result<Url> {
         )));
     }
     let scheme = url.scheme();
-    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+    if !matches!(scheme, "http" | "https") {
         return Err(CliError::Config(format!(
-            "config.proxy scheme '{scheme}://' is not allowed (accepted: http://, https://, socks5://, socks5h://)"
+            "config.proxy scheme '{scheme}://' is not allowed (accepted: http://, https://)"
         )));
     }
     let has_userinfo = !url.username().is_empty() || url.password().is_some();
@@ -215,8 +197,9 @@ pub fn validate_proxy_url(raw: &str) -> Result<Url> {
 }
 
 /// Applies `proxy` ONLY when targeting a non-loopback upstream URL; explicitly disables proxy
-/// routing (`no_proxy`) for loopback targets (`127.0.0.1`, `::1`, `localhost`) so local sidecars,
-/// mock registries, daemon sockets, and the Admin UI never traverse an upstream proxy (`#4651` #7).
+/// routing (`no_proxy`) both for loopback targets (`127.0.0.1`, `::1`, `localhost`) AND whenever
+/// `proxy` is `None` so ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` environment variables are
+/// never silently picked up without validation (`#4651` #7).
 pub fn apply_proxy_for_upstream(
     builder: reqwest::ClientBuilder,
     target_url: &Url,
@@ -226,7 +209,7 @@ pub fn apply_proxy_for_upstream(
         return Ok(builder.no_proxy());
     }
     let Some(proxy_url) = proxy else {
-        return Ok(builder);
+        return Ok(builder.no_proxy());
     };
     let validated = validate_proxy_url(proxy_url.as_str())?;
     let no_proxy = reqwest::NoProxy::from_string("localhost,127.0.0.1,::1");
@@ -238,7 +221,7 @@ pub fn apply_proxy_for_upstream(
             ))
         })?
         .no_proxy(no_proxy);
-    Ok(builder.proxy(reqwest_proxy))
+    Ok(builder.no_proxy().proxy(reqwest_proxy))
 }
 
 fn validate_endpoint_url_str(label: &str, raw: &str, allow_insecure_http: bool) -> Result<Url> {
@@ -268,37 +251,6 @@ fn validate_plain_path_str(label: &str, raw: &str) -> Result<()> {
         return Err(CliError::Config(format!(
             "{label} must be a non-empty path without surrounding whitespace or control characters"
         )));
-    }
-    Ok(())
-}
-
-fn validate_acme_contact_str(raw: &str) -> Result<()> {
-    if raw.is_empty()
-        || raw != raw.trim()
-        || raw.len() > 256
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(CliError::Config(
-            "config.acme_contact must be a valid mailto:<email> URI without whitespace or control characters"
-                .to_owned(),
-        ));
-    }
-    let Some(email) = raw.strip_prefix("mailto:") else {
-        return Err(CliError::Config(
-            "config.acme_contact must start with 'mailto:'".to_owned(),
-        ));
-    };
-    let Some((local, domain)) = email.split_once('@') else {
-        return Err(CliError::Config(
-            "config.acme_contact must have form 'mailto:<local>@<domain>'".to_owned(),
-        ));
-    };
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
-        return Err(CliError::Config(
-            "config.acme_contact must have form 'mailto:<local>@<domain>'".to_owned(),
-        ));
     }
     Ok(())
 }
@@ -351,18 +303,6 @@ impl HogmanConfig {
         if let Some(ref apex) = self.apex {
             validate_pen_apex(apex)
                 .map_err(|err| CliError::Config(format!("invalid config.apex: {err}")))?;
-        }
-        if let Some(ref ns1) = self.acme_ns1 {
-            validate_endpoint_url_str("config.acme_ns1", ns1, allow_insecure_http)?;
-        }
-        if let Some(ref dir) = self.acme_dir {
-            validate_endpoint_url_str("config.acme_dir", dir, allow_insecure_http)?;
-        }
-        if let Some(ref storage) = self.acme_storage_dir {
-            validate_plain_path_str("config.acme_storage_dir", storage)?;
-        }
-        if let Some(ref contact) = self.acme_contact {
-            validate_acme_contact_str(contact)?;
         }
         if let Some(ref sock) = self.socket {
             validate_plain_path_str("config.socket", sock)?;
@@ -435,8 +375,8 @@ impl HogmanConfig {
             .transpose()
     }
 
-    /// Returns all active non-default endpoint overrides from `config.json` (`#4651` #6):
-    /// `registry_url`, `signup_url`, `apex`, `acme_ns1`, `acme_dir`.
+    /// Returns all active non-default endpoint/transport overrides from `config.json` (`#4651` #6):
+    /// `registry_url`, `signup_url`, `apex`, `socket`, `relays`, and redacted `proxy`.
     pub fn non_default_endpoint_overrides(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         if let Some(ref reg) = self.registry_url
@@ -454,13 +394,16 @@ impl HogmanConfig {
         {
             out.push(("apex", apex.clone()));
         }
-        if let Some(ref ns1) = self.acme_ns1
-            && canonical_url_for_compare(ns1) != canonical_url_for_compare(DEFAULT_ACME_NS1_URL)
-        {
-            out.push(("acme_ns1", ns1.clone()));
+        if let Some(ref sock) = self.socket {
+            out.push(("socket", sock.clone()));
         }
-        if let Some(ref acme_dir) = self.acme_dir {
-            out.push(("acme_dir", acme_dir.clone()));
+        if let Some(ref relays) = self.relays
+            && !relays.is_empty()
+        {
+            out.push(("relays", relays.join(",")));
+        }
+        if let Some(ref proxy) = self.proxy {
+            out.push(("proxy", redact_proxy_str(proxy)));
         }
         out
     }
@@ -482,22 +425,37 @@ impl HogmanConfig {
     }
 }
 
-/// Verifies that an existing `state_dir` is a real directory (not a symlink), owned by the
-/// current UID, and has strict `0700` owner-only permissions (`mode & 0o077 == 0`) — NEVER
-/// silently `chmod`ing an overly permissive directory (`#4651` #1).
+/// Opens an existing `state_dir` on Unix with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
+/// (failing closed on symlinks/non-directories) and returns `Ok(None)` when `state_dir` does not
+/// exist yet.
 #[cfg(unix)]
-fn verify_existing_state_dir_unix(state_dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+fn open_state_dir_unix(state_dir: &Path) -> Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    let dir_file = opts.open(state_dir).map_err(|err| {
-        CliError::Config(format!(
-            "refusing unsafe state directory '{}' (O_NOFOLLOW open failed): {err}",
+    opts.read(true).custom_flags(
+        crate::state::unix_o_directory()
+            | crate::state::unix_o_nofollow()
+            | crate::state::unix_o_nonblock(),
+    );
+    match opts.open(state_dir) {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CliError::Config(format!(
+            "refusing unsafe state directory '{}' (O_DIRECTORY|O_NOFOLLOW open failed): {err}",
             state_dir.display()
-        ))
-    })?;
+        ))),
+    }
+}
+
+/// Verifies via `fstat` on an already-opened directory handle that `state_dir` is a real
+/// directory owned by the current UID with strict `0700` owner-only permissions
+/// (`mode & 0o077 == 0`) — NEVER silently `chmod`ing an overly permissive directory (`#4651` #1).
+/// Returns `(dev, ino)` for pre/post TOCTOU pinning.
+#[cfg(unix)]
+fn verify_open_state_dir_unix(state_dir: &Path, dir_file: &std::fs::File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     let meta = dir_file.metadata()?;
     if !meta.file_type().is_dir() {
         return Err(CliError::Config(format!(
@@ -521,11 +479,62 @@ fn verify_existing_state_dir_unix(state_dir: &Path) -> Result<()> {
             mode
         )));
     }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn open_and_verify_existing_state_dir_unix(state_dir: &Path) -> Result<(std::fs::File, u64, u64)> {
+    let dir_file = open_state_dir_unix(state_dir)?.ok_or_else(|| {
+        CliError::Config(format!(
+            "state directory '{}' disappeared during operation",
+            state_dir.display()
+        ))
+    })?;
+    let (dev, ino) = verify_open_state_dir_unix(state_dir, &dir_file)?;
+    Ok((dir_file, dev, ino))
+}
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` flag (`0x0400`) covering symlinks, junctions, and
+/// mount points (`#4651` #1).
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
+fn verify_windows_not_reparse_point(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(CliError::Config(format!(
+            "refusing Windows symlink or reparse point '{}'",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn verify_existing_state_dir_unix(state_dir: &Path) -> Result<()> {
+#[cfg(windows)]
+fn verify_windows_owner_only_path(path: &Path, expect_dir: bool) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    verify_windows_not_reparse_point(path, &meta)?;
+    if expect_dir && !meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing non-directory state path '{}'",
+            path.display()
+        )));
+    }
+    if !expect_dir && !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing non-regular config file '{}'",
+            path.display()
+        )));
+    }
+    crate::service::windows_acl::verify_windows_owner_only_dacl(path)
+        .map_err(|err| CliError::Config(err.to_string()))
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn verify_existing_state_dir_other(state_dir: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(state_dir)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(CliError::Config(format!(
@@ -613,6 +622,64 @@ fn format_redacted_json_error(path: &Path, err: &serde_json::Error) -> CliError 
 pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<HogmanConfig> {
     let path = config_path(state_dir);
 
+    #[cfg(unix)]
+    let (pre_dir_file, pre_dir_dev_ino) = {
+        let Some(dir_file) = open_state_dir_unix(state_dir)? else {
+            return Ok(HogmanConfig::default());
+        };
+        use std::os::unix::fs::MetadataExt;
+        let dir_meta = dir_file.metadata()?;
+        (dir_file, (dir_meta.dev(), dir_meta.ino()))
+    };
+
+    #[cfg(windows)]
+    {
+        match std::fs::symlink_metadata(state_dir) {
+            Ok(dir_meta) => {
+                verify_windows_not_reparse_point(state_dir, &dir_meta)?;
+                if !dir_meta.file_type().is_dir() {
+                    return Err(CliError::Config(format!(
+                        "refusing non-directory state path '{}'",
+                        state_dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HogmanConfig::default());
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(file_meta) => {
+                verify_windows_not_reparse_point(&path, &file_meta)?;
+                if !file_meta.file_type().is_file() {
+                    return Err(CliError::Config(format!(
+                        "refusing non-regular config file '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HogmanConfig::default());
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        }
+        // Verify strict owner-only DACL on BOTH state_dir and config.json before reading.
+        verify_windows_owner_only_path(state_dir, true)?;
+        verify_windows_owner_only_path(&path, false)?;
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        match std::fs::symlink_metadata(state_dir) {
+            Ok(_) => verify_existing_state_dir_other(state_dir)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HogmanConfig::default());
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -634,9 +701,6 @@ pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<Hogman
         }
     };
 
-    // Enforce state_dir 0700 + owner UID (never silently chmod!).
-    verify_existing_state_dir_unix(state_dir)?;
-
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(CliError::Config(format!(
@@ -644,9 +708,20 @@ pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<Hogman
             path.display()
         )));
     }
+    #[cfg(windows)]
+    verify_windows_not_reparse_point(&path, &meta)?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Enforce strict 0700 + owner UID on the pre-opened state_dir fd (never silently chmod!).
+        let verified_dir_id = verify_open_state_dir_unix(state_dir, &pre_dir_file)?;
+        if verified_dir_id != pre_dir_dev_ino {
+            return Err(CliError::Config(format!(
+                "state directory '{}' changed identity during config load",
+                state_dir.display()
+            )));
+        }
         let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
         if meta.uid() != expected_uid {
             return Err(CliError::Config(format!(
@@ -661,6 +736,25 @@ pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<Hogman
                 "refusing config file '{}' with insecure mode {:04o} (must be 0600; fix permissions manually with `chmod 600`)",
                 path.display(),
                 mode
+            )));
+        }
+        // Post-open TOCTOU verification: confirm state_dir was not swapped between dir open and
+        // config.json open, and that lstat(path) still identifies the exact opened inode.
+        let (_post_dir_file, post_dev, post_ino) =
+            open_and_verify_existing_state_dir_unix(state_dir)?;
+        if (post_dev, post_ino) != verified_dir_id {
+            return Err(CliError::Config(format!(
+                "refusing config load: state directory '{}' was replaced concurrently",
+                state_dir.display()
+            )));
+        }
+        let lstat_meta = std::fs::symlink_metadata(&path)?;
+        if lstat_meta.file_type().is_symlink()
+            || (lstat_meta.dev(), lstat_meta.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(CliError::Config(format!(
+                "refusing config load: '{}' was replaced concurrently",
+                path.display()
             )));
         }
     }
@@ -716,27 +810,44 @@ pub fn save_config(
         )));
     }
 
-    match std::fs::symlink_metadata(state_dir) {
+    #[cfg(unix)]
+    let (state_dir_fd, state_dir_id) = match std::fs::symlink_metadata(state_dir) {
         Ok(_) => {
             // Existing state_dir MUST already satisfy 0700 + current UID (NEVER silently chmod!).
-            verify_existing_state_dir_unix(state_dir)?;
+            let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
+            (fd, (dev, ino))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(state_dir)?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(state_dir)?;
-            }
-            #[cfg(windows)]
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(state_dir)?;
+            let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
+            (fd, (dev, ino))
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    #[cfg(windows)]
+    match std::fs::symlink_metadata(state_dir) {
+        Ok(_) => {
+            verify_windows_owner_only_path(state_dir, true)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(state_dir)?;
             apply_windows_owner_only_dacl(state_dir)?;
-            verify_existing_state_dir_unix(state_dir)?;
+            verify_windows_owner_only_path(state_dir, true)?;
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    match std::fs::symlink_metadata(state_dir) {
+        Ok(_) => verify_existing_state_dir_other(state_dir)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(state_dir)?;
+            verify_existing_state_dir_other(state_dir)?;
         }
         Err(err) => return Err(CliError::Io(err)),
     }
@@ -749,6 +860,11 @@ pub fn save_config(
                     "refusing to overwrite symlink or non-regular config file '{}'",
                     target.display()
                 )));
+            }
+            #[cfg(windows)]
+            {
+                verify_windows_not_reparse_point(&target, &meta)?;
+                verify_windows_owner_only_path(&target, false)?;
             }
             #[cfg(unix)]
             {
@@ -785,30 +901,61 @@ pub fn save_config(
     rand_suffix.zeroize();
 
     let write_res: Result<()> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
         #[cfg(windows)]
-        apply_windows_owner_only_dacl(&tmp_path)?;
-        std::fs::rename(&tmp_path, &target)?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut dir_opts = std::fs::OpenOptions::new();
-            dir_opts
-                .read(true)
-                .custom_flags(crate::state::unix_o_nofollow());
-            if let Ok(dir) = dir_opts.open(state_dir) {
-                let _ = dir.sync_all();
+            // Create empty temp file and enforce protected owner-only DACL BEFORE writing
+            // any config bytes so credentials never hit disk under inherited ACLs (`#4651` #1).
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            drop(created);
+            apply_windows_owner_only_dacl(&tmp_path)?;
+            verify_windows_owner_only_path(&tmp_path, false)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            let meta = file.metadata()?;
+            verify_windows_not_reparse_point(&tmp_path, &meta)?;
+            if !meta.file_type().is_file() {
+                return Err(CliError::Config(format!(
+                    "refusing non-regular temp config file '{}'",
+                    tmp_path.display()
+                )));
             }
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &target)?;
+        }
+        #[cfg(not(windows))]
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                let (_check_fd, check_dev, check_ino) =
+                    open_and_verify_existing_state_dir_unix(state_dir)?;
+                if (check_dev, check_ino) != state_dir_id {
+                    return Err(CliError::Config(format!(
+                        "refusing config save: state directory '{}' was replaced concurrently",
+                        state_dir.display()
+                    )));
+                }
+            }
+            std::fs::rename(&tmp_path, &target)?;
+            #[cfg(unix)]
+            state_dir_fd.sync_all()?;
         }
         Ok(())
     })();
@@ -820,17 +967,32 @@ pub fn save_config(
 }
 
 /// Clears `default_pen` in `<state_dir>/config.json` when it matches `pen_slug` (best-effort
-/// cleanup when a pen is removed, quarantined, or self-kicked).
+/// cleanup when a pen is removed, quarantined, or self-kicked; logs a warning on error).
 pub fn clear_default_pen_if_matches(state_dir: &Path, pen_slug: &str, allow_insecure_http: bool) {
     let path = config_path(state_dir);
     if !path.exists() {
         return;
     }
-    if let Ok(mut cfg) = load_config(state_dir, allow_insecure_http)
-        && cfg.default_pen.as_deref() == Some(pen_slug)
-    {
-        cfg.default_pen = None;
-        let _ = save_config(state_dir, &cfg, allow_insecure_http);
+    match load_config(state_dir, allow_insecure_http) {
+        Ok(mut cfg) => {
+            if cfg.default_pen.as_deref() == Some(pen_slug) {
+                cfg.default_pen = None;
+                if let Err(err) = save_config(state_dir, &cfg, allow_insecure_http) {
+                    tracing::warn!(
+                        pen = %pen_slug,
+                        %err,
+                        "failed clearing stale default_pen from config.json"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                pen = %pen_slug,
+                %err,
+                "failed reading config.json while checking stale default_pen"
+            );
+        }
     }
 }
 
@@ -1261,14 +1423,6 @@ mod tests {
                 ..Default::default()
             },
             |u| HogmanConfig {
-                acme_ns1: Some(u),
-                ..Default::default()
-            },
-            |u| HogmanConfig {
-                acme_dir: Some(u),
-                ..Default::default()
-            },
-            |u| HogmanConfig {
                 relays: Some(vec![u]),
                 ..Default::default()
             },
@@ -1313,7 +1467,7 @@ mod tests {
             );
         }
 
-        // Relays cap & acme_contact validation.
+        // Relays cap validation + dead ACME keys rejected via deny_unknown_fields.
         let too_many_relays = HogmanConfig {
             relays: Some(
                 (0..=MAX_DIRECTORY_RELAY_URLS)
@@ -1324,16 +1478,13 @@ mod tests {
         };
         assert!(too_many_relays.validate(false).is_err());
 
-        let bad_contact = HogmanConfig {
-            acme_contact: Some("admin@hogman.example".to_owned()),
-            ..Default::default()
-        };
-        assert!(bad_contact.validate(false).is_err());
-        let ok_contact = HogmanConfig {
-            acme_contact: Some("mailto:admin@hogman.example".to_owned()),
-            ..Default::default()
-        };
-        assert!(ok_contact.validate(false).is_ok());
+        for dead_key in ["acme_ns1", "acme_dir", "acme_storage_dir", "acme_contact"] {
+            let raw = format!("{{\"{dead_key}\": \"https://acme.hogman.example\"}}");
+            assert!(
+                serde_json::from_str::<HogmanConfig>(&raw).is_err(),
+                "dead ACME config key '{dead_key}' must be rejected by deny_unknown_fields"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1342,7 +1493,6 @@ mod tests {
             registry_url: Some(DEFAULT_REGISTRY_URL.to_owned()),
             signup_url: Some(DEFAULT_SIGNUP_URL.to_owned()),
             apex: Some(DEFAULT_PEN_APEX.to_owned()),
-            acme_ns1: Some(DEFAULT_ACME_NS1_URL.to_owned()),
             ..Default::default()
         };
         assert!(default_cfg.non_default_endpoint_overrides().is_empty());
@@ -1354,8 +1504,9 @@ mod tests {
             registry_url: Some("https://custom-reg.hogman.example".to_owned()),
             signup_url: Some("https://custom-signup.hogman.example".to_owned()),
             apex: Some("p.custom.example".to_owned()),
-            acme_ns1: Some("https://custom-acme.hogman.example".to_owned()),
-            acme_dir: Some("https://ca.custom.example/dir".to_owned()),
+            socket: Some("/tmp/custom-hogman.sock".to_owned()),
+            relays: Some(vec!["https://relay-custom.hogman.example".to_owned()]),
+            proxy: Some("https://u:SUPERSECRET_PASS@proxy.custom.example:8443".to_owned()),
             ..Default::default()
         };
         save_config(&state_dir, &custom_cfg, false).unwrap();
@@ -1366,8 +1517,13 @@ mod tests {
         assert!(notice.contains("registry_url=https://custom-reg.hogman.example"));
         assert!(notice.contains("signup_url=https://custom-signup.hogman.example"));
         assert!(notice.contains("apex=p.custom.example"));
-        assert!(notice.contains("acme_ns1=https://custom-acme.hogman.example"));
-        assert!(notice.contains("acme_dir=https://ca.custom.example/dir"));
+        assert!(notice.contains("socket=/tmp/custom-hogman.sock"));
+        assert!(notice.contains("relays=https://relay-custom.hogman.example"));
+        assert!(notice.contains("proxy=https://***@proxy.custom.example:8443"));
+        assert!(
+            !notice.contains("SUPERSECRET_PASS"),
+            "override notice must redact proxy credentials: {notice}"
+        );
         assert!(
             !notice.contains('\n'),
             "notice must be a concise 1-line message"
@@ -1387,6 +1543,18 @@ mod tests {
         assert_eq!(ep_check.status, CheckStatus::Warn);
         assert!(ep_check.detail.contains("custom-reg.hogman.example"));
         assert!(ep_check.detail.contains("p.custom.example"));
+        assert!(ep_check.detail.contains("socket=/tmp/custom-hogman.sock"));
+        assert!(
+            ep_check
+                .detail
+                .contains("relays=https://relay-custom.hogman.example")
+        );
+        assert!(
+            ep_check
+                .detail
+                .contains("proxy=https://***@proxy.custom.example:8443")
+        );
+        assert!(!ep_check.detail.contains("SUPERSECRET_PASS"));
 
         // Verify doctor fails closed on insecure state_dir WITHOUT silently chmodding it!
         #[cfg(unix)]
@@ -1418,25 +1586,26 @@ mod tests {
         let secret_user = "corpuser";
         let secret_pass = "S3CR3T_PROXY_PW_4651";
 
-        // Accepted forms.
+        // Accepted forms (http:// and https:// only).
         for ok in [
             "http://proxy.corp.example:8080",
             "https://proxy.corp.example:8443",
-            "socks5://127.0.0.1:1080",
-            "socks5h://localhost:1080",
             &format!("https://{secret_user}:{secret_pass}@proxy.corp.example:8443"),
             &format!("http://{secret_user}:{secret_pass}@127.0.0.1:8080"),
             &format!("http://{secret_user}:{secret_pass}@[::1]:8080"),
-            &format!("socks5://{secret_user}:{secret_pass}@localhost:1080"),
+            &format!("http://{secret_user}:{secret_pass}@localhost:8080"),
         ] {
             validate_proxy_url(ok).unwrap_or_else(|e| panic!("proxy {ok} should be valid: {e}"));
         }
 
-        // Rejected forms (credentials over non-HTTPS non-loopback, forbidden schemes, query/fragment).
+        // Rejected forms (credentials over non-HTTPS non-loopback, forbidden schemes including socks5/socks5h, query/fragment).
         for bad in [
             "ftp://proxy.corp.example:21",
             "file:///etc/passwd",
             "socks4://proxy.corp.example:1080",
+            "socks5://127.0.0.1:1080",
+            "socks5h://localhost:1080",
+            &format!("socks5://{secret_user}:{secret_pass}@localhost:1080"),
             &format!("http://{secret_user}:{secret_pass}@proxy.corp.example:8080"),
             &format!("socks5://{secret_user}:{secret_pass}@proxy.corp.example:1080"),
             &format!("socks5h://{secret_user}:{secret_pass}@proxy.corp.example:1080"),

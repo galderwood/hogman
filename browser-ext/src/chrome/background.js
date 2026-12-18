@@ -137,15 +137,24 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       }
 
       const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+      let effectiveEnabledZones = autoEnable.enabledZones;
       if (autoEnable.shouldPersist) {
-        await chromeApi.storage.local.set({
-          [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
-        });
+        // Re-read enabledZones right before writing so a concurrent popup untick
+        // (persisting `{}`) cannot be overwritten by an in-flight auto-enable.
+        const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+        const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+        if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+          effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+        } else {
+          await chromeApi.storage.local.set({
+            [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+          });
+        }
       }
 
       const computed = computeEffectiveRoutes(snap.pens, {
         ...prefs,
-        enabledZones: autoEnable.enabledZones,
+        enabledZones: effectiveEnabledZones,
       });
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;

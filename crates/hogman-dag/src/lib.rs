@@ -191,9 +191,9 @@ pub use crate::acme_proof::{
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
-    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DeviceKeyPop, DirectorySnapshot, DirectorySnapshotBody,
-    DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EncryptedDirectory,
-    EntryHash, GameProtocol, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DeviceKeyPop, DirectorySnapshot,
+    DirectorySnapshotBody, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
+    EncryptedDirectory, EntryHash, GameProtocol, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
     HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES,
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
     HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
@@ -204,7 +204,8 @@ pub use crate::crypto::{
     WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit, compute_owner_ek_hash,
     decrypt_directory, decrypt_directory_bytes, derive_host_shares_key, derive_pen_transport_key,
     encrypt_and_sign_host_shares, encrypt_directory, encrypt_directory_bytes,
-    is_safe_device_name_display, normalize_and_validate_device_name, pad_to_buckets,
+    format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
+    normalize_and_validate_device_name, pad_to_buckets, propose_default_device_name_from_hostname,
     sanitize_default_device_name_from_hostname, sanitize_device_name_for_render, sign_device_pop,
     unpad_from_buckets, unwrap_gmk, validate_directory_display_str, validate_mlkem_ek,
     validate_relay_url, validate_x25519_public_key, verify_and_decrypt_host_shares,

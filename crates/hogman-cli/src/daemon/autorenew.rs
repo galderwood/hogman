@@ -77,13 +77,7 @@ pub fn collect_expiring_cert_grants(
 
     let mut best_by_scope: BTreeMap<(Ed25519PublicKey, Option<SubPenId>), (GrantId, i64)> =
         BTreeMap::new();
-    for grant in state.active_grants().values() {
-        if grant.owner_epoch != state.owner_epoch()
-            || !state.is_host_active(&grant.host_pubkey)
-            || state.revoked_grants().contains(&grant.grant_id)
-        {
-            continue;
-        }
+    for (_, grant) in state.effective_active_grants() {
         let sp_opt = match &grant.scope {
             CertGrantScope::RootPen => None,
             CertGrantScope::SubPen {
@@ -192,9 +186,9 @@ pub(super) fn evaluate_candidate_under_lock(
             reason: "grant is no longer present in Layer-0 active_grants",
         });
     };
-    if live_grant.host_pubkey != cand.host_pubkey || live_grant.owner_epoch != state.owner_epoch() {
+    if !state.is_grant_valid(live_grant) || live_grant.host_pubkey != cand.host_pubkey {
         return Ok(CandidateDecision::Prune {
-            reason: "grant host or owner_epoch no longer matches Layer-0",
+            reason: "grant is no longer valid in Layer-0",
         });
     }
 
@@ -478,6 +472,7 @@ pub async fn run_autorenew_pass_for_pen(
             false,
             false,
         )?;
+        ops::log_sync_pending_notices_warn(&sync_out);
         if sync_out.revoked || sync_out.frozen || sync_out.registry_access_denied {
             return Ok(report);
         }

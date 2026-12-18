@@ -283,7 +283,6 @@ impl AuthorityState {
             remove_from_all_subpens(&mut self.subpen_admins, dev);
             self.subpen_admin_delegations
                 .retain(|&(_, pk), _| pk != *dev);
-            revoke_all_grants_for_device(&mut self.grants, &mut self.revoked_grants, dev);
         }
         self.gmk_epoch = gmk_epoch;
         self.max_seen_gmk_epoch = gmk_epoch;
@@ -371,7 +370,6 @@ impl AuthorityState {
         remove_from_all_subpens(&mut self.subpen_admins, &old_dev);
         self.subpen_admin_delegations
             .retain(|&(_, pk), _| pk != old_dev);
-        revoke_all_grants_for_device(&mut self.grants, &mut self.revoked_grants, &old_dev);
         self.active_devices.insert(new_rec.device_pubkey, new_rec);
         self.gmk_epoch = gmk_epoch;
         self.max_seen_gmk_epoch = gmk_epoch;

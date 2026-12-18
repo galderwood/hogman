@@ -403,9 +403,10 @@ fn encrypted_submission_meta_and_submission_bind_requested_server_registry_blind
     let dev_pk = dev_sk.public_key();
     let dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
 
-    let meta_client = InviteSubmissionMeta::new("  Alice_1 ", "Alice's MacBook", false).unwrap();
+    let meta_client = InviteSubmissionMeta::new("  Alice_1 ", "alice-macbook", false).unwrap();
     assert_eq!(meta_client.handle, "alice_1");
-    let meta_server = InviteSubmissionMeta::new("alice_1", "Home NAS", true).unwrap();
+    assert_eq!(meta_client.device_name, "alice-macbook");
+    let meta_server = InviteSubmissionMeta::new("alice_1", "home-nas", true).unwrap();
 
     // Direct encrypt/decrypt meta round-trip & AAD checks.
     let enc_meta = encrypt_submission_meta(&meta_key, &invite_id, &dev_pk, &meta_server).unwrap();
@@ -570,7 +571,7 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
     let meta_short = InviteSubmissionMeta::new("a", "x", false).unwrap();
     let meta_medium = InviteSubmissionMeta::new(
         "alice_long_member_handle_1234",
-        "Workstation Pro 16-inch Upstairs Office",
+        "workstation-pro-upstairs-office",
         true,
     )
     .unwrap();

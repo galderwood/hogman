@@ -26,8 +26,9 @@ use super::sync_reconstruct::{
     reconstruct_verified_state_for_record,
 };
 use super::{
-    collect_directory_relay_urls, resolve_pen, store_owner_kem_keypair, store_pen_gmk,
-    unix_now_secs,
+    collect_directory_relay_urls, delete_pending_owner_kem_keypair,
+    delete_pending_owner_secret_key, resolve_pen, store_owner_kem_keypair, store_pen_gmk,
+    store_pending_owner_kem_keypair, store_pending_owner_secret_key, unix_now_secs,
 };
 
 /// Result of executing `RotateOwner` ownership recovery (`hogman recover`), always rotating
@@ -271,9 +272,12 @@ pub async fn recover_rotate_owner(
         )?);
     }
 
-    // Persist pending RotateOwner before network I/O; rotate local owner keys ONLY once
-    // accepted by registry (or immediately in --offline mode) so a transient network error
-    // never clobbers the active epoch's owner key material.
+    // Stage replacement owner keys in pending slots and persist pending RotateOwner BEFORE
+    // network I/O; promote both pending keys to active slots ONLY once accepted by registry
+    // (or immediately in --offline mode) so a transient network failure never clobbers the
+    // active epoch's owner key material.
+    store_pending_owner_secret_key(keychain, rec.group_id, &sk_owner_new)?;
+    store_pending_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)?;
     store.persist_pending_op(&rotate_entry)?;
 
     let mut registry_synced = false;
@@ -297,6 +301,8 @@ pub async fn recover_rotate_owner(
         sk_owner_new.as_bytes(),
     )?;
     store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)?;
+    delete_pending_owner_secret_key(keychain, rec.group_id)?;
+    delete_pending_owner_kem_keypair(keychain, rec.group_id)?;
     store_pen_gmk(keychain, rec.group_id, &new_gmk)?;
 
     let dir_for_store = dir_snap.clone();

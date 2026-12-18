@@ -11,8 +11,9 @@ use tracing::warn;
 
 use hogman_dag::{
     AuthorityState, BindKey, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId,
-    HybridKemKeyPair, InviteId, InviteSubmission, InviteSubmissionMeta, SealedDeviceAddEnvelope,
-    SubPenId, derive_invite_verify_code, format_verify_code, normalize_member_handle,
+    HybridKemKeyPair, InviteId, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS,
+    SealedDeviceAddEnvelope, SubPenId, derive_invite_verify_code, format_device_name_for_render,
+    format_verify_code, normalize_and_validate_device_name, normalize_member_handle,
     sanitize_device_name_for_render,
 };
 
@@ -109,11 +110,14 @@ impl PreparedApproveInvite {
     /// Formats the human-readable membership label for confirmation prompts (`#4395`, `#4665` §2).
     pub fn membership_label(&self) -> String {
         if self.is_device_add {
-            let req = self
-                .requester_device_name
-                .as_deref()
-                .map(sanitize_device_name_for_render)
-                .unwrap_or_else(|| "existing device".to_owned());
+            let req = match (
+                self.requester_device_name.as_deref(),
+                self.requester_device_pubkey.as_ref(),
+            ) {
+                (Some(raw), Some(pk)) => format_device_name_for_render(raw, pk),
+                (Some(raw), None) => sanitize_device_name_for_render(raw),
+                _ => "existing device".to_owned(),
+            };
             format!(
                 "ADDITIONAL device for '{}' (requested via '{}')",
                 sanitize_device_name_for_render(&self.handle),
@@ -130,18 +134,22 @@ impl PreparedApproveInvite {
     }
 
     /// Returns the mandatory `#4665` §2 stolen-device warning for member-initiated `device add`
-    /// approvals, with all untrusted strings sanitized via `sanitize_device_name_for_render`.
+    /// approvals, formatting untrusted device names via `format_device_name_for_render`.
     pub fn stolen_device_warning(&self) -> Option<String> {
         if !self.is_device_add {
             return None;
         }
         let handle = sanitize_device_name_for_render(&self.handle);
-        let req_dev = self
-            .requester_device_name
-            .as_deref()
-            .map(sanitize_device_name_for_render)
-            .unwrap_or_else(|| "device".to_owned());
-        let target_dev = sanitize_device_name_for_render(&self.device_name);
+        let req_dev = match (
+            self.requester_device_name.as_deref(),
+            self.requester_device_pubkey.as_ref(),
+        ) {
+            (Some(raw), Some(pk)) => format_device_name_for_render(raw, pk),
+            (Some(raw), None) => sanitize_device_name_for_render(raw),
+            _ => "device".to_owned(),
+        };
+        let target_dev =
+            format_device_name_for_render(&self.device_name, &self.submitter_device_pubkey);
         Some(format!(
             "{handle}'s {req_dev} is requesting a NEW device \"{target_dev}\". Confirm with {handle} directly before approving."
         ))
@@ -175,6 +183,8 @@ pub struct ApproveInviteOutcome {
     pub is_device_add: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_device_pubkey: Option<Ed25519PublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stolen_device_warning: Option<String>,
     pub verify_code: String,
     pub entry_seq: u64,
     pub gmk_epoch: u64,
@@ -192,15 +202,25 @@ pub struct ApproveInviteOutcome {
     pub added_to_subpens: Vec<SubPenId>,
 }
 
+/// Validates an incoming join submission's `device_name` fail-closed on owner ingestion (`#4675`).
+pub(super) fn validate_owner_ingested_device_name(raw: &str) -> anyhow::Result<String> {
+    let canonical = normalize_and_validate_device_name(raw)?;
+    if canonical != raw {
+        bail!("submission device_name {raw:?} is not in canonical normalized form {canonical:?}");
+    }
+    Ok(canonical)
+}
+
 /// Returns `true` iff any active device currently belonging to normalized `norm_handle`
-/// already uses the same case-insensitive sanitized device name (`#4675`).
+/// already uses the same canonical normalized device name (never comparing truncated render
+/// strings, `#4675`).
 pub(super) fn member_has_device_name_collision(
     state: &AuthorityState,
     dir: &DirectorySnapshot,
     norm_handle: &str,
     candidate_device_name: &str,
 ) -> bool {
-    let cand_sanitized = sanitize_device_name_for_render(candidate_device_name);
+    let cand_norm = normalize_and_validate_device_name(candidate_device_name).ok();
     for (pk, profile) in &dir.members {
         if !state.active_devices().contains_key(pk) {
             continue;
@@ -208,9 +228,19 @@ pub(super) fn member_has_device_name_collision(
         if normalize_member_handle(&profile.handle).ok().as_deref() != Some(norm_handle) {
             continue;
         }
-        let existing_sanitized = sanitize_device_name_for_render(&profile.device_name);
-        if existing_sanitized.eq_ignore_ascii_case(&cand_sanitized) {
-            return true;
+        match (
+            cand_norm.as_deref(),
+            normalize_and_validate_device_name(&profile.device_name).ok(),
+        ) {
+            (Some(cn), Some(en)) if cn == en => return true,
+            _ => {
+                if profile
+                    .device_name
+                    .eq_ignore_ascii_case(candidate_device_name)
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -288,9 +318,15 @@ pub(super) fn verify_device_add_item(
     if envelope.requester_device_pubkey != item.requester_device_pubkey {
         bail!("SealedDeviceAddEnvelope requester_device_pubkey does not match wire metadata");
     }
-    if now_unix >= envelope.expires_at_unix {
+    if envelope.expires_at_unix <= now_unix {
         bail!(
             "SealedDeviceAddEnvelope for invite {} has expired",
+            item.invite_id.to_hex()
+        );
+    }
+    if envelope.expires_at_unix.saturating_sub(now_unix) > MAX_INVITE_TTL_SECS {
+        bail!(
+            "SealedDeviceAddEnvelope for invite {} exceeds maximum TTL of {MAX_INVITE_TTL_SECS} seconds",
             item.invite_id.to_hex()
         );
     }
@@ -342,7 +378,7 @@ pub(super) fn verify_device_add_item(
         );
     };
     let authoritative_handle = normalize_member_handle(&req_profile.handle)?;
-    let requester_device_name = sanitize_device_name_for_render(&req_profile.device_name);
+    let requester_device_name = format_device_name_for_render(&req_profile.device_name, &req_pk);
 
     // 5. Verify Step-2 InviteSubmission and decrypt InviteSubmissionMeta.
     let submission = InviteSubmission::from_canonical_cbor(sub_cbor)?;
@@ -371,6 +407,7 @@ pub(super) fn verify_device_add_item(
         );
     }
     let meta = submission.decrypt_meta(&secrets.invite_meta_key)?;
+    validate_owner_ingested_device_name(&meta.device_name)?;
 
     // 6. #4665 §2 [MUST]: FAIL CLOSED if `meta.requested_server == true` on a device-add invite.
     if meta.requested_server {
@@ -437,6 +474,7 @@ pub async fn prepare_approve_invite_with_options(
             &inv_id,
         )?;
         let meta = submission.decrypt_meta(&pending.invite_meta_key)?;
+        validate_owner_ingested_device_name(&meta.device_name)?;
 
         let (state, _meta) = Box::pin(sync_authority_state_from_registry(
             store,
@@ -500,7 +538,7 @@ pub async fn prepare_approve_invite_with_options(
             bail!(
                 "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
                 assigned_handle,
-                sanitize_device_name_for_render(&meta.device_name),
+                format_device_name_for_render(&meta.device_name, &submission.device_pubkey),
                 rec.pen_slug
             );
         }
@@ -593,7 +631,10 @@ pub async fn prepare_approve_invite_with_options(
         bail!(
             "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
             verified.authoritative_handle,
-            sanitize_device_name_for_render(&verified.meta.device_name),
+            format_device_name_for_render(
+                &verified.meta.device_name,
+                &verified.submission.device_pubkey
+            ),
             rec.pen_slug
         );
     }
@@ -723,7 +764,17 @@ pub async fn list_verified_pending_approvals(
             continue;
         }
         let meta = match submission.decrypt_meta(&pending.invite_meta_key) {
-            Ok(m) => m,
+            Ok(m) => {
+                if let Err(err) = validate_owner_ingested_device_name(&m.device_name) {
+                    warn!(
+                        invite_id = %inv_id.to_hex(),
+                        %err,
+                        "skipping pending invite submission with non-canonical device_name"
+                    );
+                    continue;
+                }
+                m
+            }
             Err(err) => {
                 warn!(
                     invite_id = %inv_id.to_hex(),

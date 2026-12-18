@@ -12,10 +12,16 @@ use std::path::Path;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use hogman_dag::{Ed25519PublicKey, Ed25519SecretKey, GroupId, sanitize_device_name_for_render};
+use hogman_dag::{
+    Ed25519PublicKey, Ed25519SecretKey, GroupId, format_device_name_for_render,
+    sanitize_device_name_for_render,
+};
 
 use crate::config::HogmanConfig;
-use crate::state::{ClientStore, KeychainSlot, PenClientRecord, PenLifecycleStatus};
+use crate::state::{
+    ClientStore, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    read_private_file_bounded_readonly,
+};
 
 use super::CliContext;
 use super::terminal::sanitize_cli_display;
@@ -42,6 +48,21 @@ pub struct PenStatusView {
     pub gmk_epoch: u64,
     pub members: Vec<MemberStatusView>,
     pub subpens: Vec<SubpenStatusView>,
+    pub pending_notices: Vec<PendingNoticeStatusView>,
+}
+
+/// Safe read-only projection of a persisted [`PendingNotice`] for `hogman status` (`#4665` §2):
+/// exposes ONLY notice kind, sanitized display handle/device name, and short fingerprint
+/// (`XXXX-XXXX`), NEVER full 64-hex keys or secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingNoticeStatusView {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_fingerprint: Option<String>,
 }
 
 /// Member-grouped device summary in [`PenStatusView`].
@@ -74,6 +95,10 @@ fn sanitize_render(raw: &str) -> String {
     sanitize_cli_display(&sanitize_device_name_for_render(raw))
 }
 
+fn sanitize_device_render(raw: &str, pk: &Ed25519PublicKey) -> String {
+    sanitize_cli_display(&format_device_name_for_render(raw, pk))
+}
+
 fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
     let hex_str = pk.to_hex().to_ascii_uppercase();
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
@@ -88,7 +113,7 @@ fn check_local_owner_readonly(
     let key_path = state_dir
         .join("keys")
         .join(format!("{}.key", slot.slot_id()));
-    let Ok(bytes) = std::fs::read(&key_path).map(Zeroizing::new) else {
+    let Ok(Some(bytes)) = read_private_file_bounded_readonly(&key_path, 64) else {
         return false;
     };
     let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
@@ -170,7 +195,7 @@ fn build_pen_status_view(
                 .map(|p| (p.handle.as_str(), p.device_name.as_str()))
                 .unwrap_or(("(unknown)", "device"));
             let handle = sanitize_render(raw_handle);
-            let device_name = sanitize_render(raw_dev_name);
+            let device_name = sanitize_device_render(raw_dev_name, pk);
             let share_count = if is_host {
                 Some(count_server_shares_local(rec, pk))
             } else {
@@ -188,7 +213,7 @@ fn build_pen_status_view(
         for (pk, profile) in &dir.members {
             let is_host = *pk == rec.device_pubkey && rec.is_host;
             let handle = sanitize_render(&profile.handle);
-            let device_name = sanitize_render(&profile.device_name);
+            let device_name = sanitize_device_render(&profile.device_name, pk);
             let share_count = if is_host {
                 Some(count_server_shares_local(rec, pk))
             } else {
@@ -253,6 +278,42 @@ fn build_pen_status_view(
         subpens.sort_by(|a, b| a.slug.cmp(&b.slug));
     }
 
+    let pending_notices: Vec<PendingNoticeStatusView> = rec
+        .pending_notices
+        .iter()
+        .map(|notice| match notice {
+            PendingNotice::NewMemberDevice {
+                handle,
+                device_name,
+                device_pubkey_hex,
+                fingerprint,
+            } => {
+                let (safe_dn, short_fp) = match Ed25519PublicKey::from_hex(device_pubkey_hex) {
+                    Ok(pk) => (
+                        sanitize_device_render(device_name, &pk),
+                        short_device_fingerprint(&pk),
+                    ),
+                    Err(_) => {
+                        let short: String = fingerprint.chars().take(9).collect();
+                        (sanitize_render(device_name), sanitize_cli_display(&short))
+                    }
+                };
+                PendingNoticeStatusView {
+                    kind: "new_member_device",
+                    handle: Some(sanitize_render(handle)),
+                    device_name: Some(safe_dn),
+                    short_fingerprint: Some(short_fp),
+                }
+            }
+            PendingNotice::HostingEnabled => PendingNoticeStatusView {
+                kind: "hosting_enabled",
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+            },
+        })
+        .collect();
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -263,6 +324,7 @@ fn build_pen_status_view(
         gmk_epoch,
         members,
         subpens,
+        pending_notices,
     }
 }
 
@@ -383,6 +445,30 @@ pub fn render_status_plain(report: &StatusReport) -> String {
                     "    - {} ({} member(s), {} server(s))\n",
                     sp.slug, sp.member_count, sp.server_count
                 ));
+            }
+        }
+
+        if !pen.pending_notices.is_empty() {
+            out.push_str("  Pending notices:\n");
+            for notice in &pen.pending_notices {
+                match notice.kind {
+                    "new_member_device" => {
+                        let dn = notice.device_name.as_deref().unwrap_or("device");
+                        let fp = notice.short_fingerprint.as_deref().unwrap_or("????-????");
+                        let handle = notice.handle.as_deref().unwrap_or("your account");
+                        out.push_str(&format!(
+                            "    ! Notice: new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner.\n"
+                        ));
+                    }
+                    "hosting_enabled" => {
+                        out.push_str(
+                            "    ! Notice: hosting enabled for this device; run 'hogman share' to start.\n",
+                        );
+                    }
+                    other => {
+                        out.push_str(&format!("    ! Notice: {other}\n"));
+                    }
+                }
             }
         }
     }

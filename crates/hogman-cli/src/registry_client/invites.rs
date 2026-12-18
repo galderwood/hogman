@@ -185,60 +185,76 @@ impl RegistryClient {
         }
         let mut out = Vec::with_capacity(parsed.invites.len());
         for item in parsed.invites {
-            let raw_id = hex::decode(&item.invite_id).map_err(|err| {
-                RegistryClientError::Protocol(format!("invalid invite_id hex: {err}"))
-            })?;
-            let id_arr: [u8; 16] = raw_id.try_into().map_err(|_| {
-                RegistryClientError::Protocol("invite_id must be 16 bytes".to_owned())
-            })?;
-            let invite_id = InviteId(id_arr);
-
-            let requester_device_pubkey =
-                Ed25519PublicKey::from_hex(&item.requester_device_pubkey)?;
-            requester_device_pubkey.validate()?;
-
-            if item.sealed_device_add_envelope_cbor_hex.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES * 2 {
-                return Err(RegistryClientError::Protocol(format!(
-                    "sealed_device_add_envelope_cbor_hex exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} byte limit"
-                )));
-            }
-            let env_cbor =
-                hex::decode(&item.sealed_device_add_envelope_cbor_hex).map_err(|err| {
-                    RegistryClientError::Protocol(format!(
-                        "invalid sealed_device_add_envelope_cbor_hex: {err}"
-                    ))
+            let parsed_item: Result<PendingDeviceAddInviteItem> = (|| {
+                let raw_id = hex::decode(&item.invite_id).map_err(|err| {
+                    RegistryClientError::Protocol(format!("invalid invite_id hex: {err}"))
                 })?;
-            if env_cbor.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES {
-                return Err(RegistryClientError::Protocol(format!(
-                    "SealedDeviceAddEnvelope ({} bytes) exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} bytes",
-                    env_cbor.len()
-                )));
-            }
-            // Validate envelope CBOR shape early.
-            let _ = SealedDeviceAddEnvelope::from_canonical_cbor(&env_cbor)?;
+                let id_arr: [u8; 16] = raw_id.try_into().map_err(|_| {
+                    RegistryClientError::Protocol("invite_id must be 16 bytes".to_owned())
+                })?;
+                let invite_id = InviteId(id_arr);
 
-            let step2_submission_cbor = match item.submission_cbor_hex {
-                Some(sub_hex) => {
-                    if sub_hex.len() > MAX_SMALL_BODY_BYTES * 2 {
-                        return Err(RegistryClientError::Protocol(
-                            "submission_cbor_hex exceeds maximum allowed size".to_owned(),
-                        ));
-                    }
-                    let raw = hex::decode(&sub_hex).map_err(|err| {
-                        RegistryClientError::Protocol(format!("invalid submission_cbor_hex: {err}"))
-                    })?;
-                    Some(raw)
+                let requester_device_pubkey =
+                    Ed25519PublicKey::from_hex(&item.requester_device_pubkey)?;
+                requester_device_pubkey.validate()?;
+
+                if item.sealed_device_add_envelope_cbor_hex.len()
+                    > MAX_DEVICE_ADD_ENVELOPE_BYTES * 2
+                {
+                    return Err(RegistryClientError::Protocol(format!(
+                        "sealed_device_add_envelope_cbor_hex exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} byte limit"
+                    )));
                 }
-                None => None,
-            };
+                let env_cbor =
+                    hex::decode(&item.sealed_device_add_envelope_cbor_hex).map_err(|err| {
+                        RegistryClientError::Protocol(format!(
+                            "invalid sealed_device_add_envelope_cbor_hex: {err}"
+                        ))
+                    })?;
+                if env_cbor.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES {
+                    return Err(RegistryClientError::Protocol(format!(
+                        "SealedDeviceAddEnvelope ({} bytes) exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} bytes",
+                        env_cbor.len()
+                    )));
+                }
+                // Validate envelope CBOR shape early.
+                let _ = SealedDeviceAddEnvelope::from_canonical_cbor(&env_cbor)?;
 
-            out.push(PendingDeviceAddInviteItem {
-                invite_id,
-                requester_device_pubkey,
-                sealed_device_add_envelope_cbor: env_cbor,
-                step2_submission_cbor,
-                expires_at_unix: item.expires_at,
-            });
+                let step2_submission_cbor = match item.submission_cbor_hex {
+                    Some(sub_hex) => {
+                        if sub_hex.len() > MAX_SMALL_BODY_BYTES * 2 {
+                            return Err(RegistryClientError::Protocol(
+                                "submission_cbor_hex exceeds maximum allowed size".to_owned(),
+                            ));
+                        }
+                        let raw = hex::decode(&sub_hex).map_err(|err| {
+                            RegistryClientError::Protocol(format!(
+                                "invalid submission_cbor_hex: {err}"
+                            ))
+                        })?;
+                        Some(raw)
+                    }
+                    None => None,
+                };
+
+                Ok(PendingDeviceAddInviteItem {
+                    invite_id,
+                    requester_device_pubkey,
+                    sealed_device_add_envelope_cbor: env_cbor,
+                    step2_submission_cbor,
+                    expires_at_unix: item.expires_at,
+                })
+            })();
+            match parsed_item {
+                Ok(valid) => out.push(valid),
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "skipping malformed pending device-add invite item from registry"
+                    );
+                }
+            }
         }
         Ok(out)
     }

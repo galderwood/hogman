@@ -11,13 +11,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, RecoveryPhrase, SigAlg, SignedDirectorySnapshot, SignedLogEntry,
-    SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
-    derive_pen_transport_key, encrypt_directory, normalize_and_validate_device_name,
-    normalize_member_handle, sign_device_pop, sign_genesis_freshness_attestation,
-    sign_pen_slug_binding, validate_directory_display_str, wrap_gmk,
+    AuthorityState, CanonicalCbor, DefaultDeviceNameProposal, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp,
+    MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, SigAlg, SignedDirectorySnapshot,
+    SignedLogEntry, SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg, compute_key_commit,
+    compute_owner_ek_hash, derive_pen_transport_key, encrypt_directory,
+    normalize_and_validate_device_name, normalize_member_handle, sign_device_pop,
+    sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str,
+    wrap_gmk,
 };
 
 use crate::config::{
@@ -43,8 +44,9 @@ use super::admission::{
 };
 use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::terminal::{
-    default_device_name_with_config, prompt_device_name_with_io, prompt_handle_with_io,
-    prompt_pen_name_with_io, sanitize_cli_display,
+    prompt_device_name_proposal_with_io, prompt_handle_with_io, prompt_pen_name_with_io,
+    propose_default_device_name_with_config, resolve_default_device_name_non_interactive,
+    sanitize_cli_display,
 };
 use super::{
     CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, MemberCommand, PenCommand,
@@ -55,6 +57,9 @@ use super::{
 /// Exact reassurance printed whenever `hogman init` (or `pen register`) fails BEFORE redeeming
 /// a supplied `PIG-XXXX-XXXX` sign-up code (`#4649`).
 pub const CLAIM_CODE_UNUSED_NOTICE: &str = "Your sign-up code was NOT used; it is still valid.";
+
+/// Warning emitted on stderr when a `PIG-XXXX-XXXX` sign-up code is passed via argv (`#4651` inv. 10).
+pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "Warning: passing a sign-up code on the command line can appear in shell history and process listings. Run `hogman init` without the code in a terminal or use `--claim-code-stdin` on shared machines.";
 
 pub(super) struct InitCommandArgs {
     pub code: Option<String>,
@@ -86,14 +91,13 @@ enum AdmissionInput {
     },
 }
 
-/// Resolves `(pen, handle, device_name)` for `hogman init`, prompting interactively in a TTY
-/// (never asking upfront about server mode and never defaulting handle to `"owner"`) and
-/// failing closed in non-TTY when `--pen` or `--handle` is omitted (`#4649`, `#4664`, `#4675`).
-pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
+/// Resolves `(pen, handle, device_name)` for `hogman init` using an explicit
+/// [`DefaultDeviceNameProposal`] without silent truncation (`D-56`, `#4649`, `#4664`, `#4675`).
+pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     pen: Option<&str>,
     handle: Option<&str>,
     device_name: Option<&str>,
-    config: &HogmanConfig,
+    default_proposal: &DefaultDeviceNameProposal,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String, String)> {
@@ -110,13 +114,27 @@ pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
         None if interactive => prompt_handle_with_io(io)?,
         None => bail!("--handle <handle> is required in non-interactive mode"),
     };
-    let default_dn = default_device_name_with_config(config);
     let resolved_device_name = match device_name {
         Some(raw) => normalize_and_validate_device_name(raw)?,
-        None if interactive => prompt_device_name_with_io(&default_dn, io)?,
-        None => normalize_and_validate_device_name(&default_dn)?,
+        None if interactive => prompt_device_name_proposal_with_io(default_proposal, io)?,
+        None => resolve_default_device_name_non_interactive(default_proposal)?,
     };
     Ok((resolved_pen, resolved_handle, resolved_device_name))
+}
+
+/// Resolves `(pen, handle, device_name)` for `hogman init`, prompting interactively in a TTY
+/// (never asking upfront about server mode and never defaulting handle to `"owner"`) and
+/// failing closed in non-TTY when `--pen` or `--handle` is omitted (`#4649`, `#4664`, `#4675`).
+pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
+    pen: Option<&str>,
+    handle: Option<&str>,
+    device_name: Option<&str>,
+    config: &HogmanConfig,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String, String)> {
+    let proposal = propose_default_device_name_with_config(config);
+    resolve_init_prompts_with_proposal_io(pen, handle, device_name, &proposal, interactive, io)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,6 +143,7 @@ async fn load_admission_input(
     admission_voucher_file: Option<PathBuf>,
     claim_code_file: Option<PathBuf>,
     claim_code_stdin: bool,
+    prompt_interactive_code: bool,
     email: Option<String>,
     signup_url: Url,
     offline: bool,
@@ -150,7 +169,7 @@ async fn load_admission_input(
         return Ok(AdmissionInput::Voucher(voucher));
     }
 
-    if !has_claim_source {
+    if !has_claim_source && !prompt_interactive_code {
         return Ok(AdmissionInput::None);
     }
 
@@ -167,11 +186,11 @@ async fn load_admission_input(
         validate_pig_claim_code(&raw_code)?
     } else if let Some(code_path) = claim_code_file {
         read_claim_code_file(&code_path)?
-    } else if claim_code_stdin || std::io::stdin().is_terminal() {
+    } else if claim_code_stdin || prompt_interactive_code || std::io::stdin().is_terminal() {
         read_claim_code_stdin_or_prompt().await?
     } else {
         bail!(
-            "--email requires a sign-up code ([CODE], --claim-code-file <path>, or --claim-code-stdin) in non-interactive mode"
+            "--email requires a sign-up code (--claim-code-stdin, --claim-code-file <path>, or [CODE]) in non-interactive mode"
         );
     };
 
@@ -218,6 +237,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         signup_url,
     } = args;
 
+    if code.is_some() && !ctx.json {
+        eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
+    }
     let claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
 
     // Pre-redemption validation & setup phase: ANY failure here happens BEFORE the sign-up
@@ -282,18 +304,19 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             parse_and_validate_relays(&dir_relay_urls, false)?
         };
 
+        let interactive = std::io::stdin().is_terminal() && !ctx.json;
         let has_any_admission = validated_inline_code.is_some()
             || admission_voucher_file.is_some()
             || claim_code_file.is_some()
             || claim_code_stdin
             || email.is_some();
-        if !offline && !ctx.allow_insecure_http && !has_any_admission {
+        let prompt_interactive_code = !offline && !ctx.allow_insecure_http && !has_any_admission;
+        if prompt_interactive_code && !interactive {
             bail!(
-                "online `hogman init` requires signup admission: pass a `PIG-XXXX-XXXX` sign-up code (`hogman init PIG-XXXX-XXXX`), --claim-code-stdin, --claim-code-file <path>, --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE), or pass --offline to initialize locally first"
+                "online `hogman init` requires signup admission in non-interactive mode: pipe a sign-up code via `--claim-code-stdin` (e.g. `echo PIG-XXXX-XXXX | hogman init --claim-code-stdin --pen <name> --handle <you>`), pass `--claim-code-file <path>` or `--admission-voucher-file <path>` (or HOGMAN_ADMISSION_VOUCHER_FILE), or pass `--offline` to initialize locally first"
             );
         }
 
-        let interactive = std::io::stdin().is_terminal() && !ctx.json;
         let mut std_io = StdApproveIo;
         let (pen, handle, device_name) = resolve_init_prompts_with_io(
             pen.as_deref(),
@@ -309,6 +332,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             admission_voucher_file,
             claim_code_file,
             claim_code_stdin,
+            prompt_interactive_code,
             email,
             signup_url,
             offline,
@@ -1116,6 +1140,7 @@ async fn run_pen_register(
         admission_voucher_file,
         claim_code_file,
         claim_code_stdin,
+        false,
         email,
         signup_url,
         false,

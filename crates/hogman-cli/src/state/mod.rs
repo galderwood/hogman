@@ -27,18 +27,18 @@ pub use authority::{
 };
 pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir,
+    ensure_private_dir, read_private_file_bounded_readonly,
 };
-#[cfg(unix)]
-pub(crate) use fs_security::{unix_o_nofollow, unix_o_nonblock};
 pub use fs_security::{bump_admin_logout_epoch, read_admin_logout_epoch};
+#[cfg(unix)]
+pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 pub use invites::{PendingInviteRecord, list_pending_invites};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
     KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
-    PenClientRecord, PenLifecycleStatus, PendingInviteOwnerPin, PendingSignedOp,
-    ReactivatedDevice,
-    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
+    PenClientRecord, PenLifecycleStatus, PendingInviteOwnerPin, PendingNotice, PendingSignedOp,
+    ReactivatedDevice, assert_owner_transport_key_separation, canonical_share_scope_key,
+    decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, is_loopback_control_plane_host,
+    validate_control_plane_url,
 };

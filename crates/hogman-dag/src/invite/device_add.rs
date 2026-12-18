@@ -178,7 +178,7 @@ impl<'de> Deserialize<'de> for SealedDeviceAddEnvelope {
             requester_sig: Ed25519Signature,
         }
         let w = Wire::deserialize(deserializer)?;
-        Ok(Self {
+        let env = Self {
             version: w.version,
             group_id: w.group_id,
             owner_epoch: w.owner_epoch,
@@ -192,7 +192,10 @@ impl<'de> Deserialize<'de> for SealedDeviceAddEnvelope {
             nonce: w.nonce,
             ciphertext: w.ciphertext,
             requester_sig: w.requester_sig,
-        })
+        };
+        env.validate_envelope_shape()
+            .map_err(serde::de::Error::custom)?;
+        Ok(env)
     }
 }
 
@@ -268,9 +271,20 @@ fn device_add_envelope_sig_input(
     invite_id: &InviteId,
     requester_device_pubkey: &Ed25519PublicKey,
     expires_at_unix: i64,
+    wrap_alg: WrapAlg,
+    ct_mlkem: &[u8; ML_KEM_768_CT_LEN],
+    eph_x25519_pk: &X25519PublicKey,
+    nonce: &[u8; XCHACHA20_NONCE_LEN],
     ciphertext: &[u8; DEVICE_ADD_CT_LEN],
 ) -> Vec<u8> {
-    let ct_hash = blake3::hash(ciphertext);
+    let mut encap_hasher = blake3::Hasher::new();
+    encap_hasher.update(&wrap_alg.as_u16().to_be_bytes());
+    encap_hasher.update(ct_mlkem);
+    encap_hasher.update(eph_x25519_pk.as_bytes());
+    encap_hasher.update(nonce);
+    encap_hasher.update(ciphertext);
+    let encap_hash = encap_hasher.finalize();
+
     let mut msg = Vec::with_capacity(
         DEVICE_ADD_ENVELOPE_SIG_DOMAIN.len()
             + 1
@@ -290,7 +304,7 @@ fn device_add_envelope_sig_input(
     msg.extend_from_slice(invite_id.as_bytes());
     msg.extend_from_slice(requester_device_pubkey.as_bytes());
     msg.extend_from_slice(&expires_at_unix.to_be_bytes());
-    msg.extend_from_slice(ct_hash.as_bytes());
+    msg.extend_from_slice(encap_hash.as_bytes());
     msg
 }
 
@@ -335,6 +349,10 @@ impl SealedDeviceAddEnvelope {
             &self.invite_id,
             &self.requester_device_pubkey,
             self.expires_at_unix,
+            self.wrap_alg,
+            &self.ct_mlkem,
+            &self.eph_x25519_pk,
+            &self.nonce,
             &self.ciphertext,
         );
         self.requester_device_pubkey
@@ -520,9 +538,15 @@ impl CanonicalCbor for SealedDeviceAddEnvelope {
 
 /// Seals `(bind_key, invite_meta_key)` to `owner_ek` using hybrid `X25519 + ML-KEM-768` +
 /// `XChaCha20-Poly1305` and signs the envelope with `requester_sk`.
+///
+/// Enforces constant-time equality between `compute_owner_ek_hash(owner_ek)` and the
+/// Layer-0-committed `expected_owner_ek_hash` (`#4680` §2) so no caller can skip the
+/// Layer-0 key-commitment check.
+#[allow(clippy::too_many_arguments)]
 pub fn seal_device_add_envelope(
     secrets: &DeviceAddOwnerSecrets,
     owner_ek: &HybridKemPublicKey,
+    expected_owner_ek_hash: &[u8; 32],
     group_id: GroupId,
     owner_epoch: u64,
     invite_id: InviteId,
@@ -547,6 +571,11 @@ pub fn seal_device_add_envelope(
     }
 
     let owner_ek_hash = compute_owner_ek_hash(owner_ek)?;
+    if !bool::from(owner_ek_hash.ct_eq(expected_owner_ek_hash)) {
+        return Err(DagError::InvalidInvite(
+            "owner_ek hash does not match Layer-0 expected_owner_ek_hash".to_owned(),
+        ));
+    }
     let requester_device_pubkey = requester_sk.public_key();
 
     // 1. ML-KEM-768 encapsulation
@@ -652,6 +681,10 @@ pub fn seal_device_add_envelope(
         &invite_id,
         &requester_device_pubkey,
         expires_at_unix,
+        owner_ek.wrap_alg,
+        &ct_mlkem,
+        &eph_x25519_pk,
+        &nonce,
         &ciphertext,
     );
     let requester_sig = requester_sk.sign(&sig_input);

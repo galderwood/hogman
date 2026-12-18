@@ -19,8 +19,8 @@ use hogman_dag::{
     AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
     GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp, SigAlg, SubPenAddMemberOp,
     SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, derive_pen_transport_key,
-    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
-    sign_acme_subpen_grant,
+    format_device_name_for_render, normalize_and_validate_device_name, normalize_member_handle,
+    sanitize_device_name_for_render, sign_acme_subpen_grant,
 };
 
 use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
@@ -159,7 +159,7 @@ fn build_candidate(
     Some(ResolvedDeviceCandidate {
         device_pubkey: pk,
         handle: profile.map(|p| sanitize_device_name_for_render(&p.handle)),
-        device_name: profile.map(|p| sanitize_device_name_for_render(&p.device_name)),
+        device_name: profile.map(|p| format_device_name_for_render(&p.device_name, &pk)),
         is_host: dev_rec.is_host && state.is_host_active(&pk),
         fingerprint: format_device_fingerprint(&pk),
     })
@@ -202,8 +202,57 @@ fn resolve_subpen_selector_devices(
                     .cmp(&b.device_name.as_deref().unwrap_or("").to_ascii_lowercase())
                     .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
             });
-            servers.sort_by_key(|a| a.device_pubkey);
+            servers.sort_by(|a, b| {
+                a.device_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.as_deref().unwrap_or("").to_ascii_lowercase())
+                    .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
+            });
 
+            if !is_add {
+                // S2: `subpen remove <pen/subpen> <handle>` removes ALL of `<handle>`'s active
+                // devices currently in `subpen_members[subpen_id]` (or holding Sub-Pen grants for
+                // `subpen_id`) — BOTH personal devices AND server devices!
+                if personal.is_empty() && servers.is_empty() {
+                    bail!("no active devices found for member '{norm_handle}' in pen '{pen_slug}'");
+                }
+                let members_set = state.subpen_members().get(&subpen_id);
+                let mut removable: Vec<ResolvedDeviceCandidate> = personal
+                    .into_iter()
+                    .chain(servers)
+                    .filter(|cand| {
+                        let in_subpen = members_set
+                            .is_some_and(|set| set.contains(&cand.device_pubkey));
+                        let has_grant = state.effective_active_grants().any(|(_, g)| {
+                            g.host_pubkey == cand.device_pubkey
+                                && matches!(
+                                    g.scope,
+                                    CertGrantScope::SubPen { subpen_id: g_sp, .. } if g_sp == subpen_id
+                                )
+                        });
+                        in_subpen || has_grant
+                    })
+                    .collect();
+                removable.sort_by(|a, b| {
+                    a.device_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .cmp(&b.device_name.as_deref().unwrap_or("").to_ascii_lowercase())
+                        .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
+                });
+                if removable.is_empty() {
+                    bail!(
+                        "no matching devices for '{}' are currently members of or hold active grants in Sub-Pen '{subpen_slug}'",
+                        selector.display_label()
+                    );
+                }
+                return Ok(removable);
+            }
+
+            // `#4665` §4: `subpen add <pen/subpen> <handle>` selects personal (`!is_host`) devices ONLY.
             if personal.is_empty() {
                 if !servers.is_empty() {
                     let server_list: Vec<String> = servers
@@ -216,9 +265,8 @@ fn resolve_subpen_selector_devices(
                             )
                         })
                         .collect();
-                    let verb = if is_add { "add" } else { "remove" };
                     bail!(
-                        "member '{norm_handle}' only has server device(s) ({}); pass `--server <device>` to {verb} a server for Sub-Pen '{subpen_slug}'",
+                        "member '{norm_handle}' only has server device(s) ({}); pass `--server <device>` to add a server for Sub-Pen '{subpen_slug}'",
                         server_list.join(", ")
                     );
                 }
@@ -296,7 +344,7 @@ fn resolve_subpen_selector_devices(
                     .subpen_members()
                     .get(&subpen_id)
                     .is_some_and(|set| set.contains(&cand.device_pubkey));
-                let has_subpen_grant = state.active_grants().values().any(|g| {
+                let has_subpen_grant = state.effective_active_grants().any(|(_, g)| {
                     g.host_pubkey == cand.device_pubkey
                         && matches!(
                             g.scope,
@@ -613,16 +661,15 @@ pub async fn subpen_remove_target(
         target_devices.push(cand.device_pubkey);
 
         let mut active_subpen_grants: Vec<GrantId> = state
-            .active_grants()
-            .values()
-            .filter(|g| {
+            .effective_active_grants()
+            .filter(|(_, g)| {
                 g.host_pubkey == cand.device_pubkey
                     && matches!(
                         g.scope,
                         CertGrantScope::SubPen { subpen_id: g_sp, .. } if g_sp == subpen_id
                     )
             })
-            .map(|g| g.grant_id)
+            .map(|(gid, _)| *gid)
             .collect();
         active_subpen_grants.sort();
 

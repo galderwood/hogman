@@ -17,7 +17,9 @@ use hogman_net::{PreflightError, redact_url};
 
 use crate::browser_setup::{BrowserSetupEnv, inspect_browser_setup};
 use crate::service::{CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, PenLifecycleStatus, validate_control_plane_url};
+use crate::state::{
+    ClientStore, PenLifecycleStatus, is_loopback_control_plane_host, validate_control_plane_url,
+};
 
 /// Default per-relay preflight `/ping` timeout (5 s).
 pub const DOCTOR_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -300,7 +302,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                     status: CheckStatus::Fail,
                     detail: err.to_string(),
                     remediation: Some(
-                        "Use http://, https://, socks5://, or socks5h:// (https:// required when proxy has credentials for non-loopback hosts)."
+                        "Use http:// or https:// (https:// required when proxy has credentials for non-loopback hosts)."
                             .to_string(),
                     ),
                 });
@@ -363,9 +365,37 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                 });
                 continue;
             }
+            // B3 (`#4651` inv. 6): Bypass proxy for loopback relays; for non-loopback relays,
+            // ONLY pass `http://` proxies without remote credentials to `preflight_relay_ping`.
+            // Never dial an `https://` proxy (or any credentialed remote proxy) over plain TCP!
+            let relay_proxy = if is_loopback_control_plane_host(relay) {
+                None
+            } else if let Some(ref proxy) = effective_proxy {
+                let has_credentials = !proxy.username().is_empty() || proxy.password().is_some();
+                let proxy_is_loopback = is_loopback_control_plane_host(proxy);
+                if proxy.scheme() == "http" && (!has_credentials || proxy_is_loopback) {
+                    Some(proxy)
+                } else {
+                    checks.push(DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "skipping relay preflight through proxy {} until TLS-to-proxy preflight is implemented",
+                            crate::config::redact_proxy_url(proxy)
+                        ),
+                        remediation: Some(
+                            "Relay preflight only dials unencrypted http:// proxies directly; HTTPS proxies are used for upstream registry/signup/update requests without leaking credentials over plain TCP."
+                                .to_string(),
+                        ),
+                    });
+                    continue;
+                }
+            } else {
+                None
+            };
             match preflight_relay_ping(
                 relay,
-                effective_proxy.as_ref(),
+                relay_proxy,
                 &config.ca_mode,
                 config.preflight_timeout,
             )
@@ -1374,5 +1404,87 @@ mod tests {
 
         ping_task.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let received_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+
+        let hits_bg = Arc::clone(&hits);
+        let rx_bg = Arc::clone(&received_bytes);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    rx_bg.lock().await.extend_from_slice(&buf[..n]);
+                }
+            }
+        });
+
+        let secret_user = "proxyuser";
+        let secret_pass = "supersecret_b3_token";
+        let https_proxy =
+            Url::parse(&format!("https://{secret_user}:{secret_pass}@{proxy_addr}")).unwrap();
+        let remote_relay = Url::parse("https://relay.hogman.example").unwrap();
+
+        let report = run_doctor(&DoctorConfig {
+            relay_urls: vec![remote_relay],
+            proxy_url: Some(https_proxy),
+            preflight_timeout: Duration::from_secs(2),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "doctor MUST NEVER open a TCP connection to an https:// proxy during relay preflight"
+        );
+        let rx = received_bytes.lock().await;
+        assert!(
+            rx.is_empty(),
+            "no bytes (and zero Proxy-Authorization headers) may be sent to the https:// proxy"
+        );
+
+        let relay_check = report
+            .checks
+            .iter()
+            .find(|c| c.name.starts_with("relay_preflight"))
+            .expect("expected relay_preflight check");
+        assert_eq!(relay_check.status, CheckStatus::Warn);
+        assert!(
+            relay_check.detail.contains("skipping relay preflight"),
+            "unexpected detail: {}",
+            relay_check.detail
+        );
+        assert!(
+            relay_check
+                .detail
+                .contains(&format!("https://***@{proxy_addr}")),
+            "expected redacted proxy in detail: {}",
+            relay_check.detail
+        );
+
+        let plain = report.render_plain();
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        assert!(!plain.contains(secret_user) && !plain.contains(secret_pass));
+        assert!(!json.contains(secret_user) && !json.contains(secret_pass));
+        assert!(
+            !plain.contains("Proxy-Authorization") && !json.contains("Proxy-Authorization"),
+            "no Proxy-Authorization string leaked"
+        );
+
+        srv_task.abort();
     }
 }

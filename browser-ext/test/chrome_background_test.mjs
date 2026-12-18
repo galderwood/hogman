@@ -551,3 +551,61 @@ test("Chrome fresh profile handles 0 pens -> 1 pen transition, 2+ pens fail-clos
     );
   }
 });
+
+test("Chrome auto-enable aborts and recomputes routes if popup untick persists {} in flight", async (t) => {
+  const vm = await import("node:vm");
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+
+  const fake = makeFakeChrome({ emitStorageChanged: true });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+  ctrl.start();
+  await ctrl.applyProxyConfig();
+
+  // Simulate a popup untick writing {} after loadPrefs() observed undefined enabledZones
+  // and before applyProxyConfigOnce() persists sole-pen auto-enable.
+  const origGet = fake.chromeApi.storage.local.get.bind(fake.chromeApi.storage.local);
+  let raceInjected = false;
+  fake.chromeApi.storage.local.get = async (keys) => {
+    const out = await origGet(keys);
+    if (
+      !raceInjected &&
+      keys.includes(STORAGE_KEYS.paused) &&
+      keys.includes(STORAGE_KEYS.enabledZones) &&
+      out[STORAGE_KEYS.enabledZones] === undefined
+    ) {
+      raceInjected = true;
+      await fake.chromeApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: {} });
+    }
+    return out;
+  };
+
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54301, up: true }],
+  });
+  await ctrl.applyProxyConfig();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(raceInjected, true);
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+    "background auto-enable must NOT overwrite popup untick {}",
+  );
+  assert.equal(ctrl.state.entries[0].allowedByProfile, false);
+  assert.equal(ctrl.state.entries[0].routeStatus, "disabled");
+  assert.equal(
+    fake.pacCalls.some((c) => c.value.pacScript.data.includes("54301")),
+    false,
+    "in-flight applyProxyConfigOnce must recompute effective routes with {} without transiently routing alpha",
+  );
+  const ctx = {};
+  vm.runInNewContext(fake.pacCalls.at(-1).value.pacScript.data, ctx);
+  assert.equal(
+    ctx.FindProxyForURL("https://app--alpha.p.hogpen.network/", "app--alpha.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+});

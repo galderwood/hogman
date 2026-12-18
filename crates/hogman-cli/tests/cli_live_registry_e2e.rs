@@ -476,7 +476,25 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(root_grant["entry_seq"], 6);
     assert!(root_grant["expires_at_unix"].as_i64().unwrap() > 1_700_000_000);
 
-    // 9. Owner: `hogman issue-grant` for Bob (Sub-Pen `dev` scope, seq = 7)
+    // 9. Owner: add Bob to Sub-Pen `myfarm/dev` (R2-A requires Sub-Pen membership before Sub-Pen
+    //    IssueCertGrant: seq 7 = SubPenAddMember, seq 8 = auto 90d grant), then `hogman issue-grant`
+    //    for Bob (Sub-Pen `dev` scope, seq = 9)
+    let _add_bob_sp = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "subpen",
+            "add",
+            "myfarm/dev",
+            "--server",
+            &bob_dev_pk_hex,
+            "--no-auto-renew",
+            "--yes",
+        ],
+        None,
+    )
+    .await;
     let subpen_grant = run_hogman_json(
         &owner_dir,
         &[
@@ -501,7 +519,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(subpen_grant["scope"], "subpen");
     assert_eq!(subpen_grant["subpen_id"], subpen_id_hex);
     assert_eq!(subpen_grant["dns_scope_commit"], dns_scope_commit_hex);
-    assert_eq!(subpen_grant["entry_seq"], 7);
+    assert_eq!(subpen_grant["entry_seq"], 9);
 
     // 10. Verify BOTH CLI-issued ACME grants directly against Layer-0 AuthorityState + proof bundle!
     let now_unix = SystemTime::now()
@@ -607,7 +625,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(kick_bob["revoked_device"], bob_dev_pk_hex);
     assert_eq!(kick_bob["gmk_epoch"], 2);
     assert_eq!(kick_bob["gmk_rotated"], true);
-    assert_eq!(kick_bob["entry_seq"], 8);
+    assert_eq!(kick_bob["entry_seq"], 10);
     assert_eq!(kick_bob["registry_synced"], true);
     {
         let owner_store_after_kick = ClientStore::open(owner_dir.clone()).unwrap();
@@ -728,7 +746,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert_eq!(sync_bob_revoked["registry_access_denied"], true);
     assert_eq!(sync_bob_revoked["gmk_unwrap_ok"], false);
     assert_eq!(sync_bob_revoked["wrapped_gmk_bytes"], 0);
-    assert_eq!(sync_bob_revoked["head_seq"], 8);
+    assert_eq!(sync_bob_revoked["head_seq"], 10);
     assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
     assert!(
         bob_kc
@@ -744,7 +762,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     assert!(matches!(
         bob_rec.status,
         PenLifecycleStatus::Quarantined {
-            revoked_at_seq: Some(8),
+            revoked_at_seq: Some(10),
             ..
         }
     ));
@@ -766,7 +784,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         None,
     )
     .await;
-    assert_eq!(sync_charlie_2["head_seq"], 8);
+    assert_eq!(sync_charlie_2["head_seq"], 10);
     assert_eq!(sync_charlie_2["gmk_epoch"], 2);
     assert_eq!(sync_charlie_2["device_pubkey"], charlie_dev_pk_hex);
     assert_eq!(sync_charlie_2["gmk_unwrap_ok"], true);
@@ -784,7 +802,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
         None,
     )
     .await;
-    assert_eq!(sync_owner_2["head_seq"], 8);
+    assert_eq!(sync_owner_2["head_seq"], 10);
     assert_eq!(sync_owner_2["gmk_epoch"], 2);
     assert_eq!(sync_owner_2["device_pubkey"], owner_dev_pk_hex);
     assert_eq!(sync_owner_2["gmk_unwrap_ok"], true);
@@ -810,7 +828,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
     );
 
     // Also confirm store state has 2 active devices (owner + charlie) and 1 revoked (bob).
-    assert_eq!(registry.count_active_entries(gid), 8);
+    assert_eq!(registry.count_active_entries(gid), 10);
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);

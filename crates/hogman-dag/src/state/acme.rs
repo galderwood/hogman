@@ -48,19 +48,15 @@ impl AuthorityState {
                 "ACME CertGrant is not active".to_owned(),
             ));
         };
-        if grant.owner_epoch != self.owner_epoch {
+        if !self.is_grant_valid(grant) {
             return Err(DagError::Unauthorized(
-                "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+                "ACME CertGrant is not valid (revoked, superseded epoch, inactive/non-host, or removed from Sub-Pen)"
+                    .to_owned(),
             ));
         }
         if grant.expires_at_unix <= 0 {
             return Err(DagError::Unauthorized(
                 "ACME CertGrant expires_at_unix must be > 0".to_owned(),
-            ));
-        }
-        if !self.is_host_active(&req.host_pubkey) {
-            return Err(DagError::Unauthorized(
-                "ACME host_pubkey is not an active compliant host".to_owned(),
             ));
         }
         if grant.host_pubkey != req.host_pubkey {
@@ -183,19 +179,15 @@ impl AuthorityState {
                 "ACME CertGrant is not active".to_owned(),
             ));
         };
-        if grant.owner_epoch != self.owner_epoch {
+        if !self.is_grant_valid(grant) {
             return Err(DagError::Unauthorized(
-                "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+                "ACME CertGrant is not valid (revoked, superseded epoch, inactive/non-host, or removed from Sub-Pen)"
+                    .to_owned(),
             ));
         }
         if grant.expires_at_unix <= 0 {
             return Err(DagError::Unauthorized(
                 "ACME CertGrant expires_at_unix must be > 0".to_owned(),
-            ));
-        }
-        if !self.is_host_active(&grant.host_pubkey) {
-            return Err(DagError::Unauthorized(
-                "ACME host_pubkey is not an active compliant host".to_owned(),
             ));
         }
         let issuer_is_active_owner =

@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use hogman_dag::{
     CertGrantScope, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION,
-    SetDeviceHostOp, SigAlg, UnsignedLogEntry, normalize_and_validate_device_name,
-    normalize_member_handle, sanitize_device_name_for_render, sign_acme_root_grant,
+    SetDeviceHostOp, SigAlg, UnsignedLogEntry, format_device_name_for_render,
+    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
+    sign_acme_root_grant,
 };
 
 use crate::registry_client::RegistryClient;
@@ -163,7 +164,7 @@ pub async fn prepare_server_target_candidates(
             .map(|p| sanitize_device_name_for_render(&p.handle))
             .unwrap_or_else(|| "<unknown>".to_owned());
         let device_name = profile
-            .map(|p| sanitize_device_name_for_render(&p.device_name))
+            .map(|p| format_device_name_for_render(&p.device_name, &pk))
             .unwrap_or_else(|| format_short_device_fingerprint(&pk));
         if let Some(raw_dev) = device_opt {
             let dq = raw_dev.trim();
@@ -203,7 +204,7 @@ pub async fn prepare_server_target_candidates(
         candidates.push(ServerDeviceCandidate {
             device_pubkey: *pk,
             handle: norm_handle.clone(),
-            device_name: sanitize_device_name_for_render(&profile.device_name),
+            device_name: format_device_name_for_render(&profile.device_name, pk),
             is_host: dev_rec.is_host && state.is_host_active(pk),
             short_fingerprint: format_short_device_fingerprint(pk),
             fingerprint: format_device_fingerprint(pk),
@@ -328,46 +329,57 @@ pub async fn server_enable(
         .map(|p| sanitize_device_name_for_render(&p.handle))
         .unwrap_or_else(|| "<unknown>".to_owned());
     let device_name = profile
-        .map(|p| sanitize_device_name_for_render(&p.device_name))
+        .map(|p| format_device_name_for_render(&p.device_name, &target_pubkey))
         .unwrap_or_else(|| format_short_device_fingerprint(&target_pubkey));
     let short_fingerprint = format_short_device_fingerprint(&target_pubkey);
 
-    if dev_rec.is_host {
+    let now_unix = unix_now_secs();
+    let already_is_host = dev_rec.is_host;
+    let has_valid_root_grant = state.effective_active_grants().any(|(_, g)| {
+        g.host_pubkey == target_pubkey
+            && matches!(g.scope, CertGrantScope::RootPen)
+            && g.expires_at_unix > now_unix
+    });
+    if already_is_host && has_valid_root_grant {
         bail!(
             "device '{device_name}' ({short_fingerprint}) for '{handle}' is already enabled as a server in pen '{}'",
             rec.pen_slug
         );
     }
 
-    // Step 1: Append SetDeviceHost { is_host: true } (never touches Sub-Pen memberships/grants!).
-    let set_host_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: rec.group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SetDeviceHost(SetDeviceHostOp {
-            device_pubkey: target_pubkey,
-            is_host: true,
-        }),
-    }
-    .sign(&sk_owner)?;
-    state.apply_entry(set_host_entry.clone(), None)?;
-    store.persist_pending_op(&set_host_entry)?;
-    client
-        .append_entry(&sk_owner, &rec.group_id, &set_host_entry, None, &[])
-        .await?;
-    store.clear_pending_op(&rec.group_id, set_host_entry.body.seq)?;
-    let set_host_seq = set_host_entry.body.seq;
+    // Step 1: Append SetDeviceHost { is_host: true } unless already set (S7: clean retry when
+    // SetDeviceHost(true) succeeded previously but IssueCertGrant failed before commit).
+    let set_host_seq = if already_is_host {
+        state.head_seq()
+    } else {
+        let set_host_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: target_pubkey,
+                is_host: true,
+            }),
+        }
+        .sign(&sk_owner)?;
+        state.apply_entry(set_host_entry.clone(), None)?;
+        store.persist_pending_op(&set_host_entry)?;
+        client
+            .append_entry(&sk_owner, &rec.group_id, &set_host_entry, None, &[])
+            .await?;
+        store.clear_pending_op(&rec.group_id, set_host_entry.body.seq)?;
+        set_host_entry.body.seq
+    };
 
     // Step 2: Append 90-day Root-Pen ACME IssueCertGrant.
     let grant_id = GrantId::generate()?;
-    let now_unix = unix_now_secs();
     let expires_at_unix = now_unix
         .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
         .ok_or_else(|| anyhow::anyhow!("Root-Pen CertGrant expires_at_unix overflow"))?;
@@ -501,7 +513,7 @@ pub async fn server_disable(
         .map(|p| sanitize_device_name_for_render(&p.handle))
         .unwrap_or_else(|| "<unknown>".to_owned());
     let device_name = profile
-        .map(|p| sanitize_device_name_for_render(&p.device_name))
+        .map(|p| format_device_name_for_render(&p.device_name, &target_pubkey))
         .unwrap_or_else(|| format_short_device_fingerprint(&target_pubkey));
     let short_fingerprint = format_short_device_fingerprint(&target_pubkey);
 
@@ -513,10 +525,9 @@ pub async fn server_disable(
     }
 
     let mut revoked_grants: Vec<GrantId> = state
-        .active_grants()
-        .values()
-        .filter(|g| g.host_pubkey == target_pubkey)
-        .map(|g| g.grant_id)
+        .effective_active_grants()
+        .filter(|(_, g)| g.host_pubkey == target_pubkey)
+        .map(|(gid, _)| *gid)
         .collect();
     revoked_grants.sort();
 

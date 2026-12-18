@@ -589,8 +589,8 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
  {
     use hogman_dag::{
         AddDeviceOp, CertGrantScope, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
-        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenId,
-        UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
+        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenAddMemberOp,
+        SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
         sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, wrap_gmk,
     };
 
@@ -863,6 +863,31 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
     .sign(&owner_sk)
     .unwrap();
     acl.apply_log_entry(apply_both(grant_admin, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    // Add `host_pk` to the Sub-Pen before issuing its Sub-Pen CertGrant.
+    let add_host_to_subpen = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: other_host_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&other_host_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(add_host_to_subpen, &mut state), None)
         .await
         .unwrap();
     expected_rev += 1;

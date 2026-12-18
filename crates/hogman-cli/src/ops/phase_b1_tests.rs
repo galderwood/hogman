@@ -1090,11 +1090,17 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
             .get(&sp.subpen_id)
             .is_some_and(|s| s.contains(&srv_pk))
     );
-    assert!(state_after_rm.revoked_grants().contains(&sp_grant_id));
     assert!(
-        state_after_rm
-            .revoked_grants()
-            .contains(&extra_grant.grant_id)
+        !state_after_rm
+            .effective_active_grants()
+            .any(|(id, _)| *id == sp_grant_id),
+        "SubPenRemoveMember must invalidate sp_grant_id"
+    );
+    assert!(
+        !state_after_rm
+            .effective_active_grants()
+            .any(|(id, _)| *id == extra_grant.grant_id),
+        "SubPenRemoveMember must invalidate extra_grant"
     );
 
     // Owner's RootPen auto-renew for `nas` stays intact, while Sub-Pen auto-renew records are cleared!
@@ -1754,7 +1760,12 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
         .unwrap();
-    assert!(state_final.revoked_grants().contains(&second_grant_id));
+    assert!(
+        !state_final
+            .effective_active_grants()
+            .any(|(id, _)| *id == second_grant_id),
+        "SubPenRemoveMember must invalidate second_grant_id"
+    );
     assert!(
         !state_final
             .subpen_members()
@@ -1771,5 +1782,1437 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
     );
 
     proxy_task.abort();
+    fx.shutdown().await;
+}
+
+/// Simple scripted IO helper for testing CLI `sync` and `kick` formatting/prompts inside ops tests.
+struct OpsScriptedIo {
+    answers: std::collections::VecDeque<String>,
+    output: String,
+}
+
+impl OpsScriptedIo {
+    fn new<I: IntoIterator<Item = &'static str>>(answers: I) -> Self {
+        Self {
+            answers: answers.into_iter().map(str::to_owned).collect(),
+            output: String::new(),
+        }
+    }
+}
+
+impl crate::cli::ApprovePromptIo for OpsScriptedIo {
+    fn write_prompt(&mut self, text: &str) -> std::io::Result<()> {
+        self.output.push_str(text);
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> std::io::Result<Option<String>> {
+        Ok(self.answers.pop_front())
+    }
+
+    fn write_output(&mut self, text: &str) -> std::io::Result<()> {
+        self.output.push_str(text);
+        Ok(())
+    }
+}
+
+impl LivePenFixture {
+    /// Adds a secondary device to an existing enrolled member via the real v0.2.2 `device add`
+    /// flow (`create_device_add_invite` -> `submit_invite` -> owner `approve`).
+    async fn enroll_additional_device(
+        &self,
+        requester_dir: &std::path::Path,
+        name: &str,
+        device_name: &str,
+    ) -> (
+        PathBuf,
+        hogman_dag::Ed25519PublicKey,
+        crate::ops::ApproveInviteOutcome,
+    ) {
+        // Ensure requester is synced so it has the latest verified directory (`owner_ek`).
+        {
+            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
+            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
+            let _ = sync_pen_once(&mut req_store, &req_kc, "myfarm", None, false, true)
+                .await
+                .unwrap();
+        }
+        let dev_add_inv = {
+            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
+            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
+            create_device_add_invite(&mut req_store, &req_kc, "myfarm", 600, true)
+                .await
+                .unwrap()
+        };
+        let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
+        let dev_dir = self._root.join(name);
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
+        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
+        let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
+        let dev_pk = dev_sk.public_key();
+        let dev_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
+        let meta =
+            InviteSubmissionMeta::new(DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, device_name, false)
+                .unwrap();
+        let sub = InviteSubmission::create(
+            &secret,
+            self.group_id,
+            self.registry
+                .authority_state(self.group_id)
+                .unwrap()
+                .genesis_hash(),
+            self.owner_sk.public_key(),
+            dev_add_inv.invite_id,
+            &dev_sk,
+            SigAlg::Ed25519,
+            dev_kem.public_key().unwrap(),
+            &meta,
+        )
+        .unwrap();
+        RegistryClient::new(self.reg_url.clone(), true)
+            .unwrap()
+            .submit_invite(
+                &self.group_id,
+                &dev_add_inv.invite_id,
+                &secret.submit_token(),
+                &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
+        let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
+        let prepared = prepare_approve_invite(
+            &mut owner_store,
+            &owner_kc,
+            "myfarm",
+            &dev_add_inv.invite_id.to_hex(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let out = commit_approve_invite_with_options(
+            &mut owner_store,
+            &owner_kc,
+            &prepared,
+            &ApproveCommitOptions::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        (dev_dir, dev_pk, out)
+    }
+}
+
+/// B2 (`#4665` §2 `[MUST]`):
+/// Simulates the background daemon calling `sync_pen_once` / `apply_pen_sync_result` FIRST
+/// (updating `rec.directory` on disk), then verifies:
+/// 1. `hogman status` surfaces the persisted `NewMemberDevice` notice (safe display fields only —
+///    ZERO 64-hex pubkeys!) WITHOUT clearing `rec.pending_notices`.
+/// 2. `hogman sync` surfaces the notice (even though `rec.directory` was already updated!) and
+///    atomically clears `rec.pending_notices` after printing.
+/// 3. A second `hogman sync` no longer prints the notice.
+#[tokio::test]
+async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_sync_clears_once() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice1_dir, _alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    // Initial sync for alice1 so its local directory records `alice-laptop` baseline.
+    {
+        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
+        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        let _ = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
+            .await
+            .unwrap();
+        assert!(
+            s1.get_pen(&fx.group_id).unwrap().pending_notices.is_empty(),
+            "baseline sync must not enqueue self-device notice"
+        );
+    }
+
+    // Enroll a second ("stolen/unexpected") device under alice's handle via `device add`!
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "alice2", "rogue-phone")
+        .await;
+    let alice2_fp = crate::ops::format_short_device_fingerprint(&alice2_pk);
+
+    // 1. Simulate the daemon running `sync_pen_once` FIRST -> updates `rec.directory` AND persists
+    //    `PendingNotice::NewMemberDevice` on disk without clearing it!
+    {
+        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
+        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        let daemon_out = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
+            .await
+            .unwrap();
+        assert_eq!(daemon_out.pending_notices.len(), 1);
+        let rec_after_daemon = s1.get_pen(&fx.group_id).unwrap();
+        assert_eq!(
+            rec_after_daemon.pending_notices.len(),
+            1,
+            "daemon sync must persist PendingNotice::NewMemberDevice durably on disk"
+        );
+        assert!(
+            rec_after_daemon
+                .directory
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&alice2_pk),
+            "daemon sync already updated rec.directory on disk"
+        );
+    }
+
+    // 2. `hogman status` MUST display the pending notice in BOTH human and JSON output, with ZERO
+    //    64-hex pubkeys, AND MUST NOT clear `rec.pending_notices` (strictly read-only)!
+    let sock_path = alice1_dir.join("daemon.sock");
+    let status_report = crate::cli::build_status_report(
+        &alice1_dir,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("myfarm"),
+    )
+    .unwrap();
+    assert_eq!(status_report.pens.len(), 1);
+    assert_eq!(status_report.pens[0].pending_notices.len(), 1);
+    let status_plain = crate::cli::render_status_plain(&status_report);
+    let status_json = serde_json::to_string(&status_report).unwrap();
+    assert!(
+        status_plain.contains("rogue-phone") && status_plain.contains(&alice2_fp),
+        "status plain output must surface stolen-device notice, got:\n{status_plain}"
+    );
+    assert!(
+        status_json.contains("\"new_member_device\"")
+            && status_json.contains("rogue-phone")
+            && status_json.contains(&alice2_fp),
+        "status JSON must surface safe pending_notices, got:\n{status_json}"
+    );
+    assert!(
+        !status_plain.contains(&alice2_pk.to_hex()) && !status_json.contains(&alice2_pk.to_hex()),
+        "status output MUST NOT leak raw 64-hex pubkeys in pending_notices"
+    );
+    assert_eq!(
+        ClientStore::open_readonly(alice1_dir.clone())
+            .unwrap()
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .pending_notices
+            .len(),
+        1,
+        "hogman status MUST stay read-only and MUST NOT clear pending_notices"
+    );
+
+    // 3. `hogman sync` MUST surface the queued notice even though rec.directory is already up to
+    //    date, and atomically clear it AFTER printing!
+    let mut sync_io_1 = OpsScriptedIo::new([]);
+    crate::cli::execute_sync_with_io(
+        &alice1_dir,
+        true,
+        false,
+        None,
+        Some("myfarm".to_owned()),
+        None,
+        false,
+        &mut sync_io_1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        sync_io_1.output.contains("rogue-phone") && sync_io_1.output.contains(&alice2_fp),
+        "first hogman sync must print daemon-queued NewMemberDevice notice, got:\n{}",
+        sync_io_1.output
+    );
+    assert!(
+        ClientStore::open_readonly(alice1_dir.clone())
+            .unwrap()
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .pending_notices
+            .is_empty(),
+        "hogman sync must clear pending_notices atomically after printing"
+    );
+
+    // 4. Second `hogman sync` MUST NOT print the notice again!
+    let mut sync_io_2 = OpsScriptedIo::new([]);
+    crate::cli::execute_sync_with_io(
+        &alice1_dir,
+        true,
+        false,
+        None,
+        Some("myfarm".to_owned()),
+        None,
+        false,
+        &mut sync_io_2,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !sync_io_2.output.contains("rogue-phone"),
+        "second hogman sync must not re-print cleared notice, got:\n{}",
+        sync_io_2.output
+    );
+
+    fx.shutdown().await;
+}
+
+/// S1 (`#4680` §4):
+/// - `kick_devices` refuses the active owner device (`rec.device_pubkey`) EVEN when explicitly
+///   passed by 64-hex pubkey.
+/// - `hogman kick <owner-handle> --all` is refused in BOTH `--yes` and interactive modes,
+///   instructing explicit `hogman kick <owner-handle> --device <name>`.
+/// - `hogman kick <owner-handle> --device <secondary> --yes` succeeds and revokes only the secondary!
+#[tokio::test]
+async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuses_owner_all() {
+    let fx = LivePenFixture::setup(false).await;
+    // Enroll a secondary device under the owner's own handle ("owner") via `device add`!
+    let (_owner2_dir, owner2_pk, _) = fx
+        .enroll_additional_device(&fx.owner_dir, "owner2", "owner-backup")
+        .await;
+
+    // 1. Direct `kick_devices` with owner's 64-hex `rec.device_pubkey` MUST fail closed!
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let err = crate::ops::kick_devices(&mut store, &kc, "myfarm", &[fx.owner_dev_pk], true)
+            .await
+            .expect_err("kick_devices must refuse active owner device even by 64-hex");
+        assert!(
+            err.to_string().contains(
+                "cannot kick the active owner device; use 'hogman recover' to rotate owner keys"
+            ),
+            "unexpected self-kick error: {err}"
+        );
+    }
+
+    // 2. `hogman kick owner --all --yes` MUST be refused!
+    let mut io_yes = OpsScriptedIo::new([]);
+    let err_all_yes = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner".to_owned()),
+        None,
+        true,  // --all
+        true,  // --yes
+        false, // non-interactive
+        &mut io_yes,
+    )
+    .await
+    .expect_err("kick <owner-handle> --all --yes must be refused");
+    assert!(
+        err_all_yes
+            .to_string()
+            .contains("hogman kick owner --device <name>"),
+        "expected explicit --device guidance, got: {err_all_yes}"
+    );
+
+    // 3. Interactive `hogman kick owner --all` MUST also be refused!
+    let mut io_tty = OpsScriptedIo::new(["yes"]);
+    let err_all_tty = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner".to_owned()),
+        None,
+        true,  // --all
+        false, // no --yes
+        true,  // interactive
+        &mut io_tty,
+    )
+    .await
+    .expect_err("interactive kick <owner-handle> --all must be refused");
+    assert!(
+        err_all_tty
+            .to_string()
+            .contains("hogman kick owner --device <name>"),
+        "expected explicit --device guidance, got: {err_all_tty}"
+    );
+
+    // Both owner devices MUST still be active!
+    let st_mid = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_mid.active_devices().contains_key(&fx.owner_dev_pk));
+    assert!(st_mid.active_devices().contains_key(&owner2_pk));
+
+    // 4. Explicit `hogman kick owner --device owner-backup --yes` MUST succeed!
+    let mut io_single = OpsScriptedIo::new([]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner".to_owned()),
+        Some("owner-backup".to_owned()),
+        false,
+        true,
+        false,
+        &mut io_single,
+    )
+    .await
+    .expect("explicit --device kick of secondary owner device must succeed");
+    let st_end = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_end.active_devices().contains_key(&fx.owner_dev_pk));
+    assert!(!st_end.active_devices().contains_key(&owner2_pk));
+
+    fx.shutdown().await;
+}
+
+/// S2: `subpen remove <pen/subpen> <handle>` MUST remove BOTH personal AND server devices of
+/// `<handle>` currently in `subpen_members[subpen_id]`, invalidate the server's Sub-Pen CertGrant,
+/// and clear matching `auto_renew_grants` (while `subpen add <pen/subpen> <handle>` stays personal-only).
+#[tokio::test]
+async fn s2_subpen_remove_handle_removes_both_personal_and_server_devices_and_invalidates_grants() {
+    let fx = LivePenFixture::setup(false).await;
+    let (laptop_dir, laptop_pk, _) = fx
+        .enroll_device(
+            "alice-laptop",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_nas_dir, nas_pk, _) = fx
+        .enroll_additional_device(&laptop_dir, "alice-nas", "alice-nas")
+        .await;
+
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+
+    // Promote alice-nas to server.
+    let _ = crate::ops::server_enable(&mut store, &kc, "myfarm", nas_pk, false, true)
+        .await
+        .unwrap();
+    let sp = create_subpen(&mut store, &kc, "myfarm", "media", None, false, true)
+        .await
+        .unwrap();
+    let target = PenTarget {
+        pen_slug: "myfarm".to_owned(),
+        subpen_slug: Some("media".to_owned()),
+    };
+
+    // 1. `subpen add myfarm/media alice` MUST add ONLY personal laptop (zero CertGrants!).
+    let add_alice = subpen_add_target(
+        &mut store,
+        &kc,
+        &target,
+        SubpenTargetSelector::MemberHandle("alice"),
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_alice.added_devices, vec![laptop_pk]);
+    assert!(add_alice.issued_grants.is_empty());
+
+    // 2. Explicitly add alice's NAS server to `myfarm/media` (issues Sub-Pen CertGrant + auto-renew).
+    let add_nas = subpen_add_target(
+        &mut store,
+        &kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("alice-nas"),
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_nas.added_devices, vec![nas_pk]);
+    assert_eq!(add_nas.issued_grants.len(), 1);
+    let nas_sp_grant_id = add_nas.issued_grants[0];
+
+    // 3. S2: `subpen remove myfarm/media alice` MUST remove BOTH laptop AND NAS from subpen_members,
+    //    invalidate NAS's Sub-Pen CertGrant, and clear NAS's Sub-Pen auto-renew entry!
+    let rm_alice = subpen_remove_target(
+        &mut store,
+        &kc,
+        &target,
+        SubpenTargetSelector::MemberHandle("alice"),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(rm_alice.removed_devices.contains(&laptop_pk));
+    assert!(rm_alice.removed_devices.contains(&nas_pk));
+    assert_eq!(rm_alice.removed_devices.len(), 2);
+    assert!(rm_alice.revoked_grants.contains(&nas_sp_grant_id));
+
+    let st_after = fx.registry.authority_state(fx.group_id).unwrap();
+    let members = st_after.subpen_members().get(&sp.subpen_id);
+    assert!(!members.is_some_and(|s| s.contains(&laptop_pk)));
+    assert!(!members.is_some_and(|s| s.contains(&nas_pk)));
+    let raw_grant = st_after.active_grants().get(&nas_sp_grant_id).unwrap();
+    assert!(
+        !st_after.is_grant_valid(raw_grant),
+        "S2: removing member handle from Sub-Pen must invalidate NAS's Sub-Pen CertGrant"
+    );
+    assert!(
+        !st_after
+            .effective_active_grants()
+            .any(|(id, _)| *id == nas_sp_grant_id)
+    );
+    assert!(
+        !store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .auto_renew_grants
+            .iter()
+            .any(|g| g.grant_id == nas_sp_grant_id),
+        "S2: Sub-Pen auto_renew_grants for alice's NAS must be cleared"
+    );
+
+    fx.shutdown().await;
+}
+
+/// S7: Simulates a half-failure where `SetDeviceHost(true)` committed in Layer-0 without an
+/// accompanying Root-Pen `CertGrant`, then verifies retrying `server_enable` skips
+/// `SetDeviceHost(true)` and issues ONLY the missing 90-day Root-Pen `CertGrant` (+ auto-renew)!
+#[tokio::test]
+async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_missing_root_grant() {
+    let fx = LivePenFixture::setup(false).await;
+    let (_dev_dir, dev_pk, _) = fx
+        .enroll_device(
+            "alice-nas",
+            "alice",
+            "alice-nas",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+
+    // Manually commit ONLY `SetDeviceHost(true)` without `IssueCertGrant` (half-failure!).
+    let mut state = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let set_host_only = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(hogman_dag::SetDeviceHostOp {
+            device_pubkey: dev_pk,
+            is_host: true,
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    state.apply_entry(set_host_only.clone(), None).unwrap();
+    let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+    client
+        .append_entry(&fx.owner_sk, &fx.group_id, &set_host_only, None, &[])
+        .await
+        .unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+    store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.record_verified_authority_head(&state);
+            Ok(())
+        })
+        .unwrap();
+    let seq_after_half_fail = state.head_seq();
+
+    // Retry `server_enable`: MUST skip SetDeviceHost(true) and issue ONLY the missing 90-day grant!
+    let retry_out = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
+        .await
+        .expect("S7: retrying server_enable after half-failure must issue missing Root-Pen grant");
+    assert_eq!(retry_out.set_host_seq, seq_after_half_fail);
+    assert_eq!(retry_out.cert_grant_seq, seq_after_half_fail + 1);
+    assert!(retry_out.auto_renew_enabled);
+
+    let st_after = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(
+        st_after.head_seq(),
+        seq_after_half_fail + 1,
+        "S7: retry must append ONLY IssueCertGrant (+1 seq, no duplicate SetDeviceHost)"
+    );
+    assert!(
+        st_after
+            .effective_active_grants()
+            .any(|(id, _)| *id == retry_out.cert_grant_id)
+    );
+    assert!(
+        store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .auto_renew_grants
+            .iter()
+            .any(|g| g.grant_id == retry_out.cert_grant_id)
+    );
+
+    // Calling `server_enable` again when BOTH `is_host` AND valid Root-Pen grant exist must report already enabled!
+    let already_err = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
+        .await
+        .expect_err(
+            "server_enable with active host + valid Root-Pen grant must report already enabled",
+        );
+    assert!(already_err.to_string().contains("already enabled"));
+
+    fx.shutdown().await;
+}
+
+/// Spawns a local TCP reverse proxy that intercepts requests matching `intercept_substr` (in the
+/// HTTP request line) and returns `status_line`, forwarding all other requests to `upstream_addr`.
+async fn spawn_selective_fault_proxy(
+    upstream_addr: std::net::SocketAddr,
+    intercept_substr: &'static str,
+    status_line: &'static str,
+    fault_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Url, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut client_sock, _)) = listener.accept().await {
+            let fault = fault_enabled.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = client_sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = client_sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = headers_str.lines().next().unwrap_or("");
+                if fault.load(std::sync::atomic::Ordering::SeqCst)
+                    && first_line.contains(intercept_substr)
+                {
+                    let resp = format!(
+                        "{status_line}\r\nContent-Length: 17\r\nConnection: close\r\n\r\ninjected failure\n"
+                    );
+                    let _ = client_sock.write_all(resp.as_bytes()).await;
+                    let _ = client_sock.shutdown().await;
+                    return;
+                }
+                let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
+                    return;
+                };
+                let rewritten = headers_str.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+                let _ = upstream.write_all(rewritten.as_bytes()).await;
+                let _ = upstream.write_all(&buf[header_end..]).await;
+                let _ = tokio::io::copy(&mut upstream, &mut client_sock).await;
+                let _ = client_sock.shutdown().await;
+            });
+        }
+    });
+    (Url::parse(&format!("http://{proxy_addr}")).unwrap(), handle)
+}
+
+/// Helper to create a legacy pen (Genesis with `owner_ek_hash: None` and no `owner_kem_key`).
+async fn setup_legacy_pen_without_owner_ek() -> (
+    PathBuf,
+    MockRegistry,
+    Url,
+    hogman_dag::GroupId,
+    Ed25519SecretKey,
+    AuthorityState,
+) {
+    let root = unique_tmp_dir("hm-ops-s8-legacy");
+    let owner_dir = root.join("owner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    keychain
+        .store_secret(
+            &KeychainSlot::owner_key(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            owner_sk.as_bytes(),
+        )
+        .unwrap();
+    let seed = load_or_init_master_seed(&keychain).unwrap();
+    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
+    let dev_pk = dev_sk.public_key();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&keychain, group_id, &dev_kem).unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    store_pen_gmk(&keychain, group_id, &gmk).unwrap();
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let mut dir = DirectorySnapshot {
+        pen_name: "Legacy Pen".to_owned(),
+        pen_slug: "legacypen".to_owned(),
+        owner_ek: None,
+        ..Default::default()
+    };
+    dir.members.insert(
+        dev_pk,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "owner-box".to_owned(),
+        },
+    );
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: dev_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek,
+            initial_device_pop: dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: dev_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit,
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    client
+        .create_pen(&owner_sk, &genesis, &[], None)
+        .await
+        .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    let rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "legacypen".to_owned(),
+        "pens.example".to_owned(),
+        dev_pk,
+        owner_sk.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        state.head_hash(),
+        reg_url.clone(),
+        vec![Url::parse("https://relay.example.net").unwrap()],
+        Some(dir),
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+    (owner_dir, registry, reg_url, group_id, owner_sk, state)
+}
+
+/// S8: Legacy `CommitOwnerEk` upgrade:
+/// 1. Transient registry failure (HTTP 402/503) warns and NEVER fails `sync_pen_once`; stages key
+///    ONLY in `pending_owner_kem_key` leaving active `owner_kem_key` absent.
+/// 2. Retry reuses the staged key, commits `CommitOwnerEk`, promotes to `owner_kem_key`, and
+///    deletes `pending_owner_kem_key`.
+/// 3. Concurrent conflict (HTTP 409): re-syncs, verifies `state.owner_ek_hash()` matches staged
+///    key, promotes to `owner_kem_key`, and deletes `pending_owner_kem_key`.
+#[tokio::test]
+async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_warn_only() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Part A + B: transient append failure -> staged pending key + warn-only sync -> retry promotes!
+    let (owner_dir, registry, reg_url, group_id, _owner_sk, _st) =
+        setup_legacy_pen_without_owner_ek().await;
+    let upstream_addr: std::net::SocketAddr = format!(
+        "{}:{}",
+        reg_url.host_str().unwrap(),
+        reg_url.port_or_known_default().unwrap()
+    )
+    .parse()
+    .unwrap();
+    let fault_on = Arc::new(AtomicBool::new(true));
+    let (proxy_url, proxy_task) = spawn_selective_fault_proxy(
+        upstream_addr,
+        "POST /v2/pens/",
+        "HTTP/1.1 402 Payment Required",
+        fault_on.clone(),
+    )
+    .await;
+
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    store
+        .mutate_pen_atomic(&group_id, |r| {
+            r.registry_url = proxy_url;
+            Ok(())
+        })
+        .unwrap();
+
+    // Sync MUST succeed (warn-only!) even when CommitOwnerEk returns HTTP 402!
+    let sync_fail_upgrade = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
+        .await
+        .expect("S8: legacy CommitOwnerEk failure must be warn-only and never fail sync");
+    assert_eq!(sync_fail_upgrade.head_seq, 1);
+
+    let staged_kem = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        .unwrap()
+        .expect("S8: KEM key must be staged in pending_owner_kem_key before CommitOwnerEk");
+    let staged_hash = hogman_dag::compute_owner_ek_hash(&staged_kem.public_key().unwrap()).unwrap();
+    assert!(
+        crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_none(),
+        "S8: active owner_kem_key must remain absent until CommitOwnerEk is accepted"
+    );
+
+    // Now heal the proxy and retry sync -> reuses exact staged KEM key, promotes, deletes pending!
+    fault_on.store(false, Ordering::SeqCst);
+    let sync_retry = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(sync_retry.head_seq, 2);
+    let active_kem = crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
+        .unwrap()
+        .expect("S8: owner_kem_key must be promoted after CommitOwnerEk succeeds");
+    assert_eq!(
+        hogman_dag::compute_owner_ek_hash(&active_kem.public_key().unwrap()).unwrap(),
+        staged_hash,
+        "S8: retry must reuse exact staged pending_owner_kem_key"
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_none(),
+        "S8: pending_owner_kem_key must be deleted after promotion"
+    );
+    assert_eq!(
+        registry.authority_state(group_id).unwrap().owner_ek_hash(),
+        Some(&staged_hash)
+    );
+    proxy_task.abort();
+    registry.shutdown().await;
+
+    // Part C: HTTP 409 conflict recovery when concurrent sync already committed `CommitOwnerEk`!
+    let (owner_dir2, registry2, reg_url2, group_id2, owner_sk2, st2) =
+        setup_legacy_pen_without_owner_ek().await;
+    let mut store2 = ClientStore::open(owner_dir2.clone()).unwrap();
+    let kc2 = LocalFileKeychain::open(owner_dir2.join("keys")).unwrap();
+
+    // Stage a pending KEM key locally, AND commit that same CommitOwnerEk directly on the registry!
+    let pre_staged = HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&kc2, group_id2, &pre_staged).unwrap();
+    let pre_hash = hogman_dag::compute_owner_ek_hash(&pre_staged.public_key().unwrap()).unwrap();
+    let commit_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: group_id2,
+        seq: 2,
+        prev_hash: st2.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk2.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
+            owner_ek_hash: pre_hash,
+        }),
+    }
+    .sign(&owner_sk2)
+    .unwrap();
+    RegistryClient::new(reg_url2.clone(), true)
+        .unwrap()
+        .append_entry(&owner_sk2, &group_id2, &commit_entry, None, &[])
+        .await
+        .unwrap();
+
+    // Force `sync_pen_once` to recover from the already-committed entry cleanly and promote!
+    let sync2 = sync_pen_once(&mut store2, &kc2, "legacypen", None, false, true)
+        .await
+        .expect("S8: sync after concurrent CommitOwnerEk must succeed and promote staged key");
+    assert_eq!(sync2.head_seq, 2);
+    let promoted = crate::ops::load_owner_kem_keypair_opt(&kc2, group_id2)
+        .unwrap()
+        .expect("S8: conflict/re-sync path must promote matching pending_owner_kem_key");
+    assert_eq!(
+        hogman_dag::compute_owner_ek_hash(&promoted.public_key().unwrap()).unwrap(),
+        pre_hash
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc2, group_id2)
+            .unwrap()
+            .is_none()
+    );
+    registry2.shutdown().await;
+}
+
+/// Lows:
+/// 1. `approve` for a member device-add invite includes `stolen_device_warning: Some(...)` while
+///    a standard invite leaves `stolen_device_warning: None`.
+/// 2. `verify_device_add_item` rejects envelopes with `expires_at_unix > now + MAX_INVITE_TTL_SECS`
+///    or `<= now`.
+#[tokio::test]
+async fn low_device_add_approve_includes_stolen_device_warning_and_enforces_expiry_ttl_cap() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice1_dir, alice1_pk, std_approve_out) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    assert!(
+        std_approve_out.stolen_device_warning.is_none(),
+        "standard owner invite must not carry stolen_device_warning"
+    );
+
+    // Sync alice1 so it learns owner_ek and can initiate `device add`.
+    {
+        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
+        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        let _ = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
+            .await
+            .unwrap();
+    }
+
+    // 1. Real device-add flow -> `commit_approve_invite_with_options` MUST set `stolen_device_warning`!
+    let dev_add_inv = {
+        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
+        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        create_device_add_invite(&mut s1, &kc1, "myfarm", 600, true)
+            .await
+            .unwrap()
+    };
+    let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
+    let alice2_dir = fx._root.join("alice2-devadd");
+    std::fs::create_dir_all(&alice2_dir).unwrap();
+    let alice2_kc = LocalFileKeychain::open(alice2_dir.join("keys")).unwrap();
+    let alice2_seed = load_or_init_master_seed(&alice2_kc).unwrap();
+    let alice2_sk = hogman_dag::derive_pen_transport_key(&alice2_seed, &fx.group_id);
+    let alice2_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&alice2_kc, fx.group_id, &alice2_kem).unwrap();
+    let meta = InviteSubmissionMeta::new(
+        DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
+        "alice-phone",
+        false,
+    )
+    .unwrap();
+    let sub = InviteSubmission::create(
+        &secret,
+        fx.group_id,
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .genesis_hash(),
+        fx.owner_sk.public_key(),
+        dev_add_inv.invite_id,
+        &alice2_sk,
+        SigAlg::Ed25519,
+        alice2_kem.public_key().unwrap(),
+        &meta,
+    )
+    .unwrap();
+    RegistryClient::new(fx.reg_url.clone(), true)
+        .unwrap()
+        .submit_invite(
+            &fx.group_id,
+            &dev_add_inv.invite_id,
+            &secret.submit_token(),
+            &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let prepared = prepare_approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &dev_add_inv.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let approved = commit_approve_invite_with_options(
+        &mut owner_store,
+        &owner_kc,
+        &prepared,
+        &ApproveCommitOptions::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        approved.stolen_device_warning.is_some(),
+        "device-add approve JSON outcome MUST include stolen_device_warning"
+    );
+
+    // 2. Envelope expiry cap (`expires_at_unix > now + MAX_INVITE_TTL_SECS`) rejected fail-closed!
+    let now = unix_now_secs();
+    let owner_kem = crate::ops::load_owner_kem_keypair(&owner_kc, fx.group_id).unwrap();
+    let owner_ek = owner_kem.public_key().unwrap();
+    let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_ek).unwrap();
+    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+    let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
+    let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &fx.group_id);
+    assert_eq!(alice1_sk.public_key(), alice1_pk);
+
+    let bad_secrets = hogman_dag::DeviceAddOwnerSecrets {
+        bind_key: *secret.bind_key().as_bytes(),
+        invite_meta_key: secret.meta_key(),
+    };
+    let oversized_env = hogman_dag::seal_device_add_envelope(
+        &bad_secrets,
+        &owner_ek,
+        &owner_ek_hash,
+        fx.group_id,
+        1,
+        dev_add_inv.invite_id,
+        &alice1_sk,
+        now + hogman_dag::MAX_INVITE_TTL_SECS + 3_600,
+    )
+    .unwrap();
+    let bad_item = crate::registry_client::PendingDeviceAddInviteItem {
+        invite_id: dev_add_inv.invite_id,
+        requester_device_pubkey: alice1_pk,
+        sealed_device_add_envelope_cbor: hogman_dag::CanonicalCbor::to_canonical_cbor(
+            &oversized_env,
+        )
+        .unwrap(),
+        step2_submission_cbor: Some(hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap()),
+        expires_at_unix: now + 600,
+    };
+    let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let state = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    let dir = rec.directory.as_ref().unwrap();
+    let cap_err = match crate::ops::approve::verify_device_add_item(
+        &rec, &state, dir, &owner_kem, &bad_item, now,
+    ) {
+        Ok(_) => {
+            panic!("device-add envelope exceeding MAX_INVITE_TTL_SECS must be rejected fail-closed")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        cap_err.to_string().contains("exceeds maximum TTL"),
+        "expected TTL cap error, got: {cap_err}"
+    );
+
+    fx.shutdown().await;
+}
+
+/// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
+/// BEFORE POSTing `RotateOwner`, leaves active keys untouched if POST fails, and promotes + clears
+/// pending slots only on accept!
+#[tokio::test]
+async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes_on_accept() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = unique_tmp_dir("hm-ops-recover-stage");
+    let owner_dir = root.join("owner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let phrase = rec_bundle.phrase.clone();
+    kc.store_secret(
+        &KeychainSlot::owner_key(group_id),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        owner_sk.as_bytes(),
+    )
+    .unwrap();
+    let seed = load_or_init_master_seed(&kc).unwrap();
+    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
+    let dev_pk = dev_sk.public_key();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    store_pen_gmk(&kc, group_id, &gmk).unwrap();
+    let owner_kem = HybridKemKeyPair::generate().unwrap();
+    store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
+    let orig_owner_ek_hash =
+        hogman_dag::compute_owner_ek_hash(&owner_kem.public_key().unwrap()).unwrap();
+    let mut dir = DirectorySnapshot {
+        pen_name: "Rec Pen".to_owned(),
+        pen_slug: "recpen".to_owned(),
+        owner_ek: Some(owner_kem.public_key().unwrap()),
+        ..Default::default()
+    };
+    dir.members.insert(
+        dev_pk,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "owner-box".to_owned(),
+        },
+    );
+    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: dev_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek,
+            initial_device_pop: dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: dev_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(orig_owner_ek_hash),
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    RegistryClient::new(reg_url.clone(), true)
+        .unwrap()
+        .create_pen(&owner_sk, &genesis, &[], None)
+        .await
+        .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    store
+        .upsert_pen(PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            "recpen".to_owned(),
+            "pens.example".to_owned(),
+            dev_pk,
+            owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            state.head_hash(),
+            reg_url.clone(),
+            vec![Url::parse("https://relay.example.net").unwrap()],
+            Some(dir),
+        ))
+        .unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // 1. Point registry at a 503 fault proxy -> RotateOwner POST fails, active keys MUST stay intact,
+    //    pending keys MUST be staged!
+    let upstream_addr: std::net::SocketAddr = format!(
+        "{}:{}",
+        reg_url.host_str().unwrap(),
+        reg_url.port_or_known_default().unwrap()
+    )
+    .parse()
+    .unwrap();
+    let fault_on = Arc::new(AtomicBool::new(true));
+    let (proxy_url, proxy_task) = spawn_selective_fault_proxy(
+        upstream_addr,
+        "POST /v2/pens/",
+        "HTTP/1.1 503 Service Unavailable",
+        fault_on.clone(),
+    )
+    .await;
+    store
+        .mutate_pen_atomic(&group_id, |r| {
+            r.registry_url = proxy_url;
+            Ok(())
+        })
+        .unwrap();
+
+    let fail_err = crate::ops::recover_rotate_owner(
+        &mut store,
+        &kc,
+        "recpen",
+        &phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("RotateOwner against 503 proxy must fail");
+    assert!(!fail_err.to_string().is_empty());
+
+    // Active owner_key and owner_kem_key MUST be completely untouched!
+    assert_eq!(
+        crate::ops::load_owner_secret_key(&kc, group_id)
+            .unwrap()
+            .public_key(),
+        owner_sk.public_key(),
+        "active owner_key must NOT be overwritten before RotateOwner is accepted"
+    );
+    let active_kem_after_fail = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    assert_eq!(
+        hogman_dag::compute_owner_ek_hash(&active_kem_after_fail.public_key().unwrap()).unwrap(),
+        orig_owner_ek_hash,
+        "active owner_kem_key must NOT be overwritten before RotateOwner is accepted"
+    );
+    assert!(
+        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+            .unwrap()
+            .is_some(),
+        "pending_owner_key must be staged before POST"
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_some(),
+        "pending_owner_kem_key must be staged before POST"
+    );
+
+    // 2. Heal proxy and run RotateOwner -> active keys promoted, pending slots cleaned up!
+    fault_on.store(false, Ordering::SeqCst);
+    let rec_out = crate::ops::recover_rotate_owner(
+        &mut store,
+        &kc,
+        "recpen",
+        &phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("RotateOwner must succeed once registry is reachable");
+    assert_eq!(rec_out.new_owner_epoch, 2);
+    assert_eq!(
+        crate::ops::load_owner_secret_key(&kc, group_id)
+            .unwrap()
+            .public_key(),
+        rec_out.pk_owner_new
+    );
+    let promoted_kem = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let reg_st = registry.authority_state(group_id).unwrap();
+    let promoted_hash =
+        hogman_dag::compute_owner_ek_hash(&promoted_kem.public_key().unwrap()).unwrap();
+    assert_eq!(reg_st.owner_ek_hash(), Some(&promoted_hash));
+    assert!(
+        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_none()
+    );
+
+    proxy_task.abort();
+    registry.shutdown().await;
+}
+
+/// Low: Daemon/sync Layer-0 self-revocation quarantine clears matching `default_pen` in
+/// `config.json` (while preserving `default_pen` when it points to a different pen).
+#[tokio::test]
+async fn low_daemon_revocation_clears_matching_default_pen_only() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice_dir, alice_pk, _) = fx
+        .enroll_device(
+            "alice-rev",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    // Sync alice initially.
+    {
+        let mut s = ClientStore::open(alice_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+        let _ = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+            .await
+            .unwrap();
+    }
+
+    // Set `default_pen = "myfarm"` in alice's config.json.
+    crate::config::save_config(
+        &alice_dir,
+        &crate::config::HogmanConfig {
+            default_pen: Some("myfarm".to_owned()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+
+    // Owner kicks alice.
+    {
+        let mut os = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let okc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let _ = crate::ops::kick_devices(&mut os, &okc, "myfarm", &[alice_pk], true)
+            .await
+            .unwrap();
+    }
+
+    // Feed owner-signed RevokeDevice into alice's local verified authority log, then sync (which
+    // hits 403 + Layer-0 self-revocation quarantine and clears matching `default_pen`!).
+    {
+        let mut os = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let owner_st = os.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+        let entries: Vec<_> = (1..=owner_st.head_seq())
+            .map(|seq| (owner_st.entry(seq).unwrap().clone(), None))
+            .collect();
+        let mut s = ClientStore::open(alice_dir.clone()).unwrap();
+        let verified_st = s.verify_and_sync_entries(&fx.group_id, entries).unwrap();
+        s.save_pen_authority_log(&verified_st).unwrap();
+        let kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+        let out = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+            .await
+            .unwrap();
+        assert!(out.layer0_revocation_confirmed);
+    }
+
+    let cfg_after = crate::config::load_config(&alice_dir, true).unwrap();
+    assert_eq!(
+        cfg_after.default_pen, None,
+        "quarantining default_pen must clear stale default_pen in config.json"
+    );
+
+    // Verify clear_default_pen_if_matches preserves a different default_pen.
+    crate::config::save_config(
+        &alice_dir,
+        &crate::config::HogmanConfig {
+            default_pen: Some("otherpen".to_owned()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    crate::config::clear_default_pen_if_matches(&alice_dir, "myfarm", true);
+    assert_eq!(
+        crate::config::load_config(&alice_dir, true)
+            .unwrap()
+            .default_pen
+            .as_deref(),
+        Some("otherpen")
+    );
+
     fx.shutdown().await;
 }

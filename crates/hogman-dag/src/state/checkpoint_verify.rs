@@ -346,13 +346,16 @@ pub(super) fn validate_and_hydrate_checkpoint(
         }
         g.host_pubkey.validate()?;
         g.issuer_pubkey.validate()?;
-        if !blob
-            .active_devices
-            .get(&g.host_pubkey)
-            .is_some_and(|rec| rec.is_host)
-        {
+        if let Some(rec) = blob.active_devices.get(&g.host_pubkey) {
+            if !rec.is_host {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active CertGrant references active non-host device".to_owned(),
+                ));
+            }
+        } else if !blob.revoked_pubkeys.contains(&g.host_pubkey) {
             return Err(DagError::InvalidLog(
-                "CheckpointBlob active CertGrant references non-host or inactive device".to_owned(),
+                "CheckpointBlob active CertGrant references unknown (neither active nor revoked) device"
+                    .to_owned(),
             ));
         }
         match &g.scope {

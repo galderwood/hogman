@@ -7,7 +7,7 @@ use anyhow::bail;
 
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, CertGrantScope, GrantId, IssueCertGrantOp, LogOp, MemberProfile,
-    PROTOCOL_VERSION, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, sanitize_device_name_for_render,
+    PROTOCOL_VERSION, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, format_device_name_for_render,
     sign_acme_root_grant, wrap_gmk,
 };
 
@@ -17,7 +17,7 @@ use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainSt
 use super::approve::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, ApproveCommitOptions, ApproveInviteOutcome,
     PreparedApproveInvite, member_has_device_name_collision, prepare_approve_invite,
-    resolve_owner_assigned_handle, verify_device_add_item,
+    resolve_owner_assigned_handle, validate_owner_ingested_device_name, verify_device_add_item,
 };
 use super::directory::{load_or_hydrate_directory, publish_directory_with_state};
 use super::invite::collect_active_member_handles;
@@ -48,7 +48,7 @@ pub async fn commit_approve_invite_with_options(
         bail!(
             "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
             prepared.handle,
-            sanitize_device_name_for_render(&prepared.device_name),
+            format_device_name_for_render(&prepared.device_name, &prepared.submitter_device_pubkey),
             prepared.pen_slug
         );
     }
@@ -138,7 +138,10 @@ pub async fn commit_approve_invite_with_options(
                 bail!(
                     "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
                     verified.authoritative_handle,
-                    sanitize_device_name_for_render(&verified.meta.device_name),
+                    format_device_name_for_render(
+                        &verified.meta.device_name,
+                        &verified.submission.device_pubkey
+                    ),
                     rec.pen_slug
                 );
             }
@@ -184,6 +187,7 @@ pub async fn commit_approve_invite_with_options(
             }
 
             let meta = submission.decrypt_meta(&pending.invite_meta_key)?;
+            validate_owner_ingested_device_name(&meta.device_name)?;
             if meta.handle != prepared.submitted_handle
                 || meta.device_name != prepared.device_name
                 || meta.requested_server != prepared.requested_server
@@ -236,7 +240,7 @@ pub async fn commit_approve_invite_with_options(
                 bail!(
                     "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
                     final_handle,
-                    sanitize_device_name_for_render(&meta.device_name),
+                    format_device_name_for_render(&meta.device_name, &submission.device_pubkey),
                     rec.pen_slug
                 );
             }
@@ -457,6 +461,7 @@ pub async fn commit_approve_invite_with_options(
         is_additional_device,
         is_device_add: prepared.is_device_add,
         requester_device_pubkey: requester_pk_opt,
+        stolen_device_warning: prepared.stolen_device_warning(),
         verify_code: prepared.verify_code_formatted.clone(),
         entry_seq: commit.seq,
         gmk_epoch: commit.gmk_epoch,

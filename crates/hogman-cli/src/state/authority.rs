@@ -785,7 +785,15 @@ pub fn load_authority_state_from_file_with_pin(
     }
     expected_genesis_pk_owner.validate()?;
 
-    let raw = std::fs::read_to_string(path)?;
+    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_bytes =
+        super::fs_security::read_regular_file_nofollow_bounded(path, MAX_AUTHORITY_LOG_FILE_BYTES)?;
+    let raw = String::from_utf8(raw_bytes).map_err(|err| {
+        CliError::Config(format!(
+            "invalid UTF-8 in authority log {}: {err}",
+            path.display()
+        ))
+    })?;
     let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
         CliError::Config(format!("invalid authority log {}: {err}", path.display()))
     })?;

@@ -481,6 +481,7 @@ async fn sse_watcher_rejects_registry_url_with_query_or_fragment() {
         let handle = spawn_pen_sse_watcher(PenSseWatchParams {
             group_id: hogman_dag::GroupId([7u8; 32]),
             registry_url: bad_url,
+            proxy: None,
             sk_transport: sk,
             head_seq: Arc::new(AtomicU64::new(1)),
             sync_notify: Arc::new(Notify::new()),
@@ -1175,9 +1176,11 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         bind_key: *inv3_secret.bind_key().as_bytes(),
         invite_meta_key: inv3_secret.meta_key(),
     };
+    let owner_ek_hash_for_devadd = hogman_dag::compute_owner_ek_hash(&owner_ek_for_devadd).unwrap();
     let sealed_env = hogman_dag::seal_device_add_envelope(
         &inv3_secrets,
         &owner_ek_for_devadd,
+        &owner_ek_hash_for_devadd,
         group_id,
         1,
         inv3_id,

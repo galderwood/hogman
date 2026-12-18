@@ -1,6 +1,6 @@
 use super::{
     AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier, SupersededRecord,
-    checked_next, remove_from_all_subpens, revoke_all_grants_for_device,
+    checked_next, remove_from_all_subpens,
 };
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_embedded_freshness_attestation,
@@ -194,25 +194,18 @@ impl AuthorityState {
         self.archived_at_day
             .retain(|&k, _| k <= rb_seq && !new_active_seqs.contains(&k));
 
-        // Restore roster from snapshot, atomically revoking stolen device pubkeys and their grants.
+        // Restore roster from snapshot, atomically revoking stolen device pubkeys.
         let mut restored_active = snap.active_devices;
         let mut restored_revoked = snap.revoked_pubkeys;
         let mut restored_sp_members = snap.subpen_members;
         let mut restored_sp_admins = snap.subpen_admins;
         let mut restored_sp_delegations = snap.subpen_admin_delegations;
-        let mut restored_grants = snap.grants;
-        let mut restored_revoked_grants = snap.revoked_grants;
         for rev_dev in &op.revoked_device_pubkeys {
             restored_active.remove(rev_dev);
             restored_revoked.insert(*rev_dev);
             remove_from_all_subpens(&mut restored_sp_members, rev_dev);
             remove_from_all_subpens(&mut restored_sp_admins, rev_dev);
             restored_sp_delegations.retain(|&(_, pk), _| pk != *rev_dev);
-            revoke_all_grants_for_device(
-                &mut restored_grants,
-                &mut restored_revoked_grants,
-                rev_dev,
-            );
         }
 
         // Unquarantine restored honest devices; quarantine newly revoked stolen devices.
@@ -269,8 +262,8 @@ impl AuthorityState {
         self.subpen_admins = restored_sp_admins;
         self.subpen_commits = snap.subpen_commits;
         self.subpen_admin_delegations = restored_sp_delegations;
-        self.grants = restored_grants;
-        self.revoked_grants = restored_revoked_grants;
+        self.grants = snap.grants;
+        self.revoked_grants = snap.revoked_grants;
         // Note: `self.ever_grants` is intentionally NOT rolled back so rolled-back
         // grant IDs can never be replayed.
 

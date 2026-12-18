@@ -2653,10 +2653,12 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
     let work = std::env::temp_dir().join(format!("hm-cli-l2-admission-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&work).unwrap();
 
-    // 1. Online `hogman init` against https:// without admission input MUST fail fast BEFORE network.
+    // 1. Online `hogman init` against https:// without admission input in non-interactive mode
+    //    MUST fail fast BEFORE network and lead with `--claim-code-stdin` (S10).
     let err_init = run_cli(
         Cli::try_parse_from([
             "hogman",
+            "--json",
             "--state-dir",
             work.to_str().unwrap(),
             "init",
@@ -2664,6 +2666,8 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
             "prodpen",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-dev",
             "--registry",
             "https://127.0.0.1:9",
             "--no-service",
@@ -2679,6 +2683,12 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
             && init_msg.contains("--admission-voucher-file")
             && init_msg.contains("--offline"),
         "expected actionable admission flags in error, got: {init_msg}"
+    );
+    let stdin_pos = init_msg.find("--claim-code-stdin").unwrap();
+    let voucher_pos = init_msg.find("--admission-voucher-file").unwrap();
+    assert!(
+        stdin_pos < voucher_pos,
+        "S10: non-TTY online init error must lead with --claim-code-stdin, got: {init_msg}"
     );
     assert!(
         ClientStore::open(work.clone())
@@ -3295,17 +3305,13 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
     let work = std::env::temp_dir().join(format!("hm-cli-2b-penuse-{}", hex::encode(rnd)));
     let state_dir = work.join("state");
 
-    // Pre-configure local config.json with custom relays and ACME overrides (`#4651` #9):
-    // - `config.relays` MUST stay strictly local preference (NEVER signed into DirectorySnapshot!).
-    // - `config.acme_*` MUST NEVER leak into `hostd init-config`!
+    // Pre-configure local config.json with custom relays (`#4651` #9):
+    // - `config.relays` MUST stay strictly local preference (NEVER signed into DirectorySnapshot
+    //   and NEVER leaked into `hostd init-config`!).
     save_config(
         &state_dir,
         &HogmanConfig {
             device_name: Some("cfg-box".to_owned()),
-            acme_ns1: Some("https://rogue-acme.hogman.example".to_owned()),
-            acme_dir: Some("https://rogue-ca.hogman.example/dir".to_owned()),
-            acme_storage_dir: Some("/var/tmp/rogue-acme".to_owned()),
-            acme_contact: Some("mailto:rogue@hogman.example".to_owned()),
             relays: Some(vec!["https://local-pref-relay.hogman.example".to_owned()]),
             ..Default::default()
         },
@@ -4402,5 +4408,675 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     );
 
     server_task.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn s5_s6_forbidden_display_chars_and_zero_truncation_hostname_proposals() {
+    use hogman_dag::DefaultDeviceNameProposal;
+
+    // 1. S5: `sanitize_cli_display` uses shared `hogman_dag::is_forbidden_display_char`,
+    //    escaping zero-width chars, BOM, soft hyphen, variation selectors, and Unicode tag chars!
+    let sneaky = format!(
+        "my{}dev{}name{}x{}y{}z{}v{}t{}",
+        '\u{200B}',  // ZWSP
+        '\u{200C}',  // ZWNJ
+        '\u{200D}',  // ZWJ
+        '\u{2060}',  // Word Joiner
+        '\u{FEFF}',  // BOM / ZWNBSP
+        '\u{00AD}',  // Soft Hyphen
+        '\u{FE0F}',  // Variation Selector-16
+        '\u{E0001}', // Tag Language
+    );
+    let sanitized = sanitize_cli_display(&sneaky);
+    assert!(
+        !sanitized.chars().any(hogman_dag::is_forbidden_display_char),
+        "sanitized display string must contain zero forbidden chars, got: {sanitized:?}"
+    );
+    assert!(sanitized.contains("\\u{200b}"));
+    assert!(sanitized.contains("\\u{2060}"));
+    assert!(sanitized.contains("\\u{feff}"));
+    assert!(sanitized.contains("\\u{ad}"));
+    assert!(sanitized.contains("\\u{fe0f}"));
+    assert!(sanitized.contains("\\u{e0001}"));
+
+    // 2. S6 (D-56): Hostname > 32 chars yields `TooLong(full_proposal)` with ZERO truncation!
+    let long_hostname = "very-long-workstation-hostname-exceeding-limit.local";
+    let proposal = hogman_dag::propose_default_device_name_from_hostname(long_hostname);
+    let DefaultDeviceNameProposal::TooLong(ref full_slug) = proposal else {
+        panic!("expected TooLong proposal, got: {proposal:?}");
+    };
+    assert_eq!(full_slug, "very-long-workstation-hostname-exceeding-limit");
+    assert!(full_slug.len() > 32);
+
+    struct ProposalScriptedIo {
+        answers: std::collections::VecDeque<String>,
+        prompts: String,
+    }
+    impl ProposalScriptedIo {
+        fn new<I: IntoIterator<Item = &'static str>>(answers: I) -> Self {
+            Self {
+                answers: answers.into_iter().map(str::to_owned).collect(),
+                prompts: String::new(),
+            }
+        }
+    }
+    impl ApprovePromptIo for ProposalScriptedIo {
+        fn write_prompt(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+        fn read_line(&mut self) -> std::io::Result<Option<String>> {
+            Ok(self.answers.pop_front())
+        }
+        fn write_output(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+    }
+
+    // 2a. Non-TTY `init` fails closed with FULL untruncated proposal and `--device-name` guidance!
+    let mut non_tty_io = ProposalScriptedIo::new([]);
+    let init_err = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        false,
+        &mut non_tty_io,
+    )
+    .expect_err("non-TTY init must fail closed on >32-char hostname without truncation");
+    let init_err_str = init_err.to_string();
+    assert!(
+        init_err_str.contains(full_slug) && init_err_str.contains("--device-name"),
+        "non-TTY init error must show full proposal and --device-name, got: {init_err_str}"
+    );
+
+    // 2b. TTY `init` shows FULL untruncated proposal, refuses empty Enter (does NOT accept overlong default),
+    //     and accepts a valid <= 32-char name!
+    let mut tty_empty_io = ProposalScriptedIo::new([""]);
+    let tty_empty_err = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        true,
+        &mut tty_empty_io,
+    )
+    .expect_err("TTY init must refuse empty Enter when hostname exceeds 32 chars");
+    assert!(
+        tty_empty_err.to_string().contains(full_slug),
+        "TTY empty-Enter error must display full proposal, got: {tty_empty_err}"
+    );
+    assert!(
+        tty_empty_io.prompts.contains(full_slug),
+        "TTY init prompt must display full untruncated hostname proposal, got:\n{}",
+        tty_empty_io.prompts
+    );
+
+    let mut tty_init_io = ProposalScriptedIo::new(["alice-mac"]);
+    let (pen, handle, dev_name) = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        true,
+        &mut tty_init_io,
+    )
+    .expect("TTY init must accept valid <=32-char override");
+    assert_eq!(pen, "myfarm");
+    assert_eq!(handle, "alice");
+    assert_eq!(dev_name, "alice-mac");
+    assert!(
+        tty_init_io.prompts.contains(full_slug),
+        "TTY init prompt must display full untruncated hostname proposal, got:\n{}",
+        tty_init_io.prompts
+    );
+
+    // 2c. Non-TTY `join` fails closed on `TooLong` and `Empty`!
+    let mut non_tty_join_io = ProposalScriptedIo::new([]);
+    let join_long_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        false,
+        &mut non_tty_join_io,
+    )
+    .expect_err("non-TTY join must fail closed on >32-char hostname");
+    assert!(
+        join_long_err.to_string().contains(full_slug)
+            && join_long_err.to_string().contains("--device-name"),
+        "non-TTY join error must show full proposal and --device-name, got: {join_long_err}"
+    );
+    let join_empty_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &DefaultDeviceNameProposal::Empty,
+        false,
+        &mut non_tty_join_io,
+    )
+    .expect_err("non-TTY join must fail closed on Empty hostname proposal");
+    assert!(join_empty_err.to_string().contains("--device-name"));
+
+    // 2d. TTY `join` refuses empty Enter on `TooLong` & `Empty` and accepts valid name!
+    let mut tty_join_empty_io = ProposalScriptedIo::new([""]);
+    let tty_join_empty_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        true,
+        &mut tty_join_empty_io,
+    )
+    .expect_err("TTY join must refuse empty Enter when hostname exceeds 32 chars");
+    assert!(tty_join_empty_err.to_string().contains(full_slug));
+
+    let mut tty_join_io = ProposalScriptedIo::new(["bob-work"]);
+    let (j_handle, j_dev) = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        true,
+        &mut tty_join_io,
+    )
+    .expect("TTY join must succeed once valid <=32-char device name is entered");
+    assert_eq!(j_handle, "bob");
+    assert_eq!(j_dev, "bob-work");
+    assert!(tty_join_io.prompts.contains(full_slug));
+}
+
+#[tokio::test]
+async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_log() {
+    use crate::state::KeychainStore;
+    use url::Url;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-s12-neg-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let joiner_dir = work.join("joiner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::create_dir_all(&joiner_dir).unwrap();
+
+    // 1. Offline `join`: invalid `--group-id`, invalid/all-zero `--genesis-hash`, invalid `--pk-owner`.
+    let valid_gid = "11".repeat(16);
+    let valid_hash = "22".repeat(32);
+    let valid_pk = hogman_dag::Ed25519SecretKey::generate()
+        .unwrap()
+        .public_key()
+        .to_hex();
+    let zero_hash = "00".repeat(32);
+
+    let bad_join_cases: &[(&str, &str, &str, &str)] = &[
+        ("not-hex-gid", &valid_hash, &valid_pk, "invalid --group-id"),
+        (
+            &valid_gid,
+            "zz-bad-hash",
+            &valid_pk,
+            "invalid --genesis-hash",
+        ),
+        (&valid_gid, &zero_hash, &valid_pk, "all-zero --genesis-hash"),
+        (&valid_gid, &valid_hash, "short-pk", "invalid --pk-owner"),
+    ];
+    for (gid, gh, pk, label) in bad_join_cases {
+        let res = run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--json",
+                "--state-dir",
+                joiner_dir.to_str().unwrap(),
+                "join",
+                "--offline",
+                "--group-id",
+                gid,
+                "--genesis-hash",
+                gh,
+                "--pk-owner",
+                pk,
+                "--handle",
+                "bob",
+                "--device-name",
+                "bob-laptop",
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "S12: offline join with {label} must fail closed"
+        );
+    }
+
+    // 2. Hidden `--scope-salt` negative tests:
+    // 2a. `subpen` must NOT accept `--scope-salt` at all.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "subpen",
+            "add",
+            "myfarm/dev",
+            "alice",
+            "--scope-salt",
+            &"aa".repeat(32),
+        ])
+        .is_err(),
+        "S12: subpen must reject misplaced --scope-salt"
+    );
+
+    // Initialize an offline pen + offline subpen to test `issue-grant --scope-salt` fail-closed.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--json",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "s12pen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-dev",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("s12pen").unwrap().clone();
+    // Enable owner device as host offline in Layer-0 so resolve_single_device(require_host=true) succeeds.
+    {
+        let sk_owner = crate::ops::load_owner_secret_key(&kc, rec.group_id).unwrap();
+        let mut st = store
+            .load_pen_authority_log(&rec.group_id)
+            .unwrap()
+            .unwrap();
+        let entry = hogman_dag::UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: hogman_dag::SigAlg::Ed25519,
+            wrap_alg: None,
+            op: hogman_dag::LogOp::SetDeviceHost(hogman_dag::SetDeviceHostOp {
+                device_pubkey: rec.device_pubkey,
+                is_host: true,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        st.apply_entry(entry, None).unwrap();
+        store.save_pen_authority_log(&st).unwrap();
+        store
+            .mutate_pen_atomic(&rec.group_id, |r| {
+                r.record_verified_authority_head(&st);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let _sp = crate::ops::create_subpen(&mut store, &kc, "s12pen", "dev", None, true, false)
+        .await
+        .unwrap();
+
+    // 2b. Misplaced `--scope-salt` on Root-Pen `issue-grant` must fail closed.
+    let misplaced_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: None,
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("aa".repeat(32)),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: misplaced --scope-salt on Root-Pen issue-grant must fail closed");
+    assert!(
+        misplaced_salt_err.to_string().contains("--scope-salt"),
+        "expected --scope-salt error, got: {misplaced_salt_err}"
+    );
+
+    // 2c. Invalid hex `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
+    let invalid_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: Some("dev".to_owned()),
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("not-valid-64-hex".to_owned()),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: invalid --scope-salt hex on Sub-Pen issue-grant must fail closed");
+    assert!(!invalid_salt_err.to_string().is_empty());
+
+    // 2d. Mismatched (wrong) `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
+    let wrong_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: Some("dev".to_owned()),
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("ff".repeat(32)),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: wrong --scope-salt on Sub-Pen issue-grant must fail closed");
+    assert!(
+        wrong_salt_err.to_string().contains("no active Sub-Pen"),
+        "expected unmatched scope_salt error, got: {wrong_salt_err}"
+    );
+
+    // 3. Hidden `--authority-log` on `recover`: missing, malformed JSON, and symlinked file MUST fail closed!
+    // Create a local pen with a known RecoveryPhrase so `recover_rotate_owner` passes recovery-key
+    // verification and reaches `load_authority_state_from_file_with_pin`!
+    let rec_dir = work.join("recover-owner");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    let mut rec_store = ClientStore::open(rec_dir.clone()).unwrap();
+    let rec_kc = crate::state::LocalFileKeychain::open(rec_dir.join("keys")).unwrap();
+    let rec_owner_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+    let (rec_gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
+        &rec_owner_sk.public_key(),
+        hogman_dag::WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let known_phrase = rec_bundle.phrase.clone();
+    rec_kc
+        .store_secret(
+            &crate::state::KeychainSlot::owner_key(rec_gid),
+            crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            rec_owner_sk.as_bytes(),
+        )
+        .unwrap();
+    let rec_seed = crate::ops::load_or_init_master_seed(&rec_kc).unwrap();
+    let rec_dev_sk = hogman_dag::derive_pen_transport_key(&rec_seed, &rec_gid);
+    let rec_dev_pk = rec_dev_sk.public_key();
+    let rec_dev_kem = hogman_dag::HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_device_hybrid_kem(&rec_kc, rec_gid, &rec_dev_kem).unwrap();
+    let rec_dev_ek = rec_dev_kem.public_key().unwrap();
+    let rec_dev_pop = hogman_dag::sign_device_pop(&rec_dev_sk, &rec_gid, &rec_dev_ek).unwrap();
+    let rec_gmk = hogman_dag::Gmk::generate().unwrap();
+    crate::ops::store_pen_gmk(&rec_kc, rec_gid, &rec_gmk).unwrap();
+    let rec_dev_wrap =
+        hogman_dag::wrap_gmk(&rec_gmk, &rec_dev_ek, &rec_gid, 1, 1, &rec_dev_pk).unwrap();
+    let rec_rec_wrap = hogman_dag::wrap_gmk(
+        &rec_gmk,
+        &rec_bundle.ek_recovery,
+        &rec_gid,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let rec_dir_snap = hogman_dag::DirectorySnapshot {
+        pen_name: "Rec Test".to_owned(),
+        pen_slug: "s12rec".to_owned(),
+        ..Default::default()
+    };
+    let rec_enc_dir = hogman_dag::encrypt_directory(
+        &rec_gmk,
+        &rec_gid,
+        1,
+        1,
+        1,
+        &rec_owner_sk.public_key(),
+        &rec_dir_snap,
+    )
+    .unwrap();
+    let rec_genesis = hogman_dag::UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: rec_gid,
+        seq: 1,
+        prev_hash: hogman_dag::EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: rec_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: hogman_dag::SigAlg::Ed25519,
+        wrap_alg: Some(hogman_dag::WrapAlg::X25519MlKem768),
+        op: hogman_dag::LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
+            pk_owner: rec_owner_sk.public_key(),
+            owner_key_alg: hogman_dag::SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: hogman_dag::SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: rec_dev_pk,
+            initial_device_key_alg: hogman_dag::SigAlg::Ed25519,
+            initial_device_ek: rec_dev_ek,
+            initial_device_pop: rec_dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: rec_dev_wrap,
+            recovery_wrap: rec_rec_wrap,
+            key_commit: hogman_dag::compute_key_commit(&rec_gid, 1, 1, &rec_gmk),
+            directory: rec_enc_dir,
+            min_sig_alg: hogman_dag::SigAlg::Ed25519,
+            min_wrap_alg: hogman_dag::WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                rec_gid,
+                crate::ops::unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&rec_owner_sk)
+    .unwrap();
+    let rec_st = hogman_dag::AuthorityState::from_genesis(rec_genesis).unwrap();
+    rec_store
+        .upsert_pen(crate::state::PenClientRecord::new_active(
+            rec_gid,
+            rec_st.genesis_hash(),
+            "s12rec".to_owned(),
+            "pens.example".to_owned(),
+            rec_dev_pk,
+            rec_owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            rec_st.head_hash(),
+            Url::parse("https://registry.hogman.network/").unwrap(),
+            vec![Url::parse("https://relay.example.net").unwrap()],
+            Some(rec_dir_snap),
+        ))
+        .unwrap();
+    rec_store.save_pen_authority_log(&rec_st).unwrap();
+
+    let missing_log = work.join("does-not-exist-authority.json");
+    let missing_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&missing_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: missing --authority-log on recover must fail closed");
+    assert!(
+        missing_err.to_string().contains("refusing file")
+            || missing_err.to_string().contains("No such file"),
+        "expected file-open failure for missing --authority-log, got: {missing_err}"
+    );
+
+    let bad_json_log = work.join("corrupt-authority.json");
+    std::fs::write(&bad_json_log, b"{not valid json").unwrap();
+    let corrupt_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&bad_json_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: malformed JSON --authority-log on recover must fail closed");
+    assert!(
+        corrupt_err.to_string().contains("invalid authority log"),
+        "expected invalid authority log error, got: {corrupt_err}"
+    );
+
+    #[cfg(unix)]
+    {
+        let real_log = rec_dir
+            .join("authority-logs")
+            .join(format!("{}.json", rec_gid.to_hex()));
+        let symlink_log = work.join("symlink-authority.json");
+        std::os::unix::fs::symlink(&real_log, &symlink_log).unwrap();
+        let sym_err = crate::ops::recover_rotate_owner(
+            &mut rec_store,
+            &rec_kc,
+            "s12rec",
+            &known_phrase,
+            1,
+            std::collections::BTreeSet::new(),
+            Some(&symlink_log),
+            true,
+            false,
+        )
+        .await
+        .expect_err("S12: symlinked --authority-log on recover must fail closed via O_NOFOLLOW");
+        assert!(
+            sym_err.to_string().contains("O_NOFOLLOW") || sym_err.to_string().contains("refusing"),
+            "expected O_NOFOLLOW symlink rejection, got: {sym_err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-status-key-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work).unwrap();
+
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--json",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "keypen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-mac",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let sock_path = work.join("daemon.sock");
+    let store = ClientStore::open_readonly(work.clone()).unwrap();
+    let gid = store.find_by_slug("keypen").unwrap().group_id;
+    let rep_ok = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        rep_ok.pens[0].is_owner,
+        "valid 0600 owner-sk must report is_owner=true"
+    );
+
+    let key_path = work.join("keys").join(format!(
+        "{}.key",
+        crate::state::KeychainSlot::owner_key(gid).slot_id()
+    ));
+    assert!(
+        key_path.exists(),
+        "owner_key file must exist at {}",
+        key_path.display()
+    );
+
+    // 1. World-readable 0644 owner key file -> fail closed (`is_owner == false`).
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let rep_perm = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        !rep_perm.pens[0].is_owner,
+        "0644 owner key file must be refused by hardened status reader"
+    );
+
+    // 2. Symlink pointing to a valid 0600 key file -> fail closed (`is_owner == false`).
+    let real_copy = work.join("real-owner.key");
+    std::fs::copy(&key_path, &real_copy).unwrap();
+    std::fs::set_permissions(&real_copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    std::os::unix::fs::symlink(&real_copy, &key_path).unwrap();
+    let rep_sym = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        !rep_sym.pens[0].is_owner,
+        "symlinked owner key file must be refused by O_NOFOLLOW status reader"
+    );
+
     let _ = std::fs::remove_dir_all(&work);
 }

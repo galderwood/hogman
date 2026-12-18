@@ -81,6 +81,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         pinned_share_hosts: std::collections::BTreeMap::new(),
         auto_renew_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
+        pending_notices: Vec::new(),
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");

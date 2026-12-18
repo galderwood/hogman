@@ -410,7 +410,7 @@ impl AclController {
         self.state_rev_tx.subscribe()
     }
 
-    /// Returns the `hogman-registry` watch freshness tracker (`#4680` §3).
+    /// Returns the `hogman-registry` watch liveness tracker (`#4680` §3).
     pub fn registry_watch_freshness(&self) -> &Arc<RegistryWatchFreshness> {
         &self.registry_watch_freshness
     }
@@ -418,10 +418,11 @@ impl AclController {
     /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
     /// authorizing this host (`self.host_pubkey`) for `scope` at `now_unix`.
     ///
-    /// Performs a zero-network preflight against `AuthorityState` (requiring `scope_salt`
-    /// and failing closed on missing/mismatched Sub-Pen `dns_scope_commit` as well as
-    /// verifying `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the
-    /// valid grant with the largest `expires_at_unix`.
+    /// Performs a zero-network preflight against `AuthorityState` (requiring `scope_salt`,
+    /// current Sub-Pen membership in `state.subpen_members()`, and failing closed on
+    /// missing/mismatched Sub-Pen `dns_scope_commit` as well as verifying
+    /// `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the valid grant
+    /// with the largest `expires_at_unix`.
     pub async fn find_active_cert_grant_for_scope(
         &self,
         scope: &ShareScope,
@@ -627,7 +628,8 @@ impl AclController {
 
 /// Pure Layer-0 preflight helper returning the active, non-expired, proof-verified
 /// [`CertGrant`] authorizing `host_pubkey` for `scope` at `now_unix` (with the largest
-/// `expires_at_unix`).
+/// `expires_at_unix`). Sub-Pen grants additionally require `host_pubkey` to be a current
+/// member of `subpen_id` in `state.subpen_members()`.
 pub fn find_active_cert_grant_in_state(
     state: &AuthorityState,
     host_pubkey: &Ed25519PublicKey,
@@ -650,10 +652,19 @@ pub fn find_active_cert_grant_in_state(
     let expected_subpen_commit = match scope {
         ShareScope::RootPen => None,
         ShareScope::SubPen {
+            subpen_id,
             subpen_slug,
             scope_salt: Some(salt),
-            ..
-        } => Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?),
+        } => {
+            if !state
+                .subpen_members()
+                .get(subpen_id)
+                .is_some_and(|m| m.contains(host_pubkey))
+            {
+                return None;
+            }
+            Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?)
+        }
         ShareScope::SubPen {
             scope_salt: None, ..
         } => return None,

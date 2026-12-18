@@ -758,6 +758,40 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         ],
     )
     .await;
+    // R2-A: Layer-0 requires srv2 to be a member of renewpen/ops before Sub-Pen IssueCertGrant;
+    // add srv2 with --no-auto-renew and revoke its auto-issued 90d grant so only the explicit 7d
+    // grant below exists (triggering doctor's <= 14d warning cleanly).
+    let add_srv2_sp = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "subpen",
+            "add",
+            "renewpen/ops",
+            "--server",
+            "srv2-box",
+            "--no-auto-renew",
+            "--yes",
+        ],
+    )
+    .await;
+    {
+        let mut s = ClientStore::open(owner_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+        for gid_val in add_srv2_sp["issued_grants"].as_array().unwrap() {
+            let _ = hogman_cli::ops::revoke_cert_grant(
+                &mut s,
+                &kc,
+                "renewpen",
+                gid_val.as_str().unwrap(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+    }
     let short_default = run_hogman_json(
         &owner_dir,
         &[
@@ -1306,7 +1340,23 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
     .await;
     assert_eq!(rem_bob["removed_devices"].as_array().unwrap().len(), 2);
 
-    // `hogman issue-grant --pen opsfarm/media --server nas` auto-loads `scope_salt` from verified directory!
+    // Re-add NAS to `opsfarm/media` (R2-A requires Sub-Pen membership before Sub-Pen IssueCertGrant),
+    // then verify `hogman issue-grant --pen opsfarm/media --server nas` auto-loads `scope_salt`!
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "subpen",
+            "add",
+            "opsfarm/media",
+            "--server",
+            "nas-1",
+            "--no-auto-renew",
+            "--yes",
+        ],
+    )
+    .await;
     let sp_grant = run_hogman_json(
         &owner_dir,
         &[

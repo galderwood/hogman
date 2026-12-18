@@ -9,9 +9,9 @@ use hogman_dag::{
     AddDeviceOp, AuthorityState, CertGrantScope, DagError, DirectorySnapshot, Ed25519SecretKey,
     EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp,
     HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg,
-    SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit,
-    encrypt_directory, sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant,
-    sign_device_pop, wrap_gmk,
+    SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit,
+    compute_key_commit, encrypt_directory, sign_acme_root_grant, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant, sign_device_pop, wrap_gmk,
 };
 
 struct SubPenScopeFixture {
@@ -325,8 +325,30 @@ fn subpen_admin_cannot_issue_root_pen_or_cross_subpen_cert_grants() {
         "rejected cross-Sub-Pen grant must not enter active_grants"
     );
 
-    // 3. Control: SubPenAdmin(A) CAN issue a Sub-Pen A grant, Owner CAN issue RootPen,
-    //    and SubPenAdmin(B) CAN issue Sub-Pen B.
+    // 3. Control: SubPenAdmin(A) adds host_pk to Sub-Pen A (S3) and CAN issue a Sub-Pen A grant,
+    //    Owner CAN issue RootPen, and SubPenAdmin(B) CAN issue Sub-Pen B.
+    let add_host_a = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: fix.state.head_seq() + 1,
+        prev_hash: fix.state.head_hash(),
+        owner_epoch: fix.state.owner_epoch(),
+        recovery_epoch: fix.state.recovery_epoch(),
+        author: fix.sk_admin_a.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: fix.subpen_a,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&fix.sk_admin_a)
+    .unwrap();
+    fix.state
+        .apply_entry(add_host_a, None)
+        .expect("SubPenAdmin(A) must be allowed to add host to Sub-Pen A");
+
     let valid_a_id = GrantId::generate().unwrap();
     let valid_a_sig = sign_acme_subpen_grant(
         &fix.sk_admin_a,

@@ -1107,9 +1107,32 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-        let _ = create_subpen(&mut store, &kc, "myfarm", "short", None, false, true)
+        let sp = create_subpen(&mut store, &kc, "myfarm", "short", None, false, true)
             .await
             .unwrap();
+        // R2-A: Layer-0 requires the server host to be a member of the Sub-Pen before issuing
+        // a Sub-Pen CertGrant; add `nas-1` to `short` and revoke the auto-issued 90d grant so
+        // we test explicit short-TTL `issue_cert_grant` in isolation.
+        let sp_target_add = PenTarget {
+            pen_slug: "myfarm".to_owned(),
+            subpen_slug: Some(sp.subpen_slug.clone()),
+        };
+        let add_srv = subpen_add_target(
+            &mut store,
+            &kc,
+            &sp_target_add,
+            SubpenTargetSelector::ServerDevice("nas-1"),
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        for gid in add_srv.issued_grants {
+            let _ = revoke_cert_grant(&mut store, &kc, "myfarm", &gid.to_hex(), false, true)
+                .await
+                .unwrap();
+        }
         let _ = revoke_cert_grant(
             &mut store,
             &kc,

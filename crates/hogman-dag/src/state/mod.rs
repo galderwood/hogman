@@ -138,6 +138,35 @@ impl AuthorityState {
             .is_some_and(|rec| rec.is_host && rec.key_alg >= self.min_sig_alg)
     }
 
+    /// Returns `true` iff `grant` is currently operationally valid:
+    /// the pen is not frozen, `grant` is present in `self.grants` and not in `self.revoked_grants`,
+    /// matches the active `owner_epoch`, its `host_pubkey` is an active compliant host, and
+    /// (for Sub-Pen grants) `host_pubkey` is currently a member of that Sub-Pen.
+    pub fn is_grant_valid(&self, grant: &CertGrant) -> bool {
+        if self.frozen
+            || self.revoked_grants.contains(&grant.grant_id)
+            || self.grants.get(&grant.grant_id) != Some(grant)
+            || grant.owner_epoch != self.owner_epoch
+            || !self.is_host_active(&grant.host_pubkey)
+        {
+            return false;
+        }
+        match &grant.scope {
+            CertGrantScope::RootPen => true,
+            CertGrantScope::SubPen { subpen_id, .. } => self
+                .subpen_members
+                .get(subpen_id)
+                .is_some_and(|members| members.contains(&grant.host_pubkey)),
+        }
+    }
+
+    /// Iterates over all operationally valid (effective) active grants, excluding any
+    /// inert legacy grants whose host was revoked/demoted or removed from the Sub-Pen,
+    /// or whose `owner_epoch` was superseded.
+    pub fn effective_active_grants(&self) -> impl Iterator<Item = (&GrantId, &CertGrant)> {
+        self.grants.iter().filter(|(_, g)| self.is_grant_valid(g))
+    }
+
     /// Constructs the canonical [`WrapBlobKey`] for `device_pubkey` at the current
     /// `(group_id, owner_epoch, gmk_epoch)`.
     pub const fn wrap_blob_key_for(&self, device_pubkey: Ed25519PublicKey) -> WrapBlobKey {
@@ -544,28 +573,6 @@ pub(super) fn revoke_all_grants_for_device(
     let to_revoke: Vec<GrantId> = grants
         .iter()
         .filter_map(|(&gid, g)| (g.host_pubkey == *device).then_some(gid))
-        .collect();
-    for gid in to_revoke {
-        grants.remove(&gid);
-        revoked_grants.insert(gid);
-    }
-}
-
-pub(super) fn revoke_subpen_grants_for_device(
-    grants: &mut BTreeMap<GrantId, CertGrant>,
-    revoked_grants: &mut BTreeSet<GrantId>,
-    device: &Ed25519PublicKey,
-    target_subpen_id: &SubPenId,
-) {
-    let to_revoke: Vec<GrantId> = grants
-        .iter()
-        .filter_map(|(&gid, g)| {
-            let matches_subpen = matches!(
-                g.scope,
-                CertGrantScope::SubPen { subpen_id, .. } if subpen_id == *target_subpen_id
-            );
-            (g.host_pubkey == *device && matches_subpen).then_some(gid)
-        })
         .collect();
     for gid in to_revoke {
         grants.remove(&gid);

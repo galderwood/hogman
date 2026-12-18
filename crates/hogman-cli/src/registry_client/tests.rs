@@ -906,3 +906,102 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
 
     registry.shutdown().await;
 }
+
+#[tokio::test]
+async fn low_list_pending_device_add_invites_skips_malformed_item_and_returns_valid() {
+    use std::net::Ipv4Addr;
+
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use hogman_dag::{
+        CanonicalCbor, DeviceAddOwnerSecrets, Ed25519SecretKey, GroupId, HybridKemKeyPair,
+        InviteSecret, compute_owner_ek_hash, seal_device_add_envelope,
+    };
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let requester_sk = Ed25519SecretKey::generate().unwrap();
+    let owner_kem = HybridKemKeyPair::generate().unwrap();
+    let owner_ek = owner_kem.public_key().unwrap();
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+    let group_id = GroupId([0x77; 32]);
+    let secret = InviteSecret::generate().unwrap();
+    let valid_invite_id = secret.invite_id();
+    let secrets = DeviceAddOwnerSecrets {
+        bind_key: *secret.bind_key().as_bytes(),
+        invite_meta_key: secret.meta_key(),
+    };
+
+    let sealed = seal_device_add_envelope(
+        &secrets,
+        &owner_ek,
+        &owner_ek_hash,
+        group_id,
+        1,
+        valid_invite_id,
+        &requester_sk,
+        1_900_000_000,
+    )
+    .unwrap();
+    let valid_env_hex = hex::encode(sealed.to_canonical_cbor().unwrap());
+    let group_id_hex = group_id.to_hex();
+    let valid_id_hex = hex::encode(valid_invite_id.0);
+    let requester_pk_hex = requester_sk.public_key().to_hex();
+
+    let payload = serde_json::json!({
+        "group_id": group_id_hex,
+        "invites": [
+            {
+                "invite_id": "deadbeef", // malformed (not 16 bytes)
+                "requester_device_pubkey": "not-valid-hex",
+                "sealed_device_add_envelope_cbor_hex": "ff",
+                "submission_cbor_hex": null,
+                "expires_at": 1_900_000_000i64
+            },
+            {
+                "invite_id": "11111111111111111111111111111111",
+                "requester_device_pubkey": requester_pk_hex,
+                "sealed_device_add_envelope_cbor_hex": "00ff", // malformed CBOR
+                "submission_cbor_hex": null,
+                "expires_at": 1_900_000_000i64
+            },
+            {
+                "invite_id": valid_id_hex,
+                "requester_device_pubkey": requester_pk_hex,
+                "sealed_device_add_envelope_cbor_hex": valid_env_hex,
+                "submission_cbor_hex": null,
+                "expires_at": 1_900_000_000i64
+            }
+        ]
+    });
+
+    let app = Router::new().route(
+        "/v2/pens/{group_id}/invites",
+        get(move || {
+            let body = payload.clone();
+            async move { Json(body) }
+        }),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_srv = cancel.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let client = RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+    let items = client
+        .list_pending_device_add_invites(&sk_owner, &group_id)
+        .await
+        .expect("single malformed item must be skipped instead of aborting list");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].invite_id, valid_invite_id);
+    assert_eq!(items[0].requester_device_pubkey, requester_sk.public_key());
+
+    cancel.cancel();
+    let _ = srv.await;
+}

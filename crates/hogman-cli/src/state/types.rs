@@ -93,9 +93,15 @@ pub enum KeyKind {
     /// Cold primary Owner Ed25519 signing key (`sk_owner`), strictly separate from
     /// per-pen HKDF transport keys.
     OwnerSigningKey,
+    /// Staged replacement Owner Ed25519 signing key persisted BEFORE posting `RotateOwner`
+    /// and promoted to `OwnerSigningKey` only after registry acceptance.
+    PendingOwnerSigningKey,
     /// Strictly owner-local hybrid `X25519 + ML-KEM-768` decapsulation keypair (`owner_dk` /
     /// `owner_ek`) used exclusively to open member-initiated `device add` envelopes.
     OwnerHybridKemKey,
+    /// Staged Owner hybrid `X25519 + ML-KEM-768` decapsulation keypair persisted BEFORE
+    /// posting `CommitOwnerEk` or `RotateOwner` and promoted only after registry acceptance.
+    PendingOwnerHybridKemKey,
     /// Hot 32-byte device master seed used to HKDF-derive per-pen `sk_transport` keys.
     DeviceTransportMasterSeed,
     /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
@@ -169,11 +175,27 @@ impl KeychainSlot {
         }
     }
 
+    /// Staged slot for a pending replacement `sk_owner` key prior to `RotateOwner` commit.
+    pub const fn pending_owner_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PendingOwnerSigningKey,
+            group_id: Some(group_id),
+        }
+    }
+
     /// Slot for a pen Owner's local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` /
     /// `owner_ek`, strictly owner-local and never synchronized off-device).
     pub const fn owner_kem_key(group_id: GroupId) -> Self {
         Self {
             kind: KeyKind::OwnerHybridKemKey,
+            group_id: Some(group_id),
+        }
+    }
+
+    /// Staged slot for a pending Owner hybrid KEM keypair prior to `CommitOwnerEk`/`RotateOwner`.
+    pub const fn pending_owner_kem_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PendingOwnerHybridKemKey,
             group_id: Some(group_id),
         }
     }
@@ -206,7 +228,9 @@ impl KeychainSlot {
     pub fn slot_id(&self) -> String {
         let prefix = match self.kind {
             KeyKind::OwnerSigningKey => "owner-sk",
+            KeyKind::PendingOwnerSigningKey => "pending-owner-sk",
             KeyKind::OwnerHybridKemKey => "owner-hybrid-kem",
+            KeyKind::PendingOwnerHybridKemKey => "pending-owner-hybrid-kem",
             KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
             KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
             KeyKind::PenGroupMetadataKey => "pen-gmk",
@@ -354,6 +378,25 @@ pub struct AutoRenewAuditEntry {
     pub expires_at_unix: i64,
 }
 
+/// Persistent local notification queued during background or foreground sync so daemon
+/// syncs never silently drop security/UX notices (`#4665` §2 `[MUST]`):
+/// - Daemon emits a loud `tracing::warn!` and leaves notices queued.
+/// - `hogman status` displays queued notices read-only without clearing them.
+/// - `hogman sync` prints all queued notices and clears them atomically ONLY after printing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingNotice {
+    /// A new active device was added under this device's own member handle (`#4665` §2).
+    NewMemberDevice {
+        handle: String,
+        device_name: String,
+        device_pubkey_hex: String,
+        fingerprint: String,
+    },
+    /// Hosting (`is_host`) transitioned `false -> true` for this device (`#4665` §3).
+    HostingEnabled,
+}
+
 /// Pending owner-authenticated invite pin recorded on `hogman join` when an
 /// `InviteBundle`'s `owner_sig` verified against `active_pk_owner` and `invite_id` (`R2-1`).
 ///
@@ -481,6 +524,9 @@ pub struct PenClientRecord {
     /// Bounded audit trail of local automatic 90-day `CertGrant` renewals (last 64 entries).
     #[serde(default)]
     pub auto_renew_audit: Vec<AutoRenewAuditEntry>,
+    /// Persistent queue of unread security/lifecycle notices recorded during sync (`#4665` §2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_notices: Vec<PendingNotice>,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -526,6 +572,7 @@ impl fmt::Debug for PenClientRecord {
             .field("directory_seq", &self.directory_seq)
             .field("local_host_shares_seq", &self.local_host_shares_seq)
             .field("auto_renew_grants_count", &self.auto_renew_grants.len())
+            .field("pending_notices_count", &self.pending_notices.len())
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -595,6 +642,7 @@ impl PenClientRecord {
             pinned_share_hosts: BTreeMap::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
+            pending_notices: Vec::new(),
             gmk: None,
         }
     }
@@ -652,6 +700,7 @@ impl PenClientRecord {
             pinned_share_hosts: BTreeMap::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
+            pending_notices: Vec::new(),
             gmk: None,
         }
     }
@@ -786,6 +835,34 @@ impl PenClientRecord {
         });
     }
 
+    /// Enqueues a [`PendingNotice`] deduplicated by identity (`device_pubkey_hex` for
+    /// `NewMemberDevice`, singleton for `HostingEnabled`). Returns `true` iff newly queued.
+    pub fn enqueue_pending_notice(&mut self, notice: PendingNotice) -> bool {
+        let already_present = match &notice {
+            PendingNotice::NewMemberDevice {
+                device_pubkey_hex, ..
+            } => self.pending_notices.iter().any(|existing| {
+                matches!(
+                    existing,
+                    PendingNotice::NewMemberDevice {
+                        device_pubkey_hex: ex_pk,
+                        ..
+                    } if ex_pk == device_pubkey_hex
+                )
+            }),
+            PendingNotice::HostingEnabled => self
+                .pending_notices
+                .iter()
+                .any(|existing| matches!(existing, PendingNotice::HostingEnabled)),
+        };
+        if already_present {
+            false
+        } else {
+            self.pending_notices.push(notice);
+            true
+        }
+    }
+
     /// Prunes local `auto_renew_grants` against a verified Layer-0 [`AuthorityState`]:
     /// clears ALL grants if the pen is frozen or `owner_epoch` rotated, and removes any grant
     /// that was revoked, whose host is no longer active, or whose Sub-Pen no longer exists.
@@ -804,8 +881,8 @@ impl PenClientRecord {
             let Some(live) = state.active_grants().get(&g.grant_id) else {
                 return false;
             };
-            if live.host_pubkey != g.host_pubkey
-                || live.owner_epoch != state.owner_epoch()
+            if !state.is_grant_valid(live)
+                || live.host_pubkey != g.host_pubkey
                 || !g.scope.matches_cert_grant_scope(&live.scope)
             {
                 return false;

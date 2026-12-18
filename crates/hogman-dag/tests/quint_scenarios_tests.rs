@@ -391,6 +391,18 @@ fn quint_01_happy_path_and_recovery_rotation() {
     );
     fx.state.apply_entry(e4, None).unwrap();
 
+    // Add h1 to sub1 before issuing a Sub-Pen CertGrant (S3: Sub-Pen membership required).
+    let e4b = fx.sign_next(
+        &d2.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: h1.pk,
+        }),
+    );
+    fx.state.apply_entry(e4b, None).unwrap();
+
     // Sub-Pen Admin d2 issues a scoped CertGrant for host h1.
     let g1 = GrantId::generate().unwrap();
     let e5 = fx.sign_next(
@@ -1297,6 +1309,18 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
         }),
     );
     assert!(fx.state.apply_entry(bad_commit, None).is_err());
+
+    // Add h1 to sub1 before issuing a Sub-Pen CertGrant (S3: Sub-Pen membership required).
+    let join_h1_sub1 = fx.sign_next(
+        &d2.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: h1.pk,
+        }),
+    );
+    fx.state.apply_entry(join_h1_sub1, None).unwrap();
 
     // Valid Sub-Pen CertGrant g1 issued by d2 for sub1 succeeds!
     let good_grant = fx.sign_next(
@@ -2526,8 +2550,8 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
     fx.state.apply_entry(issue_fresh, None).unwrap();
     let (rev_h1, _) = fx.make_revoke_device(&own2_sk, h1.pk, SigAlg::Ed25519);
     fx.state.apply_entry(rev_h1, None).unwrap();
-    assert!(!fx.state.active_grants().contains_key(&fresh_g));
-    assert!(fx.state.revoked_grants().contains(&fresh_g));
+    assert!(!fx.state.is_grant_valid(&fx.state.active_grants()[&fresh_g]));
+    assert!(fx.state.acme_grant_proof_bundle(&fresh_g).is_err());
     assert!(
         fx.state
             .verify_acme_grant_at(
@@ -2656,6 +2680,18 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     assert!(fx.state.is_host_active(&d2.pk));
     assert!(!fx.state.subpen_members()[&sub1].contains(&d2.pk));
     assert!(!fx.state.subpen_admins()[&sub1].contains(&d2.pk));
+
+    // Add d2 explicitly to sub1 before issuing a Sub-Pen grant (S3).
+    let e_add_d2_sp = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: d2.pk,
+        }),
+    );
+    fx.state.apply_entry(e_add_d2_sp, None).unwrap();
 
     // Issue RootPen + SubPen grants for d2 and verify SignedHostShares accepted.
     let g_root = GrantId::generate().unwrap();

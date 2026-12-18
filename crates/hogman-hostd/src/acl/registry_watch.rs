@@ -27,11 +27,17 @@ use crate::{HostdError, Result};
 /// Default page size requested from `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=<n>`.
 pub const DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT: usize = 200;
 
-/// Threshold in seconds after which an unsynced `hogman-registry` watch stream is
-/// considered stale and emits a rate-limited warning (`#4680` §3).
+/// Threshold in seconds after which a silent/unsynced `hogman-registry` watch stream fails
+/// watch liveness and emits a rate-limited warning (`#4680` §3).
+///
+/// Tracks **registry watch liveness** (detecting disconnects and silent stream stalls), NOT
+/// revocation latency against a withholding registry.
 pub const REGISTRY_WATCH_STALE_WARN_SECS: u64 = 30;
 
-/// Snapshot of `hogman-hostd`'s `hogman-registry` watch freshness state (`#4680` §3).
+/// Snapshot of `hogman-hostd`'s `hogman-registry` watch liveness state (`#4680` §3).
+///
+/// Reflects stream liveness only; it does not bound revocation latency if a registry
+/// withholds Layer-0 entries while continuing to send keepalives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryWatchStatus {
     /// Whether the watch loop currently considers the registry stream connected.
@@ -40,7 +46,7 @@ pub struct RegistryWatchStatus {
     pub elapsed_since_sync: Duration,
     /// `true` when disconnected or `elapsed_since_sync > stale_threshold`.
     pub is_stale: bool,
-    /// Total number of rate-limited stale/disconnected warnings emitted so far.
+    /// Total number of rate-limited watch liveness warnings emitted so far.
     pub warn_count: u64,
     /// Unix timestamp (seconds) of the last successful sync/heartbeat, if any.
     pub last_sync_unix: Option<u64>,
@@ -55,9 +61,12 @@ struct FreshnessInner {
     warn_count: u64,
 }
 
-/// Tracks `hogman-hostd`'s `hogman-registry` watch freshness (`last_registry_sync_at`) and
+/// Tracks `hogman-hostd`'s `hogman-registry` watch liveness (`last_registry_sync_at`) and
 /// emits rate-limited `tracing::warn!` alerts whenever the watch stream disconnects or goes
 /// longer than [`REGISTRY_WATCH_STALE_WARN_SECS`] without a successful sync/heartbeat (`#4680` §3).
+///
+/// Watch liveness detects disconnects and silent stream stalls; it does **not** bound
+/// revocation latency against a registry that withholds Layer-0 entries.
 #[derive(Debug)]
 pub struct RegistryWatchFreshness {
     stale_threshold: Duration,
@@ -169,7 +178,7 @@ impl RegistryWatchFreshness {
         warn!(
             elapsed_secs,
             reason,
-            "hogman-hostd registry watch stale/disconnected for {elapsed_secs}s; Sub-Pen and revocation ACLs may lag behind registry head"
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s; watch liveness does not bound revocation latency if a registry withholds entries"
         );
         inner.last_warn_at = Some(now);
         inner.warn_count = inner.warn_count.saturating_add(1);
@@ -206,14 +215,14 @@ impl RegistryWatchFreshness {
         warn!(
             elapsed_secs,
             reason,
-            "hogman-hostd registry watch stale/disconnected for {elapsed_secs}s; Sub-Pen and revocation ACLs may lag behind registry head"
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s; watch liveness does not bound revocation latency if a registry withholds entries"
         );
         inner.last_warn_at = Some(now);
         inner.warn_count = inner.warn_count.saturating_add(1);
         true
     }
 
-    /// Returns a snapshot of the current watch freshness status.
+    /// Returns a snapshot of the current watch liveness status.
     pub fn status(&self) -> RegistryWatchStatus {
         self.status_at(Instant::now())
     }
@@ -622,9 +631,11 @@ async fn trigger_catchup_resync(
 /// and sends signed [`RevocationAck`] CBOR receipts back via
 /// `PUT {registry_url}/v2/pens/{group_id_hex}/revocation-ack`.
 ///
-/// Tracks freshness on [`AclController::registry_watch_freshness`] and emits a rate-limited
-/// `tracing::warn!` whenever the watch disconnects or exceeds
+/// Tracks **registry watch liveness** on [`AclController::registry_watch_freshness`] and emits
+/// a rate-limited `tracing::warn!` whenever the watch disconnects or exceeds
 /// [`REGISTRY_WATCH_STALE_WARN_SECS`] without a successful sync/heartbeat (`#4680` §3).
+/// Watch liveness detects disconnects and silent stream stalls; it does not bound revocation
+/// latency if a registry withholds Layer-0 entries.
 /// If the registry is unreachable, retries with bounded exponential backoff while `hostd`
 /// continues serving local peers uninterrupted.
 pub fn spawn_registry_watch_loop(

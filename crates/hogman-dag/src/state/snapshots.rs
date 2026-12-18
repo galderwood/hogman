@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
     ActiveCheckpoint, AuthorityState, MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, checked_next,
-    remove_from_all_subpens, revoke_all_grants_for_device, revoke_subpen_grants_for_device,
+    remove_from_all_subpens, revoke_all_grants_for_device,
 };
 use crate::crypto::KeyCommit;
 use crate::log::{
@@ -192,11 +192,6 @@ impl AuthorityState {
                         remove_from_all_subpens(&mut snap.subpen_admins, &dev);
                         snap.subpen_admin_delegations
                             .retain(|&(_, pk), _| pk != dev);
-                        revoke_all_grants_for_device(
-                            &mut snap.grants,
-                            &mut snap.revoked_grants,
-                            &dev,
-                        );
                     }
                 }
                 LogOp::Relink(op) => {
@@ -206,11 +201,6 @@ impl AuthorityState {
                     remove_from_all_subpens(&mut snap.subpen_admins, &op.old_device_pubkey);
                     snap.subpen_admin_delegations
                         .retain(|&(_, pk), _| pk != op.old_device_pubkey);
-                    revoke_all_grants_for_device(
-                        &mut snap.grants,
-                        &mut snap.revoked_grants,
-                        &op.old_device_pubkey,
-                    );
                     snap.active_devices.insert(
                         op.new_device_pubkey,
                         DeviceRecord {
@@ -258,12 +248,6 @@ impl AuthorityState {
                     if let Some(set) = snap.subpen_members.get_mut(&op.subpen_id) {
                         set.remove(&op.device_pubkey);
                     }
-                    revoke_subpen_grants_for_device(
-                        &mut snap.grants,
-                        &mut snap.revoked_grants,
-                        &op.device_pubkey,
-                        &op.subpen_id,
-                    );
                 }
                 LogOp::IssueCertGrant(op) => {
                     snap.grants.insert(

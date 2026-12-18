@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use hogman_dag::{SubPenId, format_verify_code, parse_verify_code};
+use hogman_dag::{SubPenId, format_device_name_for_render, format_verify_code, parse_verify_code};
 
 use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
@@ -282,7 +282,10 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         }
         summary.push_str(&format!(
             "  Device name:     {}\n",
-            sanitize_cli_display(&selected.device_name)
+            sanitize_cli_display(&format_device_name_for_render(
+                &selected.device_name,
+                &selected.submitter_device_pubkey
+            ))
         ));
         summary.push_str(&format!("  Membership:      {membership_kind}\n"));
         summary.push_str(&format!("  Role:            {role_label}\n"));
@@ -342,7 +345,10 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         io.write_output(&format!(
             "Approved {role_label} '{}' ({}, {}) for pen '{}' (seq={}, gmk_epoch={}, wrap={} B, dir_seq={}).\n",
             sanitize_cli_display(&out.handle),
-            sanitize_cli_display(&out.device_name),
+            sanitize_cli_display(&format_device_name_for_render(
+                &out.device_name,
+                &out.approved_device_pubkey
+            )),
             out.approved_device_pubkey.to_hex(),
             sanitize_cli_display(&out.pen_slug),
             out.entry_seq,
@@ -518,7 +524,10 @@ fn format_pending_candidate_line(cand: &PreparedApproveInvite) -> String {
     format!(
         "  - handle={}{notes} | device={} | role={role} | invite={}\n",
         sanitize_cli_display(&cand.handle),
-        sanitize_cli_display(&cand.device_name),
+        sanitize_cli_display(&format_device_name_for_render(
+            &cand.device_name,
+            &cand.submitter_device_pubkey
+        )),
         invite_id_prefix(&cand.invite_id_hex),
     )
 }
@@ -609,7 +618,10 @@ pub(super) fn confirm_approval_interactive_io<IO: ApprovePromptIo>(
         let prompt = format!(
             "Type SERVER to approve server access for '{}' ({}) and grant certificates for *.{} for 90 days [anything else cancels]: ",
             sanitize_cli_display(&selected.handle),
-            sanitize_cli_display(&selected.device_name),
+            sanitize_cli_display(&format_device_name_for_render(
+                &selected.device_name,
+                &selected.submitter_device_pubkey
+            )),
             sanitize_cli_display(&selected.pen_apex),
         );
         io.write_prompt(&prompt)?;

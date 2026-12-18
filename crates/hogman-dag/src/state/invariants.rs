@@ -370,13 +370,16 @@ impl AuthorityState {
                     "Inv5 failed: active grant is in revoked_grants".to_owned(),
                 ));
             }
-            if !self
-                .active_devices
-                .get(&g.host_pubkey)
-                .is_some_and(|rec| rec.is_host)
-            {
+            if let Some(rec) = self.active_devices.get(&g.host_pubkey) {
+                if !rec.is_host {
+                    return Err(DagError::InvalidLog(
+                        "Inv4 failed: active non-host device holds an un-evicted CertGrant"
+                            .to_owned(),
+                    ));
+                }
+            } else if !self.revoked_pubkeys.contains(&g.host_pubkey) {
                 return Err(DagError::InvalidLog(
-                    "Inv4 failed: active CertGrant references non-host or inactive device"
+                    "Inv4 failed: CertGrant references unknown (neither active nor revoked) device"
                         .to_owned(),
                 ));
             }
@@ -388,6 +391,25 @@ impl AuthorityState {
             {
                 return Err(DagError::InvalidLog(
                     "Inv5 failed: active Sub-Pen grant commit mismatch".to_owned(),
+                ));
+            }
+        }
+        for (_, g) in self.effective_active_grants() {
+            if !self.is_host_active(&g.host_pubkey) {
+                return Err(DagError::InvalidLog(
+                    "Inv4 failed: effective active CertGrant references non-host or inactive device"
+                        .to_owned(),
+                ));
+            }
+            if let CertGrantScope::SubPen { subpen_id, .. } = &g.scope
+                && !self
+                    .subpen_members
+                    .get(subpen_id)
+                    .is_some_and(|members| members.contains(&g.host_pubkey))
+            {
+                return Err(DagError::InvalidLog(
+                    "Inv5 failed: effective active Sub-Pen CertGrant host is not a Sub-Pen member"
+                        .to_owned(),
                 ));
             }
         }

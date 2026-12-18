@@ -117,7 +117,13 @@ impl DaemonRuntime {
                 .list_pens()
                 .into_iter()
                 .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                .map(|p| (p.group_id, p.head_seq == 0, p.pending_invite_expires_at_unix))
+                .map(|p| {
+                    (
+                        p.group_id,
+                        p.head_seq == 0,
+                        p.pending_invite_expires_at_unix,
+                    )
+                })
                 .collect()
         };
         let now_unix = ops::unix_now_secs();
@@ -279,7 +285,13 @@ impl DaemonRuntime {
                 .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
             let state = store.verify_and_sync_entries(group_id, entries)?;
             store.save_pen_authority_log(&state)?;
-            evaluate_local_state_transition(&mut store, &keychain, &rec, &state)?
+            evaluate_local_state_transition(
+                &mut store,
+                &keychain,
+                &rec,
+                &state,
+                self.inner.config.allow_insecure_http,
+            )?
         };
 
         if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {

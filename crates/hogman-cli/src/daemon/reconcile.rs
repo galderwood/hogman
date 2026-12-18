@@ -255,9 +255,20 @@ impl DaemonInner {
         let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
         let sync_notify = Arc::new(Notify::new());
 
+        let sse_proxy = match crate::config::load_configured_proxy(
+            &self.config.state_dir,
+            self.config.allow_insecure_http,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(%err, "failed loading configured proxy for daemon SSE watch; refusing ambient proxy env");
+                None
+            }
+        };
         let sse_task = spawn_pen_sse_watcher(PenSseWatchParams {
             group_id: rec.group_id,
             registry_url: rec.registry_url.clone(),
+            proxy: sse_proxy,
             sk_transport,
             head_seq: Arc::clone(&head_seq),
             sync_notify: Arc::clone(&sync_notify),
@@ -407,6 +418,7 @@ impl DaemonInner {
                 false,
                 treat_pending_403_as_pending,
             )?;
+            ops::log_sync_pending_notices_warn(&outcome);
 
             let verified_revoked_or_frozen = (outcome.revoked || outcome.frozen)
                 && outcome.layer0_revocation_confirmed

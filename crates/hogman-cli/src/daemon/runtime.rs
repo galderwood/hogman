@@ -37,7 +37,7 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) cancel: CancellationToken,
-    pub(super) sse_task: JoinHandle<()>,
+    pub(super) sse_task: Option<JoinHandle<()>>,
     pub(super) sync_task: JoinHandle<()>,
 }
 
@@ -117,7 +117,13 @@ impl DaemonRuntime {
                 .list_pens()
                 .into_iter()
                 .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                .map(|p| (p.group_id, p.head_seq == 0, p.pending_invite_expires_at_unix))
+                .map(|p| {
+                    (
+                        p.group_id,
+                        p.head_seq == 0,
+                        p.pending_invite_expires_at_unix,
+                    )
+                })
                 .collect()
         };
         let now_unix = ops::unix_now_secs();
@@ -279,7 +285,13 @@ impl DaemonRuntime {
                 .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
             let state = store.verify_and_sync_entries(group_id, entries)?;
             store.save_pen_authority_log(&state)?;
-            evaluate_local_state_transition(&mut store, &keychain, &rec, &state)?
+            evaluate_local_state_transition(
+                &mut store,
+                &keychain,
+                &rec,
+                &state,
+                self.inner.config.allow_insecure_http,
+            )?
         };
 
         if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {
@@ -399,7 +411,9 @@ impl DaemonInner {
                 .write()
                 .expect("route table lock poisoned")
                 .clear();
-            running.sse_task.abort();
+            if let Some(sse_task) = running.sse_task {
+                sse_task.abort();
+            }
             running.sync_task.abort();
             running.proxy.shutdown().await;
         }

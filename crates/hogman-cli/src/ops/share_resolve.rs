@@ -87,12 +87,8 @@ pub fn active_cert_grant_expiry_for_scope(
         return None;
     }
     let mut best_expiry: Option<i64> = None;
-    for grant in state.active_grants().values() {
-        if grant.host_pubkey != *host_pk
-            || grant.owner_epoch != state.owner_epoch()
-            || grant.expires_at_unix <= now_unix
-            || state.revoked_grants().contains(&grant.grant_id)
-        {
+    for (_, grant) in state.effective_active_grants() {
+        if grant.host_pubkey != *host_pk || grant.expires_at_unix <= now_unix {
             continue;
         }
         let scope_ok = match (subpen_id, &grant.scope) {

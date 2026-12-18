@@ -146,6 +146,7 @@ fn build_active_host_pen_fixture(
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -990,6 +991,8 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
         "myfarm",
         "--handle",
         "alice",
+        "--device-name",
+        "alice-srv",
         "--relay",
         "https://relay-owner.hogman.example",
         "--server",
@@ -1135,6 +1138,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner1)
@@ -1195,6 +1199,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rb.sk_recovery)
@@ -1328,6 +1333,8 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "cleanfarm",
         "--handle",
         "alice",
+        "--device-name",
+        "alice-srv",
         "--registry",
         reg_url.as_str(),
         "--server",
@@ -1391,7 +1398,7 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
     );
 
     // Also verify `create_invite` with empty `owner_signed_relay_urls` does NOT leak unsigned registry relays!
-    let inv_unsigned = create_invite(&mut store, &keychain, "cleanfarm", None, 3600, false, true)
+    let inv_unsigned = create_invite(&mut store, &keychain, "cleanfarm", 3600, false, true)
         .await
         .expect("create_invite succeeds");
     let inv_secret = hogman_dag::parse_invite_token(&inv_unsigned.invite_token_oob).unwrap();
@@ -1633,6 +1640,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
                 now - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner1)
@@ -1735,6 +1743,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
                 now - 30,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rb.sk_recovery)
@@ -1932,6 +1941,8 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
             "autohost",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-dev",
             "--registry",
             reg_url.as_str(),
             "--no-service",
@@ -1946,17 +1957,9 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
 
     // 2. Invite & enroll a SERVER (`--server`) and a PERSONAL client device.
-    let srv_inv = create_invite(
-        &mut owner_store,
-        &owner_kc,
-        "autohost",
-        None,
-        3600,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
+    let srv_inv = create_invite(&mut owner_store, &owner_kc, "autohost", 3600, false, true)
+        .await
+        .unwrap();
     run_cli(
         Cli::try_parse_from([
             "hogman",
@@ -1967,6 +1970,8 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
             &*srv_inv.invite_token_oob,
             "--handle",
             "nas",
+            "--device-name",
+            "nas-srv",
             "--server",
             "--registry",
             reg_url.as_str(),
@@ -1989,17 +1994,9 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     .await
     .expect("owner approves server");
 
-    let cli_inv = create_invite(
-        &mut owner_store,
-        &owner_kc,
-        "autohost",
-        None,
-        3600,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
+    let cli_inv = create_invite(&mut owner_store, &owner_kc, "autohost", 3600, false, true)
+        .await
+        .unwrap();
     run_cli(
         Cli::try_parse_from([
             "hogman",
@@ -2010,6 +2007,8 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
             &*cli_inv.invite_token_oob,
             "--handle",
             "bob",
+            "--device-name",
+            "bob-dev",
             "--registry",
             reg_url.as_str(),
             "--no-service",

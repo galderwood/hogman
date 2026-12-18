@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { computeEffectiveRoutes, maybeAutoEnableSolePen, sanitizeNativeSnapshot } from "../src/shared/pac.js";
 import { createPopupController } from "../src/shared/popup.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 class FakeElement {
   constructor(tag, id = "") {
@@ -114,10 +120,19 @@ function makeFakePopupDOM() {
 test("toggling a valid pen keeps squatted pen checkboxes disabled after re-render", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const storage = { [STORAGE_KEYS.enabledZones]: {} };
+  const sentMessages = [];
+  const popupStorageWrites = [];
 
   const api = {
     runtime: {
-      async sendMessage() {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const next = { ...(storage[STORAGE_KEYS.enabledZones] || {}) };
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
         const enabled = storage[STORAGE_KEYS.enabledZones] || {};
         return {
           state: {
@@ -159,6 +174,7 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
           return out;
         },
         async set(obj) {
+          popupStorageWrites.push(obj);
           Object.assign(storage, obj);
         },
       },
@@ -173,12 +189,22 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
   assert.equal(boxes[0].disabled, false);
   assert.equal(boxes[1].disabled, true);
 
-  // Enable the valid pen: triggers storageSet + load() -> render() inside try,
-  // followed by setControlsDisabled(false) in finally.
+  // Enable the valid pen: routes through background setZoneEnabled message instead of
+  // writing storage.local directly from the popup.
   boxes[0].checked = true;
   await boxes[0].onchange();
 
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "good.p.hogpen.network",
+    enabled: true,
+  });
+  assert.equal(
+    popupStorageWrites.length,
+    0,
+    "popup checkbox toggle must serialize via background message rather than direct storage.local.set",
+  );
   assert.equal(storage[STORAGE_KEYS.enabledZones]["good.p.hogpen.network"], true);
   assert.equal(boxes[0].checked, true);
   assert.equal(boxes[0].disabled, false);
@@ -959,4 +985,103 @@ test("popup displays explicit non-clickable notice when shares are omitted or ex
   for (const n of notices) {
     assert.equal(collectMatching(n, (e) => e.tag === "a").length, 0, "omitted notice must be non-clickable");
   }
+});
+
+test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enable it, and popup.html copy matches v0.2.2", async () => {
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../src/shared/popup.html"), "utf8");
+  assert.match(
+    popupHtml,
+    /Your first pen is enabled automatically in a new profile\. Additional pens start blocked until you enable them\./,
+  );
+  assert.equal(popupHtml.includes("Blocked by default in each browser profile."), false);
+
+  const { doc, byId } = makeFakePopupDOM();
+  const storage = {}; // fresh profile: STORAGE_KEYS.enabledZones is undefined
+  const rawSnapshot = {
+    ok: true,
+    version: "2",
+    pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54321, up: true }],
+  };
+
+  function computeBackgroundState() {
+    const snap = sanitizeNativeSnapshot(rawSnapshot);
+    const autoEnable = maybeAutoEnableSolePen(snap.pens, storage[STORAGE_KEYS.enabledZones]);
+    if (autoEnable.shouldPersist) {
+      storage[STORAGE_KEYS.enabledZones] = autoEnable.enabledZones;
+    }
+    const { entries } = computeEffectiveRoutes(snap.pens, { enabledZones: autoEnable.enabledZones });
+    return {
+      browser: "chrome",
+      paused: false,
+      nativeError: "",
+      proxyError: "",
+      conflict: "",
+      conflictDetail: "",
+      incognitoAllowed: true,
+      missingHostPermission: false,
+      entries,
+    };
+  }
+
+  const sentMessages = [];
+  const popupStorageWrites = [];
+  const api = {
+    runtime: {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const cur = storage[STORAGE_KEYS.enabledZones];
+          const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
+        return { state: computeBackgroundState() };
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of keys) out[k] = storage[k];
+          return out;
+        },
+        async set(obj) {
+          popupStorageWrites.push(obj);
+          Object.assign(storage, obj);
+        },
+      },
+    },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  // First load on fresh profile auto-enables sole pen.
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+  let boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].checked, true);
+
+  // User unchecks sole pen -> popup sends setZoneEnabled to background (zero direct storage writes).
+  boxes[0].checked = false;
+  await boxes[0].onchange();
+
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "alpha.p.hogpen.network",
+    enabled: false,
+  });
+  assert.equal(popupStorageWrites.length, 0);
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  assert.equal(STORAGE_KEYS.enabledZones in storage, true);
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
+
+  // Clicking Refresh or reopening popup must keep the pen unchecked and blocked.
+  await byId.refresh.onclick();
+  await ctrl.load();
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
 });

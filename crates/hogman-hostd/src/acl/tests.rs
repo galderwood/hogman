@@ -27,7 +27,12 @@ fn sse_parser_rejects_oversized_frame_fail_closed_without_dropping_bytes() {
     let mut multi_parser = SseStreamParser::new(32);
     let part1 = format!("data: {}\n", "b".repeat(20));
     let part2 = format!("data: {}\n\n", "c".repeat(20));
-    assert!(multi_parser.push_bytes(part1.as_bytes()).unwrap().is_empty());
+    assert!(
+        multi_parser
+            .push_bytes(part1.as_bytes())
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         multi_parser.push_bytes(part2.as_bytes()).is_err(),
         "multi-line event exceeding max_frame_bytes MUST fail closed"
@@ -46,7 +51,9 @@ fn sse_parser_parses_event_resync_and_log_entry_frames() {
     assert_eq!(msgs[1].data, "{\"entry_cbor_hex\":\"aa\"}");
 
     // Also test event: resync with empty data line.
-    let msgs2 = parser.push_bytes(b"event: resync\n\n").expect("resync without data");
+    let msgs2 = parser
+        .push_bytes(b"event: resync\n\n")
+        .expect("resync without data");
     assert_eq!(msgs2.len(), 1);
     assert_eq!(msgs2[0].event.as_deref(), Some("resync"));
     assert!(msgs2[0].data.is_empty());
@@ -153,6 +160,7 @@ fn make_unit_test_genesis(
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(owner_sk)
@@ -265,12 +273,8 @@ async fn paginated_entries_catchup_fetches_all_pages_and_guards_stalled_cursor()
                     async move {
                         if req.method() == Method::GET && req.uri().path().ends_with("/entries") {
                             // Verify exact 7-line request-proof signature over authority + path_and_query!
-                            let host_hdr = req
-                                .headers()
-                                .get(header::HOST)
-                                .unwrap()
-                                .to_str()
-                                .unwrap();
+                            let host_hdr =
+                                req.headers().get(header::HOST).unwrap().to_str().unwrap();
                             assert_eq!(host_hdr, expected_host);
                             let ts: i64 = req
                                 .headers()
@@ -295,12 +299,13 @@ async fn paginated_entries_catchup_fetches_all_pages_and_guards_stalled_cursor()
                             let sig_bytes: [u8; 64] =
                                 hex::decode(sig_hex).unwrap().try_into().unwrap();
                             let pq = req.uri().path_and_query().unwrap().as_str();
-                            let msg = canonical_request_auth_message(
-                                host_hdr, "GET", pq, ts, nonce, &[],
-                            );
+                            let msg =
+                                canonical_request_auth_message(host_hdr, "GET", pq, ts, nonce, &[]);
                             host_pk
                                 .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
-                                .expect("every paginated /entries page must carry valid 7-line sig");
+                                .expect(
+                                    "every paginated /entries page must carry valid 7-line sig",
+                                );
 
                             let query = req.uri().query().unwrap_or("");
                             let mut since_seq = 0u64;
@@ -313,10 +318,8 @@ async fn paginated_entries_catchup_fetches_all_pages_and_guards_stalled_cursor()
                                 }
                             }
 
-                            let remaining: Vec<&SignedLogEntry> = extra
-                                .iter()
-                                .filter(|e| e.body.seq > since_seq)
-                                .collect();
+                            let remaining: Vec<&SignedLogEntry> =
+                                extra.iter().filter(|e| e.body.seq > since_seq).collect();
                             let take_n = remaining.len().min(limit);
                             let has_more = remaining.len() > take_n;
                             let slice = &remaining[..take_n];
@@ -530,6 +533,7 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(rec_sk)
@@ -543,13 +547,9 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
     );
 
     // Reloading persisted log returns observed min_owner_epoch = 2.
-    let (reloaded, _, observed_min) = load_authority_log_from_file_with_pin(
-        &log_path,
-        &genesis_hash,
-        &genesis_pk_owner,
-        1,
-    )
-    .unwrap();
+    let (reloaded, _, observed_min) =
+        load_authority_log_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
+            .unwrap();
     assert_eq!(reloaded.owner_epoch(), 2);
     assert_eq!(observed_min, 2);
 
@@ -575,13 +575,8 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
     ));
     save_authority_state_to_file(&old_log_path, &state_epoch1).unwrap();
     assert!(
-        load_authority_log_from_file_with_pin(
-            &old_log_path,
-            &genesis_hash,
-            &genesis_pk_owner,
-            2,
-        )
-        .is_err(),
+        load_authority_log_from_file_with_pin(&old_log_path, &genesis_hash, &genesis_pk_owner, 2,)
+            .is_err(),
         "reloading epoch-1 log with min_owner_epoch=2 MUST fail closed"
     );
 
@@ -590,11 +585,12 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
 }
 
 #[tokio::test]
-async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revocation_and_latest_pick() {
+async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revocation_and_latest_pick()
+ {
     use hogman_dag::{
         AddDeviceOp, CertGrantScope, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
-        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenId,
-        UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
+        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenAddMemberOp,
+        SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
         sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, wrap_gmk,
     };
 
@@ -872,6 +868,31 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
     expected_rev += 1;
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
 
+    // Add `host_pk` to the Sub-Pen before issuing its Sub-Pen CertGrant.
+    let add_host_to_subpen = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: other_host_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&other_host_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(add_host_to_subpen, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
     let g_sub = GrantId([0x21; 16]);
     let sub_exp = now + 7_200;
     let issue_sub = UnsignedLogEntry {
@@ -1096,12 +1117,15 @@ async fn sse_directory_updated_event_cleanly_ignored_without_disrupting_registry
 }
 
 #[tokio::test]
-async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_and_rejects_wrong_pin() {
+async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_and_rejects_wrong_pin()
+ {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
 
     use bytes::Bytes;
-    use hogman_dag::{Ed25519Signature, EmitCheckpointOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry};
+    use hogman_dag::{
+        Ed25519Signature, EmitCheckpointOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+    };
     use http::{Method, Request, Response, StatusCode, header};
     use http_body_util::Full;
     use hyper::body::Incoming;
@@ -1202,12 +1226,8 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
                         let pages = Arc::clone(&pages);
                         async move {
                             // Verify exact 7-line request-proof signature on EVERY bootstrap call!
-                            let host_hdr = req
-                                .headers()
-                                .get(header::HOST)
-                                .unwrap()
-                                .to_str()
-                                .unwrap();
+                            let host_hdr =
+                                req.headers().get(header::HOST).unwrap().to_str().unwrap();
                             assert_eq!(host_hdr, expected_host);
                             let ts: i64 = req
                                 .headers()
@@ -1244,8 +1264,7 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
                                 .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
                                 .expect("bootstrap request must carry valid 7-line Ed25519 proof");
 
-                            if req.method() == Method::GET
-                                && req.uri().path().ends_with("/entries")
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
                             {
                                 let query = req.uri().query().unwrap_or("");
                                 let mut since_seq = 0u64;
@@ -1257,10 +1276,8 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
                                         limit = v.parse().unwrap();
                                     }
                                 }
-                                let remaining: Vec<&SignedLogEntry> = served
-                                    .iter()
-                                    .filter(|e| e.body.seq > since_seq)
-                                    .collect();
+                                let remaining: Vec<&SignedLogEntry> =
+                                    served.iter().filter(|e| e.body.seq > since_seq).collect();
                                 let take_n = remaining.len().min(limit);
                                 let has_more = remaining.len() > take_n;
                                 let slice = &remaining[..take_n];
@@ -1292,7 +1309,8 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
                             }
 
                             if req.method() == Method::GET
-                                && let Some((_, blob_hex)) = req.uri().path().rsplit_once("/checkpoints/")
+                                && let Some((_, blob_hex)) =
+                                    req.uri().path().rsplit_once("/checkpoints/")
                                 && let Some(cbor) = cp_map.get(blob_hex)
                             {
                                 return Ok(Response::builder()
@@ -1383,17 +1401,17 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&full_log_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&full_log_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "persisted authority log must be 0600 on Unix");
     }
 
-    let (reloaded, _, reloaded_epoch) = load_authority_log_from_file_with_pin(
-        &full_log_path,
-        &genesis_hash,
-        &genesis_pk_owner,
-        1,
-    )
-    .expect("bootstrapped log must reload cleanly with pin");
+    let (reloaded, _, reloaded_epoch) =
+        load_authority_log_from_file_with_pin(&full_log_path, &genesis_hash, &genesis_pk_owner, 1)
+            .expect("bootstrapped log must reload cleanly with pin");
     assert_eq!(reloaded.head_seq(), 6);
     assert_eq!(reloaded.head_hash(), full_state.head_hash());
     assert_eq!(reloaded_epoch, 1);
@@ -1722,10 +1740,8 @@ async fn bootstrap_and_refetch_reject_forged_checkpoint_bad_blob_hash_and_cumula
                                         limit = v.parse().unwrap();
                                     }
                                 }
-                                let remaining: Vec<&SignedLogEntry> = served
-                                    .iter()
-                                    .filter(|e| e.body.seq > since_seq)
-                                    .collect();
+                                let remaining: Vec<&SignedLogEntry> =
+                                    served.iter().filter(|e| e.body.seq > since_seq).collect();
                                 let take_n = remaining.len().min(limit);
                                 let has_more = remaining.len() > take_n;
                                 let slice = &remaining[..take_n];
@@ -2222,6 +2238,7 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(rec_sk)
@@ -2309,8 +2326,11 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
         // Oversized (> 64 KiB) pin file rejected.
         let big_log = tmp_dir.join("big-check.json");
         let big_pin = authority_pin_path_for_log(&big_log);
-        std::fs::write(&big_pin, vec![b' '; (MAX_AUTHORITY_PIN_FILE_BYTES + 128) as usize])
-            .unwrap();
+        std::fs::write(
+            &big_pin,
+            vec![b' '; (MAX_AUTHORITY_PIN_FILE_BYTES + 128) as usize],
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2450,7 +2470,9 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
     let mut silent_cfg = make_cfg(valid_addr);
     let silent_err = load_or_bootstrap_authority_state(&mut silent_cfg, &log_path, false)
         .await
-        .expect_err("missing log with existing companion pin MUST refuse cold-start without --rebootstrap");
+        .expect_err(
+            "missing log with existing companion pin MUST refuse cold-start without --rebootstrap",
+        );
     assert!(
         silent_err
             .to_string()
@@ -2639,7 +2661,9 @@ async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guard
     std::fs::remove_file(&log_path).unwrap();
     let err = load_or_bootstrap_authority_state(&mut cfg, &log_path, false)
         .await
-        .expect_err("deleting authority log after pin backfill without --rebootstrap MUST fail closed");
+        .expect_err(
+            "deleting authority log after pin backfill without --rebootstrap MUST fail closed",
+        );
     assert!(
         err.to_string()
             .contains("refusing silent rebootstrap without --rebootstrap"),
@@ -2674,27 +2698,28 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
     // Pin captured at seq 2 on branch A.
     let pin_seq2 = AuthorityPinRecord::from_state(&state_a, 1);
 
-    let emit_cp = |st: &AuthorityState, signer: &Ed25519SecretKey| -> (SignedLogEntry, CheckpointBlob) {
-        let blob = st.build_checkpoint_blob().unwrap();
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: st.head_seq() + 1,
-            prev_hash: st.head_hash(),
-            owner_epoch: st.owner_epoch(),
-            recovery_epoch: st.recovery_epoch(),
-            author: signer.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
-                checkpoint_blob_hash: blob.blob_hash().unwrap(),
-            }),
-        }
-        .sign(signer)
-        .unwrap();
-        (entry, blob)
-    };
+    let emit_cp =
+        |st: &AuthorityState, signer: &Ed25519SecretKey| -> (SignedLogEntry, CheckpointBlob) {
+            let blob = st.build_checkpoint_blob().unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: st.head_seq() + 1,
+                prev_hash: st.head_hash(),
+                owner_epoch: st.owner_epoch(),
+                recovery_epoch: st.recovery_epoch(),
+                author: signer.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                    checkpoint_blob_hash: blob.blob_hash().unwrap(),
+                }),
+            }
+            .sign(signer)
+            .unwrap();
+            (entry, blob)
+        };
 
     // 1. Direct checkpoint at seq 3 (cp.seq == pin.head_seq + 1) extending branch A -> ACCEPTED.
     let (cp3_a, blob3_a) = emit_cp(&state_a, &owner_sk);
@@ -2734,9 +2759,7 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
 
     // 3. Chained checkpoint: pin at cp3_a (seq 3, head_is_checkpoint=true), add seq 4, emit cp5_a -> ACCEPTED.
     let mut state_a_after_cp3 = state_a.clone();
-    state_a_after_cp3
-        .apply_entry(cp3_a, Some(blob3_a))
-        .unwrap();
+    state_a_after_cp3.apply_entry(cp3_a, Some(blob3_a)).unwrap();
     let pin_cp3 = AuthorityPinRecord::from_state(&state_a_after_cp3, 1);
     let peer_a4 = Ed25519SecretKey::generate().unwrap();
     let e4_a = make_unit_test_add_device(&state_a_after_cp3, &owner_sk, &gmk, &peer_a4);
@@ -2757,9 +2780,7 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
 
     // 4. Forked checkpoint chain from cp3_b -> cp5_b against pin_cp3 -> REJECTED!
     let mut state_b_after_cp3 = state_b.clone();
-    state_b_after_cp3
-        .apply_entry(cp3_b, Some(blob3_b))
-        .unwrap();
+    state_b_after_cp3.apply_entry(cp3_b, Some(blob3_b)).unwrap();
     let peer_b4 = Ed25519SecretKey::generate().unwrap();
     let e4_b = make_unit_test_add_device(&state_b_after_cp3, &owner_sk, &gmk, &peer_b4);
     state_b_after_cp3.apply_entry(e4_b, None).unwrap();
@@ -2890,6 +2911,7 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec.sk_recovery)
@@ -2907,13 +2929,14 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
         &[],
     )
     .unwrap();
-    verify_state_against_pin(&cold_rot, &pin_seq2)
-        .expect("compacted checkpoint after recovery-anchored RotateOwner (owner_epoch 2 > 1) must verify");
+    verify_state_against_pin(&cold_rot, &pin_seq2).expect(
+        "compacted checkpoint after recovery-anchored RotateOwner (owner_epoch 2 > 1) must verify",
+    );
 }
 
 #[test]
 fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_checkpoint_on_non_checkpoint_pin()
-{
+ {
     use hogman_dag::{
         CheckpointBlob, DirectorySnapshot, EmitCheckpointOp, FRESHNESS_MAX_TTL_SECS, Gmk,
         PROTOCOL_VERSION, RotateOwnerOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
@@ -2926,28 +2949,26 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
     let genesis_hash = genesis.entry_hash().unwrap();
     let genesis_pk_owner = owner1_sk.public_key();
 
-    let emit_cp = |st: &AuthorityState,
-                   signer: &Ed25519SecretKey,
-                   blob: &CheckpointBlob|
-     -> SignedLogEntry {
-        UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: blob.seq,
-            prev_hash: blob.prev_hash,
-            owner_epoch: st.owner_epoch(),
-            recovery_epoch: st.recovery_epoch(),
-            author: signer.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
-                checkpoint_blob_hash: blob.blob_hash().unwrap(),
-            }),
-        }
-        .sign(signer)
-        .unwrap()
-    };
+    let emit_cp =
+        |st: &AuthorityState, signer: &Ed25519SecretKey, blob: &CheckpointBlob| -> SignedLogEntry {
+            UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: blob.seq,
+                prev_hash: blob.prev_hash,
+                owner_epoch: st.owner_epoch(),
+                recovery_epoch: st.recovery_epoch(),
+                author: signer.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                    checkpoint_blob_hash: blob.blob_hash().unwrap(),
+                }),
+            }
+            .sign(signer)
+            .unwrap()
+        };
 
     // Build epoch-1 log up to seq 10 and mint a valid owner_epoch=1 attestation at head_seq=10.
     let mut ep1_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
@@ -3067,6 +3088,7 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec.sk_recovery)
@@ -3107,7 +3129,9 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
         &pin_ep2_seq3,
         Some((&att_ep1_seq10, now_unix)),
     )
-    .expect_err("owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=6");
+    .expect_err(
+        "owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=6",
+    );
     assert!(
         err_h1.to_string().contains("owner_epoch"),
         "expected owner_epoch mismatch error, got: {err_h1}"
@@ -3203,6 +3227,7 @@ async fn b1_b2_hostd_pin_verifies_embedded_freshness_and_rejects_old_epoch_repla
                 now_unix,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec1.sk_recovery)
@@ -3359,6 +3384,7 @@ fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_f
                 &DirectorySnapshot::default(),
             )
             .unwrap(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
         })),
     }
     .sign(&owner_sk)
@@ -3486,10 +3512,7 @@ fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_f
         WrapAlg::ReservedHybridTier2,
     )
     .unwrap();
-    let mut alg_ek = HybridKemKeyPair::generate()
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let mut alg_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
     alg_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
     let alg_pop = sign_device_pop(&host_sk, &alg_gid, &alg_ek).unwrap();
     let alg_gmk = Gmk::generate().unwrap();
@@ -3554,6 +3577,7 @@ fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_f
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner_sk)
@@ -3653,4 +3677,932 @@ fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_f
         verify_state_against_pin(&cold_lower_wrap, &alg_pin).is_err(),
         "+1 checkpoint lowering min_wrap_alg MUST be rejected"
     );
+}
+
+#[derive(Debug, Default)]
+struct RecordingConnCloser {
+    closed_code: std::sync::Mutex<Option<u32>>,
+}
+
+impl RecordingConnCloser {
+    fn closed_code(&self) -> Option<u32> {
+        *self.closed_code.lock().expect("poisoned")
+    }
+}
+
+impl ConnectionCloser for RecordingConnCloser {
+    fn close_connection(&self, code: u32, _reason: &[u8]) {
+        *self.closed_code.lock().expect("poisoned") = Some(code);
+    }
+}
+
+fn make_test_certified_key(fqdn: &str) -> Arc<rustls::sign::CertifiedKey> {
+    hogman_net::ensure_crypto_provider();
+    let ck = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    let cert_der = rustls_pki_types::CertificateDer::from(ck.cert.der().to_vec());
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der).unwrap();
+    Arc::new(rustls::sign::CertifiedKey::new(vec![cert_der], signing_key))
+}
+
+#[tokio::test]
+async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_and_revokes_grants_without_revoke_grant()
+ {
+    use hogman_dag::{
+        CertGrantScope, GrantId, GrantSubPenAdminOp, IssueCertGrantOp, PROTOCOL_VERSION, ScopeSalt,
+        SetDeviceHostOp, SigAlg, SubPenAddMemberOp, SubPenId, UnsignedLogEntry,
+        compute_dns_scope_commit, sign_acme_root_grant, sign_acme_subpen_delegation,
+        sign_acme_subpen_grant,
+    };
+
+    use crate::config::ShareScope;
+    use crate::http_proxy::ShareCertResolver;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_pk = peer_sk.public_key();
+
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let add_peer = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
+    state.apply_entry(add_peer, None).unwrap();
+
+    let subpen_id = SubPenId([0x51; 16]);
+    let scope_salt = ScopeSalt([0x62; 32]);
+    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: host_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &subpen_id,
+                &host_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(grant_admin, None).unwrap();
+
+    let add_peer_sub = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: peer_pk,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(add_peer_sub, None).unwrap();
+
+    let now = 1_800_000_000i64;
+    let exp = now + 86_400;
+    let g_root = GrantId([0xA1; 16]);
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_root,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_root,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let g_sub = GrantId([0xA2; 16]);
+    let issue_sub = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_sub,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            },
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_sub,
+                &host_pk,
+                &dns_scope_commit,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_sub, None).unwrap();
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    cert_resolver.insert_cert(
+        "app--mypen.p.hogpen.network",
+        make_test_certified_key("app--mypen.p.hogpen.network"),
+    );
+    acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+    assert_eq!(cert_resolver.len(), 1);
+
+    let root_scope = ShareScope::RootPen;
+    let subpen_scope = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(scope_salt),
+    };
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .is_some()
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_some()
+    );
+
+    let root_session = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .expect("root session authorized");
+    let subpen_session = acl
+        .register_and_authorize(peer_pk, AclScope::SubPen(subpen_id))
+        .await
+        .expect("subpen session authorized");
+    let conn_closer = Arc::new(RecordingConnCloser::default());
+    let _conn_guard = acl
+        .register_and_authorize_connection(
+            peer_pk,
+            Arc::clone(&conn_closer) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .expect("peer connection authorized");
+
+    let mut state_rev_rx = acl.subscribe_state_rev();
+    let rev_before = *state_rev_rx.borrow_and_update();
+    let self_revoked_tok = acl.self_revoked_token();
+    assert!(!self_revoked_tok.is_cancelled());
+
+    // Apply ONLY SetDeviceHost(self, false) — NO separate RevokeGrant op!
+    let disable_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: host_pk,
+            is_host: false,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+
+    let outcome = acl
+        .apply_log_entry(disable_host, None)
+        .await
+        .expect("SetDeviceHost(false) must apply cleanly");
+
+    assert!(
+        outcome.self_revoked,
+        "SetDeviceHost(false) on self must set self_revoked"
+    );
+    assert!(acl.is_self_revoked());
+    assert!(
+        self_revoked_tok.is_cancelled(),
+        "self_revoked_token must fire for HostdServer teardown"
+    );
+    assert!(
+        root_session.token().is_cancelled(),
+        "active Root-Pen share session must be cancelled"
+    );
+    assert!(
+        subpen_session.token().is_cancelled(),
+        "active Sub-Pen share session must be cancelled"
+    );
+    assert_eq!(
+        conn_closer.closed_code(),
+        Some(HOSTD_CLOSE_CODE_REVOKED),
+        "active peer connection must be closed with HOSTD_CLOSE_CODE_REVOKED"
+    );
+    assert!(
+        cert_resolver.is_empty(),
+        "attached ShareCertResolver must be cleared immediately"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .is_none(),
+        "RootPen CertGrant must be invalidated without any separate RevokeGrant"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_none(),
+        "SubPen CertGrant must be invalidated without any separate RevokeGrant"
+    );
+    assert_eq!(
+        *state_rev_rx.borrow_and_update(),
+        rev_before + 1,
+        "state_rev_tx must wake on SetDeviceHost"
+    );
+    assert!(
+        acl.register_and_authorize(peer_pk, AclScope::RootPen)
+            .await
+            .is_err(),
+        "new peer sessions must be rejected once hostd is disabled via SetDeviceHost(false)"
+    );
+}
+
+#[tokio::test]
+async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
+    use hogman_dag::{
+        DirectorySnapshot, Gmk, GrantSubPenAdminOp, PROTOCOL_VERSION, RevokeDeviceOp, ScopeSalt,
+        SigAlg, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit,
+        compute_key_commit, encrypt_directory, sign_acme_subpen_delegation, wrap_gmk,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, rec, gmk1, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let p1_sk = Ed25519SecretKey::generate().unwrap();
+    let p2_sk = Ed25519SecretKey::generate().unwrap();
+    let p3_sk = Ed25519SecretKey::generate().unwrap();
+    let stay_sk = Ed25519SecretKey::generate().unwrap();
+
+    let p1_pk = p1_sk.public_key();
+    let p2_pk = p2_sk.public_key();
+    let p3_pk = p3_sk.public_key();
+    let stay_pk = stay_sk.public_key();
+
+    for sk in [&p1_sk, &p2_sk, &p3_sk, &stay_sk] {
+        let add = make_unit_test_add_device(&state, &owner_sk, &gmk1, sk);
+        state.apply_entry(add, None).unwrap();
+    }
+
+    let subpen_id = SubPenId([0x71; 16]);
+    let dns_scope_commit =
+        compute_dns_scope_commit(&group_id, "ops", &ScopeSalt([0x72; 32])).unwrap();
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: host_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &subpen_id,
+                &host_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(grant_admin, None).unwrap();
+
+    for pk in [p1_pk, p2_pk, p3_pk, stay_pk] {
+        let add_sp = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+                subpen_id,
+                device_pubkey: pk,
+            }),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(add_sp, None).unwrap();
+    }
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    let mut state_rev_rx = acl.subscribe_state_rev();
+    let rev_before = *state_rev_rx.borrow_and_update();
+
+    let mut sessions = Vec::new();
+    let mut closers = Vec::new();
+    let mut conn_guards = Vec::new();
+    for pk in [p1_pk, p2_pk, p3_pk, stay_pk] {
+        let root_s = acl
+            .register_and_authorize(pk, AclScope::RootPen)
+            .await
+            .unwrap();
+        let sub_s = acl
+            .register_and_authorize(pk, AclScope::SubPen(subpen_id))
+            .await
+            .unwrap();
+        let closer = Arc::new(RecordingConnCloser::default());
+        let guard = acl
+            .register_and_authorize_connection(pk, Arc::clone(&closer) as Arc<dyn ConnectionCloser>)
+            .await
+            .unwrap();
+        sessions.push((pk, root_s, sub_s));
+        closers.push((pk, closer));
+        conn_guards.push(guard);
+    }
+
+    // Revoke p1 + additional {p2, p3} in ONE batch RevokeDevice op.
+    let gmk2 = Gmk::generate().unwrap();
+    let next_gmk_epoch = state.max_seen_gmk_epoch() + 1;
+    let next_seq = state.head_seq() + 1;
+    let mut additional = BTreeSet::new();
+    additional.insert(p2_pk);
+    additional.insert(p3_pk);
+
+    let batch_revoke = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: next_seq,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: p1_pk,
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&group_id, state.owner_epoch(), next_gmk_epoch, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rec.ek_recovery,
+                &group_id,
+                state.owner_epoch(),
+                next_gmk_epoch,
+                &rec.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                state.owner_epoch(),
+                next_gmk_epoch,
+                next_seq,
+                &owner_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            additional_device_pubkeys: additional,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+
+    let outcome = acl
+        .apply_log_entry(batch_revoke, None)
+        .await
+        .expect("batch RevokeDevice must apply cleanly");
+
+    let kicked_set: BTreeSet<_> = outcome.root_kicked_peers.iter().copied().collect();
+    assert_eq!(kicked_set.len(), 3);
+    assert!(kicked_set.contains(&p1_pk));
+    assert!(kicked_set.contains(&p2_pk));
+    assert!(kicked_set.contains(&p3_pk));
+    assert!(!kicked_set.contains(&stay_pk));
+    assert!(!outcome.self_revoked);
+    assert_eq!(*state_rev_rx.borrow_and_update(), rev_before + 1);
+
+    for (pk, root_s, sub_s) in &sessions {
+        if *pk == stay_pk {
+            assert!(
+                !root_s.token().is_cancelled(),
+                "unrevoked peer root session must stay live"
+            );
+            assert!(
+                !sub_s.token().is_cancelled(),
+                "unrevoked peer subpen session must stay live"
+            );
+        } else {
+            assert!(
+                root_s.token().is_cancelled(),
+                "revoked peer root session must be cancelled"
+            );
+            assert!(
+                sub_s.token().is_cancelled(),
+                "revoked peer subpen session must be cancelled"
+            );
+        }
+    }
+    for (pk, closer) in &closers {
+        if *pk == stay_pk {
+            assert_eq!(
+                closer.closed_code(),
+                None,
+                "unrevoked peer connection must stay open"
+            );
+        } else {
+            assert_eq!(
+                closer.closed_code(),
+                Some(HOSTD_CLOSE_CODE_REVOKED),
+                "every peer in batch RevokeDevice must have its connection closed immediately"
+            );
+        }
+    }
+    drop(conn_guards);
+}
+
+#[tokio::test]
+async fn v022_subpen_remove_member_invalidates_server_subpen_cert_grant_without_revoke_grant() {
+    use hogman_dag::{
+        CertGrantScope, CommitOwnerEkOp, GrantId, GrantSubPenAdminOp, IssueCertGrantOp,
+        PROTOCOL_VERSION, ScopeSalt, SigAlg, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp,
+        UnsignedLogEntry, compute_dns_scope_commit, sign_acme_root_grant,
+        sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    };
+
+    use crate::config::ShareScope;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let admin_sk = Ed25519SecretKey::generate().unwrap();
+    let admin_pk = admin_sk.public_key();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_pk = peer_sk.public_key();
+
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    for sk in [&admin_sk, &peer_sk] {
+        let add = make_unit_test_add_device(&state, &owner_sk, &gmk, sk);
+        state.apply_entry(add, None).unwrap();
+    }
+
+    let subpen_id = SubPenId([0x81; 16]);
+    let scope_salt = ScopeSalt([0x82; 32]);
+    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+
+    // admin_pk is SubPenAdmin; host_pk and peer_pk are regular Sub-Pen members.
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: admin_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &subpen_id,
+                &admin_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(grant_admin, None).unwrap();
+
+    for pk in [host_pk, peer_pk] {
+        let add_member = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+                subpen_id,
+                device_pubkey: pk,
+            }),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(add_member, None).unwrap();
+    }
+
+    let now = 1_800_000_000i64;
+    let exp = now + 86_400;
+    let g_root = GrantId([0x91; 16]);
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_root,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_root,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let g_sub = GrantId([0x92; 16]);
+    let issue_sub = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_sub,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            },
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &admin_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_sub,
+                &host_pk,
+                &dns_scope_commit,
+                exp,
+            ),
+        }),
+    }
+    .sign(&admin_sk)
+    .unwrap();
+    state.apply_entry(issue_sub, None).unwrap();
+
+    let root_scope = ShareScope::RootPen;
+    let subpen_scope = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(scope_salt),
+    };
+
+    assert_eq!(
+        find_active_cert_grant_in_state(&state, &host_pk, &subpen_scope, now)
+            .expect("SubPen grant active before removal")
+            .grant_id,
+        g_sub
+    );
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    let mut rev_rx = acl.subscribe_state_rev();
+    let mut expected_rev = *rev_rx.borrow_and_update();
+
+    let peer_root_session = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let peer_subpen_session = acl
+        .register_and_authorize(peer_pk, AclScope::SubPen(subpen_id))
+        .await
+        .unwrap();
+
+    // 1. SubPenRemoveMember on peer cancels ONLY peer's SubPen session and wakes state_rev_tx.
+    let remove_peer = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
+            subpen_id,
+            device_pubkey: peer_pk,
+        }),
+    }
+    .sign(&admin_sk)
+    .unwrap();
+    state.apply_entry(remove_peer.clone(), None).unwrap();
+    let outcome_peer = acl.apply_log_entry(remove_peer, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert_eq!(outcome_peer.subpen_kicked_peers, vec![(peer_pk, subpen_id)]);
+    assert!(peer_subpen_session.token().is_cancelled());
+    assert!(!peer_root_session.token().is_cancelled());
+
+    // 2. SubPenRemoveMember on the server itself immediately invalidates its Sub-Pen CertGrant
+    //    (even WITHOUT any separate RevokeGrant op) while preserving its RootPen grant!
+    let remove_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(remove_host.clone(), None).unwrap();
+    let outcome_host = acl.apply_log_entry(remove_host, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(!outcome_host.self_revoked);
+
+    assert!(
+        find_active_cert_grant_in_state(&state, &host_pk, &subpen_scope, now).is_none(),
+        "SubPenRemoveMember on a server MUST immediately invalidate find_active_cert_grant_in_state without a separate RevokeGrant"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_none(),
+        "AclController must observe Sub-Pen grant invalidation immediately so ACME sweep removes the Sub-Pen cert"
+    );
+    assert_eq!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .expect("RootPen grant must remain active")
+            .grant_id,
+        g_root
+    );
+
+    // 3. CommitOwnerEk also cleanly applies and wakes state_rev_tx.
+    let commit_ek = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CommitOwnerEk(CommitOwnerEkOp {
+            owner_ek_hash: [0xCD; 32],
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(commit_ek, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+}
+
+#[test]
+fn v022_registry_watch_staleness_detector_warns_after_threshold_and_clears_on_sync() {
+    use std::time::{Duration, Instant};
+
+    assert_eq!(REGISTRY_WATCH_STALE_WARN_SECS, 30);
+
+    let t0 = Instant::now();
+    let threshold = Duration::from_secs(REGISTRY_WATCH_STALE_WARN_SECS);
+    let tracker = RegistryWatchFreshness::with_thresholds_at(threshold, threshold, t0);
+
+    // Before and right at the threshold: NOT stale, zero warnings.
+    assert!(!tracker.is_stale_at(t0));
+    assert!(!tracker.is_stale_at(t0 + Duration::from_secs(29)));
+    assert!(!tracker.is_stale_at(t0 + Duration::from_secs(30)));
+    assert!(!tracker.check_and_warn_at(t0 + Duration::from_secs(30)));
+    assert_eq!(tracker.warn_count(), 0);
+
+    // Once elapsed > threshold (31s): stale AND emits first warning.
+    let t_stale = t0 + Duration::from_secs(31);
+    assert!(tracker.is_stale_at(t_stale));
+    assert!(tracker.check_and_warn_at(t_stale));
+    assert_eq!(tracker.warn_count(), 1);
+
+    // Within warn_interval: still stale, warning is rate-limited.
+    let t_rl = t_stale + Duration::from_secs(10);
+    assert!(tracker.is_stale_at(t_rl));
+    assert!(!tracker.check_and_warn_at(t_rl));
+    assert_eq!(tracker.warn_count(), 1);
+
+    // After warn_interval elapses while still stale: emits second warning.
+    let t_rewarn = t_stale + Duration::from_secs(30);
+    assert!(tracker.check_and_warn_at(t_rewarn));
+    assert_eq!(tracker.warn_count(), 2);
+
+    // Successful sync clears staleness and resets rate-limiter.
+    let t_sync = t_rewarn + Duration::from_secs(2);
+    tracker.record_sync_at(t_sync);
+    let status = tracker.status_at(t_sync);
+    assert!(status.connected);
+    assert!(!status.is_stale);
+    assert_eq!(status.elapsed_since_sync, Duration::ZERO);
+    assert!(status.last_sync_unix.is_some());
+    assert_eq!(tracker.last_registry_sync_at(), t_sync);
+    assert!(!tracker.check_and_warn_at(t_sync + Duration::from_secs(25)));
+    assert_eq!(tracker.warn_count(), 2);
+
+    // Disconnect immediately triggers warning (rate-limited on rapid repeat) and clears on sync.
+    let t_disc = t_sync + Duration::from_secs(5);
+    assert!(tracker.record_disconnect_at(t_disc, "SSE stream closed (EOF)"));
+    assert_eq!(tracker.warn_count(), 3);
+    assert!(tracker.is_stale_at(t_disc));
+    assert!(!tracker.status_at(t_disc).connected);
+    assert!(!tracker.record_disconnect_at(t_disc + Duration::from_secs(1), "registry unreachable"));
+    assert_eq!(tracker.warn_count(), 3);
+
+    tracker.record_sync_at(t_disc + Duration::from_secs(2));
+    assert!(!tracker.is_stale_at(t_disc + Duration::from_secs(2)));
+    assert!(tracker.status_at(t_disc + Duration::from_secs(2)).connected);
+}
+
+#[tokio::test]
+async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepalive() {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (_group_id, _rec, _gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    let acl = AclController::new(state, host_pk, Some(host_sk)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (keepalive_tx, mut keepalive_rx) = tokio::sync::mpsc::channel::<()>(2);
+    let cancel = CancellationToken::new();
+    let cancel_srv = cancel.clone();
+
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req_buf = [0u8; 2048];
+        let _ = sock.read(&mut req_buf).await;
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await;
+        let _ = sock.flush().await;
+
+        // Wait until the test signals us to emit an SSE keepalive comment.
+        tokio::select! {
+            biased;
+            _ = cancel_srv.cancelled() => return,
+            Some(()) = keepalive_rx.recv() => {
+                let payload = b": keepalive\n\n";
+                let frame = format!("{:x}\r\n{}\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
+                let _ = sock.write_all(frame.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        }
+        cancel_srv.cancelled().await;
+    });
+
+    let freshness = Arc::new(RegistryWatchFreshness::with_thresholds(
+        Duration::from_millis(60),
+        Duration::from_millis(60),
+    ));
+    let watch_cfg = RegistryWatchConfig {
+        registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+        initial_backoff_ms: 100,
+        max_backoff_ms: 500,
+        allow_insecure_http: true,
+    };
+    let handle = spawn_registry_watch_loop_with_freshness(
+        Arc::clone(&acl),
+        watch_cfg,
+        reqwest::Client::new(),
+        Arc::clone(&freshness),
+        cancel.clone(),
+    );
+
+    // Stream sits silent past 60ms threshold -> staleness detector must fire warning!
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while freshness.warn_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("silent SSE watch stream must trigger staleness warning once elapsed > threshold");
+    assert!(freshness.is_stale());
+
+    // Emit SSE keepalive comment -> staleness must clear!
+    keepalive_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while freshness.is_stale() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SSE keepalive heartbeat must clear registry watch staleness");
+    assert!(freshness.status().connected);
+
+    cancel.cancel();
+    handle.abort();
 }

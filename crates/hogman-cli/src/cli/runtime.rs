@@ -28,6 +28,7 @@ use crate::admin_ui::{
     TerminalOwnerConfirmGate,
 };
 use crate::browser_setup::BrowserSetupEnv;
+use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
     DaemonConfig, DaemonRuntime, LiveAdminActionExecutor, build_admin_dashboard_snapshot,
 };
@@ -96,8 +97,10 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                     "refusing non-loopback --client-addr {ca}; game tunnel binds loopback (127.0.0.1 / ::1) ONLY"
                 );
             }
-            let pen_target = parse_pen_target(&pen)?;
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let resolved_pen =
+                resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let pen_target = parse_pen_target(&resolved_pen.pen)?;
 
             let (resolved_fqdn, peer_pk, effective_proto, advisory_default_port) = if let Some(
                 ref name,

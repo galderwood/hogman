@@ -8,51 +8,179 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use anyhow::bail;
 use zeroize::Zeroizing;
 
-use hogman_dag::{MAX_DIRECTORY_DISPLAY_LEN, validate_directory_display_str};
+use hogman_dag::names::validate_pen_slug;
+use hogman_dag::{
+    DefaultDeviceNameProposal, MAX_DEVICE_NAME_LEN, is_forbidden_display_char,
+    normalize_and_validate_device_name, normalize_member_handle,
+    propose_default_device_name_from_hostname,
+};
+
+use crate::config::HogmanConfig;
+
+use super::approve::ApprovePromptIo;
+
+/// Visibility hint displayed above the interactive `Device name [<default>]:` prompt (`#4675`).
+pub const DEVICE_NAME_VISIBILITY_HINT: &str =
+    "Visible to pen members in the encrypted directory; press Enter to keep default.";
 
 /// Discovers this machine's hostname using pure-Rust safe fallbacks (`HOSTNAME` / `COMPUTERNAME`
-/// env var -> `/etc/hostname` -> `hostname` command -> `"device"`), sanitizing and validating
-/// against [`validate_directory_display_str`].
-pub fn default_device_name() -> String {
+/// env var -> `/etc/hostname` -> `hostname` command) and derives a non-truncating
+/// [`DefaultDeviceNameProposal`] (`D-56`, `#4675`).
+pub fn propose_default_device_name() -> DefaultDeviceNameProposal {
     let raw = read_hostname_candidate();
-    sanitize_default_device_name(raw.as_deref())
+    propose_default_device_name_from_raw(raw.as_deref())
 }
 
-pub(crate) fn sanitize_default_device_name(raw: Option<&str>) -> String {
-    let Some(candidate) = raw else {
-        return "device".to_owned();
-    };
-    let trimmed = candidate
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim();
-    if trimmed.is_empty() {
-        return "device".to_owned();
-    }
-    let truncated: String = trimmed
-        .chars()
-        .filter(|ch| {
-            let cp = *ch as u32;
-            cp >= 0x20
-                && cp != 0x7F
-                && !(0x80..=0x9F).contains(&cp)
-                && !matches!(
-                    cp,
-                    0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
-                )
-                && !ch.is_control()
-        })
-        .take(MAX_DIRECTORY_DISPLAY_LEN)
-        .collect();
-    let final_str = truncated.trim().to_owned();
-    if !final_str.is_empty() && validate_directory_display_str("device_name", &final_str).is_ok() {
-        final_str
+/// Returns `DefaultDeviceNameProposal::Valid(config.device_name)` when configured, otherwise
+/// [`propose_default_device_name`].
+pub fn propose_default_device_name_with_config(config: &HogmanConfig) -> DefaultDeviceNameProposal {
+    if let Ok(Some(dn)) = config.normalized_device_name() {
+        DefaultDeviceNameProposal::Valid(dn)
     } else {
-        "device".to_owned()
+        propose_default_device_name()
     }
+}
+
+pub(crate) fn propose_default_device_name_from_raw(raw: Option<&str>) -> DefaultDeviceNameProposal {
+    let Some(candidate) = raw else {
+        return DefaultDeviceNameProposal::Empty;
+    };
+    let first_line = candidate.lines().next().unwrap_or("");
+    propose_default_device_name_from_hostname(first_line)
+}
+
+/// Resolves a [`DefaultDeviceNameProposal`] strictly for non-interactive callers (zero truncation,
+/// failing closed on `TooLong` or `Empty` with actionable `--device-name` guidance).
+pub fn resolve_default_device_name_non_interactive(
+    proposal: &DefaultDeviceNameProposal,
+) -> anyhow::Result<String> {
+    match proposal {
+        DefaultDeviceNameProposal::Valid(name) => Ok(normalize_and_validate_device_name(name)?),
+        DefaultDeviceNameProposal::TooLong(full_proposal) => bail!(
+            "derived default device name '{}' ({} chars) exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters; pass --device-name <name> (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])",
+            sanitize_cli_display(full_proposal),
+            full_proposal.len()
+        ),
+        DefaultDeviceNameProposal::Empty => bail!(
+            "could not derive a valid default device name from OS hostname; pass --device-name <name> (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])"
+        ),
+    }
+}
+
+/// Discovers this machine's hostname and returns a strictly valid default device name, failing
+/// closed without truncation if the derived name exceeds 32 characters or is empty (`D-56`).
+pub fn default_device_name() -> anyhow::Result<String> {
+    resolve_default_device_name_non_interactive(&propose_default_device_name())
+}
+
+/// Returns `config.device_name` (normalized) if configured, otherwise [`default_device_name`].
+pub fn default_device_name_with_config(config: &HogmanConfig) -> anyhow::Result<String> {
+    resolve_default_device_name_non_interactive(&propose_default_device_name_with_config(config))
+}
+
+fn strip_line_endings(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+/// Interactive `Pen name:` prompt for `hogman init` (validates via [`validate_pen_slug`]).
+pub fn prompt_pen_name_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
+    io.write_prompt("Pen name: ")?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled (EOF)");
+    };
+    let entered = strip_line_endings(&line).trim();
+    validate_pen_slug(entered)?;
+    Ok(entered.to_owned())
+}
+
+/// Interactive `Your handle:` prompt for `hogman init` / `hogman join`
+/// (normalizes & validates via [`normalize_member_handle`]).
+pub fn prompt_handle_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
+    io.write_prompt("Your handle: ")?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled (EOF)");
+    };
+    let entered = strip_line_endings(&line);
+    Ok(normalize_member_handle(entered)?)
+}
+
+/// Interactive `Device name` prompt handling all [`DefaultDeviceNameProposal`] variants without
+/// silent truncation (`D-56`, `#4675`):
+/// - `Valid(default)`: displays [`DEVICE_NAME_VISIBILITY_HINT`], prompts `Device name [<default>]: `,
+///   Enter accepts `<default>`.
+/// - `TooLong(full_proposal)`: displays the FULL un-truncated proposal, notes it exceeds 32 chars,
+///   and requires the user to type a valid `<= 32`-char name (Enter fails closed).
+/// - `Empty`: prompts `Device name: ` without a default (Enter fails closed).
+pub fn prompt_device_name_proposal_with_io<IO: ApprovePromptIo>(
+    proposal: &DefaultDeviceNameProposal,
+    io: &mut IO,
+) -> anyhow::Result<String> {
+    io.write_prompt(&format!("{DEVICE_NAME_VISIBILITY_HINT}\n"))?;
+    match proposal {
+        DefaultDeviceNameProposal::Valid(default) => {
+            io.write_prompt(&format!(
+                "Device name [{}]: ",
+                sanitize_cli_display(default)
+            ))?;
+            let Some(line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let entered = strip_line_endings(&line);
+            if entered.is_empty() {
+                return Ok(normalize_and_validate_device_name(default)?);
+            }
+            Ok(normalize_and_validate_device_name(entered)?)
+        }
+        DefaultDeviceNameProposal::TooLong(full_proposal) => {
+            io.write_prompt(&format!(
+                "Hostname-derived device name '{}' ({} chars) exceeds the {MAX_DEVICE_NAME_LEN}-character limit; enter a name of at most {MAX_DEVICE_NAME_LEN} chars ([a-z0-9-]).\n",
+                sanitize_cli_display(full_proposal),
+                full_proposal.len()
+            ))?;
+            io.write_prompt("Device name: ")?;
+            let Some(line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let entered = strip_line_endings(&line);
+            if entered.is_empty() {
+                bail!(
+                    "device name is required (derived hostname '{}' exceeds {MAX_DEVICE_NAME_LEN} characters; type a valid name <= {MAX_DEVICE_NAME_LEN} chars)",
+                    sanitize_cli_display(full_proposal)
+                );
+            }
+            Ok(normalize_and_validate_device_name(entered)?)
+        }
+        DefaultDeviceNameProposal::Empty => {
+            io.write_prompt("Device name: ")?;
+            let Some(line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let entered = strip_line_endings(&line);
+            if entered.is_empty() {
+                bail!("device name is required (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])");
+            }
+            Ok(normalize_and_validate_device_name(entered)?)
+        }
+    }
+}
+
+/// Interactive `Device name [<default>]:` prompt (`#4675`):
+/// - Displays [`DEVICE_NAME_VISIBILITY_HINT`]
+/// - Pressing Enter keeps `default` when valid
+/// - Any typed input is strictly validated via [`normalize_and_validate_device_name`]
+///   (rejects invalid/over-long inputs; NEVER silently truncates).
+pub fn prompt_device_name_with_io<IO: ApprovePromptIo>(
+    default: &str,
+    io: &mut IO,
+) -> anyhow::Result<String> {
+    let proposal = match normalize_and_validate_device_name(default) {
+        Ok(valid) => DefaultDeviceNameProposal::Valid(valid),
+        Err(_) => propose_default_device_name_from_hostname(default),
+    };
+    prompt_device_name_proposal_with_io(&proposal, io)
 }
 
 fn read_hostname_candidate() -> Option<String> {
@@ -222,7 +350,10 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
         ));
     }
     let text = std::str::from_utf8(&raw).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "secret input is not valid UTF-8")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "secret input is not valid UTF-8",
+        )
     })?;
     Ok(Zeroizing::new(text.trim().to_owned()))
 }
@@ -259,21 +390,14 @@ pub async fn read_secret_line_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<
     outcome
 }
 
-/// Escapes any control or BiDi characters defensively before writing untrusted metadata to a terminal.
+/// Escapes any forbidden control, BiDi, zero-width, variation-selector, or Unicode tag
+/// character via the shared [`hogman_dag::is_forbidden_display_char`] predicate before writing
+/// untrusted metadata to a terminal.
 pub fn sanitize_cli_display(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        let cp = ch as u32;
-        if cp < 0x20
-            || cp == 0x7F
-            || (0x80..=0x9F).contains(&cp)
-            || matches!(
-                cp,
-                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x2028 | 0x2029
-            )
-            || ch.is_control()
-        {
-            out.push_str(&format!("\\u{{{:x}}}", cp));
+        if is_forbidden_display_char(ch) {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
         } else {
             out.push(ch);
         }
@@ -289,8 +413,9 @@ mod tests {
     #[test]
     fn read_bounded_secret_line_accepts_within_cap_and_rejects_oversized_without_truncation() {
         let exact = "A".repeat(MAX_SECRET_LINE_BYTES as usize);
-        let read_exact = read_bounded_secret_line(Cursor::new(exact.as_bytes()), MAX_SECRET_LINE_BYTES)
-            .expect("exact cap without trailing newline must succeed");
+        let read_exact =
+            read_bounded_secret_line(Cursor::new(exact.as_bytes()), MAX_SECRET_LINE_BYTES)
+                .expect("exact cap without trailing newline must succeed");
         assert_eq!(read_exact.as_str(), exact);
 
         let normal = b"  PIG-AAAA-BBBB\r\nsecond-line-ignored\n";
@@ -300,8 +425,9 @@ mod tests {
         assert_eq!(read_normal.as_str(), "PIG-AAAA-BBBB");
 
         let oversized = format!("{}\n", "B".repeat(MAX_SECRET_LINE_BYTES as usize));
-        let err = read_bounded_secret_line(Cursor::new(oversized.as_bytes()), MAX_SECRET_LINE_BYTES)
-            .expect_err("line exceeding MAX_SECRET_LINE_BYTES must fail without truncating");
+        let err =
+            read_bounded_secret_line(Cursor::new(oversized.as_bytes()), MAX_SECRET_LINE_BYTES)
+                .expect_err("line exceeding MAX_SECRET_LINE_BYTES must fail without truncating");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds"));
 

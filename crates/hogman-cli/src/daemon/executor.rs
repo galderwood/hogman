@@ -114,9 +114,7 @@ pub(super) fn map_ops_err(err: anyhow::Error) -> AdminActionError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("not found") {
         AdminActionError::NotFound(msg)
-    } else if lower.contains("conflict")
-        || lower.contains("409")
-        || lower.contains("already taken")
+    } else if lower.contains("conflict") || lower.contains("409") || lower.contains("already taken")
     {
         AdminActionError::Conflict(msg)
     } else if lower.contains("invalid")
@@ -201,10 +199,6 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                     &mut store,
                     &keychain,
                     &req.pen,
-                    req.for_handle
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
                     req.ttl_secs.unwrap_or(DEFAULT_ADMIN_INVITE_TTL_SECS),
                     req.offline.unwrap_or(false),
                     self.allow_insecure_http,
@@ -285,10 +279,7 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
         })
     }
 
-    fn create_subpen(
-        &self,
-        req: CreateSubpenActionRequest,
-    ) -> ActionFuture<'_, serde_json::Value> {
+    fn create_subpen(&self, req: CreateSubpenActionRequest) -> ActionFuture<'_, serde_json::Value> {
         Box::pin(async move {
             let outcome = {
                 let _guard = self.store_lock.lock().await;
@@ -431,15 +422,12 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                         .map_err(|e| map_ops_err(e.into()))?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))
                         .map_err(|e| map_ops_err(e.into()))?;
-                    ops::apply_pen_sync_result(
-                        &mut store,
-                        &keychain,
-                        &prepared,
-                        fetched,
-                        false,
-                        false,
+                    let res = ops::apply_pen_sync_result(
+                        &mut store, &keychain, &prepared, fetched, false, false,
                     )
-                    .map_err(map_ops_err)?
+                    .map_err(map_ops_err)?;
+                    ops::log_sync_pending_notices_warn(&res.0);
+                    res
                 };
                 self.refresh_live_state().await;
                 out

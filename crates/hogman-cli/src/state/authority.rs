@@ -554,9 +554,15 @@ impl ClientStore {
     ) -> Result<AuthorityState> {
         let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
             let Some(rec) = self.pens.get(group_id) else {
-                return Err(CliError::Config("pen not found in client store".to_string()));
+                return Err(CliError::Config(
+                    "pen not found in client store".to_string(),
+                ));
             };
-            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
+            (
+                rec.genesis_hash,
+                rec.genesis_pk_owner,
+                rec.min_owner_epoch.max(1),
+            )
         };
         let mut full_spine = Vec::with_capacity(1 + spine_entries.len());
         full_spine.push(genesis.clone());
@@ -590,7 +596,9 @@ impl ClientStore {
     ) -> Result<AuthorityState> {
         let (genesis_hash, genesis_pk_owner) = {
             let Some(rec) = self.pens.get(group_id) else {
-                return Err(CliError::Config("pen not found in client store".to_string()));
+                return Err(CliError::Config(
+                    "pen not found in client store".to_string(),
+                ));
             };
             (rec.genesis_hash, rec.genesis_pk_owner)
         };
@@ -724,6 +732,31 @@ impl ClientStore {
         Ok(Some(state))
     }
 
+    /// Loads and cryptographically verifies a persisted pen authority log strictly read-only
+    /// (zero lock file creation, zero disk writes, zero mutations to `client_state.json`).
+    pub fn load_pen_authority_log_readonly(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<AuthorityState>> {
+        let Some(rec) = self.pens.get(group_id) else {
+            return Err(CliError::Config(
+                "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+            ));
+        };
+        let path = self.authority_log_path(group_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let state = load_authority_state_from_file_with_pin(
+            &path,
+            &rec.genesis_hash,
+            &rec.genesis_pk_owner,
+            rec.min_owner_epoch.max(1),
+        )?;
+        rec.verify_authority_state(&state)?;
+        Ok(Some(state))
+    }
+
     /// Returns the filesystem path where this pen's persisted Layer-0 authority log JSON lives.
     pub fn authority_log_path(&self, group_id: &GroupId) -> PathBuf {
         self.root_dir
@@ -743,9 +776,7 @@ pub fn load_authority_state_from_file_with_pin(
     min_owner_epoch: u64,
 ) -> Result<AuthorityState> {
     if min_owner_epoch < 1 {
-        return Err(CliError::Config(
-            "min_owner_epoch must be >= 1".to_string(),
-        ));
+        return Err(CliError::Config("min_owner_epoch must be >= 1".to_string()));
     }
     if *expected_genesis_hash == EntryHash::ZERO {
         return Err(CliError::Config(
@@ -754,9 +785,18 @@ pub fn load_authority_state_from_file_with_pin(
     }
     expected_genesis_pk_owner.validate()?;
 
-    let raw = std::fs::read_to_string(path)?;
-    let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw)
-        .map_err(|err| CliError::Config(format!("invalid authority log {}: {err}", path.display())))?;
+    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_bytes =
+        super::fs_security::read_regular_file_nofollow_bounded(path, MAX_AUTHORITY_LOG_FILE_BYTES)?;
+    let raw = String::from_utf8(raw_bytes).map_err(|err| {
+        CliError::Config(format!(
+            "invalid UTF-8 in authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
+        CliError::Config(format!("invalid authority log {}: {err}", path.display()))
+    })?;
     if let Some(file_gh) = persisted.pinned_genesis_hash
         && file_gh != *expected_genesis_hash
     {
@@ -782,14 +822,15 @@ pub fn load_authority_state_from_file_with_pin(
     }
     let mut entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
     for h in &persisted.entries_cbor_hex {
-        let raw = hex::decode(h)
-            .map_err(|err| CliError::Config(format!("invalid entry hex: {err}")))?;
+        let raw =
+            hex::decode(h).map_err(|err| CliError::Config(format!("invalid entry hex: {err}")))?;
         entries.push(SignedLogEntry::from_canonical_cbor(&raw)?);
     }
     let mut checkpoints = BTreeMap::new();
     for (&seq, h) in &persisted.checkpoints_cbor_hex {
-        let raw = hex::decode(h)
-            .map_err(|err| CliError::Config(format!("invalid checkpoint hex at seq {seq}: {err}")))?;
+        let raw = hex::decode(h).map_err(|err| {
+            CliError::Config(format!("invalid checkpoint hex at seq {seq}: {err}"))
+        })?;
         checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&raw)?);
     }
     let contiguous = entries
@@ -807,7 +848,9 @@ pub fn load_authority_state_from_file_with_pin(
             })
             .map(|(i, _)| i)
             .ok_or_else(|| {
-                CliError::Config("compacted authority log missing checkpoint entry/blob".to_string())
+                CliError::Config(
+                    "compacted authority log missing checkpoint entry/blob".to_string(),
+                )
             })?;
         let mut spine = Vec::with_capacity(cp_idx);
         spine.push(entries[0].clone());

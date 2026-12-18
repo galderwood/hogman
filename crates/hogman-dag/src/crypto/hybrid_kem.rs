@@ -77,8 +77,9 @@ pub fn validate_x25519_public_key(pk: &X25519PublicKey) -> Result<()> {
     // Defense-in-depth: run an X25519 scalar multiplication with a fixed non-zero
     // probe scalar. Every clamped X25519 scalar is a multiple of 8, so any point of
     // order dividing 8 yields an all-zero shared secret which aws-lc-rs rejects.
-    let probe = PrivateKey::from_private_key(&X25519, &[0x42u8; X25519_KEY_LEN])
-        .map_err(|_| DagError::Crypto("internal X25519 probe key construction failed".to_owned()))?;
+    let probe = PrivateKey::from_private_key(&X25519, &[0x42u8; X25519_KEY_LEN]).map_err(|_| {
+        DagError::Crypto("internal X25519 probe key construction failed".to_owned())
+    })?;
     agreement::agree(
         &probe,
         UnparsedPublicKey::new(&X25519, pk.as_bytes()),
@@ -278,11 +279,9 @@ impl MlKem768KeyPair {
         let (ct, ss_enc) = ek_obj.encapsulate().map_err(|_| {
             DagError::Crypto("ML-KEM-768 consistency encapsulate failed".to_owned())
         })?;
-        let ss_dec = dk
-            .decapsulate(Ciphertext::from(ct.as_ref()))
-            .map_err(|_| {
-                DagError::Crypto("ML-KEM-768 consistency decapsulate failed".to_owned())
-            })?;
+        let ss_dec = dk.decapsulate(Ciphertext::from(ct.as_ref())).map_err(|_| {
+            DagError::Crypto("ML-KEM-768 consistency decapsulate failed".to_owned())
+        })?;
         if !bool::from(ss_enc.as_ref().ct_eq(ss_dec.as_ref())) {
             return Err(DagError::InvalidKey(
                 "ML-KEM-768 decapsulation key does not match encapsulation key".to_owned(),
@@ -342,6 +341,20 @@ impl HybridKemPublicKey {
     }
 }
 
+/// Computes the canonical Layer-0 commitment hash for an Owner's hybrid KEM encapsulation key:
+/// `BLAKE3("hogman-v2-owner-ek-hash" || ek.to_canonical_cbor()?)`.
+///
+/// Validates both `ek_x25519` and `ek_mlkem` before hashing so malformed or weak keys
+/// fail closed.
+pub fn compute_owner_ek_hash(ek: &HybridKemPublicKey) -> Result<[u8; 32]> {
+    ek.validate()?;
+    let cbor = ek.to_canonical_cbor()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(crate::OWNER_EK_HASH_DOMAIN);
+    hasher.update(&cbor);
+    Ok(*hasher.finalize().as_bytes())
+}
+
 impl CanonicalCbor for HybridKemPublicKey {
     fn to_cbor_value(&self) -> Result<Value> {
         let mut map = CborMapBuilder::new();
@@ -355,8 +368,9 @@ impl CanonicalCbor for HybridKemPublicKey {
         let mut r = CborMapReader::new(value)?;
         let wrap_alg = WrapAlg::from_u16(expect_u16(r.take_required(0)?)?)?;
         let ek_x25519 = X25519PublicKey(expect_fixed_bytes::<X25519_KEY_LEN>(r.take_required(1)?)?);
-        let ek_mlkem =
-            MlKem768EncapsulationKey(expect_fixed_bytes::<ML_KEM_768_EK_LEN>(r.take_required(2)?)?);
+        let ek_mlkem = MlKem768EncapsulationKey(expect_fixed_bytes::<ML_KEM_768_EK_LEN>(
+            r.take_required(2)?,
+        )?);
         r.finish()?;
         Ok(Self {
             wrap_alg,

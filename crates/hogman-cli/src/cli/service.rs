@@ -3,9 +3,7 @@
 
 use std::path::Path;
 
-use crate::browser_setup::{
-    BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup,
-};
+use crate::browser_setup::{BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup};
 use crate::native_host::AllowedOrigins;
 use crate::service::{
     CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest, ServiceKind,
@@ -176,7 +174,15 @@ pub(super) fn maybe_auto_setup_after_enrollment(
     install_daemon: bool,
     install_hostd: bool,
 ) {
-    if !ctx.using_default_state_dir || offline || no_service || env_var_truthy("HOGMAN_NO_SERVICE") {
+    if !ctx.using_default_state_dir || offline || no_service || env_var_truthy("HOGMAN_NO_SERVICE")
+    {
+        return;
+    }
+    let effective_install_daemon = install_daemon && ctx.config.auto_service_enabled();
+    let effective_install_hostd = install_hostd && ctx.config.auto_service_enabled();
+    let run_browser =
+        install_daemon && !no_browser_setup && ctx.config.auto_browser_setup_enabled();
+    if !effective_install_daemon && !effective_install_hostd && !run_browser {
         return;
     }
     let Ok(hogman_bin) = std::env::current_exe() else {
@@ -187,7 +193,7 @@ pub(super) fn maybe_auto_setup_after_enrollment(
         }
         return;
     };
-    let hostd_bin = if install_hostd {
+    let hostd_bin = if effective_install_hostd {
         find_sibling_hostd_binary()
     } else {
         None
@@ -195,14 +201,13 @@ pub(super) fn maybe_auto_setup_after_enrollment(
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let browser_env = BrowserSetupEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner;
-    let run_browser = install_daemon && !no_browser_setup;
 
     let report = run_post_enrollment_setup(
         &svc_env,
         &browser_env,
         &runner,
-        install_daemon,
-        install_hostd,
+        effective_install_daemon,
+        effective_install_hostd,
         run_browser,
         &hogman_bin,
         hostd_bin.as_deref(),
@@ -220,6 +225,76 @@ pub(super) fn maybe_auto_setup_after_enrollment(
         for warn_line in &report.warning_lines {
             eprintln!("{warn_line}");
         }
+    }
+}
+
+/// Ensures the per-user `hogman-hostd` background service is installed and running locally when
+/// the user invokes `hogman share` on a verified host device (`#4665` §3, `#4669`).
+///
+/// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
+/// is overridden, `--offline` is set, or `HOGMAN_NO_SERVICE=1` is set.
+pub(super) fn maybe_auto_setup_hostd_on_share(ctx: &CliContext, offline: bool) {
+    if !ctx.using_default_state_dir
+        || offline
+        || env_var_truthy("HOGMAN_NO_SERVICE")
+        || !ctx.config.auto_service_enabled()
+    {
+        return;
+    }
+    let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
+    let runner = SystemCommandRunner;
+    match service_status(&svc_env, &runner, ServiceKind::Hostd) {
+        Ok(st) if st.installed && st.running => {}
+        Ok(st) if st.installed => match start_service(&svc_env, &runner, ServiceKind::Hostd) {
+            Ok(_) => {
+                if !ctx.json {
+                    eprintln!("Started hogman-hostd background service.");
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not auto-start hogman-hostd service ({err}); run `hogman service start --hostd` manually."
+                );
+            }
+        },
+        _ => match find_sibling_hostd_binary() {
+            Some(path) => match install_service(
+                &svc_env,
+                &runner,
+                &ServiceInstallRequest {
+                    kind: ServiceKind::Hostd,
+                    binary_path: path,
+                    hostd_config: None,
+                },
+            ) {
+                Ok(ServiceInstallOutcome::Installed {
+                    label, unit_path, ..
+                }) => {
+                    if !ctx.json {
+                        eprintln!(
+                            "Background service installed: {label} ({unit_path}) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`."
+                        );
+                    }
+                }
+                Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
+                    if !ctx.json {
+                        eprintln!("{hint}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: could not auto-install hogman-hostd service ({err}); run `hogman service install --hostd` or `hogman-hostd serve` manually."
+                    );
+                }
+            },
+            None => {
+                if !ctx.json {
+                    eprintln!(
+                        "Hint: sibling `hogman-hostd` binary not found next to `hogman`; install `hogman-hostd` and run `hogman service install --hostd`."
+                    );
+                }
+            }
+        },
     }
 }
 

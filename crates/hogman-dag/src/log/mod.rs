@@ -14,9 +14,10 @@ mod revocation_ack;
 pub use checkpoint::{CheckpointBlob, genesis_prefix_chain_hash, next_prefix_chain_hash};
 pub use entry::{SignedLogEntry, UnsignedLogEntry};
 pub use ops::{
-    AddDeviceOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp,
-    RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp,
-    RotateRecoveryKeyOp, SubPenAddMemberOp, SubPenRemoveMemberOp,
+    AddDeviceOp, CommitOwnerEkOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp,
+    IssueCertGrantOp, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp,
+    RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp,
+    SetDeviceHostOp, SubPenAddMemberOp, SubPenRemoveMemberOp,
 };
 pub use records::{CertGrant, CertGrantScope, DeviceRecord, SubPenAdminDelegation, WrapBlobKey};
 pub use revocation_ack::{RevocationAck, RevocationAckBody};

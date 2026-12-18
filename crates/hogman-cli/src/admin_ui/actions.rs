@@ -65,8 +65,6 @@ impl std::error::Error for AdminActionError {}
 pub struct CreateInviteActionRequest {
     #[serde(alias = "pen_slug")]
     pub pen: String,
-    #[serde(default, alias = "for")]
-    pub for_handle: Option<String>,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default)]
@@ -227,19 +225,12 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
     match input {
         AdminActionPromptInput::CreateInvite(req) => {
             let ttl = req.ttl_secs.unwrap_or(86_400);
-            let for_desc = match req.for_handle.as_deref().filter(|s| !s.is_empty()) {
-                Some(h) => format!(" for={h}"),
-                None => String::new(),
-            };
             PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::CreateInvite,
                     pen_slug: req.pen.clone(),
-                    target: format!("ttl={ttl}s{for_desc}"),
-                    summary: format!(
-                        "Create 1-key invite (ttl={ttl}s{for_desc}) in pen {}",
-                        req.pen
-                    ),
+                    target: format!("ttl={ttl}s"),
+                    summary: format!("Create 1-key invite (ttl={ttl}s) in pen {}", req.pen),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
                     expected_verify_code: None,
@@ -390,10 +381,7 @@ pub trait AdminActionExecutor: fmt::Debug + Send + Sync + 'static {
         req: ApproveInviteActionRequest,
     ) -> ActionFuture<'_, serde_json::Value>;
 
-    fn create_subpen(
-        &self,
-        req: CreateSubpenActionRequest,
-    ) -> ActionFuture<'_, serde_json::Value>;
+    fn create_subpen(&self, req: CreateSubpenActionRequest) -> ActionFuture<'_, serde_json::Value>;
 
     fn add_share(&self, req: AddShareActionRequest) -> ActionFuture<'_, serde_json::Value>;
 

@@ -11,6 +11,51 @@ use hogman_dag::{
 use crate::registry_client::{EntriesMeta, RegistryClient, StoredEntry};
 use crate::state::{ClientStore, PenClientRecord};
 
+/// User-facing upgrade message returned whenever syncing or decoding a pen fails with
+/// `DagError::CanonicalCbor` (for example, an unknown newer Layer-0 op or field, `#4680` §1).
+pub const NEWER_FORMAT_UPGRADE_MSG: &str =
+    "this pen uses a newer Hogman format; run: hogman update";
+
+/// Returns `true` when any error in `err`'s cause chain is `hogman_dag::DagError::CanonicalCbor`.
+pub fn is_canonical_cbor_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(dag_err) = cause.downcast_ref::<hogman_dag::DagError>()
+            && matches!(dag_err, hogman_dag::DagError::CanonicalCbor(_))
+        {
+            return true;
+        }
+        if let Some(reg_err) = cause.downcast_ref::<crate::registry_client::RegistryClientError>()
+            && matches!(
+                reg_err,
+                crate::registry_client::RegistryClientError::Dag(
+                    hogman_dag::DagError::CanonicalCbor(_)
+                )
+            )
+        {
+            return true;
+        }
+        if let Some(cli_err) = cause.downcast_ref::<crate::CliError>()
+            && matches!(
+                cli_err,
+                crate::CliError::Dag(hogman_dag::DagError::CanonicalCbor(_))
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps any `DagError::CanonicalCbor` in `err`'s cause chain to [`NEWER_FORMAT_UPGRADE_MSG`]
+/// while preserving the underlying error cause in the `anyhow` chain/debug representation (`#4680`).
+pub fn map_canonical_cbor_upgrade_error(err: anyhow::Error) -> anyhow::Error {
+    if is_canonical_cbor_error(&err) && !err.to_string().contains(NEWER_FORMAT_UPGRADE_MSG) {
+        err.context(NEWER_FORMAT_UPGRADE_MSG)
+    } else {
+        err
+    }
+}
+
 /// Syncs latest Layer-0 [`AuthorityState`] from `hogman-registry` (or loads the verified local
 /// authority log when `offline == true`).
 pub async fn sync_owner_log_or_local(
@@ -22,7 +67,8 @@ pub async fn sync_owner_log_or_local(
 ) -> anyhow::Result<(AuthorityState, Option<RegistryClient>)> {
     if offline {
         let state = store
-            .load_pen_authority_log(&rec.group_id)?
+            .load_pen_authority_log(&rec.group_id)
+            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "no local authority log found for pen '{}' in --offline mode",
@@ -31,7 +77,11 @@ pub async fn sync_owner_log_or_local(
             })?;
         Ok((state, None))
     } else {
-        let client = RegistryClient::new(rec.registry_url.clone(), allow_insecure_http)?;
+        let client = RegistryClient::for_state_dir(
+            store.root_dir(),
+            rec.registry_url.clone(),
+            allow_insecure_http,
+        )?;
         let (state, _meta) =
             sync_authority_state_from_registry(store, &client, sk_owner, &rec.group_id).await?;
         Ok((state, Some(client)))
@@ -47,9 +97,13 @@ pub async fn sync_authority_state_from_registry(
 ) -> anyhow::Result<(AuthorityState, EntriesMeta)> {
     let (stored, meta) = client
         .fetch_entries_paginated(signer_sk, group_id, 0)
-        .await?;
-    let pairs = fetch_entry_checkpoint_pairs(client, signer_sk, group_id, stored).await?;
-    let state = reconstruct_and_persist_entries(store, group_id, pairs)?;
+        .await
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+    let pairs = fetch_entry_checkpoint_pairs(client, signer_sk, group_id, stored)
+        .await
+        .map_err(map_canonical_cbor_upgrade_error)?;
+    let state = reconstruct_and_persist_entries(store, group_id, pairs)
+        .map_err(map_canonical_cbor_upgrade_error)?;
     Ok((state, meta))
 }
 
@@ -154,8 +208,9 @@ pub(super) fn reconstruct_verified_state_for_record(
             Err(err) => Err(err),
         }
     } else {
-        let cp_idx = latest_cp_idx
-            .ok_or_else(|| anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob"))?;
+        let cp_idx = latest_cp_idx.ok_or_else(|| {
+            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
+        })?;
         reconstruct_from_cp(cp_idx)
     }
 }
@@ -175,23 +230,23 @@ fn reconstruct_and_persist_entries(
         .skip(1)
         .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
         .map(|(i, _)| i);
-    let reconstruct_from_cp =
-        |store: &mut ClientStore, cp_idx: usize| -> anyhow::Result<AuthorityState> {
-            let genesis = &pairs[0].0;
-            let spine: Vec<_> = pairs[1..cp_idx]
-                .iter()
-                .filter(|(e, _)| e.body.op.is_spine_op())
-                .map(|(e, _)| e.clone())
-                .collect();
-            let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
-            let cp_blob = cp_blob_opt
-                .as_ref()
-                .expect("checkpoint blob checked present");
-            let tail = &pairs[cp_idx + 1..];
-            Ok(store.verify_and_load_cold_start_spine(
-                group_id, genesis, &spine, cp_entry, cp_blob, tail,
-            )?)
-        };
+    let reconstruct_from_cp = |store: &mut ClientStore,
+                               cp_idx: usize|
+     -> anyhow::Result<AuthorityState> {
+        let genesis = &pairs[0].0;
+        let spine: Vec<_> = pairs[1..cp_idx]
+            .iter()
+            .filter(|(e, _)| e.body.op.is_spine_op())
+            .map(|(e, _)| e.clone())
+            .collect();
+        let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
+        let cp_blob = cp_blob_opt
+            .as_ref()
+            .expect("checkpoint blob checked present");
+        let tail = &pairs[cp_idx + 1..];
+        Ok(store
+            .verify_and_load_cold_start_spine(group_id, genesis, &spine, cp_entry, cp_blob, tail)?)
+    };
     if contiguous {
         match store.verify_and_sync_entries(group_id, pairs.clone()) {
             Ok(st) => Ok(st),
@@ -203,8 +258,9 @@ fn reconstruct_and_persist_entries(
             Err(err) => Err(err.into()),
         }
     } else {
-        let cp_idx = latest_cp_idx
-            .ok_or_else(|| anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob"))?;
+        let cp_idx = latest_cp_idx.ok_or_else(|| {
+            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
+        })?;
         reconstruct_from_cp(store, cp_idx)
     }
 }

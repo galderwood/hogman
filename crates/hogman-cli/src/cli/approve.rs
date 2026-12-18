@@ -8,8 +8,9 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use hogman_dag::{SubPenId, format_verify_code, parse_verify_code};
+use hogman_dag::{SubPenId, format_device_name_for_render, format_verify_code, parse_verify_code};
 
+use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
     ApproveCommitOptions, PreparedApproveInvite, SAS_VERIFY_CODE_WARNING,
     commit_approve_invite_with_options, list_verified_pending_approvals,
@@ -17,8 +18,8 @@ use crate::ops::{
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
-use super::CliContext;
 use super::terminal::sanitize_cli_display;
+use super::{CliContext, note_implicit_pen};
 
 /// Exact interactive prompt asking the owner to enter the 6-digit SAS verify code shown on
 /// the joining device (without ever displaying the expected code first).
@@ -45,11 +46,7 @@ impl ApprovePromptIo for StdApproveIo {
     fn read_line(&mut self) -> io::Result<Option<String>> {
         let mut line = String::new();
         let n = io::stdin().lock().read_line(&mut line)?;
-        if n == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(line))
-        }
+        if n == 0 { Ok(None) } else { Ok(Some(line)) }
     }
 
     fn write_output(&mut self, text: &str) -> io::Result<()> {
@@ -62,7 +59,7 @@ impl ApprovePromptIo for StdApproveIo {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_approve(
     ctx: &CliContext,
-    pen: String,
+    pen: Option<String>,
     verify_code: Option<String>,
     invite_id: Option<String>,
     device: Option<String>,
@@ -72,11 +69,16 @@ pub(super) async fn run_approve(
     no_auto_renew: bool,
     add_to_subpens: Option<String>,
 ) -> anyhow::Result<()> {
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved);
+    drop(store);
+
     let interactive = io::stdin().is_terminal() && !ctx.json;
     let mut std_io = StdApproveIo;
     run_approve_with_io(
         ctx,
-        pen,
+        resolved.pen,
         verify_code,
         invite_id,
         device,
@@ -152,6 +154,7 @@ pub async fn execute_approve_with_options_io<IO: ApprovePromptIo>(
         using_default_state_dir: false,
         json,
         allow_insecure_http,
+        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
     };
     run_approve_with_io(
         &ctx,
@@ -204,15 +207,26 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
     )
     .await?;
 
+    if selected.device_name_collision {
+        bail!(
+            "member '{}' already has an active device named '{}' in pen '{}'; have the joiner re-run with a different --device-name (submission remains pending)",
+            sanitize_cli_display(&selected.handle),
+            sanitize_cli_display(&selected.device_name),
+            sanitize_cli_display(&selected.pen_slug),
+        );
+    }
+
     if selected.handle_collision {
         if interactive_flow {
             io.write_prompt(&format!(
-                "Handle '{}' is already taken in this pen.\n",
-                sanitize_cli_display(&selected.submitted_handle)
+                "Handle '{}' is already taken in this pen.\n\
+                 If '{}' is adding another device, press Enter to cancel and have them run `hogman device add`.\n",
+                sanitize_cli_display(&selected.submitted_handle),
+                sanitize_cli_display(&selected.submitted_handle),
             ))?;
             loop {
                 io.write_prompt(
-                    "Enter an alternate handle (or press Enter to cancel and keep pending): ",
+                    "Enter an alternate handle for this new member (or press Enter to cancel and keep pending): ",
                 )?;
                 let Some(line) = io.read_line()? else {
                     bail!("approval canceled; pending invite submission remains available");
@@ -228,9 +242,10 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
             }
         } else {
             bail!(
-                "handle '{}' is already taken in pen '{}'; re-run with --handle <new-handle> to assign an alternate handle (submission remains pending)",
+                "handle '{}' is already taken in pen '{}'; re-run with --handle <distinct-handle> for a new member, or have '{}' run `hogman device add` to add another device (submission remains pending)",
                 selected.submitted_handle,
-                selected.pen_slug
+                selected.pen_slug,
+                selected.submitted_handle,
             );
         }
     }
@@ -249,11 +264,17 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
             "Pending device approval for pen '{}':\n",
             sanitize_cli_display(&selected.pen_slug)
         ));
+        if let Some(warning) = selected.stolen_device_warning() {
+            summary.push_str(&format!("  WARNING: {warning}\n"));
+        }
         summary.push_str(&format!(
             "  Assigned handle: {}\n",
             sanitize_cli_display(&selected.handle)
         ));
-        if selected.submitted_handle != selected.handle && selected.pinned_handle.is_none() {
+        if !selected.is_device_add
+            && selected.submitted_handle != selected.handle
+            && selected.pinned_handle.is_none()
+        {
             summary.push_str(&format!(
                 "  Requested:       {} (overridden)\n",
                 sanitize_cli_display(&selected.submitted_handle)
@@ -261,7 +282,10 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         }
         summary.push_str(&format!(
             "  Device name:     {}\n",
-            sanitize_cli_display(&selected.device_name)
+            sanitize_cli_display(&format_device_name_for_render(
+                &selected.device_name,
+                &selected.submitter_device_pubkey
+            ))
         ));
         summary.push_str(&format!("  Membership:      {membership_kind}\n"));
         summary.push_str(&format!("  Role:            {role_label}\n"));
@@ -321,7 +345,10 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         io.write_output(&format!(
             "Approved {role_label} '{}' ({}, {}) for pen '{}' (seq={}, gmk_epoch={}, wrap={} B, dir_seq={}).\n",
             sanitize_cli_display(&out.handle),
-            sanitize_cli_display(&out.device_name),
+            sanitize_cli_display(&format_device_name_for_render(
+                &out.device_name,
+                &out.approved_device_pubkey
+            )),
             out.approved_device_pubkey.to_hex(),
             sanitize_cli_display(&out.pen_slug),
             out.entry_seq,
@@ -462,7 +489,17 @@ pub(super) fn match_candidate_by_device(
         .collect();
     match matches.len() {
         0 => bail!("no pending invite submission matches --device selector"),
-        1 => Ok(matches.remove(0)),
+        1 => {
+            let matched = matches.remove(0);
+            if let Some(ref reason) = matched.unapprovable_reason {
+                bail!(
+                    "cannot approve pending invite {} for '{}': {reason}",
+                    invite_id_prefix(&matched.invite_id_hex),
+                    sanitize_cli_display(&matched.handle),
+                );
+            }
+            Ok(matched)
+        }
         _ => bail!(
             "multiple pending invites match --device prefix; pass the full 64-hex pubkey or disambiguate with --invite-id"
         ),
@@ -479,15 +516,34 @@ fn format_pending_candidate_line(cand: &PreparedApproveInvite) -> String {
     } else {
         "personal"
     };
-    let collision_note = if cand.handle_collision {
-        " [HANDLE TAKEN]"
-    } else {
-        ""
-    };
+    let mut notes = String::new();
+    if cand.is_device_add {
+        let req = cand
+            .requester_device_name
+            .as_deref()
+            .map(sanitize_cli_display)
+            .unwrap_or_else(|| "device".to_owned());
+        notes.push_str(&format!(" [DEVICE-ADD via {req}]"));
+    }
+    if cand.handle_collision {
+        notes.push_str(" [HANDLE TAKEN]");
+    }
+    if cand.device_name_collision {
+        notes.push_str(" [DEVICE NAME TAKEN]");
+    }
+    if let Some(ref reason) = cand.unapprovable_reason {
+        notes.push_str(&format!(
+            " [NOT APPROVABLE: {}]",
+            sanitize_cli_display(reason)
+        ));
+    }
     format!(
-        "  - handle={}{collision_note} | device={} | role={role} | invite={}\n",
+        "  - handle={}{notes} | device={} | role={role} | invite={}\n",
         sanitize_cli_display(&cand.handle),
-        sanitize_cli_display(&cand.device_name),
+        sanitize_cli_display(&format_device_name_for_render(
+            &cand.device_name,
+            &cand.submitter_device_pubkey
+        )),
         invite_id_prefix(&cand.invite_id_hex),
     )
 }
@@ -526,6 +582,13 @@ pub(super) fn select_candidate_interactive_io<IO: ApprovePromptIo>(
     );
     for cand in &candidates {
         listing.push_str(&format_pending_candidate_line(cand));
+    }
+    if candidates.iter().all(|c| c.unapprovable_reason.is_some()) {
+        io.write_prompt(&listing)?;
+        bail!(
+            "no approvable pending invite submissions found for pen '{}' (see non-approvable submissions listed above)",
+            sanitize_cli_display(pen)
+        );
     }
     listing.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
     io.write_prompt(&listing)?;
@@ -578,7 +641,10 @@ pub(super) fn confirm_approval_interactive_io<IO: ApprovePromptIo>(
         let prompt = format!(
             "Type SERVER to approve server access for '{}' ({}) and grant certificates for *.{} for 90 days [anything else cancels]: ",
             sanitize_cli_display(&selected.handle),
-            sanitize_cli_display(&selected.device_name),
+            sanitize_cli_display(&format_device_name_for_render(
+                &selected.device_name,
+                &selected.submitter_device_pubkey
+            )),
             sanitize_cli_display(&selected.pen_apex),
         );
         io.write_prompt(&prompt)?;
@@ -612,7 +678,9 @@ fn resolve_explicit_approve_subpens<IO: ApprovePromptIo>(
 ) -> anyhow::Result<Vec<SubPenId>> {
     if let Some(csv) = add_to_subpens_csv {
         if !selected.is_additional_device {
-            bail!("--add-to-subpens is only valid when approving a --for <handle> invite");
+            bail!(
+                "--add-to-subpens is only valid when approving an additional device for an existing member"
+            );
         }
         let requested: Vec<&str> = csv
             .split(',')
@@ -641,10 +709,7 @@ fn resolve_explicit_approve_subpens<IO: ApprovePromptIo>(
                         .find_map(|(id, sp)| (sp.slug == slug).then_some(*id))
                 })
                 .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Sub-Pen '{slug}' not found in pen '{}'",
-                        selected.pen_slug
-                    )
+                    anyhow::anyhow!("Sub-Pen '{slug}' not found in pen '{}'", selected.pen_slug)
                 })?;
             if !out.contains(&sp_id) {
                 out.push(sp_id);
@@ -655,6 +720,7 @@ fn resolve_explicit_approve_subpens<IO: ApprovePromptIo>(
 
     if interactive_flow
         && selected.is_additional_device
+        && !selected.is_device_add
         && !selected.existing_handle_subpens.is_empty()
     {
         let names: Vec<String> = selected
@@ -693,9 +759,19 @@ pub(super) fn match_candidate_by_verify_code(
         .collect();
     match matches.len() {
         0 => bail!("no pending invite submission matches verify code {formatted}"),
-        1 => Ok(matches.remove(0)),
-        _ => bail!(
-            "multiple pending invites match code {formatted}; disambiguate with --invite-id"
-        ),
+        1 => {
+            let matched = matches.remove(0);
+            if let Some(ref reason) = matched.unapprovable_reason {
+                bail!(
+                    "cannot approve pending invite {} for '{}': {reason}",
+                    invite_id_prefix(&matched.invite_id_hex),
+                    sanitize_cli_display(&matched.handle),
+                );
+            }
+            Ok(matched)
+        }
+        _ => {
+            bail!("multiple pending invites match code {formatted}; disambiguate with --invite-id")
+        }
     }
 }

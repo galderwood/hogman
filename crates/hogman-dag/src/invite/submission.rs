@@ -19,8 +19,8 @@ use crate::cbor::{
 };
 use crate::crypto::{
     DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId,
-    HybridKemPublicKey, SigAlg, pad_to_buckets, random_bytes, sign_device_pop, unpad_from_buckets,
-    validate_directory_display_str, verify_device_pop,
+    HybridKemPublicKey, SigAlg, normalize_and_validate_device_name, pad_to_buckets, random_bytes,
+    sign_device_pop, unpad_from_buckets, validate_directory_display_str, verify_device_pop,
 };
 use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, INVITE_ID_LEN, INVITE_POP_DOMAIN,
@@ -38,11 +38,12 @@ pub struct InviteSubmissionMeta {
 
 impl InviteSubmissionMeta {
     /// Constructs a validated [`InviteSubmissionMeta`], normalizing `handle` via
-    /// [`normalize_member_handle`] and validating `device_name` via [`validate_directory_display_str`].
+    /// [`normalize_member_handle`] and normalizing/validating `device_name` via
+    /// [`normalize_and_validate_device_name`].
     pub fn new(handle: &str, device_name: &str, requested_server: bool) -> Result<Self> {
         let meta = Self {
             handle: normalize_member_handle(handle)?,
-            device_name: device_name.to_owned(),
+            device_name: normalize_and_validate_device_name(device_name)?,
             requested_server,
         };
         meta.validate()?;
@@ -50,7 +51,10 @@ impl InviteSubmissionMeta {
     }
 
     /// Validates that `handle` is canonical normalized form and `device_name` satisfies
-    /// display string rules.
+    /// display string rules (`validate_directory_display_str`, rejecting controls, BiDi, and
+    /// zero-width characters while allowing legacy `v0.2.1` joiner device names to decode
+    /// cleanly so approval can surface a clear upgrade prompt). New `v0.2.2` joiners enforce
+    /// strict canonical `device_name` via [`Self::new`].
     pub fn validate(&self) -> Result<()> {
         validate_canonical_handle("InviteSubmissionMeta handle", &self.handle)?;
         validate_directory_display_str("invite.device_name", &self.device_name)?;
@@ -572,7 +576,10 @@ impl CanonicalCbor for InviteSubmission {
             .insert(4, self.device_ek.to_cbor_value()?)
             .insert(5, cbor_bytes(self.bind_mac.as_bytes().as_slice()))
             .insert(6, cbor_bytes(self.invitee_pop.as_bytes().as_slice()))
-            .insert(7, cbor_bytes(self.device_pop.signature.as_bytes().as_slice()))
+            .insert(
+                7,
+                cbor_bytes(self.device_pop.signature.as_bytes().as_slice()),
+            )
             .insert(8, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
             .insert(9, cbor_bytes(self.pk_owner.as_bytes().as_slice()))
             .insert(10, self.enc_meta.to_cbor_value()?);
@@ -596,8 +603,7 @@ impl CanonicalCbor for InviteSubmission {
             )?),
         };
         let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(8)?)?);
-        let pk_owner =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(9)?)?);
+        let pk_owner = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(9)?)?);
         let enc_meta = EncryptedSubmissionMeta::from_cbor_value(r.take_required(10)?)?;
         r.finish()?;
         Ok(Self {

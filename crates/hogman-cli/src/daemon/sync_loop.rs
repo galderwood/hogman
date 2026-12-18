@@ -155,6 +155,7 @@ impl SseLineParser {
 pub(super) struct PenSseWatchParams {
     pub group_id: GroupId,
     pub registry_url: Url,
+    pub proxy: Option<Url>,
     pub sk_transport: Ed25519SecretKey,
     pub head_seq: Arc<AtomicU64>,
     pub sync_notify: Arc<Notify>,
@@ -195,12 +196,22 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
                 return;
             }
         };
-        let http = match reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .https_only(!params.allow_insecure_http)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-        {
+            .connect_timeout(Duration::from_secs(10));
+        let builder = match crate::config::apply_proxy_for_upstream(
+            builder,
+            &params.registry_url,
+            params.proxy.as_ref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(%err, "failed configuring proxy for daemon SSE watch");
+                return;
+            }
+        };
+        let http = match builder.build() {
             Ok(c) => c,
             Err(err) => {
                 warn!(%err, "failed creating HTTP client for daemon SSE watch");
@@ -209,7 +220,11 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
         };
 
         let base_prefix = params.registry_url.path().trim_end_matches('/').to_owned();
-        let base_trimmed = params.registry_url.as_str().trim_end_matches('/').to_owned();
+        let base_trimmed = params
+            .registry_url
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
         let group_hex = params.group_id.to_hex();
         let min_backoff = params.initial_backoff.max(Duration::from_millis(100));
         let max_backoff = params.max_backoff.max(min_backoff);
@@ -313,10 +328,7 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
 pub(super) fn should_wake_sync(ev: &SseEvent) -> bool {
     matches!(
         ev.event.as_deref(),
-        None | Some("log_entry")
-            | Some("directory_updated")
-            | Some("host_shares")
-            | Some("resync")
+        None | Some("log_entry") | Some("directory_updated") | Some("host_shares") | Some("resync")
     )
 }
 

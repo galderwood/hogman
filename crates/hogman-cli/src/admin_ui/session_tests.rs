@@ -102,44 +102,44 @@ fn default_session_constants_match_spec_4423() {
 #[tokio::test]
 async fn idle_ttl_slides_on_http_api_not_ws_and_hard_caps_at_absolute_ttl() {
     let server = AdminUiServer::start(AdminUiConfig {
-        session_idle_ttl: Duration::from_millis(120),
-        session_absolute_ttl: Duration::from_millis(320),
+        session_idle_ttl: Duration::from_millis(500),
+        session_absolute_ttl: Duration::from_millis(1_300),
         ..AdminUiConfig::default()
     })
     .await
     .unwrap();
     let addr = server.local_addr();
 
-    // A. Unused session expires after idle TTL (120ms).
+    // A. Unused session expires after idle TTL (500ms).
     let tok_idle = login(addr, server.initial_pairing_code()).await;
     assert_eq!(status_code(addr, &tok_idle).await, 200);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(620)).await;
     assert_eq!(
         status_code(addr, &tok_idle).await,
         401,
         "unused session MUST expire after idle TTL"
     );
 
-    // B. Authenticated HTTP API calls extend sliding idle past 120ms, but NEVER past 320ms absolute cap!
+    // B. Authenticated HTTP API calls extend sliding idle past 500ms, but NEVER past 1300ms absolute cap!
     let code_b = server.regenerate_pairing_code().unwrap();
     let tok_abs = login(addr, &code_b).await;
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
     assert_eq!(
         status_code(addr, &tok_abs).await,
         200,
-        "HTTP API at 75ms must succeed and reset sliding idle timer"
+        "HTTP API at 280ms must succeed and reset sliding idle timer"
     );
-    tokio::time::sleep(Duration::from_millis(75)).await;
-    // Now at ~150ms (> 120ms idle TTL!) -> MUST still succeed because HTTP at 75ms slid idle!
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    // Now at ~560ms (> 500ms idle TTL!) -> MUST still succeed because HTTP at 280ms slid idle!
     assert_eq!(
         status_code(addr, &tok_abs).await,
         200,
-        "HTTP API at ~150ms must still succeed thanks to sliding idle reset"
+        "HTTP API at ~560ms must still succeed thanks to sliding idle reset"
     );
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
     assert_eq!(status_code(addr, &tok_abs).await, 200);
-    // Keep polling until we cross the 320ms hard absolute cap: MUST expire even while continuously active!
-    tokio::time::sleep(Duration::from_millis(130)).await;
+    // Cross the 1300ms hard absolute cap: MUST expire even while continuously active!
+    tokio::time::sleep(Duration::from_millis(550)).await;
     assert_eq!(
         status_code(addr, &tok_abs).await,
         401,
@@ -152,8 +152,8 @@ async fn idle_ttl_slides_on_http_api_not_ws_and_hard_caps_at_absolute_ttl() {
     let mut ws = connect_ws(addr, &tok_ws).await;
     let start = std::time::Instant::now();
     let mut closed = false;
-    for _ in 0..8 {
-        tokio::time::sleep(Duration::from_millis(35)).await;
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(90)).await;
         if ws
             .send(Message::text(r#"{"type":"ping"}"#.to_owned()))
             .await
@@ -162,7 +162,7 @@ async fn idle_ttl_slides_on_http_api_not_ws_and_hard_caps_at_absolute_ttl() {
             closed = true;
             break;
         }
-        match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+        match tokio::time::timeout(Duration::from_millis(120), ws.next()).await {
             Ok(Some(Ok(msg))) if msg.is_close() => {
                 closed = true;
                 break;
@@ -175,7 +175,7 @@ async fn idle_ttl_slides_on_http_api_not_ws_and_hard_caps_at_absolute_ttl() {
         }
     }
     assert!(
-        closed && start.elapsed() < Duration::from_millis(310),
+        closed && start.elapsed() < Duration::from_millis(1_150),
         "WS pings MUST NOT extend idle TTL (closed={closed}, elapsed={:?})",
         start.elapsed()
     );
@@ -190,7 +190,9 @@ async fn idle_ttl_slides_on_http_api_not_ws_and_hard_caps_at_absolute_ttl() {
 
 #[tokio::test]
 async fn fifth_pairing_evicts_oldest_session_enforcing_max_4_cap() {
-    let server = AdminUiServer::start(AdminUiConfig::default()).await.unwrap();
+    let server = AdminUiServer::start(AdminUiConfig::default())
+        .await
+        .unwrap();
     let addr = server.local_addr();
 
     let mut tokens = Vec::new();

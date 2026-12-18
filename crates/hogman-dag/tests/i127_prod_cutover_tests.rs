@@ -119,6 +119,7 @@ impl TestPen {
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
                 freshness_attestation: genesis_att,
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -269,6 +270,7 @@ impl TestPen {
                     &new_owner_pk,
                 ),
                 freshness_attestation: rotate_att,
+                owner_ek_hash: None,
             })),
         }
         .sign(&self.rec_bundle.sk_recovery)
@@ -460,7 +462,10 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
 
     // Canonical CBOR round-trip.
     let cbor = att.to_canonical_cbor().unwrap();
-    assert_eq!(FreshnessAttestation::from_canonical_cbor(&cbor).unwrap(), att);
+    assert_eq!(
+        FreshnessAttestation::from_canonical_cbor(&cbor).unwrap(),
+        att
+    );
 
     // Valid standalone verification and AuthorityState verification.
     verify_freshness_attestation(
@@ -480,7 +485,13 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     assert_eq!(ep2_bundle.freshness_attestation.owner_epoch, 2);
     assert_eq!(ep2_bundle.freshness_attestation.recovery_epoch, 2);
     ep2_bundle
-        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .verify_unpinned_no_rollback_protection(
+            &pen.group_id,
+            &grant_ep2,
+            &host_pk,
+            None,
+            Some(now_unix),
+        )
         .expect("bundle automatically verifies with embedded Layer-0 freshness attestation");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
@@ -495,7 +506,13 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     // Replacing with head-anchored attestation also verifies.
     ep2_bundle.freshness_attestation = att.clone();
     ep2_bundle
-        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .verify_unpinned_no_rollback_protection(
+            &pen.group_id,
+            &grant_ep2,
+            &host_pk,
+            None,
+            Some(now_unix),
+        )
         .expect("bundle with head-anchored freshness verifies");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
@@ -558,12 +575,22 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     ));
 
     // Also reject epoch-1 state/bundle against epoch-2/rec-2 attestation (recovery_epoch mismatch).
-    assert!(ep1_state.verify_freshness_attestation(&att, now_unix).is_err());
+    assert!(
+        ep1_state
+            .verify_freshness_attestation(&att, now_unix)
+            .is_err()
+    );
     let mut bad_ep1_bundle = ep1_bundle;
     bad_ep1_bundle.freshness_attestation = att.clone();
     assert!(
         bad_ep1_bundle
-            .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep1, &host_pk, None, Some(now_unix))
+            .verify_unpinned_no_rollback_protection(
+                &pen.group_id,
+                &grant_ep1,
+                &host_pk,
+                None,
+                Some(now_unix)
+            )
             .is_err()
     );
 
@@ -712,7 +739,8 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     )
     .unwrap();
     assert!(matches!(
-        pen.state.verify_freshness_attestation(&diverged_att, now_unix),
+        pen.state
+            .verify_freshness_attestation(&diverged_att, now_unix),
         Err(DagError::RollbackRejected(_))
     ));
 }
@@ -921,7 +949,10 @@ fn r3_ops_2_pen_slug_binding_and_directory_carriage() {
 
     // Canonical CBOR round-trip.
     let cbor = binding_ep1.to_canonical_cbor().unwrap();
-    assert_eq!(PenSlugBinding::from_canonical_cbor(&cbor).unwrap(), binding_ep1);
+    assert_eq!(
+        PenSlugBinding::from_canonical_cbor(&cbor).unwrap(),
+        binding_ep1
+    );
 
     // Carriage inside GMK-encrypted DirectorySnapshot (Layer-0 remains 100% blind to pen_slug).
     let dir_snap = DirectorySnapshot {
@@ -930,16 +961,9 @@ fn r3_ops_2_pen_slug_binding_and_directory_carriage() {
         pen_slug_binding: Some(binding_ep1.clone()),
         ..Default::default()
     };
-    let signed_dir = SignedDirectorySnapshot::sign(
-        &pen.owner_sk,
-        pen.group_id,
-        1,
-        1,
-        1,
-        &pen.gmk,
-        &dir_snap,
-    )
-    .unwrap();
+    let signed_dir =
+        SignedDirectorySnapshot::sign(&pen.owner_sk, pen.group_id, 1, 1, 1, &pen.gmk, &dir_snap)
+            .unwrap();
     let opened = signed_dir
         .verify_and_decrypt(&pen.group_id, &pen.owner_sk.public_key(), 1, 1, &pen.gmk)
         .unwrap();
@@ -982,8 +1006,13 @@ fn r3_ops_2_pen_slug_binding_and_directory_carriage() {
     let (old_owner_sk, _) = pen.rotate_owner();
     assert!(pen.state.verify_pen_slug_binding(&binding_ep1).is_err());
     // Retired owner signing an epoch-2 binding MUST also be rejected!
-    let forged_by_retired = sign_pen_slug_binding(&old_owner_sk, pen.group_id, 2, "myfarm").unwrap();
-    assert!(pen.state.verify_pen_slug_binding(&forged_by_retired).is_err());
+    let forged_by_retired =
+        sign_pen_slug_binding(&old_owner_sk, pen.group_id, 2, "myfarm").unwrap();
+    assert!(
+        pen.state
+            .verify_pen_slug_binding(&forged_by_retired)
+            .is_err()
+    );
 
     // Active epoch-2 owner signing epoch-2 binding SUCCEEDS!
     let binding_ep2 = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 2, "myfarm").unwrap();
@@ -1086,11 +1115,14 @@ fn l4_owner_signed_directory_allowed_relay_urls_validation() {
             ..Default::default()
         };
         assert!(encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &bad_snap).is_err());
-        assert!(SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 1, &gmk, &bad_snap).is_err());
+        assert!(
+            SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 1, &gmk, &bad_snap).is_err()
+        );
 
         // Bypass high-level encrypt to ensure decrypt_directory / verify_and_decrypt ALSO fail closed!
         let raw_cbor = bad_snap.to_canonical_cbor().unwrap();
-        let raw_enc = encrypt_directory_bytes(&gmk, &group_id, 1, 1, 1, &owner_pk, &raw_cbor).unwrap();
+        let raw_enc =
+            encrypt_directory_bytes(&gmk, &group_id, 1, 1, 1, &owner_pk, &raw_cbor).unwrap();
         assert!(
             decrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &raw_enc).is_err(),
             "decrypt_directory MUST fail closed on tampered invalid relay URL {bad:?}"
@@ -1428,7 +1460,9 @@ fn c5_pen_slug_binding_status_distinguishes_active_stale_and_forged() {
     let mut pen = TestPen::new();
     let binding_ep1 = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 1, "myfarm").unwrap();
     assert_eq!(
-        pen.state.verify_pen_slug_binding_status(&binding_ep1).unwrap(),
+        pen.state
+            .verify_pen_slug_binding_status(&binding_ep1)
+            .unwrap(),
         PenSlugBindingStatus::Active
     );
 
@@ -1436,7 +1470,9 @@ fn c5_pen_slug_binding_status_distinguishes_active_stale_and_forged() {
     // while forged epoch-1 signature, forged epoch-2 signature, and future epoch fail closed.
     let (_old_owner_sk, _) = pen.rotate_owner();
     assert_eq!(
-        pen.state.verify_pen_slug_binding_status(&binding_ep1).unwrap(),
+        pen.state
+            .verify_pen_slug_binding_status(&binding_ep1)
+            .unwrap(),
         PenSlugBindingStatus::Stale {
             binding_owner_epoch: 1,
             active_owner_epoch: 2,
@@ -1462,7 +1498,9 @@ fn c5_pen_slug_binding_status_distinguishes_active_stale_and_forged() {
 
     let binding_ep2 = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 2, "myfarm").unwrap();
     assert_eq!(
-        pen.state.verify_pen_slug_binding_status(&binding_ep2).unwrap(),
+        pen.state
+            .verify_pen_slug_binding_status(&binding_ep2)
+            .unwrap(),
         PenSlugBindingStatus::Active
     );
 }

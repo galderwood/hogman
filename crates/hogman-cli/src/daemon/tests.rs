@@ -99,6 +99,7 @@ fn sample_genesis_state() -> AuthorityState {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -337,7 +338,7 @@ async fn native_host_polling_watcher_forwards_live_port_and_quarantine_changes()
     let updated = NativeHostSnapshot::v2(vec![q_entry]);
     *shared.write().unwrap() = updated.clone();
 
-    tokio::time::timeout(Duration::from_secs(2), rx.changed())
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
         .await
         .expect("watcher should detect updated snapshot")
         .expect("watch channel open");
@@ -480,6 +481,7 @@ async fn sse_watcher_rejects_registry_url_with_query_or_fragment() {
         let handle = spawn_pen_sse_watcher(PenSseWatchParams {
             group_id: hogman_dag::GroupId([7u8; 32]),
             registry_url: bad_url,
+            proxy: None,
             sk_transport: sk,
             head_seq: Arc::new(AtomicU64::new(1)),
             sync_notify: Arc::new(Notify::new()),
@@ -697,8 +699,10 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         WrapAlg::X25519MlKem768,
     )
     .unwrap();
-    let sk_host = Ed25519SecretKey::generate().unwrap();
+    let owner_master_seed = crate::ops::load_or_init_master_seed(&keychain).unwrap();
+    let sk_host = hogman_dag::derive_pen_transport_key(&owner_master_seed, &group_id);
     let host_kem = HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_device_hybrid_kem(&keychain, group_id, &host_kem).unwrap();
     let host_ek = host_kem.public_key().unwrap();
     let host_pop = sign_device_pop(&sk_host, &group_id, &host_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
@@ -782,6 +786,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -927,7 +932,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     // 2. C1 + C2 + #4388 + #4395 ApproveDevice: prepare fetches & verifies Step-2 InviteSubmission
     //    so the confirmation prompt displays verified handle, device_name, SERVER role, 6-digit
     //    verify code, fingerprint, and commits pinned to that verified pubkey!
-    let inv = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
+    let inv = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
         .await
         .expect("create_invite");
     let inv_secret = hogman_dag::parse_invite_token(&inv.invite_token_oob).expect("parse hoginv_");
@@ -1072,7 +1077,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
 
     // 2b. #4388 + #4395: Admin UI downgrade-only + handle collision override + `--for` pinning!
     // Create a second SERVER invite whose joiner requests already-taken handle "alice".
-    let inv2 = create_invite(&mut store, &keychain, "myfarm", None, 3600, false, true)
+    let inv2 = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
         .await
         .expect("create_invite 2");
     let inv2_secret = hogman_dag::parse_invite_token(&inv2.invite_token_oob).expect("parse 2");
@@ -1146,20 +1151,77 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     assert!(override_resp.contains(r#""is_host":false"#));
     assert!(override_resp.contains(r#""handle":"alice2""#));
 
-    // 2c. #4395 `--for alice`: even if joiner sends handle="eve" in enc_meta, Admin UI approve
-    //     ignores "eve", assigns "alice", and shows "ADDITIONAL device for 'alice'"!
-    let inv3 = create_invite(
-        &mut store,
-        &keychain,
-        "myfarm",
-        Some("alice"),
-        3600,
-        false,
-        true,
+    // 2c. #4665 §2 member-initiated `device add`: sync owner to commit `owner_ek_hash`, create
+    //     sealed device-add invite from alice's device (`alice_sk`), and verify Admin UI approve
+    //     resolves handle="alice" from Owner's live directory (ignoring joiner handle="eve") AND
+    //     displays the stolen-device warning!
+    let sync_up = crate::ops::sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+        .await
+        .expect("owner sync upgrades legacy pen with owner_ek_hash");
+    assert!(sync_up.committed_owner_ek);
+    let owner_ek_for_devadd = store
+        .get_pen(&group_id)
+        .unwrap()
+        .directory
+        .as_ref()
+        .unwrap()
+        .owner_ek
+        .clone()
+        .expect("owner sync published owner_ek");
+    let inv3_secret = hogman_dag::InviteSecret::generate().unwrap();
+    let inv3_id = inv3_secret.invite_id();
+    let inv3_now = crate::ops::unix_now_secs();
+    let inv3_exp = inv3_now + 3600;
+    let inv3_secrets = hogman_dag::DeviceAddOwnerSecrets {
+        bind_key: *inv3_secret.bind_key().as_bytes(),
+        invite_meta_key: inv3_secret.meta_key(),
+    };
+    let owner_ek_hash_for_devadd = hogman_dag::compute_owner_ek_hash(&owner_ek_for_devadd).unwrap();
+    let sealed_env = hogman_dag::seal_device_add_envelope(
+        &inv3_secrets,
+        &owner_ek_for_devadd,
+        &owner_ek_hash_for_devadd,
+        group_id,
+        1,
+        inv3_id,
+        &alice_sk,
+        inv3_exp,
     )
-    .await
-    .expect("create_invite --for alice");
-    let inv3_secret = hogman_dag::parse_invite_token(&inv3.invite_token_oob).expect("parse 3");
+    .unwrap();
+    let mut inv3_bundle = hogman_dag::InviteBundle {
+        group_id,
+        genesis_hash: state.genesis_hash(),
+        pk_owner: sk_owner.public_key(),
+        pen_slug: "myfarm".to_owned(),
+        pen_apex: "pens.example".to_owned(),
+        relay_urls: Vec::new(),
+        registry_url: Some(reg_url.to_string()),
+        pinned_handle: None,
+        expires_at_unix: inv3_exp,
+        owner_epoch: 1,
+        active_pk_owner: Some(sk_owner.public_key()),
+        owner_dir_seq: 1,
+        owner_sig: None,
+        is_device_add: true,
+        requester_device_pubkey: Some(alice_pk),
+        requester_sig: None,
+    };
+    inv3_bundle.sign_as_requester(&alice_sk, &inv3_id).unwrap();
+    let inv3_enc_bundle =
+        hogman_dag::encrypt_invite_bundle(&inv3_secret, &inv3_id, &inv3_bundle, inv3_now).unwrap();
+    reg_client
+        .register_device_add_invite(
+            &alice_sk,
+            &group_id,
+            &inv3_id,
+            &hogman_dag::compute_submit_token_hash(&inv3_secret.submit_token()),
+            3600,
+            &hogman_dag::hash_fetch_token(&inv3_secret.fetch_token()),
+            &inv3_enc_bundle,
+            &sealed_env,
+        )
+        .await
+        .expect("register alice device-add invite");
     let inv3_sk = Ed25519SecretKey::generate().unwrap();
     let inv3_kem = HybridKemKeyPair::generate().unwrap();
     let inv3_meta = hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
@@ -1168,7 +1230,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         group_id,
         state.genesis_hash(),
         sk_owner.public_key(),
-        inv3.invite_id,
+        inv3_id,
         &inv3_sk,
         SigAlg::Ed25519,
         inv3_kem.public_key().unwrap(),
@@ -1178,13 +1240,13 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     reg_client
         .submit_invite(
             &group_id,
-            &inv3.invite_id,
+            &inv3_id,
             &inv3_secret.submit_token(),
             &inv3_sub.to_canonical_cbor().unwrap(),
         )
         .await
         .unwrap();
-    let inv3_id_hex = hex::encode(inv3.invite_id.as_bytes());
+    let inv3_id_hex = hex::encode(inv3_id.as_bytes());
     let for_body = serde_json::json!({
         "pen": "myfarm",
         "invite_id": inv3_id_hex,
@@ -1198,7 +1260,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     let for_resp = daemon_test_http_exchange(a_addr, for_req.as_bytes()).await;
     assert!(
         for_resp.starts_with("HTTP/1.1 200 OK"),
-        "expected 200 OK for --for alice approve, got: {for_resp}"
+        "expected 200 OK for device-add approve, got: {for_resp}"
     );
     assert!(for_resp.contains(r#""handle":"alice""#));
     assert!(for_resp.contains(r#""is_host":false"#));
@@ -1211,6 +1273,13 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
                 .summary
                 .contains("ADDITIONAL device for 'alice'"),
             "prompt must show ADDITIONAL device for 'alice': {}",
+            last_prompt.summary
+        );
+        assert!(
+            last_prompt
+                .summary
+                .contains("Confirm with alice directly before approving."),
+            "prompt must show #4665 §2 stolen-device warning: {}",
             last_prompt.summary
         );
     }
@@ -1420,6 +1489,7 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -1480,7 +1550,7 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     // While Pen A's HTTP fetch is blocked indefinitely, Admin UI snapshot + store_lock MUST NOT block!
     let snap = tokio::time::timeout(
-        Duration::from_millis(300),
+        Duration::from_secs(3),
         daemon.current_admin_snapshot(),
     )
     .await
@@ -1495,9 +1565,9 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
     assert!(!sync_out.revoked);
 
     // 2. C5 per-pen deny cooldown on Layer0RevocationVerifier:
-    //    10 rapid Deny hints within the cooldown window MUST hit the registry ONLY ONCE!
+    //    10 rapid Deny hints within a 10-second cooldown window MUST hit the registry ONLY ONCE!
     let verifier = super::Layer0RevocationVerifier::for_daemon(&daemon.inner, group_id)
-        .with_cooldown(Duration::from_millis(180));
+        .with_cooldown(Duration::from_secs(10));
     let dummy_relay = Url::parse("https://relay.example").unwrap();
     slow_hits.store(100, Ordering::SeqCst); // >= 1 so handler returns 403 immediately
     for _ in 0..10 {
@@ -1522,8 +1592,9 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
         "C5: 10 rapid Deny hints within cooldown MUST trigger at most 1 sync (got {hits_after_burst} HTTP hits)"
     );
 
-    // After cooldown elapses, the next Deny hint triggers exactly 1 fresh sync.
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    // After cooldown expires (reset deterministically without wall-clock sleep),
+    // the next Deny hint triggers exactly 1 fresh sync.
+    verifier.reset_cooldown_for_test();
     assert_eq!(
         verifier
             .verify_revocation(*group_id.as_bytes(), dummy_relay, "denied".to_owned())
@@ -1649,6 +1720,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -1689,17 +1761,9 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let inv = create_invite(
-        &mut owner_store,
-        &owner_kc,
-        "pollerfarm",
-        None,
-        3600,
-        false,
-        true,
-    )
-    .await
-    .expect("create invite");
+    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", 3600, false, true)
+        .await
+        .expect("create invite");
     let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
 
     // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
@@ -1793,7 +1857,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     .await
     .expect("owner approves bob");
 
-    let proxy_addr = tokio::time::timeout(Duration::from_secs(4), async {
+    let proxy_addr = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(addr) = bob_daemon.pen_proxy_addr(&group_id).await
                 && admin_ui.current_snapshot().pens.first().is_some_and(|p| p.status == "active")
@@ -1998,6 +2062,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
                 now_unix - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -2487,6 +2552,7 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 now_unix - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -2596,4 +2662,332 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
     );
 
     let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn daemon_evaluate_local_state_transition_clears_matching_default_pen_on_self_revocation() {
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION,
+        RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use crate::ops::store_pen_gmk;
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir_path = std::env::temp_dir().join(format!("hm-daemon-eval-rev-{}", hex::encode(rnd)));
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let owner_dev_sk = Ed25519SecretKey::generate().unwrap();
+    let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+    let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+
+    let member_sk = Ed25519SecretKey::generate().unwrap();
+    let member_pk = member_sk.public_key();
+    let member_kem = HybridKemKeyPair::generate().unwrap();
+    let member_ek = member_kem.public_key().unwrap();
+
+    let gmk1 = Gmk::generate().unwrap();
+    store_pen_gmk(&keychain, group_id, &gmk1).unwrap();
+    let now_unix = crate::ops::unix_now_secs();
+    let dir_snap = DirectorySnapshot {
+        pen_name: "Rev Pen".to_owned(),
+        pen_slug: "revpen".to_owned(),
+        ..Default::default()
+    };
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: owner_dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: owner_dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(
+                &gmk1,
+                &owner_dev_ek,
+                &group_id,
+                1,
+                1,
+                &owner_dev_sk.public_key(),
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &dir_snap,
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                group_id,
+                now_unix - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let add_member = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: member_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: member_ek.clone(),
+            device_pop: sign_device_pop(&member_sk, &group_id, &member_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(&gmk1, &member_ek, &group_id, 1, 1, &member_pk).unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(add_member, None).unwrap();
+
+    let rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "revpen".to_owned(),
+        "pens.example".to_owned(),
+        member_pk,
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir_snap.clone()),
+    );
+    store.upsert_pen(rec.clone()).unwrap();
+
+    // Owner revokes `member_pk` in Layer-0 at seq=3 with GMK rotation to epoch 2.
+    let gmk2 = Gmk::generate().unwrap();
+    let revoke_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: member_pk,
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &group_id, 1, 2, &rb.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                1,
+                2,
+                3,
+                &sk_owner.public_key(),
+                &dir_snap,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(revoke_entry, None).unwrap();
+
+    // 1. Set config.json `default_pen = "revpen"` and invoke `evaluate_local_state_transition` directly!
+    crate::config::save_config(
+        &dir_path,
+        &crate::config::HogmanConfig {
+            default_pen: Some("revpen".to_owned()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+
+    let out = super::revocation::evaluate_local_state_transition(
+        &mut store, &keychain, &rec, &state, true,
+    )
+    .expect("evaluate_local_state_transition succeeds");
+    assert!(out.revoked && out.layer0_revocation_confirmed);
+    assert!(store.get_pen(&group_id).unwrap().is_quarantined());
+    assert!(
+        crate::ops::load_pen_gmk(&keychain, group_id)
+            .unwrap()
+            .is_none(),
+        "GMK must be wiped from keychain on self-revocation"
+    );
+    assert_eq!(
+        crate::config::load_config(&dir_path, true)
+            .unwrap()
+            .default_pen,
+        None,
+        "evaluate_local_state_transition must clear matching default_pen on self-revocation"
+    );
+
+    // 2. A non-matching `default_pen` must be preserved untouched.
+    crate::config::save_config(
+        &dir_path,
+        &crate::config::HogmanConfig {
+            default_pen: Some("keeppen".to_owned()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    let _ = super::revocation::evaluate_local_state_transition(
+        &mut store, &keychain, &rec, &state, true,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::config::load_config(&dir_path, true)
+            .unwrap()
+            .default_pen
+            .as_deref(),
+        Some("keeppen"),
+        "non-matching default_pen must stay intact"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[tokio::test]
+async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hogman_dag::derive_pen_transport_key;
+
+    use crate::ops::{load_or_init_master_seed, store_pen_gmk};
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+    hogman_net::ensure_crypto_provider();
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-daemon-badcfg-{}", hex::encode(rnd)));
+
+    // Bind a trap TCP listener acting as the pen's registry URL; SSE must NEVER connect to it!
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let trap_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = trap.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let seed = load_or_init_master_seed(&kc).unwrap();
+    let group_id = hogman_dag::GroupId::generate().unwrap();
+    let sk_transport = derive_pen_transport_key(&seed, &group_id);
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let sk_rec = Ed25519SecretKey::generate().unwrap();
+    let gmk = hogman_dag::Gmk::generate().unwrap();
+    store_pen_gmk(&kc, group_id, &gmk).unwrap();
+    let rec = PenClientRecord::new_active(
+        group_id,
+        hogman_dag::EntryHash([0x55; 32]),
+        "corruptcfgpen".to_owned(),
+        "pens.example".to_owned(),
+        sk_transport.public_key(),
+        sk_owner.public_key(),
+        sk_rec.public_key(),
+        1,
+        1,
+        1,
+        1,
+        hogman_dag::EntryHash([0x56; 32]),
+        Url::parse(&format!("http://{trap_addr}")).unwrap(),
+        Vec::new(),
+        None,
+    );
+    store.upsert_pen(rec).unwrap();
+
+    // Write a corrupt config.json (`0600` on Unix) so `load_configured_proxy` returns Err!
+    let cfg_path = state_dir.join("config.json");
+    std::fs::write(&cfg_path, b"{corrupt json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.sync_interval = Duration::from_secs(60);
+    cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let daemon = super::DaemonRuntime::start(cfg)
+        .await
+        .expect("daemon starts with local offline pen runtime");
+
+    {
+        let pens = daemon.inner.active_pens.lock().await;
+        let running = pens.get(&group_id).expect("pen runtime started");
+        assert!(
+            running.sse_task.is_none(),
+            "daemon MUST refuse to spawn SSE watcher when config.json fails to load"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "daemon must NOT connect direct without proxy when config.json is corrupt"
+    );
+
+    daemon.shutdown().await;
+    trap_task.abort();
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

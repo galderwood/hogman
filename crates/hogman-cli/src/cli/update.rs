@@ -3,7 +3,9 @@
 use anyhow::Context;
 use url::Url;
 
-use crate::update::{PromotionKeyring, ReleaseKeyring, apply_update, check_for_update};
+use crate::update::{
+    PromotionKeyring, ReleaseKeyring, apply_update_with_proxy, check_for_update_with_proxy,
+};
 
 use super::CliContext;
 
@@ -15,12 +17,14 @@ pub(super) async fn run_update(
 ) -> anyhow::Result<()> {
     let keyring = ReleaseKeyring::production()?;
     let promotion_keyring = PromotionKeyring::production()?;
+    let proxy = ctx.config.validated_proxy_url()?;
     let outcome = if check_only {
-        check_for_update(
+        check_for_update_with_proxy(
             &ctx.state_dir,
             releases_base_url.as_ref(),
             version.as_deref(),
             crate::CRATE_VERSION,
+            proxy.as_ref(),
             &keyring,
             &promotion_keyring,
         )
@@ -28,12 +32,13 @@ pub(super) async fn run_update(
     } else {
         let current_exe = std::env::current_exe()
             .context("cannot determine current hogman executable path for self-update")?;
-        apply_update(
+        apply_update_with_proxy(
             &ctx.state_dir,
             &current_exe,
             releases_base_url.as_ref(),
             version.as_deref(),
             crate::CRATE_VERSION,
+            proxy.as_ref(),
             &keyring,
             &promotion_keyring,
         )

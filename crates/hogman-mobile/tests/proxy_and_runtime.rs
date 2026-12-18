@@ -23,9 +23,9 @@ use hogman_dag::{
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig, RevocationAction};
-use hogman_net::{NetError, ensure_crypto_provider};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{BoxFuture, PeerConnection, PenTransport};
+use hogman_net::{NetError, ensure_crypto_provider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -68,12 +68,10 @@ fn make_scope_config(
 }
 
 /// Generates a self-signed single-SAN leaf cert for `fqdn` using `rcgen` (`aws_lc_rs`, no `ring`).
-fn generate_leaf_tls_configs(
-    fqdn: &str,
-) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+fn generate_leaf_tls_configs(fqdn: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     ensure_crypto_provider();
-    let certified = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()])
-        .expect("rcgen single-SAN cert");
+    let certified =
+        rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).expect("rcgen single-SAN cert");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
 
@@ -121,7 +119,10 @@ impl ScopeUpstreamDialer for LoopbackTcpDialer {
 
 /// Sends a `CONNECT` request and reads the HTTP status line + headers.
 async fn send_connect(stream: &mut TcpStream, req: &str) -> String {
-    stream.write_all(req.as_bytes()).await.expect("write connect");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write connect");
     stream.flush().await.expect("flush connect");
 
     let mut buf = Vec::new();
@@ -177,7 +178,9 @@ async fn blind_connect_pq_client_hello_passes_and_proxies_tls() {
     let tls_acceptor = TlsAcceptor::from(server_cfg);
 
     // Mock HTTPS upstream echoing one line over PQ TLS 1.3.
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
     let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
     let server_task = tokio::spawn(async move {
         let (tcp, _) = upstream_listener.accept().await.expect("accept upstream");
@@ -185,7 +188,9 @@ async fn blind_connect_pq_client_hello_passes_and_proxies_tls() {
         let mut req = [0u8; 64];
         let n = tls.read(&mut req).await.expect("read app data");
         assert_eq!(&req[..n], b"hello-pq-mobile");
-        tls.write_all(b"ack-pq-mobile").await.expect("write app data");
+        tls.write_all(b"ack-pq-mobile")
+            .await
+            .expect("write app data");
         tls.shutdown().await.expect("shutdown tls");
     });
 
@@ -197,13 +202,18 @@ async fn blind_connect_pq_client_hello_passes_and_proxies_tls() {
     let policy = ScopeProxyPolicy::new("home", None, TEST_APEX).expect("valid policy");
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
-    let mut tcp = TcpStream::connect(proxy.addr()).await.expect("connect proxy");
+    let mut tcp = TcpStream::connect(proxy.addr())
+        .await
+        .expect("connect proxy");
     let resp = send_connect(
         &mut tcp,
         &format!("CONNECT {fqdn}:443 HTTP/1.1\r\nHost: {fqdn}:443\r\n\r\n"),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 200"), "unexpected response: {resp:?}");
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "unexpected response: {resp:?}"
+    );
 
     let connector = TlsConnector::from(client_cfg);
     let server_name = ServerName::try_from(fqdn.to_owned()).expect("server name");
@@ -244,7 +254,9 @@ async fn blind_connect_fragmented_pq_client_hello_preserves_verbatim_trailing_by
 
     let received = Arc::new(Mutex::new(Vec::<u8>::new()));
     let received_clone = Arc::clone(&received);
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
     let upstream_addr = upstream_listener.local_addr().expect("addr");
     let expected_len = expected_wire.len();
     let server_task = tokio::spawn(async move {
@@ -263,7 +275,9 @@ async fn blind_connect_fragmented_pq_client_hello_preserves_verbatim_trailing_by
         ScopeProxyPolicy::new("home", Some("devs".to_owned()), TEST_APEX).expect("subpen policy");
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
-    let mut tcp = TcpStream::connect(proxy.addr()).await.expect("connect proxy");
+    let mut tcp = TcpStream::connect(proxy.addr())
+        .await
+        .expect("connect proxy");
     let resp = send_connect(
         &mut tcp,
         &format!("CONNECT {fqdn}:443 HTTP/1.1\r\nHost: {fqdn}:443\r\n\r\n"),
@@ -273,10 +287,14 @@ async fn blind_connect_fragmented_pq_client_hello_preserves_verbatim_trailing_by
 
     // Trickle fragmented records across multiple TCP writes, ending with trailing 0-RTT bytes.
     let mid = expected_wire.len() / 2;
-    tcp.write_all(&expected_wire[..mid]).await.expect("write part 1");
+    tcp.write_all(&expected_wire[..mid])
+        .await
+        .expect("write part 1");
     tcp.flush().await.expect("flush part 1");
     tokio::time::sleep(Duration::from_millis(15)).await;
-    tcp.write_all(&expected_wire[mid..]).await.expect("write part 2");
+    tcp.write_all(&expected_wire[mid..])
+        .await
+        .expect("write part 2");
     tcp.flush().await.expect("flush part 2");
 
     server_task.await.expect("server task");
@@ -302,7 +320,11 @@ async fn blind_connect_rejects_sni_mismatch_non_443_multi_label_and_limits() {
 
     // 1. Non-CONNECT method -> 405
     let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
-    let r = send_connect(&mut s, "GET / HTTP/1.1\r\nHost: app--home.pens.example\r\n\r\n").await;
+    let r = send_connect(
+        &mut s,
+        "GET / HTTP/1.1\r\nHost: app--home.pens.example\r\n\r\n",
+    )
+    .await;
     assert!(r.starts_with("HTTP/1.1 405"), "expected 405, got {r:?}");
 
     // 2. Non-443 port -> 403
@@ -325,7 +347,11 @@ async fn blind_connect_rejects_sni_mismatch_non_443_multi_label_and_limits() {
 
     // 4. IP literal -> 403
     let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
-    let r = send_connect(&mut s, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n").await;
+    let r = send_connect(
+        &mut s,
+        "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+    )
+    .await;
     assert!(r.starts_with("HTTP/1.1 403"), "expected 403, got {r:?}");
 
     // 5. Reserved share slug -> 403
@@ -364,7 +390,9 @@ async fn blind_connect_rejects_sni_mismatch_non_443_multi_label_and_limits() {
     )
     .await;
     assert!(r.starts_with("HTTP/1.1 200"));
-    s.write_all(&wrong_sni_hello).await.expect("write wrong sni");
+    s.write_all(&wrong_sni_hello)
+        .await
+        .expect("write wrong sni");
     let mut drain = [0u8; 16];
     let n = s.read(&mut drain).await.expect("read eof");
     assert_eq!(n, 0, "proxy must close immediately on SNI mismatch");
@@ -439,7 +467,9 @@ async fn end_to_end_iroh_alpn_web_pq_tls_and_quarantine_teardown() {
         load_ssl_cert_file: false,
     };
     host_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().expect("loopback")];
-    let host_ep = ManagedPenEndpoint::bind(host_ep_cfg).await.expect("bind host ep");
+    let host_ep = ManagedPenEndpoint::bind(host_ep_cfg)
+        .await
+        .expect("bind host ep");
     let host_addr = host_ep.local_addr();
 
     let host_ep_clone = Arc::clone(&host_ep);
@@ -479,7 +509,10 @@ async fn end_to_end_iroh_alpn_web_pq_tls_and_quarantine_teardown() {
     };
     let scope_cfg = make_scope_config(pen_id, "home", None, vec![route]);
     let expected_pk_recovery = scope_cfg.pk_recovery;
-    let (scope_id, port) = runtime.start_scope_async(scope_cfg).await.expect("start scope");
+    let (scope_id, port) = runtime
+        .start_scope_async(scope_cfg)
+        .await
+        .expect("start scope");
 
     let mut tcp = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -607,10 +640,19 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
         "Pen A loopback port must be closed before Pen B starts"
     );
     assert!(TcpStream::connect(("127.0.0.1", port_a)).await.is_err());
-    assert!(TcpStream::connect(("127.0.0.1", switched.active_port)).await.is_ok());
+    assert!(
+        TcpStream::connect(("127.0.0.1", switched.active_port))
+            .await
+            .is_ok()
+    );
 
     // Pen A endpoint deactivated and Pen A GMK zeroized; only Pen B endpoint active.
-    assert!(runtime.endpoint_manager().get_active(pen_a.as_bytes()).is_none());
+    assert!(
+        runtime
+            .endpoint_manager()
+            .get_active(pen_a.as_bytes())
+            .is_none()
+    );
     assert!(
         !runtime
             .preserved_identity(&pen_a)
@@ -618,7 +660,12 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
             .has_gmk_in_memory,
         "Pen A GMK must be zeroized when switching away to Pen B"
     );
-    assert!(runtime.endpoint_manager().get_active(pen_b.as_bytes()).is_some());
+    assert!(
+        runtime
+            .endpoint_manager()
+            .get_active(pen_b.as_bytes())
+            .is_some()
+    );
 
     // Verify strict event ordering: ScopeStopped("pena") precedes ScopeStarted("penb") precedes PenSwitched.
     let events = recorder.events.lock().expect("lock").clone();
@@ -692,8 +739,14 @@ async fn subpen_kick_vs_root_pen_kick_isolation_and_identity_preservation() {
     sub_cfg.transport_secret_key_hex = transport_hex;
     sub_cfg.pk_recovery = pk_recovery;
 
-    let (root_id, root_port) = runtime.start_scope_async(root_cfg).await.expect("start root");
-    let (sub_id, sub_port) = runtime.start_scope_async(sub_cfg).await.expect("start subpen");
+    let (root_id, root_port) = runtime
+        .start_scope_async(root_cfg)
+        .await
+        .expect("start root");
+    let (sub_id, sub_port) = runtime
+        .start_scope_async(sub_cfg)
+        .await
+        .expect("start subpen");
     assert_eq!(root_id, "family");
     assert_eq!(sub_id, "family/kids");
     assert_ne!(root_port, sub_port);
@@ -706,7 +759,10 @@ async fn subpen_kick_vs_root_pen_kick_isolation_and_identity_preservation() {
         .on_revoked_async(&sub_id, "subpen-removed")
         .await
         .expect("subpen revoke");
-    assert_eq!(sub_report.quarantined_scopes, vec!["family/kids".to_owned()]);
+    assert_eq!(
+        sub_report.quarantined_scopes,
+        vec!["family/kids".to_owned()]
+    );
     assert!(sub_report.gmk_zeroized);
     assert!(sub_report.identity_preserved);
     assert!(TcpStream::connect(("127.0.0.1", sub_port)).await.is_err());
@@ -738,7 +794,12 @@ async fn subpen_kick_vs_root_pen_kick_isolation_and_identity_preservation() {
     assert!(matches!(err, MobileError::Quarantined(_)));
 
     // Only explicit user deletion removes the preserved identity keypair & pk_recovery pin.
-    assert!(runtime.delete_pen_identity_async(pen_id).await.expect("delete"));
+    assert!(
+        runtime
+            .delete_pen_identity_async(pen_id)
+            .await
+            .expect("delete")
+    );
     assert!(runtime.preserved_identity(&pen_id).is_none());
     runtime.shutdown_async().await.expect("shutdown");
 }
@@ -789,7 +850,9 @@ async fn blind_connect_rejects_missing_sni_client_hello() {
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200"));
-    s.write_all(&no_sni_hello).await.expect("write no-sni hello");
+    s.write_all(&no_sni_hello)
+        .await
+        .expect("write no-sni hello");
     let mut drain = [0u8; 16];
     let n = s.read(&mut drain).await.unwrap_or(0);
     assert_eq!(n, 0, "ClientHello without SNI must be rejected immediately");
@@ -826,7 +889,9 @@ async fn quarantine_immediately_severs_active_streaming_tunnel() {
         .await
         .expect("start scope");
 
-    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let mut tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
     let resp = send_connect(
         &mut tcp,
         &format!("CONNECT {fqdn}:443 HTTP/1.1\r\nHost: {fqdn}:443\r\n\r\n"),
@@ -894,7 +959,11 @@ async fn relay_policy_fails_closed_without_allowed_relays_and_pins_custom_relay(
         .map(|u| u.to_string())
         .collect();
     assert_eq!(relays, vec!["https://relay-1.example.invalid/"]);
-    assert!(relays.iter().all(|u| !u.contains("iroh.network") && !u.contains("n0.computer")));
+    assert!(
+        relays
+            .iter()
+            .all(|u| !u.contains("iroh.network") && !u.contains("n0.computer"))
+    );
 
     runtime.stop_scope_async(&scope_id).await.expect("stop");
     runtime.shutdown_async().await.expect("shutdown");
@@ -913,10 +982,18 @@ async fn stop_scope_zeroizes_pen_gmk_when_last_scope_stops() {
     sub_cfg.transport_secret_key_hex = transport_hex;
     sub_cfg.pk_recovery = pk_recovery;
 
-    let (root_id, _) = runtime.start_scope_async(root_cfg).await.expect("start root");
+    let (root_id, _) = runtime
+        .start_scope_async(root_cfg)
+        .await
+        .expect("start root");
     let (sub_id, _) = runtime.start_scope_async(sub_cfg).await.expect("start sub");
 
-    assert!(runtime.preserved_identity(&pen_id).unwrap().has_gmk_in_memory);
+    assert!(
+        runtime
+            .preserved_identity(&pen_id)
+            .unwrap()
+            .has_gmk_in_memory
+    );
 
     // Stopping one scope while another remains active keeps the pen endpoint & GMK live.
     runtime.stop_scope_async(&sub_id).await.expect("stop sub");
@@ -964,13 +1041,21 @@ async fn concurrent_background_and_foreground_transitions_never_leave_inconsiste
                 !sc.listener_running,
                 "loopback proxy must never remain bound when backgrounded"
             );
-            assert!(TcpStream::connect(("127.0.0.1", sc.bound_port)).await.is_err());
+            assert!(
+                TcpStream::connect(("127.0.0.1", sc.bound_port))
+                    .await
+                    .is_err()
+            );
         } else {
             assert!(
                 sc.listener_running,
                 "loopback proxy must be running when foregrounded"
             );
-            assert!(TcpStream::connect(("127.0.0.1", sc.bound_port)).await.is_ok());
+            assert!(
+                TcpStream::connect(("127.0.0.1", sc.bound_port))
+                    .await
+                    .is_ok()
+            );
         }
     }
 
@@ -997,7 +1082,9 @@ async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_con
         load_ssl_cert_file: false,
     };
     host_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().expect("loopback")];
-    let host_ep = ManagedPenEndpoint::bind(host_ep_cfg).await.expect("bind host ep");
+    let host_ep = ManagedPenEndpoint::bind(host_ep_cfg)
+        .await
+        .expect("bind host ep");
     let host_addr = host_ep.local_addr();
 
     let host_ep_clone = Arc::clone(&host_ep);
@@ -1056,7 +1143,9 @@ async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_con
     let (_, bad_client_cfg) = generate_leaf_tls_configs(fqdn_bad);
     let dead_hello = capture_pq_client_hello(fqdn_bad, bad_client_cfg);
     let slow_dial_task = tokio::spawn(async move {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
         let r = send_connect(
             &mut s,
             &format!("CONNECT {fqdn_bad}:443 HTTP/1.1\r\nHost: {fqdn_bad}:443\r\n\r\n"),
@@ -1077,7 +1166,9 @@ async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_con
     let connector = TlsConnector::from(client_cfg);
     for msg in [b"req-1".as_slice(), b"req-2".as_slice()] {
         let res = tokio::time::timeout(Duration::from_secs(4), async {
-            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+            let mut tcp = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
             let r = send_connect(
                 &mut tcp,
                 &format!("CONNECT {fqdn_ok}:443 HTTP/1.1\r\nHost: {fqdn_ok}:443\r\n\r\n"),
@@ -1203,6 +1294,7 @@ impl Layer0PenFixture {
                         - 60,
                 )
                 .expect("genesis freshness"),
+                owner_ek_hash: None,
             })),
         }
         .sign(&sk_owner)
@@ -1330,6 +1422,7 @@ impl Layer0PenFixture {
                         - 60,
                 )
                 .expect("alt genesis freshness"),
+                owner_ek_hash: None,
             })),
         }
         .sign(&self.sk_owner)
@@ -1338,7 +1431,8 @@ impl Layer0PenFixture {
             alt_genesis.entry_hash().expect("alt hash"),
             self.genesis_hash
         );
-        let alt_state = AuthorityState::from_genesis(alt_genesis.clone()).expect("alt from_genesis");
+        let alt_state =
+            AuthorityState::from_genesis(alt_genesis.clone()).expect("alt from_genesis");
         (alt_genesis, alt_state)
     }
 
@@ -1405,6 +1499,7 @@ impl Layer0PenFixture {
                 key_commit: kc,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
             })),
         }
         .sign(&self.sk_owner)
@@ -1508,15 +1603,24 @@ async fn swinherd_4324_1_bare_relay_deny_keeps_active_member_running_and_preserv
         .iter()
         .find(|s| s.scope_id == scope_id)
         .expect("scope snapshot");
-    assert!(!sc.quarantined, "active member scope must NOT be quarantined");
+    assert!(
+        !sc.quarantined,
+        "active member scope must NOT be quarantined"
+    );
     assert!(sc.has_gmk_in_memory, "scope GMK must remain intact in RAM");
     assert!(sc.listener_running, "loopback proxy must stay running");
 
     let pen_snap = runtime
         .preserved_identity(&pen.pen_id)
         .expect("pen identity snapshot");
-    assert!(!pen_snap.pen_quarantined, "active pen must NOT be quarantined");
-    assert!(pen_snap.has_gmk_in_memory, "pen GMK must remain intact in RAM");
+    assert!(
+        !pen_snap.pen_quarantined,
+        "active pen must NOT be quarantined"
+    );
+    assert!(
+        pen_snap.has_gmk_in_memory,
+        "pen GMK must remain intact in RAM"
+    );
     assert!(pen_snap.endpoint_active, "pen endpoint must stay active");
     assert!(
         TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
@@ -1546,7 +1650,11 @@ async fn swinherd_4324_1_bare_relay_deny_keeps_active_member_running_and_preserv
         .expect("unseeded identity");
     assert!(!unseeded_snap.pen_quarantined);
     assert!(unseeded_snap.has_gmk_in_memory);
-    assert!(TcpStream::connect(("127.0.0.1", unseeded_port)).await.is_ok());
+    assert!(
+        TcpStream::connect(("127.0.0.1", unseeded_port))
+            .await
+            .is_ok()
+    );
 
     // ZERO ScopeQuarantined events may have been emitted.
     let events = recorder.events.lock().expect("lock").clone();
@@ -1581,11 +1689,20 @@ async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_do
     // Before Layer-0 RevokeDevice: relay Deny is ignored (KeepRunning).
     assert_eq!(
         verifier
-            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "early-deny".to_owned())
+            .verify_revocation(
+                *pen.pen_id.as_bytes(),
+                relay.clone(),
+                "early-deny".to_owned()
+            )
             .await,
         RevocationAction::KeepRunning
     );
-    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
+    assert!(
+        runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .has_gmk_in_memory
+    );
 
     // Apply a real owner-signed Layer-0 RevokeDevice entry for this mobile device.
     let revoke_entry = pen.sign_revoke_mobile();
@@ -1597,7 +1714,11 @@ async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_do
 
     // Now MobileRevocationVerifier MUST confirm revocation, wipe GMK, quarantine, and ShutdownEndpoint!
     let action = verifier
-        .verify_revocation(*pen.pen_id.as_bytes(), relay, "revoked-in-layer0".to_owned())
+        .verify_revocation(
+            *pen.pen_id.as_bytes(),
+            relay,
+            "revoked-in-layer0".to_owned(),
+        )
         .await;
     assert_eq!(action, RevocationAction::ShutdownEndpoint);
 
@@ -1607,7 +1728,10 @@ async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_do
         .iter()
         .find(|s| s.scope_id == scope_id)
         .expect("scope snapshot");
-    assert!(sc.quarantined, "scope must be quarantined after Layer-0 RevokeDevice");
+    assert!(
+        sc.quarantined,
+        "scope must be quarantined after Layer-0 RevokeDevice"
+    );
     assert!(!sc.has_gmk_in_memory, "scope GMK must be zeroized");
     assert!(!sc.listener_running, "loopback proxy must be torn down");
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
@@ -1617,7 +1741,10 @@ async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_do
         .expect("preserved identity must remain intact");
     assert!(pen_snap.pen_quarantined);
     assert!(!pen_snap.has_gmk_in_memory, "pen GMK must be zeroized");
-    assert!(!pen_snap.endpoint_active, "pen endpoint must be deactivated");
+    assert!(
+        !pen_snap.endpoint_active,
+        "pen endpoint must be deactivated"
+    );
     assert_eq!(pen_snap.device_public_key, pen.mobile_sk.public_key());
     assert_eq!(pen_snap.pk_recovery, pen.rec_bundle.pk_recovery);
 
@@ -1650,7 +1777,8 @@ async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_do
 }
 
 #[tokio::test]
-async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline_or_fake_pen_swap() {
+async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline_or_fake_pen_swap()
+{
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
     let pen = Layer0PenFixture::create();
     let (_scope_id, port) = runtime
@@ -1672,13 +1800,27 @@ async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline
     })));
     assert_eq!(
         verifier
-            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "offline-deny".to_owned())
+            .verify_revocation(
+                *pen.pen_id.as_bytes(),
+                relay.clone(),
+                "offline-deny".to_owned()
+            )
             .await,
         RevocationAction::KeepRunning
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
-    assert!(!runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+    assert!(
+        runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .has_gmk_in_memory
+    );
+    assert!(
+        !runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .pen_quarantined
+    );
 
     // Case B: Compromised syncer serving an alternate Genesis under the SAME deterministic
     // GroupId (different genesis_hash that omits our mobile device) -> REJECTED by pin check!
@@ -1714,8 +1856,18 @@ async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline
         RevocationAction::KeepRunning,
         "alternate Genesis violating pinned genesis_hash MUST NOT quarantine active pen"
     );
-    assert!(cold_runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
-    assert!(!cold_runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+    assert!(
+        cold_runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .has_gmk_in_memory
+    );
+    assert!(
+        !cold_runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .pen_quarantined
+    );
     cold_runtime.shutdown_async().await.expect("shutdown cold");
 
     // Also test a forged/invalid-signature RevokeDevice entry delivered by a compromised syncer
@@ -1728,13 +1880,27 @@ async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline
     })));
     assert_eq!(
         verifier
-            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "forged-revoke".to_owned())
+            .verify_revocation(
+                *pen.pen_id.as_bytes(),
+                relay.clone(),
+                "forged-revoke".to_owned()
+            )
             .await,
         RevocationAction::KeepRunning,
         "forged RevokeDevice from compromised syncer MUST NOT quarantine active pen"
     );
-    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
-    assert!(!runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+    assert!(
+        runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .has_gmk_in_memory
+    );
+    assert!(
+        !runtime
+            .preserved_identity(&pen.pen_id)
+            .unwrap()
+            .pen_quarantined
+    );
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
 
     // Case C: Syncer delivers a REAL owner-signed Layer-0 RevokeDevice entry -> verified, wipes GMK, shuts down!
@@ -1774,12 +1940,17 @@ async fn swinherd_4324_1_layer0_frozen_pen_and_genesis_pin_min_owner_epoch() {
     let err = high_epoch_pin
         .verify_state(pen.pen_id, &pen.state)
         .expect_err("epoch 1 must be rejected against min_owner_epoch = 2");
-    assert!(matches!(err, MobileError::Dag(DagError::RollbackRejected(_))));
+    assert!(matches!(
+        err,
+        MobileError::Dag(DagError::RollbackRejected(_))
+    ));
 
     // Wrong Genesis hash (alternate Genesis under same deterministic GroupId) and wrong
     // pk_owner pin MUST both be rejected via verify_genesis_and_epoch_pin.
     let (_alt_genesis, alt_state) = pen.alternate_genesis_same_group();
-    let wrong_owner = Ed25519SecretKey::generate().expect("wrong owner").public_key();
+    let wrong_owner = Ed25519SecretKey::generate()
+        .expect("wrong owner")
+        .public_key();
     let wrong_owner_pin = PenGenesisPin::new(pen.genesis_hash, wrong_owner, 1).expect("pin");
     assert!(matches!(
         wrong_owner_pin.verify_state(pen.pen_id, &pen.state),
@@ -1793,7 +1964,10 @@ async fn swinherd_4324_1_layer0_frozen_pen_and_genesis_pin_min_owner_epoch() {
     let swap_err = runtime
         .set_pen_authority_state(pen.pen_id, alt_state)
         .expect_err("alternate Genesis state must fail verify_genesis_and_epoch_pin");
-    assert!(matches!(swap_err, MobileError::Dag(DagError::Unauthorized(_))));
+    assert!(matches!(
+        swap_err,
+        MobileError::Dag(DagError::Unauthorized(_))
+    ));
 
     // Real pen state passes pin verification and starts active.
     let (_scope_id, port) = runtime
@@ -1811,7 +1985,10 @@ async fn swinherd_4324_1_layer0_frozen_pen_and_genesis_pin_min_owner_epoch() {
         .expect_err("active-epoch equivocation must return DagError::Equivocation");
     assert!(matches!(
         equiv_err,
-        MobileError::Dag(DagError::Equivocation { owner_epoch: 1, seq: 2 })
+        MobileError::Dag(DagError::Equivocation {
+            owner_epoch: 1,
+            seq: 2
+        })
     ));
     assert!(
         runtime
@@ -1958,7 +2135,10 @@ async fn i127_m2_absent_device_preserves_gmk_and_keeps_running_while_revoked_and
         unpinned_rt.pen_authority_state(&pen.pen_id).is_none(),
         "ColdStartSpine without a Genesis pin MUST fail closed and not install unpinned state"
     );
-    unpinned_rt.shutdown_async().await.expect("shutdown unpinned");
+    unpinned_rt
+        .shutdown_async()
+        .await
+        .expect("shutdown unpinned");
 
     // Now syncer delivers AddDevice (seq 2) + RevokeDevice (seq 3) -> MUST wipe GMK and ShutdownEndpoint!
     let revoke_entry = pen.sign_revoke_mobile();

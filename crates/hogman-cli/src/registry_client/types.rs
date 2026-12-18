@@ -3,8 +3,8 @@
 use std::fmt;
 
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedHostShares, SignedLogEntry,
-    SignupAdmissionVoucher, WrappedGmk,
+    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, InviteId, SignedHostShares,
+    SignedLogEntry, SignupAdmissionVoucher, WrappedGmk,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -95,6 +95,35 @@ pub(super) struct RegisterInviteRequest {
     pub(super) fetch_token_hash_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) enc_bundle_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sealed_device_add_envelope_cbor_hex: Option<String>,
+}
+
+/// Pending member-initiated `device add` invite returned by `GET /v2/pens/{group_id}/invites`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeviceAddInviteItem {
+    pub invite_id: InviteId,
+    pub requester_device_pubkey: Ed25519PublicKey,
+    pub sealed_device_add_envelope_cbor: Vec<u8>,
+    pub step2_submission_cbor: Option<Vec<u8>>,
+    pub expires_at_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WirePendingDeviceAddInvite {
+    pub(super) invite_id: String,
+    pub(super) requester_device_pubkey: String,
+    pub(super) sealed_device_add_envelope_cbor_hex: String,
+    #[serde(default)]
+    pub(super) submission_cbor_hex: Option<String>,
+    pub(super) expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireListPendingDeviceAddInvitesResponse {
+    pub(super) group_id: String,
+    #[serde(default)]
+    pub(super) invites: Vec<WirePendingDeviceAddInvite>,
 }
 
 /// Wire request body for `POST /v2/invites/{invite_id}/bundle`.

@@ -18,11 +18,11 @@ pub mod windows_acl;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use windows_acl::verify_windows_staging_dir_acl;
 pub use windows_acl::{
     WINDOWS_FORBIDDEN_WRITE_MASK, WINDOWS_TRUSTED_INSTALLER_SID, strip_windows_verbatim_prefix,
     strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
 };
-pub(crate) use windows_acl::verify_windows_staging_dir_acl;
 
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -373,12 +373,8 @@ pub(crate) fn verify_executable_binary_for_uid(
         }
     }
 
-    let canon = std::fs::canonicalize(raw_path).with_context(|| {
-        format!(
-            "cannot resolve binary path '{}'",
-            raw_path.display()
-        )
-    })?;
+    let canon = std::fs::canonicalize(raw_path)
+        .with_context(|| format!("cannot resolve binary path '{}'", raw_path.display()))?;
     let _ = path_to_safe_utf8("canonical binary", &canon)?;
     if !canon.is_absolute() {
         bail!(
@@ -388,9 +384,8 @@ pub(crate) fn verify_executable_binary_for_uid(
     }
 
     // Reject symlinks/non-regular files prior to opening (prevents hanging on FIFOs/devices).
-    let lmeta = std::fs::symlink_metadata(&canon).with_context(|| {
-        format!("cannot stat binary '{}'", canon.display())
-    })?;
+    let lmeta = std::fs::symlink_metadata(&canon)
+        .with_context(|| format!("cannot stat binary '{}'", canon.display()))?;
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
         bail!(
             "refusing binary '{}': must be a regular file",
@@ -544,9 +539,10 @@ fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf>
             "refusing non-absolute binary path '{raw_str}': service and native-host binaries must use an absolute path"
         );
     }
-    let canon = strip_windows_verbatim_prefix(&std::fs::canonicalize(raw_path).with_context(
-        || format!("cannot resolve binary path '{}'", raw_path.display()),
-    )?);
+    let canon = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(raw_path)
+            .with_context(|| format!("cannot resolve binary path '{}'", raw_path.display()))?,
+    );
     let _ = path_to_safe_utf8("canonical binary", &canon)?;
     let meta = std::fs::metadata(&canon)?;
     if !meta.is_file() {
@@ -622,15 +618,12 @@ pub(crate) fn atomic_write_verified_file(
     file_mode: u32,
     create_dir_mode: u32,
 ) -> anyhow::Result<()> {
-    let base_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "refusing to write '{}': path must end in a valid UTF-8 filename",
-                target.display()
-            )
-        })?;
+    let base_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "refusing to write '{}': path must end in a valid UTF-8 filename",
+            target.display()
+        )
+    })?;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -668,11 +661,8 @@ pub(crate) fn atomic_write_verified_file(
     verify_existing_regular_target(target)?;
 
     let mut rand_suffix = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(
-        &aws_lc_rs::rand::SystemRandom::new(),
-        &mut rand_suffix,
-    )
-    .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
     let tmp_path = parent.join(format!(".{base_name}.tmp-{}", hex::encode(rand_suffix)));
     rand_suffix.zeroize();
 
@@ -726,10 +716,7 @@ fn verify_existing_regular_target(target: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to overwrite symlink '{}'",
-                    target.display()
-                );
+                bail!("refusing to overwrite symlink '{}'", target.display());
             }
             if !meta.file_type().is_file() {
                 bail!(
@@ -783,10 +770,7 @@ pub(crate) fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool
                 bail!("refusing to remove symlink '{}'", target.display());
             }
             if !meta.file_type().is_file() {
-                bail!(
-                    "refusing to remove non-regular file '{}'",
-                    target.display()
-                );
+                bail!("refusing to remove non-regular file '{}'", target.display());
             }
             #[cfg(unix)]
             {
@@ -866,7 +850,9 @@ pub fn resolve_service_binary(
     match kind {
         ServiceKind::Daemon => match binary_override {
             Some(path) => Ok(path),
-            None => std::env::current_exe().context("cannot determine current hogman executable path"),
+            None => {
+                std::env::current_exe().context("cannot determine current hogman executable path")
+            }
         },
         ServiceKind::Hostd => {
             if let Some(path) = hostd_binary_override.or(binary_override) {

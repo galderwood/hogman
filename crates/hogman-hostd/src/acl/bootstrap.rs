@@ -313,6 +313,7 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
     let ca_report = load_ca_bundle(&cfg.ca_bundle, None, now_unix)?;
 
     let mut client_builder = reqwest::Client::builder()
+        .no_proxy()
         .https_only(!watch_cfg.allow_insecure_http)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))

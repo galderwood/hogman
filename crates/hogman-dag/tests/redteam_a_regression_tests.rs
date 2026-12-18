@@ -27,13 +27,12 @@ use hogman_dag::crypto::{
 use hogman_dag::log::{
     AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, EmitCheckpointOp, GenesisOp,
     GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp,
-    RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, UnsignedLogEntry,
+    RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp,
+    UnsignedLogEntry,
 };
 use hogman_dag::names::compute_dns_scope_commit;
 use hogman_dag::recovery::GeneratedRecoveryBundle;
-use hogman_dag::state::{
-    AcmeGrantCheck, AuthorityState, EntryVerifier, StrictV2Verifier,
-};
+use hogman_dag::state::{AcmeGrantCheck, AuthorityState, EntryVerifier, StrictV2Verifier};
 use hogman_dag::{DagError, PROTOCOL_VERSION, Result};
 
 struct TestDevice {
@@ -165,6 +164,7 @@ impl PenHarness {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -278,6 +278,7 @@ impl PenHarness {
                 key_commit: kc,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: BTreeSet::new(),
             })),
         )
     }
@@ -332,6 +333,17 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
     );
     fx.state.apply_entry(e4, None).unwrap();
 
+    // Add host to sub1 before issuing Sub-Pen CertGrants (S3).
+    let e4b = fx.sign_next(
+        &admin.sk,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: host.pk,
+        }),
+    );
+    fx.state.apply_entry(e4b, None).unwrap();
+
     // Admin issues g_admin; Owner issues g_owner_sub and g_owner_root.
     let g_admin = GrantId::generate().unwrap();
     let e5 = fx.sign_next(
@@ -357,10 +369,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
         }),
     );
     fx.state.apply_entry(e5, None).unwrap();
-    assert_eq!(
-        fx.state.active_grants()[&g_admin].issuer_pubkey,
-        admin.pk
-    );
+    assert_eq!(fx.state.active_grants()[&g_admin].issuer_pubkey, admin.pk);
 
     let g_owner_sub = GrantId::generate().unwrap();
     let e6 = fx.sign_next(
@@ -426,7 +435,9 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
         decoded_blob.active_grants[&g_root].issuer_pubkey,
         fx.owner_sk.public_key()
     );
-    fx.state.apply_entry(cp_entry.clone(), Some(cp_blob.clone())).unwrap();
+    fx.state
+        .apply_entry(cp_entry.clone(), Some(cp_blob.clone()))
+        .unwrap();
 
     // All three grants succeed before revocation.
     fx.state
@@ -560,6 +571,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -622,6 +634,17 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     );
     fx.state.apply_entry(e4, None).unwrap();
 
+    // Add host to sub1 before issuing Sub-Pen CertGrant g1 (S3).
+    let e4b = fx.sign_next(
+        &admin.sk,
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: sub1,
+            device_pubkey: host.pk,
+        }),
+    );
+    fx.state.apply_entry(e4b, None).unwrap();
+
     let g1 = GrantId::generate().unwrap();
     let e5 = fx.sign_next(
         &admin.sk,
@@ -647,7 +670,8 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     );
     fx.state.apply_entry(e5, None).unwrap();
 
-    // seq 6: SPINE OP RotateRecoveryKey (must survive GC!)
+    // SPINE OP RotateRecoveryKey (must survive GC!)
+    let rot_rec_seq = fx.state.head_seq() + 1;
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let gmk_ep2 = fx.state.max_seen_gmk_epoch() + 1;
@@ -666,7 +690,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
         &fx.group_id,
         1,
         gmk_ep2,
-        6,
+        rot_rec_seq,
         &fx.owner_sk.public_key(),
         &DirectorySnapshot::default(),
     )
@@ -682,7 +706,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let e6_rot_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: 6,
+        seq: rot_rec_seq,
         prev_hash: fx.state.head_hash(),
         owner_epoch: 1,
         recovery_epoch: 2,
@@ -727,7 +751,9 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let e7 = fx.make_add_device(&fx.owner_sk, &d3, false, SigAlg::Ed25519);
     fx.state.apply_entry(e7, None).unwrap();
 
-    // seq 8: SPINE OP RotateOwner (signed by rec2, installs own2, revokes d3!)
+    // SPINE OP RotateOwner (signed by rec2, installs own2, revokes d3!)
+    let rb_seq = fx.state.head_seq();
+    let rot_own_seq = rb_seq + 1;
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk3 = Gmk::generate().unwrap();
     let gmk_ep3 = fx.state.max_seen_gmk_epoch() + 1;
@@ -746,7 +772,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
         &fx.group_id,
         2,
         gmk_ep3,
-        8,
+        rot_own_seq,
         &rec2.pk_recovery,
         &DirectorySnapshot::default(),
     )
@@ -756,7 +782,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let e8_rot_own = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: 8,
+        seq: rot_own_seq,
         prev_hash: fx.state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 2,
@@ -768,7 +794,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 7,
+            rollback_to_seq: rb_seq,
             revoked_device_pubkeys: rev_d3,
             gmk_epoch: gmk_ep3,
             key_commit: kc3,
@@ -785,7 +811,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 fx.group_id,
                 2,
                 2,
-                7,
+                rb_seq,
                 *fx.state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -794,6 +820,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1049,6 +1076,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1417,6 +1445,7 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1510,6 +1539,7 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
+        owner_ek: None,
     };
     let canon_bytes = snap.to_canonical_cbor().unwrap();
     assert_eq!(

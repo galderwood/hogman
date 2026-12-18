@@ -41,6 +41,10 @@ hogman approve --pen myfarm      # on the owner device
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman admin` whenever you want the local web dashboard.
 
+## Configuration
+
+Optional local defaults live in `~/.hogman/config.json` (`0600` permissions), supporting `default_pen` (also manageable via `hogman pen use`), `device_name`, and `proxy` (`http://` or `https://` only; loopback targets bypass the proxy). Ambient `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment variables are ignored.
+
 ## Workspace Layout
 
 | Crate | Type | Role |

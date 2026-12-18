@@ -25,11 +25,18 @@ use crate::crypto::random_bytes;
 use crate::{DagError, INVITE_ID_LEN, Result};
 
 mod bundle;
+mod device_add;
 mod kdf;
 mod submission;
 
 pub use bundle::{
-    EncryptedInviteBundle, InviteBundle, decrypt_invite_bundle, encrypt_invite_bundle,
+    EncryptedInviteBundle, INVITE_BUNDLE_OWNER_SIG_DOMAIN, INVITE_BUNDLE_REQUESTER_SIG_DOMAIN,
+    InviteBundle, decrypt_invite_bundle, encrypt_invite_bundle,
+};
+pub use device_add::{
+    DEVICE_ADD_AAD_DOMAIN, DEVICE_ADD_CT_LEN, DEVICE_ADD_ENVELOPE_SIG_DOMAIN,
+    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_KEM_DOMAIN, DEVICE_ADD_SECRETS_LEN,
+    DeviceAddOwnerSecrets, SealedDeviceAddEnvelope, seal_device_add_envelope,
 };
 pub use kdf::{
     compute_submit_token_hash, derive_bind_key, derive_fetch_token, derive_invite_id,

@@ -1,5 +1,6 @@
 //! Pen lifecycle command handlers: `init` and `recover`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
@@ -10,46 +11,64 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, RecoveryPhrase, SigAlg, SignedDirectorySnapshot, SignedLogEntry,
-    SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg, compute_key_commit,
-    derive_pen_transport_key, encrypt_directory, normalize_member_handle, sign_device_pop,
+    AuthorityState, CanonicalCbor, DefaultDeviceNameProposal, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp,
+    MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, SigAlg, SignedDirectorySnapshot,
+    SignedLogEntry, SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg, compute_key_commit,
+    compute_owner_ek_hash, derive_pen_transport_key, encrypt_directory,
+    normalize_and_validate_device_name, normalize_member_handle, sign_device_pop,
     sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str,
     wrap_gmk,
 };
 
+use crate::config::{
+    HogmanConfig, config_path, load_config, resolve_effective_pen_arg, save_config,
+};
 use crate::ops::{
     apply_pinned_relay_hint, canonical_relay_url_str, collect_directory_relay_urls,
-    load_owner_secret_key, load_verified_pen_gmk, mint_and_store_freshness_attestation,
-    mint_freshness_attestation_for_state, resolve_pen, set_pen_relays, unix_now_secs,
+    ensure_owner_ek_on_directory, load_owner_secret_key, load_verified_pen_gmk,
+    mint_freshness_attestation_for_state, recover_rotate_owner, rename_member, resolve_pen,
+    set_pen_relays, store_owner_kem_keypair, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus, assert_owner_transport_key_separation,
-    find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
-    is_loopback_control_plane_host, load_authority_state_from_file_with_pin,
-    validate_control_plane_url,
+    PenLifecycleStatus, assert_owner_transport_key_separation, format_reactivated_devices_warning,
+    is_loopback_control_plane_host, validate_control_plane_url,
 };
 
 use super::admission::{
-    admit_pen_via_signup, read_admission_voucher_file, read_claim_code_file,
-    read_claim_code_stdin_or_prompt, validate_signup_email, validate_signup_url,
+    DEFAULT_SIGNUP_URL, admit_pen_via_signup_with_proxy, read_admission_voucher_file,
+    read_claim_code_file, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
+    validate_signup_email, validate_signup_url,
 };
-use super::terminal::default_device_name;
+use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::terminal::{
+    prompt_device_name_proposal_with_io, prompt_handle_with_io, prompt_pen_name_with_io,
+    propose_default_device_name_with_config, resolve_default_device_name_non_interactive,
+    sanitize_cli_display,
+};
 use super::{
-    CliContext, PenCommand, load_or_init_master_seed, parse_and_validate_relays,
+    CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, MemberCommand, PenCommand,
+    load_or_init_master_seed, note_implicit_pen, parse_and_validate_relays,
     store_device_hybrid_kem, store_pen_gmk,
 };
 
+/// Exact reassurance printed whenever `hogman init` (or `pen register`) fails BEFORE redeeming
+/// a supplied `PIG-XXXX-XXXX` sign-up code (`#4649`).
+pub const CLAIM_CODE_UNUSED_NOTICE: &str = "Your sign-up code was NOT used; it is still valid.";
+
+/// Warning emitted on stderr when a `PIG-XXXX-XXXX` sign-up code is passed via argv (`#4651` inv. 10).
+pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "Warning: passing a sign-up code on the command line can appear in shell history and process listings. Run `hogman init` without the code in a terminal or use `--claim-code-stdin` on shared machines.";
+
 pub(super) struct InitCommandArgs {
-    pub pen: String,
+    pub code: Option<String>,
+    pub pen: Option<String>,
     pub name: Option<String>,
-    pub apex: String,
-    pub handle: String,
+    pub apex: Option<String>,
+    pub handle: Option<String>,
     pub device_name: Option<String>,
-    pub registry: Url,
+    pub registry: Option<Url>,
     pub relays: Vec<Url>,
     pub server: bool,
     pub offline: bool,
@@ -59,7 +78,7 @@ pub(super) struct InitCommandArgs {
     pub claim_code_file: Option<PathBuf>,
     pub claim_code_stdin: bool,
     pub email: Option<String>,
-    pub signup_url: Url,
+    pub signup_url: Option<Url>,
 }
 
 enum AdmissionInput {
@@ -67,27 +86,82 @@ enum AdmissionInput {
     Voucher(SignupAdmissionVoucher),
     ClaimCode {
         code: Zeroizing<String>,
-        email: String,
+        email: Option<String>,
         signup_url: Url,
     },
 }
 
+/// Resolves `(pen, handle, device_name)` for `hogman init` using an explicit
+/// [`DefaultDeviceNameProposal`] without silent truncation (`D-56`, `#4649`, `#4664`, `#4675`).
+pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
+    pen: Option<&str>,
+    handle: Option<&str>,
+    device_name: Option<&str>,
+    default_proposal: &DefaultDeviceNameProposal,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String, String)> {
+    let resolved_pen = match pen {
+        Some(raw) => {
+            validate_pen_slug(raw)?;
+            raw.to_owned()
+        }
+        None if interactive => prompt_pen_name_with_io(io)?,
+        None => bail!("--pen <slug> is required in non-interactive mode"),
+    };
+    let resolved_handle = match handle {
+        Some(raw) => normalize_member_handle(raw)?,
+        None if interactive => prompt_handle_with_io(io)?,
+        None => bail!("--handle <handle> is required in non-interactive mode"),
+    };
+    let resolved_device_name = match device_name {
+        Some(raw) => normalize_and_validate_device_name(raw)?,
+        None if interactive => prompt_device_name_proposal_with_io(default_proposal, io)?,
+        None => resolve_default_device_name_non_interactive(default_proposal)?,
+    };
+    Ok((resolved_pen, resolved_handle, resolved_device_name))
+}
+
+/// Resolves `(pen, handle, device_name)` for `hogman init`, prompting interactively in a TTY
+/// (never asking upfront about server mode and never defaulting handle to `"owner"`) and
+/// failing closed in non-TTY when `--pen` or `--handle` is omitted (`#4649`, `#4664`, `#4675`).
+pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
+    pen: Option<&str>,
+    handle: Option<&str>,
+    device_name: Option<&str>,
+    config: &HogmanConfig,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String, String)> {
+    let proposal = propose_default_device_name_with_config(config);
+    resolve_init_prompts_with_proposal_io(pen, handle, device_name, &proposal, interactive, io)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn load_admission_input(
+    inline_code: Option<String>,
     admission_voucher_file: Option<PathBuf>,
     claim_code_file: Option<PathBuf>,
     claim_code_stdin: bool,
+    prompt_interactive_code: bool,
     email: Option<String>,
     signup_url: Url,
     offline: bool,
 ) -> anyhow::Result<AdmissionInput> {
-    let has_claim_source = claim_code_file.is_some() || claim_code_stdin || email.is_some();
+    let has_claim_source =
+        inline_code.is_some() || claim_code_file.is_some() || claim_code_stdin || email.is_some();
     if admission_voucher_file.is_some() && has_claim_source {
         bail!(
-            "--admission-voucher-file (or HOGMAN_ADMISSION_VOUCHER_FILE) cannot be combined with --claim-code-file, --claim-code-stdin, or --email"
+            "--admission-voucher-file (or HOGMAN_ADMISSION_VOUCHER_FILE) cannot be combined with a sign-up code, --claim-code-file, --claim-code-stdin, or --email"
         );
     }
-    if claim_code_file.is_some() && claim_code_stdin {
-        bail!("pass either --claim-code-file or --claim-code-stdin, not both");
+    let code_source_count = usize::from(inline_code.is_some())
+        + usize::from(claim_code_file.is_some())
+        + usize::from(claim_code_stdin);
+    if code_source_count > 1 {
+        bail!(
+            "pass only one sign-up code source ([CODE], --claim-code-file, or --claim-code-stdin)"
+        );
     }
 
     if let Some(voucher_path) = admission_voucher_file {
@@ -95,7 +169,7 @@ async fn load_admission_input(
         return Ok(AdmissionInput::Voucher(voucher));
     }
 
-    if !has_claim_source {
+    if !has_claim_source && !prompt_interactive_code {
         return Ok(AdmissionInput::None);
     }
 
@@ -106,18 +180,17 @@ async fn load_admission_input(
     }
 
     validate_signup_url(&signup_url)?;
-    let raw_email = email.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("--email <email> is required when using claim-code signup admission")
-    })?;
-    let norm_email = validate_signup_email(raw_email)?;
+    let norm_email = email.as_deref().map(validate_signup_email).transpose()?;
 
-    let code = if let Some(code_path) = claim_code_file {
+    let code = if let Some(raw_code) = inline_code {
+        validate_pig_claim_code(&raw_code)?
+    } else if let Some(code_path) = claim_code_file {
         read_claim_code_file(&code_path)?
-    } else if claim_code_stdin || std::io::stdin().is_terminal() {
+    } else if claim_code_stdin || prompt_interactive_code || std::io::stdin().is_terminal() {
         read_claim_code_stdin_or_prompt().await?
     } else {
         bail!(
-            "--email requires --claim-code-file <path> or --claim-code-stdin in non-interactive mode"
+            "--email requires a sign-up code (--claim-code-stdin, --claim-code-file <path>, or [CODE]) in non-interactive mode"
         );
     };
 
@@ -128,8 +201,24 @@ async fn load_admission_input(
     })
 }
 
+fn attach_unused_code_notice(
+    ctx: &CliContext,
+    claim_code_supplied: bool,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if claim_code_supplied {
+        if !ctx.json {
+            eprintln!("{CLAIM_CODE_UNUSED_NOTICE}");
+        }
+        anyhow::anyhow!("{err}\n{CLAIM_CODE_UNUSED_NOTICE}")
+    } else {
+        err
+    }
+}
+
 pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow::Result<()> {
     let InitCommandArgs {
+        code,
         pen,
         name,
         apex,
@@ -148,85 +237,195 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         signup_url,
     } = args;
 
-    validate_pen_slug(&pen)?;
-    validate_pen_apex(&apex)?;
-    if let Some(ref explicit_name) = name {
-        validate_directory_display_str("pen_name", explicit_name)?;
+    if code.is_some() {
+        eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
     }
-    let handle = normalize_member_handle(&handle)?;
-    let device_name = device_name.unwrap_or_else(default_device_name);
-    validate_directory_display_str("device_name", &device_name)?;
-    validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
-    for relay in &relays {
-        validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
+    let mut claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
+
+    // Pre-redemption validation & setup phase: ANY failure here happens BEFORE the sign-up
+    // code is sent to the signup server, so we inform the user their code is still valid.
+    let pre_res = async {
+        // Validate positional/flag `PIG-XXXX-XXXX` code and all explicit flags FIRST before
+        // prompting interactively or hitting the network.
+        let validated_inline_code = match code {
+            Some(raw) => Some(validate_pig_claim_code(&raw)?.to_string()),
+            None => None,
+        };
+
+        let apex = apex
+            .or_else(|| ctx.config.apex.clone())
+            .unwrap_or_else(|| DEFAULT_PEN_APEX.to_owned());
+        validate_pen_apex(&apex)?;
+        if let Some(ref explicit_name) = name {
+            validate_directory_display_str("pen_name", explicit_name)?;
+        }
+
+        let registry = match registry {
+            Some(u) => u,
+            None => match ctx.config.validated_registry_url(ctx.allow_insecure_http)? {
+                Some(u) => u,
+                None => Url::parse(DEFAULT_REGISTRY_URL).expect("default registry URL is valid"),
+            },
+        };
+        let signup_url = match signup_url {
+            Some(u) => u,
+            None => match ctx.config.validated_signup_url(ctx.allow_insecure_http)? {
+                Some(u) => u,
+                None => Url::parse(DEFAULT_SIGNUP_URL).expect("default signup URL is valid"),
+            },
+        };
+        let proxy = ctx.config.validated_proxy_url()?;
+
+        validate_control_plane_url("registry", &registry, ctx.allow_insecure_http)?;
+        for relay in &relays {
+            validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
+        }
+        if relays.len() > hogman_dag::MAX_DIRECTORY_RELAY_URLS {
+            bail!(
+                "too many --relay URLs: got {}, maximum allowed is {}",
+                relays.len(),
+                hogman_dag::MAX_DIRECTORY_RELAY_URLS
+            );
+        }
+        let dir_relay_urls = if ctx.allow_insecure_http {
+            let signable: Vec<Url> = relays
+                .iter()
+                .filter(|u| !(u.scheme() == "http" && is_loopback_control_plane_host(u)))
+                .cloned()
+                .collect();
+            collect_directory_relay_urls(&signable)?
+        } else {
+            collect_directory_relay_urls(&relays)?
+        };
+
+        let owner_signed_relays = if dir_relay_urls.is_empty() {
+            Vec::new()
+        } else {
+            parse_and_validate_relays(&dir_relay_urls, false)?
+        };
+
+        let interactive = std::io::stdin().is_terminal() && !ctx.json;
+        let has_any_admission = validated_inline_code.is_some()
+            || admission_voucher_file.is_some()
+            || claim_code_file.is_some()
+            || claim_code_stdin
+            || email.is_some();
+        let prompt_interactive_code = !offline && !ctx.allow_insecure_http && !has_any_admission;
+        if prompt_interactive_code && !interactive {
+            bail!(
+                "online `hogman init` requires signup admission in non-interactive mode: pipe a sign-up code via `--claim-code-stdin` (e.g. `echo PIG-XXXX-XXXX | hogman init --claim-code-stdin --pen <name> --handle <you>`), pass `--claim-code-file <path>` or `--admission-voucher-file <path>` (or HOGMAN_ADMISSION_VOUCHER_FILE), or pass `--offline` to initialize locally first"
+            );
+        }
+
+        let mut std_io = StdApproveIo;
+        let (pen, handle, device_name) = resolve_init_prompts_with_io(
+            pen.as_deref(),
+            handle.as_deref(),
+            device_name.as_deref(),
+            &ctx.config,
+            interactive,
+            &mut std_io,
+        )?;
+
+        let admission_input = load_admission_input(
+            validated_inline_code,
+            admission_voucher_file,
+            claim_code_file,
+            claim_code_stdin,
+            prompt_interactive_code,
+            email,
+            signup_url,
+            offline,
+        )
+        .await?;
+        if matches!(admission_input, AdmissionInput::ClaimCode { .. }) {
+            claim_code_supplied = true;
+        }
+
+        let store = ClientStore::open(ctx.state_dir.clone())?;
+        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+
+        let sk_owner = Ed25519SecretKey::generate()?;
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )?;
+        let master_seed = load_or_init_master_seed(&keychain)?;
+        let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
+        assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
+
+        let dev_kem = HybridKemKeyPair::generate()?;
+        let dev_ek = dev_kem.public_key()?;
+        let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
+
+        let gmk = Gmk::generate()?;
+        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+        let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_transport.public_key())?;
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )?;
+
+        Ok::<_, anyhow::Error>((
+            pen,
+            name,
+            apex,
+            handle,
+            device_name,
+            registry,
+            relays,
+            dir_relay_urls,
+            owner_signed_relays,
+            proxy,
+            admission_input,
+            store,
+            keychain,
+            sk_owner,
+            group_id,
+            rec_bundle,
+            sk_transport,
+            dev_kem,
+            dev_ek,
+            dev_pop,
+            gmk,
+            key_commit,
+            dev_wrap,
+            rec_wrap,
+        ))
     }
-    if relays.len() > hogman_dag::MAX_DIRECTORY_RELAY_URLS {
-        bail!(
-            "too many --relay URLs: got {}, maximum allowed is {}",
-            relays.len(),
-            hogman_dag::MAX_DIRECTORY_RELAY_URLS
-        );
-    }
-    let dir_relay_urls = if ctx.allow_insecure_http {
-        let signable: Vec<Url> = relays
-            .iter()
-            .filter(|u| !(u.scheme() == "http" && is_loopback_control_plane_host(u)))
-            .cloned()
-            .collect();
-        collect_directory_relay_urls(&signable)?
-    } else {
-        collect_directory_relay_urls(&relays)?
-    };
+    .await;
+    let pre = pre_res.map_err(|err| attach_unused_code_notice(ctx, claim_code_supplied, err))?;
 
-    let owner_signed_relays = if dir_relay_urls.is_empty() {
-        Vec::new()
-    } else {
-        parse_and_validate_relays(&dir_relay_urls, false)?
-    };
-
-    let admission_input = load_admission_input(
-        admission_voucher_file,
-        claim_code_file,
-        claim_code_stdin,
-        email,
-        signup_url,
-        offline,
-    )
-    .await?;
-
-    if !offline && !ctx.allow_insecure_http && matches!(admission_input, AdmissionInput::None) {
-        bail!(
-            "online `hogman init` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>) with --email <email>, pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE), or pass --offline to initialize locally first"
-        );
-    }
-
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-
-    let sk_owner = Ed25519SecretKey::generate()?;
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &sk_owner.public_key(),
-        WrapAlg::X25519MlKem768,
-    )?;
-    let master_seed = load_or_init_master_seed(&keychain)?;
-    let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
-    assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
-
-    let dev_kem = HybridKemKeyPair::generate()?;
-    let dev_ek = dev_kem.public_key()?;
-    let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
-
-    let gmk = Gmk::generate()?;
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_transport.public_key())?;
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )?;
+    let (
+        pen,
+        name,
+        apex,
+        handle,
+        device_name,
+        registry,
+        relays,
+        dir_relay_urls,
+        owner_signed_relays,
+        proxy,
+        admission_input,
+        mut store,
+        keychain,
+        sk_owner,
+        group_id,
+        rec_bundle,
+        sk_transport,
+        dev_kem,
+        dev_ek,
+        dev_pop,
+        gmk,
+        key_commit,
+        dev_wrap,
+        rec_wrap,
+    ) = pre;
 
     let (effective_pen, admission_voucher) = match admission_input {
         AdmissionInput::None => (pen, None),
@@ -252,13 +451,24 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             email: norm_email,
             signup_url: s_url,
         } => {
-            let admitted =
-                admit_pen_via_signup(&s_url, &code, &group_id, &pen, &norm_email).await?;
+            let admitted = admit_pen_via_signup_with_proxy(
+                &s_url,
+                &code,
+                &group_id,
+                &pen,
+                norm_email.as_deref(),
+                proxy.as_ref(),
+            )
+            .await?;
             (admitted.pen, Some(admitted.voucher))
         }
     };
     let display_name = name.unwrap_or_else(|| effective_pen.clone());
     validate_directory_display_str("pen_name", &display_name)?;
+
+    let owner_kem = HybridKemKeyPair::generate()?;
+    let owner_ek = owner_kem.public_key()?;
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
 
     let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &effective_pen)?;
     let mut dir_snap = DirectorySnapshot {
@@ -266,6 +476,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         pen_slug: effective_pen.clone(),
         pen_slug_binding: Some(pen_slug_binding.clone()),
         allowed_relay_urls: dir_relay_urls.clone(),
+        owner_ek: Some(owner_ek),
         ..Default::default()
     };
     dir_snap.members.insert(
@@ -309,6 +520,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
             freshness_attestation: genesis_freshness,
+            owner_ek_hash: Some(owner_ek_hash),
         })),
     }
     .sign(&sk_owner)?;
@@ -334,6 +546,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         sk_owner.as_bytes(),
     )?;
+    store_owner_kem_keypair(&keychain, group_id, &owner_kem)?;
     store_device_hybrid_kem(&keychain, group_id, &dev_kem)?;
     store_pen_gmk(&keychain, group_id, &gmk)?;
 
@@ -368,7 +581,11 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
 
     let mut registry_synced = false;
     if !offline {
-        let client = RegistryClient::new(registry.clone(), ctx.allow_insecure_http)?;
+        let client = RegistryClient::new_with_proxy(
+            registry.clone(),
+            ctx.allow_insecure_http,
+            proxy.as_ref(),
+        )?;
         let create_resp = match client
             .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
             .await
@@ -520,78 +737,80 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> S
     out
 }
 
-pub(super) fn run_recover(
+pub(super) async fn run_recover(
     ctx: &CliContext,
     pen: String,
     rollback_to_seq: u64,
+    revoke: Vec<String>,
     authority_log: Option<PathBuf>,
+    offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(rec) = store.find_by_slug(&pen).cloned() else {
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let Some(_rec) = store.find_by_slug(&pen) else {
         bail!("pen '{pen}' not found");
     };
+    let mut revoked_devices = BTreeSet::new();
+    for raw_pk in revoke {
+        let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
+        pk.validate()?;
+        revoked_devices.insert(pk);
+    }
+
     eprintln!("Enter 24-word BIP-39 recovery phrase on stdin:");
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     let phrase = RecoveryPhrase::parse(line.trim())?;
     line.zeroize();
 
-    let derived = phrase.derive_secrets();
-    if derived.pk_recovery() != rec.pk_recovery {
-        bail!("derived recovery public key does not match pinned pk_recovery for pen '{pen}'");
-    }
-
-    let loaded_state = match authority_log {
-        Some(ref path) => {
-            let st = load_authority_state_from_file_with_pin(
-                path,
-                &rec.genesis_hash,
-                &rec.genesis_pk_owner,
-                rec.min_owner_epoch,
-            )?;
-            rec.verify_authority_state(&st)?;
-            Some(st)
-        }
-        None => store.load_pen_authority_log(&rec.group_id)?,
-    };
-    if let Some(ref st) = loaded_state
-        && derived.pk_recovery() == st.pk_recovery()
-    {
-        let _ = mint_and_store_freshness_attestation(
-            &mut store,
-            &rec.group_id,
-            derived.sk_recovery(),
-            st,
-            unix_now_secs(),
-        )?;
-    }
-    let reactivated = match loaded_state {
-        Some(ref st) => {
-            find_reactivated_devices_on_rollback(st, rollback_to_seq, rec.directory.as_ref())?
-        }
-        None => Vec::new(),
-    };
-    let warning = format_reactivated_devices_warning(&reactivated, rollback_to_seq);
+    let out = recover_rotate_owner(
+        &mut store,
+        &keychain,
+        &pen,
+        &phrase,
+        rollback_to_seq,
+        revoked_devices,
+        authority_log.as_deref(),
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+    let warning = format_reactivated_devices_warning(&out.reactivated_devices, rollback_to_seq);
 
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "pen_slug": rec.pen_slug,
-                "group_id": rec.group_id.to_hex(),
-                "owner_epoch": rec.owner_epoch,
-                "next_owner_epoch": rec.owner_epoch + 1,
-                "rollback_to_seq": rollback_to_seq,
-                "reactivated_devices": reactivated,
+                "pen_slug": out.pen_slug,
+                "group_id": out.group_id.to_hex(),
+                "owner_epoch": out.previous_owner_epoch,
+                "next_owner_epoch": out.new_owner_epoch,
+                "pk_owner_new": out.pk_owner_new.to_hex(),
+                "owner_ek_hash": out.owner_ek_hash_hex,
+                "rollback_to_seq": out.rollback_to_seq,
+                "entry_seq": out.entry_seq,
+                "gmk_epoch": out.gmk_epoch,
+                "directory_seq": out.directory_seq,
+                "revoked_devices": out.revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "reactivated_devices": out.reactivated_devices,
+                "registry_synced": out.registry_synced,
                 "warning": warning,
             }))?
         );
     } else {
         println!(
-            "Verified pinned pk_recovery for pen '{}' (owner_epoch={} -> {}, rollback_to_seq={rollback_to_seq}).",
-            rec.pen_slug,
-            rec.owner_epoch,
-            rec.owner_epoch + 1
+            "Rotated ownership for pen '{}' (owner_epoch={} -> {}, seq={}, gmk_epoch={}, dir_seq={}, {}).",
+            sanitize_cli_display(&out.pen_slug),
+            out.previous_owner_epoch,
+            out.new_owner_epoch,
+            out.entry_seq,
+            out.gmk_epoch,
+            out.directory_seq,
+            if out.registry_synced {
+                "synced to registry"
+            } else {
+                "offline"
+            }
         );
         if let Some(msg) = warning {
             println!("\n{msg}");
@@ -600,11 +819,124 @@ pub(super) fn run_recover(
     Ok(())
 }
 
+pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyhow::Result<()> {
+    match action {
+        MemberCommand::Rename {
+            old,
+            new,
+            pen,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let out = rename_member(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                &old,
+                &new,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Renamed member '{}' -> '{}' across {} active device(s) in pen '{}' (dir_seq={}, {}).",
+                    sanitize_cli_display(&out.old_handle),
+                    sanitize_cli_display(&out.new_handle),
+                    out.updated_device_count,
+                    sanitize_cli_display(&out.pen_slug),
+                    out.dir_seq,
+                    if out.registry_synced {
+                        "synced to registry"
+                    } else {
+                        "offline"
+                    }
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Result<()> {
     match action {
-        PenCommand::Relays { pen } => {
-            let store = ClientStore::open(ctx.state_dir.clone())?;
-            let rec = resolve_pen(&store, &pen)?;
+        PenCommand::Use { slug, clear } => {
+            if clear {
+                if config_path(&ctx.state_dir).exists() {
+                    let mut cfg = load_config(&ctx.state_dir, ctx.allow_insecure_http)?;
+                    cfg.default_pen = None;
+                    save_config(&ctx.state_dir, &cfg, ctx.allow_insecure_http)?;
+                }
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "default_pen": serde_json::Value::Null,
+                        }))?
+                    );
+                } else {
+                    println!("Cleared default pen.");
+                }
+                return Ok(());
+            }
+
+            if let Some(target_slug) = slug {
+                let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+                let rec = resolve_pen(&store, &target_slug)?;
+                if !matches!(rec.status, PenLifecycleStatus::Active) {
+                    bail!(
+                        "cannot set default pen to '{}': pen is not active ({:?})",
+                        sanitize_cli_display(&rec.pen_slug),
+                        rec.status
+                    );
+                }
+                let mut cfg = load_config(&ctx.state_dir, ctx.allow_insecure_http)?;
+                cfg.default_pen = Some(rec.pen_slug.clone());
+                save_config(&ctx.state_dir, &cfg, ctx.allow_insecure_http)?;
+
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "default_pen": rec.pen_slug,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Default pen set to '{}'.",
+                        sanitize_cli_display(&rec.pen_slug)
+                    );
+                }
+                return Ok(());
+            }
+
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "default_pen": ctx.config.default_pen,
+                    }))?
+                );
+            } else {
+                match ctx.config.default_pen.as_deref() {
+                    Some(p) => println!("{}", sanitize_cli_display(p)),
+                    None => println!("(none)"),
+                }
+            }
+            Ok(())
+        }
+        PenCommand::Relays { pen, pen_flag } => {
+            let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+            let explicit = pen.or(pen_flag);
+            let resolved =
+                resolve_effective_pen_arg(&store, &ctx.config, explicit.as_deref(), true)?;
+            let rec = resolve_pen(&store, &resolved.pen)?;
             let owner_signed: Vec<String> = rec
                 .owner_signed_relay_urls
                 .iter()
@@ -655,6 +987,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
         }
         PenCommand::SetRelays {
             pen,
+            pen_flag,
             relays,
             clear,
             offline,
@@ -669,6 +1002,13 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             } else {
                 collect_directory_relay_urls(&relays)?
             };
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let explicit = pen.or(pen_flag);
+            let resolved =
+                resolve_effective_pen_arg(&store, &ctx.config, explicit.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let pen = resolved.pen;
             if !ctx.json {
                 if clear {
                     println!(
@@ -682,8 +1022,6 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 }
             }
 
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let out = set_pen_relays(
                 &mut store,
                 &keychain,
@@ -790,11 +1128,22 @@ async fn run_pen_register(
     }
     let gmk = load_verified_pen_gmk(&keychain, &genesis_state)?;
 
+    let signup_url = match signup_url {
+        Some(u) => u,
+        None => match ctx.config.validated_signup_url(ctx.allow_insecure_http)? {
+            Some(u) => u,
+            None => Url::parse(DEFAULT_SIGNUP_URL).expect("default signup URL is valid"),
+        },
+    };
+    let proxy = ctx.config.validated_proxy_url()?;
+
     // Validate admission inputs BEFORE redeeming any single-use claim code or hitting registry.
     let admission_input = load_admission_input(
+        None,
         admission_voucher_file,
         claim_code_file,
         claim_code_stdin,
+        false,
         email,
         signup_url,
         false,
@@ -806,11 +1155,15 @@ async fn run_pen_register(
         && rec.admission_voucher.is_none()
     {
         bail!(
-            "online `hogman pen register` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>) with --email <email>, or pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE)"
+            "online `hogman pen register` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>), or pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE)"
         );
     }
 
-    let client = RegistryClient::new(target_registry.clone(), ctx.allow_insecure_http)?;
+    let client = RegistryClient::new_with_proxy(
+        target_registry.clone(),
+        ctx.allow_insecure_http,
+        proxy.as_ref(),
+    )?;
 
     let (effective_pen_slug, admission_voucher) = match admission_input {
         AdmissionInput::None => match rec.admission_voucher.clone() {
@@ -884,9 +1237,15 @@ async fn run_pen_register(
                     rec.pen_slug
                 );
             }
-            let admitted =
-                admit_pen_via_signup(&s_url, &code, &rec.group_id, &rec.pen_slug, &norm_email)
-                    .await?;
+            let admitted = admit_pen_via_signup_with_proxy(
+                &s_url,
+                &code,
+                &rec.group_id,
+                &rec.pen_slug,
+                norm_email.as_deref(),
+                proxy.as_ref(),
+            )
+            .await?;
             (admitted.pen, Some(admitted.voucher))
         }
     };
@@ -908,6 +1267,12 @@ async fn run_pen_register(
     if dir_snap.allowed_relay_urls.is_empty() && !rec.owner_signed_relay_urls.is_empty() {
         dir_snap.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
+    ensure_owner_ek_on_directory(
+        &keychain,
+        &genesis_state,
+        &mut dir_snap,
+        rec.directory.as_ref(),
+    )?;
 
     // Persist adopted slug, pen_slug_binding, admission_voucher, registry_url, and updated
     // directory into ClientStore (`0600`) BEFORE `POST /v2/pens` or `PUT /directory` so a

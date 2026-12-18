@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, DagError, Ed25519SecretKey, EntryHash, LogOp, RevocationAck,
@@ -8,13 +8,13 @@ use hogman_dag::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-pub use super::bootstrap::{
-    MAX_TOTAL_BOOTSTRAP_BYTES, MAX_TOTAL_BOOTSTRAP_ENTRIES, bootstrap_authority_log_from_registry,
-    bootstrap_authority_log_from_registry_with_limit,
-};
 use super::bootstrap::{
     MAX_REGISTRY_ENTRIES_PAGES, SyncBudget, advance_pagination_cursor,
     decode_verified_inline_checkpoint_blob, fetch_entries_page_bounded, read_bounded_http_body,
+};
+pub use super::bootstrap::{
+    MAX_TOTAL_BOOTSTRAP_BYTES, MAX_TOTAL_BOOTSTRAP_ENTRIES, bootstrap_authority_log_from_registry,
+    bootstrap_authority_log_from_registry_with_limit,
 };
 use super::controller::AclController;
 use super::push::{LogPushItem, MAX_LOG_PUSH_FRAME_BYTES};
@@ -26,6 +26,255 @@ use crate::{HostdError, Result};
 
 /// Default page size requested from `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=<n>`.
 pub const DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT: usize = 200;
+
+/// Threshold in seconds after which a silent/unsynced `hogman-registry` watch stream fails
+/// watch liveness and emits a rate-limited warning (`#4680` §3).
+///
+/// Tracks **registry watch liveness** (detecting disconnects and silent stream stalls), NOT
+/// revocation latency against a withholding registry.
+pub const REGISTRY_WATCH_STALE_WARN_SECS: u64 = 30;
+
+/// Snapshot of `hogman-hostd`'s `hogman-registry` watch liveness state (`#4680` §3).
+///
+/// Reflects stream liveness only; it does not bound revocation latency if a registry
+/// withholds Layer-0 entries while continuing to send keepalives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryWatchStatus {
+    /// Whether the watch loop currently considers the registry stream connected.
+    pub connected: bool,
+    /// Elapsed duration since the last successful registry sync, watch heartbeat, or applied event.
+    pub elapsed_since_sync: Duration,
+    /// `true` when disconnected or `elapsed_since_sync > stale_threshold`.
+    pub is_stale: bool,
+    /// Total number of rate-limited watch liveness warnings emitted so far.
+    pub warn_count: u64,
+    /// Unix timestamp (seconds) of the last successful sync/heartbeat, if any.
+    pub last_sync_unix: Option<u64>,
+}
+
+#[derive(Debug)]
+struct FreshnessInner {
+    last_registry_sync_at: Instant,
+    last_sync_unix: Option<u64>,
+    connected: bool,
+    last_warn_at: Option<Instant>,
+    warn_count: u64,
+}
+
+/// Tracks `hogman-hostd`'s `hogman-registry` watch liveness (`last_registry_sync_at`) and
+/// emits rate-limited `tracing::warn!` alerts whenever the watch stream disconnects or goes
+/// longer than [`REGISTRY_WATCH_STALE_WARN_SECS`] without a successful sync/heartbeat (`#4680` §3).
+///
+/// Watch liveness detects disconnects and silent stream stalls; it does **not** bound
+/// revocation latency against a registry that withholds Layer-0 entries.
+#[derive(Debug)]
+pub struct RegistryWatchFreshness {
+    stale_threshold: Duration,
+    warn_interval: Duration,
+    inner: Mutex<FreshnessInner>,
+}
+
+impl Default for RegistryWatchFreshness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegistryWatchFreshness {
+    /// Creates a new freshness tracker using [`REGISTRY_WATCH_STALE_WARN_SECS`] for both
+    /// the staleness threshold and warning rate-limit interval.
+    pub fn new() -> Self {
+        let d = Duration::from_secs(REGISTRY_WATCH_STALE_WARN_SECS);
+        Self::with_thresholds(d, d)
+    }
+
+    /// Creates a freshness tracker with explicit `stale_threshold` and `warn_interval`.
+    pub fn with_thresholds(stale_threshold: Duration, warn_interval: Duration) -> Self {
+        Self::with_thresholds_at(stale_threshold, warn_interval, Instant::now())
+    }
+
+    /// Creates a freshness tracker anchored at an explicit [`Instant`] (for deterministic tests).
+    pub fn with_thresholds_at(
+        stale_threshold: Duration,
+        warn_interval: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            stale_threshold,
+            warn_interval,
+            inner: Mutex::new(FreshnessInner {
+                last_registry_sync_at: now,
+                last_sync_unix: None,
+                connected: true,
+                last_warn_at: None,
+                warn_count: 0,
+            }),
+        }
+    }
+
+    /// Returns the configured staleness threshold.
+    pub const fn stale_threshold(&self) -> Duration {
+        self.stale_threshold
+    }
+
+    /// Returns the [`Instant`] of the last successful registry sync or heartbeat.
+    pub fn last_registry_sync_at(&self) -> Instant {
+        self.inner.lock().expect("poisoned").last_registry_sync_at
+    }
+
+    /// Returns the total number of rate-limited stale/disconnected warnings emitted so far.
+    pub fn warn_count(&self) -> u64 {
+        self.inner.lock().expect("poisoned").warn_count
+    }
+
+    /// Records that the SSE watch HTTP stream connected (`2xx`), refreshing `last_registry_sync_at`
+    /// while preserving the warning rate-limit window against flapping `200 -> EOF` streams.
+    pub fn record_connected(&self) {
+        self.record_connected_at(Instant::now());
+    }
+
+    /// Deterministic variant of [`Self::record_connected`] at an explicit [`Instant`].
+    pub fn record_connected_at(&self, now: Instant) {
+        let mut inner = self.inner.lock().expect("poisoned");
+        inner.last_registry_sync_at = now;
+        inner.last_sync_unix = Some(current_unix_secs());
+        inner.connected = true;
+    }
+
+    /// Records a successful registry sync, watch heartbeat, or verified Layer-0 event,
+    /// clearing any stale/disconnected state and resetting the warning rate-limiter.
+    pub fn record_sync(&self) {
+        self.record_sync_at(Instant::now());
+    }
+
+    /// Deterministic variant of [`Self::record_sync`] at an explicit [`Instant`].
+    pub fn record_sync_at(&self, now: Instant) {
+        let mut inner = self.inner.lock().expect("poisoned");
+        inner.last_registry_sync_at = now;
+        inner.last_sync_unix = Some(current_unix_secs());
+        inner.connected = true;
+        inner.last_warn_at = None;
+    }
+
+    /// Records a watch disconnect/error and emits a rate-limited warning. Returns `true`
+    /// iff a warning was emitted.
+    pub fn record_disconnect(&self, reason: &str) -> bool {
+        self.record_disconnect_at(Instant::now(), reason)
+    }
+
+    /// Deterministic variant of [`Self::record_disconnect`] at an explicit [`Instant`].
+    pub fn record_disconnect_at(&self, now: Instant, reason: &str) -> bool {
+        let mut inner = self.inner.lock().expect("poisoned");
+        inner.connected = false;
+        let should_warn = inner
+            .last_warn_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.warn_interval);
+        if !should_warn {
+            return false;
+        }
+        let elapsed_secs = now
+            .saturating_duration_since(inner.last_registry_sync_at)
+            .as_secs();
+        warn!(
+            elapsed_secs,
+            reason,
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s (check direct egress/proxy — hogman-hostd ignores ambient proxy env vars); watch liveness does not bound revocation latency if a registry withholds entries"
+        );
+        inner.last_warn_at = Some(now);
+        inner.warn_count = inner.warn_count.saturating_add(1);
+        true
+    }
+
+    /// Checks whether the watch is currently disconnected or has exceeded `stale_threshold`
+    /// since the last successful sync/heartbeat, emitting a rate-limited warning if so.
+    /// Returns `true` iff a warning was emitted.
+    pub fn check_and_warn(&self) -> bool {
+        self.check_and_warn_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::check_and_warn`] at an explicit [`Instant`].
+    pub fn check_and_warn_at(&self, now: Instant) -> bool {
+        let mut inner = self.inner.lock().expect("poisoned");
+        let elapsed = now.saturating_duration_since(inner.last_registry_sync_at);
+        let is_stale = !inner.connected || elapsed > self.stale_threshold;
+        if !is_stale {
+            return false;
+        }
+        let should_warn = inner
+            .last_warn_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.warn_interval);
+        if !should_warn {
+            return false;
+        }
+        let elapsed_secs = elapsed.as_secs();
+        let reason = if inner.connected {
+            "no registry sync or heartbeat within threshold"
+        } else {
+            "registry watch disconnected"
+        };
+        warn!(
+            elapsed_secs,
+            reason,
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s (check direct egress/proxy — hogman-hostd ignores ambient proxy env vars); watch liveness does not bound revocation latency if a registry withholds entries"
+        );
+        inner.last_warn_at = Some(now);
+        inner.warn_count = inner.warn_count.saturating_add(1);
+        true
+    }
+
+    /// Returns a snapshot of the current watch liveness status.
+    pub fn status(&self) -> RegistryWatchStatus {
+        self.status_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::status`] at an explicit [`Instant`].
+    pub fn status_at(&self, now: Instant) -> RegistryWatchStatus {
+        let inner = self.inner.lock().expect("poisoned");
+        let elapsed_since_sync = now.saturating_duration_since(inner.last_registry_sync_at);
+        let is_stale = !inner.connected || elapsed_since_sync > self.stale_threshold;
+        RegistryWatchStatus {
+            connected: inner.connected,
+            elapsed_since_sync,
+            is_stale,
+            warn_count: inner.warn_count,
+            last_sync_unix: inner.last_sync_unix,
+        }
+    }
+
+    /// Returns `true` iff the watch is currently disconnected or past `stale_threshold`.
+    pub fn is_stale(&self) -> bool {
+        self.is_stale_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::is_stale`] at an explicit [`Instant`].
+    pub fn is_stale_at(&self, now: Instant) -> bool {
+        self.status_at(now).is_stale
+    }
+
+    fn next_check_delay(&self) -> Duration {
+        let now = Instant::now();
+        let inner = self.inner.lock().expect("poisoned");
+        let elapsed = now.saturating_duration_since(inner.last_registry_sync_at);
+        let is_stale = !inner.connected || elapsed > self.stale_threshold;
+        let margin = Duration::from_millis(10);
+        if !is_stale {
+            self.stale_threshold
+                .saturating_sub(elapsed)
+                .saturating_add(margin)
+        } else if let Some(prev_warn) = inner.last_warn_at {
+            let since_warn = now.saturating_duration_since(prev_warn);
+            self.warn_interval.saturating_sub(since_warn).max(margin)
+        } else {
+            margin
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 async fn send_revocation_ack_to_registry(
     acl: &AclController,
@@ -79,7 +328,9 @@ pub(super) async fn fetch_checkpoint_blob_with_sk(
         &[],
     );
     let resp = req.send().await.map_err(|err| {
-        HostdError::Upstream(format!("failed fetching checkpoint blob from registry: {err}"))
+        HostdError::Upstream(format!(
+            "failed fetching checkpoint blob from registry: {err}"
+        ))
     })?;
     if !resp.status().is_success() {
         return Err(HostdError::Upstream(format!(
@@ -301,6 +552,7 @@ pub(super) async fn refetch_entries_from_registry_with_caps(
     }
 
     acl.verify_pinned_state().await?;
+    acl.registry_watch_freshness().record_sync();
 
     if total_applied > 0
         && let Some(ref ack) = last_ack
@@ -317,33 +569,36 @@ async fn trigger_catchup_resync(
     group_hex: &str,
     authority: &str,
     reason: &str,
-) {
+) -> bool {
     let head_seq = acl.head_seq().await;
     warn!(
         head_seq,
-        reason,
-        "triggering catch-up refetch via GET /v2/pens/.../entries?since_seq"
+        reason, "triggering catch-up refetch via GET /v2/pens/.../entries?since_seq"
     );
     match refetch_entries_from_registry(acl, config, http_client, group_hex, authority, head_seq)
         .await
     {
         Ok(applied) if applied > 0 => {
             debug!(applied, "registry resync catch-up applied missed entries");
+            true
         }
         Ok(_) if head_seq > 0 => {
             // Possible RotateOwner rollback to seq <= old head_seq; retry full since_seq=0 fetch.
-            if let Err(err) =
-                refetch_entries_from_registry(acl, config, http_client, group_hex, authority, 0)
-                    .await
+            match refetch_entries_from_registry(acl, config, http_client, group_hex, authority, 0)
+                .await
             {
-                warn!(%err, "full since_seq=0 resync fallback failed");
+                Ok(_) => true,
+                Err(err) => {
+                    warn!(%err, "full since_seq=0 resync fallback failed");
+                    false
+                }
             }
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(err) => {
             warn!(%err, head_seq, "catch-up resync failed; attempting since_seq=0 fallback");
-            if head_seq > 0
-                && let Err(fallback_err) = refetch_entries_from_registry(
+            if head_seq > 0 {
+                match refetch_entries_from_registry(
                     acl,
                     config,
                     http_client,
@@ -352,8 +607,15 @@ async fn trigger_catchup_resync(
                     0,
                 )
                 .await
-            {
-                warn!(%fallback_err, "full since_seq=0 resync fallback failed");
+                {
+                    Ok(_) => true,
+                    Err(fallback_err) => {
+                        warn!(%fallback_err, "full since_seq=0 resync fallback failed");
+                        false
+                    }
+                }
+            } else {
+                false
             }
         }
     }
@@ -369,12 +631,30 @@ async fn trigger_catchup_resync(
 /// and sends signed [`RevocationAck`] CBOR receipts back via
 /// `PUT {registry_url}/v2/pens/{group_id_hex}/revocation-ack`.
 ///
-/// If the registry is unreachable, logs a warning and retries with bounded exponential
-/// backoff while `hostd` continues serving local peers uninterrupted.
+/// Tracks **registry watch liveness** on [`AclController::registry_watch_freshness`] and emits
+/// a rate-limited `tracing::warn!` whenever the watch disconnects or exceeds
+/// [`REGISTRY_WATCH_STALE_WARN_SECS`] without a successful sync/heartbeat (`#4680` §3).
+/// Watch liveness detects disconnects and silent stream stalls; it does not bound revocation
+/// latency if a registry withholds Layer-0 entries.
+/// If the registry is unreachable, retries with bounded exponential backoff while `hostd`
+/// continues serving local peers uninterrupted.
 pub fn spawn_registry_watch_loop(
     acl: Arc<AclController>,
     config: RegistryWatchConfig,
     http_client: reqwest::Client,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let freshness = Arc::clone(acl.registry_watch_freshness());
+    spawn_registry_watch_loop_with_freshness(acl, config, http_client, freshness, cancel)
+}
+
+/// Same as [`spawn_registry_watch_loop`] with an explicit [`RegistryWatchFreshness`] tracker
+/// (allowing custom staleness/rate-limit thresholds in tests).
+pub fn spawn_registry_watch_loop_with_freshness(
+    acl: Arc<AclController>,
+    config: RegistryWatchConfig,
+    http_client: reqwest::Client,
+    freshness: Arc<RegistryWatchFreshness>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -394,6 +674,7 @@ pub fn spawn_registry_watch_loop(
         let min_backoff = Duration::from_millis(config.initial_backoff_ms.max(100));
         let max_backoff = Duration::from_millis(config.max_backoff_ms.max(1_000));
         let mut backoff = min_backoff;
+        let self_revoked = acl.self_revoked_token();
 
         loop {
             if cancel.is_cancelled() || acl.is_self_revoked() {
@@ -420,28 +701,46 @@ pub fn spawn_registry_watch_loop(
                 &[],
             );
             let resp_fut = req.send();
-            let resp = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                r = resp_fut => r,
+            tokio::pin!(resp_fut);
+            let resp = loop {
+                let check_delay = freshness.next_check_delay();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = self_revoked.cancelled() => return,
+                    _ = tokio::time::sleep(check_delay) => {
+                        freshness.check_and_warn();
+                    }
+                    r = &mut resp_fut => break r,
+                }
             };
 
             match resp {
                 Ok(mut r) if r.status().is_success() => {
                     backoff = min_backoff;
+                    freshness.record_connected();
                     let mut parser = SseStreamParser::new(MAX_LOG_PUSH_FRAME_BYTES);
 
                     loop {
+                        let check_delay = freshness.next_check_delay();
                         let next_chunk = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return,
+                            _ = self_revoked.cancelled() => return,
+                            _ = tokio::time::sleep(check_delay) => {
+                                freshness.check_and_warn();
+                                continue;
+                            }
                             c = r.chunk() => c,
                         };
                         match next_chunk {
                             Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
                                 Ok(messages) => {
+                                    if parser.take_keepalive_count() > 0 {
+                                        freshness.record_sync();
+                                    }
                                     for msg in messages {
-                                        handle_sse_message(
+                                        if handle_sse_message(
                                             &acl,
                                             &config,
                                             &http_client,
@@ -449,7 +748,10 @@ pub fn spawn_registry_watch_loop(
                                             &authority,
                                             msg,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            freshness.record_sync();
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -457,14 +759,18 @@ pub fn spawn_registry_watch_loop(
                                         %err,
                                         "registry watch SSE frame failed validation (e.g. > 4 MiB); closing stream fail-closed and reconnecting"
                                     );
+                                    freshness.record_disconnect("SSE frame validation failed");
                                     break;
                                 }
                             },
                             Ok(None) => {
                                 match parser.finish() {
                                     Ok(messages) => {
+                                        if parser.take_keepalive_count() > 0 {
+                                            freshness.record_sync();
+                                        }
                                         for msg in messages {
-                                            handle_sse_message(
+                                            if handle_sse_message(
                                                 &acl,
                                                 &config,
                                                 &http_client,
@@ -472,40 +778,57 @@ pub fn spawn_registry_watch_loop(
                                                 &authority,
                                                 msg,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                freshness.record_sync();
+                                            }
                                         }
                                     }
                                     Err(err) => {
                                         warn!(%err, "registry watch trailing SSE frame failed validation");
                                     }
                                 }
+                                freshness.record_disconnect("SSE stream closed (EOF)");
                                 break;
                             }
                             Err(err) => {
                                 warn!(%err, "registry watch stream read error; will reconnect");
+                                freshness.record_disconnect("SSE stream read error");
                                 break;
                             }
                         }
                     }
                 }
                 Ok(r) => {
+                    let status = r.status();
                     warn!(
-                        status = %r.status(),
+                        %status,
                         "registry watch stream returned non-2xx; continuing local-first service"
                     );
+                    freshness.record_disconnect(&format!("HTTP {status}"));
                 }
                 Err(err) => {
                     warn!(
                         %err,
                         "registry watch stream unreachable; continuing local-first service (zero cloud kill-switch)"
                     );
+                    freshness.record_disconnect("registry unreachable");
                 }
             }
 
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
+            let sleep_fut = tokio::time::sleep(backoff);
+            tokio::pin!(sleep_fut);
+            loop {
+                let check_delay = freshness.next_check_delay();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = self_revoked.cancelled() => return,
+                    _ = &mut sleep_fut => break,
+                    _ = tokio::time::sleep(check_delay) => {
+                        freshness.check_and_warn();
+                    }
+                }
             }
             backoff = (backoff * 2).min(max_backoff);
         }
@@ -519,10 +842,11 @@ async fn handle_sse_message(
     group_hex: &str,
     authority: &str,
     msg: SseMessage,
-) {
+) -> bool {
     match msg.event.as_deref() {
+        Some("heartbeat" | "keepalive" | "ping") => return true,
         Some("resync") => {
-            trigger_catchup_resync(
+            return trigger_catchup_resync(
                 acl,
                 config,
                 http_client,
@@ -531,7 +855,6 @@ async fn handle_sse_message(
                 "SSE event: resync",
             )
             .await;
-            return;
         }
         None | Some("log_entry") => {}
         Some(other) => {
@@ -539,26 +862,26 @@ async fn handle_sse_message(
                 event = other,
                 "ignoring unknown non-log_entry SSE event from registry watch"
             );
-            return;
+            return false;
         }
     }
 
     let json_payload = msg.data.trim();
     if json_payload.is_empty() {
-        return;
+        return false;
     }
     let item: LogPushItem = match serde_json::from_str(json_payload) {
         Ok(i) => i,
         Err(err) => {
             warn!(%err, "ignoring malformed registry watch frame");
-            return;
+            return false;
         }
     };
     let (entry, blob) = match item.decode() {
         Ok(pair) => pair,
         Err(err) => {
             warn!(%err, "ignoring invalid CBOR entry from registry watch");
-            return;
+            return false;
         }
     };
 
@@ -566,7 +889,7 @@ async fn handle_sse_message(
         && let Err(err) = acl.verify_genesis_entry_matches_pin(&entry)
     {
         warn!(%err, "rejecting forged Genesis entry from registry watch");
-        return;
+        return false;
     }
 
     let (head_seq, head_hash) = acl.head_seq_and_hash().await;
@@ -583,13 +906,15 @@ async fn handle_sse_message(
         } else {
             "SSE entry prev_hash mismatch detected"
         };
-        trigger_catchup_resync(acl, config, http_client, group_hex, authority, reason).await;
+        let mut synced =
+            trigger_catchup_resync(acl, config, http_client, group_hex, authority, reason).await;
 
         // If the refetch did not already advance past this entry, apply it now if contiguous.
         let post_head = acl.head_seq().await;
         if entry.body.seq > post_head || is_rotate_owner {
             match acl.ingest_log_batch(vec![(entry, blob)]).await {
                 Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
+                    synced = true;
                     send_revocation_ack_to_registry(
                         acl,
                         config,
@@ -600,21 +925,24 @@ async fn handle_sse_message(
                     )
                     .await;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    synced = true;
+                }
                 Err(err) => {
                     warn!(%err, "failed applying SSE entry after catch-up resync");
                 }
             }
         }
-        return;
+        return synced;
     }
 
     match acl.ingest_log_batch(vec![(entry, blob)]).await {
         Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
             send_revocation_ack_to_registry(acl, config, http_client, group_hex, authority, &ack)
                 .await;
+            true
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(HostdError::Dag(DagError::InvalidLog(msg))) => {
             warn!(%msg, "SSE entry failed log linkage; triggering catch-up resync");
             trigger_catchup_resync(
@@ -625,10 +953,11 @@ async fn handle_sse_message(
                 authority,
                 "SSE entry InvalidLog linkage failure",
             )
-            .await;
+            .await
         }
         Err(err) => {
             warn!(%err, "failed to apply Layer-0 entry from registry watch");
+            false
         }
     }
 }

@@ -65,7 +65,7 @@ class TestBuildExtension(unittest.TestCase):
 
     def test_repo_manifests_match(self) -> None:
         ver = build.verify_manifest_versions()
-        self.assertEqual(ver, "0.2.1")
+        self.assertEqual(ver, "0.2.2")
 
     def test_real_builds_include_all_local_module_imports(self) -> None:
         import_re = re.compile(r"""from\s+["']\./([^"']+\.js)["']""")

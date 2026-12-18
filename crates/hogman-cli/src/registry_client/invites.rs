@@ -6,8 +6,9 @@
 
 use bytes::Bytes;
 use hogman_dag::{
-    CanonicalCbor, Ed25519SecretKey, EncryptedInviteBundle, FetchToken, FetchTokenHash, GroupId,
-    INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, SubmitToken, SubmitTokenHash,
+    CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EncryptedInviteBundle, FetchToken,
+    FetchTokenHash, GroupId, INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission,
+    SealedDeviceAddEnvelope, SubmitToken, SubmitTokenHash,
 };
 use http::{Method, StatusCode, header};
 use zeroize::Zeroizing;
@@ -15,9 +16,13 @@ use zeroize::Zeroizing;
 use super::client::RegistryClient;
 use super::types::{
     FetchInviteBundleRequest, FetchInviteBundleResponse, PendingInviteView, RegisterInviteRequest,
+    WireListPendingDeviceAddInvitesResponse,
 };
 use super::wire::{ensure_success_status, read_bounded_response, redact_invite_tokens};
-use super::{MAX_SMALL_BODY_BYTES, RegisterInviteResponse, RegistryClientError, Result};
+use super::{
+    MAX_DEVICE_ADD_ENVELOPE_BYTES, MAX_DIRECTORY_BODY_BYTES, MAX_SMALL_BODY_BYTES,
+    PendingDeviceAddInviteItem, RegisterInviteResponse, RegistryClientError, Result,
+};
 
 impl RegistryClient {
     /// Registers Step 1 of a 2-step invite (`POST /v2/pens/{group_id}/invites`).
@@ -54,6 +59,7 @@ impl RegistryClient {
             ttl_secs,
             fetch_token_hash_hex,
             enc_bundle_cbor_hex,
+            sealed_device_add_envelope_cbor_hex: None,
         };
         let body = serde_json::to_vec(&payload).map_err(|err| {
             RegistryClientError::Protocol(redact_invite_tokens(&format!(
@@ -76,6 +82,181 @@ impl RegistryClient {
                 "invalid RegisterInviteResponse JSON: {err}"
             )))
         })
+    }
+
+    /// Registers a member-initiated personal `device add` invite (`POST /v2/pens/{group_id}/invites`),
+    /// authenticated with the active member device's `sk_requester` and attaching the signed
+    /// [`SealedDeviceAddEnvelope`] sealing ONLY `(bind_key, invite_meta_key)` to `owner_ek`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_device_add_invite(
+        &self,
+        sk_requester: &Ed25519SecretKey,
+        group_id: &GroupId,
+        invite_id: &InviteId,
+        submit_token_hash: &SubmitTokenHash,
+        ttl_secs: u64,
+        fetch_token_hash: &FetchTokenHash,
+        enc_bundle: &EncryptedInviteBundle,
+        sealed_envelope: &SealedDeviceAddEnvelope,
+    ) -> Result<RegisterInviteResponse> {
+        let bundle_cbor = enc_bundle.to_canonical_cbor()?;
+        if bundle_cbor.len() > INVITE_BUNDLE_MAX_BYTES {
+            return Err(RegistryClientError::Protocol(format!(
+                "EncryptedInviteBundle ({} bytes) exceeds maximum {INVITE_BUNDLE_MAX_BYTES} bytes",
+                bundle_cbor.len()
+            )));
+        }
+        let env_cbor = sealed_envelope.to_canonical_cbor()?;
+        if env_cbor.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES {
+            return Err(RegistryClientError::Protocol(format!(
+                "SealedDeviceAddEnvelope ({} bytes) exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} bytes",
+                env_cbor.len()
+            )));
+        }
+
+        let rel_path = format!("/v2/pens/{}/invites", group_id.to_hex());
+        let payload = RegisterInviteRequest {
+            invite_id: hex::encode(invite_id.as_bytes()),
+            submit_token_hash: hex::encode(submit_token_hash.as_bytes()),
+            ttl_secs,
+            fetch_token_hash_hex: Some(hex::encode(fetch_token_hash.as_bytes())),
+            enc_bundle_cbor_hex: Some(hex::encode(bundle_cbor)),
+            sealed_device_add_envelope_cbor_hex: Some(hex::encode(env_cbor)),
+        };
+        let body = serde_json::to_vec(&payload).map_err(|err| {
+            RegistryClientError::Protocol(redact_invite_tokens(&format!(
+                "failed serializing device-add RegisterInviteRequest: {err}"
+            )))
+        })?;
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk_requester,
+                Method::POST,
+                &rel_path,
+                body,
+                Some("application/json"),
+                MAX_SMALL_BODY_BYTES,
+            )
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+        serde_json::from_slice(&resp_bytes).map_err(|err| {
+            RegistryClientError::Protocol(redact_invite_tokens(&format!(
+                "invalid RegisterInviteResponse JSON: {err}"
+            )))
+        })
+    }
+
+    /// Owner lists pending member-initiated `device add` invites (`GET /v2/pens/{group_id}/invites`).
+    ///
+    /// Returns `Ok(Vec::new())` cleanly on HTTP `404` or `405` when communicating with an older
+    /// pre-v0.2.2 registry that does not implement listing pending device-add invites.
+    pub async fn list_pending_device_add_invites(
+        &self,
+        sk_owner: &Ed25519SecretKey,
+        group_id: &GroupId,
+    ) -> Result<Vec<PendingDeviceAddInviteItem>> {
+        let rel_path = format!("/v2/pens/{}/invites", group_id.to_hex());
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk_owner,
+                Method::GET,
+                &rel_path,
+                Vec::new(),
+                None,
+                MAX_DIRECTORY_BODY_BYTES,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(Vec::new());
+        }
+        ensure_success_status(status, &resp_bytes)?;
+        let parsed: WireListPendingDeviceAddInvitesResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|err| {
+            RegistryClientError::Protocol(format!(
+                "invalid pending device-add invites list JSON: {err}"
+            ))
+        })?;
+        let resp_gid = GroupId::from_hex(&parsed.group_id)?;
+        if resp_gid != *group_id {
+            return Err(RegistryClientError::Protocol(format!(
+                "registry /invites returned mismatched group_id {}",
+                parsed.group_id
+            )));
+        }
+        let mut out = Vec::with_capacity(parsed.invites.len());
+        for item in parsed.invites {
+            let parsed_item: Result<PendingDeviceAddInviteItem> = (|| {
+                let raw_id = hex::decode(&item.invite_id).map_err(|err| {
+                    RegistryClientError::Protocol(format!("invalid invite_id hex: {err}"))
+                })?;
+                let id_arr: [u8; 16] = raw_id.try_into().map_err(|_| {
+                    RegistryClientError::Protocol("invite_id must be 16 bytes".to_owned())
+                })?;
+                let invite_id = InviteId(id_arr);
+
+                let requester_device_pubkey =
+                    Ed25519PublicKey::from_hex(&item.requester_device_pubkey)?;
+                requester_device_pubkey.validate()?;
+
+                if item.sealed_device_add_envelope_cbor_hex.len()
+                    > MAX_DEVICE_ADD_ENVELOPE_BYTES * 2
+                {
+                    return Err(RegistryClientError::Protocol(format!(
+                        "sealed_device_add_envelope_cbor_hex exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} byte limit"
+                    )));
+                }
+                let env_cbor =
+                    hex::decode(&item.sealed_device_add_envelope_cbor_hex).map_err(|err| {
+                        RegistryClientError::Protocol(format!(
+                            "invalid sealed_device_add_envelope_cbor_hex: {err}"
+                        ))
+                    })?;
+                if env_cbor.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES {
+                    return Err(RegistryClientError::Protocol(format!(
+                        "SealedDeviceAddEnvelope ({} bytes) exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} bytes",
+                        env_cbor.len()
+                    )));
+                }
+                // Validate envelope CBOR shape early.
+                let _ = SealedDeviceAddEnvelope::from_canonical_cbor(&env_cbor)?;
+
+                let step2_submission_cbor = match item.submission_cbor_hex {
+                    Some(sub_hex) => {
+                        if sub_hex.len() > MAX_SMALL_BODY_BYTES * 2 {
+                            return Err(RegistryClientError::Protocol(
+                                "submission_cbor_hex exceeds maximum allowed size".to_owned(),
+                            ));
+                        }
+                        let raw = hex::decode(&sub_hex).map_err(|err| {
+                            RegistryClientError::Protocol(format!(
+                                "invalid submission_cbor_hex: {err}"
+                            ))
+                        })?;
+                        Some(raw)
+                    }
+                    None => None,
+                };
+
+                Ok(PendingDeviceAddInviteItem {
+                    invite_id,
+                    requester_device_pubkey,
+                    sealed_device_add_envelope_cbor: env_cbor,
+                    step2_submission_cbor,
+                    expires_at_unix: item.expires_at,
+                })
+            })();
+            match parsed_item {
+                Ok(valid) => out.push(valid),
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "skipping malformed pending device-add invite item from registry"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Fetches the owner-encrypted [`EncryptedInviteBundle`] read-only using `fetch_token`
@@ -141,10 +322,13 @@ impl RegistryClient {
                 raw_cbor.len()
             )));
         }
-        EncryptedInviteBundle::from_canonical_cbor(&raw_cbor).map_err(|err| {
-            RegistryClientError::Protocol(redact_invite_tokens(&format!(
-                "invalid EncryptedInviteBundle CBOR: {err}"
-            )))
+        EncryptedInviteBundle::from_canonical_cbor(&raw_cbor).map_err(|err| match err {
+            hogman_dag::DagError::CanonicalCbor(msg) => RegistryClientError::Dag(
+                hogman_dag::DagError::CanonicalCbor(redact_invite_tokens(&msg)),
+            ),
+            other => RegistryClientError::Protocol(redact_invite_tokens(&format!(
+                "invalid EncryptedInviteBundle CBOR: {other}"
+            ))),
         })
     }
 

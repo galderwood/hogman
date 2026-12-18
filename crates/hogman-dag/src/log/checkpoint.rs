@@ -29,7 +29,10 @@ pub fn genesis_prefix_chain_hash(genesis_hash: &EntryHash) -> EntryHash {
 
 /// Advances the rolling prefix commitment by one applied Layer-0 entry:
 /// `BLAKE3("hogman-v2-prefix-chain/v1" || prev_prefix_chain_hash || entry_hash)`.
-pub fn next_prefix_chain_hash(prev_prefix_chain_hash: &EntryHash, entry_hash: &EntryHash) -> EntryHash {
+pub fn next_prefix_chain_hash(
+    prev_prefix_chain_hash: &EntryHash,
+    entry_hash: &EntryHash,
+) -> EntryHash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(PREFIX_CHAIN_DOMAIN);
     hasher.update(prev_prefix_chain_hash.as_bytes());
@@ -94,6 +97,15 @@ pub struct CheckpointBlob {
     /// Mandatory recovery-signed freshness attestation (`M1`) carried from the latest spine
     /// op (`Genesis`, `RotateOwner`, or `RotateRecoveryKey`) for `(owner_epoch, recovery_epoch)`.
     pub freshness_attestation: FreshnessAttestation,
+    /// Optional Layer-0 commitment to the active Owner's hybrid KEM encapsulation key
+    /// (CBOR key 33, omitted when `None` for byte-exact pre-v0.2.2 compatibility).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::crypto::serialize_opt_fixed_bytes",
+        deserialize_with = "crate::crypto::deserialize_opt_fixed_bytes"
+    )]
+    pub owner_ek_hash: Option<[u8; 32]>,
 }
 
 mod serde_subpen_delegations {
@@ -260,7 +272,8 @@ impl CanonicalCbor for CheckpointBlob {
                     .map(|h| cbor_bytes(h.as_bytes().as_slice())),
             )
             .insert(31, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
-            .insert(32, self.freshness_attestation.to_cbor_value()?);
+            .insert(32, self.freshness_attestation.to_cbor_value()?)
+            .insert_opt(33, self.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
         Ok(map.build())
     }
 
@@ -433,7 +446,8 @@ impl CanonicalCbor for CheckpointBlob {
         for item in expect_array(r.take_required(22)?)? {
             let mut ir = CborMapReader::new(item)?;
             let sp_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
-            let dev_pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(ir.take_required(1)?)?);
+            let dev_pk =
+                Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(ir.take_required(1)?)?);
             let delegation = SubPenAdminDelegation::from_cbor_value(ir.take_required(2)?)?;
             ir.finish()?;
             let key = (sp_id, dev_pk);
@@ -476,6 +490,10 @@ impl CanonicalCbor for CheckpointBlob {
         }
         let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(31)?)?);
         let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(32)?)?;
+        let owner_ek_hash = match r.take_optional(33) {
+            Some(v) => Some(expect_fixed_bytes::<32>(v)?),
+            None => None,
+        };
 
         r.finish()?;
         Ok(Self {
@@ -512,6 +530,7 @@ impl CanonicalCbor for CheckpointBlob {
             prev_checkpoint_hash,
             prefix_chain_hash,
             freshness_attestation,
+            owner_ek_hash,
         })
     }
 

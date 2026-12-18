@@ -23,9 +23,42 @@ pub struct PreflightReport {
     pub via_proxy: bool,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_preflight_proxy_scheme(proxy: &Url) -> std::result::Result<(), PreflightError> {
+    let scheme = proxy.scheme();
+    if scheme.eq_ignore_ascii_case("http") {
+        return Ok(());
+    }
+    if scheme.eq_ignore_ascii_case("https") || scheme.to_ascii_lowercase().starts_with("socks") {
+        return Err(PreflightError::InvalidUrl(format!(
+            "HTTPS/SOCKS proxy preflight (scheme '{scheme}') is not supported without TLS-to-proxy"
+        )));
+    }
+    Err(PreflightError::InvalidUrl(format!(
+        "unsupported proxy scheme '{scheme}' for relay preflight (only http:// proxies are supported)"
+    )))
+}
+
 /// Runs a preflight `GET /ping` diagnostic against `relay_url` (directly or through
 /// `proxy_url`), surfacing `407 Proxy Authentication Required`, `UnknownIssuer` TLS
 /// inspection failures, and proxy tunnel failures cleanly without ever logging credentials.
+///
+/// Loopback relay targets (`127.0.0.1`, `::1`, `localhost`) always bypass `proxy_url`.
+/// Non-`http://` proxy schemes (including `https://` and `socks*://`) fail closed without
+/// dialing the proxy so proxy credentials are never transmitted over plaintext TCP.
 pub async fn preflight_relay_ping(
     relay_url: &Url,
     proxy_url: Option<&Url>,
@@ -51,6 +84,15 @@ pub async fn preflight_relay_ping(
         .join("ping")
         .map_err(|err| PreflightError::InvalidUrl(format!("invalid /ping join: {err}")))?;
 
+    let effective_proxy = if is_loopback_host(&relay_host) {
+        None
+    } else {
+        proxy_url
+    };
+    if let Some(proxy) = effective_proxy {
+        validate_preflight_proxy_scheme(proxy)?;
+    }
+
     let start = Instant::now();
     let fut = preflight_inner(
         relay_url,
@@ -58,7 +100,7 @@ pub async fn preflight_relay_ping(
         scheme == "https",
         &relay_host,
         relay_port,
-        proxy_url,
+        effective_proxy,
         ca_mode,
     );
 
@@ -77,7 +119,7 @@ pub async fn preflight_relay_ping(
         relay_url: relay_url.clone(),
         status: status.as_u16(),
         latency: start.elapsed(),
-        via_proxy: proxy_url.is_some(),
+        via_proxy: effective_proxy.is_some(),
     })
 }
 
@@ -91,18 +133,19 @@ async fn preflight_inner(
     ca_mode: &CaRootMode,
 ) -> std::result::Result<StatusCode, PreflightError> {
     let tls_connector = if use_tls {
-        let ca_tls = build_ca_tls_config(ca_mode)
-            .map_err(|err| PreflightError::TlsHandshakeFailed {
+        let ca_tls =
+            build_ca_tls_config(ca_mode).map_err(|err| PreflightError::TlsHandshakeFailed {
                 relay_host: relay_host.to_string(),
                 detail: err.to_string(),
             })?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let client_cfg = ca_tls.client_config(provider).map_err(|err| {
-            PreflightError::TlsHandshakeFailed {
-                relay_host: relay_host.to_string(),
-                detail: err.to_string(),
-            }
-        })?;
+        let client_cfg =
+            ca_tls
+                .client_config(provider)
+                .map_err(|err| PreflightError::TlsHandshakeFailed {
+                    relay_host: relay_host.to_string(),
+                    detail: err.to_string(),
+                })?;
         Some(TlsConnector::from(Arc::new(client_cfg)))
     } else {
         None
@@ -111,6 +154,7 @@ async fn preflight_inner(
     match (proxy_url, use_tls) {
         // HTTPS through HTTP CONNECT proxy
         (Some(proxy), true) => {
+            validate_preflight_proxy_scheme(proxy)?;
             let proxy_host = proxy
                 .host_str()
                 .ok_or_else(|| PreflightError::InvalidUrl("proxy URL missing host".into()))?
@@ -145,12 +189,14 @@ async fn preflight_inner(
                 .body(Empty::<Bytes>::new())
                 .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
 
-            let res = sender.send_request(req).await.map_err(|err| {
-                PreflightError::ConnectFailed {
-                    host: proxy_host.clone(),
-                    detail: err.to_string(),
-                }
-            })?;
+            let res =
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|err| PreflightError::ConnectFailed {
+                        host: proxy_host.clone(),
+                        detail: err.to_string(),
+                    })?;
 
             if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                 let authenticate_headers = res
@@ -171,12 +217,13 @@ async fn preflight_inner(
                 });
             }
 
-            let upgraded = hyper::upgrade::on(res).await.map_err(|err| {
-                PreflightError::ConnectFailed {
-                    host: proxy_host,
-                    detail: err.to_string(),
-                }
-            })?;
+            let upgraded =
+                hyper::upgrade::on(res)
+                    .await
+                    .map_err(|err| PreflightError::ConnectFailed {
+                        host: proxy_host,
+                        detail: err.to_string(),
+                    })?;
             let server_name = ServerName::try_from(relay_host.to_string()).map_err(|_| {
                 PreflightError::InvalidUrl(format!("invalid TLS server name '{relay_host}'"))
             })?;
@@ -190,6 +237,7 @@ async fn preflight_inner(
         }
         // Plain HTTP through proxy (absolute-form GET)
         (Some(proxy), false) => {
+            validate_preflight_proxy_scheme(proxy)?;
             let proxy_host = proxy
                 .host_str()
                 .ok_or_else(|| PreflightError::InvalidUrl("proxy URL missing host".into()))?
@@ -223,12 +271,14 @@ async fn preflight_inner(
                 .body(Empty::<Bytes>::new())
                 .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
 
-            let res = sender.send_request(req).await.map_err(|err| {
-                PreflightError::ConnectFailed {
-                    host: proxy_host.clone(),
-                    detail: err.to_string(),
-                }
-            })?;
+            let res =
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|err| PreflightError::ConnectFailed {
+                        host: proxy_host.clone(),
+                        detail: err.to_string(),
+                    })?;
             if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                 let authenticate_headers = res
                     .headers()

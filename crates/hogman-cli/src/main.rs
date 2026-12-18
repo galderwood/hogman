@@ -3,8 +3,15 @@
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()?;
+    rt.block_on(Box::pin(async_main()))
+}
+
+async fn async_main() -> anyhow::Result<()> {
     hogman_net::ensure_crypto_provider();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -22,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
         && hogman_cli::native_host::is_native_host_argv0(&argv0)
     {
         let rest: Vec<std::ffi::OsString> = raw_args.collect();
-        if let Err(err) = hogman_cli::cli::run_native_host_multicall(&rest).await {
+        if let Err(err) = Box::pin(hogman_cli::cli::run_native_host_multicall(&rest)).await {
             eprintln!(
                 "Error: {}",
                 hogman_cli::registry_client::redact_invite_tokens(&format!("{err:#}"))
@@ -45,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
     };
-    if let Err(err) = hogman_cli::cli::run_cli(cli).await {
+    if let Err(err) = Box::pin(hogman_cli::cli::run_cli(cli)).await {
         eprintln!(
             "Error: {}",
             hogman_cli::registry_client::redact_invite_tokens(&format!("{err:#}"))

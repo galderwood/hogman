@@ -2,13 +2,16 @@ use std::sync::Arc;
 
 use super::{
     ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
-    checked_next, remove_from_all_subpens,
+    checked_next, remove_from_all_subpens, revoke_all_grants_for_device,
 };
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_recovery_rotate, verify_embedded_freshness_attestation,
 };
 use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
-use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry, next_prefix_chain_hash};
+use crate::log::{
+    CheckpointBlob, DeviceRecord, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, SignedLogEntry,
+    next_prefix_chain_hash,
+};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
@@ -135,9 +138,7 @@ impl AuthorityState {
             LogOp::SubPenRemoveMember(_) => {
                 self.apply_subpen_remove_member(entry, hash, floor_at_write)?
             }
-            LogOp::IssueCertGrant(_) => {
-                self.apply_issue_cert_grant(entry, hash, floor_at_write)?
-            }
+            LogOp::IssueCertGrant(_) => self.apply_issue_cert_grant(entry, hash, floor_at_write)?,
             LogOp::RevokeGrant(_) => self.apply_revoke_grant(entry, hash, floor_at_write)?,
             LogOp::EmitCheckpoint(_) => {
                 self.apply_emit_checkpoint(entry, hash, floor_at_write, checkpoint_blob)?
@@ -148,6 +149,8 @@ impl AuthorityState {
             LogOp::RotateRecoveryKey(_) => {
                 self.apply_rotate_recovery_key(entry, hash, floor_at_write, verifier)?
             }
+            LogOp::SetDeviceHost(_) => self.apply_set_device_host(entry, hash, floor_at_write)?,
+            LogOp::CommitOwnerEk(_) => self.apply_commit_owner_ek(entry, hash, floor_at_write)?,
             LogOp::RotateOwner(_) => unreachable!("handled above"),
         }
 
@@ -225,16 +228,34 @@ impl AuthorityState {
         self.require_owner(&entry)?;
         let wa = self.require_wrap_alg(&entry)?;
         verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
-        if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
-            || wa != op.recovery_wrap.wrap_alg
+        if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg || wa != op.recovery_wrap.wrap_alg
         {
             return Err(DagError::AlgFloorViolation(
                 "RevokeDevice recovery_wrap alg mismatch".to_owned(),
             ));
         }
-        if !self.active_devices.contains_key(&op.device_pubkey) {
+        if op.additional_device_pubkeys.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
+            return Err(DagError::InvalidLog(format!(
+                "RevokeDevice additional_device_pubkeys exceeds maximum {MAX_ADDITIONAL_REVOKE_DEVICES} (got {})",
+                op.additional_device_pubkeys.len()
+            )));
+        }
+        if op.additional_device_pubkeys.contains(&op.device_pubkey) {
             return Err(DagError::InvalidLog(
-                "cannot revoke device that is not active".to_owned(),
+                "RevokeDevice additional_device_pubkeys must not contain device_pubkey".to_owned(),
+            ));
+        }
+        let all_revoked = op.all_revoked_devices();
+        for dev in &all_revoked {
+            if !self.active_devices.contains_key(dev) {
+                return Err(DagError::InvalidLog(
+                    "cannot revoke device that is not active".to_owned(),
+                ));
+            }
+        }
+        if all_revoked.len() >= self.active_devices.len() {
+            return Err(DagError::InvalidLog(
+                "cannot revoke the last active device in the pen".to_owned(),
             ));
         }
         if op.directory.ciphertext.len() < 16 {
@@ -251,17 +272,18 @@ impl AuthorityState {
             )));
         }
 
-        let dev = op.device_pubkey;
         let gmk_epoch = op.gmk_epoch;
         let key_commit = op.key_commit;
 
-        self.active_devices.remove(&dev);
-        self.revoked_pubkeys.insert(dev);
-        self.quarantined_pins.insert(dev, self.pk_recovery);
-        remove_from_all_subpens(&mut self.subpen_members, &dev);
-        remove_from_all_subpens(&mut self.subpen_admins, &dev);
-        self.subpen_admin_delegations
-            .retain(|&(_, pk), _| pk != dev);
+        for dev in &all_revoked {
+            self.active_devices.remove(dev);
+            self.revoked_pubkeys.insert(*dev);
+            self.quarantined_pins.insert(*dev, self.pk_recovery);
+            remove_from_all_subpens(&mut self.subpen_members, dev);
+            remove_from_all_subpens(&mut self.subpen_admins, dev);
+            self.subpen_admin_delegations
+                .retain(|&(_, pk), _| pk != *dev);
+        }
         self.gmk_epoch = gmk_epoch;
         self.max_seen_gmk_epoch = gmk_epoch;
         self.key_commit = key_commit;
@@ -612,6 +634,83 @@ impl AuthorityState {
         self.max_seen_gmk_epoch = new_gmk_epoch;
         self.key_commit = new_key_commit;
 
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_set_device_host(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::SetDeviceHost(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if entry.body.wrap_alg.is_some() {
+            return Err(DagError::InvalidLog(
+                "SetDeviceHost must not set wrap_alg (no GMK rotation)".to_owned(),
+            ));
+        }
+        if self.revoked_pubkeys.contains(&op.device_pubkey) {
+            return Err(DagError::InvalidLog(
+                "SetDeviceHost target device has been revoked".to_owned(),
+            ));
+        }
+        let Some(rec) = self.active_devices.get(&op.device_pubkey) else {
+            return Err(DagError::InvalidLog(
+                "SetDeviceHost target device is not active".to_owned(),
+            ));
+        };
+        if rec.is_host == op.is_host {
+            return Err(DagError::InvalidLog(format!(
+                "SetDeviceHost is a no-op: device already has is_host = {}",
+                op.is_host
+            )));
+        }
+
+        let dev = op.device_pubkey;
+        let is_host = op.is_host;
+        if let Some(rec_mut) = self.active_devices.get_mut(&dev) {
+            rec_mut.is_host = is_host;
+        }
+        if !is_host {
+            // Atomically invalidate every active CertGrant (RootPen and SubPen) for the
+            // disabled host so `!is_host(d) => no valid CertGrant(d)` holds unconditionally.
+            revoke_all_grants_for_device(&mut self.grants, &mut self.revoked_grants, &dev);
+        }
+        // Enabling (`is_host == true`) updates `rec.is_host` ONLY and NEVER escalates
+        // Sub-Pen membership, Sub-Pen admin roles, or CertGrants.
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_commit_owner_ek(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::CommitOwnerEk(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if entry.body.wrap_alg.is_some() {
+            return Err(DagError::InvalidLog(
+                "CommitOwnerEk must not set wrap_alg (no GMK rotation)".to_owned(),
+            ));
+        }
+        if self.owner_ek_hash.is_some() {
+            return Err(DagError::InvalidLog(
+                "CommitOwnerEk rejected: owner_ek_hash is already committed for this owner_epoch"
+                    .to_owned(),
+            ));
+        }
+
+        self.owner_ek_hash = Some(op.owner_ek_hash);
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }

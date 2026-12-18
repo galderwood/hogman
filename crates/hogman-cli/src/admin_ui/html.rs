@@ -259,10 +259,9 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
     const head = el("div", "row");
     head.appendChild(el("h3", "", "Invites"));
     const genForm = el("form", "inline-form");
-    const forIn = textInput("for handle (opt, existing member)", "for_handle", false);
     const genBtn = el("button", "", "Create Invite");
     genBtn.type = "submit";
-    genForm.append(forIn, genBtn);
+    genForm.append(genBtn);
     const outBox = el("div", "invite-box");
     const renderInvite = (inv) => {
       outBox.textContent = "";
@@ -292,7 +291,6 @@ pub(super) const ADMIN_APP_JS: &str = r##"(() => {
         setBanner("Waiting for terminal confirmation...", false);
         const inv = await apiPost("/api/actions/invite", {
           pen: pen.pen_slug,
-          for_handle: forIn.value.trim() || null,
         });
         inviteOutputByPen.set(pen.pen_slug, inv);
         renderInvite(inv);

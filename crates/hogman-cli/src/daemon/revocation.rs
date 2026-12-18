@@ -89,6 +89,14 @@ impl Layer0RevocationVerifier {
         self
     }
 
+    /// Expires the per-pen deny recheck cooldown deterministically for unit tests without
+    /// wall-clock sleeps.
+    #[cfg(test)]
+    pub fn reset_cooldown_for_test(&self) {
+        let expired = Instant::now().checked_sub(self.cooldown + Duration::from_secs(1));
+        *self.last_recheck.lock().expect("cooldown mutex poisoned") = expired;
+    }
+
     async fn check_layer0_revocation(&self) -> RevocationAction {
         // Enforce per-pen cooldown BEFORE acquiring store_lock or hitting hogman-registry (C5).
         if !self.cooldown.is_zero() {
@@ -150,15 +158,21 @@ impl Layer0RevocationVerifier {
                 return RevocationAction::KeepRunning;
             };
             let device_pubkey = prepared.rec.device_pubkey;
-            match ops::apply_pen_sync_result(&mut store, &keychain, &prepared, fetched, false, false)
-            {
-                Ok((outcome, _))
-                    if (outcome.revoked || outcome.frozen)
-                        && outcome.layer0_revocation_confirmed =>
-                {
-                    confirm_revoked_or_frozen_in_store(&mut store, &self.group_id, &device_pubkey)
+            match ops::apply_pen_sync_result(
+                &mut store, &keychain, &prepared, fetched, false, false,
+            ) {
+                Ok((outcome, _)) => {
+                    ops::log_sync_pending_notices_warn(&outcome);
+                    if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {
+                        confirm_revoked_or_frozen_in_store(
+                            &mut store,
+                            &self.group_id,
+                            &device_pubkey,
+                        )
+                    } else {
+                        false
+                    }
                 }
-                Ok(_) => false,
                 Err(err) => {
                     debug!(
                         %err,
@@ -229,6 +243,7 @@ pub(super) fn evaluate_local_state_transition(
     keychain: &dyn KeychainStore,
     rec: &PenClientRecord,
     state: &AuthorityState,
+    allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
     if state.revoked_pubkeys().contains(&rec.device_pubkey) {
         keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
@@ -237,6 +252,11 @@ pub(super) fn evaluate_local_state_transition(
             "RevokeDevice(self) confirmed in verified Layer-0 authority log",
             Some(state.head_seq()),
         )?;
+        crate::config::clear_default_pen_if_matches(
+            store.root_dir(),
+            &rec.pen_slug,
+            allow_insecure_http,
+        );
         return Ok(SyncPenOutcome {
             group_id: rec.group_id,
             pen_slug: rec.pen_slug.clone(),
@@ -252,6 +272,10 @@ pub(super) fn evaluate_local_state_transition(
             layer0_revocation_confirmed: true,
             registry_access_denied: false,
             allowed_relay_urls: Vec::new(),
+            new_member_devices: Vec::new(),
+            hosting_enabled_notice: false,
+            pending_notices: Vec::new(),
+            committed_owner_ek: false,
             directory: None,
         });
     }
@@ -279,6 +303,10 @@ pub(super) fn evaluate_local_state_transition(
             layer0_revocation_confirmed: true,
             registry_access_denied: false,
             allowed_relay_urls: Vec::new(),
+            new_member_devices: Vec::new(),
+            hosting_enabled_notice: false,
+            pending_notices: Vec::new(),
+            committed_owner_ek: false,
             directory: None,
         });
     }
@@ -297,6 +325,10 @@ pub(super) fn evaluate_local_state_transition(
         layer0_revocation_confirmed: false,
         registry_access_denied: false,
         allowed_relay_urls: rec.allowed_relay_urls.iter().map(Url::to_string).collect(),
+        new_member_devices: Vec::new(),
+        hosting_enabled_notice: false,
+        pending_notices: rec.pending_notices.clone(),
+        committed_owner_ek: false,
         directory: rec.directory.clone(),
     })
 }

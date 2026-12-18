@@ -13,19 +13,21 @@ use anyhow::bail;
 use hogman_dag::HostShareKind;
 use hogman_dag::names::ShareLabel;
 
+use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
     InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_init_config,
-    default_cert_status_path, default_shares_file_path, init_hostd_config, list_effective_shares,
-    list_shares, load_cert_status_file_optional, parse_pen_target, poll_share_cert_status,
-    publish_host_share, remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_auto_init,
+    default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
+    init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
+    parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
+    resolve_pen, unix_now_secs,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
-use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
+use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::args::{CliGameProto, ShareArgs};
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, HostdCommand, ShareCommand};
+use super::{CliContext, HostdCommand, ShareCommand, note_implicit_pen};
 
 /// Default maximum time `hogman share` waits for `hogman-hostd` to report `Ready` /
 /// `RateLimited` / `Error` in `cert_status.json` (`#4441`, `#4447`).
@@ -43,77 +45,29 @@ fn effective_cert_wait_timeout() -> Duration {
     DEFAULT_CERT_WAIT_TIMEOUT
 }
 
-/// Resolves `--pen <pen[/subpen]>` or defaults to the sole active pen where this device is an
-/// active host (`state.is_host_active`).
+/// Resolves `--pen <pen[/subpen]>` via shared default-pen resolution (`#4649`).
 fn resolve_host_pen_target(
-    store: &mut ClientStore,
+    ctx: &CliContext,
+    store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<PenTarget> {
-    if let Some(raw) = pen_arg {
-        return parse_pen_target(raw);
-    }
-
-    let pens: Vec<_> = store.list_pens().into_iter().cloned().collect();
-    let mut host_pens = Vec::new();
-    for rec in pens {
-        if !matches!(rec.status, PenLifecycleStatus::Active) {
-            continue;
-        }
-        let is_active_host = match store.load_pen_authority_log(&rec.group_id)? {
-            Some(state) => !state.is_frozen() && state.is_host_active(&rec.device_pubkey),
-            None => rec.is_host,
-        };
-        if is_active_host {
-            host_pens.push(rec.pen_slug);
-        }
-    }
-
-    match host_pens.len() {
-        1 => Ok(PenTarget {
-            pen_slug: host_pens.remove(0),
-            subpen_slug: None,
-        }),
-        0 => bail!(
-            "no active pen found where this device is an active host; pass --pen <pen[/subpen]>"
-        ),
-        _ => {
-            host_pens.sort();
-            bail!(
-                "multiple active host pens found ({}); pass --pen <pen[/subpen]>",
-                host_pens.join(", ")
-            );
-        }
-    }
+    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    note_implicit_pen(ctx, &resolved);
+    parse_pen_target(&resolved.pen)
 }
 
-/// Resolves `--pen` for read-only `hogman share list`, defaulting when exactly one active pen exists.
+/// Resolves `--pen` for read-only `hogman share list`, using shared default-pen resolution (`#4649`).
 fn resolve_list_pen_target(
+    ctx: &CliContext,
     store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<(String, Option<String>)> {
-    if let Some(raw) = pen_arg {
-        if raw.contains('/') {
-            let parsed = parse_pen_target(raw)?;
-            return Ok((parsed.pen_slug, parsed.subpen_slug));
-        }
-        return Ok((raw.to_owned(), None));
-    }
-    let mut active: Vec<String> = store
-        .list_pens()
-        .into_iter()
-        .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
-        .map(|r| r.pen_slug.clone())
-        .collect();
-    match active.len() {
-        1 => Ok((active.remove(0), None)),
-        0 => bail!("no active pens found locally; pass --pen <pen[/subpen]>"),
-        _ => {
-            active.sort();
-            bail!(
-                "multiple active pens found ({}); pass --pen <pen[/subpen]>",
-                active.join(", ")
-            );
-        }
+    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    if resolved.pen.contains('/') {
+        let parsed = parse_pen_target(&resolved.pen)?;
+        Ok((parsed.pen_slug, parsed.subpen_slug))
+    } else {
+        Ok((resolved.pen, None))
     }
 }
 
@@ -267,7 +221,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let pen_target = resolve_host_pen_target(&mut store, args.pen.as_deref())?;
+    let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
     let out = publish_host_share(
         &mut store,
@@ -285,6 +239,56 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         },
     )
     .await?;
+
+    // Uniform hosting gate (`#4665` §3, `#4669`): now that `state.is_host_active` is verified true
+    // for this device, auto-init `<state_dir>/hostd.json` + `hostd.key` if missing and ensure the
+    // local `hogman-hostd` service is installed/started (strictly on user-invoked `hogman share`).
+    if let Some(rec) = store.get_pen(&out.group_id).cloned() {
+        let default_hostd_cfg = ctx.state_dir.join("hostd.json");
+        if rec.hostd_config_path.is_none()
+            && matches!(
+                std::fs::symlink_metadata(&default_hostd_cfg),
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            let default_hostd_key = ctx.state_dir.join("hostd.key");
+            let acme_ns1 =
+                default_acme_ns1_for_auto_init(&rec.registry_url, ctx.allow_insecure_http);
+            match init_hostd_config(
+                &mut store,
+                &keychain,
+                InitHostdConfigRequest {
+                    pen: out.group_id.to_hex(),
+                    out_path: default_hostd_cfg.clone(),
+                    key_out_path: default_hostd_key,
+                    acme_ns1,
+                    acme_dir: None,
+                    acme_storage_dir: None,
+                    acme_contact: None,
+                    bind_addrs: Vec::new(),
+                    allow_insecure_http: ctx.allow_insecure_http,
+                    force: false,
+                },
+            ) {
+                Ok(_) => {
+                    if !ctx.json {
+                        eprintln!(
+                            "Initialized local hogman-hostd configuration at {}.",
+                            default_hostd_cfg.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %out.group_id.to_hex(),
+                        error = %err,
+                        "could not auto-initialize hostd.json on `hogman share`"
+                    );
+                }
+            }
+        }
+    }
+    super::service::maybe_auto_setup_hostd_on_share(ctx, args.offline);
 
     // Game shares NEVER wait for HTTPS certificates (#4441).
     if out.kind == HostShareKind::Game {
@@ -414,7 +418,7 @@ pub(super) async fn run_unshare(
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let pen_target = resolve_host_pen_target(&mut store, pen.as_deref())?;
+    let pen_target = resolve_host_pen_target(ctx, &store, pen.as_deref())?;
 
     let out = remove_host_share(
         &mut store,
@@ -566,7 +570,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
 
 fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let (pen_sel, subpen_filter) = resolve_list_pen_target(&store, pen.as_deref())?;
+    let (pen_sel, subpen_filter) = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
     let rec = resolve_pen(&store, &pen_sel)?.clone();
     let now_unix = unix_now_secs();
 
@@ -739,31 +743,6 @@ pub(crate) fn format_share_list_line(
     }
 }
 
-/// Resolves optional `--pen` for `hogman hostd init-config`, defaulting when exactly one local pen exists.
-fn resolve_init_config_pen(store: &ClientStore, pen_arg: Option<String>) -> anyhow::Result<String> {
-    if let Some(p) = pen_arg {
-        return Ok(p);
-    }
-    let mut slugs: Vec<String> = store
-        .list_pens()
-        .into_iter()
-        .map(|r| r.pen_slug.clone())
-        .collect();
-    match slugs.len() {
-        1 => Ok(slugs.remove(0)),
-        0 => bail!(
-            "no local pens found; run `hogman init` or `hogman join` first, or pass --pen <slug>"
-        ),
-        _ => {
-            slugs.sort();
-            bail!(
-                "multiple local pens found ({}); pass --pen <slug>",
-                slugs.join(", ")
-            );
-        }
-    }
-}
-
 pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
     match action {
         HostdCommand::InitConfig {
@@ -780,7 +759,9 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-            let resolved_pen = resolve_init_config_pen(&store, pen)?;
+            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let resolved_pen = resolved.pen;
             let out_path = out.unwrap_or_else(|| ctx.state_dir.join("hostd.json"));
             let key_out_path = key_out.unwrap_or_else(|| ctx.state_dir.join("hostd.key"));
             let effective_acme_ns1 = match (acme_ns1, no_acme) {

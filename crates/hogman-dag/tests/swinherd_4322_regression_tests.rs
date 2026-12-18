@@ -15,14 +15,13 @@ use hogman_dag::{
     DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
     InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, KeyRotationProof, LogOp,
-    MAX_IN_MEMORY_SNAPSHOTS,
-    PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg, StrictV2Verifier, SubPenId,
-    UnsignedLogEntry, WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload,
-    acme_subpen_delegation_payload, acme_subpen_grant_payload, compute_bind_mac,
-    compute_dns_scope_commit, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
-    sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
-    verify_acme_owner_rotate, verify_acme_root_grant, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant, wrap_gmk,
+    MAX_IN_MEMORY_SNAPSHOTS, PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg,
+    StrictV2Verifier, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg,
+    acme_owner_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
+    acme_subpen_grant_payload, compute_bind_mac, compute_dns_scope_commit, compute_key_commit,
+    encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant, sign_device_pop, verify_acme_owner_rotate, verify_acme_root_grant,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant, wrap_gmk,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
@@ -44,10 +43,8 @@ fn new_test_pen(fixed_group_id: Option<GroupId>) -> TestPen {
             gid,
             GeneratedRecoveryBundle::generate(&gid, 1, WrapAlg::X25519MlKem768).unwrap(),
         ),
-        None => {
-            GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::X25519MlKem768)
-                .unwrap()
-        }
+        None => GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::X25519MlKem768)
+            .unwrap(),
     };
 
     let init_sk = Ed25519SecretKey::generate().unwrap();
@@ -118,6 +115,7 @@ fn new_test_pen(fixed_group_id: Option<GroupId>) -> TestPen {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -414,12 +412,16 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&bad_owner_sk)
     .unwrap();
     assert!(
-        matches!(AuthorityState::from_genesis(bad_genesis), Err(DagError::InvalidLog(_))),
+        matches!(
+            AuthorityState::from_genesis(bad_genesis),
+            Err(DagError::InvalidLog(_))
+        ),
         "Genesis with mismatched non-deterministic group_id must fail closed"
     );
 }
@@ -502,14 +504,8 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(rot_payload.iter().filter(|&&b| b == b'\n').count(), 4);
 
     // 2. Forged ns1_delegation_sig is rejected by AuthorityState.
-    let bad_del_sig = sign_acme_subpen_delegation(
-        &sk_admin,
-        &pen.group_id,
-        1,
-        &subpen_id,
-        &admin_pk,
-        &commit,
-    );
+    let bad_del_sig =
+        sign_acme_subpen_delegation(&sk_admin, &pen.group_id, 1, &subpen_id, &admin_pk, &commit);
     let bad_del_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
@@ -631,6 +627,27 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     .sign(&pen.sk_owner)
     .unwrap();
     pen.state.apply_entry(root_entry, None).unwrap();
+
+    // Add host_pk to subpen_id before issuing Sub-Pen CertGrant (S3).
+    let add_host_sp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&sk_admin)
+    .unwrap();
+    pen.state.apply_entry(add_host_sp, None).unwrap();
 
     let good_subpen_sig = sign_acme_subpen_grant(
         &sk_admin,
@@ -784,6 +801,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)
@@ -831,6 +849,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)
@@ -850,14 +869,8 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert!(pen.state.acme_grant_proof_bundle(&subpen_grant_id).is_err());
 
     // Owner2 re-delegates admin in epoch 2 and admin issues epoch-2 SubPen grant.
-    let del2_sig = sign_acme_subpen_delegation(
-        &sk_owner2,
-        &pen.group_id,
-        2,
-        &subpen_id,
-        &admin_pk,
-        &commit,
-    );
+    let del2_sig =
+        sign_acme_subpen_delegation(&sk_owner2, &pen.group_id, 2, &subpen_id, &admin_pk, &commit);
     let del2_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
@@ -1019,6 +1032,27 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
     .sign(&pen.sk_owner)
     .unwrap();
     pen.state.apply_entry(del_entry, None).unwrap();
+
+    // Add host_pk to subpen_id before SubPenAdmin issues Sub-Pen grant (S3).
+    let add_host_sp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&sk_admin)
+    .unwrap();
+    pen.state.apply_entry(add_host_sp, None).unwrap();
 
     // Race at seq = N: SubPenAdmin wins seq N, stale Owner entry arrives at the same seq N!
     let race_seq = pen.state.head_seq() + 1;
@@ -1372,8 +1406,7 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
         &DirectorySnapshot::default(),
     )
     .unwrap();
-    let rot_sig =
-        sign_acme_owner_rotate(&pen.rec_bundle.sk_recovery, &pen.group_id, 2, &owner2_pk);
+    let rot_sig = sign_acme_owner_rotate(&pen.rec_bundle.sk_recovery, &pen.group_id, 2, &owner2_pk);
 
     let rot_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -1411,6 +1444,7 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)

@@ -1,4 +1,5 @@
-//! Step-3 Owner invite approval commit/sign phase (`#4393`, `#4402`, `#4416`, `#4433`).
+//! Step-3 Owner invite approval commit/sign phase (`#4393`, `#4402`, `#4416`, `#4433`,
+//! `#4665` §2 & §5, `#4675`).
 
 use std::collections::BTreeSet;
 
@@ -6,7 +7,8 @@ use anyhow::bail;
 
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, CertGrantScope, GrantId, IssueCertGrantOp, LogOp, MemberProfile,
-    PROTOCOL_VERSION, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, sign_acme_root_grant, wrap_gmk,
+    PROTOCOL_VERSION, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, format_device_name_for_render,
+    sign_acme_root_grant, wrap_gmk,
 };
 
 use crate::registry_client::RegistryClient;
@@ -14,19 +16,19 @@ use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainSt
 
 use super::approve::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, ApproveCommitOptions, ApproveInviteOutcome,
-    PreparedApproveInvite, enforce_handle_role_consistency, prepare_approve_invite,
-    resolve_owner_assigned_handle,
+    PreparedApproveInvite, member_has_device_name_collision, prepare_approve_invite,
+    resolve_owner_assigned_handle, validate_owner_ingested_device_name, verify_device_add_item,
 };
 use super::directory::{load_or_hydrate_directory, publish_directory_with_state};
 use super::invite::collect_active_member_handles;
 use super::sync::sync_authority_state_from_registry;
 use super::{
-    load_owner_secret_key, load_verified_pen_gmk, parse_and_validate_relays, resolve_pen,
-    unix_now_secs,
+    load_owner_kem_keypair, load_owner_secret_key, load_verified_pen_gmk,
+    parse_and_validate_relays, resolve_pen, unix_now_secs,
 };
 
-/// Owner Step 3 (commit/sign phase) with explicit Sub-Pen opt-in and auto-renew controls
-/// (`#4393`, `#4402`, `#4416`, `#4433`).
+/// Owner Step 3 (commit/sign phase) supporting both local owner-created new-member invites
+/// and remote member-initiated `device add` invites with live Layer-0 re-verification.
 pub async fn commit_approve_invite_with_options(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
@@ -34,10 +36,26 @@ pub async fn commit_approve_invite_with_options(
     opts: &ApproveCommitOptions,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ApproveInviteOutcome> {
+    if let Some(ref reason) = prepared.unapprovable_reason {
+        bail!(
+            "cannot approve pending invite {} for '{}': {reason}",
+            &prepared.invite_id_hex[..12.min(prepared.invite_id_hex.len())],
+            prepared.handle
+        );
+    }
     if prepared.handle_collision {
         bail!(
-            "handle '{}' is already taken in pen '{}'; re-run with --handle <new-handle> (submission remains pending)",
+            "handle '{}' is already taken in pen '{}'; re-run with --handle <distinct> or have '{}' run `hogman device add` (submission remains pending)",
             prepared.handle,
+            prepared.pen_slug,
+            prepared.handle
+        );
+    }
+    if prepared.device_name_collision {
+        bail!(
+            "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
+            prepared.handle,
+            format_device_name_for_render(&prepared.device_name, &prepared.submitter_device_pubkey),
             prepared.pen_slug
         );
     }
@@ -45,91 +63,205 @@ pub async fn commit_approve_invite_with_options(
     let rec = resolve_pen(store, &prepared.pen_slug)?.clone();
     let inv_id = prepared.invite_id;
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
-    let pending = store
-        .load_pending_invite(&rec.group_id, &inv_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pending invite record not found locally for invite_id {}",
-                prepared.invite_id_hex
-            )
-        })?;
-    if unix_now_secs() >= pending.expires_at_unix {
-        bail!("pending invite {} has expired", prepared.invite_id_hex);
-    }
 
-    let client = RegistryClient::new(rec.registry_url.clone(), allow_insecure_http)?;
-    let submission = client
-        .get_invite_submission(&sk_owner, &rec.group_id, &inv_id)
-        .await?;
-    submission.verify(
-        &pending.bind_key,
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        allow_insecure_http,
+    )?;
+
+    let (mut state, entries_meta) = Box::pin(sync_authority_state_from_registry(
+        store,
+        &client,
+        &sk_owner,
         &rec.group_id,
-        &rec.genesis_hash,
-        &rec.genesis_pk_owner,
-        &inv_id,
-    )?;
-    if submission.device_pubkey != prepared.submitter_device_pubkey {
-        bail!(
-            "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
-            prepared.submitter_device_pubkey.to_hex(),
-            submission.device_pubkey.to_hex()
-        );
-    }
-
-    let meta = submission.decrypt_meta(&pending.invite_meta_key)?;
-    if meta.handle != prepared.submitted_handle
-        || meta.device_name != prepared.device_name
-        || meta.requested_server != prepared.requested_server
-    {
-        bail!("pending invite submission metadata changed during confirmation");
-    }
-
-    // Defense in depth: NEVER upgrade a PERSONAL DEVICE request into SERVER.
-    let approved_is_host = meta.requested_server && prepared.approved_is_host;
-
-    let (mut state, entries_meta) =
-        sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
-    if state.active_devices().contains_key(&submission.device_pubkey) {
-        bail!(
-            "device {} is already an active device in pen '{}'",
-            submission.device_pubkey.to_hex(),
-            rec.pen_slug
-        );
-    }
-    if state.revoked_pubkeys().contains(&submission.device_pubkey) {
-        bail!(
-            "device {} was previously revoked in pen '{}'",
-            submission.device_pubkey.to_hex(),
-            rec.pen_slug
-        );
-    }
-
-    let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
-    let active_handles = collect_active_member_handles(&hydrated.snapshot, Some(&state));
-    let (final_handle, live_collision) = resolve_owner_assigned_handle(
-        &rec.pen_slug,
-        &pending,
-        &meta.handle,
-        (prepared.handle != meta.handle).then_some(prepared.handle.as_str()),
-        &active_handles,
-    )?;
-    if live_collision {
-        bail!(
-            "handle '{}' is already taken in pen '{}'; re-run with --handle <new-handle> (submission remains pending)",
-            final_handle,
-            rec.pen_slug
-        );
-    }
-    enforce_handle_role_consistency(
-        &rec.pen_slug,
+    ))
+    .await?;
+    let hydrated = Box::pin(load_or_hydrate_directory(
+        store,
+        keychain,
         &state,
-        &hydrated.snapshot,
-        &pending,
-        meta.requested_server,
-        &final_handle,
-        approved_is_host,
-    )?;
+        Some(&client),
+        &sk_owner,
+    ))
+    .await?;
+
+    let (submission, meta, final_handle, approved_is_host, is_additional_device, requester_pk_opt) =
+        if prepared.is_device_add {
+            let owner_kem = load_owner_kem_keypair(keychain, rec.group_id)?;
+            let remote_items = client
+                .list_pending_device_add_invites(&sk_owner, &rec.group_id)
+                .await?;
+            let item = remote_items
+                .into_iter()
+                .find(|it| it.invite_id == inv_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "pending device-add invite {} is no longer available on registry",
+                        prepared.invite_id_hex
+                    )
+                })?;
+
+            let verified = verify_device_add_item(
+                &rec,
+                &state,
+                &hydrated.snapshot,
+                &owner_kem,
+                &item,
+                unix_now_secs(),
+            )?;
+
+            if let Some(expected_req) = prepared.requester_device_pubkey
+                && verified.requester_device_pubkey != expected_req
+            {
+                bail!("device-add requester_device_pubkey changed during confirmation");
+            }
+            if verified.submission.device_pubkey != prepared.submitter_device_pubkey {
+                bail!(
+                    "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
+                    prepared.submitter_device_pubkey.to_hex(),
+                    verified.submission.device_pubkey.to_hex()
+                );
+            }
+            if verified.meta.handle != prepared.submitted_handle
+                || verified.meta.device_name != prepared.device_name
+                || verified.meta.requested_server
+            {
+                bail!("pending device-add submission metadata changed during confirmation");
+            }
+            if verified.authoritative_handle != prepared.handle {
+                bail!(
+                    "member handle for requester changed during confirmation (expected '{}', live '{}')",
+                    prepared.handle,
+                    verified.authoritative_handle
+                );
+            }
+            if member_has_device_name_collision(
+                &state,
+                &hydrated.snapshot,
+                &verified.authoritative_handle,
+                &verified.meta.device_name,
+            ) {
+                bail!(
+                    "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
+                    verified.authoritative_handle,
+                    format_device_name_for_render(
+                        &verified.meta.device_name,
+                        &verified.submission.device_pubkey
+                    ),
+                    rec.pen_slug
+                );
+            }
+
+            // #4665 §2 [MUST]: device-add ALWAYS commits `is_host: false`.
+            (
+                verified.submission,
+                verified.meta,
+                verified.authoritative_handle,
+                false,
+                true,
+                Some(verified.requester_device_pubkey),
+            )
+        } else {
+            let pending = store
+                .load_pending_invite(&rec.group_id, &inv_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "pending invite record not found locally for invite_id {}",
+                        prepared.invite_id_hex
+                    )
+                })?;
+            if unix_now_secs() >= pending.expires_at_unix {
+                bail!("pending invite {} has expired", prepared.invite_id_hex);
+            }
+
+            let submission = client
+                .get_invite_submission(&sk_owner, &rec.group_id, &inv_id)
+                .await?;
+            submission.verify(
+                &pending.bind_key,
+                &rec.group_id,
+                &rec.genesis_hash,
+                &rec.genesis_pk_owner,
+                &inv_id,
+            )?;
+            if submission.device_pubkey != prepared.submitter_device_pubkey {
+                bail!(
+                    "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
+                    prepared.submitter_device_pubkey.to_hex(),
+                    submission.device_pubkey.to_hex()
+                );
+            }
+
+            let meta = submission.decrypt_meta(&pending.invite_meta_key)?;
+            validate_owner_ingested_device_name(&meta.device_name)?;
+            if meta.handle != prepared.submitted_handle
+                || meta.device_name != prepared.device_name
+                || meta.requested_server != prepared.requested_server
+            {
+                bail!("pending invite submission metadata changed during confirmation");
+            }
+
+            if state
+                .active_devices()
+                .contains_key(&submission.device_pubkey)
+            {
+                bail!(
+                    "device {} is already an active device in pen '{}'",
+                    submission.device_pubkey.to_hex(),
+                    rec.pen_slug
+                );
+            }
+            if state.revoked_pubkeys().contains(&submission.device_pubkey) {
+                bail!(
+                    "device {} was previously revoked in pen '{}'",
+                    submission.device_pubkey.to_hex(),
+                    rec.pen_slug
+                );
+            }
+
+            // Defense in depth: NEVER upgrade a PERSONAL DEVICE request into SERVER.
+            let approved_is_host = meta.requested_server && prepared.approved_is_host;
+            let active_handles = collect_active_member_handles(&hydrated.snapshot, Some(&state));
+            let (final_handle, live_collision) = resolve_owner_assigned_handle(
+                &rec.pen_slug,
+                &pending,
+                &meta.handle,
+                (prepared.handle != meta.handle).then_some(prepared.handle.as_str()),
+                &active_handles,
+            )?;
+            if live_collision {
+                bail!(
+                    "handle '{}' is already taken in pen '{}'; re-run with --handle <distinct> or have '{}' run `hogman device add` (submission remains pending)",
+                    final_handle,
+                    rec.pen_slug,
+                    final_handle
+                );
+            }
+            if member_has_device_name_collision(
+                &state,
+                &hydrated.snapshot,
+                &final_handle,
+                &meta.device_name,
+            ) {
+                bail!(
+                    "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
+                    final_handle,
+                    format_device_name_for_render(&meta.device_name, &submission.device_pubkey),
+                    rec.pen_slug
+                );
+            }
+
+            (
+                submission,
+                meta,
+                final_handle,
+                approved_is_host,
+                pending.pinned_handle.is_some(),
+                None,
+            )
+        };
+
     for sp_id in &opts.add_to_subpens {
         if !state.subpen_commits().contains_key(sp_id) {
             bail!(
@@ -181,7 +313,9 @@ pub async fn commit_approve_invite_with_options(
         .append_entry(&sk_owner, &rec.group_id, &add_entry, None, &[])
         .await?;
     store.clear_pending_op(&rec.group_id, add_entry.body.seq)?;
-    store.delete_pending_invite(&rec.group_id, &inv_id)?;
+    if !prepared.is_device_add {
+        store.delete_pending_invite(&rec.group_id, &inv_id)?;
+    }
 
     // #4393, #4402, #4416: Automatically issue a 90-day Root-Pen ACME CertGrant on `--server`
     // approval and record a local-only `0600` AutoRenewGrantRecord unless `opts.no_auto_renew`.
@@ -245,7 +379,7 @@ pub async fn commit_approve_invite_with_options(
         }
     }
 
-    // #4433 #2: NEVER inherit Sub-Pens implicitly on `--for`; add ONLY explicitly confirmed IDs!
+    // #4433 #2 + #4665 §4: NEVER inherit Sub-Pens implicitly; add ONLY explicitly confirmed IDs!
     let mut added_to_subpens = Vec::new();
     let mut seen_subpens = BTreeSet::new();
     for &sp_id in &opts.add_to_subpens {
@@ -311,7 +445,7 @@ pub async fn commit_approve_invite_with_options(
             device_name: meta.device_name.clone(),
         },
     );
-    let pub_out = publish_directory_with_state(
+    let pub_out = Box::pin(publish_directory_with_state(
         store,
         keychain,
         &state,
@@ -319,7 +453,7 @@ pub async fn commit_approve_invite_with_options(
         &sk_owner,
         dir,
         hydrated.dir_seq,
-    )
+    ))
     .await?;
 
     Ok(ApproveInviteOutcome {
@@ -331,7 +465,10 @@ pub async fn commit_approve_invite_with_options(
         device_name: meta.device_name,
         requested_server: meta.requested_server,
         is_host: approved_is_host,
-        is_additional_device: pending.pinned_handle.is_some(),
+        is_additional_device,
+        is_device_add: prepared.is_device_add,
+        requester_device_pubkey: requester_pk_opt,
+        stolen_device_warning: prepared.stolen_device_warning(),
         verify_code: prepared.verify_code_formatted.clone(),
         entry_seq: commit.seq,
         gmk_epoch: commit.gmk_epoch,
@@ -373,7 +510,7 @@ pub async fn approve_invite(
     downgrade_to_personal: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ApproveInviteOutcome> {
-    let prepared = prepare_approve_invite(
+    let prepared = Box::pin(prepare_approve_invite(
         store,
         keychain,
         pen_slug,
@@ -381,7 +518,13 @@ pub async fn approve_invite(
         override_handle,
         downgrade_to_personal,
         allow_insecure_http,
-    )
+    ))
     .await?;
-    commit_approve_invite(store, keychain, &prepared, allow_insecure_http).await
+    Box::pin(commit_approve_invite(
+        store,
+        keychain,
+        &prepared,
+        allow_insecure_http,
+    ))
+    .await
 }

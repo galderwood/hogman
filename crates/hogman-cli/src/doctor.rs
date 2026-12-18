@@ -17,10 +17,53 @@ use hogman_net::{PreflightError, redact_url};
 
 use crate::browser_setup::{BrowserSetupEnv, inspect_browser_setup};
 use crate::service::{CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, PenLifecycleStatus, validate_control_plane_url};
+use crate::state::{
+    ClientStore, PenLifecycleStatus, is_loopback_control_plane_host, validate_control_plane_url,
+};
 
 /// Default per-relay preflight `/ping` timeout (5 s).
 pub const DOCTOR_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const AMBIENT_PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+fn collect_non_empty_env_proxy_vars() -> Vec<&'static str> {
+    AMBIENT_PROXY_ENV_VARS
+        .iter()
+        .copied()
+        .filter(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+        .collect()
+}
+
+/// Emits `[WARN]` (`env_proxy_ignored`) whenever ambient proxy env vars are set non-empty
+/// and no explicit proxy is configured (`config.proxy` / `--proxy`), naming ONLY env var
+/// keys (never raw values which may contain credentials, `N7`).
+fn check_ambient_env_proxy(
+    env_vars: &[&'static str],
+    has_configured_proxy: bool,
+) -> Option<DoctorCheck> {
+    if has_configured_proxy || env_vars.is_empty() {
+        return None;
+    }
+    Some(DoctorCheck {
+        name: "env_proxy_ignored".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "ambient proxy environment variable(s) set ({}) but ignored by hogman; set \"proxy\" in ~/.hogman/config.json if a proxy is required",
+            env_vars.join(", ")
+        ),
+        remediation: Some(
+            "Configure `\"proxy\"` in ~/.hogman/config.json (e.g. `\"proxy\": \"https://proxy.example:8443\"`) if outbound HTTPS requires a proxy, or unset these environment variables."
+                .to_string(),
+        ),
+    })
+}
 
 /// Outcome severity for one diagnostic check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +213,7 @@ pub struct DoctorConfig {
 
 impl fmt::Debug for DoctorConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let proxy = self.proxy_url.as_ref().map(redact_url);
+        let proxy = self.proxy_url.as_ref().map(crate::config::redact_proxy_url);
         f.debug_struct("DoctorConfig")
             .field("relay_urls", &self.relay_urls)
             .field("proxy_url", &proxy)
@@ -234,15 +277,107 @@ pub fn collect_active_pen_relays(store: &ClientStore) -> Vec<Url> {
 pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     let mut checks = Vec::new();
 
+    // 0. User `<state_dir>/config.json` validation, non-default endpoint visibility, and proxy check (`#4651`).
+    let mut loaded_config: Option<crate::config::HogmanConfig> = None;
+    if let Some(state_dir) = &config.state_dir {
+        match crate::config::load_config(state_dir, config.allow_insecure_http) {
+            Ok(cfg) => {
+                let overrides = cfg.non_default_endpoint_overrides();
+                if !overrides.is_empty() {
+                    let rendered: Vec<String> = overrides
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}={}", crate::cli::sanitize_cli_display(&v)))
+                        .collect();
+                    checks.push(DoctorCheck {
+                        name: "config_endpoints".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "non-default endpoint override(s) active in config.json: {}",
+                            rendered.join(", ")
+                        ),
+                        remediation: Some(
+                            "Verify these custom endpoint overrides in config.json are intentional."
+                                .to_string(),
+                        ),
+                    });
+                }
+                loaded_config = Some(cfg);
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("invalid config.json: {err}"),
+                    remediation: Some(
+                        "Fix ~/.hogman/config.json permissions (0700 dir, 0600 file) and allowed JSON fields."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
+    let raw_effective_proxy = match &config.proxy_url {
+        Some(cli_proxy) => Some(cli_proxy.clone()),
+        None => loaded_config
+            .as_ref()
+            .and_then(|c| c.validated_proxy_url().ok().flatten()),
+    };
+    let effective_proxy = match raw_effective_proxy {
+        Some(ref candidate) => match crate::config::validate_proxy_url(candidate.as_str()) {
+            Ok(validated) => {
+                checks.push(DoctorCheck {
+                    name: "proxy".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "upstream proxy configured: {}",
+                        crate::config::redact_proxy_url(&validated)
+                    ),
+                    remediation: None,
+                });
+                Some(validated)
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "proxy".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: err.to_string(),
+                    remediation: Some(
+                        "Use http:// or https:// (https:// required when proxy has credentials for non-loopback hosts)."
+                            .to_string(),
+                    ),
+                });
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(env_warn) = check_ambient_env_proxy(
+        &collect_non_empty_env_proxy_vars(),
+        raw_effective_proxy.is_some(),
+    ) {
+        checks.push(env_warn);
+    }
+
     // 1. Relay V3 & corporate proxy preflight checks.
-    // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens.
+    // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens,
+    // falling back to local preference `config.relays` when no active pen relays exist.
     let discovered_relays = if config.relay_urls.is_empty() {
-        config
+        let from_pens = config
             .state_dir
             .as_ref()
-            .and_then(|dir| ClientStore::open(dir.clone()).ok())
+            .and_then(|dir| ClientStore::open_readonly(dir.clone()).ok())
             .map(|store| collect_active_pen_relays(&store))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if from_pens.is_empty() {
+            loaded_config
+                .as_ref()
+                .and_then(|c| c.validated_relays(config.allow_insecure_http).ok())
+                .unwrap_or_default()
+        } else {
+            from_pens
+        }
     } else {
         Vec::new()
     };
@@ -278,9 +413,37 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                 });
                 continue;
             }
+            // B3 (`#4651` inv. 6): Bypass proxy for loopback relays; for non-loopback relays,
+            // ONLY pass `http://` proxies without remote credentials to `preflight_relay_ping`.
+            // Never dial an `https://` proxy (or any credentialed remote proxy) over plain TCP!
+            let relay_proxy = if is_loopback_control_plane_host(relay) {
+                None
+            } else if let Some(ref proxy) = effective_proxy {
+                let has_credentials = !proxy.username().is_empty() || proxy.password().is_some();
+                let proxy_is_loopback = is_loopback_control_plane_host(proxy);
+                if proxy.scheme() == "http" && (!has_credentials || proxy_is_loopback) {
+                    Some(proxy)
+                } else {
+                    checks.push(DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "skipping relay preflight through proxy {} until TLS-to-proxy preflight is implemented",
+                            crate::config::redact_proxy_url(proxy)
+                        ),
+                        remediation: Some(
+                            "Relay preflight only dials unencrypted http:// proxies directly; HTTPS proxies are used for upstream registry/signup/update requests without leaking credentials over plain TCP."
+                                .to_string(),
+                        ),
+                    });
+                    continue;
+                }
+            } else {
+                None
+            };
             match preflight_relay_ping(
                 relay,
-                config.proxy_url.as_ref(),
+                relay_proxy,
                 &config.ca_mode,
                 config.preflight_timeout,
             )
@@ -311,7 +474,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                             authenticate_headers.join(", ")
                         ),
                         remediation: Some(
-                            "Configure explicit corporate proxy credentials or bypass the relay host in NO_PROXY."
+                            "Set `\"proxy\"` in ~/.hogman/config.json (use `https://user:pass@proxy:port` for authenticated remote proxies), or remove `\"proxy\"` from ~/.hogman/config.json if direct outbound HTTPS is available."
                                 .to_string(),
                         ),
                     });
@@ -418,8 +581,8 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
 
     // 4. Local client state, quarantine/equivocation, & CertGrant expiry (<= 14d) inspection.
     if let Some(state_dir) = &config.state_dir {
-        match ClientStore::open(state_dir.clone()) {
-            Ok(mut store) => {
+        match ClientStore::open_readonly(state_dir.clone()) {
+            Ok(store) => {
                 let pens: Vec<_> = store.list_pens().into_iter().cloned().collect();
                 let mut problem_pens = Vec::new();
                 let mut expiring_warnings = Vec::new();
@@ -427,7 +590,9 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                 for pen in &pens {
                     match &pen.status {
                         PenLifecycleStatus::Active => {
-                            if let Ok(Some(state)) = store.load_pen_authority_log(&pen.group_id) {
+                            if let Ok(Some(state)) =
+                                store.load_pen_authority_log_readonly(&pen.group_id)
+                            {
                                 for exp in crate::daemon::collect_expiring_cert_grants(
                                     &state, pen, now_unix,
                                 ) {
@@ -865,6 +1030,7 @@ mod tests {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&sk_owner)
@@ -1286,5 +1452,112 @@ mod tests {
 
         ping_task.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let received_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+
+        let hits_bg = Arc::clone(&hits);
+        let rx_bg = Arc::clone(&received_bytes);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    rx_bg.lock().await.extend_from_slice(&buf[..n]);
+                }
+            }
+        });
+
+        let secret_user = "proxyuser";
+        let secret_pass = "supersecret_b3_token";
+        let https_proxy =
+            Url::parse(&format!("https://{secret_user}:{secret_pass}@{proxy_addr}")).unwrap();
+        let remote_relay = Url::parse("https://relay.hogman.example").unwrap();
+
+        let report = run_doctor(&DoctorConfig {
+            relay_urls: vec![remote_relay],
+            proxy_url: Some(https_proxy),
+            preflight_timeout: Duration::from_secs(2),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "doctor MUST NEVER open a TCP connection to an https:// proxy during relay preflight"
+        );
+        let rx = received_bytes.lock().await;
+        assert!(
+            rx.is_empty(),
+            "no bytes (and zero Proxy-Authorization headers) may be sent to the https:// proxy"
+        );
+
+        let relay_check = report
+            .checks
+            .iter()
+            .find(|c| c.name.starts_with("relay_preflight"))
+            .expect("expected relay_preflight check");
+        assert_eq!(relay_check.status, CheckStatus::Warn);
+        assert!(
+            relay_check.detail.contains("skipping relay preflight"),
+            "unexpected detail: {}",
+            relay_check.detail
+        );
+        assert!(
+            relay_check
+                .detail
+                .contains(&format!("https://***@{proxy_addr}")),
+            "expected redacted proxy in detail: {}",
+            relay_check.detail
+        );
+
+        let plain = report.render_plain();
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        assert!(!plain.contains(secret_user) && !plain.contains(secret_pass));
+        assert!(!json.contains(secret_user) && !json.contains(secret_pass));
+        assert!(
+            !plain.contains("Proxy-Authorization") && !json.contains("Proxy-Authorization"),
+            "no Proxy-Authorization string leaked"
+        );
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn n7_ambient_env_proxy_warning_emits_only_when_config_proxy_unset() {
+        assert!(
+            check_ambient_env_proxy(&[], false).is_none(),
+            "no warning when no proxy env vars are set"
+        );
+        assert!(
+            check_ambient_env_proxy(&["HTTPS_PROXY", "http_proxy"], true).is_none(),
+            "no warning when explicit proxy is configured"
+        );
+        let warn = check_ambient_env_proxy(&["HTTPS_PROXY", "HTTP_PROXY"], false)
+            .expect("must warn when ambient proxy env vars are set and config.proxy is None");
+        assert_eq!(warn.name, "env_proxy_ignored");
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert!(warn.detail.contains("HTTPS_PROXY"));
+        assert!(warn.detail.contains("HTTP_PROXY"));
+        assert!(warn.detail.contains("~/.hogman/config.json"));
+        assert!(warn.detail.contains("\"proxy\""));
+        assert!(
+            warn.remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("~/.hogman/config.json") && r.contains("\"proxy\""))
+        );
     }
 }

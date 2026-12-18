@@ -17,10 +17,14 @@ use serde::{Deserialize, Deserializer, Serializer};
 use crate::{DagError, Result};
 
 pub use directory::{
-    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, EncryptedDirectory,
-    MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS,
-    MemberProfile, ShareDefinition, SubPenProfile, decrypt_directory, decrypt_directory_bytes,
-    encrypt_directory, encrypt_directory_bytes, validate_directory_display_str, validate_relay_url,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DirectorySnapshot,
+    EncryptedDirectory, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
+    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile, ShareDefinition,
+    SubPenProfile, decrypt_directory, decrypt_directory_bytes, encrypt_directory,
+    encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
+    is_safe_device_name_display, normalize_and_validate_device_name,
+    propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
+    sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
 };
 pub use host_shares::{
     GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
@@ -30,8 +34,8 @@ pub use host_shares::{
     verify_and_decrypt_host_shares,
 };
 pub use hybrid_kem::{
-    HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, validate_mlkem_ek,
-    validate_x25519_public_key,
+    HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, compute_owner_ek_hash,
+    validate_mlkem_ek, validate_x25519_public_key,
 };
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,
@@ -72,13 +76,57 @@ pub(crate) fn deserialize_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>
     if deserializer.is_human_readable() {
         let s = String::deserialize(deserializer)?;
         let raw = hex::decode(&s).map_err(serde::de::Error::custom)?;
-        raw.try_into()
-            .map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str()))
+        raw.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str())
+        })
     } else {
         let raw: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
-        raw.into_vec()
-            .try_into()
-            .map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str()))
+        raw.into_vec().try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str())
+        })
+    }
+}
+
+/// Helper to serialize `Option<[u8; N]>` as optional lowercase hex for human-readable
+/// formats (JSON) and optional raw byte strings for binary formats (CBOR).
+pub(crate) fn serialize_opt_fixed_bytes<const N: usize, S: Serializer>(
+    opt: &Option<[u8; N]>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match opt {
+        Some(bytes) => {
+            if serializer.is_human_readable() {
+                serializer.serialize_some(&hex::encode(bytes))
+            } else {
+                serializer.serialize_some(serde_bytes::Bytes::new(bytes.as_slice()))
+            }
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+pub(crate) fn deserialize_opt_fixed_bytes<'de, const N: usize, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<[u8; N]>, D::Error> {
+    if deserializer.is_human_readable() {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            Some(s) => {
+                let raw = hex::decode(&s).map_err(serde::de::Error::custom)?;
+                raw.try_into().map(Some).map_err(|v: Vec<u8>| {
+                    serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str())
+                })
+            }
+            None => Ok(None),
+        }
+    } else {
+        let opt = Option::<serde_bytes::ByteBuf>::deserialize(deserializer)?;
+        match opt {
+            Some(raw) => raw.into_vec().try_into().map(Some).map_err(|v: Vec<u8>| {
+                serde::de::Error::invalid_length(v.len(), &format!("{N}").as_str())
+            }),
+            None => Ok(None),
+        }
     }
 }
 

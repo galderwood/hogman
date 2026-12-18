@@ -10,6 +10,7 @@ pub mod admin_ui;
 pub mod blind_proxy;
 pub mod browser_setup;
 pub mod cli;
+pub mod config;
 pub mod cookie_filter;
 pub mod daemon;
 pub mod doctor;

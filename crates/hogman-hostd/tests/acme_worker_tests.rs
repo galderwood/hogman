@@ -399,26 +399,29 @@ impl MockNs1Server {
             let mut st = st_clone.lock().unwrap();
             let now = st.now_unix.load(Ordering::SeqCst);
 
-            let mut verify =
-                |auth: &HostPoP, action: Ns1Action, fqdn: &str, value: &str| -> Result<(), String> {
-                    let pk = verify_host_pop(auth, action, fqdn, value, now)
-                        .map_err(|e| e.to_string())?;
-                    if pk != st.expected_host_pubkey {
-                        return Err("unexpected host_pubkey".into());
-                    }
-                    if auth.group_id != st.expected_group_id {
-                        return Err("unexpected group_id".into());
-                    }
-                    if !st.seen_nonces.insert(auth.nonce.clone()) {
-                        return Err("replayed nonce".into());
-                    }
-                    st.seen_grants.push((
-                        auth.grant_id.clone(),
-                        auth.signer_pubkey.clone(),
-                        auth.scope_salt.clone(),
-                    ));
-                    Ok(())
-                };
+            let mut verify = |auth: &HostPoP,
+                              action: Ns1Action,
+                              fqdn: &str,
+                              value: &str|
+             -> Result<(), String> {
+                let pk =
+                    verify_host_pop(auth, action, fqdn, value, now).map_err(|e| e.to_string())?;
+                if pk != st.expected_host_pubkey {
+                    return Err("unexpected host_pubkey".into());
+                }
+                if auth.group_id != st.expected_group_id {
+                    return Err("unexpected group_id".into());
+                }
+                if !st.seen_nonces.insert(auth.nonce.clone()) {
+                    return Err("replayed nonce".into());
+                }
+                st.seen_grants.push((
+                    auth.grant_id.clone(),
+                    auth.signer_pubkey.clone(),
+                    auth.scope_salt.clone(),
+                ));
+                Ok(())
+            };
 
             match (req.method.as_str(), req.path.as_str()) {
                 ("POST", "/v1/txt") => {
@@ -458,9 +461,12 @@ impl MockNs1Server {
                     let body: IssuedCertRequest = serde_json::from_slice(&req.body).unwrap();
                     let challenge_fqdn = format!("_acme-challenge.{}", body.fqdn);
                     let digest = compute_chain_pem_digest(body.chain_pem.as_bytes());
-                    if let Err(e) =
-                        verify(&body.auth, Ns1Action::RecordIssued, &challenge_fqdn, &digest)
-                    {
+                    if let Err(e) = verify(
+                        &body.auth,
+                        Ns1Action::RecordIssued,
+                        &challenge_fqdn,
+                        &digest,
+                    ) {
                         return HttpResp::json(403, "Forbidden", &json!({"error": e}));
                     }
                     st.issued_fqdns.push(body.fqdn);
@@ -778,6 +784,7 @@ fn make_test_pen_with_rec(
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(owner_sk)
@@ -817,7 +824,8 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
     let acl = test_pinned_acl(mirror_state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
 
-    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
 
     // Pre-populate a stale certificate directory for a deleted share to verify startup GC.
@@ -1155,7 +1163,8 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
 
     let acl = test_pinned_acl(state, host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
-    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), true).await;
 
     let fqdn = "fail--mypen.pens.example";
@@ -1251,7 +1260,8 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
     let host_pk = host_sk.public_key();
     let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
 
-    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
 
     let fqdn = "web--mypen.pens.example";
@@ -1349,7 +1359,11 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
     .sign(&owner_sk)
     .unwrap();
     state.apply_entry(issue_root.clone(), None).unwrap();
-    server1.acl().apply_log_entry(issue_root, None).await.unwrap();
+    server1
+        .acl()
+        .apply_log_entry(issue_root, None)
+        .await
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), async {
         while !server1.http_proxy().cert_resolver().has_cert(fqdn) {
@@ -1385,7 +1399,9 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         }
     })
     .await
-    .expect("restarted HostdServer ACME worker must load cached UpToDate cert into ShareCertResolver");
+    .expect(
+        "restarted HostdServer ACME worker must load cached UpToDate cert into ShareCertResolver",
+    );
 
     assert_eq!(
         acme.state.lock().unwrap().order_count,
@@ -1510,7 +1526,9 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
         }
     })
     .await
-    .expect("ACME issuance MUST succeed using in-memory custom_root_pem after original file is deleted");
+    .expect(
+        "ACME issuance MUST succeed using in-memory custom_root_pem after original file is deleted",
+    );
 
     assert_eq!(acme.state.lock().unwrap().order_count, 1);
     cancel.cancel();
@@ -1747,9 +1765,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     acl.apply_log_entry(revoke_root, None).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while cert_resolver.has_cert(root_fqdn)
-            || storage.load_cert(root_fqdn).unwrap().is_some()
-        {
+        while cert_resolver.has_cert(root_fqdn) || storage.load_cert(root_fqdn).unwrap().is_some() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -1803,7 +1819,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
 
 #[tokio::test]
 async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation() {
-    use hogman_dag::RevokeDeviceOp;
+    use hogman_dag::{AddDeviceOp, RevokeDeviceOp};
     use hogman_hostd::HostdServer;
     use hogman_hostd::config::HostdConfig;
     use hogman_hostd::sidecar::CaBundleConfig;
@@ -1822,6 +1838,47 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
     let (group_id, mut mirror_state) = make_test_pen(&owner_sk, &host_sk);
+
+    // Enroll a second active device so revoking `host_pk` leaves a remaining active pen device.
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_pk = peer_sk.public_key();
+    let peer_ek = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768)
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let peer_pop = sign_device_pop(&peer_sk, &group_id, &peer_ek).unwrap();
+    let peer_wrap = wrap_gmk(
+        &Gmk::generate().unwrap(),
+        &peer_ek,
+        &group_id,
+        mirror_state.owner_epoch(),
+        mirror_state.gmk_epoch(),
+        &peer_pk,
+    )
+    .unwrap();
+    let add_peer = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: mirror_state.head_seq() + 1,
+        prev_hash: mirror_state.head_hash(),
+        owner_epoch: mirror_state.owner_epoch(),
+        recovery_epoch: mirror_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: peer_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: peer_ek,
+            device_pop: peer_pop,
+            is_host: false,
+            device_wrap: peer_wrap,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    mirror_state.apply_entry(add_peer, None).unwrap();
 
     // Issue an active RootPen CertGrant so HostdServer's ACME worker immediately issues a disk cert.
     let now_val = now_unix.load(Ordering::SeqCst);
@@ -1978,6 +2035,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
                 &DirectorySnapshot::default(),
             )
             .unwrap(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
         })),
     }
     .sign(&owner_sk)
@@ -1999,7 +2057,8 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
 
     assert!(cert_resolver.is_empty());
     assert!(
-        storage.load_cert(fqdn).unwrap().is_none() && !storage_dir.join("certs").join(fqdn).exists(),
+        storage.load_cert(fqdn).unwrap().is_none()
+            && !storage_dir.join("certs").join(fqdn).exists(),
         "H2: disk cert under certs/ MUST be cleared synchronously when HostdServer::run exits"
     );
     assert!(
@@ -2012,9 +2071,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
 #[tokio::test]
 async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_removed_share() {
     use hogman_hostd::HostdServer;
-    use hogman_hostd::config::{
-        HostdConfig, LocalShareSpec, LocalSharesFile, read_pid_file,
-    };
+    use hogman_hostd::config::{HostdConfig, LocalShareSpec, LocalSharesFile, read_pid_file};
     use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
 
@@ -2061,7 +2118,8 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     state.apply_entry(grant_entry, None).unwrap();
 
     let now_clock = Arc::new(AtomicI64::new(now_unix));
-    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_clock)).await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_clock)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
 
     let fqdn1 = "alpha--mypen.pens.example";
@@ -2104,7 +2162,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: Some(shares_path.clone()),
-        pid_file: None, // defaults to <shares_file_dir>/hostd.pid
+        pid_file: None,         // defaults to <shares_file_dir>/hostd.pid
         cert_status_file: None, // defaults to <shares_file_dir>/cert_status.json
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -2183,7 +2241,10 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     // 3. Write an INVALID target (cloud metadata IMDS) into shares.json and send SIGHUP:
     //    hostd MUST reject the reload and keep BOTH alpha & beta routes and certs alive!
     let mut bad_file = LocalSharesFile::empty(Some("mypen".to_owned()));
-    bad_file.upsert_share(LocalShareSpec::web("evil", "http://169.254.169.254/latest/meta-data/"));
+    bad_file.upsert_share(LocalShareSpec::web(
+        "evil",
+        "http://169.254.169.254/latest/meta-data/",
+    ));
     bad_file.save_to_file(&shares_path).unwrap();
     let status = std::process::Command::new("/bin/kill")
         .args(["-HUP", &pid.to_string()])
@@ -2310,13 +2371,8 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
         set_cookie_guard: SetCookieGuardMode::Strip,
     };
 
-    let ns1 = MockNs1Server::start(
-        &pki,
-        &group_id,
-        *host_pk.as_bytes(),
-        Arc::clone(&clock_val),
-    )
-    .await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&clock_val)).await;
     ns1.state.lock().unwrap().rate_limit_txt = Some((Some(840), "pen".to_owned()));
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
 
@@ -2358,7 +2414,10 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(Some(st)) = CertStatusFile::load_from_file_optional(&cert_status_path)
-                && matches!(st.shares.get(fqdn_rl), Some(ShareCertStatus::RateLimited { .. }))
+                && matches!(
+                    st.shares.get(fqdn_rl),
+                    Some(ShareCertStatus::RateLimited { .. })
+                )
             {
                 break;
             }
@@ -2377,8 +2436,14 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
         })
     );
     let raw_rl = fs::read_to_string(&cert_status_path).unwrap();
-    assert!(!raw_rl.contains("https://"), "cert_status.json must never leak ACME/ns1 URLs");
-    assert!(!raw_rl.contains("nonce-"), "cert_status.json must never leak ACME nonces");
+    assert!(
+        !raw_rl.contains("https://"),
+        "cert_status.json must never leak ACME/ns1 URLs"
+    );
+    assert!(
+        !raw_rl.contains("nonce-"),
+        "cert_status.json must never leak ACME nonces"
+    );
     cancel.cancel();
     let _ = worker.await;
 
@@ -2418,7 +2483,10 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(Some(st)) = CertStatusFile::load_from_file_optional(&cert_status_path2)
-                && matches!(st.shares.get(fqdn_no_ra), Some(ShareCertStatus::Error { .. }))
+                && matches!(
+                    st.shares.get(fqdn_no_ra),
+                    Some(ShareCertStatus::Error { .. })
+                )
             {
                 break;
             }
@@ -2436,7 +2504,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
 
 #[tokio::test]
 async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rejects_forged_binding()
-{
+ {
     use hogman_dag::sign_pen_slug_binding;
 
     let pki = Arc::new(TestPki::new("pen-slug-binding"));
@@ -2484,8 +2552,7 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
     .unwrap();
     state.apply_entry(grant_entry, None).unwrap();
 
-    let binding =
-        sign_pen_slug_binding(&owner_sk, group_id, state.owner_epoch(), "mypen").unwrap();
+    let binding = sign_pen_slug_binding(&owner_sk, group_id, state.owner_epoch(), "mypen").unwrap();
     state
         .verify_pen_slug_binding(&binding)
         .expect("valid owner-signed PenSlugBinding verifies against AuthorityState");
@@ -2502,13 +2569,8 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         set_cookie_guard: SetCookieGuardMode::Strip,
     };
 
-    let ns1 = MockNs1Server::start(
-        &pki,
-        &group_id,
-        *host_pk.as_bytes(),
-        Arc::clone(&clock_val),
-    )
-    .await;
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&clock_val)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
 
     let storage_dir = pki.temp_dir.join("acme-binding-storage");
@@ -2629,7 +2691,6 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
 
 #[tokio::test]
 async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_fail_closed() {
-    use std::collections::BTreeSet;
     use hogman_dag::{
         RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
         sign_pen_slug_binding,
@@ -2638,6 +2699,7 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
     use hogman_hostd::config::HostdConfig;
     use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
+    use std::collections::BTreeSet;
 
     let owner1_sk = Ed25519SecretKey::generate().unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
@@ -2699,6 +2761,7 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
                 now_unix,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rec.sk_recovery)

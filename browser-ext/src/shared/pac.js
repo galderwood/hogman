@@ -303,7 +303,8 @@ export function sanitizeNativeSnapshot(raw) {
 
     const squatted = Boolean(item.squatted);
     const deleted = Boolean(item.deleted) || item.state === "deleted";
-    const quarantined = Boolean(item.quarantined) || item.state === "quarantined";
+    const frozen = Boolean(item.frozen) || item.state === "frozen";
+    const quarantined = Boolean(item.quarantined) || item.state === "quarantined" || frozen;
     const validPort =
       !squatted && !deleted && !quarantined && isValidV2EphemeralPort(item.port);
     const up = Boolean(item.up) && validPort;
@@ -353,6 +354,67 @@ export function sanitizeNativeSnapshot(raw) {
     osProxyConflict: Boolean(raw && raw.os_proxy_conflict),
     osProxyKind: rawProxyKind.length <= 64 ? rawProxyKind : "",
   };
+}
+
+function isConfiguredEnabledZones(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function isAutoEnableEligiblePen(pen) {
+  if (!pen || typeof pen !== "object") return false;
+  if (typeof pen.zone !== "string" || !isValidV2Zone(pen.zone)) return false;
+  if (
+    pen.squatted ||
+    pen.deleted ||
+    pen.quarantined ||
+    pen.frozen ||
+    pen.state === "deleted" ||
+    pen.state === "quarantined" ||
+    pen.state === "frozen" ||
+    (typeof pen.status === "string" && pen.status !== "active")
+  ) {
+    return false;
+  }
+  return Boolean(pen.up) && isValidV2EphemeralPort(pen.port);
+}
+
+// maybeAutoEnableSolePen implements the v0.2.2 per-profile allowlist rule:
+// - If storedEnabledZones is already configured (any plain object, including
+//   `{}` saved after the user unchecked a pen), honor it verbatim and never
+//   auto-enable anything.
+// - On a fresh profile (`storedEnabledZones` is `undefined` or `null`):
+//   - 0 pens: leave unset (`shouldPersist: false`) so the user's first pen can
+//     auto-enable once created/joined.
+//   - Exactly 1 pen AND it is active (up, valid ephemeral port, not squatted,
+//     deleted, quarantined, or frozen): auto-enable `{ [zone]: true }` and
+//     persist it so future pens start blocked by default.
+//   - 1 non-active pen (quarantined, frozen, deleted, squatted, or down):
+//     do not auto-enable and leave unset (`shouldPersist: false`).
+//   - 2 or more pens: fail closed (keep all blocked) and persist `{}` to
+//     preserve pre-PSL multi-pen isolation.
+export function maybeAutoEnableSolePen(pens, storedEnabledZones) {
+  if (isConfiguredEnabledZones(storedEnabledZones)) {
+    return { enabledZones: storedEnabledZones, shouldPersist: false, autoEnabledZone: "" };
+  }
+  if (storedEnabledZones !== undefined && storedEnabledZones !== null) {
+    return { enabledZones: {}, shouldPersist: false, autoEnabledZone: "" };
+  }
+  const list = Array.isArray(pens) ? pens : [];
+  if (list.length === 0) {
+    return { enabledZones: {}, shouldPersist: false, autoEnabledZone: "" };
+  }
+  if (list.length === 1) {
+    const sole = list[0];
+    if (isAutoEnableEligiblePen(sole)) {
+      return {
+        enabledZones: { [sole.zone]: true },
+        shouldPersist: true,
+        autoEnabledZone: sole.zone,
+      };
+    }
+    return { enabledZones: {}, shouldPersist: false, autoEnabledZone: "" };
+  }
+  return { enabledZones: {}, shouldPersist: true, autoEnabledZone: "" };
 }
 
 // computeEffectiveRoutes enforces a per-profile allowlist by default:

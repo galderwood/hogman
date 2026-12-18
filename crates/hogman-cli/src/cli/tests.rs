@@ -29,14 +29,33 @@ fn clap_parses_all_v2_subcommands() {
             "--no-browser-setup",
         ],
         vec!["hogman", "invite", "--pen", "myfarm"],
+        vec!["hogman", "invite", "--pen", "myfarm", "--offline"],
+        vec!["hogman", "device", "add", "--pen", "myfarm"],
+        vec![
+            "hogman", "server", "enable", "alice", "macbook", "--pen", "myfarm",
+        ],
+        vec![
+            "hogman", "server", "disable", "alice", "macbook", "--pen", "myfarm",
+        ],
+        vec!["hogman", "subpen", "add", "myfarm/dev", "alice", "--yes"],
         vec![
             "hogman",
-            "invite",
-            "--pen",
-            "myfarm",
-            "--for",
-            "alice",
-            "--offline",
+            "subpen",
+            "add",
+            "myfarm/dev",
+            "--server",
+            "nas-1",
+            "--yes",
+        ],
+        vec!["hogman", "subpen", "remove", "myfarm/dev", "alice", "--yes"],
+        vec![
+            "hogman",
+            "subpen",
+            "remove",
+            "myfarm/dev",
+            "--server",
+            "nas-1",
+            "--yes",
         ],
         vec!["hogman", "pen", "relays", "myfarm"],
         vec!["hogman", "pen", "relays", "myfarm", "--json"],
@@ -410,8 +429,6 @@ fn clap_parses_all_v2_subcommands() {
     }
 
     for argv in [
-        // #4391: init MUST require --handle (no default "owner").
-        vec!["hogman", "init", "--pen", "myfarm"],
         // #4371: --is-host is replaced by --server.
         vec![
             "hogman",
@@ -511,7 +528,7 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     .expect("parse init");
     match init.command {
         Commands::Init { apex, name, .. } => {
-            assert_eq!(apex, "p.hogpen.network");
+            assert_eq!(apex, None);
             assert_eq!(name.as_deref(), Some("My Farm"));
         }
         other => panic!("unexpected command: {other:?}"),
@@ -522,7 +539,7 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
             .expect("parse init without --name");
     match init_default_name.command {
         Commands::Init { pen, name, .. } => {
-            assert_eq!(pen, "homelab");
+            assert_eq!(pen.as_deref(), Some("homelab"));
             assert_eq!(name, None);
         }
         other => panic!("unexpected command: {other:?}"),
@@ -664,6 +681,8 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         "myfarm",
         "--handle",
         "alice",
+        "--device-name",
+        "alice-dev",
         "--name",
         "My Farm",
         "--registry",
@@ -775,6 +794,7 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -922,11 +942,16 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
             approved_is_host: false,
             pinned_handle: None,
             is_additional_device: false,
+            is_device_add: false,
+            requester_device_pubkey: None,
+            requester_device_name: None,
             verify_code: code,
             verify_code_formatted: hogman_dag::format_verify_code(code),
             handle_collision: false,
+            device_name_collision: false,
             active_handles: BTreeSet::new(),
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason: None,
         }
     };
 
@@ -1013,11 +1038,16 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
             approved_is_host: is_server,
             pinned_handle: None,
             is_additional_device: false,
+            is_device_add: false,
+            requester_device_pubkey: None,
+            requester_device_name: None,
             verify_code: code,
             verify_code_formatted: hogman_dag::format_verify_code(code),
             handle_collision: false,
+            device_name_collision: false,
             active_handles: BTreeSet::new(),
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason: None,
         }
     };
 
@@ -1158,11 +1188,16 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
         approved_is_host: false,
         pinned_handle: None,
         is_additional_device: false,
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_device_name: None,
         verify_code: 123_456,
         verify_code_formatted: "123-456".to_owned(),
         handle_collision: false,
+        device_name_collision: false,
         active_handles: BTreeSet::new(),
         existing_handle_subpens: Vec::new(),
+        unapprovable_reason: None,
     };
 
     super::approve::verify_device_matches(&cand, &pk_hex).expect("full 64-hex must match");
@@ -1261,6 +1296,8 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         "trustpen",
         "--handle",
         "alice",
+        "--device-name",
+        "alice-dev",
         "--registry",
         reg_url.as_str(),
         "--relay",
@@ -1283,7 +1320,6 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         &mut ClientStore::open(owner_dir.clone()).unwrap(),
         &owner_kc,
         "trustpen",
-        None,
         3600,
         false,
         true,
@@ -1300,6 +1336,8 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         &*owner_inv.invite_token_oob,
         "--handle",
         "bob",
+        "--device-name",
+        "bob-dev",
         "--registry",
         reg_url.as_str(),
         "--no-service",
@@ -1335,6 +1373,9 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         owner_epoch: 1,
         owner_dir_seq: 0,
         active_pk_owner: Some(owner_rec.genesis_pk_owner),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     let non_owner_msg = non_owner_bundle.owner_signing_bytes(&non_owner_id).unwrap();
     non_owner_bundle.owner_sig = Some(non_owner_sk.sign(&non_owner_msg));
@@ -1368,6 +1409,8 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         &non_owner_secret.to_token_string(),
         "--handle",
         "carol",
+        "--device-name",
+        "carol-dev",
         "--registry",
         reg_url.as_str(),
         "--no-service",
@@ -1406,6 +1449,9 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         owner_epoch: 1,
         owner_dir_seq: 0,
         active_pk_owner: Some(owner_rec.genesis_pk_owner),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     let enc_unsigned =
         encrypt_invite_bundle(&unsigned_secret, &unsigned_id, &unsigned_bundle, now).unwrap();
@@ -1433,6 +1479,8 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         &unsigned_secret.to_token_string(),
         "--handle",
         "dave",
+        "--device-name",
+        "dave-dev",
         "--registry",
         reg_url.as_str(),
         "--no-service",
@@ -1487,6 +1535,8 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
         "r2pen",
         "--handle",
         "alice",
+        "--device-name",
+        "alice-dev",
         "--registry",
         reg_url.as_str(),
         "--relay",
@@ -1547,17 +1597,9 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
     assert_eq!(owner_store.get_pen(&gid).unwrap().directory_seq, 5);
 
     // 2. Owner creates invite at (owner_epoch=1, dir_seq=5).
-    let inv = create_invite(
-        &mut owner_store,
-        &owner_kc,
-        "r2pen",
-        None,
-        3600,
-        false,
-        true,
-    )
-    .await
-    .expect("create invite at dir_seq=5");
+    let inv = create_invite(&mut owner_store, &owner_kc, "r2pen", 3600, false, true)
+        .await
+        .expect("create invite at dir_seq=5");
     let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
     let inv_id = inv_secret.invite_id();
     let enc_bundle = reg_client
@@ -1605,6 +1647,8 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
         &rewrapped_secret.to_token_string(),
         "--handle",
         "mallory",
+        "--device-name",
+        "mallory-dev",
         "--registry",
         reg_url.as_str(),
         "--no-service",
@@ -1639,6 +1683,8 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
         &*inv.invite_token_oob,
         "--handle",
         "bob",
+        "--device-name",
+        "bob-dev",
         "--registry",
         reg_url.as_str(),
         "--no-service",
@@ -1847,6 +1893,7 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
                 now - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner1)
@@ -1927,6 +1974,7 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
                 now - 30,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&rb.sk_recovery)
@@ -2026,6 +2074,9 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
         owner_epoch: 1,
         owner_dir_seq: 1,
         active_pk_owner: Some(owner1.public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     retired_bundle
         .sign_by_owner(&owner1, &retired_inv_id)
@@ -2064,6 +2115,8 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
             &retired_inv_secret.to_token_string(),
             "--handle",
             "carol",
+            "--device-name",
+            "carol-dev",
             "--registry",
             reg_url.as_str(),
             "--no-service",
@@ -2156,6 +2209,9 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
         owner_epoch: 2,
         owner_dir_seq: 1,
         active_pk_owner: Some(attacker_sk.public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     forged_bundle
         .sign_by_owner(&attacker_sk, &forged_id)
@@ -2185,6 +2241,8 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
             &forged_secret.to_token_string(),
             "--handle",
             "dave",
+            "--device-name",
+            "dave-dev",
             "--registry",
             reg_url.as_str(),
             "--no-service",
@@ -2334,6 +2392,7 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
                 now - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&owner_sk)
@@ -2361,6 +2420,9 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
         owner_epoch: 999_999,
         owner_dir_seq: 42,
         active_pk_owner: Some(Ed25519SecretKey::generate().unwrap().public_key()),
+        is_device_add: false,
+        requester_device_pubkey: None,
+        requester_sig: None,
     };
     assert!(!inflated_unsigned_bundle.has_verified_owner_signature(&inv_id));
 
@@ -2388,6 +2450,8 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
             &inv_secret.to_token_string(),
             "--handle",
             "bob",
+            "--device-name",
+            "bob-dev",
             "--registry",
             reg_url.as_str(),
             "--no-service",
@@ -2592,10 +2656,12 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
     let work = std::env::temp_dir().join(format!("hm-cli-l2-admission-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&work).unwrap();
 
-    // 1. Online `hogman init` against https:// without admission input MUST fail fast BEFORE network.
+    // 1. Online `hogman init` against https:// without admission input in non-interactive mode
+    //    MUST fail fast BEFORE network and lead with `--claim-code-stdin` (S10).
     let err_init = run_cli(
         Cli::try_parse_from([
             "hogman",
+            "--json",
             "--state-dir",
             work.to_str().unwrap(),
             "init",
@@ -2603,6 +2669,8 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
             "prodpen",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-dev",
             "--registry",
             "https://127.0.0.1:9",
             "--no-service",
@@ -2618,6 +2686,12 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
             && init_msg.contains("--admission-voucher-file")
             && init_msg.contains("--offline"),
         "expected actionable admission flags in error, got: {init_msg}"
+    );
+    let stdin_pos = init_msg.find("--claim-code-stdin").unwrap();
+    let voucher_pos = init_msg.find("--admission-voucher-file").unwrap();
+    assert!(
+        stdin_pos < voucher_pos,
+        "S10: non-TTY online init error must lead with --claim-code-stdin, got: {init_msg}"
     );
     assert!(
         ClientStore::open(work.clone())
@@ -2639,6 +2713,8 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
             "prodpen",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-dev",
             "--registry",
             "https://127.0.0.1:9",
             "--no-service",
@@ -2716,6 +2792,8 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
                 slug,
                 "--handle",
                 "alice",
+                "--device-name",
+                "alice-dev",
                 "--registry",
                 reg_url.as_str(),
                 "--no-service",
@@ -2728,7 +2806,7 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
 
         let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
         let owner_kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-        let inv = create_invite(&mut owner_store, &owner_kc, slug, None, 3600, false, true)
+        let inv = create_invite(&mut owner_store, &owner_kc, slug, 3600, false, true)
             .await
             .unwrap();
         run_cli(
@@ -2741,6 +2819,8 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
                 &*inv.invite_token_oob,
                 "--handle",
                 "bob",
+                "--device-name",
+                "bob-dev",
                 "--registry",
                 reg_url.as_str(),
                 "--no-service",
@@ -2816,6 +2896,8 @@ async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
             "solepen",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-srv",
             "--registry",
             "https://registry.hogman.network",
             "--no-service",
@@ -2879,6 +2961,8 @@ async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
                 slug,
                 "--handle",
                 "alice",
+                "--device-name",
+                "alice-srv",
                 "--no-service",
                 "--no-browser-setup",
             ])
@@ -3161,6 +3245,8 @@ async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_ope
             "livepen",
             "--handle",
             "alice",
+            "--device-name",
+            "alice-dev",
             "--no-service",
             "--no-browser-setup",
         ])
@@ -3211,4 +3297,1843 @@ async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_ope
     ));
 
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
+    #[cfg(unix)]
+    use crate::config::config_path;
+    use crate::config::{HogmanConfig, load_config, save_config};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-2b-penuse-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+
+    // Pre-configure local config.json with custom relays (`#4651` #9):
+    // - `config.relays` MUST stay strictly local preference (NEVER signed into DirectorySnapshot
+    //   and NEVER leaked into `hostd init-config`!).
+    save_config(
+        &state_dir,
+        &HogmanConfig {
+            device_name: Some("cfg-box".to_owned()),
+            relays: Some(vec!["https://local-pref-relay.hogman.example".to_owned()]),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+
+    // Initialize two offline server pens (`alpha` and `beta`).
+    for slug in ["alpha", "beta"] {
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "init",
+                "--offline",
+                "--server",
+                "--pen",
+                slug,
+                "--handle",
+                "alice",
+                "--device-name",
+                "alice-srv",
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await
+        .expect("offline init succeeds");
+    }
+
+    // Verify `config.relays` was NEVER owner-signed into DirectorySnapshot on `init`!
+    {
+        let store = ClientStore::open_readonly(state_dir.clone()).unwrap();
+        let rec = store.find_by_slug("alpha").unwrap();
+        assert!(
+            rec.owner_signed_relay_urls.is_empty(),
+            "config.relays MUST NEVER be owner-signed into pen record"
+        );
+        assert!(
+            rec.directory
+                .as_ref()
+                .unwrap()
+                .allowed_relay_urls
+                .is_empty(),
+            "config.relays MUST NEVER be published to DirectorySnapshot"
+        );
+    }
+
+    // `hogman pen use` (no args) works when unset.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "pen",
+            "use",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("pen use with no args succeeds");
+
+    // `hogman pen use nonexistent` fails closed.
+    assert!(
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "pen",
+                "use",
+                "nonexistent",
+            ])
+            .unwrap(),
+        )
+        .await
+        .is_err(),
+        "pen use must reject unknown pen slug"
+    );
+
+    // `hogman pen use alpha` persists `default_pen: "alpha"` atomically (`0600`).
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "pen",
+            "use",
+            "alpha",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("pen use alpha succeeds");
+    let cfg_after_set = load_config(&state_dir, false).unwrap();
+    assert_eq!(cfg_after_set.default_pen.as_deref(), Some("alpha"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(config_path(&state_dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Now `hostd init-config` resolves `alpha` implicitly via `default_pen` AND MUST NOT read
+    // `config.acme_ns1` / `config.acme_dir` / `config.acme_storage_dir` / `config.acme_contact` / `config.relays`!
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "hostd",
+            "init-config",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("hostd init-config resolves default_pen");
+    let hostd_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_dir.join("hostd.json")).unwrap()).unwrap();
+    let hostd_str = serde_json::to_string(&hostd_json).unwrap();
+    assert_eq!(
+        hostd_json["acme"]["ns1_url"], "https://acme.hogman.network/",
+        "hostd init-config must use default ns1 URL, never config.acme_ns1"
+    );
+    assert!(
+        !hostd_str.contains("rogue-acme")
+            && !hostd_str.contains("rogue-ca")
+            && !hostd_str.contains("rogue@hogman.example")
+            && !hostd_str.contains("local-pref-relay"),
+        "hostd.json MUST NEVER inherit user config.json ACME or relay overrides: {hostd_str}"
+    );
+
+    // `hogman pen use --clear` clears `default_pen` cleanly.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "pen",
+            "use",
+            "--clear",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("pen use --clear succeeds");
+    assert_eq!(load_config(&state_dir, false).unwrap().default_pen, None);
+
+    // After clearing `default_pen`, multi-pen `hostd init-config` fails closed again.
+    assert!(
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "hostd",
+                "init-config",
+            ])
+            .unwrap(),
+        )
+        .await
+        .is_err(),
+        "multi-pen without default_pen must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() {
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{approve_invite, create_invite, rename_member, sync_pen_once};
+    use crate::state::LocalFileKeychain;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-2b-rename-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let bob1_dir = work.join("bob1");
+    let bob2_dir = work.join("bob2");
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    // 1. Owner initializes pen online.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "renamepen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-laptop",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("owner init");
+
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+
+    // 2. Enroll bob's FIRST device and SECOND device (via member-initiated `device add`).
+    let inv1 = create_invite(&mut owner_store, &owner_kc, "renamepen", 3600, false, true)
+        .await
+        .unwrap();
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            bob1_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &*inv1.invite_token_oob,
+            "--handle",
+            "bob",
+            "--device-name",
+            "bob-laptop",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "renamepen",
+        &inv1.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut bob1_store = ClientStore::open(bob1_dir.clone()).unwrap();
+    let bob1_kc = LocalFileKeychain::open(bob1_dir.join("keys")).unwrap();
+    sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
+        .await
+        .unwrap();
+
+    let inv2 =
+        crate::ops::create_device_add_invite(&mut bob1_store, &bob1_kc, "renamepen", 3600, true)
+            .await
+            .unwrap();
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            bob2_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &*inv2.invite_token_oob,
+            "--device-name",
+            "bob-phone",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "renamepen",
+        &inv2.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Verify non-owner rename is rejected!
+    assert!(
+        rename_member(
+            &mut bob1_store,
+            &bob1_kc,
+            "renamepen",
+            "bob",
+            "robert",
+            false,
+            true
+        )
+        .await
+        .is_err(),
+        "non-owner MUST be rejected from member rename"
+    );
+
+    // 3. Reject guard checks on Owner: no-op, invalid handle, missing old, collision.
+    assert!(
+        rename_member(
+            &mut owner_store,
+            &owner_kc,
+            "renamepen",
+            "bob",
+            "bob",
+            false,
+            true
+        )
+        .await
+        .is_err(),
+        "no-op rename must fail"
+    );
+    assert!(
+        rename_member(
+            &mut owner_store,
+            &owner_kc,
+            "renamepen",
+            "bob",
+            "bad!name",
+            false,
+            true
+        )
+        .await
+        .is_err(),
+        "invalid handle must fail"
+    );
+    assert!(
+        rename_member(
+            &mut owner_store,
+            &owner_kc,
+            "renamepen",
+            "ghost",
+            "robert",
+            false,
+            true
+        )
+        .await
+        .is_err(),
+        "missing old handle must fail"
+    );
+    assert!(
+        rename_member(
+            &mut owner_store,
+            &owner_kc,
+            "renamepen",
+            "bob",
+            "alice",
+            false,
+            true
+        )
+        .await
+        .is_err(),
+        "collision with existing active handle must fail"
+    );
+
+    // 4. Open legacy local pending invite pinned to `bob` MUST still block rename!
+    let gid = owner_store.find_by_slug("renamepen").unwrap().group_id;
+    let open_inv_secret = hogman_dag::InviteSecret::generate().unwrap();
+    let open_inv_id = open_inv_secret.invite_id();
+    owner_store
+        .save_pending_invite(
+            &gid,
+            &open_inv_id,
+            &crate::state::PendingInviteRecord::new(
+                open_inv_secret.bind_key(),
+                open_inv_secret.meta_key(),
+                Some("bob".to_owned()),
+                crate::ops::unix_now_secs() + 3600,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let pending_err = rename_member(
+        &mut owner_store,
+        &owner_kc,
+        "renamepen",
+        "bob",
+        "robert",
+        false,
+        true,
+    )
+    .await
+    .expect_err("open pending invite targeting bob must block rename");
+    assert!(
+        pending_err.to_string().contains("pending invite"),
+        "{pending_err}"
+    );
+
+    // Remove that pending invite record so rename can proceed cleanly.
+    owner_store
+        .delete_pending_invite(&gid, &open_inv_id)
+        .unwrap();
+
+    // 5. Rename `bob` -> `robert` via CLI (`hogman member rename bob robert`, resolving sole pen implicitly!).
+    let dir_seq_before = owner_store.find_by_slug("renamepen").unwrap().directory_seq;
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "member",
+            "rename",
+            "bob",
+            "robert",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("CLI member rename succeeds");
+
+    owner_store.reload().unwrap();
+    let dir_seq_after_online = {
+        let owner_rec = owner_store.find_by_slug("renamepen").unwrap();
+        assert_eq!(owner_rec.directory_seq, dir_seq_before + 1);
+        let dir = owner_rec.directory.as_ref().unwrap();
+        let robert_devices: Vec<_> = dir
+            .members
+            .values()
+            .filter(|m| m.handle == "robert")
+            .collect();
+        assert_eq!(
+            robert_devices.len(),
+            2,
+            "BOTH active devices for bob must be updated to robert"
+        );
+        assert!(
+            !dir.members.values().any(|m| m.handle == "bob"),
+            "old handle bob must be gone from active devices"
+        );
+        owner_rec.directory_seq
+    };
+
+    // 6. Sync bob1 and verify updated directory propagated through registry!
+    sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
+        .await
+        .unwrap();
+    let bob1_dir_snap = bob1_store
+        .find_by_slug("renamepen")
+        .unwrap()
+        .directory
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        bob1_dir_snap
+            .members
+            .values()
+            .filter(|m| m.handle == "robert")
+            .count(),
+        2
+    );
+
+    // 7. Offline rename also works and increments dir_seq locally.
+    let out_off = rename_member(
+        &mut owner_store,
+        &owner_kc,
+        "renamepen",
+        "robert",
+        "bobby",
+        true,
+        true,
+    )
+    .await
+    .expect("offline rename succeeds");
+    assert!(!out_off.registry_synced);
+    assert_eq!(out_off.updated_device_count, 2);
+    assert_eq!(out_off.dir_seq, dir_seq_after_online + 1);
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn phase2b_simplified_init_claim_code_and_interactive_device_name_prompts() {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Router, routing::post};
+
+    use crate::config::HogmanConfig;
+
+    struct ScriptedIo {
+        inputs: VecDeque<String>,
+        prompts: String,
+        outputs: String,
+    }
+
+    impl ScriptedIo {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                inputs: lines.iter().map(|s| format!("{s}\n")).collect(),
+                prompts: String::new(),
+                outputs: String::new(),
+            }
+        }
+    }
+
+    impl ApprovePromptIo for ScriptedIo {
+        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(self.inputs.pop_front())
+        }
+
+        fn write_output(&mut self, text: &str) -> io::Result<()> {
+            self.outputs.push_str(text);
+            Ok(())
+        }
+    }
+
+    // 1. Positional [CODE] and hidden --code parse cleanly; --claim-code stays rejected.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "PIG-AB12-CD34",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice"
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "init",
+            "--code",
+            "PIG-AB12-CD34",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice"
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "init", "--claim-code", "PIG-AB12-CD34"]).is_err(),
+        "--claim-code must remain rejected"
+    );
+
+    // 2. Pre-redemption failure with claim code NEVER hits signup server AND prints unused notice!
+    let signup_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&signup_hits);
+    let app = Router::new().route(
+        "/v2/signup/admit",
+        post(move || {
+            let h = Arc::clone(&hits_bg);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signup_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let signup_url = format!("http://{signup_addr}");
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-2b-init-{}", hex::encode(rnd)));
+
+    // 2a. Invalid PIG code format rejected BEFORE network.
+    let bad_code_err = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "NOT-A-VALID-CODE",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-dev",
+            "--signup-url",
+            &signup_url,
+            "--registry",
+            "http://127.0.0.1:9",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("invalid PIG code must fail before network");
+    assert!(
+        bad_code_err.to_string().contains(CLAIM_CODE_UNUSED_NOTICE),
+        "expected unused-code notice, got: {bad_code_err}"
+    );
+    assert_eq!(signup_hits.load(Ordering::SeqCst), 0);
+
+    // 2b. Valid PIG code + invalid --registry fails BEFORE network and reassures user code is unused!
+    let bad_reg_err = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "init",
+            "PIG-AB12-CD34",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-dev",
+            "--registry",
+            "http://insecure-remote.hogman.example",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("invalid http registry must fail before redeeming code");
+    assert!(
+        bad_reg_err.to_string().contains(CLAIM_CODE_UNUSED_NOTICE),
+        "expected unused-code notice, got: {bad_reg_err}"
+    );
+    assert_eq!(signup_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Non-TTY `resolve_init_prompts_with_io` fails closed if --pen or --handle omitted (never defaults to "owner").
+    let mut dummy_io = ScriptedIo::new(&[]);
+    assert!(
+        resolve_init_prompts_with_io(
+            None,
+            Some("alice"),
+            None,
+            &HogmanConfig::default(),
+            false,
+            &mut dummy_io
+        )
+        .is_err(),
+        "non-TTY init without --pen must fail closed"
+    );
+    assert!(
+        resolve_init_prompts_with_io(
+            Some("myfarm"),
+            None,
+            None,
+            &HogmanConfig::default(),
+            false,
+            &mut dummy_io
+        )
+        .is_err(),
+        "non-TTY init without --handle must fail closed (never default to owner)"
+    );
+    let (p, h, dn) = resolve_init_prompts_with_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &HogmanConfig {
+            device_name: Some("cfg-laptop".to_owned()),
+            ..Default::default()
+        },
+        false,
+        &mut dummy_io,
+    )
+    .unwrap();
+    assert_eq!(
+        (p.as_str(), h.as_str(), dn.as_str()),
+        ("myfarm", "alice", "cfg-laptop")
+    );
+
+    // 4. Interactive TTY `resolve_init_prompts_with_io`: prompts Pen name, Your handle, Device name
+    //    with visibility hint; Enter accepts default; NO server prompt!
+    let cfg_with_dn = HogmanConfig {
+        device_name: Some("studio-mac".to_owned()),
+        ..Default::default()
+    };
+    let mut init_io = ScriptedIo::new(&["myfarm", "alice", ""]);
+    let (p2, h2, dn2) =
+        resolve_init_prompts_with_io(None, None, None, &cfg_with_dn, true, &mut init_io).unwrap();
+    assert_eq!(
+        (p2.as_str(), h2.as_str(), dn2.as_str()),
+        ("myfarm", "alice", "studio-mac")
+    );
+    assert!(init_io.prompts.contains("Pen name:"), "{}", init_io.prompts);
+    assert!(
+        init_io.prompts.contains("Your handle:"),
+        "{}",
+        init_io.prompts
+    );
+    assert!(
+        init_io.prompts.contains("Device name [studio-mac]:"),
+        "{}",
+        init_io.prompts
+    );
+    assert!(
+        init_io.prompts.contains(DEVICE_NAME_VISIBILITY_HINT),
+        "{}",
+        init_io.prompts
+    );
+    assert!(
+        !init_io.prompts.to_ascii_lowercase().contains("server")
+            && !init_io.outputs.to_ascii_lowercase().contains("share apps"),
+        "hogman init MUST NOT ask upfront about sharing apps/server mode"
+    );
+
+    // 5. Strict device-name validation in interactive prompts: reject spaces, >32 chars, ANSI without truncating!
+    let long_33 = "a".repeat(33);
+    for bad_dn in ["my laptop", long_33.as_str(), "bad\x1bname", "-leading"] {
+        let mut bad_io = ScriptedIo::new(&[bad_dn]);
+        assert!(
+            resolve_init_prompts_with_io(
+                Some("myfarm"),
+                Some("alice"),
+                None,
+                &cfg_with_dn,
+                true,
+                &mut bad_io,
+            )
+            .is_err(),
+            "invalid typed device name {bad_dn:?} MUST be rejected without silent truncation"
+        );
+    }
+
+    // 6. Interactive TTY `resolve_join_prompts_with_io`: prompts handle (for unpinned) + Device name with hint.
+    let mut join_io = ScriptedIo::new(&["bob", "bob-desk"]);
+    let (jh, jdn) = resolve_join_prompts_with_io(
+        false,
+        None,
+        false,
+        None,
+        None,
+        &cfg_with_dn,
+        true,
+        &mut join_io,
+    )
+    .unwrap();
+    assert_eq!((jh.as_str(), jdn.as_str()), ("bob", "bob-desk"));
+    assert!(
+        join_io.prompts.contains("Your handle:"),
+        "{}",
+        join_io.prompts
+    );
+    assert!(
+        join_io.prompts.contains("Device name [studio-mac]:"),
+        "{}",
+        join_io.prompts
+    );
+    assert!(join_io.prompts.contains(DEVICE_NAME_VISIBILITY_HINT));
+
+    // Device-add invite skips handle prompt and uses Enter for default device name!
+    let mut join_dev_add_io = ScriptedIo::new(&[""]);
+    let (ph, pdn) = resolve_join_prompts_with_io(
+        true,
+        None,
+        false,
+        None,
+        None,
+        &cfg_with_dn,
+        true,
+        &mut join_dev_add_io,
+    )
+    .unwrap();
+    assert_eq!(
+        (ph.as_str(), pdn.as_str()),
+        (
+            crate::ops::DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
+            "studio-mac"
+        )
+    );
+    assert!(!join_dev_add_io.prompts.contains("Your handle:"));
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let root_help = root.render_help().to_string();
+
+    // Hidden internal/plumbing commands MUST NOT appear in top-level `--help`.
+    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd"] {
+        assert!(
+            !root_help.contains(&format!("  {hidden_cmd}")),
+            "hidden plumbing command {hidden_cmd:?} leaked into root --help:\n{root_help}"
+        );
+    }
+    // Hidden global flags MUST NOT appear in root `--help`.
+    for hidden_global in ["--allow-insecure-http", "--state-dir"] {
+        assert!(
+            !root_help.contains(hidden_global),
+            "hidden global flag {hidden_global} leaked into root --help:\n{root_help}"
+        );
+    }
+
+    // Check hidden subcommands under `pen`, `subpen`, `share`.
+    let pen_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        !pen_help.contains("register"),
+        "pen register must be hidden:\n{pen_help}"
+    );
+    assert!(
+        pen_help.contains("use"),
+        "pen use must be visible:\n{pen_help}"
+    );
+
+    let subpen_help = root
+        .find_subcommand_mut("subpen")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        !subpen_help.contains("  commit"),
+        "subpen commit must be hidden:\n{subpen_help}"
+    );
+
+    let share_help = root
+        .find_subcommand_mut("share")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for hidden_share in ["  url", "  pac", "  add", "  remove"] {
+        assert!(
+            !share_help.contains(hidden_share),
+            "hidden share subcommand {hidden_share:?} leaked into share --help:\n{share_help}"
+        );
+    }
+
+    // Verify EVERY public leaf command exposes <= 3 command-specific visible option flags
+    // (excluding global `--json` and built-in `--help`/`--version`).
+    fn check_visible_flag_budget(cmd: &clap::Command, path: &str) {
+        if cmd.is_hide_set() {
+            return;
+        }
+        let visible_opts: Vec<_> = cmd
+            .get_arguments()
+            .filter(|a| {
+                !a.is_hide_set()
+                    && !a.is_positional()
+                    && !a.is_global_set()
+                    && !matches!(a.get_id().as_str(), "help" | "version")
+            })
+            .map(|a| a.get_id().as_str().to_owned())
+            .collect();
+        assert!(
+            visible_opts.len() <= 3,
+            "public command `{path}` has {} visible flags (max 3): {visible_opts:?}",
+            visible_opts.len()
+        );
+        for sub in cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            check_visible_flag_budget(sub, &format!("{path} {}", sub.get_name()));
+        }
+    }
+    check_visible_flag_budget(&root, "hogman");
+
+    // Verify `kick --help` shows `--yes` (not `--confirm`), while `--confirm` still parses as alias!
+    let kick_help = root
+        .find_subcommand_mut("kick")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        kick_help.contains("--yes"),
+        "kick help must show --yes:\n{kick_help}"
+    );
+    assert!(
+        !kick_help.contains("--confirm"),
+        "kick help must not expose legacy --confirm:\n{kick_help}"
+    );
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--yes"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { yes, .. } => assert!(yes),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--confirm"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { yes, .. } => assert!(yes, "--confirm alias must still set yes=true"),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Verify hidden flags on `init` don't show in `--help` yet still parse cleanly!
+    let init_help = root
+        .find_subcommand_mut("init")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for hidden_init in [
+        "--offline",
+        "--registry",
+        "--claim-code-stdin",
+        "--claim-code-file",
+        "--admission-voucher-file",
+        "--email",
+        "--signup-url",
+        "--no-service",
+        "--no-browser-setup",
+    ] {
+        assert!(
+            !init_help.contains(hidden_init),
+            "hidden init flag {hidden_init} leaked into init --help:\n{init_help}"
+        );
+    }
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .is_ok(),
+        "hidden flags must continue to parse cleanly"
+    );
+}
+
+#[tokio::test]
+async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundaries() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use hogman_dag::{InviteSecret, compute_submit_token_hash};
+
+    use crate::ops::{NEWER_FORMAT_UPGRADE_MSG, is_canonical_cbor_error, sync_pen_once};
+    use crate::state::LocalFileKeychain;
+
+    // A future-version canonical CBOR 1-entry map `{99: 1}` (`0xa1 0x18 0x63 0x01`)
+    // that triggers `DagError::CanonicalCbor` during strict canonical CBOR decoding.
+    let future_cbor_hex = hex::encode([0xa1u8, 0x18, 0x63, 0x01]);
+    let entries_hex = future_cbor_hex.clone();
+    let invite_hex = future_cbor_hex;
+
+    let app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/entries",
+            get(
+                move |axum::extract::Path(group_id): axum::extract::Path<String>| {
+                    let cbor_hex = entries_hex.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "group_id": group_id,
+                            "head_seq": 2,
+                            "head_hash": "aa".repeat(32),
+                            "owner_epoch": 1,
+                            "recovery_epoch": 1,
+                            "gmk_epoch": 1,
+                            "frozen": false,
+                            "plan_tier": "free",
+                            "pinned_relay_url": "",
+                            "allowed_relay_urls": [],
+                            "entries": [
+                                {
+                                    "seq": 2,
+                                    "owner_epoch": 1,
+                                    "entry_hash": "aa".repeat(32),
+                                    "is_spine": false,
+                                    "entry_cbor_hex": cbor_hex
+                                }
+                            ],
+                            "has_more": false,
+                            "next_since_seq": 2
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v2/invites/{invite_id}/bundle",
+            post(move || {
+                let cbor_hex = invite_hex.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "enc_bundle_cbor_hex": cbor_hex
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reg_url = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-2b-cbor-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let joiner_dir = work.join("joiner");
+
+    // 1. Sync boundary: offline init pen pointing at mock future-format registry, then `sync_pen_once`.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--offline",
+            "--pen",
+            "futurepen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-dev",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let sync_err = sync_pen_once(&mut owner_store, &owner_kc, "futurepen", None, false, true)
+        .await
+        .expect_err("future CBOR entry on sync MUST fail with upgrade message");
+    assert!(
+        sync_err.to_string().contains(NEWER_FORMAT_UPGRADE_MSG),
+        "expected upgrade message at sync boundary, got: {sync_err}"
+    );
+    assert!(
+        is_canonical_cbor_error(&sync_err),
+        "underlying DagError::CanonicalCbor cause MUST be preserved in error chain: {sync_err:?}"
+    );
+
+    // 2. Join boundary: fetching future-format `EncryptedInviteBundle` CBOR fails with upgrade message!
+    let secret = InviteSecret::generate().unwrap();
+    let _ = compute_submit_token_hash(&secret.submit_token());
+    let join_err = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            joiner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &secret.to_token_string(),
+            "--handle",
+            "bob",
+            "--device-name",
+            "bob-dev",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("future CBOR InviteBundle on join MUST fail with upgrade message");
+    assert!(
+        join_err.to_string().contains(NEWER_FORMAT_UPGRADE_MSG),
+        "expected upgrade message at join boundary, got: {join_err}"
+    );
+    assert!(
+        join_err.to_string().contains("canonical CBOR"),
+        "underlying canonical CBOR cause MUST be preserved (redacted) at join boundary: {join_err:?}"
+    );
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn s5_s6_forbidden_display_chars_and_zero_truncation_hostname_proposals() {
+    use hogman_dag::DefaultDeviceNameProposal;
+
+    // 1. S5: `sanitize_cli_display` uses shared `hogman_dag::is_forbidden_display_char`,
+    //    escaping zero-width chars, BOM, soft hyphen, variation selectors, and Unicode tag chars!
+    let sneaky = format!(
+        "my{}dev{}name{}x{}y{}z{}v{}t{}",
+        '\u{200B}',  // ZWSP
+        '\u{200C}',  // ZWNJ
+        '\u{200D}',  // ZWJ
+        '\u{2060}',  // Word Joiner
+        '\u{FEFF}',  // BOM / ZWNBSP
+        '\u{00AD}',  // Soft Hyphen
+        '\u{FE0F}',  // Variation Selector-16
+        '\u{E0001}', // Tag Language
+    );
+    let sanitized = sanitize_cli_display(&sneaky);
+    assert!(
+        !sanitized.chars().any(hogman_dag::is_forbidden_display_char),
+        "sanitized display string must contain zero forbidden chars, got: {sanitized:?}"
+    );
+    assert!(sanitized.contains("\\u{200b}"));
+    assert!(sanitized.contains("\\u{2060}"));
+    assert!(sanitized.contains("\\u{feff}"));
+    assert!(sanitized.contains("\\u{ad}"));
+    assert!(sanitized.contains("\\u{fe0f}"));
+    assert!(sanitized.contains("\\u{e0001}"));
+
+    // 2. S6 (D-56): Hostname > 32 chars yields `TooLong(full_proposal)` with ZERO truncation!
+    let long_hostname = "very-long-workstation-hostname-exceeding-limit.local";
+    let proposal = hogman_dag::propose_default_device_name_from_hostname(long_hostname);
+    let DefaultDeviceNameProposal::TooLong(ref full_slug) = proposal else {
+        panic!("expected TooLong proposal, got: {proposal:?}");
+    };
+    assert_eq!(full_slug, "very-long-workstation-hostname-exceeding-limit");
+    assert!(full_slug.len() > 32);
+
+    struct ProposalScriptedIo {
+        answers: std::collections::VecDeque<String>,
+        prompts: String,
+    }
+    impl ProposalScriptedIo {
+        fn new<I: IntoIterator<Item = &'static str>>(answers: I) -> Self {
+            Self {
+                answers: answers.into_iter().map(str::to_owned).collect(),
+                prompts: String::new(),
+            }
+        }
+    }
+    impl ApprovePromptIo for ProposalScriptedIo {
+        fn write_prompt(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+        fn read_line(&mut self) -> std::io::Result<Option<String>> {
+            Ok(self.answers.pop_front())
+        }
+        fn write_output(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+    }
+
+    // 2a. Non-TTY `init` fails closed with FULL untruncated proposal and `--device-name` guidance!
+    let mut non_tty_io = ProposalScriptedIo::new([]);
+    let init_err = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        false,
+        &mut non_tty_io,
+    )
+    .expect_err("non-TTY init must fail closed on >32-char hostname without truncation");
+    let init_err_str = init_err.to_string();
+    assert!(
+        init_err_str.contains(full_slug) && init_err_str.contains("--device-name"),
+        "non-TTY init error must show full proposal and --device-name, got: {init_err_str}"
+    );
+
+    // 2b. TTY `init` shows FULL untruncated proposal, refuses empty Enter (does NOT accept overlong default),
+    //     and accepts a valid <= 32-char name!
+    let mut tty_empty_io = ProposalScriptedIo::new([""]);
+    let tty_empty_err = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        true,
+        &mut tty_empty_io,
+    )
+    .expect_err("TTY init must refuse empty Enter when hostname exceeds 32 chars");
+    assert!(
+        tty_empty_err.to_string().contains(full_slug),
+        "TTY empty-Enter error must display full proposal, got: {tty_empty_err}"
+    );
+    assert!(
+        tty_empty_io.prompts.contains(full_slug),
+        "TTY init prompt must display full untruncated hostname proposal, got:\n{}",
+        tty_empty_io.prompts
+    );
+
+    let mut tty_init_io = ProposalScriptedIo::new(["alice-mac"]);
+    let (pen, handle, dev_name) = resolve_init_prompts_with_proposal_io(
+        Some("myfarm"),
+        Some("alice"),
+        None,
+        &proposal,
+        true,
+        &mut tty_init_io,
+    )
+    .expect("TTY init must accept valid <=32-char override");
+    assert_eq!(pen, "myfarm");
+    assert_eq!(handle, "alice");
+    assert_eq!(dev_name, "alice-mac");
+    assert!(
+        tty_init_io.prompts.contains(full_slug),
+        "TTY init prompt must display full untruncated hostname proposal, got:\n{}",
+        tty_init_io.prompts
+    );
+
+    // 2c. Non-TTY `join` fails closed on `TooLong` and `Empty`!
+    let mut non_tty_join_io = ProposalScriptedIo::new([]);
+    let join_long_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        false,
+        &mut non_tty_join_io,
+    )
+    .expect_err("non-TTY join must fail closed on >32-char hostname");
+    assert!(
+        join_long_err.to_string().contains(full_slug)
+            && join_long_err.to_string().contains("--device-name"),
+        "non-TTY join error must show full proposal and --device-name, got: {join_long_err}"
+    );
+    let join_empty_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &DefaultDeviceNameProposal::Empty,
+        false,
+        &mut non_tty_join_io,
+    )
+    .expect_err("non-TTY join must fail closed on Empty hostname proposal");
+    assert!(join_empty_err.to_string().contains("--device-name"));
+
+    // 2d. TTY `join` refuses empty Enter on `TooLong` & `Empty` and accepts valid name!
+    let mut tty_join_empty_io = ProposalScriptedIo::new([""]);
+    let tty_join_empty_err = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        true,
+        &mut tty_join_empty_io,
+    )
+    .expect_err("TTY join must refuse empty Enter when hostname exceeds 32 chars");
+    assert!(tty_join_empty_err.to_string().contains(full_slug));
+
+    let mut tty_join_io = ProposalScriptedIo::new(["bob-work"]);
+    let (j_handle, j_dev) = resolve_join_prompts_with_proposal_io(
+        false,
+        None,
+        false,
+        Some("bob"),
+        None,
+        &proposal,
+        true,
+        &mut tty_join_io,
+    )
+    .expect("TTY join must succeed once valid <=32-char device name is entered");
+    assert_eq!(j_handle, "bob");
+    assert_eq!(j_dev, "bob-work");
+    assert!(tty_join_io.prompts.contains(full_slug));
+}
+
+#[tokio::test]
+async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_log() {
+    use crate::state::KeychainStore;
+    use url::Url;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-s12-neg-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let joiner_dir = work.join("joiner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::create_dir_all(&joiner_dir).unwrap();
+
+    // 1. Offline `join`: invalid `--group-id`, invalid/all-zero `--genesis-hash`, invalid `--pk-owner`.
+    let valid_token = hogman_dag::InviteSecret::generate()
+        .unwrap()
+        .to_token_string();
+    let valid_gid = "11".repeat(32);
+    let valid_hash = "22".repeat(32);
+    let valid_pk = hogman_dag::Ed25519SecretKey::generate()
+        .unwrap()
+        .public_key()
+        .to_hex();
+    let zero_hash = "00".repeat(32);
+
+    let bad_join_cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "not-hex-gid",
+            &valid_hash,
+            &valid_pk,
+            "invalid --group-id",
+            "GroupId",
+        ),
+        (
+            &valid_gid,
+            "zz-bad-hash",
+            &valid_pk,
+            "invalid --genesis-hash",
+            "EntryHash",
+        ),
+        (
+            &valid_gid,
+            &zero_hash,
+            &valid_pk,
+            "all-zero --genesis-hash",
+            "--genesis-hash must be a non-zero",
+        ),
+        (
+            &valid_gid,
+            &valid_hash,
+            "short-pk",
+            "invalid --pk-owner",
+            "Ed25519PublicKey",
+        ),
+    ];
+    for (gid, gh, pk, label, expected_substr) in bad_join_cases {
+        let err = run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--json",
+                "--state-dir",
+                joiner_dir.to_str().unwrap(),
+                "join",
+                &valid_token,
+                "--offline",
+                "--group-id",
+                gid,
+                "--genesis-hash",
+                gh,
+                "--pk-owner",
+                pk,
+                "--handle",
+                "bob",
+                "--device-name",
+                "bob-laptop",
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await
+        .expect_err(&format!("S12: offline join with {label} must fail closed"));
+        assert!(
+            err.to_string().contains(expected_substr),
+            "S12: offline join with {label} expected error containing {expected_substr:?}, got: {err}"
+        );
+    }
+
+    // 2. Hidden `--scope-salt` negative tests:
+    // 2a. `subpen` must NOT accept `--scope-salt` at all.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "subpen",
+            "add",
+            "myfarm/dev",
+            "alice",
+            "--scope-salt",
+            &"aa".repeat(32),
+        ])
+        .is_err(),
+        "S12: subpen must reject misplaced --scope-salt"
+    );
+
+    // Initialize an offline pen + offline subpen to test `issue-grant --scope-salt` fail-closed.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--json",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "s12pen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-dev",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("s12pen").unwrap().clone();
+    // Enable owner device as host offline in Layer-0 so resolve_single_device(require_host=true) succeeds.
+    {
+        let sk_owner = crate::ops::load_owner_secret_key(&kc, rec.group_id).unwrap();
+        let mut st = store
+            .load_pen_authority_log(&rec.group_id)
+            .unwrap()
+            .unwrap();
+        let entry = hogman_dag::UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: hogman_dag::SigAlg::Ed25519,
+            wrap_alg: None,
+            op: hogman_dag::LogOp::SetDeviceHost(hogman_dag::SetDeviceHostOp {
+                device_pubkey: rec.device_pubkey,
+                is_host: true,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        st.apply_entry(entry, None).unwrap();
+        store.save_pen_authority_log(&st).unwrap();
+        store
+            .mutate_pen_atomic(&rec.group_id, |r| {
+                r.record_verified_authority_head(&st);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let _sp = crate::ops::create_subpen(&mut store, &kc, "s12pen", "dev", None, true, false)
+        .await
+        .unwrap();
+
+    // 2b. Misplaced `--scope-salt` on Root-Pen `issue-grant` must fail closed.
+    let misplaced_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: None,
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("aa".repeat(32)),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: misplaced --scope-salt on Root-Pen issue-grant must fail closed");
+    assert!(
+        misplaced_salt_err.to_string().contains("--scope-salt"),
+        "expected --scope-salt error, got: {misplaced_salt_err}"
+    );
+
+    // 2c. Invalid hex `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
+    let invalid_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: Some("dev".to_owned()),
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("not-valid-64-hex".to_owned()),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: invalid --scope-salt hex on Sub-Pen issue-grant must fail closed");
+    assert!(
+        invalid_salt_err.to_string().contains("ScopeSalt")
+            || invalid_salt_err.to_string().contains("invalid hex"),
+        "expected ScopeSalt/hex parse error for invalid --scope-salt, got: {invalid_salt_err}"
+    );
+
+    // 2d. Mismatched (wrong) `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
+    let wrong_salt_err = crate::ops::issue_cert_grant(
+        &mut store,
+        &kc,
+        &crate::ops::PenTarget {
+            pen_slug: "s12pen".to_owned(),
+            subpen_slug: Some("dev".to_owned()),
+        },
+        &rec.device_pubkey.to_hex(),
+        Some("ff".repeat(32)),
+        30,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: wrong --scope-salt on Sub-Pen issue-grant must fail closed");
+    assert!(
+        wrong_salt_err.to_string().contains("no active Sub-Pen"),
+        "expected unmatched scope_salt error, got: {wrong_salt_err}"
+    );
+
+    // 3. Hidden `--authority-log` on `recover`: missing, malformed JSON, and symlinked file MUST fail closed!
+    // Create a local pen with a known RecoveryPhrase so `recover_rotate_owner` passes recovery-key
+    // verification and reaches `load_authority_state_from_file_with_pin`!
+    let rec_dir = work.join("recover-owner");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    let mut rec_store = ClientStore::open(rec_dir.clone()).unwrap();
+    let rec_kc = crate::state::LocalFileKeychain::open(rec_dir.join("keys")).unwrap();
+    let rec_owner_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+    let (rec_gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
+        &rec_owner_sk.public_key(),
+        hogman_dag::WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let known_phrase = rec_bundle.phrase.clone();
+    rec_kc
+        .store_secret(
+            &crate::state::KeychainSlot::owner_key(rec_gid),
+            crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            rec_owner_sk.as_bytes(),
+        )
+        .unwrap();
+    let rec_seed = crate::ops::load_or_init_master_seed(&rec_kc).unwrap();
+    let rec_dev_sk = hogman_dag::derive_pen_transport_key(&rec_seed, &rec_gid);
+    let rec_dev_pk = rec_dev_sk.public_key();
+    let rec_dev_kem = hogman_dag::HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_device_hybrid_kem(&rec_kc, rec_gid, &rec_dev_kem).unwrap();
+    let rec_dev_ek = rec_dev_kem.public_key().unwrap();
+    let rec_dev_pop = hogman_dag::sign_device_pop(&rec_dev_sk, &rec_gid, &rec_dev_ek).unwrap();
+    let rec_gmk = hogman_dag::Gmk::generate().unwrap();
+    crate::ops::store_pen_gmk(&rec_kc, rec_gid, &rec_gmk).unwrap();
+    let rec_dev_wrap =
+        hogman_dag::wrap_gmk(&rec_gmk, &rec_dev_ek, &rec_gid, 1, 1, &rec_dev_pk).unwrap();
+    let rec_rec_wrap = hogman_dag::wrap_gmk(
+        &rec_gmk,
+        &rec_bundle.ek_recovery,
+        &rec_gid,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let rec_dir_snap = hogman_dag::DirectorySnapshot {
+        pen_name: "Rec Test".to_owned(),
+        pen_slug: "s12rec".to_owned(),
+        ..Default::default()
+    };
+    let rec_enc_dir = hogman_dag::encrypt_directory(
+        &rec_gmk,
+        &rec_gid,
+        1,
+        1,
+        1,
+        &rec_owner_sk.public_key(),
+        &rec_dir_snap,
+    )
+    .unwrap();
+    let rec_genesis = hogman_dag::UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: rec_gid,
+        seq: 1,
+        prev_hash: hogman_dag::EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: rec_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: hogman_dag::SigAlg::Ed25519,
+        wrap_alg: Some(hogman_dag::WrapAlg::X25519MlKem768),
+        op: hogman_dag::LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
+            pk_owner: rec_owner_sk.public_key(),
+            owner_key_alg: hogman_dag::SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: hogman_dag::SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: rec_dev_pk,
+            initial_device_key_alg: hogman_dag::SigAlg::Ed25519,
+            initial_device_ek: rec_dev_ek,
+            initial_device_pop: rec_dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: rec_dev_wrap,
+            recovery_wrap: rec_rec_wrap,
+            key_commit: hogman_dag::compute_key_commit(&rec_gid, 1, 1, &rec_gmk),
+            directory: rec_enc_dir,
+            min_sig_alg: hogman_dag::SigAlg::Ed25519,
+            min_wrap_alg: hogman_dag::WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                rec_gid,
+                crate::ops::unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&rec_owner_sk)
+    .unwrap();
+    let rec_st = hogman_dag::AuthorityState::from_genesis(rec_genesis).unwrap();
+    rec_store
+        .upsert_pen(crate::state::PenClientRecord::new_active(
+            rec_gid,
+            rec_st.genesis_hash(),
+            "s12rec".to_owned(),
+            "pens.example".to_owned(),
+            rec_dev_pk,
+            rec_owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            rec_st.head_hash(),
+            Url::parse("https://registry.hogman.network/").unwrap(),
+            vec![Url::parse("https://relay.example.net").unwrap()],
+            Some(rec_dir_snap),
+        ))
+        .unwrap();
+    rec_store.save_pen_authority_log(&rec_st).unwrap();
+
+    let missing_log = work.join("does-not-exist-authority.json");
+    let missing_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&missing_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: missing --authority-log on recover must fail closed");
+    assert!(
+        missing_err.to_string().contains("refusing file")
+            || missing_err.to_string().contains("No such file"),
+        "expected file-open failure for missing --authority-log, got: {missing_err}"
+    );
+
+    let bad_json_log = work.join("corrupt-authority.json");
+    std::fs::write(&bad_json_log, b"{not valid json").unwrap();
+    let corrupt_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&bad_json_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: malformed JSON --authority-log on recover must fail closed");
+    assert!(
+        corrupt_err.to_string().contains("invalid authority log"),
+        "expected invalid authority log error, got: {corrupt_err}"
+    );
+
+    #[cfg(unix)]
+    {
+        let real_log = rec_dir
+            .join("authority-logs")
+            .join(format!("{}.json", rec_gid.to_hex()));
+        let symlink_log = work.join("symlink-authority.json");
+        std::os::unix::fs::symlink(&real_log, &symlink_log).unwrap();
+        let sym_err = crate::ops::recover_rotate_owner(
+            &mut rec_store,
+            &rec_kc,
+            "s12rec",
+            &known_phrase,
+            1,
+            std::collections::BTreeSet::new(),
+            Some(&symlink_log),
+            true,
+            false,
+        )
+        .await
+        .expect_err("S12: symlinked --authority-log on recover must fail closed via O_NOFOLLOW");
+        assert!(
+            sym_err.to_string().contains("O_NOFOLLOW") || sym_err.to_string().contains("refusing"),
+            "expected O_NOFOLLOW symlink rejection, got: {sym_err}"
+        );
+    }
+
+    // 3d. Oversized (> 32 MiB) `--authority-log` MUST fail closed via bounded reader!
+    let oversize_log = work.join("oversize-authority.json");
+    let oversize_f = std::fs::File::create(&oversize_log).unwrap();
+    oversize_f.set_len((32 * 1024 * 1024 + 1) as u64).unwrap();
+    drop(oversize_f);
+    let oversize_err = crate::ops::recover_rotate_owner(
+        &mut rec_store,
+        &rec_kc,
+        "s12rec",
+        &known_phrase,
+        1,
+        std::collections::BTreeSet::new(),
+        Some(&oversize_log),
+        true,
+        false,
+    )
+    .await
+    .expect_err("S12: oversized (> 32 MiB) --authority-log on recover must fail closed");
+    assert!(
+        oversize_err.to_string().contains("exceeds maximum")
+            && oversize_err.to_string().contains("33554432"),
+        "expected 32 MiB limit error for oversized --authority-log, got: {oversize_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-status-key-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work).unwrap();
+
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--json",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "keypen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-mac",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let sock_path = work.join("daemon.sock");
+    let store = ClientStore::open_readonly(work.clone()).unwrap();
+    let gid = store.find_by_slug("keypen").unwrap().group_id;
+    let rep_ok = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        rep_ok.pens[0].is_owner,
+        "valid 0600 owner-sk must report is_owner=true"
+    );
+
+    let key_path = work.join("keys").join(format!(
+        "{}.key",
+        crate::state::KeychainSlot::owner_key(gid).slot_id()
+    ));
+    assert!(
+        key_path.exists(),
+        "owner_key file must exist at {}",
+        key_path.display()
+    );
+
+    // 1. World-readable 0644 owner key file -> fail closed (`is_owner == false`).
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let rep_perm = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        !rep_perm.pens[0].is_owner,
+        "0644 owner key file must be refused by hardened status reader"
+    );
+
+    // 2. Symlink pointing to a valid 0600 key file -> fail closed (`is_owner == false`).
+    let real_copy = work.join("real-owner.key");
+    std::fs::copy(&key_path, &real_copy).unwrap();
+    std::fs::set_permissions(&real_copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    std::os::unix::fs::symlink(&real_copy, &key_path).unwrap();
+    let rep_sym = build_status_report(
+        &work,
+        &crate::config::HogmanConfig::default(),
+        &sock_path,
+        Some("keypen"),
+    )
+    .unwrap();
+    assert!(
+        !rep_sym.pens[0].is_owner,
+        "symlinked owner key file must be refused by O_NOFOLLOW status reader"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
 }

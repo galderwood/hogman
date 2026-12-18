@@ -68,23 +68,12 @@ pub(super) async fn prepare_live_action_prompt(
                 .map_err(map_ops_err)?
                 .clone();
             let ttl = req.ttl_secs.unwrap_or(DEFAULT_ADMIN_INVITE_TTL_SECS);
-            let for_desc = match req.for_handle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw_h) => {
-                    let norm = hogman_dag::normalize_member_handle(raw_h)
-                        .map_err(|e| AdminActionError::BadRequest(e.to_string()))?;
-                    format!(" for={norm}")
-                }
-                None => String::new(),
-            };
             Ok(PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::CreateInvite,
                     pen_slug: rec.pen_slug.clone(),
-                    target: format!("ttl={ttl}s{for_desc}"),
-                    summary: format!(
-                        "Create 1-key invite (ttl={ttl}s{for_desc}) in pen {}",
-                        rec.pen_slug
-                    ),
+                    target: format!("ttl={ttl}s"),
+                    summary: format!("Create 1-key invite (ttl={ttl}s) in pen {}", rec.pen_slug),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
                     expected_verify_code: None,
@@ -131,8 +120,12 @@ pub(super) async fn prepare_live_action_prompt(
             } else {
                 String::new()
             };
+            let warning_prefix = match prepared.stolen_device_warning() {
+                Some(w) => format!("{w} "),
+                None => String::new(),
+            };
             let summary = format!(
-                "Approve {membership} {role}{downgrade_note} handle={} device={} in {}{cert_grant_note}",
+                "{warning_prefix}Approve {membership} {role}{downgrade_note} handle={} device={} in {}{cert_grant_note}",
                 prepared.handle, prepared.device_name, prepared.pen_slug
             );
             Ok(PreparedAdminPrompt {

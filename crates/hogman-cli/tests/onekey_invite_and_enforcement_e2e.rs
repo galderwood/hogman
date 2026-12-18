@@ -58,7 +58,10 @@ async fn run_hogman(
     let mut child = cmd.spawn().expect("spawn hogman binary");
     if let Some(input) = stdin_payload {
         let mut stdin = child.stdin.take().expect("stdin piped");
-        stdin.write_all(input.as_bytes()).await.expect("write stdin");
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .expect("write stdin");
         stdin.shutdown().await.expect("close stdin");
     }
 
@@ -144,7 +147,13 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     //    it decrypts cleanly with zero pre-approval member-list disclosure (#4395).
     let inv1 = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -216,12 +225,19 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         None,
     )
     .await;
-    assert!(!reuse_ok, "reusing single-use invite token must fail closed");
     assert!(
-        reuse_stderr.contains("invite key was already used (single-use invite token may have leaked)"),
+        !reuse_ok,
+        "reusing single-use invite token must fail closed"
+    );
+    assert!(
+        reuse_stderr
+            .contains("invite key was already used (single-use invite token may have leaked)"),
         "expected clear 409 message, got: {reuse_stderr}"
     );
-    assert!(!reuse_stderr.contains(&tok1), "409 error leaked hoginv_ token");
+    assert!(
+        !reuse_stderr.contains(&tok1),
+        "409 error leaked hoginv_ token"
+    );
 
     // Owner approves Bob via 6-digit verify code!
     let approve1 = run_hogman_json(
@@ -247,7 +263,13 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     //    fails closed leaving pending invite intact -> approve with --handle bob2 succeeds!
     let inv2 = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -289,7 +311,10 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         None,
     )
     .await;
-    assert!(!collide_ok, "colliding handle without --handle must fail closed");
+    assert!(
+        !collide_ok,
+        "colliding handle without --handle must fail closed"
+    );
     assert!(
         collide_err.contains("--handle"),
         "expected --handle guidance in error: {collide_err}"
@@ -297,7 +322,10 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     {
         let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
         assert!(
-            owner_store.load_pending_invite(&gid, &inv2_id).unwrap().is_some(),
+            owner_store
+                .load_pending_invite(&gid, &inv2_id)
+                .unwrap()
+                .is_some(),
             "pending invite MUST NOT be burned/wiped on handle collision"
         );
     }
@@ -322,28 +350,11 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     assert_eq!(approve2["handle"], "bob2");
     assert_eq!(approve2["verify_code"], bob2_code);
 
-    // 5. #4391 + #4375 + #4385 + #4386 + #4433 #1 `--for <handle>` multi-device & `--server` gating:
-    //    `--for nonexistent` fails closed; `--for alice` rejects conflicting --handle AND rejects
-    //    `--server` BEFORE Step-2 submit (one role per handle!); joining without --handle as personal
-    //    device succeeds; separate server invite enforces `--confirm-server` and auto-grants 90d cert;
-    //    `invite --for <server-handle>` fails closed!
+    // 5. #4664 + #4665 §1–2: `--for` is removed from `hogman invite`; additional devices use
+    //    member-initiated `hogman device add`. `join --handle` and `join --server` fail closed
+    //    BEFORE burning the code; personal join succeeds; separate server invite enforces
+    //    `--confirm-server` and auto-grants a 90d RootPen cert.
     let (bad_for_ok, _, _) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            "myfarm",
-            "--for",
-            "nobody",
-        ],
-        None,
-    )
-    .await;
-    assert!(!bad_for_ok, "invite --for unknown handle MUST fail closed");
-
-    let inv_for_alice = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
@@ -357,10 +368,27 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         None,
     )
     .await;
-    assert_eq!(inv_for_alice["pinned_handle"], "alice");
-    let tok_alice = inv_for_alice["invite_token_oob"].as_str().unwrap().to_owned();
+    assert!(!bad_for_ok, "invite --for MUST be rejected in v0.2.2");
 
-    // Conflicting --handle eve fails BEFORE Step-2 submit (leaving invite unburned!).
+    let inv_for_alice = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "device",
+            "add",
+            "--pen",
+            "myfarm",
+        ],
+        None,
+    )
+    .await;
+    let tok_alice = inv_for_alice["invite_token_oob"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Passing --handle on a device-add invite fails closed BEFORE Step-2 submit (leaving invite unburned!).
     let (conflict_join_ok, _, _) = run_hogman(
         &alice_srv_dir,
         &[
@@ -378,10 +406,10 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     .await;
     assert!(
         !conflict_join_ok,
-        "join with conflicting --handle against --for alice MUST fail closed"
+        "join with --handle on a device-add invite MUST fail closed"
     );
 
-    // #4433 #1: Joining with --server on a --for personal-handle invite MUST fail closed BEFORE burning!
+    // #4665 §2 [MUST]: Joining with --server on a device-add invite MUST fail closed BEFORE burning!
     let (for_srv_ok, _, for_srv_err) = run_hogman(
         &alice_srv_dir,
         &[
@@ -400,14 +428,15 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     .await;
     assert!(
         !for_srv_ok,
-        "join --server on a --for pinned invite MUST fail closed (one role per handle)"
+        "join --server on a device-add invite MUST fail closed"
     );
     assert!(
-        for_srv_err.contains("one role per handle"),
-        "expected one-role-per-handle diagnostic, got: {for_srv_err}"
+        for_srv_err.contains("device-add invites add a personal device only")
+            && for_srv_err.contains("hogman server enable <handle> <device>"),
+        "expected #4665 §2 diagnostic, got: {for_srv_err}"
     );
 
-    // Retrying WITHOUT --handle (as a personal device) succeeds because invite was NOT burned!
+    // Retrying WITHOUT --handle/--server succeeds because invite was NOT burned!
     let alice_phone_dir = tmp.join("alice-phone");
     std::fs::create_dir_all(&alice_phone_dir).unwrap();
     let join_alice_phone = run_hogman_json(
@@ -425,7 +454,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         Some(&format!("{tok_alice}\n")),
     )
     .await;
-    assert_eq!(join_alice_phone["handle"], "alice");
+    assert_eq!(join_alice_phone["is_device_add"], true);
     assert_eq!(join_alice_phone["requested_server"], false);
     let alice_phone_code = join_alice_phone["verify_code"].as_str().unwrap().to_owned();
 
@@ -450,7 +479,13 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     // Separate regular invite for a dedicated SERVER handle (`nas`):
     let inv_nas = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -523,42 +558,17 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     assert!(approve_srv["auto_cert_grant_id"].is_string());
     assert_eq!(approve_srv["auto_renew_enabled"], true);
 
-    // #4433 #1: `hogman invite --for nas` MUST fail closed because `nas` is a SERVER handle!
-    let (for_server_handle_ok, _, for_server_handle_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            "myfarm",
-            "--for",
-            "nas",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !for_server_handle_ok,
-        "invite --for <server-handle> MUST fail closed (one role per handle)"
-    );
-    assert!(
-        for_server_handle_err.contains("one role per handle"),
-        "expected one-role-per-handle error, got: {for_server_handle_err}"
-    );
-
-    // 6. #4395 Adversarial `--for alice`: crafted Step-2 submission injects handle="mallory"
-    //    inside enc_meta -> `hogman approve` MUST ignore "mallory" and assign "alice"!
+    // 6. #4665 §2 Adversarial `device add`: crafted Step-2 submission injects handle="mallory"
+    //    inside enc_meta -> `hogman approve` MUST ignore "mallory" and assign "alice" from live dir!
     let inv_adv = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "invite",
+            "device",
+            "add",
             "--pen",
             "myfarm",
-            "--for",
-            "alice",
         ],
         None,
     )
@@ -588,7 +598,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
             &adv_sub.to_canonical_cbor().unwrap(),
         )
         .await
-        .expect("submit crafted --for payload");
+        .expect("submit crafted device-add payload");
     let adv_code = format_verify_code(derive_invite_verify_code(
         &adv_secret.bind_key(),
         &adv_sk.public_key(),
@@ -611,7 +621,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     .await;
     assert_eq!(
         approve_adv["handle"], "alice",
-        "#4395: --for <pinned> MUST ignore joiner's submitted handle and assign pinned handle"
+        "#4665 §2: device-add MUST ignore joiner's submitted handle and resolve from Owner's live directory"
     );
     assert_eq!(approve_adv["is_additional_device"], true);
 
@@ -676,7 +686,13 @@ async fn daemon_auto_syncs_pending_join_after_approval_and_cleans_up_expired_pen
     // 1. Bob joins with 1-key hoginv_ -> exits 0 immediately with head_seq == 0.
     let inv_bob = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "autofarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "autofarm",
+        ],
         None,
     )
     .await;
@@ -704,7 +720,11 @@ async fn daemon_auto_syncs_pending_join_after_approval_and_cleans_up_expired_pen
     bob_cfg.allow_relay_disabled = true;
     bob_cfg.sync_interval = Duration::from_millis(80);
     bob_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
-    let bob_daemon = Arc::new(DaemonRuntime::start(bob_cfg).await.expect("start bob daemon"));
+    let bob_daemon = Arc::new(
+        DaemonRuntime::start(bob_cfg)
+            .await
+            .expect("start bob daemon"),
+    );
 
     // Before approval: pen MUST be inactive (no proxy, NativeHostSnapshot port=0/up=false,
     // AdminDashboardSnapshot status="pending"/proxy_port=None) and survive pre-approval 403 polls!
@@ -777,7 +797,13 @@ async fn daemon_auto_syncs_pending_join_after_approval_and_cleans_up_expired_pen
     //    automatically deletes the expired pending pen and wipes its local keychain slots!
     let inv_charlie = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "autofarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "autofarm",
+        ],
         None,
     )
     .await;
@@ -827,7 +853,13 @@ async fn daemon_auto_syncs_pending_join_after_approval_and_cleans_up_expired_pen
             .is_none(),
         "expired pending pen hybrid KEM key should be cleaned up"
     );
-    assert!(charlie_daemon.current_native_snapshot().await.pens.is_empty());
+    assert!(
+        charlie_daemon
+            .current_native_snapshot()
+            .await
+            .pens
+            .is_empty()
+    );
 
     charlie_daemon.shutdown_shared().await;
     registry.shutdown().await;
@@ -867,7 +899,13 @@ async fn join_for_already_joined_pen_fails_closed_without_clobbering_kem_or_stat
     // Bob joins, gets approved, and syncs to become an active member (head_seq > 0, directory, gmk_epoch).
     let inv1 = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "guardfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "guardfarm",
+        ],
         None,
     )
     .await;
@@ -906,7 +944,13 @@ async fn join_for_already_joined_pen_fails_closed_without_clobbering_kem_or_stat
     .await;
     let _ = run_hogman_json(
         &bob_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "guardfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "guardfarm",
+        ],
         None,
     )
     .await;
@@ -930,7 +974,13 @@ async fn join_for_already_joined_pen_fails_closed_without_clobbering_kem_or_stat
     // Owner creates a new invite; Bob runs `hogman join` with it -> MUST fail closed!
     let inv2 = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "guardfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "guardfarm",
+        ],
         None,
     )
     .await;
@@ -1064,7 +1114,10 @@ async fn join_for_already_joined_pen_fails_closed_without_clobbering_kem_or_stat
             Some(&format!("{tok2}\n")),
         )
         .await;
-        assert!(!ok, "H3: join must fail closed for head_seq==0 Quarantined record");
+        assert!(
+            !ok,
+            "H3: join must fail closed for head_seq==0 Quarantined record"
+        );
         assert!(err.contains("Quarantined") && err.contains("refuse to overwrite"));
     }
 
@@ -1157,7 +1210,13 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
     // 1. Bob joins as a personal device; srv joins with --server.
     let inv_bob = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "sasfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "sasfarm",
+        ],
         None,
     )
     .await;
@@ -1184,7 +1243,13 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
 
     let inv_srv = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "sasfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "sasfarm",
+        ],
         None,
     )
     .await;
@@ -1299,7 +1364,11 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
     )
     .await
     .expect("matching SAS code + exact SERVER must approve server device");
-    assert!(srv_ok_io.stdout_out.contains("Approved SERVER 'ops' (nas-box"));
+    assert!(
+        srv_ok_io
+            .stdout_out
+            .contains("Approved SERVER 'ops' (nas-box")
+    );
     // Verify the pending list rendered BEFORE `VERIFY_CODE_PROMPT` did not leak srv_code!
     let (before_prompt, _) = srv_ok_io
         .stderr_prompts
@@ -1328,7 +1397,11 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
     )
     .await
     .expect("matching SAS code + y must approve personal device");
-    assert!(bob_ok_io.stdout_out.contains("Approved PERSONAL DEVICE 'bob' (bob-phone"));
+    assert!(
+        bob_ok_io
+            .stdout_out
+            .contains("Approved PERSONAL DEVICE 'bob' (bob-phone")
+    );
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1365,7 +1438,13 @@ async fn m1_approve_invite_id_yes_requires_verify_code_or_matching_device() {
     // 1. Bob joins via invite 1.
     let inv_bob = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "m1farm",
+        ],
         None,
     )
     .await;
@@ -1515,7 +1594,13 @@ async fn m1_approve_invite_id_yes_requires_verify_code_or_matching_device() {
     // 2. Carol joins via invite 2 -> `--invite-id <id> <CODE> --yes` SUCCEEDS!
     let inv_carol = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "m1farm",
+        ],
         None,
     )
     .await;
@@ -1563,7 +1648,13 @@ async fn m1_approve_invite_id_yes_requires_verify_code_or_matching_device() {
     // 3. Dave joins via invite 3 -> `--invite-id <id> --device <16-char uppercase prefix> --yes` SUCCEEDS!
     let inv_dave = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "m1farm",
+        ],
         None,
     )
     .await;

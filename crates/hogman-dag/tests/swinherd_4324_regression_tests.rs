@@ -13,10 +13,10 @@ use std::collections::BTreeSet;
 
 use hogman_dag::{
     AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, CheckpointBlob,
-    DagError, DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash,
-    GROUP_ID_DOMAIN, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp,
-    GroupId, HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, PROTOCOL_VERSION,
-    RotateOwnerOp, RotateRecoveryKeyOp, ScopeSalt, SigAlg, SignedLogEntry, StrictV2Verifier,
+    DagError, DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GROUP_ID_DOMAIN,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId,
+    HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, PROTOCOL_VERSION, RotateOwnerOp,
+    RotateRecoveryKeyOp, ScopeSalt, SigAlg, SignedLogEntry, StrictV2Verifier, SubPenAddMemberOp,
     SubPenId, UnsignedLogEntry, WrapAlg, acme_recovery_rotate_payload, acme_root_grant_payload,
     acme_subpen_grant_payload, compute_dns_scope_commit, compute_key_commit, encrypt_directory,
     sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
@@ -110,6 +110,7 @@ fn new_pen() -> TestPen {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&sk_owner)
@@ -244,6 +245,7 @@ fn rotate_owner(
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(rec_sk)
@@ -659,21 +661,10 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
             &DirectorySnapshot::default(),
         )
         .unwrap();
-        let (good_owner_sig, good_old_sig) = sign_acme_recovery_rotate(
-            &o2_sk,
-            &r1_sk,
-            &pen.group_id,
-            2,
-            2,
-            &tmp_rec.pk_recovery,
-        );
-        let bad_payload = acme_recovery_rotate_payload(
-            &pen.group_id,
-            2,
-            2,
-            &r1_pk,
-            &tmp_rec.pk_recovery,
-        );
+        let (good_owner_sig, good_old_sig) =
+            sign_acme_recovery_rotate(&o2_sk, &r1_sk, &pen.group_id, 2, 2, &tmp_rec.pk_recovery);
+        let bad_payload =
+            acme_recovery_rotate_payload(&pen.group_id, 2, 2, &r1_pk, &tmp_rec.pk_recovery);
         let forged_sig = admin_sk.sign(&bad_payload);
 
         for (o_sig, r_sig) in [(forged_sig, good_old_sig), (good_owner_sig, forged_sig)] {
@@ -832,6 +823,27 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     .unwrap();
     pen.state.apply_entry(root_entry, None).unwrap();
 
+    // Add host_pk to subpen_id before issuing Sub-Pen CertGrant (S3).
+    let add_host_sp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 3,
+        recovery_epoch: 2,
+        author: admin_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&admin_sk)
+    .unwrap();
+    pen.state.apply_entry(add_host_sp, None).unwrap();
+
     let sub_gid = GrantId([0x20; 16]);
     let sub_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -978,7 +990,10 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     .sign(&attacker_pen.sk_owner)
     .unwrap();
     attacker_pen.state.apply_entry(att_entry, None).unwrap();
-    let att_bundle = attacker_pen.state.acme_grant_proof_bundle(&att_gid).unwrap();
+    let att_bundle = attacker_pen
+        .state
+        .acme_grant_proof_bundle(&att_gid)
+        .unwrap();
     assert!(
         att_bundle
             .verify_unpinned_no_rollback_protection(
@@ -1004,7 +1019,10 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
         &[],
     )
     .expect("cold-start with interleaved spine must succeed");
-    assert_eq!(cold.acme_grant_proof_bundle(&root_gid).unwrap(), root_bundle);
+    assert_eq!(
+        cold.acme_grant_proof_bundle(&root_gid).unwrap(),
+        root_bundle
+    );
     assert_eq!(cold.acme_grant_proof_bundle(&sub_gid).unwrap(), sub_bundle);
     cold.check_invariants().unwrap();
 }
@@ -1131,22 +1149,10 @@ fn swinherd_4324_4_golden_ed25519_vectors_for_go_challenge_dns() {
     );
 
     // 6-line recovery rotation (owner_epoch = 1, recovery_epoch = 1) AND (owner_epoch = 1, recovery_epoch = 2)
-    let rec_p_1_1 = acme_recovery_rotate_payload(
-        &golden_group_id,
-        1,
-        1,
-        &issuer_pk,
-        &new_pk_rec,
-    );
+    let rec_p_1_1 = acme_recovery_rotate_payload(&golden_group_id, 1, 1, &issuer_pk, &new_pk_rec);
     assert_eq!(rec_p_1_1.iter().filter(|&&b| b == b'\n').count(), 6);
-    let (sig_rec_owner_1_1, sig_rec_old_1_1) = sign_acme_recovery_rotate(
-        &primary_sk,
-        &issuer_sk,
-        &golden_group_id,
-        1,
-        1,
-        &new_pk_rec,
-    );
+    let (sig_rec_owner_1_1, sig_rec_old_1_1) =
+        sign_acme_recovery_rotate(&primary_sk, &issuer_sk, &golden_group_id, 1, 1, &new_pk_rec);
     verify_acme_recovery_rotate(
         &primary_pk,
         &issuer_pk,
@@ -1159,14 +1165,8 @@ fn swinherd_4324_4_golden_ed25519_vectors_for_go_challenge_dns() {
     )
     .unwrap();
 
-    let (sig_rec_owner_1_2, sig_rec_old_1_2) = sign_acme_recovery_rotate(
-        &primary_sk,
-        &issuer_sk,
-        &golden_group_id,
-        1,
-        2,
-        &new_pk_rec,
-    );
+    let (sig_rec_owner_1_2, sig_rec_old_1_2) =
+        sign_acme_recovery_rotate(&primary_sk, &issuer_sk, &golden_group_id, 1, 2, &new_pk_rec);
     verify_acme_recovery_rotate(
         &primary_pk,
         &issuer_pk,

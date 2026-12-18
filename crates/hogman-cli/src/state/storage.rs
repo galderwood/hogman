@@ -19,7 +19,7 @@ use crate::{CliError, Result};
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, wipe_and_remove_private_file,
+    ensure_private_dir, read_regular_file_nofollow_bounded_optional, wipe_and_remove_private_file,
 };
 use super::types::{
     KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
@@ -255,7 +255,8 @@ fn validate_and_merge_pen_transition(
                     existing.head_seq, candidate.head_seq, existing.min_owner_epoch
                 )));
             } else if candidate.head_seq == existing.head_seq {
-                if existing.head_hash != EntryHash::ZERO && candidate.head_hash != existing.head_hash
+                if existing.head_hash != EntryHash::ZERO
+                    && candidate.head_hash != existing.head_hash
                 {
                     return Err(CliError::Config(format!(
                         "authority log intra-epoch fork/equivocation detected: refusing to overwrite pinned head_hash at seq {} within owner_epoch {}",
@@ -349,15 +350,18 @@ fn validate_and_merge_pen_transition(
     Ok(candidate)
 }
 
+/// Maximum permitted byte size of `<state_dir>/client_state.json` (`32 MiB`, `N4`).
+const MAX_CLIENT_STATE_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Reads and validates `client_state.json` from `root_dir` (caller MUST hold at least a
 /// shared advisory lock on `<root_dir>/.state.lock`).
 pub(super) fn read_persisted_pens(root_dir: &Path) -> Result<BTreeMap<GroupId, PenClientRecord>> {
     let state_path = root_dir.join("client_state.json");
     let mut pens = BTreeMap::new();
-    let bytes = match std::fs::read(&state_path) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(pens),
-        Err(err) => return Err(CliError::Io(err)),
+    let Some(bytes) =
+        read_regular_file_nofollow_bounded_optional(&state_path, MAX_CLIENT_STATE_FILE_BYTES)?
+    else {
+        return Ok(pens);
     };
     let parsed: PersistedStoreFile = serde_json::from_slice(&bytes)
         .map_err(|err| CliError::Config(format!("corrupt client_state.json: {err}")))?;
@@ -455,6 +459,27 @@ impl ClientStore {
         })
     }
 
+    /// Opens an existing local client store strictly read-only without creating directories,
+    /// lock files, or mutating any file on disk (`hogman status`).
+    pub fn open_readonly(root_dir: PathBuf) -> Result<Self> {
+        let state_path = root_dir.join("client_state.json");
+        if !state_path.exists() {
+            return Ok(Self {
+                root_dir,
+                pens: BTreeMap::new(),
+                dirty_pens: BTreeSet::new(),
+                removed_pens: BTreeSet::new(),
+            });
+        }
+        let pens = read_persisted_pens(&root_dir)?;
+        Ok(Self {
+            root_dir,
+            pens,
+            dirty_pens: BTreeSet::new(),
+            removed_pens: BTreeSet::new(),
+        })
+    }
+
     /// Reloads the latest on-disk `client_state.json` under a shared advisory lock,
     /// discarding uncommitted in-memory dirty flags while preserving live in-memory `GMK`s
     /// whose `(owner_epoch, gmk_epoch)` remained unchanged.
@@ -508,11 +533,7 @@ impl ClientStore {
     /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`, `auto_renew_grants`,
     /// `auto_renew_audit`, `local_host_shares_seq`) while still failing closed on any
     /// monotonic pin regression performed by `f`.
-    pub fn mutate_pen_atomic<F>(
-        &mut self,
-        group_id: &GroupId,
-        f: F,
-    ) -> Result<PenClientRecord>
+    pub fn mutate_pen_atomic<F>(&mut self, group_id: &GroupId, f: F) -> Result<PenClientRecord>
     where
         F: FnOnce(&mut PenClientRecord) -> Result<()>,
     {
@@ -521,7 +542,10 @@ impl ClientStore {
         self.apply_pending_dirty_mutations_to(&mut merged)?;
 
         let existing = merged.get(group_id).cloned().ok_or_else(|| {
-            CliError::Config(format!("pen {} not found in client store", group_id.to_hex()))
+            CliError::Config(format!(
+                "pen {} not found in client store",
+                group_id.to_hex()
+            ))
         })?;
         let mut candidate = existing.clone();
         f(&mut candidate)?;
@@ -584,7 +608,9 @@ impl ClientStore {
         self.apply_pending_dirty_mutations_to(&mut merged)?;
 
         let Some(rec) = merged.get_mut(group_id) else {
-            return Err(CliError::Config("pen not found in client store".to_string()));
+            return Err(CliError::Config(
+                "pen not found in client store".to_string(),
+            ));
         };
         rec.zeroize_gmk_and_caches();
         rec.status = PenLifecycleStatus::Quarantined {
@@ -624,7 +650,9 @@ impl ClientStore {
         self.apply_pending_dirty_mutations_to(&mut merged)?;
 
         let Some(rec) = merged.get_mut(group_id) else {
-            return Err(CliError::Config("pen not found in client store".to_string()));
+            return Err(CliError::Config(
+                "pen not found in client store".to_string(),
+            ));
         };
         if !rec.pk_recovery.ct_eq(signer_pk_recovery) {
             return Err(CliError::Config(
@@ -738,11 +766,7 @@ impl ClientStore {
     }
 
     /// Loads a persisted pending signed op and verifies its canonical CBOR & `EntryHash`.
-    pub fn load_pending_op(
-        &self,
-        group_id: &GroupId,
-        seq: u64,
-    ) -> Result<Option<PendingSignedOp>> {
+    pub fn load_pending_op(&self, group_id: &GroupId, seq: u64) -> Result<Option<PendingSignedOp>> {
         let path = self.pending_op_path(group_id, seq);
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,

@@ -119,10 +119,7 @@ impl AuthorityState {
                     .entries
                     .get(&s)
                     .is_some_and(|e| e.body.op.is_spine_op())
-                    && snap
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|cp| s < cp.blob.seq))
+                    && snap.checkpoint.as_ref().is_some_and(|cp| s < cp.blob.seq))
         }) && snap
             .checkpoint
             .as_ref()
@@ -224,6 +221,7 @@ impl AuthorityState {
 
         let new_pk_owner = op.pk_owner_new;
         let new_pk_owner_alg = op.pk_owner_new_alg;
+        let new_owner_ek_hash = op.owner_ek_hash;
         let new_gmk_epoch = op.gmk_epoch;
         let new_key_commit = op.key_commit;
         let new_owner_rotate_sig = op.ns1_rotate_sig;
@@ -234,6 +232,9 @@ impl AuthorityState {
         self.owner_epoch = expected_owner_epoch;
         self.pk_owner = new_pk_owner;
         self.owner_key_alg = new_pk_owner_alg;
+        // Always overwrite owner_ek_hash on RotateOwner so omitting it clears any prior
+        // epoch's key commitment until a fresh CommitOwnerEk for the new epoch.
+        self.owner_ek_hash = new_owner_ek_hash;
         self.owner_rotate_sig = Some(new_owner_rotate_sig);
         self.key_rotations.push(KeyRotationProof::Owner {
             owner_epoch: expected_owner_epoch,
@@ -282,7 +283,10 @@ impl AuthorityState {
                 self.snapshots.insert(cp.blob.seq, cp_snap);
             }
         }
-        if self.anchor_checkpoint_seq.is_some_and(|anchor| rb_seq < anchor) {
+        if self
+            .anchor_checkpoint_seq
+            .is_some_and(|anchor| rb_seq < anchor)
+        {
             self.anchor_checkpoint_seq = None;
         }
         self.entries.insert(new_seq, entry);

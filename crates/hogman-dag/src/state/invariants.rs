@@ -10,9 +10,7 @@ impl AuthorityState {
     pub fn check_invariants(&self) -> Result<()> {
         // Invariant 1: Linear chain & equivocation
         if self.head_seq < 1 {
-            return Err(DagError::InvalidLog(
-                "Inv1 failed: head_seq < 1".to_owned(),
-            ));
+            return Err(DagError::InvalidLog("Inv1 failed: head_seq < 1".to_owned()));
         }
         match self.anchor_checkpoint_seq {
             None => {
@@ -49,7 +47,11 @@ impl AuthorityState {
                 }
             }
         }
-        if !self.active_seqs.iter().all(|&s| s >= 1 && s <= self.head_seq) {
+        if !self
+            .active_seqs
+            .iter()
+            .all(|&s| s >= 1 && s <= self.head_seq)
+        {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: active_seqs outside 1..=head_seq".to_owned(),
             ));
@@ -134,9 +136,7 @@ impl AuthorityState {
                 ));
             }
             if e.body.seq != s {
-                return Err(DagError::InvalidLog(
-                    "Inv1 failed: seq mismatch".to_owned(),
-                ));
+                return Err(DagError::InvalidLog("Inv1 failed: seq mismatch".to_owned()));
             }
             if let Some((prev_s, prev_e, prev_h)) = prev_seen {
                 if e.body.owner_epoch < prev_e.body.owner_epoch
@@ -161,7 +161,9 @@ impl AuthorityState {
         }
         if self.frozen
             && (self.frozen_at_head_seq != Some(self.head_seq)
-                || self.equiv_seq.is_none_or(|eq| eq <= self.last_owner_rot_seq))
+                || self
+                    .equiv_seq
+                    .is_none_or(|eq| eq <= self.last_owner_rot_seq))
         {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: invalid frozen metadata".to_owned(),
@@ -249,9 +251,7 @@ impl AuthorityState {
             )));
         }
         if !self.active_seqs.iter().all(|&s| {
-            s < min_floor
-                || self.snapshots.contains_key(&s)
-                || self.entries.contains_key(&s)
+            s < min_floor || self.snapshots.contains_key(&s) || self.entries.contains_key(&s)
         }) {
             return Err(DagError::InvalidLog(
                 "Inv3 failed: active_seqs entry not reconstructible".to_owned(),
@@ -299,7 +299,10 @@ impl AuthorityState {
                 || cp.blob.recovery_epoch > self.recovery_epoch
                 || (cp.blob.recovery_epoch == self.recovery_epoch
                     && (cp.blob.pk_recovery != self.pk_recovery
-                        || cp.blob.ek_recovery != self.ek_recovery)))
+                        || cp.blob.ek_recovery != self.ek_recovery))
+                || (cp.blob.owner_epoch == self.owner_epoch
+                    && cp.blob.owner_ek_hash.is_some()
+                    && cp.blob.owner_ek_hash != self.owner_ek_hash))
         {
             return Err(DagError::InvalidLog(
                 "Inv4 failed: Checkpoint monotonicity or recovery params broken".to_owned(),
@@ -355,9 +358,7 @@ impl AuthorityState {
         }
         for (&s, e) in &self.entries {
             let (floor_sig, floor_wrap) = self.entry_floors[&s];
-            if e.body.sig_alg < floor_sig
-                || e.body.wrap_alg.is_some_and(|wa| wa < floor_wrap)
-            {
+            if e.body.sig_alg < floor_sig || e.body.wrap_alg.is_some_and(|wa| wa < floor_wrap) {
                 return Err(DagError::InvalidLog(format!(
                     "Inv5 failed: entry at seq {s} below algorithm floor at write time"
                 )));
@@ -369,6 +370,19 @@ impl AuthorityState {
                     "Inv5 failed: active grant is in revoked_grants".to_owned(),
                 ));
             }
+            if let Some(rec) = self.active_devices.get(&g.host_pubkey) {
+                if !rec.is_host {
+                    return Err(DagError::InvalidLog(
+                        "Inv4 failed: active non-host device holds an un-evicted CertGrant"
+                            .to_owned(),
+                    ));
+                }
+            } else if !self.revoked_pubkeys.contains(&g.host_pubkey) {
+                return Err(DagError::InvalidLog(
+                    "Inv4 failed: CertGrant references unknown (neither active nor revoked) device"
+                        .to_owned(),
+                ));
+            }
             if let CertGrantScope::SubPen {
                 subpen_id,
                 dns_scope_commit,
@@ -377,6 +391,25 @@ impl AuthorityState {
             {
                 return Err(DagError::InvalidLog(
                     "Inv5 failed: active Sub-Pen grant commit mismatch".to_owned(),
+                ));
+            }
+        }
+        for (_, g) in self.effective_active_grants() {
+            if !self.is_host_active(&g.host_pubkey) {
+                return Err(DagError::InvalidLog(
+                    "Inv4 failed: effective active CertGrant references non-host or inactive device"
+                        .to_owned(),
+                ));
+            }
+            if let CertGrantScope::SubPen { subpen_id, .. } = &g.scope
+                && !self
+                    .subpen_members
+                    .get(subpen_id)
+                    .is_some_and(|members| members.contains(&g.host_pubkey))
+            {
+                return Err(DagError::InvalidLog(
+                    "Inv5 failed: effective active Sub-Pen CertGrant host is not a Sub-Pen member"
+                        .to_owned(),
                 ));
             }
         }

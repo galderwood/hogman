@@ -201,6 +201,7 @@ impl TestPen {
                         - 60,
                 )
                 .unwrap(),
+                owner_ek_hash: None,
             })),
         }
         .sign(&owner_sk)
@@ -360,6 +361,7 @@ impl TestPen {
                 key_commit,
                 recovery_wrap: rec_wrap,
                 directory: dir,
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
             })),
         );
         self.gmk = new_gmk;
@@ -3340,6 +3342,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&fake_owner)
@@ -3415,6 +3418,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(&pen.owner_sk)
@@ -4274,6 +4278,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
                     - 60,
             )
             .unwrap(),
+            owner_ek_hash: None,
         })),
     }
     .sign(rec_sk)
@@ -4485,6 +4490,175 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
         le_account_path.exists() && ca_key_path.exists(),
         "H2: CA account keys MUST remain intact after clearing share certs"
     );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_without_revoke_grant()
+{
+    use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+    use hogman_dag::{
+        CertGrantScope, GrantId, IssueCertGrantOp, SetDeviceHostOp, sign_acme_root_grant,
+    };
+    use hogman_hostd::acl::AclScope;
+
+    let mut pen = TestPen::new();
+    let ca = TestCa::new();
+    let fqdn = format!("demoteapp--mypen.{PEN_APEX}");
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let grant_id = GrantId([0xD1; 16]);
+    let exp = now_unix + 86_400;
+    let issue_grant = pen.sign_owner_op(
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: pen.host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &pen.owner_sk,
+                &pen.group_id,
+                pen.state.owner_epoch(),
+                &grant_id,
+                &pen.host_pk,
+                exp,
+            ),
+        }),
+    );
+    pen.state.apply_entry(issue_grant, None).unwrap();
+
+    let mut rnd = [0u8; 6];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut rnd)
+        .unwrap();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("hogman-v022-set-device-host-{}", hex::encode(rnd)));
+    let acme_dir = tmp_dir.join("acme-storage");
+    let storage = AcmeStorage::open(&acme_dir).unwrap();
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
+            key_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_owned(),
+            meta: CertMetadata {
+                fqdn: fqdn.clone(),
+                provider: AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".to_owned(),
+                account_id: "acct-1".to_owned(),
+                ari_cert_id: None,
+                not_before_unix: now_unix - 3600,
+                not_after_unix: now_unix + 86_400 * 60,
+                issued_at_unix: now_unix - 3600,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        })
+        .unwrap();
+    assert!(storage.load_cert(&fqdn).unwrap().is_some());
+
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&fqdn, ca.issue_single_san(&fqdn));
+    assert_eq!(resolver.len(), 1);
+
+    let group_id = pen.group_id;
+    let host_sk_hex = hex::encode(pen.host_sk.as_bytes());
+    let genesis_hash = pen.state.genesis_hash();
+    let owner_pk = pen.owner_sk.public_key();
+    let make_cfg = || HostdConfig {
+        group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: host_sk_hex.clone(),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_pk),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(acme_dir.clone()),
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        config_path: None,
+    };
+
+    let hostd = HostdServer::start(make_cfg(), pen.state.clone(), Arc::clone(&resolver))
+        .await
+        .expect("start hostd");
+    let session_guard = hostd
+        .acl()
+        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .await
+        .expect("authorized peer session before SetDeviceHost(false)");
+
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&hostd);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Apply ONLY SetDeviceHost(host_pk, false) — NO separate RevokeGrant or RevokeDevice!
+    let disable_host = pen.sign_owner_op(
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: pen.host_pk,
+            is_host: false,
+        }),
+    );
+    pen.state.apply_entry(disable_host.clone(), None).unwrap();
+
+    let outcome = hostd
+        .acl()
+        .apply_log_entry(disable_host, None)
+        .await
+        .expect("SetDeviceHost(false) must apply cleanly");
+    assert!(outcome.self_revoked);
+    assert!(session_guard.token().is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("HostdServer::run must tear down cleanly after SetDeviceHost(false)")
+        .unwrap()
+        .unwrap();
+
+    assert!(resolver.is_empty(), "in-memory certs must be cleared");
+    assert!(
+        storage.load_cert(&fqdn).unwrap().is_none() && !acme_dir.join("certs").join(&fqdn).exists(),
+        "ACME disk certs must be cleared when SetDeviceHost(false) tears down HostdServer"
+    );
+
+    // Restarting HostdServer with the demoted (is_host=false) device must fail closed!
+    let restart_err = HostdServer::start(make_cfg(), pen.state.clone(), ShareCertResolver::new())
+        .await
+        .expect_err("HostdServer::start must refuse device disabled via SetDeviceHost(false)");
+    assert!(matches!(
+        restart_err,
+        hogman_hostd::HostdError::Forbidden(_)
+    ));
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

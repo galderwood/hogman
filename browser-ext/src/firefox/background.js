@@ -7,6 +7,8 @@ import {
   FAIL_CLOSED_FIREFOX,
   computeEffectiveRoutes,
   isKnownPenHost,
+  isValidV2Zone,
+  maybeAutoEnableSolePen,
   normalizeHost,
   resolveFirefoxProxy,
   sanitizeNativeSnapshot,
@@ -38,6 +40,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
   let lastFailedFetchAt = 0;
   let lastUnknownRefreshAt = 0;
   let inFlightRefresh = null;
+  const pendingZoneToggles = [];
 
   const state = createInitialState("firefox");
 
@@ -57,7 +60,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     ]);
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
-      enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
+      enabledZones: stored[STORAGE_KEYS.enabledZones],
     };
   }
 
@@ -121,6 +124,21 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
 
   async function rebuildRoutesFromCacheOnce() {
     const prefs = await loadPrefs();
+    if (pendingZoneToggles.length > 0) {
+      const toggles = pendingZoneToggles.splice(0, pendingZoneToggles.length);
+      const nextEnabled =
+        prefs.enabledZones &&
+        typeof prefs.enabledZones === "object" &&
+        !Array.isArray(prefs.enabledZones)
+          ? { ...prefs.enabledZones }
+          : {};
+      for (const toggle of toggles) {
+        if (toggle.enabled) nextEnabled[toggle.zone] = true;
+        else delete nextEnabled[toggle.zone];
+      }
+      await browserApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: nextEnabled });
+      prefs.enabledZones = nextEnabled;
+    }
     const missingHostPermission = !(await checkHostPermission());
     let incognitoAllowed = state.incognitoAllowed;
     if (typeof browserApi.extension?.isAllowedIncognitoAccess === "function") {
@@ -144,7 +162,33 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       return;
     }
     const snap = sanitizeNativeSnapshot(cachedSnapshot);
-    const { routes, entries } = computeEffectiveRoutes(snap.pens, prefs);
+    const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+    let effectiveEnabledZones = autoEnable.enabledZones;
+    if (autoEnable.shouldPersist) {
+      if (pendingZoneToggles.length > 0) {
+        // A serialized popup toggle arrived while this pass was awaiting I/O;
+        // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
+        effectiveEnabledZones = {};
+      } else {
+        // Re-read enabledZones right before writing as defense in depth against
+        // any external storage write racing with an in-flight auto-enable.
+        const freshStored = await browserApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+        const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+        if (pendingZoneToggles.length > 0) {
+          effectiveEnabledZones = {};
+        } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+          effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+        } else {
+          await browserApi.storage.local.set({
+            [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+          });
+        }
+      }
+    }
+    const { routes, entries } = computeEffectiveRoutes(snap.pens, {
+      ...prefs,
+      enabledZones: effectiveEnabledZones,
+    });
     cachedRoutes = prefs.paused ? {} : routes;
     state.pslListed = Boolean(snap.pslListed);
     state.multiPenWarning = shouldWarnMultiPenPrePsl(entries, { pslListed: state.pslListed });
@@ -245,6 +289,14 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     }
   }
 
+  function setZoneEnabled(zone, enabled) {
+    const normZone = normalizeHost(zone);
+    if (normZone && isValidV2Zone(normZone)) {
+      pendingZoneToggles.push({ zone: normZone, enabled: Boolean(enabled) });
+    }
+    return rebuildRoutesFromCache();
+  }
+
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") return undefined;
     if (msg.type === "get_state") {
@@ -258,6 +310,9 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     }
     if (msg.type === "refresh") {
       return refreshSnapshot(true).then(() => ({ state }));
+    }
+    if (msg.type === "setZoneEnabled") {
+      return setZoneEnabled(msg.zone, msg.enabled).then(() => ({ state }));
     }
     return undefined;
   }
@@ -293,6 +348,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     handleMessage,
     refreshSnapshot,
     rebuildRoutesFromCache,
+    setZoneEnabled,
     start,
   };
 }

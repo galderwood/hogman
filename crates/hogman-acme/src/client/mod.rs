@@ -466,6 +466,7 @@ fn build_ca_http_client(
     allow_insecure_http: bool,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .use_rustls_tls()
         .https_only(!allow_insecure_http)
         .redirect(reqwest::redirect::Policy::none())

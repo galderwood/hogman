@@ -228,6 +228,11 @@ impl AuthorityState {
                             .to_owned(),
                     ));
                 }
+                // Note: Do NOT reject when `op.host_pubkey` is not yet in `subpen_members`
+                // so `v0.2.1` logs (which could issue Sub-Pen grants prior to or without
+                // `SubPenAddMember`) replay cleanly. Operational validity (`is_grant_valid`,
+                // `effective_active_grants`, `verify_acme_grant_at`, `acme_grant_proof_bundle`)
+                // enforces current Sub-Pen membership fail-closed.
                 if entry.body.author != self.pk_owner
                     && !self.is_subpen_admin_active(&entry.body.author, subpen_id)
                 {

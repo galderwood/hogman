@@ -10,16 +10,16 @@ use url::Url;
 
 use crate::state::validate_control_plane_url;
 
+use super::types::{
+    AppendEntryRequest, CreatePenRequest, PutHostSharesRequest, WireEntriesPage,
+    WireHostSharesListResponse,
+};
 #[cfg(test)]
 pub(super) use super::wire::MAX_ERROR_BODY_BYTES;
 pub(super) use super::wire::ensure_success_status;
 use super::wire::{
     canonical_request_auth_message, generate_nonce_hex, normalized_url_authority,
     read_bounded_response, redact_invite_tokens, unix_now_secs,
-};
-use super::types::{
-    AppendEntryRequest, CreatePenRequest, PutHostSharesRequest, WireEntriesPage,
-    WireHostSharesListResponse,
 };
 use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
@@ -46,6 +46,28 @@ impl RegistryClient {
     /// allowed ONLY when `allow_insecure_http == true` AND host is strictly loopback),
     /// zero redirects, and a 30-second request timeout.
     pub fn new(base_url: Url, allow_insecure_http: bool) -> Result<Self> {
+        Self::new_with_proxy(base_url, allow_insecure_http, None)
+    }
+
+    /// Constructs a new [`RegistryClient`] applying any validated `proxy` from
+    /// `<state_dir>/config.json` strictly to non-loopback upstream requests (`#4651` #7).
+    pub fn for_state_dir(
+        state_dir: &std::path::Path,
+        base_url: Url,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
+        let proxy = crate::config::load_configured_proxy(state_dir, allow_insecure_http)
+            .map_err(|err| RegistryClientError::Config(err.to_string()))?;
+        Self::new_with_proxy(base_url, allow_insecure_http, proxy.as_ref())
+    }
+
+    /// Constructs a new [`RegistryClient`] with an optional explicit upstream `proxy`
+    /// (applied strictly to non-loopback targets; never to loopback/local sidecars).
+    pub fn new_with_proxy(
+        base_url: Url,
+        allow_insecure_http: bool,
+        proxy: Option<&Url>,
+    ) -> Result<Self> {
         hogman_net::ensure_crypto_provider();
         validate_control_plane_url("registry", &base_url, allow_insecure_http)
             .map_err(|err| RegistryClientError::Config(err.to_string()))?;
@@ -58,14 +80,15 @@ impl RegistryClient {
         let authority = normalized_url_authority(&base_url)?;
         let base_path_prefix = base_url.path().trim_end_matches('/').to_owned();
 
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .https_only(!allow_insecure_http)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|err| {
-                RegistryClientError::Config(format!("failed constructing registry HTTP client: {err}"))
-            })?;
+            .timeout(DEFAULT_REQUEST_TIMEOUT);
+        let builder = crate::config::apply_proxy_for_upstream(builder, &base_url, proxy)
+            .map_err(|err| RegistryClientError::Config(err.to_string()))?;
+        let http = builder.build().map_err(|err| {
+            RegistryClientError::Config(format!("failed constructing registry HTTP client: {err}"))
+        })?;
 
         Ok(Self {
             base_url,
@@ -149,13 +172,9 @@ impl RegistryClient {
             req = req.header(header::CONTENT_TYPE, ct);
         }
 
-        let resp = req
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                RegistryClientError::Transport(redact_invite_tokens(&format!("{url}: {err}")))
-            })?;
+        let resp = req.body(body).send().await.map_err(|err| {
+            RegistryClientError::Transport(redact_invite_tokens(&format!("{url}: {err}")))
+        })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, max_response_bytes).await?;
         Ok((status, bytes))
@@ -179,7 +198,13 @@ impl RegistryClient {
             RegistryClientError::Protocol(format!("failed serializing CreatePenRequest: {err}"))
         })?;
         let (status, resp_bytes) = self
-            .send_signed(sk_owner, Method::POST, "/v2/pens", body, Some("application/json"))
+            .send_signed(
+                sk_owner,
+                Method::POST,
+                "/v2/pens",
+                body,
+                Some("application/json"),
+            )
             .await?;
         ensure_success_status(status, &resp_bytes)?;
         serde_json::from_slice(&resp_bytes).map_err(|err| {
@@ -203,7 +228,13 @@ impl RegistryClient {
         let rel_path_and_query =
             format!("/v2/pens/{}/entries?since_seq=0&limit=1", group_id.to_hex());
         let (status, resp_bytes) = self
-            .send_signed(sk_member, Method::GET, &rel_path_and_query, Vec::new(), None)
+            .send_signed(
+                sk_member,
+                Method::GET,
+                &rel_path_and_query,
+                Vec::new(),
+                None,
+            )
             .await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -285,7 +316,13 @@ impl RegistryClient {
             RegistryClientError::Protocol(format!("failed serializing AppendEntryRequest: {err}"))
         })?;
         let (status, resp_bytes) = self
-            .send_signed(sk_signer, Method::POST, &rel_path, body, Some("application/json"))
+            .send_signed(
+                sk_signer,
+                Method::POST,
+                &rel_path,
+                body,
+                Some("application/json"),
+            )
             .await?;
         ensure_success_status(status, &resp_bytes)?;
         serde_json::from_slice(&resp_bytes).map_err(|err| {
@@ -646,7 +683,13 @@ impl RegistryClient {
             host_pk.to_hex()
         );
         let (status, resp_bytes) = self
-            .send_signed(sk_host, Method::PUT, &rel_path, body, Some("application/json"))
+            .send_signed(
+                sk_host,
+                Method::PUT,
+                &rel_path,
+                body,
+                Some("application/json"),
+            )
             .await?;
         ensure_success_status(status, &resp_bytes)?;
         serde_json::from_slice(&resp_bytes).map_err(|err| {
@@ -670,9 +713,7 @@ impl RegistryClient {
 
         let wire: WireHostSharesListResponse =
             serde_json::from_slice(&resp_bytes).map_err(|err| {
-                RegistryClientError::Protocol(format!(
-                    "invalid /hosts/shares JSON response: {err}"
-                ))
+                RegistryClientError::Protocol(format!("invalid /hosts/shares JSON response: {err}"))
             })?;
         let resp_gid = GroupId::from_hex(&wire.group_id)?;
         if resp_gid != *group_id {

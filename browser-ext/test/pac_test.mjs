@@ -15,6 +15,7 @@ import {
   isValidV2ShareLabel,
   isValidV2Zone,
   matchV2FlattenedHost,
+  maybeAutoEnableSolePen,
   resolveFirefoxProxy,
   sanitizeNativeShares,
   sanitizeNativeSnapshot,
@@ -553,4 +554,130 @@ test("D-56 never truncate: sanitizeNativeShares and sanitizeNativeSnapshot omit 
   assert.deepEqual(byPen.downpen.shares, []);
   assert.equal(byPen.downpen.sharesOmitted, false);
   assert.equal(byPen.downpen.shareCount, 0);
+});
+
+test("maybeAutoEnableSolePen auto-enables a sole active pen on a fresh profile and fails closed otherwise", () => {
+  const alpha = {
+    pen: "alpha",
+    apex: "p.hogpen.network",
+    zone: "alpha.p.hogpen.network",
+    port: 54321,
+    up: true,
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+  };
+  const beta = {
+    pen: "beta",
+    apex: "p.hogpen.network",
+    zone: "beta.p.hogpen.network",
+    port: 54322,
+    up: true,
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+  };
+
+  // 1. Fresh profile (undefined) + 1 active pen -> auto-enables and requests persistence.
+  const oneActive = maybeAutoEnableSolePen([alpha], undefined);
+  assert.deepEqual(oneActive, {
+    enabledZones: { "alpha.p.hogpen.network": true },
+    shouldPersist: true,
+    autoEnabledZone: "alpha.p.hogpen.network",
+  });
+  const routed = computeEffectiveRoutes([alpha], { enabledZones: oneActive.enabledZones });
+  assert.equal(routed.routes["alpha.p.hogpen.network"], "PROXY 127.0.0.1:54321");
+  assert.equal(routed.entries[0].routeStatus, "active");
+
+  // 2. Fresh profile (undefined) + 0 pens -> leaves unset (do not persist {}).
+  assert.deepEqual(maybeAutoEnableSolePen([], undefined), {
+    enabledZones: {},
+    shouldPersist: false,
+    autoEnabledZone: "",
+  });
+
+  // 3. Fresh profile (undefined) + 2 active pens -> fails closed and persists {}.
+  assert.deepEqual(maybeAutoEnableSolePen([alpha, beta], undefined), {
+    enabledZones: {},
+    shouldPersist: true,
+    autoEnabledZone: "",
+  });
+
+  // 4. Fresh profile (undefined) + 2 pens where 1 is quarantined/frozen/down -> STILL fails closed.
+  assert.deepEqual(
+    maybeAutoEnableSolePen([alpha, { ...beta, quarantined: true, port: 0, up: false }], undefined),
+    { enabledZones: {}, shouldPersist: true, autoEnabledZone: "" },
+  );
+  assert.deepEqual(
+    maybeAutoEnableSolePen([alpha, { ...beta, frozen: true, port: 0, up: false }], undefined),
+    { enabledZones: {}, shouldPersist: true, autoEnabledZone: "" },
+  );
+
+  // 5. Explicitly configured empty {} (user unchecked sole pen) -> stays blocked, never persists.
+  assert.deepEqual(maybeAutoEnableSolePen([alpha], {}), {
+    enabledZones: {},
+    shouldPersist: false,
+    autoEnabledZone: "",
+  });
+
+  // 6. Existing profile with 1 enabled pen later gains a 2nd pen -> preserves 1st, keeps 2nd blocked.
+  const existing = { "alpha.p.hogpen.network": true };
+  const afterSecond = maybeAutoEnableSolePen([alpha, beta], existing);
+  assert.deepEqual(afterSecond, {
+    enabledZones: { "alpha.p.hogpen.network": true },
+    shouldPersist: false,
+    autoEnabledZone: "",
+  });
+  const twoRoutes = computeEffectiveRoutes([alpha, beta], { enabledZones: afterSecond.enabledZones });
+  assert.equal(twoRoutes.routes["alpha.p.hogpen.network"], "PROXY 127.0.0.1:54321");
+  assert.equal(twoRoutes.routes["beta.p.hogpen.network"], FAIL_CLOSED_PROXY);
+
+  // 7. Fresh profile + 1 non-active pen (quarantined, frozen, deleted, squatted, down, bad port) -> never auto-enables.
+  const nonActiveVariants = [
+    { ...alpha, quarantined: true, port: 0, up: false },
+    { ...alpha, state: "quarantined", port: 0, up: false },
+    { ...alpha, frozen: true },
+    { ...alpha, state: "frozen" },
+    { ...alpha, status: "frozen" },
+    { ...alpha, deleted: true, port: 0, up: false },
+    { ...alpha, squatted: true, port: 0, up: false },
+    { ...alpha, up: false, port: 0 },
+    { ...alpha, up: false, port: 54321 },
+    { ...alpha, up: true, port: 0 },
+    { ...alpha, zone: "admin.p.hogpen.network" },
+  ];
+  for (const variant of nonActiveVariants) {
+    assert.deepEqual(
+      maybeAutoEnableSolePen([variant], undefined),
+      { enabledZones: {}, shouldPersist: false, autoEnabledZone: "" },
+      `must not auto-enable non-active sole pen: ${JSON.stringify(variant)}`,
+    );
+  }
+
+  // 8. Unexpected non-object storage value fails closed without overwriting.
+  assert.deepEqual(maybeAutoEnableSolePen([alpha], []), {
+    enabledZones: {},
+    shouldPersist: false,
+    autoEnabledZone: "",
+  });
+  assert.deepEqual(maybeAutoEnableSolePen([alpha], "corrupt"), {
+    enabledZones: {},
+    shouldPersist: false,
+    autoEnabledZone: "",
+  });
+
+  // 9. sanitizeNativeSnapshot also treats frozen/state:"frozen" pens as quarantined (port 0, up false).
+  const frozenSnap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "icy1", apex: "p.hogpen.network", port: 54321, up: true, frozen: true },
+      { pen: "icy2", apex: "p.hogpen.network", port: 54322, up: true, state: "frozen" },
+    ],
+  });
+  for (const p of frozenSnap.pens) {
+    assert.equal(p.quarantined, true);
+    assert.equal(p.port, 0);
+    assert.equal(p.up, false);
+  }
 });

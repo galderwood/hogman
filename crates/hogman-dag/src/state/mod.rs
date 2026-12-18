@@ -31,7 +31,7 @@ use crate::crypto::{
     HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
 };
 use crate::log::{
-    CertGrant, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
+    CertGrant, CertGrantScope, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
     next_prefix_chain_hash,
 };
 use crate::recovery::EncryptedRecoveryDk;
@@ -70,6 +70,7 @@ pub struct AuthorityState {
     genesis_pk_recovery: Ed25519PublicKey,
     pk_owner: Ed25519PublicKey,
     owner_key_alg: SigAlg,
+    owner_ek_hash: Option<[u8; 32]>,
     owner_rotate_sig: Option<Ed25519Signature>,
     key_rotations: Vec<KeyRotationProof>,
     retired_owner_pks: BTreeSet<Ed25519PublicKey>,
@@ -137,10 +138,44 @@ impl AuthorityState {
             .is_some_and(|rec| rec.is_host && rec.key_alg >= self.min_sig_alg)
     }
 
+    /// Returns `true` iff `grant` is currently operationally valid:
+    /// the pen is not frozen, `grant` is present in `self.grants` and not in `self.revoked_grants`,
+    /// matches the active `owner_epoch`, its `host_pubkey` is an active compliant host, and
+    /// (for Sub-Pen grants) `host_pubkey` is currently a member of that Sub-Pen.
+    pub fn is_grant_valid(&self, grant: &CertGrant) -> bool {
+        if self.frozen
+            || self.revoked_grants.contains(&grant.grant_id)
+            || self.grants.get(&grant.grant_id) != Some(grant)
+            || grant.owner_epoch != self.owner_epoch
+            || !self.is_host_active(&grant.host_pubkey)
+        {
+            return false;
+        }
+        match &grant.scope {
+            CertGrantScope::RootPen => true,
+            CertGrantScope::SubPen { subpen_id, .. } => self
+                .subpen_members
+                .get(subpen_id)
+                .is_some_and(|members| members.contains(&grant.host_pubkey)),
+        }
+    }
+
+    /// Iterates over all operationally valid (effective) active grants, excluding any
+    /// inert legacy grants whose host was revoked/demoted or removed from the Sub-Pen,
+    /// or whose `owner_epoch` was superseded.
+    pub fn effective_active_grants(&self) -> impl Iterator<Item = (&GrantId, &CertGrant)> {
+        self.grants.iter().filter(|(_, g)| self.is_grant_valid(g))
+    }
+
     /// Constructs the canonical [`WrapBlobKey`] for `device_pubkey` at the current
     /// `(group_id, owner_epoch, gmk_epoch)`.
     pub const fn wrap_blob_key_for(&self, device_pubkey: Ed25519PublicKey) -> WrapBlobKey {
-        WrapBlobKey::new(self.group_id, self.owner_epoch, self.gmk_epoch, device_pubkey)
+        WrapBlobKey::new(
+            self.group_id,
+            self.owner_epoch,
+            self.gmk_epoch,
+            device_pubkey,
+        )
     }
 
     /// Lists all active devices' [`WrapBlobKey`]s for the current `(owner_epoch, gmk_epoch)`.
@@ -242,6 +277,14 @@ impl AuthorityState {
     #[inline]
     pub const fn owner_key_alg(&self) -> SigAlg {
         self.owner_key_alg
+    }
+
+    /// Returns the Layer-0 committed BLAKE3 hash of the active Owner's hybrid KEM
+    /// encapsulation key (`owner_ek`), if committed in `Genesis`, `RotateOwner`, or
+    /// one-shot `CommitOwnerEk` for the current `owner_epoch`.
+    #[inline]
+    pub const fn owner_ek_hash(&self) -> Option<&[u8; 32]> {
+        self.owner_ek_hash.as_ref()
     }
 
     #[inline]
@@ -519,5 +562,20 @@ fn remove_from_all_subpens(
 ) {
     for set in map.values_mut() {
         set.remove(dev);
+    }
+}
+
+pub(super) fn revoke_all_grants_for_device(
+    grants: &mut BTreeMap<GrantId, CertGrant>,
+    revoked_grants: &mut BTreeSet<GrantId>,
+    device: &Ed25519PublicKey,
+) {
+    let to_revoke: Vec<GrantId> = grants
+        .iter()
+        .filter_map(|(&gid, g)| (g.host_pubkey == *device).then_some(gid))
+        .collect();
+    for gid in to_revoke {
+        grants.remove(&gid);
+        revoked_grants.insert(gid);
     }
 }

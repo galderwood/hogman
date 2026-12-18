@@ -27,6 +27,7 @@ pub(super) struct VerifiedSpineState {
     pub owner_epoch: u64,
     pub pk_owner: Ed25519PublicKey,
     pub owner_key_alg: SigAlg,
+    pub owner_ek_hash: Option<[u8; 32]>,
     pub owner_rotate_sig: Option<Ed25519Signature>,
     pub key_rotations: Vec<KeyRotationProof>,
     pub retired_owner_pks: BTreeSet<Ed25519PublicKey>,
@@ -109,6 +110,21 @@ pub(super) fn validate_and_hydrate_checkpoint(
     {
         return Err(DagError::InvalidLog(
             "latest_checkpoint_blob header/authority/prefix-binding fields do not match verified spine or EmitCheckpoint entry"
+                .to_owned(),
+        ));
+    }
+
+    if spine.owner_ek_hash.is_some() && blob.owner_ek_hash != spine.owner_ek_hash {
+        return Err(DagError::InvalidLog(
+            "latest_checkpoint_blob owner_ek_hash does not match spine-committed owner_ek_hash"
+                .to_owned(),
+        ));
+    }
+    if spine.last_spine_seq.checked_add(1) == Some(cp_seq)
+        && blob.owner_ek_hash != spine.owner_ek_hash
+    {
+        return Err(DagError::InvalidLog(
+            "latest_checkpoint_blob owner_ek_hash diverges from immediately preceding spine entry"
                 .to_owned(),
         ));
     }
@@ -330,6 +346,18 @@ pub(super) fn validate_and_hydrate_checkpoint(
         }
         g.host_pubkey.validate()?;
         g.issuer_pubkey.validate()?;
+        if let Some(rec) = blob.active_devices.get(&g.host_pubkey) {
+            if !rec.is_host {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active CertGrant references active non-host device".to_owned(),
+                ));
+            }
+        } else if !blob.revoked_pubkeys.contains(&g.host_pubkey) {
+            return Err(DagError::InvalidLog(
+                "CheckpointBlob active CertGrant references unknown (neither active nor revoked) device"
+                    .to_owned(),
+            ));
+        }
         match &g.scope {
             CertGrantScope::RootPen => {
                 if g.owner_epoch == spine.owner_epoch {
@@ -377,7 +405,9 @@ pub(super) fn validate_and_hydrate_checkpoint(
     }
 
     // 5. Hydrate AuthorityState at cp_seq.
-    spine.entries.insert(cp_seq, latest_checkpoint_entry.clone());
+    spine
+        .entries
+        .insert(cp_seq, latest_checkpoint_entry.clone());
     spine.entry_hashes.insert(cp_seq, cp_hash);
     spine.entry_gmk_epochs.insert(cp_seq, blob.gmk_epoch);
     spine
@@ -431,6 +461,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         last_spine_seq: spine.last_spine_seq,
         last_spine_hash: spine.last_spine_hash,
         prefix_chain_hash: cp_prefix_chain_hash,
+        owner_ek_hash: blob.owner_ek_hash,
     };
     spine.snapshots.insert(cp_seq, cp_snap);
 
@@ -459,6 +490,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         genesis_pk_recovery: spine.genesis_pk_recovery,
         pk_owner: spine.pk_owner,
         owner_key_alg: spine.owner_key_alg,
+        owner_ek_hash: blob.owner_ek_hash,
         owner_rotate_sig: spine.owner_rotate_sig,
         key_rotations: spine.key_rotations,
         retired_owner_pks: spine.retired_owner_pks,

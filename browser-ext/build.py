@@ -168,7 +168,7 @@ def build_staging_target(
         gecko["id"] = f"hogman-browser-staging@{suffix}"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Update popup.html labels so the staging build is visually unmistakable.
+    # 3. Update popup.html and home.html labels so the staging build is visually unmistakable.
     popup_path = unpacked / "popup.html"
     if not popup_path.is_file():
         raise ValueError(f"{popup_path}: missing popup.html")
@@ -185,6 +185,23 @@ def build_staging_target(
     if DEFAULT_ZONE_SUFFIX in popup:
         raise ValueError(f"{popup_path}: production zone suffix {DEFAULT_ZONE_SUFFIX!r} remained after staging transform")
     popup_path.write_text(popup, encoding="utf-8")
+
+    home_path = unpacked / "home.html"
+    if not home_path.is_file():
+        raise ValueError(f"{home_path}: missing home.html")
+    home = home_path.read_text(encoding="utf-8")
+    if home.count("<title>Hogman — Pen Home</title>") != 1:
+        raise ValueError(f"{home_path}: expected exactly one <title>Hogman — Pen Home</title>")
+    if home.count("<h1>Hogman</h1>") != 1:
+        raise ValueError(f"{home_path}: expected exactly one <h1>Hogman</h1>")
+    if home.count(f"*.{DEFAULT_ZONE_SUFFIX}") < 1:
+        raise ValueError(f"{home_path}: expected at least one *.{DEFAULT_ZONE_SUFFIX} label")
+    home = home.replace("<title>Hogman — Pen Home</title>", "<title>Hogman (staging) — Pen Home</title>", 1)
+    home = home.replace("<h1>Hogman</h1>", "<h1>Hogman (staging)</h1>", 1)
+    home = home.replace(f"*.{DEFAULT_ZONE_SUFFIX}", f"*.{suffix}")
+    if DEFAULT_ZONE_SUFFIX in home:
+        raise ValueError(f"{home_path}: production zone suffix {DEFAULT_ZONE_SUFFIX!r} remained after staging transform")
+    home_path.write_text(home, encoding="utf-8")
 
     return unpacked
 

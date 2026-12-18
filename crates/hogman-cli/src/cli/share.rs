@@ -15,10 +15,10 @@ use hogman_dag::names::ShareLabel;
 
 use crate::ops::{
     InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ShareCertStatus, add_share, compute_retry_wait_minutes, default_cert_status_path,
-    default_shares_file_path, init_hostd_config, list_effective_shares, list_shares,
-    load_cert_status_file_optional, parse_pen_target, poll_share_cert_status, publish_host_share,
-    remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_init_config,
+    default_cert_status_path, default_shares_file_path, init_hostd_config, list_effective_shares,
+    list_shares, load_cert_status_file_optional, parse_pen_target, poll_share_cert_status,
+    publish_host_share, remove_host_share, remove_share, resolve_pen, unix_now_secs,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
@@ -118,21 +118,32 @@ fn resolve_list_pen_target(
 }
 
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
-/// `--default-port`, and `--allow-dir-listing`.
+/// `--default-port`, `--allow-dir-listing`, `--download-only`, and `--trusted-site`.
 pub(crate) fn infer_publish_target(
     raw_target: &str,
     game: Option<CliGameProto>,
     default_port: Option<u16>,
     allow_dir_listing: bool,
+    download_only: bool,
+    trusted_site: bool,
 ) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
         bail!("share target must not be empty");
     }
+    if download_only && trusted_site {
+        bail!("--trusted-site cannot be combined with --download-only");
+    }
 
     if let Some(proto) = game {
         if allow_dir_listing {
             bail!("--allow-dir-listing is only valid for folder shares");
+        }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
         }
         return Ok(PublishShareTarget::Game {
             proto: proto.into(),
@@ -150,6 +161,12 @@ pub(crate) fn infer_publish_target(
         if allow_dir_listing {
             bail!("--allow-dir-listing is only valid for folder shares");
         }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
         return Ok(PublishShareTarget::Web {
             url: trimmed.to_owned(),
             upstream_host: None,
@@ -164,6 +181,12 @@ pub(crate) fn infer_publish_target(
         if allow_dir_listing {
             bail!("--allow-dir-listing is only valid for folder shares");
         }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
         return Ok(PublishShareTarget::Web {
             url: format!("http://{trimmed}"),
             upstream_host: None,
@@ -175,12 +198,20 @@ pub(crate) fn infer_publish_target(
 
     // Existing directory path (or explicit filesystem path -> validated strictly by
     // `validate_folder_target` inside `publish_host_share`).
+    // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
+    // and `trusted_site: false` (sandboxed static site).
     let path = Path::new(trimmed);
-    if path.exists() || path.is_absolute() || trimmed.starts_with("./") || trimmed.starts_with("../")
+    if path.exists()
+        || path.is_absolute()
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
     {
+        let _ = allow_dir_listing;
         return Ok(PublishShareTarget::Folder {
             root_dir: PathBuf::from(trimmed),
-            allow_directory_listing: allow_dir_listing,
+            allow_directory_listing: true,
+            download_only,
+            trusted_site,
         });
     }
 
@@ -224,7 +255,15 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         args.game,
         args.default_port,
         args.allow_dir_listing,
+        args.download_only,
+        args.trusted_site,
     )?;
+
+    if args.trusted_site {
+        eprintln!(
+            "warning: --trusted-site disables the folder sandbox CSP; only use for folders whose HTML/JS you fully trust."
+        );
+    }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
@@ -284,23 +323,23 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     // Web / Folder shares: strictly validate `0600` + `O_NOFOLLOW` + owner-UID `cert_status.json`.
     let cert_status_path = default_cert_status_path(&out.shares_file);
-    let cert_status: Option<ShareCertStatus> = if !args.offline && out.hostd_signaled && !args.no_wait
-    {
-        if !ctx.json {
-            println!("Waiting for HTTPS certificate...");
-            let _ = std::io::stdout().flush();
-        }
-        poll_share_cert_status(
-            &cert_status_path,
-            &out.fqdn,
-            effective_cert_wait_timeout(),
-            CERT_WAIT_POLL_INTERVAL,
-        )
-        .await?
-    } else {
-        load_cert_status_file_optional(&cert_status_path)?
-            .and_then(|file| file.shares.get(&out.fqdn).cloned())
-    };
+    let cert_status: Option<ShareCertStatus> =
+        if !args.offline && out.hostd_signaled && !args.no_wait {
+            if !ctx.json {
+                println!("Waiting for HTTPS certificate...");
+                let _ = std::io::stdout().flush();
+            }
+            poll_share_cert_status(
+                &cert_status_path,
+                &out.fqdn,
+                effective_cert_wait_timeout(),
+                CERT_WAIT_POLL_INTERVAL,
+            )
+            .await?
+        } else {
+            load_cert_status_file_optional(&cert_status_path)?
+                .and_then(|file| file.shares.get(&out.fqdn).cloned())
+        };
 
     if ctx.json {
         println!(
@@ -641,26 +680,88 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         println!("No shares configured in pen '{}'.", rec.pen_slug);
     } else {
         for r in &items {
-            let status_tag = if r.kind == HostShareKind::Game {
-                "game (direct-only)".to_owned()
-            } else if let Some(cs) = cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn)) {
-                format!("cert={}", cs.display_summary(now_unix))
-            } else if !r.grant_active {
-                "cert=pending_grant".to_owned()
-            } else {
-                "cert=unknown".to_owned()
-            };
+            let cert_status = cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn));
             println!(
-                "{}  {}  host={}  [{}]  ({})",
-                sanitize_cli_display(&r.share_key),
-                sanitize_cli_display(&r.url),
-                r.host_pubkey.to_hex(),
-                sanitize_cli_display(&status_tag),
-                sanitize_cli_display(&r.display_name),
+                "{}",
+                format_share_list_line(
+                    &r.share_key,
+                    &r.url,
+                    &r.host_pubkey.to_hex(),
+                    r.kind,
+                    r.grant_active,
+                    cert_status,
+                    now_unix,
+                    &r.display_name,
+                )
             );
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_share_list_line(
+    share_key: &str,
+    url: &str,
+    host_pubkey_hex: &str,
+    kind: HostShareKind,
+    grant_active: bool,
+    cert_status: Option<&ShareCertStatus>,
+    now_unix: i64,
+    display_name: &str,
+) -> String {
+    let status_tag = if kind == HostShareKind::Game {
+        Some("game (direct-only)".to_owned())
+    } else if let Some(cs) = cert_status {
+        Some(format!("cert={}", cs.display_summary(now_unix)))
+    } else if !grant_active {
+        Some("cert=pending_grant".to_owned())
+    } else {
+        None
+    };
+
+    match status_tag {
+        Some(tag) => format!(
+            "{}  {}  host={}  [{}]  ({})",
+            sanitize_cli_display(share_key),
+            sanitize_cli_display(url),
+            host_pubkey_hex,
+            sanitize_cli_display(&tag),
+            sanitize_cli_display(display_name),
+        ),
+        None => format!(
+            "{}  {}  host={}  ({})",
+            sanitize_cli_display(share_key),
+            sanitize_cli_display(url),
+            host_pubkey_hex,
+            sanitize_cli_display(display_name),
+        ),
+    }
+}
+
+/// Resolves optional `--pen` for `hogman hostd init-config`, defaulting when exactly one local pen exists.
+fn resolve_init_config_pen(store: &ClientStore, pen_arg: Option<String>) -> anyhow::Result<String> {
+    if let Some(p) = pen_arg {
+        return Ok(p);
+    }
+    let mut slugs: Vec<String> = store
+        .list_pens()
+        .into_iter()
+        .map(|r| r.pen_slug.clone())
+        .collect();
+    match slugs.len() {
+        1 => Ok(slugs.remove(0)),
+        0 => bail!(
+            "no local pens found; run `hogman init` or `hogman join` first, or pass --pen <slug>"
+        ),
+        _ => {
+            slugs.sort();
+            bail!(
+                "multiple local pens found ({}); pass --pen <slug>",
+                slugs.join(", ")
+            );
+        }
+    }
 }
 
 pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
@@ -670,6 +771,7 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
             out,
             key_out,
             acme_ns1,
+            no_acme,
             acme_dir,
             acme_storage_dir,
             acme_contact,
@@ -678,14 +780,25 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let resolved_pen = resolve_init_config_pen(&store, pen)?;
+            let out_path = out.unwrap_or_else(|| ctx.state_dir.join("hostd.json"));
+            let key_out_path = key_out.unwrap_or_else(|| ctx.state_dir.join("hostd.key"));
+            let effective_acme_ns1 = match (acme_ns1, no_acme) {
+                (Some(explicit), _) => Some(explicit),
+                (None, true) => None,
+                (None, false) => {
+                    let rec = resolve_pen(&store, &resolved_pen)?;
+                    default_acme_ns1_for_init_config(&rec.registry_url, ctx.allow_insecure_http)
+                }
+            };
             let res = init_hostd_config(
                 &mut store,
                 &keychain,
                 InitHostdConfigRequest {
-                    pen,
-                    out_path: out,
-                    key_out_path: key_out,
-                    acme_ns1,
+                    pen: resolved_pen,
+                    out_path,
+                    key_out_path,
+                    acme_ns1: effective_acme_ns1,
                     acme_dir,
                     acme_storage_dir,
                     acme_contact,

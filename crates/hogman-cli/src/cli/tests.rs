@@ -13,7 +13,9 @@ use super::*;
 #[test]
 fn clap_parses_all_v2_subcommands() {
     for argv in [
-        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm"],
+        vec![
+            "hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm",
+        ],
         vec![
             "hogman",
             "init",
@@ -27,7 +29,15 @@ fn clap_parses_all_v2_subcommands() {
             "--no-browser-setup",
         ],
         vec!["hogman", "invite", "--pen", "myfarm"],
-        vec!["hogman", "invite", "--pen", "myfarm", "--for", "alice", "--offline"],
+        vec![
+            "hogman",
+            "invite",
+            "--pen",
+            "myfarm",
+            "--for",
+            "alice",
+            "--offline",
+        ],
         vec!["hogman", "pen", "relays", "myfarm"],
         vec!["hogman", "pen", "relays", "myfarm", "--json"],
         vec![
@@ -38,7 +48,14 @@ fn clap_parses_all_v2_subcommands() {
             "--relay",
             "https://relay.example.net",
         ],
-        vec!["hogman", "pen", "set-relays", "myfarm", "--clear", "--offline"],
+        vec![
+            "hogman",
+            "pen",
+            "set-relays",
+            "myfarm",
+            "--clear",
+            "--offline",
+        ],
         vec![
             "hogman",
             "join",
@@ -162,7 +179,14 @@ fn clap_parses_all_v2_subcommands() {
             "--confirm",
         ],
         vec!["hogman", "subpen", "commit", "myfarm/dev"],
-        vec!["hogman", "subpen", "create", "myfarm/dev", "--admin", "alice"],
+        vec![
+            "hogman",
+            "subpen",
+            "create",
+            "myfarm/dev",
+            "--admin",
+            "alice",
+        ],
         vec![
             "hogman",
             "subpen",
@@ -202,6 +226,19 @@ fn clap_parses_all_v2_subcommands() {
         vec![
             "hogman",
             "share",
+            "drop",
+            "/srv/drop",
+            "--download-only",
+            "--pen",
+            "homelab",
+        ],
+        vec!["hogman", "sync"],
+        vec!["hogman", "hostd", "init-config"],
+        vec!["hogman", "hostd", "init-config", "--no-acme"],
+        vec!["hogman", "admin", "--no-open"],
+        vec![
+            "hogman",
+            "share",
             "mc",
             "127.0.0.1:25565",
             "--game",
@@ -212,7 +249,9 @@ fn clap_parses_all_v2_subcommands() {
             "homelab",
         ],
         vec!["hogman", "unshare", "immich", "--pen", "homelab"],
-        vec!["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"],
+        vec![
+            "hogman", "share", "url", "--pen", "myfarm", "--share", "photos",
+        ],
         vec![
             "hogman",
             "share",
@@ -222,7 +261,9 @@ fn clap_parses_all_v2_subcommands() {
             "--share",
             "immich",
         ],
-        vec!["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"],
+        vec![
+            "hogman", "share", "pac", "--pen", "myfarm", "--port", "54321",
+        ],
         vec!["hogman", "share", "list", "--pen", "homelab"],
         vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
         vec!["hogman", "admin", "--logout-all"],
@@ -302,7 +343,14 @@ fn clap_parses_all_v2_subcommands() {
             "--peer",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
-        vec!["hogman", "recover", "--pen", "myfarm", "--rollback-to-seq", "3"],
+        vec![
+            "hogman",
+            "recover",
+            "--pen",
+            "myfarm",
+            "--rollback-to-seq",
+            "3",
+        ],
         vec!["hogman", "admin"],
         vec!["hogman", "doctor"],
         vec!["hogman", "native-host"],
@@ -365,7 +413,15 @@ fn clap_parses_all_v2_subcommands() {
         // #4391: init MUST require --handle (no default "owner").
         vec!["hogman", "init", "--pen", "myfarm"],
         // #4371: --is-host is replaced by --server.
-        vec!["hogman", "init", "--pen", "myfarm", "--handle", "alice", "--is-host"],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--is-host",
+        ],
         // #4375: approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
         vec!["hogman", "approve", "--pen", "myfarm", "--is-host"],
         vec!["hogman", "approve", "--pen", "myfarm", "--server"],
@@ -450,14 +506,7 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
 
     let init = Cli::try_parse_from([
-        "hogman",
-        "init",
-        "--pen",
-        "myfarm",
-        "--handle",
-        "alice",
-        "--name",
-        "My Farm",
+        "hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm",
     ])
     .expect("parse init");
     match init.command {
@@ -468,15 +517,9 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let init_default_name = Cli::try_parse_from([
-        "hogman",
-        "init",
-        "--pen",
-        "homelab",
-        "--handle",
-        "alice",
-    ])
-    .expect("parse init without --name");
+    let init_default_name =
+        Cli::try_parse_from(["hogman", "init", "--pen", "homelab", "--handle", "alice"])
+            .expect("parse init without --name");
     match init_default_name.command {
         Commands::Init { pen, name, .. } => {
             assert_eq!(pen, "homelab");
@@ -485,9 +528,10 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let share_url =
-        Cli::try_parse_from(["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"])
-            .expect("parse share url");
+    let share_url = Cli::try_parse_from([
+        "hogman", "share", "url", "--pen", "myfarm", "--share", "photos",
+    ])
+    .expect("parse share url");
     match share_url.command {
         Commands::Share(ShareArgs {
             action: Some(ShareCommand::Url { apex, .. }),
@@ -496,9 +540,10 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let share_pac =
-        Cli::try_parse_from(["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"])
-            .expect("parse share pac");
+    let share_pac = Cli::try_parse_from([
+        "hogman", "share", "pac", "--pen", "myfarm", "--port", "54321",
+    ])
+    .expect("parse share pac");
     match share_pac.command {
         Commands::Share(ShareArgs {
             action: Some(ShareCommand::Pac { apex, .. }),
@@ -511,8 +556,11 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
 #[test]
 fn default_state_dir_errors_when_xdg_and_home_unset_without_tmp_fallback() {
     assert_eq!(
-        resolve_default_state_dir(Some(OsStr::new("/srv/state")), Some(OsStr::new("/srv/home")))
-            .expect("xdg wins"),
+        resolve_default_state_dir(
+            Some(OsStr::new("/srv/state")),
+            Some(OsStr::new("/srv/home"))
+        )
+        .expect("xdg wins"),
         PathBuf::from("/srv/state/hogman")
     );
     assert_eq!(
@@ -642,7 +690,11 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
         .unwrap()
         .expect("genesis log saved");
     loaded
-        .verify_genesis_and_epoch_pin(&rec.genesis_hash, &rec.genesis_pk_owner, rec.min_owner_epoch)
+        .verify_genesis_and_epoch_pin(
+            &rec.genesis_hash,
+            &rec.genesis_pk_owner,
+            rec.min_owner_epoch,
+        )
         .expect("saved genesis passes pin check");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -689,15 +741,8 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
                 initial_device_ek: dev_ek.clone(),
                 initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
                 initial_device_is_host: false,
-                initial_device_wrap: wrap_gmk(
-                    gmk,
-                    &dev_ek,
-                    &group_id,
-                    1,
-                    1,
-                    &dev_sk.public_key(),
-                )
-                .unwrap(),
+                initial_device_wrap: wrap_gmk(gmk, &dev_ek, &group_id, 1, 1, &dev_sk.public_key())
+                    .unwrap(),
                 recovery_wrap: wrap_gmk(
                     gmk,
                     &rec_bundle.ek_recovery,
@@ -847,14 +892,17 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
     );
     assert!(safe.contains("\\u{1b}[31mRED\\u{d}\\u{a}\\u{9}"));
     assert!(safe.contains("\\u{9b}2K\\u{202e}spoof"));
-    assert_eq!(sanitize_cli_display("My Clean Share 01"), "My Clean Share 01");
+    assert_eq!(
+        sanitize_cli_display("My Clean Share 01"),
+        "My Clean Share 01"
+    );
 }
 
 #[test]
 fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
-    use std::collections::BTreeSet;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
     use crate::ops::PreparedApproveInvite;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
+    use std::collections::BTreeSet;
 
     let make_cand = |code: u32, handle: &str| {
         let inv_id = InviteId::generate().unwrap();
@@ -883,19 +931,15 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
     };
 
     // 0 matches -> fail closed.
-    let err_none = super::approve::match_candidate_by_verify_code(
-        vec![make_cand(123_456, "bob")],
-        "999-999",
-    )
-    .expect_err("missing verify code must fail closed");
+    let err_none =
+        super::approve::match_candidate_by_verify_code(vec![make_cand(123_456, "bob")], "999-999")
+            .expect_err("missing verify code must fail closed");
     assert!(err_none.to_string().contains("no pending invite"));
 
     // 1 match (with or without hyphen) -> succeeds.
-    let ok = super::approve::match_candidate_by_verify_code(
-        vec![make_cand(482_917, "bob")],
-        "482917",
-    )
-    .expect("unique verify code must match");
+    let ok =
+        super::approve::match_candidate_by_verify_code(vec![make_cand(482_917, "bob")], "482917")
+            .expect("unique verify code must match");
     assert_eq!(ok.handle, "bob");
 
     // >1 matches sharing the same 6-digit code -> fail closed requiring --invite-id!
@@ -914,10 +958,10 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
 
 #[test]
 fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation() {
+    use crate::ops::PreparedApproveInvite;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
     use std::collections::{BTreeSet, VecDeque};
     use std::io;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
-    use crate::ops::PreparedApproveInvite;
 
     struct ScriptedIo {
         inputs: VecDeque<String>,
@@ -1023,8 +1067,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
         super::approve::verify_selected_code_interactive_io(&server, &mut wrong_id_io)
             .expect_err("mismatched code for --invite-id must fail closed");
     assert!(
-        !wrong_id_err.to_string().contains("482-917")
-            && !wrong_id_io.prompts.contains("482-917"),
+        !wrong_id_err.to_string().contains("482-917") && !wrong_id_io.prompts.contains("482-917"),
         "mismatch error and prompt must never reveal expected code"
     );
     let mut right_id_io = ScriptedIo::new(&["482917"]);
@@ -1066,9 +1109,9 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
 
 #[test]
 fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
-    use std::collections::BTreeSet;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
     use crate::ops::PreparedApproveInvite;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
+    use std::collections::BTreeSet;
 
     // Reject < 16 chars, > 64 chars, and any non-hex characters (including hyphens/spaces).
     for bad in [
@@ -1190,7 +1233,9 @@ async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_
 
 #[tokio::test]
 async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
-    use hogman_dag::{InviteBundle, compute_submit_token_hash, encrypt_invite_bundle, hash_fetch_token};
+    use hogman_dag::{
+        InviteBundle, compute_submit_token_hash, encrypt_invite_bundle, hash_fetch_token,
+    };
     use url::Url;
 
     use crate::mock_registry::MockRegistry;
@@ -1502,9 +1547,17 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
     assert_eq!(owner_store.get_pen(&gid).unwrap().directory_seq, 5);
 
     // 2. Owner creates invite at (owner_epoch=1, dir_seq=5).
-    let inv = create_invite(&mut owner_store, &owner_kc, "r2pen", None, 3600, false, true)
-        .await
-        .expect("create invite at dir_seq=5");
+    let inv = create_invite(
+        &mut owner_store,
+        &owner_kc,
+        "r2pen",
+        None,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .expect("create invite at dir_seq=5");
     let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
     let inv_id = inv_secret.invite_id();
     let enc_bundle = reg_client
@@ -1697,7 +1750,7 @@ async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() 
 
 #[tokio::test]
 async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_preserves_member_relays()
-{
+ {
     use hogman_dag::{
         AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, EntryHash,
         GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, LogOp,
@@ -1767,15 +1820,8 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
             initial_device_ek: member_ek.clone(),
             initial_device_pop: sign_device_pop(&member_sk, &gid, &member_ek).unwrap(),
             initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(
-                &gmk1,
-                &member_ek,
-                &gid,
-                1,
-                1,
-                &member_sk.public_key(),
-            )
-            .unwrap(),
+            initial_device_wrap: wrap_gmk(&gmk1, &member_ek, &gid, 1, 1, &member_sk.public_key())
+                .unwrap(),
             recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
             key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
             directory: encrypt_directory(
@@ -1999,7 +2045,10 @@ async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_pre
             &retired_inv_id,
             &compute_submit_token_hash(&retired_inv_secret.submit_token()),
             3600,
-            Some((&hash_fetch_token(&retired_inv_secret.fetch_token()), &enc_retired)),
+            Some((
+                &hash_fetch_token(&retired_inv_secret.fetch_token()),
+                &enc_retired,
+            )),
         )
         .await
         .unwrap();
@@ -2259,15 +2308,8 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
             initial_device_ek: owner_dev_ek.clone(),
             initial_device_pop: sign_device_pop(&owner_dev, &gid, &owner_dev_ek).unwrap(),
             initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(
-                &gmk,
-                &owner_dev_ek,
-                &gid,
-                1,
-                1,
-                &owner_dev.public_key(),
-            )
-            .unwrap(),
+            initial_device_wrap: wrap_gmk(&gmk, &owner_dev_ek, &gid, 1, 1, &owner_dev.public_key())
+                .unwrap(),
             recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
             key_commit: compute_key_commit(&gid, 1, 1, &gmk),
             directory: encrypt_directory(
@@ -2322,8 +2364,7 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
     };
     assert!(!inflated_unsigned_bundle.has_verified_owner_signature(&inv_id));
 
-    let enc =
-        encrypt_invite_bundle(&inv_secret, &inv_id, &inflated_unsigned_bundle, now).unwrap();
+    let enc = encrypt_invite_bundle(&inv_secret, &inv_id, &inflated_unsigned_bundle, now).unwrap();
     reg_client
         .register_invite(
             &owner_sk,
@@ -2403,8 +2444,7 @@ async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
             device_ek: joiner_ek.clone(),
             device_pop: sign_device_pop(&joiner_sk, &gid, &joiner_ek).unwrap(),
             is_host: false,
-            device_wrap: wrap_gmk(&gmk, &joiner_ek, &gid, 1, 1, &joiner_rec.device_pubkey)
-                .unwrap(),
+            device_wrap: wrap_gmk(&gmk, &joiner_ek, &gid, 1, 1, &joiner_rec.device_pubkey).unwrap(),
         })),
     }
     .sign(&owner_sk)
@@ -2580,7 +2620,10 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
         "expected actionable admission flags in error, got: {init_msg}"
     );
     assert!(
-        ClientStore::open(work.clone()).unwrap().list_pens().is_empty(),
+        ClientStore::open(work.clone())
+            .unwrap()
+            .list_pens()
+            .is_empty(),
         "fail-fast admission check must not persist a partial pen"
     );
 
@@ -2630,4 +2673,542 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{approve_invite, create_invite};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-sync-all-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let client_dir = work.join("client");
+    let empty_dir = work.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    // 1. 0 local pens -> clear actionable error message.
+    let empty_err = run_cli(
+        Cli::try_parse_from(["hogman", "--state-dir", empty_dir.to_str().unwrap(), "sync"])
+            .unwrap(),
+    )
+    .await
+    .expect_err("sync with 0 pens must error clearly");
+    assert!(
+        empty_err.to_string().contains("no local pens found"),
+        "expected 'no local pens found' message, got: {empty_err}"
+    );
+
+    // 2. Enroll one client into TWO pens, then run `hogman sync` with zero pen flags!
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    for slug in ["penalpha", "penbeta"] {
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                owner_dir.to_str().unwrap(),
+                "--allow-insecure-http",
+                "init",
+                "--pen",
+                slug,
+                "--handle",
+                "alice",
+                "--registry",
+                reg_url.as_str(),
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await
+        .expect("owner init succeeds");
+
+        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+        let inv = create_invite(&mut owner_store, &owner_kc, slug, None, 3600, false, true)
+            .await
+            .unwrap();
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                client_dir.to_str().unwrap(),
+                "--allow-insecure-http",
+                "join",
+                &*inv.invite_token_oob,
+                "--handle",
+                "bob",
+                "--registry",
+                reg_url.as_str(),
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await
+        .expect("client join succeeds");
+        approve_invite(
+            &mut owner_store,
+            &owner_kc,
+            slug,
+            &inv.invite_id.to_hex(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("owner approve succeeds");
+    }
+
+    // Both pens start unsynced (head_seq == 0).
+    {
+        let before = ClientStore::open(client_dir.clone()).unwrap();
+        assert_eq!(before.find_by_slug("penalpha").unwrap().head_seq, 0);
+        assert_eq!(before.find_by_slug("penbeta").unwrap().head_seq, 0);
+    }
+
+    // Run `hogman sync` with NO `--pen` and NO `--group-id` -> MUST sync BOTH pens!
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            client_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "sync",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("hogman sync with no flags must sync all local pens");
+
+    let after = ClientStore::open(client_dir.clone()).unwrap();
+    let rec_a = after.find_by_slug("penalpha").unwrap();
+    let rec_b = after.find_by_slug("penbeta").unwrap();
+    assert!(rec_a.head_seq > 0 && rec_a.gmk_epoch >= 1);
+    assert!(rec_b.head_seq > 0 && rec_b.gmk_epoch >= 1);
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-hostd-def-{}", hex::encode(rnd)));
+    let single_dir = work.join("single");
+    let multi_dir = work.join("multi");
+
+    // 1. Single HTTPS server pen -> `hogman hostd init-config` with ZERO flags defaults
+    //    `--pen`, `--out`, `--key-out`, and `--acme-ns1 https://acme.hogman.network`.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            single_dir.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--server",
+            "--pen",
+            "solepen",
+            "--handle",
+            "alice",
+            "--registry",
+            "https://registry.hogman.network",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("offline init succeeds");
+
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            single_dir.to_str().unwrap(),
+            "hostd",
+            "init-config",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("zero-flag hostd init-config succeeds");
+
+    let default_cfg_path = single_dir.join("hostd.json");
+    let default_key_path = single_dir.join("hostd.key");
+    assert!(default_cfg_path.exists());
+    assert!(default_key_path.exists());
+    let cfg_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&default_cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_val["acme"]["ns1_url"], "https://acme.hogman.network/");
+
+    // 2. `--no-acme` disables default ACME even on HTTPS registry.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            single_dir.to_str().unwrap(),
+            "hostd",
+            "init-config",
+            "--no-acme",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("hostd init-config --no-acme succeeds");
+    let cfg_no_acme: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&default_cfg_path).unwrap()).unwrap();
+    assert!(cfg_no_acme.get("acme").is_none());
+
+    // 3. Multiple pens without `--pen` fails clearly listing available pens.
+    for slug in ["alpha", "beta"] {
+        run_cli(
+            Cli::try_parse_from([
+                "hogman",
+                "--state-dir",
+                multi_dir.to_str().unwrap(),
+                "init",
+                "--offline",
+                "--server",
+                "--pen",
+                slug,
+                "--handle",
+                "alice",
+                "--no-service",
+                "--no-browser-setup",
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let multi_err = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            multi_dir.to_str().unwrap(),
+            "hostd",
+            "init-config",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("multiple pens without --pen must fail clearly");
+    let msg = multi_err.to_string();
+    assert!(msg.contains("alpha") && msg.contains("beta"), "got: {msg}");
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn recovery_phrase_callout_formats_ansi_box_for_tty_and_plain_text_for_no_color_or_pipe() {
+    use std::ffi::OsStr;
+
+    let words = [
+        "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
+        "abuse", "access", "accident", "account", "accuse", "achieve", "acid", "acoustic",
+        "acquire", "across", "act", "action", "actor", "actress", "actual",
+    ];
+    let phrase = words.join(" ");
+
+    assert!(super::pen::should_use_color(true, None));
+    assert!(super::pen::should_use_color(true, Some(OsStr::new(""))));
+    assert!(!super::pen::should_use_color(true, Some(OsStr::new("1"))));
+    assert!(!super::pen::should_use_color(false, None));
+
+    let colored = super::pen::format_recovery_phrase_callout(&phrase, true);
+    assert!(colored.contains("\x1b[1;93m"));
+    assert!(colored.contains("\x1b[1;97m"));
+    assert!(colored.contains("\x1b[0m"));
+    assert!(colored.contains("╔") && colored.contains("║") && colored.contains("╚"));
+    assert!(
+        colored
+            .contains("IMPORTANT — WRITE DOWN YOUR 24-WORD OFFLINE RECOVERY PHRASE (SHOWN ONCE):")
+    );
+    for w in words {
+        assert!(colored.contains(w), "colored callout missing word {w}");
+    }
+
+    let plain = super::pen::format_recovery_phrase_callout(&phrase, false);
+    assert!(
+        !plain.contains('\x1b'),
+        "plain output must have zero ANSI escapes"
+    );
+    assert!(plain.contains("Write down your 24-word offline recovery phrase (shown ONCE):"));
+    assert!(plain.contains(&phrase));
+}
+
+#[test]
+fn share_list_line_and_folder_target_defaults_behave_cleanly() {
+    use crate::ops::{LocalShareKind, LocalShareSpec, PublishShareTarget, ShareCertStatus};
+    use hogman_dag::HostShareKind;
+
+    let pk = "aa".repeat(32);
+
+    // Active grant with no local cert_status.json MUST omit `[cert=unknown]`!
+    let client_line = super::share::format_share_list_line(
+        "photos--myfarm",
+        "https://photos--myfarm.p.hogpen.network/",
+        &pk,
+        HostShareKind::Web,
+        true,
+        None,
+        1_700_000_000,
+        "Family Photos",
+    );
+    assert!(!client_line.contains("cert=unknown"));
+    assert!(!client_line.contains('['));
+    assert!(client_line.contains("(Family Photos)"));
+
+    // Pending grant keeps `[cert=pending_grant]`.
+    let pending_line = super::share::format_share_list_line(
+        "photos--myfarm",
+        "https://photos--myfarm.p.hogpen.network/",
+        &pk,
+        HostShareKind::Web,
+        false,
+        None,
+        1_700_000_000,
+        "Family Photos",
+    );
+    assert!(pending_line.contains("[cert=pending_grant]"));
+
+    // Local cert_status.json Ready renders `[cert=ready]`.
+    let ready_status = ShareCertStatus::Ready {
+        issued_at_unix: 1_700_000_000,
+    };
+    let host_line = super::share::format_share_list_line(
+        "photos--myfarm",
+        "https://photos--myfarm.p.hogpen.network/",
+        &pk,
+        HostShareKind::Web,
+        true,
+        Some(&ready_status),
+        1_700_000_000,
+        "Family Photos",
+    );
+    assert!(host_line.contains("[cert=ready]"));
+
+    // Game share keeps `[game (direct-only)]`.
+    let game_line = super::share::format_share_list_line(
+        "mc--myfarm",
+        "https://mc--myfarm.p.hogpen.network/",
+        &pk,
+        HostShareKind::Game,
+        true,
+        None,
+        1_700_000_000,
+        "Minecraft",
+    );
+    assert!(game_line.contains("[game (direct-only)]"));
+
+    // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
+    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false, false)
+        .expect("folder target inferred");
+    match folder {
+        PublishShareTarget::Folder {
+            allow_directory_listing,
+            download_only,
+            trusted_site,
+            ..
+        } => {
+            assert!(allow_directory_listing);
+            assert!(!download_only);
+            assert!(!trusted_site);
+        }
+        other => panic!("expected Folder target, got {other:?}"),
+    }
+
+    // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
+    let drop_folder =
+        super::share::infer_publish_target("/srv/drop", None, None, false, true, false)
+            .expect("download-only folder target inferred");
+    assert!(matches!(
+        drop_folder,
+        PublishShareTarget::Folder {
+            allow_directory_listing: true,
+            download_only: true,
+            trusted_site: false,
+            ..
+        }
+    ));
+    assert!(
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true, false)
+            .is_err()
+    );
+    assert!(
+        super::share::infer_publish_target(
+            "127.0.0.1:25565",
+            Some(CliGameProto::Tcp),
+            None,
+            false,
+            true,
+            false
+        )
+        .is_err()
+    );
+
+    // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
+    // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
+    let trusted_folder =
+        super::share::infer_publish_target("/srv/app", None, None, false, false, true)
+            .expect("trusted-site folder target inferred");
+    assert!(matches!(
+        trusted_folder,
+        PublishShareTarget::Folder {
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: true,
+            ..
+        }
+    ));
+    assert!(
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, false, true)
+            .is_err()
+    );
+    assert!(
+        super::share::infer_publish_target(
+            "127.0.0.1:25565",
+            Some(CliGameProto::Tcp),
+            None,
+            false,
+            false,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        super::share::infer_publish_target("/srv/app", None, None, false, true, true).is_err(),
+        "--download-only and --trusted-site must conflict"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "share",
+            "site",
+            "/srv/site",
+            "--download-only",
+            "--trusted-site",
+        ])
+        .is_err(),
+        "clap must reject --download-only combined with --trusted-site"
+    );
+
+    // Legacy pre-v0.2.1 LocalShareSpec JSON omitting `download_only` MUST default `download_only`
+    // to `true` and `trusted_site` to `false` so existing shares keep strict drop posture.
+    let legacy_json = r#"{"slug":"videos","kind":"folder","root_dir":"/srv/videos"}"#;
+    let parsed_legacy: LocalShareSpec = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.kind, LocalShareKind::Folder);
+    assert!(parsed_legacy.allow_directory_listing);
+    assert!(parsed_legacy.download_only);
+    assert!(!parsed_legacy.trusted_site);
+
+    // Newly created v0.2.1 static-site share explicitly serializes `"download_only":false`
+    // and omits `"trusted_site"` when false.
+    let mut site_spec = parsed_legacy.clone();
+    site_spec.download_only = false;
+    let ser_site = serde_json::to_string(&site_spec).unwrap();
+    assert!(
+        ser_site.contains("\"download_only\":false"),
+        "download_only=false must serialize explicitly, got: {ser_site}"
+    );
+    assert!(!ser_site.contains("trusted_site"));
+
+    let mut trusted_spec = site_spec;
+    trusted_spec.trusted_site = true;
+    let ser_trusted = serde_json::to_string(&trusted_spec).unwrap();
+    assert!(ser_trusted.contains("\"download_only\":false"));
+    assert!(ser_trusted.contains("\"trusted_site\":true"));
+}
+
+#[tokio::test]
+async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_open_policy() {
+    use std::ffi::OsStr;
+
+    use crate::native_host::{
+        DaemonSnapshotSource, NativeHostSnapshot, NativePenEntry, SnapshotFuture,
+    };
+
+    #[derive(Debug)]
+    struct MockDaemonSource(Result<NativeHostSnapshot, String>);
+
+    impl DaemonSnapshotSource for MockDaemonSource {
+        fn fetch_snapshot(&self) -> SnapshotFuture<'_> {
+            let res = self.0.clone();
+            Box::pin(
+                async move { res.map_err(crate::native_host::NativeHostError::InvalidSnapshot) },
+            )
+        }
+    }
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-cli-admin-proxy-{}", hex::encode(rnd)));
+
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "livepen",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("offline init succeeds");
+
+    // 1. Live daemon serving `livepen` on port 50913 -> AdminDashboardSnapshot shows `Some(50913)`!
+    let live_src = MockDaemonSource(Ok(NativeHostSnapshot::v2(vec![
+        NativePenEntry::new("livepen", DEFAULT_PEN_APEX, 50913, true).unwrap(),
+    ])));
+    let snap = super::runtime::build_standalone_admin_snapshot(&state_dir, &live_src)
+        .await
+        .expect("build standalone admin snapshot");
+    assert_eq!(snap.pens.len(), 1);
+    assert_eq!(snap.pens[0].pen_slug, "livepen");
+    assert_eq!(snap.pens[0].proxy_port, Some(50913));
+
+    // 2. Unreachable daemon -> falls back gracefully to `None` without erroring!
+    let down_src = MockDaemonSource(Err("daemon not running".to_owned()));
+    let down_snap = super::runtime::build_standalone_admin_snapshot(&state_dir, &down_src)
+        .await
+        .expect("graceful fallback when daemon is stopped");
+    assert_eq!(down_snap.pens[0].proxy_port, None);
+
+    // 3. Auto-open browser gating: respects `--no-open`, non-TTY, and SSH sessions.
+    assert!(super::runtime::should_auto_open_admin_browser(
+        false, true, None, None
+    ));
+    assert!(!super::runtime::should_auto_open_admin_browser(
+        true, true, None, None
+    ));
+    assert!(!super::runtime::should_auto_open_admin_browser(
+        false, false, None, None
+    ));
+    assert!(!super::runtime::should_auto_open_admin_browser(
+        false,
+        true,
+        Some(OsStr::new("10.0.0.1 12345 10.0.0.2 22")),
+        None
+    ));
+    assert!(!super::runtime::should_auto_open_admin_browser(
+        false,
+        true,
+        None,
+        Some(OsStr::new("/dev/pts/0"))
+    ));
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

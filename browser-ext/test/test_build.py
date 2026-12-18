@@ -65,7 +65,7 @@ class TestBuildExtension(unittest.TestCase):
 
     def test_repo_manifests_match(self) -> None:
         ver = build.verify_manifest_versions()
-        self.assertRegex(ver, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(ver, "0.2.1")
 
     def test_real_builds_include_all_local_module_imports(self) -> None:
         import_re = re.compile(r"""from\s+["']\./([^"']+\.js)["']""")
@@ -77,6 +77,8 @@ class TestBuildExtension(unittest.TestCase):
                 with zipfile.ZipFile(zip_path) as zf:
                     names = set(zf.namelist())
                     self.assertIn("manifest.json", names)
+                    for required in ("popup.html", "popup.css", "popup.js", "home.html", "home.css", "home.js"):
+                        self.assertIn(required, names, f"{target} zip missing {required}")
                     for name in sorted(names):
                         if name.endswith(".js"):
                             body = zf.read(name).decode("utf-8")
@@ -152,11 +154,15 @@ class TestBuildExtension(unittest.TestCase):
             for d in (chrome_dir, firefox_dir):
                 const_text = (d / "constants.js").read_text(encoding="utf-8")
                 popup_text = (d / "popup.html").read_text(encoding="utf-8")
+                home_text = (d / "home.html").read_text(encoding="utf-8")
                 self.assertIn(f'export const ZONE_SUFFIX = "{suffix}";', const_text)
                 self.assertNotIn("p.hogpen.network", const_text)
                 self.assertIn("<h1>Hogman (staging)</h1>", popup_text)
                 self.assertIn(f"*.{suffix}", popup_text)
                 self.assertNotIn("p.hogpen.network", popup_text)
+                self.assertIn("<h1>Hogman (staging)</h1>", home_text)
+                self.assertIn(f"*.{suffix}", home_text)
+                self.assertNotIn("p.hogpen.network", home_text)
 
             # Execute the staged pac.js in Node to prove V2 routing and fail-closed scoping.
             script = f"""
@@ -169,11 +175,23 @@ const snap = pac.sanitizeNativeSnapshot({{
   ok: true,
   version: "2",
   pens: [
-    {{ pen: "smoke1", apex: "{suffix}", port: 54321, up: true }},
+    {{
+      pen: "smoke1",
+      apex: "{suffix}",
+      port: 54321,
+      up: true,
+      shares: [
+        {{ name: "app", display_name: "Staging App", url: "https://app--smoke1.{suffix}/" }},
+        {{ name: "prod", display_name: "Wrong Apex", url: "https://prod--smoke1.p.hogpen.network/" }},
+      ],
+    }},
     {{ pen: "prod", apex: "p.hogpen.network", port: 54322, up: true }},
   ],
 }});
 assert.deepEqual(snap.pens.map((p) => p.zone), ["smoke1.{suffix}"]);
+assert.deepEqual(snap.pens[0].shares, [
+  {{ name: "app", display_name: "Staging App", url: "https://app--smoke1.{suffix}/" }},
+]);
 
 const {{ routes }} = pac.computeEffectiveRoutes(snap.pens, {{
   enabledZones: {{ "smoke1.{suffix}": true }},

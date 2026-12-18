@@ -74,9 +74,8 @@ pub const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Pinned production Ed25519 release signing public keys (RFC 8410 SPKI DER, standard base64),
 /// matching `pinnedEdPEM` in `.github/workflows/release.yml` byte-for-byte.
-pub const PINNED_ED25519_SPKI_B64: &[&str] = &[
-    "MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=",
-];
+pub const PINNED_ED25519_SPKI_B64: &[&str] =
+    &["MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g="];
 
 /// Pinned production FIPS 204 ML-DSA-87 release signing public keys (raw 2592-byte keys,
 /// standard base64), matching `pinnedPQPEM` in `.github/workflows/release.yml` byte-for-byte.
@@ -142,9 +141,8 @@ pub const PINNED_MLDSA87_PUB_B64: &[&str] = &[concat!(
 ///
 /// Dedicated to the main-only `promote` GitHub Environment (`PROMOTE_SIGNING_KEY`), strictly
 /// separate from the prerelease `release.yml` signing keyring ([`PINNED_ED25519_SPKI_B64`]).
-pub const PINNED_PROMOTION_ED25519_SPKI_B64: &[&str] = &[
-    "MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58=",
-];
+pub const PINNED_PROMOTION_ED25519_SPKI_B64: &[&str] =
+    &["MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58="];
 
 /// Pinned production FIPS 204 ML-DSA-87 promotion-statement signing public keys (`R2-C1`, raw
 /// 2592-byte keys, standard base64), matching `pinnedPromotePQPEM` in `.github/workflows/promote.yml`
@@ -523,7 +521,9 @@ fn verify_promotion_statement_inner(
         }
     }
     if !ed_ok {
-        bail!("Ed25519 V2 promotion signature verification failed against pinned promotion keyring");
+        bail!(
+            "Ed25519 V2 promotion signature verification failed against pinned promotion keyring"
+        );
     }
 
     // 2. ML-DSA-87 FIPS 204 verification (`ctx = "hogman-client-promote-v2"`).
@@ -539,7 +539,9 @@ fn verify_promotion_statement_inner(
         }
     }
     if !pq_ok {
-        bail!("ML-DSA-87 V2 promotion signature verification failed against pinned promotion keyring");
+        bail!(
+            "ML-DSA-87 V2 promotion signature verification failed against pinned promotion keyring"
+        );
     }
 
     // 3. Parse and strictly bind every canonical LF line.
@@ -823,7 +825,9 @@ fn parse_and_validate_promotion_statement(
             }
             "sha256sums_sha256" => {
                 if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                    bail!("invalid 'sha256sums_sha256' in promotion statement (must be 64 lowercase hex chars)");
+                    bail!(
+                        "invalid 'sha256sums_sha256' in promotion statement (must be 64 lowercase hex chars)"
+                    );
                 }
                 if sha256sums_sha256.replace(v.to_owned()).is_some() {
                     bail!("duplicate 'sha256sums_sha256' field in promotion statement");
@@ -831,7 +835,9 @@ fn parse_and_validate_promotion_statement(
             }
             "decision_ref" => {
                 if !is_valid_decision_ref(v) {
-                    bail!("invalid 'decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)");
+                    bail!(
+                        "invalid 'decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)"
+                    );
                 }
                 if decision_ref.replace(v.to_owned()).is_some() {
                     bail!("duplicate 'decision_ref' field in promotion statement");
@@ -839,7 +845,9 @@ fn parse_and_validate_promotion_statement(
             }
             "staging_signoff_ref" => {
                 if !is_valid_staging_signoff_ref(v) {
-                    bail!("invalid 'staging_signoff_ref' {v:?} in promotion statement (expected ^#[1-9][0-9]*$)");
+                    bail!(
+                        "invalid 'staging_signoff_ref' {v:?} in promotion statement (expected ^#[1-9][0-9]*$)"
+                    );
                 }
                 if staging_signoff_ref.replace(v.to_owned()).is_some() {
                     bail!("duplicate 'staging_signoff_ref' field in promotion statement");
@@ -847,7 +855,9 @@ fn parse_and_validate_promotion_statement(
             }
             "cutover_decision_ref" => {
                 if !is_valid_decision_ref(v) {
-                    bail!("invalid 'cutover_decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)");
+                    bail!(
+                        "invalid 'cutover_decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)"
+                    );
                 }
                 if cutover_decision_ref.replace(v.to_owned()).is_some() {
                     bail!("duplicate 'cutover_decision_ref' field in promotion statement");
@@ -857,12 +867,13 @@ fn parse_and_validate_promotion_statement(
         }
     }
 
-    let version = version.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'version'"))?;
+    let version =
+        version.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'version'"))?;
     let serial = serial.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'serial'"))?;
     let sha256sums_sha256 = sha256sums_sha256
         .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'sha256sums_sha256'"))?;
-    let decision_ref =
-        decision_ref.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'decision_ref'"))?;
+    let decision_ref = decision_ref
+        .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'decision_ref'"))?;
     let staging_signoff_ref = staging_signoff_ref
         .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'staging_signoff_ref'"))?;
     let cutover_decision_ref = cutover_decision_ref
@@ -880,9 +891,7 @@ fn parse_and_validate_promotion_statement(
         format!("v{expected_version}")
     };
     if version != expected_tag {
-        bail!(
-            "promotion statement version '{version}' does not match expected '{expected_tag}'"
-        );
+        bail!("promotion statement version '{version}' does not match expected '{expected_tag}'");
     }
     if serial != expected_serial {
         bail!(
@@ -891,7 +900,11 @@ fn parse_and_validate_promotion_statement(
     }
 
     let actual_manifest_sha = hex::encode(digest(&SHA256, expected_manifest_bytes).as_ref());
-    if !bool::from(sha256sums_sha256.as_bytes().ct_eq(actual_manifest_sha.as_bytes())) {
+    if !bool::from(
+        sha256sums_sha256
+            .as_bytes()
+            .ct_eq(actual_manifest_sha.as_bytes()),
+    ) {
         bail!(
             "promotion statement sha256sums_sha256 mismatch (promotion={sha256sums_sha256}, manifest={actual_manifest_sha})"
         );
@@ -975,7 +988,8 @@ pub fn parse_mldsa87_sig_envelope_with_context(
             raw.len()
         );
     }
-    let text = std::str::from_utf8(raw).context("ML-DSA-87 signature envelope is not valid UTF-8")?;
+    let text =
+        std::str::from_utf8(raw).context("ML-DSA-87 signature envelope is not valid UTF-8")?;
     let trimmed = text.trim_end_matches(['\r', '\n']);
     let lines: Vec<&str> = trimmed.split('\n').collect();
     if lines.len() != 3 {
@@ -1017,11 +1031,10 @@ pub fn parse_mldsa87_sig_envelope_with_context(
         bail!("unexpected ML-DSA-87 envelope alg={alg:?} (expected \"ml-dsa-87\")");
     }
     if ctx != Some(expected_context) {
-        bail!(
-            "unexpected ML-DSA-87 envelope context={ctx:?} (expected \"{expected_context}\")"
-        );
+        bail!("unexpected ML-DSA-87 envelope context={ctx:?} (expected \"{expected_context}\")");
     }
-    let sig_str = sig_b64.ok_or_else(|| anyhow::anyhow!("missing 'sig' field in ML-DSA-87 envelope"))?;
+    let sig_str =
+        sig_b64.ok_or_else(|| anyhow::anyhow!("missing 'sig' field in ML-DSA-87 envelope"))?;
     let sig = BASE64
         .decode(sig_str.as_bytes())
         .context("invalid base64 in ML-DSA-87 signature")?;
@@ -1042,7 +1055,9 @@ pub fn validate_release_version(ver: &str) -> anyhow::Result<()> {
         || ver.starts_with('v')
         || ver.contains('+')
         || ver.contains("..")
-        || ver.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || ver
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         bail!("invalid release version {ver:?}");
     }

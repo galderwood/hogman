@@ -25,9 +25,11 @@ use super::sync_loop::{SseEvent, SseLineParser};
 
 fn sample_genesis_state() -> AuthorityState {
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let sk_dev = Ed25519SecretKey::generate().unwrap();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
@@ -56,16 +58,8 @@ fn sample_genesis_state() -> AuthorityState {
             device_name: "laptop".to_owned(),
         },
     );
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &dir,
-    )
-    .unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -193,6 +187,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             host_pubkey: root_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
+            has_verified_host_metadata: true,
         },
         crate::ops::ResolvedShareRoute {
             scope_key: crate::state::canonical_share_scope_key(Some("eng"), "app"),
@@ -208,6 +203,7 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             host_pubkey: eng_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
+            has_verified_host_metadata: true,
         },
     ];
     let _ = &dir;
@@ -222,13 +218,17 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let resolver = DynamicShareHostResolver::new(Arc::clone(&table));
 
     let root_label = ShareLabel::new("app", None, "myfarm").unwrap();
-    let root_addr = resolver.resolve_host(&root_label).expect("root share resolved");
+    let root_addr = resolver
+        .resolve_host(&root_label)
+        .expect("root share resolved");
     assert_eq!(root_addr.peer_id, *root_host.as_bytes());
     assert_eq!(root_addr.relay_urls, vec![relay_url.clone()]);
     assert_eq!(root_addr.direct_addrs, vec![direct_hint]);
 
     let eng_label = ShareLabel::new("app", Some("eng"), "myfarm").unwrap();
-    let eng_addr = resolver.resolve_host(&eng_label).expect("subpen share resolved");
+    let eng_addr = resolver
+        .resolve_host(&eng_label)
+        .expect("subpen share resolved");
     assert_eq!(eng_addr.peer_id, *eng_host.as_bytes());
     assert_eq!(eng_addr.relay_urls, vec![relay_url.clone()]);
     assert!(eng_addr.direct_addrs.is_empty());
@@ -246,7 +246,11 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             subpen_admins: HashMap::new(),
             recent_gossip_cbor: gossip.clone(),
         };
-        guard.update(resolved_shares.clone(), vec![relay_url.clone()], demoted_auth.clone());
+        guard.update(
+            resolved_shares.clone(),
+            vec![relay_url.clone()],
+            demoted_auth.clone(),
+        );
         assert!(
             guard.resolve(&root_label).is_none(),
             "demoted or personal-device host MUST fail closed on ALPN_WEB resolution"
@@ -549,7 +553,11 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     cfg.allow_insecure_http = true;
     cfg.allow_relay_disabled = true;
     cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    let daemon = Arc::new(super::DaemonRuntime::start(cfg).await.expect("start daemon"));
+    let daemon = Arc::new(
+        super::DaemonRuntime::start(cfg)
+            .await
+            .expect("start daemon"),
+    );
 
     // Trigger a concurrent wave of refresh_from_store() calls while flipping pen_slug
     // to force restart serialization through reconcile_lock.
@@ -684,9 +692,11 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let sk_host = Ed25519SecretKey::generate().unwrap();
     let host_kem = HybridKemKeyPair::generate().unwrap();
     let host_ek = host_kem.public_key().unwrap();
@@ -730,16 +740,8 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
             device_name: "work-laptop".to_owned(),
         },
     );
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &dir,
-    )
-    .unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
 
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -810,7 +812,10 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     state.apply_entry(add_alice.clone(), None).unwrap();
 
     let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    reg_client.create_pen(&sk_owner, &genesis, &[], None).await.unwrap();
+    reg_client
+        .create_pen(&sk_owner, &genesis, &[], None)
+        .await
+        .unwrap();
     reg_client
         .append_entry(&sk_owner, &group_id, &add_alice, None, &[])
         .await
@@ -897,7 +902,11 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         let alice_fp = format_device_fingerprint(&alice_pk);
         assert_eq!(prompt.kind, OwnerMutationKind::RevokeDevice);
         assert_eq!(prompt.pen_slug, "myfarm");
-        assert!(prompt.target.contains(&alice_fp), "target={}", prompt.target);
+        assert!(
+            prompt.target.contains(&alice_fp),
+            "target={}",
+            prompt.target
+        );
         assert!(
             prompt.target.contains(&alice_pk.to_hex()),
             "target={}",
@@ -1025,13 +1034,17 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         // M2: prepare_action_prompt MUST NEVER include the expected 6-digit verify code in
         // `summary` or `target`, storing it strictly in non-serialized `expected_verify_code`.
         assert!(
-            !prompt.summary.contains(&tampered_prepared.verify_code_formatted)
+            !prompt
+                .summary
+                .contains(&tampered_prepared.verify_code_formatted)
                 && !prompt.summary.contains(&expected_digits),
             "M2: prompt.summary MUST NOT leak expected verify code: {}",
             prompt.summary
         );
         assert!(
-            !prompt.target.contains(&tampered_prepared.verify_code_formatted)
+            !prompt
+                .target
+                .contains(&tampered_prepared.verify_code_formatted)
                 && !prompt.target.contains(&expected_digits),
             "M2: prompt.target MUST NOT leak expected verify code: {}",
             prompt.target
@@ -1065,8 +1078,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     let inv2_secret = hogman_dag::parse_invite_token(&inv2.invite_token_oob).expect("parse 2");
     let inv2_sk = Ed25519SecretKey::generate().unwrap();
     let inv2_kem = HybridKemKeyPair::generate().unwrap();
-    let inv2_meta =
-        hogman_dag::InviteSubmissionMeta::new("alice", "box-2", true).expect("meta 2");
+    let inv2_meta = hogman_dag::InviteSubmissionMeta::new("alice", "box-2", true).expect("meta 2");
     let inv2_sub = InviteSubmission::create(
         &inv2_secret,
         group_id,
@@ -1136,14 +1148,21 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
 
     // 2c. #4395 `--for alice`: even if joiner sends handle="eve" in enc_meta, Admin UI approve
     //     ignores "eve", assigns "alice", and shows "ADDITIONAL device for 'alice'"!
-    let inv3 = create_invite(&mut store, &keychain, "myfarm", Some("alice"), 3600, false, true)
-        .await
-        .expect("create_invite --for alice");
+    let inv3 = create_invite(
+        &mut store,
+        &keychain,
+        "myfarm",
+        Some("alice"),
+        3600,
+        false,
+        true,
+    )
+    .await
+    .expect("create_invite --for alice");
     let inv3_secret = hogman_dag::parse_invite_token(&inv3.invite_token_oob).expect("parse 3");
     let inv3_sk = Ed25519SecretKey::generate().unwrap();
     let inv3_kem = HybridKemKeyPair::generate().unwrap();
-    let inv3_meta =
-        hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
+    let inv3_meta = hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
     let inv3_sub = InviteSubmission::create(
         &inv3_secret,
         group_id,
@@ -1188,7 +1207,9 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         let captured = approve_seen.lock().unwrap();
         let last_prompt = captured.last().expect("prompt recorded");
         assert!(
-            last_prompt.summary.contains("ADDITIONAL device for 'alice'"),
+            last_prompt
+                .summary
+                .contains("ADDITIONAL device for 'alice'"),
             "prompt must show ADDITIONAL device for 'alice': {}",
             last_prompt.summary
         );
@@ -1213,7 +1234,8 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         );
         r.directory = Some(d);
         check_store.upsert_pen(r).unwrap();
-        let pre_grant_snap = super::build_admin_dashboard_snapshot(&mut check_store, &HashMap::new());
+        let pre_grant_snap =
+            super::build_admin_dashboard_snapshot(&mut check_store, &HashMap::new());
         assert!(
             pre_grant_snap.pens[0].shares.is_empty(),
             "shares hosted by a server with no active CertGrant MUST be omitted fail-closed"
@@ -1287,8 +1309,7 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
-        PenClientRecord,
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     };
 
     let mut r = [0u8; 8];
@@ -1336,9 +1357,11 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
     let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let sk_dev = hogman_dag::derive_pen_transport_key(&master_seed, &group_id);
     let dev_kem = HybridKemKeyPair::generate().unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
@@ -1383,16 +1406,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
             )
             .unwrap(),
             key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
-            directory: encrypt_directory(
-                &gmk,
-                &group_id,
-                1,
-                1,
-                1,
-                &sk_owner.public_key(),
-                &dir,
-            )
-            .unwrap(),
+            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir)
+                .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
             freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
@@ -1487,7 +1502,11 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
     slow_hits.store(100, Ordering::SeqCst); // >= 1 so handler returns 403 immediately
     for _ in 0..10 {
         let action = verifier
-            .verify_revocation(*group_id.as_bytes(), dummy_relay.clone(), "denied".to_owned())
+            .verify_revocation(
+                *group_id.as_bytes(),
+                dummy_relay.clone(),
+                "denied".to_owned(),
+            )
             .await;
         assert_eq!(
             action,
@@ -1616,16 +1635,8 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
             )
             .unwrap(),
             key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
-            directory: encrypt_directory(
-                &gmk,
-                &group_id,
-                1,
-                1,
-                1,
-                &sk_owner.public_key(),
-                &dir,
-            )
-            .unwrap(),
+            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir)
+                .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
             freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
@@ -1678,9 +1689,17 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", None, 3600, false, true)
-        .await
-        .expect("create invite");
+    let inv = create_invite(
+        &mut owner_store,
+        &owner_kc,
+        "pollerfarm",
+        None,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .expect("create invite");
     let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
 
     // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
@@ -1730,7 +1749,11 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     bob_cfg.allow_relay_disabled = true;
     bob_cfg.sync_interval = Duration::from_millis(60);
     bob_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
-    let bob_daemon = Arc::new(super::DaemonRuntime::start(bob_cfg).await.expect("start bob daemon"));
+    let bob_daemon = Arc::new(
+        super::DaemonRuntime::start(bob_cfg)
+            .await
+            .expect("start bob daemon"),
+    );
     let admin_ui = Arc::new(
         AdminUiServer::start(AdminUiConfig::default())
             .await
@@ -1806,4 +1829,771 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     bob_daemon.shutdown_shared().await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inactive_and_unjoined_subpens()
+ {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::names::compute_dns_scope_commit;
+    use hogman_dag::{
+        AddDeviceOp, CertGrantScope, GameProtocol, GrantId, GrantSubPenAdminOp, HostShareEntry,
+        HostShareKind, IssueCertGrantOp, SubPenAddMemberOp, sign_acme_root_grant,
+        sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    };
+
+    use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir_path = std::env::temp_dir().join(format!("hm-native-shares-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let sk_host = Ed25519SecretKey::generate().unwrap();
+    let host_pk = sk_host.public_key();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(&sk_host, &group_id, &host_ek).unwrap();
+
+    let sk_client = Ed25519SecretKey::generate().unwrap();
+    let client_pk = sk_client.public_key();
+    let client_kem = HybridKemKeyPair::generate().unwrap();
+    let client_ek = client_kem.public_key().unwrap();
+    let client_pop = sign_device_pop(&sk_client, &group_id, &client_ek).unwrap();
+
+    let dead_host_pk = Ed25519SecretKey::generate().unwrap().public_key();
+
+    let gmk = Gmk::generate().unwrap();
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap();
+    let client_wrap = wrap_gmk(&gmk, &client_ek, &group_id, 1, 1, &client_pk).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+
+    let eng_id = SubPenId::generate().unwrap();
+    let eng_salt = ScopeSalt::generate().unwrap();
+    let eng_commit = compute_dns_scope_commit(&group_id, "eng", &eng_salt).unwrap();
+
+    let secret_id = SubPenId::generate().unwrap();
+    let secret_salt = ScopeSalt::generate().unwrap();
+    let secret_commit = compute_dns_scope_commit(&group_id, "secret", &secret_salt).unwrap();
+
+    let mut subpens = BTreeMap::new();
+    subpens.insert(
+        eng_id,
+        SubPenProfile {
+            name: "Engineering".to_owned(),
+            slug: "eng".to_owned(),
+            scope_salt: eng_salt,
+        },
+    );
+    subpens.insert(
+        secret_id,
+        SubPenProfile {
+            name: "Secret".to_owned(),
+            slug: "secret".to_owned(),
+            scope_salt: secret_salt,
+        },
+    );
+    let mut dir_shares = BTreeMap::new();
+    dir_shares.insert(
+        "zebra--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "zebra".to_owned(),
+            display_name: "Zebra App".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    dir_shares.insert(
+        "nometa--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "nometa".to_owned(),
+            display_name: "Missing Host Metadata".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    dir_shares.insert(
+        "badgame--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "badgame".to_owned(),
+            display_name: "Invalid Game Metadata".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    dir_shares.insert(
+        "dead--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "dead".to_owned(),
+            display_name: "Inactive Host".to_owned(),
+            subpen_id: None,
+            host_pubkey: dead_host_pk,
+            grant_id: None,
+        },
+    );
+    let dir = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        subpens,
+        shares: dir_shares,
+        ..Default::default()
+    };
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+
+    let now_unix = crate::ops::unix_now_secs();
+    let future_exp = now_unix + 86_400;
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek,
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: host_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit,
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                now_unix - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    // seq 2: Add client device (personal device).
+    let add_client = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(client_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: client_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: client_ek,
+            device_pop: client_pop,
+            is_host: false,
+            device_wrap: client_wrap,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(add_client, None).unwrap();
+
+    // seq 3: RootPen CertGrant for host_pk.
+    let root_grant_id = GrantId::generate().unwrap();
+    let root_grant_sig = sign_acme_root_grant(
+        &sk_owner,
+        &group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        future_exp,
+    );
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: root_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: future_exp,
+            ns1_grant_sig: root_grant_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    // seq 4-6: Establish Sub-Pen `eng`, add `client_pk` as member, and issue Sub-Pen CertGrant.
+    let eng_del_sig =
+        sign_acme_subpen_delegation(&sk_owner, &group_id, 1, &eng_id, &host_pk, &eng_commit);
+    let grant_eng_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 4,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id: eng_id,
+            device_pubkey: host_pk,
+            dns_scope_commit: eng_commit,
+            ns1_delegation_sig: eng_del_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(grant_eng_admin, None).unwrap();
+
+    let add_eng_member = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 5,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: eng_id,
+            device_pubkey: client_pk,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(add_eng_member, None).unwrap();
+
+    let eng_grant_id = GrantId::generate().unwrap();
+    let eng_grant_sig = sign_acme_subpen_grant(
+        &sk_owner,
+        &group_id,
+        1,
+        &eng_grant_id,
+        &host_pk,
+        &eng_commit,
+        future_exp,
+    );
+    let issue_eng = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 6,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: eng_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id: eng_id,
+                dns_scope_commit: eng_commit,
+            },
+            expires_at_unix: future_exp,
+            ns1_grant_sig: eng_grant_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(issue_eng, None).unwrap();
+
+    // seq 7-8: Establish Sub-Pen `secret` WITHOUT adding `client_pk`, and issue Sub-Pen CertGrant.
+    let secret_del_sig = sign_acme_subpen_delegation(
+        &sk_owner,
+        &group_id,
+        1,
+        &secret_id,
+        &host_pk,
+        &secret_commit,
+    );
+    let grant_secret_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 7,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id: secret_id,
+            device_pubkey: host_pk,
+            dns_scope_commit: secret_commit,
+            ns1_delegation_sig: secret_del_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(grant_secret_admin, None).unwrap();
+
+    let secret_grant_id = GrantId::generate().unwrap();
+    let secret_grant_sig = sign_acme_subpen_grant(
+        &sk_owner,
+        &group_id,
+        1,
+        &secret_grant_id,
+        &host_pk,
+        &secret_commit,
+        future_exp,
+    );
+    let issue_secret = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 8,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: secret_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id: secret_id,
+                dns_scope_commit: secret_commit,
+            },
+            expires_at_unix: future_exp,
+            ns1_grant_sig: secret_grant_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(issue_secret, None).unwrap();
+
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "p.hogpen.network".to_owned(),
+        client_pk,
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    rec.cached_host_shares.insert(
+        host_pk,
+        vec![
+            HostShareEntry {
+                slug: "zebra".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Zebra Host Label".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            // Invalid game metadata (missing required game_proto) must NOT fall back to Web!
+            HostShareEntry {
+                slug: "badgame".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Game,
+                display_name: Some("Broken Game".to_owned()),
+                game_proto: None,
+                default_port: Some(25565),
+            },
+            HostShareEntry {
+                slug: "alpha".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Folder,
+                display_name: Some("Alpha Files".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "docs".to_owned(),
+                subpen_slug: Some("eng".to_owned()),
+                kind: HostShareKind::Web,
+                display_name: Some("Eng Docs".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "vault".to_owned(),
+                subpen_slug: Some("secret".to_owned()),
+                kind: HostShareKind::Web,
+                display_name: Some("Secret Vault".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "minecraft".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Game,
+                display_name: Some("Survival".to_owned()),
+                game_proto: Some(GameProtocol::Tcp),
+                default_port: Some(25565),
+            },
+        ],
+    );
+    store.upsert_pen(rec.clone()).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // 1. Active running pen emits verified Web + Folder shares, sorted by display_name,
+    //    excluding Game shares, inactive hosts, and Sub-Pens this device does not belong to.
+    let active_ports = HashMap::from([(group_id, 54321u16)]);
+    let snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    snap.validate()
+        .expect("snapshot must pass strict validation");
+    assert_eq!(snap.pens.len(), 1);
+    let pen = &snap.pens[0];
+    assert!(pen.up);
+    assert_eq!(pen.port, 54321);
+    assert!(!pen.quarantined);
+    assert!(!pen.shares_omitted);
+    assert_eq!(pen.share_count, 3);
+    assert_eq!(
+        pen.shares,
+        vec![
+            crate::native_host::NativeShareEntry {
+                name: "alpha".to_owned(),
+                display_name: "Alpha Files".to_owned(),
+                url: "https://alpha--myfarm.p.hogpen.network/".to_owned(),
+                subpen: None,
+            },
+            crate::native_host::NativeShareEntry {
+                name: "docs".to_owned(),
+                display_name: "Eng Docs".to_owned(),
+                url: "https://docs--eng--myfarm.p.hogpen.network/".to_owned(),
+                subpen: Some("eng".to_owned()),
+            },
+            crate::native_host::NativeShareEntry {
+                name: "zebra".to_owned(),
+                display_name: "Zebra App".to_owned(),
+                url: "https://zebra--myfarm.p.hogpen.network/".to_owned(),
+                subpen: None,
+            },
+        ]
+    );
+
+    // 2. Down pen (no active port) emits empty shares.
+    let down_snap = super::snapshots::build_native_host_snapshot(&store, &HashMap::new());
+    down_snap.validate().unwrap();
+    assert!(!down_snap.pens[0].up);
+    assert!(down_snap.pens[0].shares.is_empty());
+    assert!(!down_snap.pens[0].shares_omitted);
+    assert_eq!(down_snap.pens[0].share_count, 0);
+
+    // 3. > MAX_NATIVE_SHARES_PER_PEN verified HTTP shares omits the whole pen (D-56, never truncates).
+    let mut overcap_rec = rec.clone();
+    let overcap_total = crate::native_host::MAX_NATIVE_SHARES_PER_PEN + 5;
+    let overcap_entries: Vec<HostShareEntry> = (0..overcap_total)
+        .map(|i| HostShareEntry {
+            slug: format!("app{i:03}"),
+            subpen_slug: None,
+            kind: HostShareKind::Web,
+            display_name: Some(format!("App {i:03}")),
+            game_proto: None,
+            default_port: None,
+        })
+        .collect();
+    overcap_rec
+        .cached_host_shares
+        .insert(host_pk, overcap_entries);
+    store.upsert_pen(overcap_rec).unwrap();
+    let overcap_snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    overcap_snap
+        .validate()
+        .expect("over-cap omitted snapshot must validate");
+    assert_eq!(overcap_snap.pens.len(), 1);
+    assert!(overcap_snap.pens[0].up);
+    assert_eq!(overcap_snap.pens[0].port, 54321);
+    assert!(
+        overcap_snap.pens[0].shares.is_empty(),
+        "over-cap pen MUST omit whole share list instead of truncating to 64"
+    );
+    assert!(overcap_snap.pens[0].shares_omitted);
+    assert_eq!(overcap_snap.pens[0].share_count as usize, overcap_total);
+
+    // 4. Quarantined pen emits quarantined=true, up=false, port=0, and empty shares.
+    rec.status = PenLifecycleStatus::Quarantined {
+        reason: "revoked".to_owned(),
+        revoked_at_seq: Some(9),
+        webview_cache_purged: true,
+    };
+    store.upsert_pen(rec).unwrap();
+    let quar_snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    quar_snap.validate().unwrap();
+    assert!(quar_snap.pens[0].quarantined);
+    assert!(!quar_snap.pens[0].up);
+    assert_eq!(quar_snap.pens[0].port, 0);
+    assert!(quar_snap.pens[0].shares.is_empty());
+    assert!(!quar_snap.pens[0].shares_omitted);
+    assert_eq!(quar_snap.pens[0].share_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::{
+        CertGrantScope, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        sign_acme_root_grant,
+    };
+
+    use crate::state::{ClientStore, PenClientRecord};
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir_path =
+        std::env::temp_dir().join(format!("hm-native-unknown-kind-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let sk_host = Ed25519SecretKey::generate().unwrap();
+    let host_pk = sk_host.public_key();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(&sk_host, &group_id, &host_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+
+    let mut dir_shares = BTreeMap::new();
+    for (slug, title) in [
+        ("missing", "No Host Entry"),
+        ("invalidgame", "Invalid Game Entry"),
+        ("invalidweb", "Invalid Web Entry"),
+        ("validweb", "Verified Web Share"),
+    ] {
+        dir_shares.insert(
+            format!("{slug}--myfarm"),
+            ShareDefinition {
+                share_slug: slug.to_owned(),
+                display_name: title.to_owned(),
+                subpen_id: None,
+                host_pubkey: host_pk,
+                grant_id: None,
+            },
+        );
+    }
+    let dir = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        shares: dir_shares,
+        ..Default::default()
+    };
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+
+    let now_unix = crate::ops::unix_now_secs();
+    let future_exp = now_unix + 86_400;
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek,
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: host_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit,
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                now_unix - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let root_grant_id = GrantId::generate().unwrap();
+    let root_grant_sig = sign_acme_root_grant(
+        &sk_owner,
+        &group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        future_exp,
+    );
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: root_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: future_exp,
+            ns1_grant_sig: root_grant_sig,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "p.hogpen.network".to_owned(),
+        host_pk,
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    rec.cached_host_shares.insert(
+        host_pk,
+        vec![
+            // `missing` intentionally has NO entry in cached_host_shares.
+            // `invalidgame` fails HostShareEntry::validate() (Game missing game_proto).
+            HostShareEntry {
+                slug: "invalidgame".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Game,
+                display_name: Some("Broken Game".to_owned()),
+                game_proto: None,
+                default_port: Some(25565),
+            },
+            // `invalidweb` fails HostShareEntry::validate() (Web with forbidden default_port).
+            HostShareEntry {
+                slug: "invalidweb".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Broken Web".to_owned()),
+                game_proto: None,
+                default_port: Some(8080),
+            },
+            // `validweb` has valid verified host metadata.
+            HostShareEntry {
+                slug: "validweb".to_owned(),
+                subpen_slug: None,
+                kind: HostShareKind::Web,
+                display_name: Some("Host Verified Web".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+        ],
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let active_ports = HashMap::from([(group_id, 54321u16)]);
+    let snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
+    snap.validate().expect("snapshot validates cleanly");
+    assert_eq!(snap.pens.len(), 1);
+    assert_eq!(snap.pens[0].share_count, 1);
+    assert!(!snap.pens[0].shares_omitted);
+    assert_eq!(
+        snap.pens[0].shares,
+        vec![crate::native_host::NativeShareEntry {
+            name: "validweb".to_owned(),
+            display_name: "Verified Web Share".to_owned(),
+            url: "https://validweb--myfarm.p.hogpen.network/".to_owned(),
+            subpen: None,
+        }]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_path);
 }

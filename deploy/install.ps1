@@ -1,11 +1,10 @@
-# Install Hogman (V2) on Windows (PowerShell 5.1 and PowerShell 7+, zero UAC).
+# Install Hogman (hogman and hogman-hostd) on Windows (PowerShell 5.1 and PowerShell 7+, zero UAC).
 #
 #   irm https://hogman.network/install.ps1 | iex
 #
 # Or with explicit options:
 #   $s = irm https://hogman.network/install.ps1
-#   & ([scriptblock]::Create($s)) -Server
-#   & ([scriptblock]::Create($s)) -Version v0.2.0 -BinDir C:\Tools\Hogman -NoPath
+#   & ([scriptblock]::Create($s)) -Version v0.2.1 -BinDir C:\Tools\Hogman -NoPath
 #
 # Security boundary:
 #   Downloads strictly over HTTPS from GitHub Releases and verifies:
@@ -21,10 +20,10 @@
 # Note: keep this file strictly 7-bit ASCII with LF line endings so Windows PowerShell 5.1
 # parses it cleanly regardless of console codepage.
 param(
-    [switch]$Server,
     [string]$Version = "",
     [string]$BinDir = "",
-    [switch]$NoPath
+    [switch]$NoPath,
+    [switch]$Server
 )
 
 Set-StrictMode -Version Latest
@@ -593,7 +592,7 @@ function Test-IsReparsePoint([string]$Path) {
     return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
-function Assert-SafeTargetPaths([string]$TargetDir, [bool]$InstallServer) {
+function Assert-SafeTargetPaths([string]$TargetDir) {
     if (Test-IsReparsePoint $TargetDir) {
         Die "refusing to install into symlink or reparse-point directory: $TargetDir"
     }
@@ -603,10 +602,7 @@ function Assert-SafeTargetPaths([string]$TargetDir, [bool]$InstallServer) {
             Die "install path exists and is not a directory: $TargetDir"
         }
     }
-    $targets = @("hogman.exe")
-    if ($InstallServer) {
-        $targets += "hogman-hostd.exe"
-    }
+    $targets = @("hogman.exe", "hogman-hostd.exe")
     foreach ($name in $targets) {
         $p = Join-Path $TargetDir $name
         if (Test-IsReparsePoint $p) {
@@ -621,7 +617,7 @@ function Assert-SafeTargetPaths([string]$TargetDir, [bool]$InstallServer) {
     }
 }
 
-function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
+function Install-StagedBinary([string]$SourceBin, [string]$TargetPath, [switch]$KeepBackup) {
     $targetDir = Split-Path -Parent $TargetPath
     if (Test-IsReparsePoint $targetDir) {
         Die "refusing to install into symlink or reparse-point directory: $targetDir"
@@ -631,39 +627,68 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
     }
     $stagePath = Join-Path $targetDir (".hogman.tmp." + [System.IO.Path]::GetRandomFileName() + ".exe")
     $moved = $false
+    $backupPath = ""
     try {
         Copy-Item -LiteralPath $SourceBin -Destination $stagePath -Force
         if (Test-IsReparsePoint $TargetPath) {
             Die "refusing to overwrite symlink or reparse-point binary: $TargetPath"
         }
-        try {
-            Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
-            $moved = $true
-        } catch {
-            # On Windows a running binary cannot be overwritten in place,
-            # but it can be renamed aside to .old before moving the new binary in.
+        if ($KeepBackup -and (Test-Path -LiteralPath $TargetPath)) {
             $oldPath = $TargetPath + ".old"
             if (Test-IsReparsePoint $oldPath) {
                 Die "refusing to replace symlink backup path: $oldPath"
             }
             if (Test-Path -LiteralPath $oldPath) {
-                try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {}
+                $oldItem = Get-Item -LiteralPath $oldPath -Force -ErrorAction Stop
+                if ($oldItem.PSIsContainer) {
+                    Die "backup path is a directory: $oldPath"
+                }
+                Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop
             }
             Move-Item -LiteralPath $TargetPath -Destination $oldPath -Force
             try {
                 Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
                 $moved = $true
+                $backupPath = $oldPath
             } catch {
                 try { Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force } catch {}
                 throw
             }
-            try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
+        } else {
+            try {
+                Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
+                $moved = $true
+            } catch {
+                # On Windows a running binary cannot be overwritten in place,
+                # but it can be renamed aside to .old before moving the new binary in.
+                $oldPath = $TargetPath + ".old"
+                if (Test-IsReparsePoint $oldPath) {
+                    Die "refusing to replace symlink backup path: $oldPath"
+                }
+                if (Test-Path -LiteralPath $oldPath) {
+                    try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {}
+                }
+                Move-Item -LiteralPath $TargetPath -Destination $oldPath -Force
+                try {
+                    Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
+                    $moved = $true
+                } catch {
+                    try { Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force } catch {}
+                    throw
+                }
+                if ($KeepBackup) {
+                    $backupPath = $oldPath
+                } else {
+                    try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
+                }
+            }
         }
     } finally {
         if (-not $moved -and (Test-Path -LiteralPath $stagePath)) {
             try { Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
+    return $backupPath
 }
 
 function Add-DirToUserPath([string]$DirPath) {
@@ -701,7 +726,10 @@ function Add-DirToUserPath([string]$DirPath) {
     }
 }
 
-function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string]$BinDirArg, [bool]$NoPathArg) {
+function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$NoPathArg, [bool]$ServerArg) {
+    if ($ServerArg) {
+        Say "note: -Server is no longer needed; hogman-hostd is now always installed."
+    }
     $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
     if (-not $curlCmd) {
         Die "curl.exe is required (included in Windows 10 1803+ and Windows 11)"
@@ -713,7 +741,7 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
     $versionTag = if ($null -ne $VersionArg) { $VersionArg.Trim() } else { "" }
     if (-not [string]::IsNullOrEmpty($versionTag)) {
         if (-not (Test-ValidVersionTag $versionTag)) {
-            Die "invalid -Version '$versionTag' (expected V2 SemVer tag like v0.2.0 or v0.2.0-rc.1)"
+            Die "invalid -Version '$versionTag' (expected V2 SemVer tag like v0.2.1 or v0.2.1-rc.1)"
         }
     }
 
@@ -742,7 +770,7 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
         Die "-BinDir must be a valid directory path"
     }
 
-    Assert-SafeTargetPaths -TargetDir $targetDir -InstallServer $InstallServer
+    Assert-SafeTargetPaths -TargetDir $targetDir
 
     if ([string]::IsNullOrEmpty($versionTag)) {
         $baseUrl = "$HogmanReleasesBaseUrl/latest/download"
@@ -818,14 +846,10 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
             Die "release v$manifestVer does not include $cliAsset"
         }
 
-        $hostdAsset = ""
-        $hostdSha = ""
-        if ($InstallServer) {
-            $hostdAsset = "hogman-hostd-windows-$arch.exe"
-            $hostdSha = Parse-ExpectedSHA256 -SumsPath $sumsPath -TargetFile $hostdAsset
-            if ([string]::IsNullOrWhiteSpace($hostdSha)) {
-                Die "release v$manifestVer does not include $hostdAsset"
-            }
+        $hostdAsset = "hogman-hostd-windows-$arch.exe"
+        $hostdSha = Parse-ExpectedSHA256 -SumsPath $sumsPath -TargetFile $hostdAsset
+        if ([string]::IsNullOrWhiteSpace($hostdSha)) {
+            Die "release v$manifestVer does not include $hostdAsset"
         }
 
         $showProgress = $false
@@ -833,7 +857,7 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
             try { $showProgress = -not [Console]::IsErrorRedirected } catch { $showProgress = $false }
         }
 
-        # 4. Download and SHA-256-verify binaries.
+        # 4. Download and SHA-256-verify both binaries before installing either.
         $cliTmp = Join-Path $tmpDir $cliAsset
         Say "  downloading $cliAsset ..."
         if (-not (Invoke-PinnedCurlDownload -CurlExe $curlExe -Url "$baseUrl/$cliAsset" -DestPath $cliTmp -MaxBytes $MaxBinaryBytes -TimeoutSec 300 -ShowProgress:$showProgress)) {
@@ -845,32 +869,49 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
         }
         Say "  verified: $cliAsset SHA-256 matches"
 
-        $hostdTmp = ""
-        if ($InstallServer) {
-            $hostdTmp = Join-Path $tmpDir $hostdAsset
-            Say "  downloading $hostdAsset ..."
-            if (-not (Invoke-PinnedCurlDownload -CurlExe $curlExe -Url "$baseUrl/$hostdAsset" -DestPath $hostdTmp -MaxBytes $MaxBinaryBytes -TimeoutSec 300 -ShowProgress:$showProgress)) {
-                Die "failed downloading $hostdAsset from $baseUrl"
-            }
-            $hostdGot = Get-FileSHA256Hex -Path $hostdTmp
-            if ($hostdGot -ne $hostdSha) {
-                Die "SHA-256 mismatch for $hostdAsset (expected $hostdSha, got $hostdGot); refusing to install"
-            }
-            Say "  verified: $hostdAsset SHA-256 matches"
+        $hostdTmp = Join-Path $tmpDir $hostdAsset
+        Say "  downloading $hostdAsset ..."
+        if (-not (Invoke-PinnedCurlDownload -CurlExe $curlExe -Url "$baseUrl/$hostdAsset" -DestPath $hostdTmp -MaxBytes $MaxBinaryBytes -TimeoutSec 300 -ShowProgress:$showProgress)) {
+            Die "failed downloading $hostdAsset from $baseUrl"
         }
+        $hostdGot = Get-FileSHA256Hex -Path $hostdTmp
+        if ($hostdGot -ne $hostdSha) {
+            Die "SHA-256 mismatch for $hostdAsset (expected $hostdSha, got $hostdGot); refusing to install"
+        }
+        Say "  verified: $hostdAsset SHA-256 matches"
 
         # 5. Create target directory (if absent) and stage binaries cleanly.
-        Assert-SafeTargetPaths -TargetDir $targetDir -InstallServer $InstallServer
+        Assert-SafeTargetPaths -TargetDir $targetDir
         if (-not (Test-Path -LiteralPath $targetDir)) {
             New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
         }
-        Assert-SafeTargetPaths -TargetDir $targetDir -InstallServer $InstallServer
+        Assert-SafeTargetPaths -TargetDir $targetDir
 
         $cliDest = Join-Path $targetDir "hogman.exe"
-        Install-StagedBinary -SourceBin $cliTmp -TargetPath $cliDest
         $hostdDest = Join-Path $targetDir "hogman-hostd.exe"
-        if ($InstallServer) {
-            Install-StagedBinary -SourceBin $hostdTmp -TargetPath $hostdDest
+        $cliExisted = Test-Path -LiteralPath $cliDest
+        $cliBackup = Install-StagedBinary -SourceBin $cliTmp -TargetPath $cliDest -KeepBackup
+        try {
+            [void](Install-StagedBinary -SourceBin $hostdTmp -TargetPath $hostdDest)
+        } catch {
+            if (-not [string]::IsNullOrEmpty($cliBackup) -and (Test-Path -LiteralPath $cliBackup)) {
+                try {
+                    $cliDisplaced = $cliDest + ".failed." + [System.IO.Path]::GetRandomFileName()
+                    if (Test-Path -LiteralPath $cliDest) {
+                        Move-Item -LiteralPath $cliDest -Destination $cliDisplaced -Force
+                    }
+                    Move-Item -LiteralPath $cliBackup -Destination $cliDest -Force
+                    if (Test-Path -LiteralPath $cliDisplaced) {
+                        try { Remove-Item -LiteralPath $cliDisplaced -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                } catch {}
+            } elseif (-not $cliExisted -and (Test-Path -LiteralPath $cliDest)) {
+                try { Remove-Item -LiteralPath $cliDest -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            throw
+        }
+        if (-not [string]::IsNullOrEmpty($cliBackup) -and (Test-Path -LiteralPath $cliBackup)) {
+            try { Remove-Item -LiteralPath $cliBackup -Force -ErrorAction SilentlyContinue } catch {}
         }
 
         # 6. Verify installed binary execution.
@@ -880,14 +921,12 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
             Die "installed $cliDest failed --version check (exit $LASTEXITCODE)"
         }
         Say "Installed: $cliDest ($($cliVerOut.Trim()))"
-        if ($InstallServer) {
-            $global:LASTEXITCODE = 0
-            $hostdVerOut = (& $hostdDest --version) | Out-String
-            if ($LASTEXITCODE -ne 0) {
-                Die "installed $hostdDest failed --version check (exit $LASTEXITCODE)"
-            }
-            Say "Installed: $hostdDest ($($hostdVerOut.Trim()))"
+        $global:LASTEXITCODE = 0
+        $hostdVerOut = (& $hostdDest --version) | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            Die "installed $hostdDest failed --version check (exit $LASTEXITCODE)"
         }
+        Say "Installed: $hostdDest ($($hostdVerOut.Trim()))"
 
         # 7. Update User PATH unless -NoPath.
         if (-not $NoPathArg) {
@@ -897,12 +936,9 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
         # 8. Next steps.
         Say ""
         Say "Next steps:"
-        if ($InstallServer) {
-            Say "  Join as an always-on server:  hogman join --server"
-        } else {
-            Say "  Create a new pen:             hogman init --pen <name> --handle <you>"
-            Say "  Join an existing pen:         hogman join"
-        }
+        Say "  Create a new pen:             hogman init --pen <name> --handle <you>"
+        Say "  Join an existing pen:         hogman join"
+        Say "  Join as an always-on server:  hogman join --server"
     } finally {
         if (Test-Path -LiteralPath $tmpDir) {
             try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
@@ -912,7 +948,7 @@ function Invoke-HogmanInstall([bool]$InstallServer, [string]$VersionArg, [string
 
 $runExitCode = 0
 try {
-    Invoke-HogmanInstall -InstallServer ([bool]$Server) -VersionArg $Version -BinDirArg $BinDir -NoPathArg ([bool]$NoPath)
+    Invoke-HogmanInstall -VersionArg $Version -BinDirArg $BinDir -NoPathArg ([bool]$NoPath) -ServerArg ([bool]$Server)
 } catch [System.OperationCanceledException] {
     [Console]::Error.WriteLine("")
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")

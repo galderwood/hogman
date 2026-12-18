@@ -202,9 +202,7 @@ impl HttpProxyServer {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 443)?;
                 let tls_name_str = upstream_server_name.as_deref().unwrap_or(&host);
                 let server_name = ServerName::try_from(tls_name_str.to_owned()).map_err(|_| {
-                    HostdError::Config(format!(
-                        "invalid upstream TLS server name {tls_name_str:?}"
-                    ))
+                    HostdError::Config(format!("invalid upstream TLS server name {tls_name_str:?}"))
                 })?;
                 let tls_connector = build_upstream_tls_connector(
                     upstream_ca_pem.as_deref(),
@@ -236,10 +234,14 @@ impl HttpProxyServer {
             UpstreamTarget::StaticFolder {
                 root_dir,
                 allow_directory_listing,
+                download_only,
+                trusted_site,
             } => {
-                let folder = ConfinedFolderServer::open_with_policy(
+                let folder = ConfinedFolderServer::open_with_options(
                     root_dir,
                     *allow_directory_listing,
+                    *download_only,
+                    *trusted_site,
                     folder_policy,
                 )?;
                 PreparedBackend::StaticFolder(Arc::new(folder))
@@ -445,7 +447,11 @@ impl HttpProxyServer {
             .unwrap_or(AclScope::RootPen);
 
         // CRITICAL: Register per-(peer, scope) CancellationToken BEFORE checking ACL!
-        let session_guard = match self.acl.register_and_authorize(peer_pubkey, initial_scope).await {
+        let session_guard = match self
+            .acl
+            .register_and_authorize(peer_pubkey, initial_scope)
+            .await
+        {
             Ok(g) => Arc::new(g),
             Err(err) => {
                 stream_cancel.cancel();
@@ -593,20 +599,14 @@ impl HttpProxyServer {
         let verified_fqdn = match verify_triple_lock(&req, stream_target_fqdn, tls_sni) {
             Ok(fqdn) => fqdn,
             Err(err) => {
-                warn!(
-                    reason = err.message(),
-                    "Triple-Lock rejected HTTP request"
-                );
+                warn!(reason = err.message(), "Triple-Lock rejected HTTP request");
                 debug!(
                     stream_target = %stream_target_fqdn,
                     tls_sni = %tls_sni,
                     reason = err.message(),
                     "Triple-Lock rejection target details"
                 );
-                return hardened_text_response(
-                    err.status_code(),
-                    &format!("{}\n", err.message()),
-                );
+                return hardened_text_response(err.status_code(), &format!("{}\n", err.message()));
             }
         };
 

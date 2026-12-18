@@ -201,23 +201,72 @@ impl Default for DoctorConfig {
     }
 }
 
+/// Collects deduplicated `allowed_relay_urls` from all active pens in `store` in deterministic order.
+pub fn collect_active_pen_relays(store: &ClientStore) -> Vec<Url> {
+    let mut active_pens: Vec<_> = store
+        .list_pens()
+        .into_iter()
+        .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
+        .collect();
+    active_pens.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for pen in active_pens {
+        for relay in &pen.allowed_relay_urls {
+            let norm = crate::ops::canonical_relay_url_str(relay)
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if seen.insert(norm) {
+                out.push(relay.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Executes all V2 client diagnostics: proxy/relay V3 preflight, local socket security,
 /// macOS Safari iCloud Private Relay conflict detection, and local pen quarantine state.
 pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     let mut checks = Vec::new();
 
     // 1. Relay V3 & corporate proxy preflight checks.
-    if config.relay_urls.is_empty() {
+    // When `--relay` was not explicitly passed, auto-discover unique relay URLs from active pens.
+    let discovered_relays = if config.relay_urls.is_empty() {
+        config
+            .state_dir
+            .as_ref()
+            .and_then(|dir| ClientStore::open(dir.clone()).ok())
+            .map(|store| collect_active_pen_relays(&store))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let effective_relays: &[Url] = if config.relay_urls.is_empty() {
+        &discovered_relays
+    } else {
+        &config.relay_urls
+    };
+
+    if effective_relays.is_empty() {
         checks.push(DoctorCheck {
             name: "relay_preflight".to_string(),
             status: CheckStatus::Warn,
             detail: "no relay URLs configured to probe".to_string(),
-            remediation: Some("Pass --relay https://relay.example or join a pen first.".to_string()),
+            remediation: Some(
+                "Pass --relay https://relay.example or join a pen first.".to_string(),
+            ),
         });
     } else {
-        for relay in &config.relay_urls {
+        for relay in effective_relays {
             let check_name = format!("relay_preflight({})", redact_url(relay));
-            if let Err(err) = validate_control_plane_url("relay_url", relay, config.allow_insecure_http) {
+            if let Err(err) =
+                validate_control_plane_url("relay_url", relay, config.allow_insecure_http)
+            {
                 checks.push(DoctorCheck {
                     name: check_name,
                     status: CheckStatus::Fail,
@@ -456,7 +505,8 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                     if !matches!(pen.status, PenLifecycleStatus::Active) {
                         continue;
                     }
-                    let shares_path = crate::ops::default_shares_file_path(state_dir, &pen.group_id);
+                    let shares_path =
+                        crate::ops::default_shares_file_path(state_dir, &pen.group_id);
                     let status_path = crate::ops::default_cert_status_path(&shares_path);
                     match crate::ops::load_cert_status_file_optional(&status_path) {
                         Ok(Some(file)) => {
@@ -502,9 +552,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                     checks.push(DoctorCheck {
                         name: "share_certs".to_string(),
                         status: CheckStatus::Pass,
-                        detail: format!(
-                            "{cert_ready_count} share HTTPS certificate(s) ready"
-                        ),
+                        detail: format!("{cert_ready_count} share HTTPS certificate(s) ready"),
                         remediation: None,
                     });
                 }
@@ -520,7 +568,8 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
 
     // 6. Per-user background service status check (`hogman service`).
     if let Some(svc_env) = &config.service_env {
-        let daemon_st = service_status(svc_env, config.command_runner.as_ref(), ServiceKind::Daemon);
+        let daemon_st =
+            service_status(svc_env, config.command_runner.as_ref(), ServiceKind::Daemon);
         let hostd_st = service_status(svc_env, config.command_runner.as_ref(), ServiceKind::Hostd);
         match (daemon_st, hostd_st) {
             (Ok(d), Ok(h)) => {
@@ -549,7 +598,10 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                     checks.push(DoctorCheck {
                         name: "background_service".to_string(),
                         status: CheckStatus::Warn,
-                        detail: format!("service installed but not running: {}", stopped.join("; ")),
+                        detail: format!(
+                            "service installed but not running: {}",
+                            stopped.join("; ")
+                        ),
                         remediation: Some(
                             "Run `hogman service start` (or `hogman service status` for details)."
                                 .to_string(),
@@ -602,7 +654,11 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                     .map(|b| b.display_name.as_str())
                     .collect();
 
-                if bs.launcher_valid && !valid_browsers.is_empty() && invalid_browsers.is_empty() && missing_detected.is_empty() {
+                if bs.launcher_valid
+                    && !valid_browsers.is_empty()
+                    && invalid_browsers.is_empty()
+                    && missing_detected.is_empty()
+                {
                     checks.push(DoctorCheck {
                         name: "browser_native_messaging".to_string(),
                         status: CheckStatus::Pass,
@@ -680,7 +736,8 @@ mod tests {
             PrivateRelayObservation::Active { .. }
         ));
 
-        let inactive = parse_macos_private_relay_output("{\n  PrivacyProxyEnabled = 0;\n}", "<dictionary> {}");
+        let inactive =
+            parse_macos_private_relay_output("{\n  PrivacyProxyEnabled = 0;\n}", "<dictionary> {}");
         assert_eq!(inactive, PrivateRelayObservation::Inactive);
     }
 
@@ -726,13 +783,13 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
+        use crate::state::PenClientRecord;
         use hogman_dag::{
             AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519SecretKey, EntryHash,
             GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
             LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
             encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
         };
-        use crate::state::PenClientRecord;
 
         let mut rnd = [0u8; 8];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
@@ -767,7 +824,8 @@ mod tests {
             pen_slug: "docpen".to_owned(),
             ..Default::default()
         };
-        let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
         let genesis = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id,
@@ -1089,5 +1147,144 @@ mod tests {
         assert!(b_pass.detail.contains("Chrome"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn doctor_auto_discovers_unique_active_pen_relays_when_cli_relays_empty() {
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::state::PenClientRecord;
+
+        // Spin up a minimal loopback HTTP server responding 200 OK to `/ping`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ping_addr = listener.local_addr().unwrap();
+        let ping_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let live_relay_url = Url::parse(&format!("http://127.0.0.1:{}", ping_addr.port())).unwrap();
+        let dead_quarantined_relay = Url::parse("http://127.0.0.1:1").unwrap();
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-doc-relays-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Empty store + no --relay preserves the friendly warning.
+        let empty_report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let empty_check = empty_report
+            .checks
+            .iter()
+            .find(|c| c.name == "relay_preflight")
+            .expect("empty store emits relay_preflight warning");
+        assert_eq!(empty_check.status, CheckStatus::Warn);
+
+        // Populate 2 active pens sharing the same relay URL (plus 1 quarantined pen with a dead URL).
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let reg_url = Url::parse("https://registry.example.net").unwrap();
+        let non_zero_hash = EntryHash([0x11; 32]);
+        for slug in ["alpha", "beta"] {
+            let gid = GroupId::generate().unwrap();
+            let pk = Ed25519SecretKey::generate().unwrap().public_key();
+            let rec = PenClientRecord::new_active(
+                gid,
+                non_zero_hash,
+                slug.to_owned(),
+                "pens.example".to_owned(),
+                pk,
+                pk,
+                pk,
+                1,
+                1,
+                1,
+                1,
+                non_zero_hash,
+                reg_url.clone(),
+                vec![live_relay_url.clone()],
+                None,
+            );
+            store.upsert_pen(rec).unwrap();
+        }
+        let q_gid = GroupId::generate().unwrap();
+        let q_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let mut q_rec = PenClientRecord::new_active(
+            q_gid,
+            non_zero_hash,
+            "quarantined".to_owned(),
+            "pens.example".to_owned(),
+            q_pk,
+            q_pk,
+            q_pk,
+            1,
+            1,
+            1,
+            1,
+            non_zero_hash,
+            reg_url,
+            vec![dead_quarantined_relay],
+            None,
+        );
+        q_rec.status = PenLifecycleStatus::Quarantined {
+            reason: "revoked".to_owned(),
+            revoked_at_seq: Some(2),
+            webview_cache_purged: true,
+        };
+        store.upsert_pen(q_rec).unwrap();
+
+        let discovered = collect_active_pen_relays(&store);
+        assert_eq!(
+            discovered,
+            vec![live_relay_url.clone()],
+            "must deduplicate active pen relays and ignore quarantined pens"
+        );
+
+        let report = run_doctor(&DoctorConfig {
+            relay_urls: Vec::new(),
+            state_dir: Some(state_dir.clone()),
+            allow_insecure_http: true,
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let relay_checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.name.starts_with("relay_preflight"))
+            .collect();
+        assert_eq!(
+            relay_checks.len(),
+            1,
+            "expected 1 deduplicated relay probe: {relay_checks:?}"
+        );
+        assert_eq!(relay_checks[0].status, CheckStatus::Pass);
+        assert!(
+            relay_checks[0].name.contains(&ping_addr.port().to_string()),
+            "expected probed relay URL in check name, got: {}",
+            relay_checks[0].name
+        );
+
+        ping_task.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

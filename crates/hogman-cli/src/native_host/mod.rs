@@ -34,12 +34,13 @@ pub use origin::{
 };
 
 pub use protocol::{
-    DaemonSnapshotSource, NativeErrorResponse, NativeHostSnapshot, NativePenEntry, SnapshotFuture,
-    read_native_frame, run_native_host_loop, write_native_frame,
+    DaemonSnapshotSource, MAX_NATIVE_SHARES_PER_PEN, NativeErrorResponse, NativeHostSnapshot,
+    NativePenEntry, NativeShareEntry, SnapshotFuture, read_native_frame, run_native_host_loop,
+    write_native_frame,
 };
 #[cfg(windows)]
 pub use transport::NamedPipeSnapshotSource;
-pub use transport::validate_windows_pipe_name;
+pub use transport::{MAX_DAEMON_IPC_BYTES, validate_windows_pipe_name};
 #[cfg(unix)]
 pub use transport::{
     UnixDaemonSnapshotServer, UnixSocketSnapshotSource, current_effective_uid,

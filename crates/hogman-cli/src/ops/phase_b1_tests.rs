@@ -10,11 +10,10 @@ use std::path::PathBuf;
 use url::Url;
 
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareKind, HybridKemKeyPair,
-    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, parse_invite_token,
-    sign_device_pop, wrap_gmk,
+    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareKind, HybridKemKeyPair, InviteSubmission,
+    InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+    WrapAlg, compute_key_commit, encrypt_directory, parse_invite_token, sign_device_pop, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
@@ -111,16 +110,8 @@ impl LivePenFixture {
                 device_name: "owner-box".to_owned(),
             },
         );
-        let enc_dir = encrypt_directory(
-            &gmk,
-            &group_id,
-            1,
-            1,
-            1,
-            &owner_sk.public_key(),
-            &dir,
-        )
-        .unwrap();
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
         let genesis = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id,
@@ -211,15 +202,27 @@ impl LivePenFixture {
         is_server: bool,
         for_handle: Option<&str>,
         opts: ApproveCommitOptions,
-    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, crate::ops::ApproveInviteOutcome) {
+    ) -> (
+        PathBuf,
+        hogman_dag::Ed25519PublicKey,
+        crate::ops::ApproveInviteOutcome,
+    ) {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
 
-        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", for_handle, 600, false, true)
-            .await
-            .unwrap();
+        let inv = create_invite(
+            &mut owner_store,
+            &owner_kc,
+            "myfarm",
+            for_handle,
+            600,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
         let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
 
         let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
@@ -246,7 +249,12 @@ impl LivePenFixture {
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
         let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
         client
-            .submit_invite(&self.group_id, &inv.invite_id, &secret.submit_token(), &cbor)
+            .submit_invite(
+                &self.group_id,
+                &inv.invite_id,
+                &secret.submit_token(),
+                &cbor,
+            )
             .await
             .unwrap();
 
@@ -328,9 +336,11 @@ fn parse_pen_target_validates_root_subpen_and_rejects_malformed() {
 #[test]
 fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambiguity() {
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let gmk = Gmk::generate().unwrap();
     let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
 
@@ -348,7 +358,15 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         (ek, pop, wrap)
     };
     let (o_ek, o_pop, o_wrap) = mk_dev(&owner_dev);
-    let rec_wrap = wrap_gmk(&gmk, &rec_bundle.ek_recovery, &group_id, 1, 1, &rec_bundle.pk_recovery).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
 
     let mut dir = DirectorySnapshot {
         pen_name: "Farm".to_owned(),
@@ -392,7 +410,8 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         },
     );
 
-    let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -466,12 +485,15 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
     }
 
     // 1. Directory-only ghost device MUST be ignored fail-closed.
+    assert!(resolve_target_devices(&state, &dir, "ghost", ResolveDeviceOpts::default()).is_err());
     assert!(
-        resolve_target_devices(&state, &dir, "ghost", ResolveDeviceOpts::default()).is_err()
-    );
-    assert!(
-        resolve_target_devices(&state, &dir, &ghost_pk.to_hex(), ResolveDeviceOpts::default())
-            .is_err()
+        resolve_target_devices(
+            &state,
+            &dir,
+            &ghost_pk.to_hex(),
+            ResolveDeviceOpts::default()
+        )
+        .is_err()
     );
 
     // 2. Handle-based kick excludes owner's own device, while exact 64-hex bypasses `exclude_device` (#4416).
@@ -482,10 +504,13 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
     assert!(resolve_target_devices(&state, &dir, "owner", kick_opts).is_err());
     let explicit_self =
         resolve_target_devices(&state, &dir, &owner_dev.public_key().to_hex(), kick_opts).unwrap();
-    assert!(matches!(explicit_self, ResolvedDeviceMatch::ExactPubkey(c) if c.device_pubkey == owner_dev.public_key()));
+    assert!(
+        matches!(explicit_self, ResolvedDeviceMatch::ExactPubkey(c) if c.device_pubkey == owner_dev.public_key())
+    );
 
     // 3. Handle resolves all Layer-0-active devices for alice.
-    let alice_match = resolve_target_devices(&state, &dir, "ALICE", ResolveDeviceOpts::default()).unwrap();
+    let alice_match =
+        resolve_target_devices(&state, &dir, "ALICE", ResolveDeviceOpts::default()).unwrap();
     match alice_match {
         ResolvedDeviceMatch::Handle { handle, devices } => {
             assert_eq!(handle, "alice");
@@ -495,10 +520,14 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
     }
 
     // 4. Unique case-insensitive machine name resolves cleanly; duplicate returns Ambiguous (#4429).
-    let uniq = resolve_target_devices(&state, &dir, "ALICE-PHONE", ResolveDeviceOpts::default()).unwrap();
-    assert!(matches!(uniq, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == alice_2.public_key()));
+    let uniq =
+        resolve_target_devices(&state, &dir, "ALICE-PHONE", ResolveDeviceOpts::default()).unwrap();
+    assert!(
+        matches!(uniq, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == alice_2.public_key())
+    );
 
-    let ambig = resolve_target_devices(&state, &dir, "workstation", ResolveDeviceOpts::default()).unwrap();
+    let ambig =
+        resolve_target_devices(&state, &dir, "workstation", ResolveDeviceOpts::default()).unwrap();
     assert!(matches!(ambig, ResolvedDeviceMatch::Ambiguous(ref v) if v.len() == 2));
     assert!(ambig.into_unambiguous_devices("workstation").is_err());
 
@@ -509,7 +538,9 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
     };
     assert!(resolve_target_devices(&state, &dir, "alice", host_opts).is_err());
     let host_ws = resolve_target_devices(&state, &dir, "workstation", host_opts).unwrap();
-    assert!(matches!(host_ws, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == nas_1.public_key() && c.is_host));
+    assert!(
+        matches!(host_ws, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == nas_1.public_key() && c.is_host)
+    );
 }
 
 #[test]
@@ -537,6 +568,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 upstream_server_name: None,
                 root_dir: None,
                 allow_directory_listing: false,
+                download_only: false,
+                trusted_site: false,
                 game_proto: None,
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
@@ -556,6 +589,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 upstream_server_name: None,
                 root_dir: Some(real_folder.clone()),
                 allow_directory_listing: true,
+                download_only: true,
+                trusted_site: false,
                 game_proto: None,
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
@@ -575,6 +610,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 upstream_server_name: None,
                 root_dir: None,
                 allow_directory_listing: false,
+                download_only: false,
+                trusted_site: false,
                 game_proto: Some("tcp_udp".to_owned()),
                 backend_addr: Some("127.0.0.1:25565".to_owned()),
                 identity_headers: LocalIdentityHeaderConfig::default(),
@@ -583,8 +620,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
         ],
     };
     let json_text = serde_json::to_string_pretty(&file).unwrap();
-    let hostd_parsed: hogman_hostd::config::LocalSharesFile =
-        serde_json::from_str(&json_text).expect("hogman-hostd MUST parse CLI LocalSharesFile identically");
+    let hostd_parsed: hogman_hostd::config::LocalSharesFile = serde_json::from_str(&json_text)
+        .expect("hogman-hostd MUST parse CLI LocalSharesFile identically");
     assert_eq!(hostd_parsed.version, 1);
     assert_eq!(hostd_parsed.shares.len(), 3);
 
@@ -597,7 +634,10 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
         "http://[::1]:8080",
         "https://[fd12:3456::1]:8443",
     ] {
-        assert!(validate_web_target(ok_url, &policy).is_ok(), "should accept {ok_url}");
+        assert!(
+            validate_web_target(ok_url, &policy).is_ok(),
+            "should accept {ok_url}"
+        );
     }
     for bad_url in [
         "http://169.254.169.254/latest/meta-data",
@@ -610,7 +650,10 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
         "http://user:pass@127.0.0.1:8080",
         "http://127.0.0.1:9443", // forbidden hostd self-port
     ] {
-        assert!(validate_web_target(bad_url, &policy).is_err(), "MUST reject {bad_url}");
+        assert!(
+            validate_web_target(bad_url, &policy).is_err(),
+            "MUST reject {bad_url}"
+        );
     }
 
     // 3. Game target D-92 validation.
@@ -740,7 +783,10 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         .unwrap();
     let owner_rec = owner_store.get_pen(&fx.group_id).unwrap();
     assert_eq!(owner_rec.host_shares_pins.get(&server_pk), Some(&(1, 2)));
-    let state = owner_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let state = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
     let now = unix_now_secs();
 
     let resolved_game = resolve_game_share(
@@ -787,7 +833,10 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
         .await
         .unwrap();
-    let state2 = owner_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let state2 = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
     assert!(
         resolve_game_share(
             &owner_store,
@@ -828,15 +877,31 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
     let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(&mut owner_store, &owner_kc, "myfarm", "dev", None, false, true)
-        .await
-        .unwrap();
+    let sp = create_subpen(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        "dev",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let target = parse_pen_target("myfarm/dev").unwrap();
 
     // 1. Add personal handle `alice` -> added to Sub-Pen `dev`, 0 CertGrants issued.
-    let add_alice = subpen_add_handle(&mut owner_store, &owner_kc, &target, "alice", false, false, true)
-        .await
-        .unwrap();
+    let add_alice = subpen_add_handle(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        "alice",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(add_alice.added_devices, vec![alice1_pk]);
     assert!(add_alice.issued_grants.is_empty());
 
@@ -854,7 +919,10 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
             },
         )
         .await;
-    let state_after_a2 = owner_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let state_after_a2 = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
     assert!(
         !state_after_a2
             .subpen_members()
@@ -878,7 +946,10 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
         )
         .await;
     assert_eq!(out_a3.added_to_subpens, vec![sp.subpen_id]);
-    let state_after_a3 = owner_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let state_after_a3 = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
     assert!(
         state_after_a3
             .subpen_members()
@@ -887,9 +958,17 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     );
 
     // 3. Add server handle `nas` to `myfarm/dev` -> adds member + chains 90-day Sub-Pen CertGrant + auto-renew!
-    let add_nas = subpen_add_handle(&mut owner_store, &owner_kc, &target, "nas", false, false, true)
-        .await
-        .unwrap();
+    let add_nas = subpen_add_handle(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        "nas",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(add_nas.added_devices, vec![srv_pk]);
     assert_eq!(add_nas.issued_grants.len(), 1);
     assert!(add_nas.auto_renew_enabled);
@@ -921,7 +1000,10 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
     assert!(rm_nas.revoked_grants.contains(&sp_grant_id));
     assert!(rm_nas.revoked_grants.contains(&extra_grant.grant_id));
 
-    let state_after_rm = owner_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let state_after_rm = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
     assert!(
         !state_after_rm
             .subpen_members()
@@ -929,7 +1011,11 @@ async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance
             .is_some_and(|s| s.contains(&srv_pk))
     );
     assert!(state_after_rm.revoked_grants().contains(&sp_grant_id));
-    assert!(state_after_rm.revoked_grants().contains(&extra_grant.grant_id));
+    assert!(
+        state_after_rm
+            .revoked_grants()
+            .contains(&extra_grant.grant_id)
+    );
 
     // Owner's RootPen auto-renew for `nas` stays intact, while Sub-Pen auto-renew records are cleared!
     let rec = owner_store.get_pen(&fx.group_id).unwrap();
@@ -997,11 +1083,7 @@ fn wildcard_self_listener_blocks_rfc1918_and_ula_targets_in_cli_validation() {
             "CLI wildcard self-listener MUST block web target {blocked_web}"
         );
     }
-    for blocked_game in [
-        "192.168.1.50:7842",
-        "[fd00::1]:7842",
-        "192.168.1.50:7843",
-    ] {
+    for blocked_game in ["192.168.1.50:7842", "[fd00::1]:7842", "192.168.1.50:7843"] {
         assert!(
             validate_game_target(GameProtocol::Udp, blocked_game, &policy).is_err(),
             "CLI wildcard self-listener MUST block game target {blocked_game}"
@@ -1031,8 +1113,9 @@ fn signal_hostd_sighup_rejects_pid_overflow_and_self_pid_and_save_preserves_exis
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let err = signal_hostd_sighup(&pid_file)
-            .expect_err(&format!("unsafe PID {bad_pid} MUST be refused before /bin/kill"));
+        let err = signal_hostd_sighup(&pid_file).expect_err(&format!(
+            "unsafe PID {bad_pid} MUST be refused before /bin/kill"
+        ));
         assert!(
             err.to_string().contains("refusing to signal unsafe PID"),
             "unexpected error for PID {bad_pid}: {err}"
@@ -1050,29 +1133,51 @@ fn signal_hostd_sighup_rejects_pid_overflow_and_self_pid_and_save_preserves_exis
         std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let direct_shares = existing_parent.join("shares.json");
-        save_local_shares_file(&direct_shares, &LocalSharesFile::empty(Some("myfarm".to_owned())))
-            .unwrap();
+        save_local_shares_file(
+            &direct_shares,
+            &LocalSharesFile::empty(Some("myfarm".to_owned())),
+        )
+        .unwrap();
         assert_eq!(
-            std::fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&existing_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755,
             "save_local_shares_file MUST NOT chmod pre-existing parent directory"
         );
         assert_eq!(
-            std::fs::metadata(&direct_shares).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&direct_shares)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
 
         let created_sub = existing_parent.join("newly-created");
         let nested_shares = created_sub.join("shares.json");
-        save_local_shares_file(&nested_shares, &LocalSharesFile::empty(Some("myfarm".to_owned())))
-            .unwrap();
+        save_local_shares_file(
+            &nested_shares,
+            &LocalSharesFile::empty(Some("myfarm".to_owned())),
+        )
+        .unwrap();
         assert_eq!(
-            std::fs::metadata(&created_sub).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&created_sub)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700,
             "newly created directory must be chmod 0700"
         );
         assert_eq!(
-            std::fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&existing_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755,
             "pre-existing ancestor mode must remain untouched"
         );
@@ -1184,12 +1289,12 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
     let state_child = state_dir.join("pens");
     std::fs::create_dir_all(&state_child).unwrap();
     for forbidden in [
-        &tmp,        // ancestor containing state_dir / keys / shares / pid
-        &state_dir,  // state_dir itself
-        &state_child,// inside state_dir
-        &keys_dir,   // keychain dir
-        &shares_dir, // shares_file & cert_status_file parent
-        &pid_dir,    // pid_file parent
+        &tmp,         // ancestor containing state_dir / keys / shares / pid
+        &state_dir,   // state_dir itself
+        &state_child, // inside state_dir
+        &keys_dir,    // keychain dir
+        &shares_dir,  // shares_file & cert_status_file parent
+        &pid_dir,     // pid_file parent
     ] {
         assert!(
             validate_folder_target_with_home(forbidden, &policy, Some(&fake_home)).is_err(),
@@ -1229,6 +1334,8 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
                 target: PublishShareTarget::Folder {
                     root_dir: bad_root.clone(),
                     allow_directory_listing: false,
+                    download_only: false,
+                    trusted_site: false,
                 },
                 display_name: None,
                 shares_file_override: None,
@@ -1357,15 +1464,31 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
     let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(&mut owner_store, &owner_kc, "myfarm", "ops", None, false, true)
-        .await
-        .unwrap();
+    let sp = create_subpen(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        "ops",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let target = parse_pen_target("myfarm/ops").unwrap();
 
     // 1. Add server `nas` to `myfarm/ops` -> becomes member + gets 90d Sub-Pen CertGrant + auto-renew.
-    let added = subpen_add_handle(&mut owner_store, &owner_kc, &target, "nas", false, false, true)
-        .await
-        .unwrap();
+    let added = subpen_add_handle(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        "nas",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(added.added_devices, vec![srv_pk]);
     assert_eq!(added.issued_grants.len(), 1);
     let first_grant_id = added.issued_grants[0];
@@ -1387,7 +1510,9 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
     let rm_idempotent =
         subpen_remove_handle(&mut owner_store, &owner_kc, &target, "nas", false, true)
             .await
-            .expect("subpen_remove_handle must succeed idempotently when grants are already revoked");
+            .expect(
+                "subpen_remove_handle must succeed idempotently when grants are already revoked",
+            );
     assert!(rm_idempotent.revoked_grants.is_empty());
     assert_eq!(rm_idempotent.removed_devices, vec![srv_pk]);
     let state_after_idem = owner_store
@@ -1404,10 +1529,17 @@ async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_p
 
     // 2. Re-add `nas` to `myfarm/ops`, then simulate partial failure where `RevokeGrant` lands
     //    on the registry and the subsequent `SubPenRemoveMember` POST fails with HTTP 503.
-    let re_added =
-        subpen_add_handle(&mut owner_store, &owner_kc, &target, "nas", false, false, true)
-            .await
-            .unwrap();
+    let re_added = subpen_add_handle(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        "nas",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(re_added.issued_grants.len(), 1);
     let second_grant_id = re_added.issued_grants[0];
 

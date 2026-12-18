@@ -30,8 +30,7 @@ use anyhow::{Context, bail};
 use url::Url;
 
 use hogman_dag::{
-    AuthorityState, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, InviteId,
-    compute_key_commit,
+    AuthorityState, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, InviteId, compute_key_commit,
 };
 
 use crate::state::{
@@ -62,8 +61,10 @@ pub use host_shares::{
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
 };
 pub use hostd_config::{
-    InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config,
-    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
+    DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,
+    default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config, init_hostd_config,
+    is_default_prod_registry, refresh_hostd_config_pen_slug_binding,
+    strip_stale_hostd_config_pen_slug_binding,
 };
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{
@@ -106,6 +107,7 @@ pub use sync::{
     FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
     decrypt_latest_directory, fetch_pen_sync_network, prepare_pen_sync,
     sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
+    sync_pen_once_with_hostd_init,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {
@@ -125,9 +127,9 @@ pub fn resolve_pen<'a>(
     {
         return Ok(rec);
     }
-    store.find_by_slug(pen_or_group_id).ok_or_else(|| {
-        anyhow::anyhow!("pen '{pen_or_group_id}' not found in local state")
-    })
+    store
+        .find_by_slug(pen_or_group_id)
+        .ok_or_else(|| anyhow::anyhow!("pen '{pen_or_group_id}' not found in local state"))
 }
 
 /// Parses a 32-hex-char 16-byte [`InviteId`].
@@ -205,7 +207,10 @@ pub fn store_pen_gmk(
 }
 
 /// Loads a pen's persisted `GMK` from `keychain`, if present.
-pub fn load_pen_gmk(keychain: &dyn KeychainStore, group_id: GroupId) -> anyhow::Result<Option<Gmk>> {
+pub fn load_pen_gmk(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<Gmk>> {
     let Some(raw) = keychain.load_secret(&KeychainSlot::pen_gmk(group_id))? else {
         return Ok(None);
     };

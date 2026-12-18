@@ -64,6 +64,19 @@ pub(super) async fn run_update(
             "hogman {} is already up to date (verified release serial {}).",
             outcome.current_version, outcome.release_serial
         );
+    } else if !outcome.updated && outcome.hostd_updated {
+        let hostd_target = outcome
+            .hostd_target_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "hogman-hostd".to_owned());
+        println!(
+            "hogman {} is already up to date; repaired sibling hogman-hostd at {} to {} (serial={}, Ed25519 + ML-DSA-87 + SHA-256 verified).",
+            outcome.current_version,
+            hostd_target,
+            outcome.available_version,
+            outcome.release_serial
+        );
     } else {
         let target = outcome
             .target_path
@@ -74,6 +87,14 @@ pub(super) async fn run_update(
             "Updated hogman {} -> {} at {} (serial={}, Ed25519 + ML-DSA-87 + SHA-256 verified).",
             outcome.current_version, outcome.available_version, target, outcome.release_serial
         );
+        if outcome.hostd_updated {
+            let hostd_target = outcome
+                .hostd_target_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "hogman-hostd".to_owned());
+            println!("Updated sibling hogman-hostd at {hostd_target} (SHA-256 verified).");
+        }
     }
     Ok(())
 }

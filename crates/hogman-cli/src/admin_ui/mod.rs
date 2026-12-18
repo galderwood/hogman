@@ -46,13 +46,15 @@ pub use confirm::{DEFAULT_CONFIRM_TIMEOUT, TerminalOwnerConfirmGate};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use http::{HeaderValue, Request};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -64,7 +66,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cookie_filter::CookieDiscardStream;
 use crate::net_bind::bind_exclusive_loopback;
@@ -98,6 +100,9 @@ pub const DEFAULT_SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 60 *
 
 /// Hard maximum concurrent authenticated Admin UI sessions (`#4423`); a new pairing evicts the oldest.
 pub const MAX_CONCURRENT_SESSIONS: usize = 4;
+
+/// Maximum lifetime of an ephemeral `0600` desktop auto-launch HTML file before forced deletion (10 s).
+pub const DEFAULT_AUTO_LAUNCH_TTL: Duration = Duration::from_secs(10);
 
 /// Errors produced by the Local Admin UI server.
 #[derive(Debug, Error)]
@@ -333,9 +338,21 @@ struct AdminState {
     owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
     action_executor: Option<Arc<dyn AdminActionExecutor>>,
     ws_auth_timeout: Duration,
+    launch_file_path: Mutex<Option<PathBuf>>,
 }
 
 impl AdminState {
+    /// Immediately deletes any registered ephemeral `0600` desktop auto-launch HTML file.
+    pub(super) fn cleanup_launch_file(&self) {
+        let path = self
+            .launch_file_path
+            .lock()
+            .expect("launch_file_path lock poisoned")
+            .take();
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
     /// Reads the effective monotonic Admin UI logout epoch combining in-process invalidation and
     /// `<state_dir>/admin_logout_epoch` (`#4423`). Fails closed (`u64::MAX`) if the on-disk epoch
     /// file fails `0600`/`O_NOFOLLOW`/UID or parse validation.
@@ -440,6 +457,7 @@ impl AdminUiServer {
             owner_confirm_gate: config.owner_confirm_gate,
             action_executor: config.action_executor,
             ws_auth_timeout: config.ws_auth_timeout,
+            launch_file_path: Mutex::new(None),
         });
 
         let max_conns = config.max_connections.clamp(1, MAX_ADMIN_CONNECTIONS);
@@ -545,6 +563,103 @@ impl AdminUiServer {
         &self.initial_pairing_code
     }
 
+    /// Writes a strictly owner-only (`0600`, `O_NOFOLLOW`) temporary HTML auto-POST launcher file
+    /// under `state_dir` (`admin-launch-<rand>.html`) targeting `POST /pair` with the active
+    /// initial pairing code.
+    ///
+    /// The file is guaranteed to be deleted immediately upon successful pairing (`POST /pair` or
+    /// `POST /api/login`), after `auto_delete_after` (e.g. 10 s), and unconditionally on server
+    /// shutdown or [`Drop`].
+    pub fn create_auto_launch_file(
+        &self,
+        state_dir: &Path,
+        auto_delete_after: Duration,
+    ) -> Result<PathBuf, AdminUiError> {
+        std::fs::create_dir_all(state_dir)?;
+        let dir_meta = std::fs::symlink_metadata(state_dir)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(AdminUiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "state_dir must be a non-symlink directory",
+            )));
+        }
+
+        let mut rand_bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut rand_bytes)
+            .map_err(|_| AdminUiError::Entropy)?;
+        let file_name = format!("admin-launch-{}.html", hex::encode(rand_bytes));
+        rand_bytes.zeroize();
+        let launch_path = state_dir.join(file_name);
+
+        let pair_url = format!("http://127.0.0.1:{}/pair", self.local_addr.port());
+        let html = html::render_auto_launch_html(&pair_url, &self.initial_pairing_code);
+
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(crate::state::unix_o_nofollow());
+            }
+            let mut f = opts.open(&launch_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(html.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&launch_path);
+            return Err(AdminUiError::Io(err));
+        }
+
+        // Replace any previously registered launcher file and delete the old one immediately.
+        let prev = {
+            let mut guard = self
+                .state
+                .launch_file_path
+                .lock()
+                .expect("launch_file_path lock poisoned");
+            guard.replace(launch_path.clone())
+        };
+        if let Some(old_path) = prev {
+            let _ = std::fs::remove_file(old_path);
+        }
+
+        // Guarantee cleanup after `auto_delete_after` even if the browser never submits.
+        let timer_state = Arc::clone(&self.state);
+        let timer_cancel = self.cancel.clone();
+        let expected_path = launch_path.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = timer_cancel.cancelled() => {}
+                _ = tokio::time::sleep(auto_delete_after) => {}
+            }
+            let mut guard = timer_state
+                .launch_file_path
+                .lock()
+                .expect("launch_file_path lock poisoned");
+            if guard.as_ref() == Some(&expected_path) {
+                guard.take();
+            }
+            drop(guard);
+            let _ = std::fs::remove_file(&expected_path);
+        });
+
+        Ok(launch_path)
+    }
+
+    /// Immediately deletes any active ephemeral `0600` desktop auto-launch HTML file.
+    pub fn cleanup_launch_file(&self) {
+        self.state.cleanup_launch_file();
+    }
+
     /// Forces regeneration of a fresh single-use 80-bit pairing code and clears lockout state.
     pub fn regenerate_pairing_code(&self) -> Result<Zeroizing<String>, AdminUiError> {
         self.state.pairing.regenerate()
@@ -598,6 +713,7 @@ impl AdminUiServer {
 
     /// Gracefully stops the Admin UI server and active WebSocket sessions when held via `Arc`.
     pub async fn shutdown_ref(&self) {
+        self.state.cleanup_launch_file();
         self.cancel.cancel();
         let task = self
             .server_task
@@ -617,6 +733,7 @@ impl AdminUiServer {
 
 impl Drop for AdminUiServer {
     fn drop(&mut self) {
+        self.state.cleanup_launch_file();
         self.cancel.cancel();
     }
 }

@@ -18,15 +18,21 @@ use super::actions::{
     RemoveShareActionRequest, SyncPenActionRequest, build_fallback_action_prompt,
 };
 use super::auth::{
-    PairingVerifyResult, extract_bearer_token, verify_exact_host,
+    PairingVerifyResult, extract_bearer_token, verify_exact_host, verify_pair_form_headers,
     verify_same_origin_browser_headers,
 };
-use super::html::{ADMIN_APP_JS, ADMIN_INDEX_HTML, ADMIN_STYLE_CSS};
+use super::html::{
+    ADMIN_APP_JS, ADMIN_INDEX_HTML, ADMIN_PAIR_BOOTSTRAP_JS, ADMIN_STYLE_CSS,
+    render_pair_bootstrap_html, render_pair_error_html,
+};
 use super::ws::handle_ws_upgrade;
 use super::{AdminState, OwnerConfirmDecision, OwnerMutationKind, OwnerMutationRequest};
 
 /// Maximum JSON request body size accepted by Admin API endpoints (16 KiB).
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024;
+
+/// Maximum form-urlencoded request body size accepted by `POST /pair` (1 KiB).
+const MAX_PAIR_BODY_BYTES: usize = 1024;
 
 /// Non-standard `X-Frame-Options` header name.
 const HEADER_X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
@@ -156,6 +162,13 @@ async fn handle_admin_request_inner(
             &state,
             ADMIN_STYLE_CSS,
         ),
+        (Method::GET, "/pair-bootstrap.js") => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            &state,
+            ADMIN_PAIR_BOOTSTRAP_JS,
+        ),
+        (Method::POST, "/pair") => handle_pair_form(req, &state).await,
         (Method::POST, "/api/login") => handle_login(req, &state).await,
         (Method::POST, "/api/logout") => handle_logout(req, &state),
         (Method::GET, "/api/status") => handle_status(&req, &state),
@@ -224,9 +237,12 @@ async fn handle_admin_request_inner(
             .await
         }
         (Method::POST, "/api/actions/sync") => {
-            handle_action(req, &state, "SyncPenActionRequest", |exec, p: SyncPenActionRequest| {
-                exec.sync_pen(p)
-            })
+            handle_action(
+                req,
+                &state,
+                "SyncPenActionRequest",
+                |exec, p: SyncPenActionRequest| exec.sync_pen(p),
+            )
             .await
         }
         (Method::GET, "/api/ws") => handle_ws_upgrade(req, state, conn_permit, cancel),
@@ -243,10 +259,17 @@ async fn handle_login(req: Request<Incoming>, state: &AdminState) -> Response<Fu
         );
     }
 
-    let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES).collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return error_json(state, StatusCode::PAYLOAD_TOO_LARGE, "login payload too large");
+            return error_json(
+                state,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "login payload too large",
+            );
         }
     };
 
@@ -263,6 +286,7 @@ async fn handle_login(req: Request<Incoming>, state: &AdminState) -> Response<Fu
 
     match state.pairing.verify_and_consume(&parsed.code) {
         PairingVerifyResult::Valid => {
+            state.cleanup_launch_file();
             let logout_epoch = state.current_logout_epoch();
             if logout_epoch == u64::MAX {
                 return error_json(
@@ -300,8 +324,9 @@ async fn handle_login(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             StatusCode::TOO_MANY_REQUESTS,
             state,
             &ErrorBody {
-                error: "pairing code invalidated after 5 failed attempts; regenerate via CLI or tray"
-                    .to_string(),
+                error:
+                    "pairing code invalidated after 5 failed attempts; regenerate via CLI or tray"
+                        .to_string(),
                 remaining_attempts: Some(0),
                 regeneration_required: Some(true),
             },
@@ -315,6 +340,137 @@ async fn handle_login(req: Request<Incoming>, state: &AdminState) -> Response<Fu
                 remaining_attempts: None,
                 regeneration_required: Some(true),
             },
+        ),
+    }
+}
+
+fn owned_html_response(
+    status: StatusCode,
+    state: &AdminState,
+    body: String,
+) -> Response<Full<Bytes>> {
+    with_security_headers(Response::builder().status(status), state)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )
+        .body(Full::new(Bytes::from(body)))
+        .expect("valid HTML response")
+}
+
+/// Hardened one-shot form pairing endpoint (`POST /pair`) used by the ephemeral `0600`
+/// desktop auto-launch HTML file.
+///
+/// Allows `Origin: null` (required for `file://` form POST) ONLY here, enforces bounded
+/// `<= 1 KiB` `application/x-www-form-urlencoded` body, atomically consumes the single-use
+/// pairing code in constant time, deletes the temp launcher file immediately, and returns
+/// a strict-CSP HTML bootstrap page loading `/pair-bootstrap.js` (zero cookies, zero inline JS).
+async fn handle_pair_form(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
+    if !verify_pair_form_headers(&req, &state.expected_origin) {
+        return owned_html_response(
+            StatusCode::FORBIDDEN,
+            state,
+            render_pair_error_html(
+                "POST /pair requires Origin: null (local launch file) or exact same-origin navigation",
+            ),
+        );
+    }
+
+    let content_type_ok = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| {
+            mime.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !content_type_ok {
+        return owned_html_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            state,
+            render_pair_error_html("Content-Type must be application/x-www-form-urlencoded"),
+        );
+    }
+
+    let body_bytes = match Limited::new(req.into_body(), MAX_PAIR_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return owned_html_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                state,
+                render_pair_error_html("pairing form payload exceeds 1 KiB limit"),
+            );
+        }
+    };
+
+    let mut code: Option<Zeroizing<String>> = None;
+    for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+        if k == "code" {
+            if code.is_some() {
+                return owned_html_response(
+                    StatusCode::BAD_REQUEST,
+                    state,
+                    render_pair_error_html("duplicate pairing code field"),
+                );
+            }
+            code = Some(Zeroizing::new(v.into_owned()));
+        }
+    }
+    let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
+        return owned_html_response(
+            StatusCode::BAD_REQUEST,
+            state,
+            render_pair_error_html("missing pairing code"),
+        );
+    };
+
+    match state.pairing.verify_and_consume(&code) {
+        PairingVerifyResult::Valid => {
+            state.cleanup_launch_file();
+            let logout_epoch = state.current_logout_epoch();
+            if logout_epoch == u64::MAX {
+                return owned_html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    state,
+                    render_pair_error_html(
+                        "admin_logout_epoch state file failed security validation",
+                    ),
+                );
+            }
+            match state.sessions.issue_session(logout_epoch) {
+                Ok(token) => {
+                    let html = render_pair_bootstrap_html(&token);
+                    owned_html_response(StatusCode::OK, state, (*html).clone())
+                }
+                Err(_) => owned_html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    state,
+                    render_pair_error_html("failed generating session token"),
+                ),
+            }
+        }
+        PairingVerifyResult::Invalid { .. } => owned_html_response(
+            StatusCode::UNAUTHORIZED,
+            state,
+            render_pair_error_html("Invalid pairing code."),
+        ),
+        PairingVerifyResult::LockedOutInvalidated => owned_html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            state,
+            render_pair_error_html(
+                "Pairing code invalidated after 5 failed attempts; regenerate via CLI or tray.",
+            ),
+        ),
+        PairingVerifyResult::ExpiredOrConsumed => owned_html_response(
+            StatusCode::UNAUTHORIZED,
+            state,
+            render_pair_error_html(
+                "Pairing code expired or already used; regenerate via CLI or tray.",
+            ),
         ),
     }
 }
@@ -354,7 +510,11 @@ fn handle_status(req: &Request<Incoming>, state: &AdminState) -> Response<Full<B
     json_response(StatusCode::OK, state, &snapshot)
 }
 
-fn error_json(state: &AdminState, status: StatusCode, msg: impl Into<String>) -> Response<Full<Bytes>> {
+fn error_json(
+    state: &AdminState,
+    status: StatusCode,
+    msg: impl Into<String>,
+) -> Response<Full<Bytes>> {
     json_response(
         status,
         state,
@@ -395,7 +555,10 @@ async fn parse_authenticated_json_post<T: DeserializeOwned>(
         ));
     }
 
-    let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES).collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             return Err(error_json(
@@ -469,7 +632,10 @@ where
     };
 
     let prepared = if let Some(ref exec) = state.action_executor {
-        match exec.prepare_action_prompt(make_prompt_input(&payload)).await {
+        match exec
+            .prepare_action_prompt(make_prompt_input(&payload))
+            .await
+        {
             Ok(p) => p,
             Err(err) => return error_json(state, err.status_code(), err.message()),
         }
@@ -512,13 +678,16 @@ where
 }
 
 async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
-    let (token, raw_mutation) =
-        match parse_authenticated_json_post::<OwnerMutationRequest>(req, state, "OwnerMutationRequest")
-            .await
-        {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
-        };
+    let (token, raw_mutation) = match parse_authenticated_json_post::<OwnerMutationRequest>(
+        req,
+        state,
+        "OwnerMutationRequest",
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
 
     // Always construct the confirmation prompt server-side, ignoring any browser-supplied
     // `summary` or `reactivated_devices`.

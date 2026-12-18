@@ -1,6 +1,7 @@
 //! Native Messaging wire protocol types, `u32 LE` JSON framing, and the strictly
 //! read-only stdio request/watch loop.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -13,7 +14,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
+use hogman_dag::names::{
+    ShareLabel, validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
+};
+use hogman_dag::validate_directory_display_str;
 
 use super::{
     MAX_INCOMING_NATIVE_FRAME_BYTES, MAX_OUTGOING_NATIVE_FRAME_BYTES, NATIVE_HOST_PROTOCOL_VERSION,
@@ -22,6 +26,103 @@ use super::{
 
 /// Bounded capacity for complete incoming Native Messaging frames forwarded from the reader task.
 const NATIVE_FRAME_CHANNEL_CAPACITY: usize = 16;
+
+/// Maximum number of verified read-only HTTP(S) shares included per pen in a single
+/// [`NativeHostSnapshot`]. Keeps snapshots comfortably within both local daemon IPC
+/// (`256 KiB`) and Chrome Native Messaging (`1 MiB`) frame budgets.
+pub const MAX_NATIVE_SHARES_PER_PEN: usize = 64;
+
+/// One verified read-only HTTP(S) share entry exposed to the Chrome/Firefox browser extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeShareEntry {
+    pub name: String,
+    pub display_name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpen: Option<String>,
+}
+
+impl NativeShareEntry {
+    /// Constructs and validates a read-only share entry bound strictly to `(pen, apex)`.
+    pub fn new(
+        name: impl Into<String>,
+        display_name: impl Into<String>,
+        subpen: Option<String>,
+        pen: &str,
+        apex: &str,
+    ) -> Result<Self, NativeHostError> {
+        let name = name.into();
+        let display_name = display_name.into();
+        let label = ShareLabel::new(&name, subpen.as_deref(), pen)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        let fqdn = label
+            .to_fqdn(apex)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        let entry = Self {
+            name,
+            display_name,
+            url: format!("https://{fqdn}/"),
+            subpen,
+        };
+        entry.validate_for_pen(pen, apex)?;
+        Ok(entry)
+    }
+
+    /// Validates that this share's slugs, display name, and canonical `https://<fqdn>/` URL
+    /// strictly match `(pen, apex)` with no whitespace, control chars, or cross-pen injection.
+    pub fn validate_for_pen(&self, pen: &str, apex: &str) -> Result<(), NativeHostError> {
+        validate_share_slug(&self.name)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        if let Some(ref sp) = self.subpen {
+            validate_subpen_slug(sp)
+                .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(NativeHostError::InvalidSnapshot(
+                "share display_name must not be empty".to_owned(),
+            ));
+        }
+        validate_directory_display_str("share.display_name", &self.display_name)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+
+        if self
+            .url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+            || self
+                .url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(NativeHostError::InvalidSnapshot(format!(
+                "share url {:?} must not contain whitespace or control characters",
+                self.url
+            )));
+        }
+        let Some(host) = self
+            .url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.strip_suffix('/'))
+        else {
+            return Err(NativeHostError::InvalidSnapshot(format!(
+                "share url {:?} must start with https:// and end with /",
+                self.url
+            )));
+        };
+        let parsed = ShareLabel::parse_fqdn(host, apex)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        if parsed.pen() != pen
+            || parsed.share() != self.name
+            || parsed.subpen() != self.subpen.as_deref()
+        {
+            return Err(NativeHostError::InvalidSnapshot(format!(
+                "share url {:?} does not match share={:?} subpen={:?} pen={:?} apex={:?}",
+                self.url, self.name, self.subpen, pen, apex
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// One active pen entry pushed read-only to the Chrome/Firefox browser extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,10 +133,20 @@ pub struct NativePenEntry {
     pub up: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub quarantined: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<NativeShareEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shares_omitted: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub share_count: u32,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl NativePenEntry {
@@ -48,16 +159,17 @@ impl NativePenEntry {
     ) -> Result<Self, NativeHostError> {
         let pen = pen.into();
         let apex = apex.into();
-        validate_pen_slug(&pen)
-            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
-        validate_pen_apex(&apex)
-            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        validate_pen_slug(&pen).map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        validate_pen_apex(&apex).map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
         Ok(Self {
             pen,
             apex,
             port,
             up,
             quarantined: false,
+            shares: Vec::new(),
+            shares_omitted: false,
+            share_count: 0,
         })
     }
 }
@@ -89,15 +201,96 @@ impl NativeHostSnapshot {
         }
     }
 
-    /// Sanitizes and validates every pen entry in this snapshot.
+    /// Sanitizes and validates every pen entry and share entry in this snapshot.
     pub fn validate(&self) -> Result<(), NativeHostError> {
         for entry in &self.pens {
             validate_pen_slug(&entry.pen)
                 .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
             validate_pen_apex(&entry.apex)
                 .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+            if entry.shares.len() > MAX_NATIVE_SHARES_PER_PEN {
+                return Err(NativeHostError::InvalidSnapshot(format!(
+                    "pen {:?} exposes {} shares, exceeding maximum {}",
+                    entry.pen,
+                    entry.shares.len(),
+                    MAX_NATIVE_SHARES_PER_PEN
+                )));
+            }
+            if entry.shares_omitted {
+                if !entry.shares.is_empty() {
+                    return Err(NativeHostError::InvalidSnapshot(format!(
+                        "pen {:?} sets shares_omitted=true but still carries {} shares",
+                        entry.pen,
+                        entry.shares.len()
+                    )));
+                }
+                if entry.share_count == 0 {
+                    return Err(NativeHostError::InvalidSnapshot(format!(
+                        "pen {:?} sets shares_omitted=true with share_count=0",
+                        entry.pen
+                    )));
+                }
+            } else if entry.share_count > 0 && entry.share_count as usize != entry.shares.len() {
+                return Err(NativeHostError::InvalidSnapshot(format!(
+                    "pen {:?} reports share_count={} but carries {} shares",
+                    entry.pen,
+                    entry.share_count,
+                    entry.shares.len()
+                )));
+            }
+            let mut seen_urls = HashSet::with_capacity(entry.shares.len());
+            for share in &entry.shares {
+                share.validate_for_pen(&entry.pen, &entry.apex)?;
+                if !seen_urls.insert(share.url.as_str()) {
+                    return Err(NativeHostError::InvalidSnapshot(format!(
+                        "pen {:?} contains duplicate share url {:?}",
+                        entry.pen, share.url
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Omits whole-pen `shares` lists (never partially truncating any pen's shares) so
+    /// every pen obeys [`MAX_NATIVE_SHARES_PER_PEN`] and the serialized JSON snapshot fits
+    /// cleanly within `max_bytes` while keeping every pen port-discovery entry intact.
+    pub fn omit_shares_to_fit(&mut self, max_bytes: usize) {
+        let cap = max_bytes.min(MAX_OUTGOING_NATIVE_FRAME_BYTES);
+        for entry in &mut self.pens {
+            if entry.shares.len() > MAX_NATIVE_SHARES_PER_PEN {
+                let total = entry
+                    .share_count
+                    .max(u32::try_from(entry.shares.len()).unwrap_or(u32::MAX));
+                entry.shares.clear();
+                entry.shares_omitted = true;
+                entry.share_count = total;
+            } else if entry.shares_omitted {
+                let total = entry
+                    .share_count
+                    .max(u32::try_from(entry.shares.len()).unwrap_or(u32::MAX));
+                entry.shares.clear();
+                entry.share_count = total;
+            } else {
+                entry.share_count = u32::try_from(entry.shares.len()).unwrap_or(u32::MAX);
+            }
+        }
+        while serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() > cap) {
+            let Some((idx, _)) = self
+                .pens
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.shares.is_empty())
+                .max_by_key(|(_, p)| p.shares.len())
+            else {
+                break;
+            };
+            let entry = &mut self.pens[idx];
+            let original_len = u32::try_from(entry.shares.len()).unwrap_or(u32::MAX);
+            entry.shares.clear();
+            entry.shares_omitted = true;
+            entry.share_count = entry.share_count.max(original_len);
+        }
     }
 }
 
@@ -211,10 +404,9 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let (frame_tx, mut frame_rx) =
-        tokio::sync::mpsc::channel::<Result<Vec<u8>, NativeHostError>>(
-            NATIVE_FRAME_CHANNEL_CAPACITY,
-        );
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, NativeHostError>>(
+        NATIVE_FRAME_CHANNEL_CAPACITY,
+    );
     let reader_cancel = cancel.clone();
     let reader_task = tokio::spawn(async move {
         loop {

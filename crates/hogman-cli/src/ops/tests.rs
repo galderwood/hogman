@@ -12,9 +12,9 @@ use url::Url;
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
     GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot, SubPenId,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key, encrypt_directory,
-    sign_device_pop, wrap_gmk,
+    PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot, SubPenId, UnsignedLogEntry,
+    WrapAlg, compute_key_commit, derive_pen_transport_key, encrypt_directory, sign_device_pop,
+    wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
@@ -67,9 +67,11 @@ fn build_active_host_pen_fixture(
     registry_url: Url,
 ) -> PenFixture {
     let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) =
-        GeneratedRecoveryBundle::generate_for_genesis(&sk_owner.public_key(), WrapAlg::X25519MlKem768)
-            .unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
     let master_seed = load_or_init_master_seed(keychain).unwrap();
     let sk_host_transport = derive_pen_transport_key(&master_seed, &group_id);
     let dev_pk = sk_host_transport.public_key();
@@ -102,16 +104,8 @@ fn build_active_host_pen_fixture(
             device_name: "host-box".to_owned(),
         },
     );
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &dir,
-    )
-    .unwrap();
+    let enc_dir =
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
 
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -255,7 +249,11 @@ fn init_hostd_config_rejects_identical_and_normalized_out_and_key_paths() {
         },
     )
     .expect_err("normalized identical --out and --key-out must fail closed");
-    assert!(err_equiv.to_string().contains("must not refer to the same path"));
+    assert!(
+        err_equiv
+            .to_string()
+            .contains("must not refer to the same path")
+    );
     assert!(!same_path.exists());
 
     // 3. Distinct valid paths succeed with strict 0600 permissions on Unix.
@@ -284,8 +282,14 @@ fn init_hostd_config_rejects_identical_and_normalized_out_and_key_paths() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
 
@@ -331,7 +335,12 @@ fn init_hostd_config_rejects_existing_symlinks_and_leaves_targets_untouched() {
     .expect_err("symlink --key-out must fail closed");
     assert!(err_key.to_string().contains("symlink"), "got: {err_key}");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-sentinel");
-    assert!(std::fs::symlink_metadata(&key_symlink).unwrap().file_type().is_symlink());
+    assert!(
+        std::fs::symlink_metadata(&key_symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(!cfg_fresh.exists());
 
     // 2. Existing symlink at --out fails closed; sentinel untouched & --key-out not created.
@@ -357,7 +366,12 @@ fn init_hostd_config_rejects_existing_symlinks_and_leaves_targets_untouched() {
     .expect_err("symlink --out must fail closed");
     assert!(err_cfg.to_string().contains("symlink"), "got: {err_cfg}");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-sentinel");
-    assert!(std::fs::symlink_metadata(&cfg_symlink).unwrap().file_type().is_symlink());
+    assert!(
+        std::fs::symlink_metadata(&cfg_symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(!key_fresh.exists());
 
     // 3. Symlinked parent directory also fails closed without writing into the real target dir.
@@ -382,7 +396,10 @@ fn init_hostd_config_rejects_existing_symlinks_and_leaves_targets_untouched() {
         },
     )
     .expect_err("symlink parent directory must fail closed");
-    assert!(err_parent.to_string().contains("symlink"), "got: {err_parent}");
+    assert!(
+        err_parent.to_string().contains("symlink"),
+        "got: {err_parent}"
+    );
     assert!(!real_parent.join("hostd-c.key").exists());
 }
 
@@ -413,18 +430,11 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
             grant_id: None,
         },
     );
-    let cbor_v1 = SignedDirectorySnapshot::sign(
-        &fix.sk_owner,
-        fix.group_id,
-        1,
-        1,
-        1,
-        &fix.gmk,
-        &snap_v1,
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
+    let cbor_v1 =
+        SignedDirectorySnapshot::sign(&fix.sk_owner, fix.group_id, 1, 1, 1, &fix.gmk, &snap_v1)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
 
     let mut snap_v3 = snap_v1.clone();
     snap_v3.shares.insert(
@@ -437,18 +447,11 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
             grant_id: None,
         },
     );
-    let cbor_v3 = SignedDirectorySnapshot::sign(
-        &fix.sk_owner,
-        fix.group_id,
-        1,
-        1,
-        3,
-        &fix.gmk,
-        &snap_v3,
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
+    let cbor_v3 =
+        SignedDirectorySnapshot::sign(&fix.sk_owner, fix.group_id, 1, 1, 3, &fix.gmk, &snap_v3)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
 
     let serve_seq = Arc::new(AtomicU64::new(1));
     let serve_seq_srv = Arc::clone(&serve_seq);
@@ -492,16 +495,11 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
     let client = RegistryClient::new(registry_url, true).unwrap();
 
     // Registry serving dir_seq=1 < pinned directory_seq=2 MUST fail closed!
-    let err = load_or_hydrate_directory(
-        &store,
-        &keychain,
-        &fix.state,
-        Some(&client),
-        &fix.sk_owner,
-    )
-    .await
-    .err()
-    .expect("dir_seq=1 < pinned 2 must fail closed");
+    let err =
+        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+            .await
+            .err()
+            .expect("dir_seq=1 < pinned 2 must fail closed");
     assert!(
         err.to_string().contains("directory rollback detected"),
         "expected rollback error, got: {err}"
@@ -509,15 +507,10 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
 
     // Registry serving dir_seq=3 >= pinned 2 succeeds and reports hydrated dir_seq=3!
     serve_seq.store(3, Ordering::SeqCst);
-    let hydrated = load_or_hydrate_directory(
-        &store,
-        &keychain,
-        &fix.state,
-        Some(&client),
-        &fix.sk_owner,
-    )
-    .await
-    .expect("dir_seq=3 >= pinned 2 should hydrate cleanly");
+    let hydrated =
+        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+            .await
+            .expect("dir_seq=3 >= pinned 2 should hydrate cleanly");
     assert_eq!(hydrated.dir_seq, 3);
     assert!(hydrated.snapshot.shares.contains_key("fresh--myfarm"));
 
@@ -703,7 +696,11 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].share_slug, "app");
     assert_eq!(listed[0].fqdn, "app--myfarm.pens.example");
-    assert!(!listed.iter().any(|s| s.fqdn.contains("evil.com") || s.url.contains("evil.com")));
+    assert!(
+        !listed
+            .iter()
+            .any(|s| s.fqdn.contains("evil.com") || s.url.contains("evil.com"))
+    );
     assert!(!listed.iter().any(|s| s.share_key == "mismatch--myfarm"));
 }
 
@@ -747,7 +744,8 @@ async fn b_l1_add_share_rejects_control_and_bidi_display_names() {
 }
 
 #[tokio::test]
-async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_hosts_on_prev_epoch() {
+async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_hosts_on_prev_epoch()
+ {
     let work = TempDirGuard::new("bl2-dir-404");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -769,7 +767,8 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
             tokio::spawn(async move {
                 let mut req_buf = [0u8; 2048];
                 let _ = tcp.read(&mut req_buf).await;
-                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let resp =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = tcp.write_all(resp.as_bytes()).await;
                 let _ = tcp.flush().await;
             });
@@ -788,16 +787,11 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
     rec.directory_seq = 2;
     store.upsert_pen(rec).unwrap();
 
-    let err = load_or_hydrate_directory(
-        &store,
-        &keychain,
-        &fix.state,
-        Some(&client),
-        &fix.sk_owner,
-    )
-    .await
-    .err()
-    .expect("404 with missing local directory and directory_seq > 0 must fail closed");
+    let err =
+        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+            .await
+            .err()
+            .expect("404 with missing local directory and directory_seq > 0 must fail closed");
     assert!(
         err.to_string()
             .contains("directory unavailable; refusing to overwrite existing directory"),
@@ -968,7 +962,7 @@ async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pin
 
 #[tokio::test]
 async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_refreshes_hostd_config()
-{
+ {
     use clap::Parser;
     use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
 
@@ -1268,10 +1262,10 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
 
 #[tokio::test]
 async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() {
-    use clap::Parser;
+    use super::{collect_directory_relay_urls, create_invite, set_pen_relays, sync_pen_once};
     use crate::cli::{Cli, run_cli};
     use crate::state::LocalFileKeychain;
-    use super::{collect_directory_relay_urls, create_invite, set_pen_relays, sync_pen_once};
+    use clap::Parser;
 
     // 1. B4 (D-56): collect_directory_relay_urls strictly rejects >8, invalid URLs, and duplicates.
     let nine_relays: Vec<Url> = (1..=9)
@@ -1279,7 +1273,10 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         .collect();
     let too_many_err = collect_directory_relay_urls(&nine_relays)
         .expect_err("more than 8 relay URLs must fail closed (zero silent truncation)");
-    assert!(too_many_err.to_string().contains("maximum"), "{too_many_err}");
+    assert!(
+        too_many_err.to_string().contains("maximum"),
+        "{too_many_err}"
+    );
 
     let invalid_http = vec![Url::parse("http://127.0.0.1:3340").unwrap()];
     assert!(
@@ -1338,7 +1335,9 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "--no-browser-setup",
     ])
     .unwrap();
-    run_cli(init_cli).await.expect("default init without --relay succeeds");
+    run_cli(init_cli)
+        .await
+        .expect("default init without --relay succeeds");
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
@@ -1353,7 +1352,11 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "unsigned registry relay stays active/advisory only"
     );
     assert!(
-        rec.directory.as_ref().unwrap().allowed_relay_urls.is_empty(),
+        rec.directory
+            .as_ref()
+            .unwrap()
+            .allowed_relay_urls
+            .is_empty(),
         "Genesis directory must NOT embed unsigned registry relays"
     );
 
@@ -1415,15 +1418,29 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
 
     // 3. `hogman pen set-relays` validates, signs, and publishes explicit HTTPS relays, and rejects >8 or invalid URLs!
     assert!(
-        set_pen_relays(&mut store, &keychain, "cleanfarm", &nine_relays, false, true)
-            .await
-            .is_err(),
+        set_pen_relays(
+            &mut store,
+            &keychain,
+            "cleanfarm",
+            &nine_relays,
+            false,
+            true
+        )
+        .await
+        .is_err(),
         "set_pen_relays with >8 relays must return explicit error"
     );
     assert!(
-        set_pen_relays(&mut store, &keychain, "cleanfarm", &invalid_http, false, true)
-            .await
-            .is_err(),
+        set_pen_relays(
+            &mut store,
+            &keychain,
+            "cleanfarm",
+            &invalid_http,
+            false,
+            true
+        )
+        .await
+        .is_err(),
         "set_pen_relays with invalid http relay must return explicit error"
     );
 
@@ -1473,7 +1490,9 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "--json",
     ])
     .unwrap();
-    run_cli(show_cli).await.expect("hogman pen relays --json succeeds");
+    run_cli(show_cli)
+        .await
+        .expect("hogman pen relays --json succeeds");
 
     // Syncing ignores the unsigned registry relay while owner-signed relays are set.
     let sync_signed = sync_pen_once(&mut store, &keychain, "cleanfarm", None, false, true)
@@ -1526,12 +1545,12 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
         sign_pen_slug_binding, wrap_gmk,
     };
 
-    use crate::registry_client::WrapUpload;
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
     use super::{
         load_or_init_master_seed, set_pen_relays, store_device_hybrid_kem, store_pen_gmk,
         sync_pen_once, unix_now_secs,
     };
+    use crate::registry_client::WrapUpload;
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
 
     let work = TempDirGuard::new("cutover-4487-epoch-clear");
     let owner_dir = work.path().join("owner");
@@ -1843,4 +1862,241 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     );
 
     registry.shutdown().await;
+}
+
+#[test]
+fn hostd_default_acme_ns1_helpers_distinguish_prod_https_and_http_registries() {
+    use super::{
+        DEFAULT_ACME_NS1_URL, default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config,
+    };
+
+    let prod = Url::parse("https://registry.hogman.network").unwrap();
+    let custom_https = Url::parse("https://registry.custom.example").unwrap();
+    let local_http = Url::parse("http://127.0.0.1:8080").unwrap();
+
+    // `hogman hostd init-config`: defaults to production ACME for any HTTPS registry unless
+    // `--allow-insecure-http` is active or registry is `http://`.
+    assert_eq!(
+        default_acme_ns1_for_init_config(&prod, false)
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://acme.hogman.network/")
+    );
+    assert_eq!(
+        default_acme_ns1_for_init_config(&custom_https, false)
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://acme.hogman.network/")
+    );
+    assert_eq!(default_acme_ns1_for_init_config(&prod, true), None);
+    assert_eq!(default_acme_ns1_for_init_config(&local_http, true), None);
+    assert_eq!(default_acme_ns1_for_init_config(&local_http, false), None);
+
+    // Auto-init during server approval sync: uses production ACME ONLY for default prod registry.
+    assert_eq!(
+        default_acme_ns1_for_auto_init(&prod, false),
+        Some(Url::parse(DEFAULT_ACME_NS1_URL).unwrap())
+    );
+    assert_eq!(default_acme_ns1_for_auto_init(&custom_https, false), None);
+    assert_eq!(default_acme_ns1_for_auto_init(&prod, true), None);
+    assert_eq!(default_acme_ns1_for_auto_init(&local_http, true), None);
+}
+
+#[tokio::test]
+async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only() {
+    use crate::cli::{Cli, run_cli};
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{approve_invite, create_invite, sync_pen_once_with_hostd_init};
+    use crate::state::LocalFileKeychain;
+    use clap::Parser;
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-auto-init-hostd-{}", hex::encode(rnd)));
+    let owner_dir = work.join("owner");
+    let server_dir = work.join("server");
+    let client_dir = work.join("client");
+
+    // 1. Owner initializes a pen.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            owner_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "autohost",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("owner init succeeds");
+
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+
+    // 2. Invite & enroll a SERVER (`--server`) and a PERSONAL client device.
+    let srv_inv = create_invite(
+        &mut owner_store,
+        &owner_kc,
+        "autohost",
+        None,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            server_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &*srv_inv.invite_token_oob,
+            "--handle",
+            "nas",
+            "--server",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("server join succeeds");
+    approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "autohost",
+        &srv_inv.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("owner approves server");
+
+    let cli_inv = create_invite(
+        &mut owner_store,
+        &owner_kc,
+        "autohost",
+        None,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            client_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "join",
+            &*cli_inv.invite_token_oob,
+            "--handle",
+            "bob",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("client join succeeds");
+    approve_invite(
+        &mut owner_store,
+        &owner_kc,
+        "autohost",
+        &cli_inv.invite_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("owner approves client");
+
+    // 3. Personal client sync MUST NOT auto-create hostd.json or hostd.key.
+    let mut cli_store = ClientStore::open(client_dir.clone()).unwrap();
+    let cli_kc = LocalFileKeychain::open(client_dir.join("keys")).unwrap();
+    let (cli_out, cli_auto) =
+        sync_pen_once_with_hostd_init(&mut cli_store, &cli_kc, "autohost", None, false, true)
+            .await
+            .expect("client sync succeeds");
+    assert!(cli_out.gmk_unwrap_ok);
+    assert!(cli_auto.is_none());
+    assert!(!client_dir.join("hostd.json").exists());
+    assert!(!client_dir.join("hostd.key").exists());
+
+    // 4. First server sync after approval MUST auto-create 0600 hostd.json + hostd.key (acme=None for HTTP).
+    let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
+    let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
+    let (srv_out, srv_auto) =
+        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
+            .await
+            .expect("server sync succeeds");
+    assert!(srv_out.gmk_unwrap_ok);
+    let expected_cfg = server_dir.join("hostd.json");
+    let expected_key = server_dir.join("hostd.key");
+    assert!(srv_auto.is_some(), "server sync must auto-init hostd.json");
+    assert!(expected_cfg.exists());
+    assert!(expected_key.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&expected_cfg)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&expected_key)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let cfg_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&expected_cfg).unwrap()).unwrap();
+    assert!(
+        cfg_json.get("acme").is_none(),
+        "local HTTP registry auto-init must keep acme=None"
+    );
+    assert!(
+        srv_store
+            .find_by_slug("autohost")
+            .unwrap()
+            .hostd_config_path
+            .is_some()
+    );
+
+    // 5. Subsequent server sync MUST NOT re-initialize or overwrite existing hostd.json.
+    let (_srv_out2, srv_auto2) =
+        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
+            .await
+            .expect("second server sync succeeds");
+    assert!(srv_auto2.is_none());
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
 }

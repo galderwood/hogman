@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hogman — Pen Home</title>
+<link rel="stylesheet" href="home.css">
+</head>
+<body>
+<div class="page">
+  <header class="top-bar">
+    <div class="brand">
+      <img src="icons/hogman-32.png" alt="" width="24" height="24" class="brand-icon">
+      <h1>Hogman</h1>
+      <span class="subtitle">Pen Home</span>
+    </div>
+    <div class="controls">
+      <input
+        id="search-input"
+        class="search-input"
+        type="search"
+        placeholder="Search shares by name, sub-pen, pen, or URL…"
+        aria-label="Search shares"
+        autocomplete="off"
+      >
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <div id="paused-row" class="banner warn" role="status" hidden>
+    Paused: pen sites (<code>*.p.hogpen.network</code>) are blocked until resumed in the Hogman popup.
+  </div>
+  <div id="selection-notice" class="banner info" role="status" hidden></div>
+
+  <nav id="pen-switcher" class="pen-switcher" aria-label="Enabled pens"></nav>
+  <div id="results-summary" class="results-summary" aria-live="polite"></div>
+
+  <main id="directory" class="directory"></main>
+  <p id="empty" class="empty-state" hidden></p>
+
+  <footer class="ftr">
+    <p>Only pens enabled and active in this browser profile appear here. Manage a pen with <code>hogman admin</code>.</p>
+  </footer>
+</div>
+
+<script type="module" src="home.js"></script>
+</body>
+</html>

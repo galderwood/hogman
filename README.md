@@ -8,18 +8,12 @@ See [docs/v2-architecture.md](docs/v2-architecture.md) for the locked V2 archite
 
 ## Install
 
-Install the signed V2 client binary without `sudo` or UAC:
+Install both signed V2 binaries (`hogman` and `hogman-hostd`) without `sudo` or UAC:
 
 **macOS / Linux:**
 
 ```sh
 curl -fsSL https://hogman.network/install.sh | sh
-```
-
-**macOS / Linux (always-on sharing server — installs both `hogman` and `hogman-hostd`):**
-
-```sh
-curl -fsSL https://hogman.network/install.sh | sh -s -- --server
 ```
 
 **Windows (PowerShell):**

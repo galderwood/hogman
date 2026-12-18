@@ -825,12 +825,13 @@ jobs:
           # exact SHA-256 digest, subject[].name, and Fulcio OIDC sourceRepositoryRef
           # (`refs/heads/main` or `refs/tags/<tag>`).
           verify_subject_and_ref() {
-            local want_name="$1" want_sha="$2" want_tag="$3"
-            python3 -IB - "$want_name" "$want_sha" "$want_tag" <<'PY'
+            local want_name="$1" want_sha="$2" want_tag="$3" att_path="$4"
+            python3 -IB - "$want_name" "$want_sha" "$want_tag" "$att_path" <<'PY'
           import json, sys
-          want_name, want_sha, want_tag = sys.argv[1], sys.argv[2].lower(), sys.argv[3]
+          want_name, want_sha, want_tag, att_path = sys.argv[1], sys.argv[2].lower(), sys.argv[3], sys.argv[4]
           allowed_refs = {"refs/heads/main", f"refs/tags/{want_tag}"}
-          att_list = json.load(sys.stdin)
+          with open(att_path, "r", encoding="utf-8") as fp:
+              att_list = json.load(fp)
           if not isinstance(att_list, list) or not att_list:
               sys.exit(f"promote: empty attestation response for {want_name}")
           matched = False
@@ -854,15 +855,18 @@ jobs:
           PY
           }
 
+          att_file="$work/.att.json"
           for f in "SHA256SUMS" "latest" "hogman-SHA256SUMS" "hogman-SHA256SUMS.sig" "hogman-SHA256SUMS.mldsa87.sig" "install.sh" "install.ps1" "${bins[@]}"; do
             f_sha="$(sha256sum "$work/$f" | awk '{print $1}')"
-            att_json="$(gh attestation verify "$work/$f" \
+            rm -f "$att_file"
+            gh attestation verify "$work/$f" \
               --repo "$GITHUB_REPOSITORY" \
               --deny-self-hosted-runners \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --format json)"
-            verify_subject_and_ref "$f" "$f_sha" "$tag" <<<"$att_json"
+              --format json > "$att_file"
+            verify_subject_and_ref "$f" "$f_sha" "$tag" "$att_file"
           done
+          rm -f "$att_file"
           echo "verified asset digests, subject[].name bindings, and SLSA provenance (release.yml) for $tag"
 
           # Verify GHCR sidecar :$TAG digest matches release notes, SLSA provenance
@@ -873,19 +877,22 @@ jobs:
             || { echo "promote: $image:$tag resolved to $got_tag_digest, expected attested $sidecar_digest" >&2; exit 1; }
 
           sidecar_sha="${sidecar_digest#sha256:}"
-          oci_att_api="$(gh attestation verify "oci://$image@$sidecar_digest" \
+          rm -f "$att_file"
+          gh attestation verify "oci://$image@$sidecar_digest" \
             --repo "$GITHUB_REPOSITORY" \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --format json)"
-          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" <<<"$oci_att_api"
-          oci_att_reg="$(gh attestation verify "oci://$image@$sidecar_digest" \
+            --format json > "$att_file"
+          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
+          rm -f "$att_file"
+          gh attestation verify "oci://$image@$sidecar_digest" \
             --repo "$GITHUB_REPOSITORY" \
             --bundle-from-oci \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --format json)"
-          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" <<<"$oci_att_reg"
+            --format json > "$att_file"
+          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
+          rm -f "$att_file"
 
           insp="$(docker buildx imagetools inspect "$image@$sidecar_digest")"
           grep -q 'linux/amd64' <<<"$insp" || { echo "promote: sidecar manifest list missing linux/amd64" >&2; exit 1; }

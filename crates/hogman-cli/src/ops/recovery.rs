@@ -276,8 +276,8 @@ pub async fn recover_rotate_owner(
     // network I/O; promote both pending keys to active slots ONLY once accepted by registry
     // (or immediately in --offline mode) so a transient network failure never clobbers the
     // active epoch's owner key material.
-    store_pending_owner_secret_key(keychain, rec.group_id, &sk_owner_new)?;
-    store_pending_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)?;
+    store_pending_owner_secret_key(keychain, rec.group_id, new_owner_epoch, &sk_owner_new)?;
+    store_pending_owner_kem_keypair(keychain, rec.group_id, new_owner_epoch, &owner_kem_new)?;
     store.persist_pending_op(&rotate_entry)?;
 
     let mut registry_synced = false;

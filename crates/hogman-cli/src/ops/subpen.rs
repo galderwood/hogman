@@ -477,6 +477,57 @@ pub async fn subpen_add_target(
             .get(&subpen_id)
             .is_some_and(|set| set.contains(&cand.device_pubkey));
 
+        // Low 3: Before adding a server/host to a Sub-Pen, revoke any stray raw `(host, subpen)`
+        // grants in `state.active_grants()` (e.g. left behind by v0.2.1 `IssueCertGrant` without
+        // `SubPenAddMember` or an older `subpen remove`) so re-adding never revives a stale grant.
+        if is_explicit_server_mode && cand.is_host && !already_member {
+            let mut stray_subpen_grants: Vec<GrantId> = state
+                .active_grants()
+                .iter()
+                .filter(|(_, g)| {
+                    g.host_pubkey == cand.device_pubkey
+                        && matches!(
+                            g.scope,
+                            CertGrantScope::SubPen { subpen_id: g_sp, .. } if g_sp == subpen_id
+                        )
+                })
+                .map(|(gid, _)| *gid)
+                .collect();
+            stray_subpen_grants.sort();
+
+            for grant_id in stray_subpen_grants {
+                let revoke_entry = UnsignedLogEntry {
+                    protocol_version: PROTOCOL_VERSION,
+                    group_id: rec.group_id,
+                    seq: state.head_seq() + 1,
+                    prev_hash: state.head_hash(),
+                    owner_epoch: state.owner_epoch(),
+                    recovery_epoch: state.recovery_epoch(),
+                    author: signer_sk.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: None,
+                    op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+                }
+                .sign(&signer_sk)?;
+                let mut next_state = state.clone();
+                next_state.apply_entry(revoke_entry.clone(), None)?;
+                store.persist_pending_op(&revoke_entry)?;
+                if let Some(ref client) = client_opt {
+                    if let Err(err) = client
+                        .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
+                        .await
+                    {
+                        let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
+                        return Err(err.into());
+                    }
+                    store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
+                    registry_synced = true;
+                }
+                state = next_state;
+            }
+        }
+
         if !already_member {
             let entry = UnsignedLogEntry {
                 protocol_version: PROTOCOL_VERSION,
@@ -666,7 +717,11 @@ pub async fn subpen_remove_target(
             .get(&subpen_id)
             .is_some_and(|set| set.contains(&cand.device_pubkey));
 
-        if is_member && state.is_subpen_admin_active(&cand.device_pubkey, &subpen_id) {
+        let target_is_subpen_admin = state
+            .subpen_admins()
+            .get(&subpen_id)
+            .is_some_and(|set| set.contains(&cand.device_pubkey));
+        if is_member && target_is_subpen_admin {
             if !revoked_grants.is_empty() || !removed_devices.is_empty() {
                 let _ = persist_subpen_remove_state(
                     store,

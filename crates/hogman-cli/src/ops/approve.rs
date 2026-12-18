@@ -32,6 +32,10 @@ use super::{
 /// Automatic Root-Pen ACME `CertGrant` validity issued on `--server` approval (`#4393`, `#4402`).
 pub const AUTO_SERVER_CERT_GRANT_TTL_DAYS: i64 = 90;
 
+/// Reason attached to visible-but-non-approvable legacy `v0.2.1` submissions with non-canonical
+/// device names in [`list_verified_pending_approvals`].
+pub const LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON: &str = "invalid legacy device name — ask them to upgrade to v0.2.2 or re-join with --device-name <name>";
+
 /// Verified Step-2 invite submission ready for operator confirmation and Step-3 signing.
 #[derive(Debug, Clone)]
 pub struct PreparedApproveInvite {
@@ -72,6 +76,10 @@ pub struct PreparedApproveInvite {
     /// Sub-Pens where existing devices of `handle` are currently members (always empty for
     /// `device add` per `#4665` §4 — never auto-join Sub-Pens).
     pub existing_handle_subpens: Vec<(SubPenId, String)>,
+    /// If `Some(reason)`, this verified submission is shown in pending listings for visibility
+    /// (e.g. a legacy `v0.2.1` joiner with a non-canonical device name) but MUST be refused if
+    /// targeted for approval.
+    pub unapprovable_reason: Option<String>,
 }
 
 impl PreparedApproveInvite {
@@ -582,6 +590,7 @@ pub async fn prepare_approve_invite_with_options(
             device_name_collision: false,
             active_handles,
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason: None,
         });
     }
 
@@ -677,6 +686,7 @@ pub async fn prepare_approve_invite_with_options(
         device_name_collision: false,
         active_handles,
         existing_handle_subpens: Vec::new(),
+        unapprovable_reason: None,
     })
 }
 
@@ -770,17 +780,20 @@ pub async fn list_verified_pending_approvals(
             );
             continue;
         }
-        let meta = match submission.decrypt_meta(&pending.invite_meta_key) {
+        let (meta, unapprovable_reason) = match submission.decrypt_meta(&pending.invite_meta_key) {
             Ok(m) => {
-                if let Err(err) = validate_owner_ingested_device_name(&m.device_name) {
-                    warn!(
-                        invite_id = %inv_id.to_hex(),
-                        %err,
-                        "skipping pending invite submission with non-canonical device_name"
-                    );
-                    continue;
-                }
-                m
+                let reason = match validate_owner_ingested_device_name(&m.device_name) {
+                    Ok(_) => None,
+                    Err(err) => {
+                        warn!(
+                            invite_id = %inv_id.to_hex(),
+                            %err,
+                            "pending invite submission has non-canonical legacy device_name; keeping visible as non-approvable"
+                        );
+                        Some(LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON.to_owned())
+                    }
+                };
+                (m, reason)
             }
             Err(err) => {
                 warn!(
@@ -857,6 +870,7 @@ pub async fn list_verified_pending_approvals(
             device_name_collision,
             active_handles: active_handles.clone(),
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason,
         });
     }
 
@@ -926,6 +940,7 @@ pub async fn list_verified_pending_approvals(
                 device_name_collision,
                 active_handles: active_handles.clone(),
                 existing_handle_subpens: Vec::new(),
+                unapprovable_reason: None,
             });
         }
     }

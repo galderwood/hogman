@@ -489,7 +489,17 @@ pub(super) fn match_candidate_by_device(
         .collect();
     match matches.len() {
         0 => bail!("no pending invite submission matches --device selector"),
-        1 => Ok(matches.remove(0)),
+        1 => {
+            let matched = matches.remove(0);
+            if let Some(ref reason) = matched.unapprovable_reason {
+                bail!(
+                    "cannot approve pending invite {} for '{}': {reason}",
+                    invite_id_prefix(&matched.invite_id_hex),
+                    sanitize_cli_display(&matched.handle),
+                );
+            }
+            Ok(matched)
+        }
         _ => bail!(
             "multiple pending invites match --device prefix; pass the full 64-hex pubkey or disambiguate with --invite-id"
         ),
@@ -520,6 +530,12 @@ fn format_pending_candidate_line(cand: &PreparedApproveInvite) -> String {
     }
     if cand.device_name_collision {
         notes.push_str(" [DEVICE NAME TAKEN]");
+    }
+    if let Some(ref reason) = cand.unapprovable_reason {
+        notes.push_str(&format!(
+            " [NOT APPROVABLE: {}]",
+            sanitize_cli_display(reason)
+        ));
     }
     format!(
         "  - handle={}{notes} | device={} | role={role} | invite={}\n",
@@ -566,6 +582,13 @@ pub(super) fn select_candidate_interactive_io<IO: ApprovePromptIo>(
     );
     for cand in &candidates {
         listing.push_str(&format_pending_candidate_line(cand));
+    }
+    if candidates.iter().all(|c| c.unapprovable_reason.is_some()) {
+        io.write_prompt(&listing)?;
+        bail!(
+            "no approvable pending invite submissions found for pen '{}' (see non-approvable submissions listed above)",
+            sanitize_cli_display(pen)
+        );
     }
     listing.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
     io.write_prompt(&listing)?;
@@ -736,7 +759,17 @@ pub(super) fn match_candidate_by_verify_code(
         .collect();
     match matches.len() {
         0 => bail!("no pending invite submission matches verify code {formatted}"),
-        1 => Ok(matches.remove(0)),
+        1 => {
+            let matched = matches.remove(0);
+            if let Some(ref reason) = matched.unapprovable_reason {
+                bail!(
+                    "cannot approve pending invite {} for '{}': {reason}",
+                    invite_id_prefix(&matched.invite_id_hex),
+                    sanitize_cli_display(&matched.handle),
+                );
+            }
+            Ok(matched)
+        }
         _ => {
             bail!("multiple pending invites match code {formatted}; disambiguate with --invite-id")
         }

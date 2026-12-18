@@ -951,6 +951,7 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
             device_name_collision: false,
             active_handles: BTreeSet::new(),
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason: None,
         }
     };
 
@@ -1046,6 +1047,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
             device_name_collision: false,
             active_handles: BTreeSet::new(),
             existing_handle_subpens: Vec::new(),
+            unapprovable_reason: None,
         }
     };
 
@@ -1195,6 +1197,7 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
         device_name_collision: false,
         active_handles: BTreeSet::new(),
         existing_handle_subpens: Vec::new(),
+        unapprovable_reason: None,
     };
 
     super::approve::verify_device_matches(&cand, &pk_hex).expect("full 64-hex must match");

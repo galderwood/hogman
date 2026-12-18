@@ -950,41 +950,46 @@ fn apply_pen_sync_result_with_hostd_init(
 
 /// Reconciles staged `pending_owner_key` and `pending_owner_kem_key` keychain slots against a
 /// verified Layer-0 [`AuthorityState`] (`N5`):
-/// - Promotes `pending_owner_key` -> `owner_key` when it matches `state.pk_owner()`, and deletes
-///   it when definitively retired or superseded by an active `owner_key` already matching
-///   `state.pk_owner()`.
-/// - Promotes `pending_owner_kem_key` -> `owner_kem_key` when its hash matches
-///   `state.owner_ek_hash()`, and deletes it when `state.owner_ek_hash()` already committed a
-///   different hash for this epoch (preserving it while `state.owner_ek_hash().is_none()` so
-///   retried legacy `CommitOwnerEk` can reuse the exact staged keypair).
+/// - For `pending_owner_key` (`(staged_epoch, pending_sk)`):
+///   - Promotes `pending_owner_key` -> `owner_key` when `pending_pk == state.pk_owner()`.
+///   - Deletes when definitively retired (`state.retired_owner_pks().contains(&pending_pk)`) or
+///     when `state.owner_epoch() >= staged_epoch` (target epoch reached/passed with a different key).
+///   - Preserves when `state.owner_epoch() < staged_epoch` (in-flight `RotateOwner` not yet visible).
+/// - For `pending_owner_kem_key` (`(staged_epoch, pending_kem)`):
+///   - Promotes `pending_owner_kem_key` -> `owner_kem_key` when its hash matches `state.owner_ek_hash()`.
+///   - Deletes when `state.owner_epoch() > staged_epoch`, or when `state.owner_epoch() == staged_epoch`
+///     and `state.owner_ek_hash().is_some()` (target epoch committed a different hash).
+///   - Preserves otherwise (in-flight `RotateOwner` at `state.owner_epoch() < staged_epoch`, or
+///     retried legacy `CommitOwnerEk` at `state.owner_epoch() == staged_epoch && owner_ek_hash.is_none()`).
 fn reconcile_staged_pending_owner_keys(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
     state: &AuthorityState,
 ) -> anyhow::Result<()> {
-    if let Some(pending_sk) = load_pending_owner_secret_key_opt(keychain, group_id)? {
+    if let Some((staged_epoch, pending_sk)) = load_pending_owner_secret_key_opt(keychain, group_id)?
+    {
         let pending_pk = pending_sk.public_key();
         if pending_pk == state.pk_owner() {
             store_owner_secret_key(keychain, group_id, &pending_sk)?;
             delete_pending_owner_secret_key(keychain, group_id)?;
-        } else {
-            let holds_matching_active_owner = load_owner_secret_key(keychain, group_id)
-                .ok()
-                .is_some_and(|active_sk| active_sk.public_key() == state.pk_owner());
-            if state.retired_owner_pks().contains(&pending_pk) || holds_matching_active_owner {
-                delete_pending_owner_secret_key(keychain, group_id)?;
-            }
+        } else if state.retired_owner_pks().contains(&pending_pk)
+            || state.owner_epoch() >= staged_epoch
+        {
+            delete_pending_owner_secret_key(keychain, group_id)?;
         }
     }
 
-    if let Some(pending_kem) = load_pending_owner_kem_keypair_opt(keychain, group_id)?
-        && let Some(expected_hash) = state.owner_ek_hash()
+    if let Some((staged_epoch, pending_kem)) =
+        load_pending_owner_kem_keypair_opt(keychain, group_id)?
     {
         let pending_ek = pending_kem.public_key()?;
-        if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
+        let pending_hash = compute_owner_ek_hash(&pending_ek)?;
+        if state.owner_ek_hash() == Some(&pending_hash) {
             store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
             delete_pending_owner_kem_keypair(keychain, group_id)?;
-        } else {
+        } else if state.owner_epoch() > staged_epoch
+            || (state.owner_epoch() == staged_epoch && state.owner_ek_hash().is_some())
+        {
             delete_pending_owner_kem_keypair(keychain, group_id)?;
         }
     }
@@ -998,6 +1003,9 @@ fn detect_new_member_devices(
     prev_dir: Option<&DirectorySnapshot>,
     new_dir: Option<&DirectorySnapshot>,
 ) -> Vec<NewMemberDeviceNotice> {
+    rec.notified_member_devices
+        .retain(|pk| state.active_devices().contains_key(pk));
+
     let Some(current_dir) = new_dir.or(prev_dir) else {
         return Vec::new();
     };
@@ -1012,18 +1020,39 @@ fn detect_new_member_devices(
     };
 
     if !rec.notified_member_devices_seeded {
-        for (pk, profile) in &current_dir.members {
-            if !state.active_devices().contains_key(pk) {
-                continue;
+        if let Some(prev) = prev_dir {
+            // Upgrading from a pre-v0.2.2 record that already has a verified prior directory:
+            // seed from `prev` and continue comparing `current_dir` so any device added between
+            // the last v0.2.1 sync and the first v0.2.2 sync is announced.
+            for (pk, profile) in &prev.members {
+                if !state.active_devices().contains_key(pk) {
+                    continue;
+                }
+                if normalize_member_handle(&profile.handle).ok().as_deref()
+                    == Some(my_norm_handle.as_str())
+                {
+                    rec.notified_member_devices.insert(*pk);
+                }
             }
-            if normalize_member_handle(&profile.handle).ok().as_deref()
-                == Some(my_norm_handle.as_str())
-            {
-                rec.notified_member_devices.insert(*pk);
+            rec.notified_member_devices_seeded = true;
+        } else {
+            // Brand-new pen first sync (`prev_dir == None`): seed from `current_dir` and suppress
+            // spurious initial-state / self-join alerts.
+            for (pk, profile) in &current_dir.members {
+                if !state.active_devices().contains_key(pk) {
+                    continue;
+                }
+                if normalize_member_handle(&profile.handle).ok().as_deref()
+                    == Some(my_norm_handle.as_str())
+                {
+                    rec.notified_member_devices.insert(*pk);
+                }
             }
+            rec.notified_member_devices_seeded = true;
+            rec.notified_member_devices
+                .retain(|pk| state.active_devices().contains_key(pk));
+            return Vec::new();
         }
-        rec.notified_member_devices_seeded = true;
-        return Vec::new();
     }
 
     let mut notices = Vec::new();
@@ -1054,6 +1083,8 @@ fn detect_new_member_devices(
             }
         }
     }
+    rec.notified_member_devices
+        .retain(|pk| state.active_devices().contains_key(pk));
     notices.sort_by_key(|n| n.device_pubkey);
     notices
 }
@@ -1123,12 +1154,16 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
     )?;
 
     if state.owner_ek_hash().is_none() {
-        // Reuse any already-staged pending KEM keypair, or generate and stage in pending slot ONLY.
+        // Reuse any already-staged pending KEM keypair for this epoch, or generate and stage in
+        // pending slot ONLY (deferring if a future-epoch RotateOwner KEM key is already staged).
         let owner_kem = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
-            Some(staged) => staged,
-            None => {
+            Some((staged_epoch, staged)) if staged_epoch == state.owner_epoch() => staged,
+            Some((staged_epoch, _)) if staged_epoch > state.owner_epoch() => {
+                return Ok(());
+            }
+            _ => {
                 let fresh = HybridKemKeyPair::generate()?;
-                store_pending_owner_kem_keypair(keychain, group_id, &fresh)?;
+                store_pending_owner_kem_keypair(keychain, group_id, state.owner_epoch(), &fresh)?;
                 fresh
             }
         };
@@ -1273,7 +1308,9 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         }
     } else if let Some(expected_hash) = state.owner_ek_hash() {
         // Recover from a crash between registry accept and local promotion of pending_owner_kem_key.
-        if let Some(pending_kem) = load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+        if let Some((_staged_epoch, pending_kem)) =
+            load_pending_owner_kem_keypair_opt(keychain, group_id)?
+        {
             let pending_ek = pending_kem.public_key()?;
             if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
                 store_owner_kem_keypair(keychain, group_id, &pending_kem)?;

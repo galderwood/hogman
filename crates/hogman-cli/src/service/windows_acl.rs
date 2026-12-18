@@ -386,9 +386,10 @@ fn is_private_windows_owner(sid: &str, current_user_sid: &str) -> bool {
 
 /// Actionable `icacls` remediation command for fixing overly permissive Windows private
 /// state-directory / config-file DACLs (`N6`).
-pub(crate) fn windows_owner_only_icacls_hint(path_display: &str) -> String {
+pub(crate) fn windows_owner_only_icacls_hint(path_display: &str, current_user_sid: &str) -> String {
+    let sid = current_user_sid.trim();
     format!(
-        r#"icacls "{path_display}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F""#
+        r#"icacls "{path_display}" /inheritance:r /grant:r "*{sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F""#
     )
 }
 
@@ -406,7 +407,7 @@ pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> any
     if trimmed_sid.is_empty() || trimmed_sid.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("invalid current_user_sid for owner-only Windows DACL check");
     }
-    let hint = windows_owner_only_icacls_hint("<path>");
+    let hint = windows_owner_only_icacls_hint("<path>", trimmed_sid);
     let parsed = parse_sddl_sections(sddl.trim())?;
 
     let Some(owner) = parsed.owner.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -481,7 +482,6 @@ pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
             clean.display()
         )
     })?;
-    let powershell_exe = resolve_windows_powershell_exe();
     let script = r#"
 $ErrorActionPreference = 'Stop'
 $target = $env:HOGMAN_ACL_PATH
@@ -508,17 +508,15 @@ foreach ($sid in @($user, $system, $admins)) {
 }
 Set-Acl -LiteralPath $target -AclObject $acl
 "#;
-    let output = std::process::Command::new(&powershell_exe)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("HOGMAN_ACL_PATH", path_str)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed invoking {} to apply owner-only Windows DACL to '{}'",
-                powershell_exe.display(),
-                clean.display()
-            )
-        })?;
+    let mut cmd = windows_powershell_command(script);
+    cmd.env("HOGMAN_ACL_PATH", path_str);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed invoking {} to apply owner-only Windows DACL to '{}'",
+            Path::new(cmd.get_program()).display(),
+            clean.display()
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -543,7 +541,6 @@ pub(crate) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()
             clean_target.display()
         )
     })?;
-    let powershell_exe = resolve_windows_powershell_exe();
     let script = r#"
 $ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -551,17 +548,15 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
 [Console]::Out.WriteLine($sid)
 [Console]::Out.WriteLine($sddl)
 "#;
-    let output = std::process::Command::new(&powershell_exe)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("HOGMAN_ACL_PATH", path_str)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed invoking {} to verify owner-only Windows DACL on '{}'",
-                powershell_exe.display(),
-                clean_target.display()
-            )
-        })?;
+    let mut cmd = windows_powershell_command(script);
+    cmd.env("HOGMAN_ACL_PATH", path_str);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed invoking {} to verify owner-only Windows DACL on '{}'",
+            Path::new(cmd.get_program()).display(),
+            clean_target.display()
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -593,7 +588,7 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
         format!(
             "Windows owner-only DACL check failed for '{}'. Fix permissions with: {}",
             clean_target.display(),
-            windows_owner_only_icacls_hint(&clean_target.display().to_string())
+            windows_owner_only_icacls_hint(&clean_target.display().to_string(), current_sid)
         )
     })
 }
@@ -630,7 +625,6 @@ pub(crate) fn verify_windows_path_and_ancestors_acl(
         cur = dir.parent();
     }
 
-    let powershell_exe = resolve_windows_powershell_exe();
     let script = r#"
 $ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -646,17 +640,15 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
                 check_path.display()
             )
         })?;
-        let output = std::process::Command::new(&powershell_exe)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("HOGMAN_ACL_PATH", path_str)
-            .output()
-            .with_context(|| {
-                format!(
-                    "failed invoking {} to verify Windows ACL on '{}'",
-                    powershell_exe.display(),
-                    check_path.display()
-                )
-            })?;
+        let mut cmd = windows_powershell_command(script);
+        cmd.env("HOGMAN_ACL_PATH", path_str);
+        let output = cmd.output().with_context(|| {
+            format!(
+                "failed invoking {} to verify Windows ACL on '{}'",
+                Path::new(cmd.get_program()).display(),
+                check_path.display()
+            )
+        })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -693,6 +685,16 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
     }
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_powershell_command(script: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(resolve_windows_powershell_exe());
+    // Clear inherited `PSModulePath` so Windows PowerShell 5.1 does not pick up incompatible
+    // PowerShell 7 (`pwsh`) modules that break `Microsoft.PowerShell.Security` (`Get-Acl`/`Set-Acl`).
+    cmd.env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd
 }
 
 #[cfg(windows)]
@@ -804,9 +806,9 @@ mod tests {
             assert!(
                 msg.contains("icacls")
                     && msg.contains("/inheritance:r")
-                    && msg.contains("\"%USERNAME%:(OI)(CI)F\"")
-                    && msg.contains("\"SYSTEM:(OI)(CI)F\"")
-                    && msg.contains("\"Administrators:(OI)(CI)F\""),
+                    && msg.contains(&format!("\"*{OWNER_SID}:(OI)(CI)F\""))
+                    && msg.contains("\"*S-1-5-18:(OI)(CI)F\"")
+                    && msg.contains("\"*S-1-5-32-544:(OI)(CI)F\""),
                 "N6: rejection error for `{bad}` must include actionable icacls hint, got: {msg}"
             );
         }

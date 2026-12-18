@@ -35,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Bumped `browser-ext` to `0.2.2`: fresh browser profiles now automatically enable a sole active pen on first sync while keeping multi-pen profiles blocked by default until explicitly enabled.
   - Updated `docs/architecture.md` for the Pen/Member/Device model, single-device owner KEM, Sub-Pen authorization boundary, and host/device-add residuals.
 - **Explicit proxy configuration and rollback compatibility (`hogman-cli`, `hogman-hostd`):**
-  - Ambient proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are now ignored across CLI commands, `hogman update`, daemon SSE, and `hogman-hostd` — configure `"proxy"` in `~/.hogman/config.json` instead (`http://` and `https://` only; `socks5` is unsupported, loopback targets bypass the proxy, and unused `acme_*` config keys are rejected).
+  - Ambient proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are now ignored everywhere: `hogman` CLI commands, `hogman update`, and `hogman daemon` read an explicit `"proxy"` field from `~/.hogman/config.json` (`http://` and `https://` only; `socks5` is unsupported, loopback targets bypass the proxy, and unused `acme_*` config keys are rejected), while `hogman-hostd` (registry watch, bootstrap, ACME, and `ns1`) does not read `~/.hogman/config.json` and requires direct outbound egress.
   - Rolling back from `v0.2.2` to an older `hogman` binary drops persisted `pending_notices` and `notified_member_devices` fields in `client_state.json`.
 
 ### Added (Earlier Unreleased)

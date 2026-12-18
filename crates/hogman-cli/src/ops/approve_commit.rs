@@ -36,6 +36,13 @@ pub async fn commit_approve_invite_with_options(
     opts: &ApproveCommitOptions,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ApproveInviteOutcome> {
+    if let Some(ref reason) = prepared.unapprovable_reason {
+        bail!(
+            "cannot approve pending invite {} for '{}': {reason}",
+            &prepared.invite_id_hex[..12.min(prepared.invite_id_hex.len())],
+            prepared.handle
+        );
+    }
     if prepared.handle_collision {
         bail!(
             "handle '{}' is already taken in pen '{}'; re-run with --handle <distinct> or have '{}' run `hogman device add` (submission remains pending)",

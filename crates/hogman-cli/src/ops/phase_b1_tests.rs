@@ -2637,9 +2637,10 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
         .expect("S8: legacy CommitOwnerEk failure must be warn-only and never fail sync");
     assert_eq!(sync_fail_upgrade.head_seq, 1);
 
-    let staged_kem = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+    let (staged_epoch, staged_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
         .unwrap()
         .expect("S8: KEM key must be staged in pending_owner_kem_key before CommitOwnerEk");
+    assert_eq!(staged_epoch, 1);
     let staged_hash = hogman_dag::compute_owner_ek_hash(&staged_kem.public_key().unwrap()).unwrap();
     assert!(
         crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
@@ -2683,7 +2684,7 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
 
     // Stage a pending KEM key locally, AND commit that same CommitOwnerEk directly on the registry!
     let pre_staged = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc2, group_id2, &pre_staged).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&kc2, group_id2, 1, &pre_staged).unwrap();
     let pre_hash = hogman_dag::compute_owner_ek_hash(&pre_staged.public_key().unwrap()).unwrap();
     let commit_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -4222,19 +4223,16 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         owner_sk.public_key(),
         "active owner_key must still be epoch 1 before sync promotion"
     );
-    assert_eq!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
-            .unwrap()
-            .expect("pending_owner_key must be staged")
-            .public_key(),
-        expected_new_pk
-    );
-    assert!(
+    let (staged_sk_epoch, staged_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        .unwrap()
+        .expect("pending_owner_key must be staged");
+    assert_eq!(staged_sk_epoch, 2);
+    assert_eq!(staged_sk.public_key(), expected_new_pk);
+    let (staged_kem_epoch, _staged_kem) =
         crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
             .unwrap()
-            .is_some(),
-        "pending_owner_kem_key must be staged"
-    );
+            .expect("pending_owner_kem_key must be staged");
+    assert_eq!(staged_kem_epoch, 2);
 
     // 2. Restore direct registry URL and run `sync_pen_once` -> BOTH pending slots MUST promote
     //    to active slots and BOTH pending slots MUST be cleared!
@@ -4274,11 +4272,11 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         "N5: pending_owner_kem_key must be cleared after promotion"
     );
 
-    // 3. Definitively stale pending keys (mismatched with active epoch) are deleted on sync!
+    // 3. Definitively stale pending keys (mismatched with active epoch 2) are deleted on sync!
     let stale_sk = Ed25519SecretKey::generate().unwrap();
     let stale_kem = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, &stale_sk).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, &stale_kem).unwrap();
+    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &stale_sk).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &stale_kem).unwrap();
     let _ = sync_pen_once(&mut store, &kc, "n5pen", None, false, true)
         .await
         .unwrap();
@@ -4382,6 +4380,799 @@ async fn low_v021_joiner_device_name_error_and_kick_all_fails_closed_on_missing_
             .contains("unable to verify the owner's own handle"),
         "expected missing owner_handle fail-closed error, got: {kick_err}"
     );
+
+    fx.shutdown().await;
+}
+
+/// SF1 regression: `reconcile_staged_pending_owner_keys` stores target `owner_epoch` inside
+/// pending slots so:
+/// 1. Pending keys staged for `staged_epoch = 2` SURVIVE pre-rotate syncs at `owner_epoch = 1`
+///    even when active `owner_key` and `owner_kem_key` already match epoch 1.
+/// 2. Once matching `RotateOwner` (`owner_epoch = 2`) lands, BOTH promote to active and pending
+///    slots are deleted.
+/// 3. If a DIFFERENT `RotateOwner` lands at the staged epoch (`owner_epoch = 3`), BOTH mismatched
+///    pending slots ARE deleted.
+#[tokio::test]
+async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_delete_on_mismatch() {
+    use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation};
+
+    let root = unique_tmp_dir("hm-ops-sf1");
+    let owner_dir = root.join("owner");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    crate::ops::store_owner_secret_key(&kc, group_id, &owner_sk).unwrap();
+    let orig_owner_kem = HybridKemKeyPair::generate().unwrap();
+    let orig_owner_ek = orig_owner_kem.public_key().unwrap();
+    let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&orig_owner_ek).unwrap();
+    store_owner_kem_keypair(&kc, group_id, &orig_owner_kem).unwrap();
+
+    let seed = load_or_init_master_seed(&kc).unwrap();
+    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
+    let dev_pk = dev_sk.public_key();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    store_pen_gmk(&kc, group_id, &gmk1).unwrap();
+
+    let mut dir1 = DirectorySnapshot {
+        pen_name: "SF1 Pen".to_owned(),
+        pen_slug: "sf1pen".to_owned(),
+        owner_ek: Some(orig_owner_ek),
+        ..Default::default()
+    };
+    dir1.members.insert(
+        dev_pk,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "owner-box".to_owned(),
+        },
+    );
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(&gmk1, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk1,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: encrypt_directory(&gmk1, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir1)
+                .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(orig_owner_ek_hash),
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    reg_client
+        .create_pen(&owner_sk, &genesis, &[], None)
+        .await
+        .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    let rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "sf1pen".to_owned(),
+        "pens.example".to_owned(),
+        dev_pk,
+        owner_sk.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        state.head_hash(),
+        reg_url.clone(),
+        vec![Url::parse("https://relay.example.net").unwrap()],
+        Some(dir1.clone()),
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // 1. Stage pending keys for `staged_epoch = 2` while active epoch = 1 matches active keys.
+    let staged_sk_e2 = Ed25519SecretKey::generate().unwrap();
+    let staged_kem_e2 = HybridKemKeyPair::generate().unwrap();
+    let staged_ek_e2 = staged_kem_e2.public_key().unwrap();
+    let staged_ek_hash_e2 = hogman_dag::compute_owner_ek_hash(&staged_ek_e2).unwrap();
+    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &staged_sk_e2).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &staged_kem_e2).unwrap();
+
+    // 2. Sync against pre-rotate state (`owner_epoch = 1`) -> BOTH pending slots MUST survive!
+    let pre_sync = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+        .await
+        .expect("pre-rotate sync must succeed");
+    assert_eq!(pre_sync.owner_epoch, 1);
+    let (surv_sk_epoch, surv_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        .unwrap()
+        .expect("SF1: pending_owner_key for future epoch 2 must survive pre-rotate sync");
+    assert_eq!(surv_sk_epoch, 2);
+    assert_eq!(surv_sk.public_key(), staged_sk_e2.public_key());
+    let (surv_kem_epoch, surv_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        .unwrap()
+        .expect("SF1: pending_owner_kem_key for future epoch 2 must survive pre-rotate sync");
+    assert_eq!(surv_kem_epoch, 2);
+    assert_eq!(
+        hogman_dag::compute_owner_ek_hash(&surv_kem.public_key().unwrap()).unwrap(),
+        staged_ek_hash_e2
+    );
+
+    // 3. Apply matching `RotateOwner` (`owner_epoch = 2`) on registry and sync -> BOTH promote!
+    let gmk2 = Gmk::generate().unwrap();
+    let now_unix = unix_now_secs();
+    let mut dir2 = dir1.clone();
+    dir2.owner_ek = Some(staged_ek_e2);
+    let rotate_e2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: staged_sk_e2.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                2,
+                2,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(&gmk2, &group_id, 2, 2, 2, &rec_bundle.pk_recovery, &dir2)
+                .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec_bundle.sk_recovery,
+                &group_id,
+                2,
+                &staged_sk_e2.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                2,
+                1,
+                1,
+                state.head_hash().0,
+                now_unix,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(staged_ek_hash_e2),
+        })),
+    }
+    .sign(&rec_bundle.sk_recovery)
+    .unwrap();
+    let wrap_e2 = crate::registry_client::WrapUpload::from_wrapped_gmk(
+        2,
+        2,
+        &dev_pk,
+        &wrap_gmk(&gmk2, &dev_ek, &group_id, 2, 2, &dev_pk).unwrap(),
+    )
+    .unwrap();
+    reg_client
+        .append_entry(
+            &rec_bundle.sk_recovery,
+            &group_id,
+            &rotate_e2,
+            None,
+            &[wrap_e2],
+        )
+        .await
+        .unwrap();
+
+    let post_e2 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+        .await
+        .expect("sync after matching RotateOwner must succeed");
+    assert_eq!(post_e2.owner_epoch, 2);
+    assert_eq!(
+        crate::ops::load_owner_secret_key(&kc, group_id)
+            .unwrap()
+            .public_key(),
+        staged_sk_e2.public_key(),
+        "SF1: pending_owner_key must promote when RotateOwner(2) matches"
+    );
+    assert_eq!(
+        hogman_dag::compute_owner_ek_hash(
+            &crate::ops::load_owner_kem_keypair(&kc, group_id)
+                .unwrap()
+                .public_key()
+                .unwrap()
+        )
+        .unwrap(),
+        staged_ek_hash_e2,
+        "SF1: pending_owner_kem_key must promote when RotateOwner(2) matches"
+    );
+    assert!(
+        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Stage mismatched keys for `staged_epoch = 3`, then land a DIFFERENT `RotateOwner(3)` ->
+    //    BOTH mismatched pending slots MUST be deleted on sync!
+    let wrong_sk_e3 = Ed25519SecretKey::generate().unwrap();
+    let wrong_kem_e3 = HybridKemKeyPair::generate().unwrap();
+    crate::ops::store_pending_owner_secret_key(&kc, group_id, 3, &wrong_sk_e3).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 3, &wrong_kem_e3).unwrap();
+
+    let actual_sk_e3 = Ed25519SecretKey::generate().unwrap();
+    let actual_kem_e3 = HybridKemKeyPair::generate().unwrap();
+    let actual_ek_e3 = actual_kem_e3.public_key().unwrap();
+    let actual_ek_hash_e3 = hogman_dag::compute_owner_ek_hash(&actual_ek_e3).unwrap();
+    let gmk3 = Gmk::generate().unwrap();
+    let st_e2 = registry.authority_state(group_id).unwrap();
+    let mut dir3 = dir2.clone();
+    dir3.owner_ek = Some(actual_ek_e3);
+    let rotate_e3 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: st_e2.head_hash(),
+        owner_epoch: 3,
+        recovery_epoch: 1,
+        author: rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 3,
+            pk_owner_new: actual_sk_e3.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 2,
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 3,
+            key_commit: compute_key_commit(&group_id, 3, 3, &gmk3),
+            recovery_wrap: wrap_gmk(
+                &gmk3,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                3,
+                3,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(&gmk3, &group_id, 3, 3, 3, &rec_bundle.pk_recovery, &dir3)
+                .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec_bundle.sk_recovery,
+                &group_id,
+                3,
+                &actual_sk_e3.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                3,
+                1,
+                2,
+                st_e2.head_hash().0,
+                now_unix,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(actual_ek_hash_e3),
+        })),
+    }
+    .sign(&rec_bundle.sk_recovery)
+    .unwrap();
+    let wrap_e3 = crate::registry_client::WrapUpload::from_wrapped_gmk(
+        3,
+        3,
+        &dev_pk,
+        &wrap_gmk(&gmk3, &dev_ek, &group_id, 3, 3, &dev_pk).unwrap(),
+    )
+    .unwrap();
+    reg_client
+        .append_entry(
+            &rec_bundle.sk_recovery,
+            &group_id,
+            &rotate_e3,
+            None,
+            &[wrap_e3],
+        )
+        .await
+        .unwrap();
+
+    let post_e3 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+        .await
+        .expect("sync after mismatched RotateOwner(3) must succeed");
+    assert_eq!(post_e3.owner_epoch, 3);
+    assert!(
+        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+            .unwrap()
+            .is_none(),
+        "SF1: mismatched pending_owner_key must be deleted once staged_epoch is reached"
+    );
+    assert!(
+        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+            .unwrap()
+            .is_none(),
+        "SF1: mismatched pending_owner_kem_key must be deleted once staged_epoch committed a different hash"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Low 1 regression:
+/// 1. Upgrading from v0.2.1 (`notified_member_devices_seeded = false` with existing `prev_dir`)
+///    seeds from `prev_dir` and announces a device added between the last v0.2.1 sync and the
+///    first v0.2.2 sync.
+/// 2. Revoking a previously notified device prunes its pubkey from `rec.notified_member_devices`.
+#[tokio::test]
+async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devices() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
+    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+
+    // Simulate a pre-v0.2.2 ClientStore upgrade: existing `directory` (`prev_dir`) is present,
+    // while `notified_member_devices` is empty and `notified_member_devices_seeded` is `false`.
+    alice1_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            assert!(r.directory.is_some());
+            r.notified_member_devices.clear();
+            r.notified_member_devices_seeded = false;
+            r.pending_notices.clear();
+            Ok(())
+        })
+        .unwrap();
+
+    // Enroll a second device for `alice` BEFORE `alice1`'s first v0.2.2 sync.
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "alice2", "alice-phone")
+        .await;
+
+    // First v0.2.2 sync on `alice1` MUST seed from `prev_dir` and announce `alice2_pk`!
+    let upgrade_sync = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        upgrade_sync.new_member_devices.len(),
+        1,
+        "Low 1: first v0.2.2 sync after upgrade must announce device added since last v0.2.1 sync"
+    );
+    assert_eq!(upgrade_sync.new_member_devices[0].device_pubkey, alice2_pk);
+    assert!(upgrade_sync.pending_notices.iter().any(|n| matches!(
+        n,
+        crate::state::PendingNotice::NewMemberDevice { device_pubkey_hex, .. }
+            if *device_pubkey_hex == alice2_pk.to_hex()
+    )));
+    let rec_after_upgrade = alice1_store.get_pen(&fx.group_id).unwrap();
+    assert!(rec_after_upgrade.notified_member_devices_seeded);
+    assert!(
+        rec_after_upgrade
+            .notified_member_devices
+            .contains(&alice1_pk)
+    );
+    assert!(
+        rec_after_upgrade
+            .notified_member_devices
+            .contains(&alice2_pk)
+    );
+
+    // Now revoke `alice2_pk` and sync `alice1` -> `alice2_pk` MUST be pruned from `notified_member_devices`!
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let _ = crate::ops::kick_device(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &alice2_pk.to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+    let rec_after_kick = alice1_store.get_pen(&fx.group_id).unwrap();
+    assert!(
+        rec_after_kick.notified_member_devices.contains(&alice1_pk),
+        "active device pubkey must remain in notified_member_devices"
+    );
+    assert!(
+        !rec_after_kick.notified_member_devices.contains(&alice2_pk),
+        "Low 1: revoked device pubkey must be pruned from notified_member_devices"
+    );
+
+    fx.shutdown().await;
+}
+
+/// Low 3 regression: `subpen add --server` scans raw `state.active_grants()` and explicitly
+/// revokes any stray raw `(host, subpen)` grant (e.g. v0.2.1 pattern on a non-member host) before
+/// adding membership and issuing a fresh grant so re-add never revives a stale raw grant.
+#[tokio::test]
+async fn low3_subpen_add_server_revokes_stray_raw_subpen_grants_before_readd() {
+    use hogman_dag::{CertGrantScope, GrantId, IssueCertGrantOp, sign_acme_subpen_grant};
+
+    let fx = LivePenFixture::setup(false).await;
+    let (_srv_dir, srv_pk, _) = fx
+        .enroll_device(
+            "nas1",
+            "ops",
+            "nas-legacy",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let sp = create_subpen(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        "ops",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Simulate a stray raw Sub-Pen CertGrant on non-member host `nas-legacy` (v0.2.1 pattern).
+    let st_before = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(
+        !st_before
+            .subpen_members()
+            .get(&sp.subpen_id)
+            .is_some_and(|s| s.contains(&srv_pk)),
+        "host must not yet be a member of Sub-Pen 'ops'"
+    );
+    let stray_grant_id = GrantId::generate().unwrap();
+    let stray_expires = unix_now_secs() + 90 * 86_400;
+    let stray_sig = sign_acme_subpen_grant(
+        &fx.owner_sk,
+        &fx.group_id,
+        st_before.owner_epoch(),
+        &stray_grant_id,
+        &srv_pk,
+        &sp.dns_scope_commit,
+        stray_expires,
+    );
+    let stray_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st_before.head_seq() + 1,
+        prev_hash: st_before.head_hash(),
+        owner_epoch: st_before.owner_epoch(),
+        recovery_epoch: st_before.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: stray_grant_id,
+            host_pubkey: srv_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id: sp.subpen_id,
+                dns_scope_commit: sp.dns_scope_commit,
+            },
+            expires_at_unix: stray_expires,
+            ns1_grant_sig: stray_sig,
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    RegistryClient::new(fx.reg_url.clone(), true)
+        .unwrap()
+        .append_entry(&fx.owner_sk, &fx.group_id, &stray_entry, None, &[])
+        .await
+        .unwrap();
+
+    let st_with_stray = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(
+        st_with_stray.active_grants().contains_key(&stray_grant_id),
+        "stray raw Sub-Pen grant must exist in raw active_grants before subpen add"
+    );
+
+    // Run `subpen add --server` -> MUST explicitly revoke `stray_grant_id` and issue a fresh grant!
+    let target = parse_pen_target("myfarm/ops").unwrap();
+    let add_out = subpen_add_target(
+        &mut owner_store,
+        &owner_kc,
+        &target,
+        SubpenTargetSelector::ServerDevice("nas-legacy"),
+        false,
+        false,
+        true,
+    )
+    .await
+    .expect("subpen add --server must succeed while revoking stray raw grant");
+    assert_eq!(add_out.added_devices, vec![srv_pk]);
+    assert_eq!(add_out.issued_grants.len(), 1);
+    let new_grant_id = add_out.issued_grants[0];
+    assert_ne!(new_grant_id, stray_grant_id);
+
+    let st_after = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(
+        st_after.revoked_grants().contains(&stray_grant_id),
+        "Low 3: stray raw grant MUST be explicitly revoked in Layer-0"
+    );
+    assert!(
+        !st_after.active_grants().contains_key(&stray_grant_id),
+        "Low 3: stray raw grant MUST be removed from active_grants"
+    );
+    assert!(
+        st_after.acme_grant_proof_bundle(&stray_grant_id).is_err(),
+        "Low 3: stray raw grant MUST NOT produce a valid ACME proof bundle"
+    );
+    st_after
+        .acme_grant_proof_bundle(&new_grant_id)
+        .expect("Low 3: newly issued Sub-Pen grant must be active and valid");
+
+    fx.shutdown().await;
+}
+
+/// Low 4 regression: legacy v0.2.1 invite submissions with non-canonical device names remain
+/// visible in `list_verified_pending_approvals` and interactive `hogman approve` with actionable
+/// upgrade guidance, while refusing approval via interactive mode, verify code, `--device`,
+/// `--invite-id`, and direct commit.
+#[tokio::test]
+async fn low4_legacy_v021_non_canonical_device_name_visible_in_pending_list_and_refused() {
+    use hogman_dag::{
+        CanonicalCbor, InviteSecret, InviteSubmission, InviteSubmissionMeta,
+        derive_invite_verify_code, format_verify_code,
+    };
+
+    let fx = LivePenFixture::setup(false).await;
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+
+    let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 3600, false, true)
+        .await
+        .unwrap();
+    let secret = InviteSecret::from_token_string(&inv.invite_token_oob).unwrap();
+
+    // Simulate a legacy v0.2.1 joiner submitting a non-canonical device_name ("Bob's MacBook Pro").
+    let bob_sk = Ed25519SecretKey::generate().unwrap();
+    let bob_pk = bob_sk.public_key();
+    let bob_kem = HybridKemKeyPair::generate().unwrap();
+    let bob_ek = bob_kem.public_key().unwrap();
+    let legacy_meta = InviteSubmissionMeta {
+        handle: "bob".to_owned(),
+        device_name: "Bob's MacBook Pro".to_owned(),
+        requested_server: false,
+    };
+    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let submission = InviteSubmission::create(
+        &secret,
+        fx.group_id,
+        owner_rec.genesis_hash,
+        owner_rec.genesis_pk_owner,
+        inv.invite_id,
+        &bob_sk,
+        SigAlg::Ed25519,
+        bob_ek,
+        &legacy_meta,
+    )
+    .unwrap();
+    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+    reg_client
+        .submit_invite(
+            &fx.group_id,
+            &inv.invite_id,
+            &secret.submit_token(),
+            &submission.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. `list_verified_pending_approvals` MUST keep the submission visible with the exact reason!
+    let listed =
+        crate::ops::list_verified_pending_approvals(&mut owner_store, &owner_kc, "myfarm", true)
+            .await
+            .unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "Low 4: legacy v0.2.1 submission must not be silently dropped"
+    );
+    assert_eq!(listed[0].handle, "bob");
+    assert_eq!(listed[0].device_name, "Bob's MacBook Pro");
+    assert_eq!(
+        listed[0].unapprovable_reason.as_deref(),
+        Some(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON)
+    );
+
+    // 2. Direct `commit_approve_invite_with_options` MUST refuse to approve it!
+    let commit_err = crate::ops::commit_approve_invite_with_options(
+        &mut owner_store,
+        &owner_kc,
+        &listed[0],
+        &ApproveCommitOptions::default(),
+        true,
+    )
+    .await
+    .expect_err("Low 4: committing a non-approvable legacy submission must fail closed");
+    assert!(
+        commit_err
+            .to_string()
+            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
+        "unexpected commit error: {commit_err}"
+    );
+
+    // 3. Interactive `hogman approve` listing MUST display the submission with actionable guidance
+    //    and refuse approval!
+    let mut interactive_io = OpsScriptedIo::new([]);
+    let interactive_err = crate::cli::execute_approve_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        true,
+        &mut interactive_io,
+    )
+    .await
+    .expect_err("Low 4: interactive approve with only legacy submission must refuse approval");
+    assert!(
+        interactive_io.output.contains("Bob's MacBook Pro")
+            && interactive_io
+                .output
+                .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
+        "Low 4: interactive pending list must show legacy submission and guidance, got:\n{}",
+        interactive_io.output
+    );
+    assert!(
+        interactive_err.to_string().contains("no approvable"),
+        "unexpected interactive error: {interactive_err}"
+    );
+
+    // 4. Targeting by verify code, `--device`, or `--invite-id` MUST all refuse approval!
+    let code = derive_invite_verify_code(&secret.bind_key(), &bob_pk, "bob", false);
+    let mut code_io = OpsScriptedIo::new([]);
+    let code_err = crate::cli::execute_approve_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some(format_verify_code(code)),
+        None,
+        None,
+        None,
+        true,
+        false,
+        false,
+        &mut code_io,
+    )
+    .await
+    .expect_err("Low 4: targeting legacy submission by verify code must fail closed");
+    assert!(
+        code_err
+            .to_string()
+            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
+        "unexpected code error: {code_err}"
+    );
+
+    let mut dev_io = OpsScriptedIo::new([]);
+    let dev_err = crate::cli::execute_approve_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        None,
+        None,
+        Some(bob_pk.to_hex()),
+        None,
+        true,
+        false,
+        false,
+        &mut dev_io,
+    )
+    .await
+    .expect_err("Low 4: targeting legacy submission by --device must fail closed");
+    assert!(
+        dev_err
+            .to_string()
+            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
+        "unexpected --device error: {dev_err}"
+    );
+
+    let mut inv_io = OpsScriptedIo::new([]);
+    let inv_err = crate::cli::execute_approve_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some(format_verify_code(code)),
+        Some(inv.invite_id.to_hex()),
+        None,
+        None,
+        true,
+        false,
+        false,
+        &mut inv_io,
+    )
+    .await
+    .expect_err("Low 4: targeting legacy submission by --invite-id must fail closed");
+    assert!(
+        inv_err.to_string().contains("v0.2.2 naming rules"),
+        "unexpected --invite-id error: {inv_err}"
+    );
+
+    // Confirm Bob was NEVER added to Layer-0 active_devices.
+    let st_final = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(!st_final.active_devices().contains_key(&bob_pk));
 
     fx.shutdown().await;
 }

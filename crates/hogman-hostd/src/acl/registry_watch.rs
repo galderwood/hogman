@@ -178,7 +178,7 @@ impl RegistryWatchFreshness {
         warn!(
             elapsed_secs,
             reason,
-            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s; watch liveness does not bound revocation latency if a registry withholds entries"
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s (check direct egress/proxy — hogman-hostd ignores ambient proxy env vars); watch liveness does not bound revocation latency if a registry withholds entries"
         );
         inner.last_warn_at = Some(now);
         inner.warn_count = inner.warn_count.saturating_add(1);
@@ -215,7 +215,7 @@ impl RegistryWatchFreshness {
         warn!(
             elapsed_secs,
             reason,
-            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s; watch liveness does not bound revocation latency if a registry withholds entries"
+            "hogman-hostd registry watch liveness stalled/disconnected for {elapsed_secs}s (check direct egress/proxy — hogman-hostd ignores ambient proxy env vars); watch liveness does not bound revocation latency if a registry withholds entries"
         );
         inner.last_warn_at = Some(now);
         inner.warn_count = inner.warn_count.saturating_add(1);

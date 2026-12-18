@@ -216,14 +216,16 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Test Windows config and ACL checks (hogman-cli)
+      - name: Test Windows config and ACL checks (pwsh)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test -p hogman-cli --lib --locked config::
+          cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p hogman-cli --lib --locked service::windows_acl
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Windows config and ACL checks (cmd)
+        shell: cmd
+        run: |
+          cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
       - name: Build and smoke-test hogman.exe on Windows
         shell: pwsh
         run: |

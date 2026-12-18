@@ -43,8 +43,8 @@ use crate::state::{
 
 pub use approve::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, ApproveCommitOptions, ApproveInviteOutcome,
-    PreparedApproveInvite, list_verified_pending_approvals, prepare_approve_invite,
-    prepare_approve_invite_with_options,
+    LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON, PreparedApproveInvite,
+    list_verified_pending_approvals, prepare_approve_invite, prepare_approve_invite_with_options,
 };
 pub use approve_commit::{
     approve_invite, commit_approve_invite, commit_approve_invite_with_options,
@@ -233,31 +233,43 @@ pub fn load_owner_kem_keypair(
     })
 }
 
-/// Persists a staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) prior to
-/// committing `CommitOwnerEk` or `RotateOwner`.
+/// Persists a staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) together with its
+/// 8-byte big-endian target `owner_epoch` prior to committing `CommitOwnerEk` or `RotateOwner`.
 pub fn store_pending_owner_kem_keypair(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
+    target_epoch: u64,
     kem: &HybridKemKeyPair,
 ) -> anyhow::Result<()> {
     let encoded = encode_hybrid_kem_keypair(kem)?;
+    let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(8 + encoded.len()));
+    payload.extend_from_slice(&target_epoch.to_be_bytes());
+    payload.extend_from_slice(&encoded);
     keychain.store_secret(
         &KeychainSlot::pending_owner_kem_key(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        &encoded,
+        &payload,
     )?;
     Ok(())
 }
 
-/// Loads any staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`), if present.
+/// Loads any staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) and its target
+/// `owner_epoch`, if present.
 pub fn load_pending_owner_kem_keypair_opt(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
-) -> anyhow::Result<Option<HybridKemKeyPair>> {
+) -> anyhow::Result<Option<(u64, HybridKemKeyPair)>> {
     let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_kem_key(group_id))? else {
         return Ok(None);
     };
-    Ok(Some(decode_hybrid_kem_keypair(&raw)?))
+    if raw.len() < 8 {
+        bail!("corrupt pending_owner_kem_key length in local keychain");
+    }
+    let epoch_bytes: [u8; 8] = raw[..8]
+        .try_into()
+        .expect("slice length checked >= 8");
+    let target_epoch = u64::from_be_bytes(epoch_bytes);
+    Ok(Some((target_epoch, decode_hybrid_kem_keypair(&raw[8..])?)))
 }
 
 /// Deletes any staged pending Owner hybrid KEM keypair slot.
@@ -269,33 +281,47 @@ pub fn delete_pending_owner_kem_keypair(
     Ok(())
 }
 
-/// Persists a staged pending Owner Ed25519 signing key prior to `RotateOwner` commit.
+/// Persists a staged pending Owner Ed25519 signing key together with its 8-byte big-endian
+/// target `owner_epoch` prior to `RotateOwner` commit.
 pub fn store_pending_owner_secret_key(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
+    target_epoch: u64,
     sk: &Ed25519SecretKey,
 ) -> anyhow::Result<()> {
+    let mut payload = zeroize::Zeroizing::new([0u8; 40]);
+    payload[..8].copy_from_slice(&target_epoch.to_be_bytes());
+    payload[8..].copy_from_slice(sk.as_bytes());
     keychain.store_secret(
         &KeychainSlot::pending_owner_key(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        sk.as_bytes(),
+        payload.as_slice(),
     )?;
     Ok(())
 }
 
-/// Loads any staged pending Owner Ed25519 signing key (`pending_owner_key`), if present.
+/// Loads any staged pending Owner Ed25519 signing key (`pending_owner_key`) and its target
+/// `owner_epoch`, if present.
 pub fn load_pending_owner_secret_key_opt(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
-) -> anyhow::Result<Option<Ed25519SecretKey>> {
+) -> anyhow::Result<Option<(u64, Ed25519SecretKey)>> {
     let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_key(group_id))? else {
         return Ok(None);
     };
-    let arr: [u8; 32] = raw
-        .as_slice()
+    if raw.len() != 40 {
+        bail!("corrupt pending_owner_key length in local keychain");
+    }
+    let epoch_bytes: [u8; 8] = raw[..8]
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt pending_owner_key length in local keychain"))?;
-    Ok(Some(Ed25519SecretKey::from_bytes(arr)))
+        .expect("slice length checked == 40");
+    let sk_bytes: [u8; 32] = raw[8..]
+        .try_into()
+        .expect("slice length checked == 40");
+    Ok(Some((
+        u64::from_be_bytes(epoch_bytes),
+        Ed25519SecretKey::from_bytes(sk_bytes),
+    )))
 }
 
 /// Deletes any staged pending Owner Ed25519 signing key slot.

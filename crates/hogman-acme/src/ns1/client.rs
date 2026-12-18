@@ -65,7 +65,10 @@ impl fmt::Debug for Ns1ClientConfig {
             .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("has_admission_voucher", &self.admission_voucher.is_some())
-            .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
+            .field(
+                "host_pubkey",
+                &hex::encode(self.host_signer.public_key_bytes()),
+            )
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -99,7 +102,10 @@ impl fmt::Debug for Ns1HttpClient {
             .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("has_admission_voucher", &self.admission_voucher.is_some())
-            .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
+            .field(
+                "host_pubkey",
+                &hex::encode(self.host_signer.public_key_bytes()),
+            )
             .finish()
     }
 }
@@ -123,8 +129,7 @@ impl Ns1HttpClient {
         config: Ns1ClientConfig,
         allow_insecure_http: bool,
     ) -> Result<Self> {
-        validate_pen_apex(&config.pen_apex)
-            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        validate_pen_apex(&config.pen_apex).map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
 
         let _ = decode_lower_hex_fixed::<32>(&config.group_id, "group_id")?;
         let signer_pk = decode_lower_hex_fixed::<32>(&config.signer_pubkey, "signer_pubkey")?;
@@ -208,6 +213,7 @@ impl Ns1HttpClient {
         }
 
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .use_rustls_tls()
             .https_only(!allow_insecure_http)
             .redirect(reqwest::redirect::Policy::none())
@@ -396,9 +402,7 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                classify_ns1_error_response("POST /v1/check", resp, (self.clock)()).await,
-            );
+            return Err(classify_ns1_error_response("POST /v1/check", resp, (self.clock)()).await);
         }
         Ok(())
     }
@@ -456,9 +460,7 @@ impl Ns1HttpClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                classify_ns1_error_response("POST /v1/issued", resp, (self.clock)()).await,
-            );
+            return Err(classify_ns1_error_response("POST /v1/issued", resp, (self.clock)()).await);
         }
         Ok(())
     }
@@ -510,7 +512,10 @@ impl Ns1HttpClient {
         )?;
 
         let (admission_voucher, pen_slug_binding) = if canonical_fqdn.is_some() {
-            (self.admission_voucher.clone(), self.pen_slug_binding.clone())
+            (
+                self.admission_voucher.clone(),
+                self.pen_slug_binding.clone(),
+            )
         } else {
             (None, None)
         };
@@ -713,7 +718,9 @@ async fn classify_ns1_error_response(
             if let Some(ts) = v.get("retry_after_unix").and_then(|n| n.as_i64())
                 && ts >= now_unix
             {
-                return Some(ts.min(now_unix.saturating_add(crate::ari::MAX_HTTP_RETRY_AFTER_SECS)));
+                return Some(
+                    ts.min(now_unix.saturating_add(crate::ari::MAX_HTTP_RETRY_AFTER_SECS)),
+                );
             }
             if let Some(secs) = v
                 .get("retry_after_secs")

@@ -2996,3 +2996,390 @@ async fn e2e_admission_voucher_and_claim_code_fail_closed_on_mismatch_symlink_an
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn e2e_v2_init_saves_voucher_before_create_pen_and_pen_register_resumes_without_resending_claim_code()
+{
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = make_temp_dir("v2-init-resume");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    // Simulate transient 503 outage on POST /v2/pens during `hogman init`.
+    registry.set_create_pen_status(Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "registry temporarily unavailable".to_owned(),
+    )));
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let redeem_count = Arc::new(AtomicUsize::new(0));
+    let redeem_srv = Arc::clone(&redeem_count);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(req): Json<Value>| {
+            let counter = Arc::clone(&redeem_srv);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({ "error": "claim code already redeemed" })),
+                    );
+                }
+                let gid = req["group_id"].as_str().unwrap_or("");
+                let base_pen = req["pen"].as_str().unwrap_or("");
+                let assigned_pen = format!("{base_pen}-k7m2");
+                let voucher = SignupAdmissionVoucher {
+                    version: "v1".to_owned(),
+                    group_id: gid.to_owned(),
+                    pen_slug: assigned_pen.clone(),
+                    tier: "free".to_owned(),
+                    issued_at: now - 5,
+                    expires_at: now + 900,
+                    nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                    signature_hex: "cc".repeat(64),
+                };
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "group_id": gid,
+                        "pen": assigned_pen,
+                        "tier": "free",
+                        "voucher": voucher,
+                    })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let code_file = tmp.join("code.txt");
+    std::fs::write(&code_file, "PIG-ONCE-0001\n").unwrap();
+
+    // 1. `hogman init` redeems the single-use code (count=1), persists the adopted slug + voucher
+    //    + pending Genesis (seq=1) locally, then fails when POST /v2/pens returns 503.
+    let (init_ok, _, init_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "recoverme",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    assert!(!init_ok, "init must report POST /v2/pens 503 failure");
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        1,
+        "signup /api/v2/admit-pen must have been called exactly once"
+    );
+    assert!(
+        init_err.contains("hogman pen register recoverme-k7m2"),
+        "error must include exact retry command with adopted slug: {init_err}"
+    );
+
+    // Verify local ClientStore durably persisted adopted slug, voucher, binding, and pending op 1!
+    let store_after_fail = ClientStore::open(owner_dir.clone()).unwrap();
+    let saved_rec = store_after_fail
+        .find_by_slug("recoverme-k7m2")
+        .expect("adopted free slug must be persisted locally before POST /v2/pens");
+    let gid = saved_rec.group_id;
+    let saved_voucher = saved_rec
+        .admission_voucher
+        .clone()
+        .expect("admission voucher must be persisted locally before POST /v2/pens");
+    assert_eq!(saved_voucher.pen_slug, "recoverme-k7m2");
+    assert_eq!(
+        saved_rec
+            .pen_slug_binding
+            .as_ref()
+            .map(|b| b.pen_slug.as_str()),
+        Some("recoverme-k7m2")
+    );
+    assert!(
+        store_after_fail.load_pending_op(&gid, 1).unwrap().is_some(),
+        "pending Genesis seq=1 must remain persisted on POST /v2/pens failure"
+    );
+
+    // 2. Registry recovers for POST /v2/pens, but PUT /directory hits a transient 503.
+    registry.set_create_pen_status(None);
+    registry.set_put_directory_status(Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "directory temporarily unavailable".to_owned(),
+    )));
+
+    // Passing a claim code while an unexpired saved voucher is present MUST fail closed
+    // WITHOUT calling signup a second time!
+    let (dup_code_ok, _, dup_code_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!dup_code_ok, "must refuse spending a second claim code when unexpired voucher exists");
+    assert!(
+        dup_code_err.contains("unexpired saved admission voucher"),
+        "stderr: {dup_code_err}"
+    );
+    assert_eq!(redeem_count.load(Ordering::SeqCst), 1);
+
+    // Retry WITHOUT any claim code: POST /v2/pens lands Genesis, clears pending op 1,
+    // and then PUT /directory fails 503.
+    let (dir_fail_ok, _, dir_fail_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!dir_fail_ok, "must surface PUT /directory 503 failure");
+    assert!(
+        dir_fail_err.contains("hogman pen register recoverme-k7m2"),
+        "stderr: {dir_fail_err}"
+    );
+    assert_eq!(redeem_count.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.pen_admission_voucher(gid), Some(saved_voucher.clone()));
+    assert!(registry.get_directory_snapshot(&gid).is_none());
+
+    // 3. Clear PUT /directory fault and retry `hogman pen register recoverme-k7m2` (still NO
+    //    claim code!): resumes cleanly, skips duplicate POST /v2/pens, publishes directory!
+    registry.set_put_directory_status(None);
+    let reg_out = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reg_out["group_id"], gid.to_hex());
+    assert_eq!(reg_out["pen"], "recoverme-k7m2");
+    assert_eq!(reg_out["pen_slug"], "recoverme-k7m2");
+    assert_eq!(reg_out["registry_synced"], true);
+    assert_eq!(reg_out["has_admission_voucher"], true);
+    assert_eq!(reg_out["dir_seq"], 1);
+    assert!(
+        registry.get_directory_snapshot(&gid).is_some(),
+        "resumed pen register must publish initial SignedDirectorySnapshot"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        1,
+        "signup /api/v2/admit-pen MUST NEVER be called a second time across retries"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_v2_pen_register_with_claim_code_never_calls_signup_when_pen_already_exists_or_registry_down()
+{
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = make_temp_dir("v2-no-burn-existing");
+    let owner_dir = tmp.join("owner");
+    let offline_dir = tmp.join("offline");
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let redeem_count = Arc::new(AtomicUsize::new(0));
+    let redeem_srv = Arc::clone(&redeem_count);
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(_req): Json<Value>| {
+            let counter = Arc::clone(&redeem_srv);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "should never be called" })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 1. Initialize and register `alreadyreg` on the mock registry first (no voucher).
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "alreadyreg",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(init_json["registry_synced"], true);
+
+    let code_file = tmp.join("unspent-code.txt");
+    std::fs::write(&code_file, "PIG-KEEP-SAFE\n").unwrap();
+
+    // Attempting `hogman pen register alreadyreg --claim-code-file ...` MUST detect that the
+    // pen already exists on target_registry and bail with 0 calls to /api/v2/admit-pen!
+    let (ok_existing, _, err_existing) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "alreadyreg",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok_existing, "pen register with claim code must fail for already-registered pen");
+    assert!(
+        err_existing.contains("already registered"),
+        "expected already-registered refusal, got stderr: {err_existing}"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        0,
+        "/api/v2/admit-pen MUST NEVER be called when pen already exists on registry"
+    );
+
+    // 2. When target_registry is down/unreachable, `pen register --claim-code-file` MUST also
+    //    bail BEFORE calling /api/v2/admit-pen (0 redemptions)!
+    let _off_json = run_hogman_json(
+        &offline_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "regdown",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let (ok_down, _, err_down) = run_hogman(
+        &offline_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "regdown",
+            "--registry",
+            "http://127.0.0.1:9",
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok_down, "pen register with claim code must fail when registry is unreachable");
+    assert!(
+        err_down.contains("before spending claim code"),
+        "expected preflight failure before spending code, got stderr: {err_down}"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        0,
+        "/api/v2/admit-pen MUST NEVER be called when target_registry is unreachable"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

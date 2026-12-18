@@ -67,6 +67,10 @@ pub struct MockFaults {
     /// If `true`, `POST /v2/pens` requires a structurally valid `admission_voucher` whose
     /// `group_id` matches the submitted Genesis entry (failing closed with `403 Forbidden`).
     pub require_admission_voucher: bool,
+    /// If set, `POST /v2/pens` immediately returns `(status, json_error)`.
+    pub create_pen_status: Option<(StatusCode, String)>,
+    /// If set, `PUT /v2/pens/{group_id}/directory` immediately returns `(status, json_error)`.
+    pub put_directory_status: Option<(StatusCode, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +254,16 @@ impl MockRegistry {
     /// Requires a structurally valid matching `admission_voucher` on `POST /v2/pens`.
     pub fn set_require_admission_voucher(&self, required: bool) {
         self.inner.lock().unwrap().faults.require_admission_voucher = required;
+    }
+
+    /// Injects (or clears) an HTTP error fault on `POST /v2/pens`.
+    pub fn set_create_pen_status(&self, fault: Option<(StatusCode, String)>) {
+        self.inner.lock().unwrap().faults.create_pen_status = fault;
+    }
+
+    /// Injects (or clears) an HTTP error fault on `PUT /v2/pens/{group_id}/directory`.
+    pub fn set_put_directory_status(&self, fault: Option<(StatusCode, String)>) {
+        self.inner.lock().unwrap().faults.put_directory_status = fault;
     }
 
     /// Returns the `SignupAdmissionVoucher` captured on `POST /v2/pens` for `group_id`, if any.
@@ -779,7 +793,7 @@ fn build_entries_page_json(
         "recovery_epoch": pen.state.recovery_epoch(),
         "gmk_epoch": pen.state.gmk_epoch(),
         "frozen": pen.state.is_frozen(),
-        "plan_tier": "free",
+        "plan_tier": pen.plan_tier,
         "pinned_relay_url": pinned_relay_url,
         "allowed_relay_urls": allowed_relay_urls,
         "entries": wire_entries,
@@ -875,6 +889,9 @@ async fn handle_create_pen(
     };
 
     let mut guard = st.inner.lock().unwrap();
+    if let Some((status, ref msg)) = guard.faults.create_pen_status {
+        return err_resp(status, msg.clone());
+    }
     if let Some(ref voucher) = req.admission_voucher {
         if let Err(err) = voucher.validate() {
             return err_resp(StatusCode::FORBIDDEN, format!("invalid admission_voucher: {err}"));
@@ -1409,6 +1426,9 @@ async fn handle_put_directory(
     }
 
     let mut guard = st.inner.lock().unwrap();
+    if let Some((status, ref msg)) = guard.faults.put_directory_status {
+        return err_resp(status, msg.clone());
+    }
     let Some(pen) = guard.pens.get_mut(&group_id) else {
         return err_resp(StatusCode::NOT_FOUND, "pen not found");
     };

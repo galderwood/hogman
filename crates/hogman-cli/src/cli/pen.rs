@@ -23,7 +23,7 @@ use crate::ops::{
     load_owner_secret_key, load_verified_pen_gmk, mint_and_store_freshness_attestation,
     mint_freshness_attestation_for_state, resolve_pen, set_pen_relays, unix_now_secs,
 };
-use crate::registry_client::RegistryClient;
+use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     PenLifecycleStatus, assert_owner_transport_key_separation,
@@ -177,6 +177,12 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         collect_directory_relay_urls(&relays)?
     };
 
+    let owner_signed_relays = if dir_relay_urls.is_empty() {
+        Vec::new()
+    } else {
+        parse_and_validate_relays(&dir_relay_urls, false)?
+    };
+
     let admission_input = load_admission_input(
         admission_voucher_file,
         claim_code_file,
@@ -186,6 +192,12 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         offline,
     )
     .await?;
+
+    if !offline && !ctx.allow_insecure_http && matches!(admission_input, AdmissionInput::None) {
+        bail!(
+            "online `hogman init` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>) with --email <email>, pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE), or pass --offline to initialize locally first"
+        );
+    }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
@@ -198,6 +210,29 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     let master_seed = load_or_init_master_seed(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
     assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
+
+    let dev_kem = HybridKemKeyPair::generate()?;
+    let dev_ek = dev_kem.public_key()?;
+    let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
+
+    let gmk = Gmk::generate()?;
+    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+    let dev_wrap = wrap_gmk(
+        &gmk,
+        &dev_ek,
+        &group_id,
+        1,
+        1,
+        &sk_transport.public_key(),
+    )?;
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )?;
 
     let (effective_pen, admission_voucher) = match admission_input {
         AdmissionInput::None => (pen, None),
@@ -230,29 +265,6 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     };
     let display_name = name.unwrap_or_else(|| effective_pen.clone());
     validate_directory_display_str("pen_name", &display_name)?;
-
-    let dev_kem = HybridKemKeyPair::generate()?;
-    let dev_ek = dev_kem.public_key()?;
-    let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
-
-    let gmk = Gmk::generate()?;
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let dev_wrap = wrap_gmk(
-        &gmk,
-        &dev_ek,
-        &group_id,
-        1,
-        1,
-        &sk_transport.public_key(),
-    )?;
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )?;
 
     let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &effective_pen)?;
     let mut dir_snap = DirectorySnapshot {
@@ -323,8 +335,11 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     // M1: Mint a fresh 90-day recovery-signed FreshnessAttestation while `sk_recovery` is live.
     let freshness_att =
         mint_freshness_attestation_for_state(&rec_bundle.sk_recovery, &state_check, unix_now_secs())?;
-    let pending = store.persist_pending_op(&genesis)?;
 
+    // Persist keys, pending Genesis (seq=1), authority log, adopted pen slug, and
+    // admission_voucher BEFORE calling `POST /v2/pens` so a transient registry failure
+    // never burns a redeemed single-use claim code (`V2`).
+    let pending = store.persist_pending_op(&genesis)?;
     keychain.store_secret(
         &KeychainSlot::owner_key(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
@@ -334,29 +349,6 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     store_pen_gmk(&keychain, group_id, &gmk)?;
 
     let mut effective_relays = relays;
-    let mut registry_synced = false;
-    if !offline {
-        let client = RegistryClient::new(registry.clone(), ctx.allow_insecure_http)?;
-        let create_resp = client
-            .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
-            .await?;
-        store.clear_pending_op(&group_id, genesis.body.seq)?;
-        let registry_relays = parse_and_validate_relays(
-            &create_resp.allowed_relay_urls,
-            ctx.allow_insecure_http,
-        )?;
-        if effective_relays.is_empty() {
-            effective_relays = registry_relays;
-        }
-        registry_synced = true;
-    }
-
-    let relay_url_out = effective_relays.first().map(Url::to_string);
-    let owner_signed_relays = if dir_relay_urls.is_empty() {
-        Vec::new()
-    } else {
-        parse_and_validate_relays(&dir_relay_urls, false)?
-    };
     let has_admission_voucher = admission_voucher.is_some();
     let mut rec = PenClientRecord::new_active(
         group_id,
@@ -372,18 +364,55 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         state_check.head_seq(),
         pending.entry_hash,
         registry.clone(),
-        effective_relays,
+        effective_relays.clone(),
         Some(dir_snap),
     );
     rec.record_verified_authority_head(&state_check);
     rec.owner_signed_relay_urls = owner_signed_relays;
     rec.pen_slug_binding = Some(pen_slug_binding);
-    rec.admission_voucher = admission_voucher;
+    rec.admission_voucher = admission_voucher.clone();
     rec.freshness_attestation = Some(freshness_att);
     rec.is_host = server;
     rec.set_gmk(gmk)?;
     store.upsert_pen(rec)?;
     store.save_pen_authority_log(&state_check)?;
+
+    let mut registry_synced = false;
+    if !offline {
+        let client = RegistryClient::new(registry.clone(), ctx.allow_insecure_http)?;
+        let create_resp = match client
+            .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if has_admission_voucher {
+                    bail!(
+                        "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
+                    );
+                }
+                bail!(
+                    "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`"
+                );
+            }
+        };
+        store.clear_pending_op(&group_id, genesis.body.seq)?;
+        let registry_relays = parse_and_validate_relays(
+            &create_resp.allowed_relay_urls,
+            ctx.allow_insecure_http,
+        )?;
+        if effective_relays.is_empty() && !registry_relays.is_empty() {
+            effective_relays = registry_relays;
+            let relays_for_store = effective_relays.clone();
+            store.mutate_pen_atomic(&group_id, |updated_rec| {
+                updated_rec.allowed_relay_urls = relays_for_store;
+                Ok(())
+            })?;
+        }
+        registry_synced = true;
+    }
+
+    let relay_url_out = effective_relays.first().map(Url::to_string);
 
     let words = rec_bundle.phrase.to_phrase_string();
     if ctx.json {
@@ -662,7 +691,9 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
     validate_control_plane_url("registry", &target_registry, ctx.allow_insecure_http)?;
 
     let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
-    let genesis_entry = if let Some(pending) = store.load_pending_op(&rec.group_id, 1)? {
+    let pending_genesis = store.load_pending_op(&rec.group_id, 1)?;
+    let has_pending_genesis = pending_genesis.is_some();
+    let genesis_entry = if let Some(pending) = pending_genesis {
         SignedLogEntry::from_canonical_cbor(&pending.canonical_cbor)?
     } else if let Some(local_state) = store.load_pen_authority_log(&rec.group_id)? {
         local_state.entry(1).cloned().ok_or_else(|| {
@@ -708,6 +739,17 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
     )
     .await?;
 
+    if !ctx.allow_insecure_http
+        && matches!(admission_input, AdmissionInput::None)
+        && rec.admission_voucher.is_none()
+    {
+        bail!(
+            "online `hogman pen register` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>) with --email <email>, or pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE)"
+        );
+    }
+
+    let client = RegistryClient::new(target_registry.clone(), ctx.allow_insecure_http)?;
+
     let (effective_pen_slug, admission_voucher) = match admission_input {
         AdmissionInput::None => match rec.admission_voucher.clone() {
             Some(v) => {
@@ -746,6 +788,40 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
             email: norm_email,
             signup_url: s_url,
         } => {
+            // Preflight `target_registry` BEFORE spending a single-use claim code (`V2`):
+            // - Already registered (200) -> refuse without calling signup.
+            // - Transport / 5xx / 403 -> fail closed without calling signup.
+            // - 404 Not Found -> safe to check saved voucher and redeem claim code.
+            match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
+                Ok(Some(_meta)) => {
+                    bail!(
+                        "pen '{}' ({}) is already registered on {} — refusing to spend a new claim code",
+                        rec.pen_slug,
+                        rec.group_id.to_hex(),
+                        target_registry
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    bail!(
+                        "failed checking whether pen '{}' ({}) already exists on {} before spending claim code: {err}",
+                        rec.pen_slug,
+                        rec.group_id.to_hex(),
+                        target_registry
+                    );
+                }
+            }
+            if let Some(ref saved) = rec.admission_voucher
+                && saved.validate().is_ok()
+                && saved.group_id == rec.group_id.to_hex()
+                && unix_now_secs() <= saved.expires_at
+            {
+                bail!(
+                    "pen '{}' already has an unexpired saved admission voucher; retry `hogman pen register {}` without a claim code to reuse it",
+                    rec.pen_slug,
+                    rec.pen_slug
+                );
+            }
             let admitted = admit_pen_via_signup(
                 &s_url,
                 &code,
@@ -766,12 +842,6 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
     )?;
     genesis_state.verify_pen_slug_binding(&pen_slug_binding)?;
 
-    let client = RegistryClient::new(target_registry.clone(), ctx.allow_insecure_http)?;
-    let create_resp = client
-        .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
-        .await?;
-    let _ = store.clear_pending_op(&rec.group_id, 1);
-
     let mut dir_snap = rec.directory.clone().unwrap_or_default();
     if dir_snap.pen_name.is_empty() || dir_snap.pen_name == rec.pen_slug {
         dir_snap.pen_name = effective_pen_slug.clone();
@@ -782,6 +852,93 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
         dir_snap.allowed_relay_urls =
             collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
+
+    // Persist adopted slug, pen_slug_binding, admission_voucher, registry_url, and updated
+    // directory into ClientStore (`0600`) BEFORE `POST /v2/pens` or `PUT /directory` so a
+    // registry failure can be retried cleanly without spending another claim code (`V2`).
+    let has_admission_voucher = admission_voucher.is_some();
+    if has_admission_voucher {
+        let slug_pre = effective_pen_slug.clone();
+        let reg_pre = target_registry.clone();
+        let binding_pre = pen_slug_binding.clone();
+        let voucher_pre = admission_voucher.clone();
+        let dir_pre = dir_snap.clone();
+        store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+            updated_rec.pen_slug = slug_pre;
+            updated_rec.registry_url = reg_pre;
+            updated_rec.pen_slug_binding = Some(binding_pre);
+            updated_rec.admission_voucher = voucher_pre;
+            updated_rec.directory = Some(dir_pre);
+            Ok(())
+        })?;
+    }
+
+    let (plan_tier, pinned_relay_url, allowed_relay_urls) = if !has_pending_genesis {
+        match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
+            Ok(Some(meta)) => (meta.plan_tier, meta.pinned_relay_url, meta.allowed_relay_urls),
+            Ok(None) => match client
+                .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
+                .await
+            {
+                Ok(resp) => {
+                    let _ = store.clear_pending_op(&rec.group_id, 1);
+                    (resp.plan_tier, resp.pinned_relay_url, resp.allowed_relay_urls)
+                }
+                Err(err) => {
+                    if has_admission_voucher {
+                        bail!(
+                            "POST /v2/pens to {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code"
+                        );
+                    }
+                    return Err(err.into());
+                }
+            },
+            Err(err) => {
+                if has_admission_voucher {
+                    bail!(
+                        "failed checking pen '{effective_pen_slug}' status on {target_registry}: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code"
+                    );
+                }
+                return Err(err.into());
+            }
+        }
+    } else {
+        match client
+            .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
+            .await
+        {
+            Ok(resp) => {
+                let _ = store.clear_pending_op(&rec.group_id, 1);
+                (resp.plan_tier, resp.pinned_relay_url, resp.allowed_relay_urls)
+            }
+            Err(RegistryClientError::HttpStatus { status: 409, message }) => {
+                match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
+                    Ok(Some(meta))
+                        if meta.head_seq >= 1
+                            && (meta.head_seq > 1 || meta.head_hash == rec.genesis_hash) =>
+                    {
+                        let _ = store.clear_pending_op(&rec.group_id, 1);
+                        (meta.plan_tier, meta.pinned_relay_url, meta.allowed_relay_urls)
+                    }
+                    _ => {
+                        return Err(RegistryClientError::HttpStatus {
+                            status: 409,
+                            message,
+                        }
+                        .into());
+                    }
+                }
+            }
+            Err(err) => {
+                if has_admission_voucher {
+                    bail!(
+                        "POST /v2/pens to {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code"
+                    );
+                }
+                return Err(err.into());
+            }
+        }
+    };
 
     let next_dir_seq = rec.directory_seq.saturating_add(1).max(1);
     let signed_dir = SignedDirectorySnapshot::sign(
@@ -794,28 +951,34 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
         &dir_snap,
     )?;
     let dir_cbor = signed_dir.to_canonical_cbor()?;
-    client
+    if let Err(err) = client
         .put_directory(&rec.group_id, &sk_owner, &dir_cbor)
-        .await?;
+        .await
+    {
+        if has_admission_voucher {
+            bail!(
+                "PUT /v2/pens/{}/directory on {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code",
+                rec.group_id.to_hex()
+            );
+        }
+        return Err(err.into());
+    }
 
     let effective_relays = if !rec.owner_signed_relay_urls.is_empty() {
         let mut pinned = rec.owner_signed_relay_urls.clone();
-        apply_pinned_relay_hint(&mut pinned, &create_resp.pinned_relay_url);
+        apply_pinned_relay_hint(&mut pinned, &pinned_relay_url);
         pinned
     } else {
-        let mut reg_relays = parse_and_validate_relays(
-            &create_resp.allowed_relay_urls,
-            ctx.allow_insecure_http,
-        )?;
+        let mut reg_relays =
+            parse_and_validate_relays(&allowed_relay_urls, ctx.allow_insecure_http)?;
         if reg_relays.is_empty() {
             rec.allowed_relay_urls.clone()
         } else {
-            apply_pinned_relay_hint(&mut reg_relays, &create_resp.pinned_relay_url);
+            apply_pinned_relay_hint(&mut reg_relays, &pinned_relay_url);
             reg_relays
         }
     };
 
-    let has_admission_voucher = admission_voucher.is_some();
     let voucher_tier = admission_voucher.as_ref().map(|v| v.tier.clone());
     let slug_for_store = effective_pen_slug.clone();
     let reg_for_store = target_registry.clone();
@@ -847,7 +1010,7 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
                 "genesis_hash": rec.genesis_hash.to_hex(),
                 "pen": effective_pen_slug,
                 "pen_slug": effective_pen_slug,
-                "plan_tier": create_resp.plan_tier,
+                "plan_tier": plan_tier,
                 "voucher_tier": voucher_tier,
                 "registry_url": target_registry.to_string(),
                 "allowed_relay_urls": relay_strings,
@@ -861,7 +1024,7 @@ async fn run_pen_register(ctx: &CliContext, args: super::args::PenRegisterArgs) 
             "Registered pen '{effective_pen_slug}' (GroupID: {}) on {} (plan_tier={}, dir_seq={next_dir_seq}).",
             rec.group_id.to_hex(),
             target_registry,
-            create_resp.plan_tier
+            plan_tier
         );
     }
     Ok(())

@@ -1,6 +1,7 @@
 //! Hardened V2 signup admission voucher file loading, no-argv claim-code loading,
 //! and `POST <signup-url>/api/v2/admit-pen` client (`#4501`).
 
+use std::fmt;
 use std::io::{IsTerminal, Read as _};
 use std::path::Path;
 use std::time::Duration;
@@ -30,11 +31,21 @@ pub const MAX_SIGNUP_RESPONSE_BYTES: usize = 64 * 1024;
 pub const SIGNUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Validated response returned by `POST <signup-url>/api/v2/admit-pen`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdmittedPen {
     pub pen: String,
     pub tier: String,
     pub voucher: SignupAdmissionVoucher,
+}
+
+impl fmt::Debug for AdmittedPen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdmittedPen")
+            .field("pen", &self.pen)
+            .field("tier", &self.tier)
+            .field("voucher", &self.voucher)
+            .finish()
+    }
 }
 
 #[derive(Serialize)]
@@ -240,6 +251,59 @@ pub async fn read_claim_code_stdin_or_prompt() -> anyhow::Result<Zeroizing<Strin
     }
 }
 
+/// Verifies that the signup-assigned pen slug is strictly bound to the user's requested
+/// `requested_pen` according to `tier`:
+/// - `"paid"` / `"work"`: `assigned_pen` MUST equal `requested_pen` exactly.
+/// - `"free"`: `requested_pen.len() + 5 <= MAX_PEN_LEN` and `assigned_pen` MUST match
+///   `{requested_pen}-[a-z0-9]{4}` (exact 4 lowercase ASCII alphanumeric suffix).
+pub(crate) fn validate_adopted_pen_slug(
+    requested_pen: &str,
+    assigned_pen: &str,
+    tier: &str,
+) -> anyhow::Result<()> {
+    validate_pen_slug(requested_pen)?;
+    validate_pen_slug(assigned_pen)
+        .with_context(|| format!("signup returned invalid pen slug {assigned_pen:?}"))?;
+    match tier {
+        "paid" | "work" => {
+            if assigned_pen != requested_pen {
+                bail!(
+                    "signup returned mismatched {tier} pen slug {assigned_pen:?} (expected exact requested slug {requested_pen:?})"
+                );
+            }
+            Ok(())
+        }
+        "free" => {
+            if requested_pen.len() + 5 > hogman_dag::names::MAX_PEN_LEN {
+                bail!(
+                    "requested pen slug {requested_pen:?} ({} bytes) exceeds maximum free-tier base length ({} bytes) for a 4-character suffix",
+                    requested_pen.len(),
+                    hogman_dag::names::MAX_PEN_LEN - 5
+                );
+            }
+            let expected_prefix = format!("{requested_pen}-");
+            let Some(suffix) = assigned_pen.strip_prefix(&expected_prefix) else {
+                bail!(
+                    "signup returned free pen slug {assigned_pen:?} that does not start with requested prefix {expected_prefix:?}"
+                );
+            };
+            if suffix.len() != 4
+                || !suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                bail!(
+                    "signup returned free pen slug {assigned_pen:?} with invalid suffix {suffix:?} (expected 4 lowercase ASCII alphanumeric characters)"
+                );
+            }
+            Ok(())
+        }
+        other => bail!(
+            "signup returned unsupported tier {other:?} (expected free, paid, or work)"
+        ),
+    }
+}
+
 /// Redeems a single-use `PIG-XXXX-XXXX` signup claim code at `POST <signup-url>/api/v2/admit-pen`
 /// for `(group_id, pen, email)` and returns the server-assigned authoritative pen slug, tier,
 /// and structurally verified [`SignupAdmissionVoucher`].
@@ -248,7 +312,10 @@ pub async fn read_claim_code_stdin_or_prompt() -> anyhow::Result<Zeroizing<Strin
 /// - `https://` in release builds (loopback IP `http://` only in debug/test builds)
 /// - Zero HTTP redirect following (`reqwest::redirect::Policy::none()`)
 /// - 15-second request timeout and 64 KiB streaming response cap
-/// - Fail-closed verification that `voucher.group_id == group_id` and `voucher.pen_slug == pen`.
+/// - Zero truncation or echoing of raw non-JSON error bodies
+/// - Fail-closed verification that `voucher.group_id == group_id`, `voucher.pen_slug == parsed.pen`,
+///   `voucher.tier == parsed.tier`, and `parsed.pen` is bound to requested `pen` (`paid`/`work` exact
+///   equality; `free` strict `{pen}-[a-z0-9]{4}`).
 pub async fn admit_pen_via_signup(
     signup_url: &Url,
     claim_code: &str,
@@ -258,6 +325,11 @@ pub async fn admit_pen_via_signup(
 ) -> anyhow::Result<AdmittedPen> {
     hogman_net::ensure_crypto_provider();
     validate_signup_url(signup_url)?;
+    // Paid and Work claim codes legitimately permit 16..=20 char slugs, whereas Free
+    // codes permit up to a 15-char base (`15 + 5 = MAX_PEN_LEN`). Because the client does
+    // not know the claim code's tier beforehand and server-side `signup` validates length
+    // before consuming the code, we only enforce `validate_pen_slug(pen)` (`<= MAX_PEN_LEN`)
+    // here and enforce `pen.len() + 5 <= MAX_PEN_LEN` once `parsed.tier == "free"` is returned.
     validate_pen_slug(pen)?;
     let norm_email = validate_signup_email(email)?;
     let _ = validate_claim_code_text(claim_code.as_bytes())?;
@@ -318,13 +390,11 @@ pub async fn admit_pen_via_signup(
             .map(|e| sanitize_cli_display(e.error.trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                let raw = String::from_utf8_lossy(&body);
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    status.canonical_reason().unwrap_or("request failed").to_owned()
-                } else {
-                    sanitize_cli_display(&trimmed.chars().take(256).collect::<String>())
-                }
+                format!(
+                    "{} (non-JSON response body, {} bytes)",
+                    status.canonical_reason().unwrap_or("request failed"),
+                    body.len()
+                )
             });
         bail!(
             "signup admission failed (HTTP {}): {detail}",
@@ -368,10 +438,314 @@ pub async fn admit_pen_via_signup(
             parsed.tier
         );
     }
+    validate_adopted_pen_slug(pen, &parsed.pen, &parsed.tier)?;
 
     Ok(AdmittedPen {
         pen: parsed.pen,
         tier: parsed.tier,
         voucher: parsed.voucher,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    fn sample_voucher(gid: &GroupId, pen_slug: &str, tier: &str) -> SignupAdmissionVoucher {
+        SignupAdmissionVoucher {
+            version: "v1".to_owned(),
+            group_id: gid.to_hex(),
+            pen_slug: pen_slug.to_owned(),
+            tier: tier.to_owned(),
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_900,
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            signature_hex: "ab".repeat(64),
+        }
+    }
+
+    async fn spawn_mock_signup<F, Fut>(handler: F) -> (Url, CancellationToken, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(serde_json::Value) -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (StatusCode, String)> + Send + 'static,
+    {
+        let app = Router::new().route(
+            "/api/v2/admit-pen",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let h = handler.clone();
+                async move { h(req).await }
+            }),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let srv_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { srv_cancel.cancelled().await })
+                .await;
+        });
+        (Url::parse(&format!("http://{addr}")).unwrap(), cancel, task)
+    }
+
+    #[test]
+    fn admitted_pen_debug_redacts_voucher_secrets() {
+        let gid = GroupId::generate().unwrap();
+        let voucher = sample_voucher(&gid, "myhome-k7m2", "free");
+        let admitted = AdmittedPen {
+            pen: "myhome-k7m2".to_owned(),
+            tier: "free".to_owned(),
+            voucher: voucher.clone(),
+        };
+        let dbg = format!("{admitted:?}");
+        assert!(dbg.contains("myhome-k7m2"));
+        assert!(dbg.contains("free"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(
+            !dbg.contains(&voucher.nonce),
+            "AdmittedPen Debug MUST NOT leak nonce: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&voucher.signature_hex),
+            "AdmittedPen Debug MUST NOT leak signature_hex: {dbg}"
+        );
+    }
+
+    #[test]
+    fn v1_validate_adopted_pen_slug_enforces_tier_bindings() {
+        // Paid & Work: exact match required (including 16..=20 char slugs).
+        for tier in ["paid", "work"] {
+            validate_adopted_pen_slug("myhome", "myhome", tier).expect("exact paid/work match");
+            validate_adopted_pen_slug("sixteencharsslug", "sixteencharsslug", tier)
+                .expect("16-char paid/work slug allowed");
+            validate_adopted_pen_slug("twentycharacterpen01", "twentycharacterpen01", tier)
+                .expect("20-char paid/work slug allowed");
+            assert!(
+                validate_adopted_pen_slug("myhome", "attacker-slug", tier).is_err(),
+                "{tier} must reject attacker slug"
+            );
+            assert!(
+                validate_adopted_pen_slug("myhome", "myhome-k7m2", tier).is_err(),
+                "{tier} must reject suffixed slug when exact slug requested"
+            );
+        }
+
+        // Free: strict `<pen>-[a-z0-9]{4}` and `pen.len() + 5 <= MAX_PEN_LEN`.
+        validate_adopted_pen_slug("myhome", "myhome-k7m2", "free")
+            .expect("valid free suffix accepted");
+        validate_adopted_pen_slug("fifteenchars123", "fifteenchars123-a9z0", "free")
+            .expect("15-char base + 5 == 20 accepted");
+
+        for bad_assigned in [
+            "evil-k7m2",     // attacker base slug
+            "myhome-K7M2",   // uppercase suffix
+            "myhome-k7m29",  // 5-char suffix
+            "myhome-k7m",    // 3-char suffix
+            "myhome-k7-2",   // hyphen inside suffix
+            "myhome",        // bare slug without suffix
+        ] {
+            assert!(
+                validate_adopted_pen_slug("myhome", bad_assigned, "free").is_err(),
+                "free tier must reject {bad_assigned:?}"
+            );
+        }
+
+        // 16-char base exceeds free-tier base length (16 + 5 > 20).
+        assert!(
+            validate_adopted_pen_slug("sixteencharsslug", "sixteencharsslug-a1b2", "free").is_err(),
+            "free tier must reject base slug > 15 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_admit_pen_via_signup_rejects_mismatched_paid_work_and_free_slugs_over_http() {
+        let gid = GroupId::generate().unwrap();
+
+        // 1. Phished paid signup returning attacker slug MUST fail closed.
+        let gid_c = gid;
+        let (url, cancel, task) = spawn_mock_signup(move |_req| {
+            let v = sample_voucher(&gid_c, "evilpen", "paid");
+            async move {
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": gid_c.to_hex(),
+                        "pen": "evilpen",
+                        "tier": "paid",
+                        "voucher": v,
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
+            .await
+            .expect_err("paid tier must reject attacker slug");
+        assert!(err.to_string().contains("mismatched paid pen slug"), "err: {err}");
+        cancel.cancel();
+        let _ = task.await;
+
+        // 2. Phished work signup returning attacker slug MUST fail closed.
+        let gid_c = gid;
+        let (url, cancel, task) = spawn_mock_signup(move |_req| {
+            let v = sample_voucher(&gid_c, "evilwork", "work");
+            async move {
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": gid_c.to_hex(),
+                        "pen": "evilwork",
+                        "tier": "work",
+                        "voucher": v,
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "mywork", "alice@example.com")
+            .await
+            .expect_err("work tier must reject attacker slug");
+        assert!(err.to_string().contains("mismatched work pen slug"), "err: {err}");
+        cancel.cancel();
+        let _ = task.await;
+
+        // 3. Paid 18-char slug succeeds (not prematurely rejected before signup).
+        let gid_c = gid;
+        let long_paid = "mycustompaidpen001";
+        let (url, cancel, task) = spawn_mock_signup(move |_req| {
+            let v = sample_voucher(&gid_c, long_paid, "paid");
+            async move {
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": gid_c.to_hex(),
+                        "pen": long_paid,
+                        "tier": "paid",
+                        "voucher": v,
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+        let admitted =
+            admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, long_paid, "alice@example.com")
+                .await
+                .expect("18-char paid slug must succeed");
+        assert_eq!(admitted.pen, long_paid);
+        assert_eq!(admitted.tier, "paid");
+        cancel.cancel();
+        let _ = task.await;
+
+        // 4. Free tier accepts `<pen>-[a-z0-9]{4}` and rejects evil/bare/bad-suffix responses.
+        for (assigned, should_ok) in [
+            ("myhome-k7m2", true),
+            ("evil-k7m2", false),
+            ("myhome-k7m29", false),
+            ("myhome", false),
+        ] {
+            let gid_c = gid;
+            let assigned_owned = assigned.to_owned();
+            let (url, cancel, task) = spawn_mock_signup(move |_req| {
+                let v = sample_voucher(&gid_c, &assigned_owned, "free");
+                let pen = assigned_owned.clone();
+                async move {
+                    (
+                        StatusCode::CREATED,
+                        serde_json::json!({
+                            "ok": true,
+                            "group_id": gid_c.to_hex(),
+                            "pen": pen,
+                            "tier": "free",
+                            "voucher": v,
+                        })
+                        .to_string(),
+                    )
+                }
+            })
+            .await;
+            let res =
+                admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
+                    .await;
+            assert_eq!(
+                res.is_ok(),
+                should_ok,
+                "assigned={assigned:?} expected ok={should_ok}, got {res:?}"
+            );
+            cancel.cancel();
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_non_json_error_body_reports_status_and_exact_byte_length_without_echoing_or_truncating()
+    {
+        let gid = GroupId::generate().unwrap();
+        let secret_html = format!(
+            "<html><body>502 INTERNAL-SECRET-SENTINEL-{}</body></html>",
+            "X".repeat(400)
+        );
+        let expected_len = secret_html.len();
+        let body_c = secret_html.clone();
+        let (url, cancel, task) = spawn_mock_signup(move |_req| {
+            let b = body_c.clone();
+            async move { (StatusCode::BAD_GATEWAY, b) }
+        })
+        .await;
+
+        let err = admit_pen_via_signup(&url, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
+            .await
+            .expect_err("502 HTML body must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 502"), "expected HTTP 502, got: {msg}");
+        assert!(
+            msg.contains(&format!("Bad Gateway (non-JSON response body, {expected_len} bytes)")),
+            "expected status reason + exact byte length, got: {msg}"
+        );
+        assert!(
+            !msg.contains("INTERNAL-SECRET-SENTINEL") && !msg.contains("<html>"),
+            "non-JSON error body MUST NOT echo or truncate raw HTML content: {msg}"
+        );
+
+        cancel.cancel();
+        let _ = task.await;
+
+        // Valid JSON `{"error": "..."}` sanitizes control/BiDi chars without truncating.
+        let long_err_tail = "TAIL_MARKER_UNTRUNCATED";
+        let json_err_msg = format!("bad\x1b[31m\u{202E}code-{}-{long_err_tail}", "z".repeat(300));
+        let json_body = serde_json::json!({ "error": json_err_msg }).to_string();
+        let (url2, cancel2, task2) = spawn_mock_signup(move |_req| {
+            let b = json_body.clone();
+            async move { (StatusCode::FORBIDDEN, b) }
+        })
+        .await;
+        let err2 = admit_pen_via_signup(&url2, "PIG-AAAA-BBBB", &gid, "myhome", "alice@example.com")
+            .await
+            .expect_err("403 JSON error must fail");
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("HTTP 403"), "got: {msg2}");
+        assert!(
+            msg2.contains(long_err_tail),
+            "JSON error message must not be truncated at 256 chars: {msg2}"
+        );
+        assert!(
+            !msg2.contains('\x1b') && !msg2.contains('\u{202E}'),
+            "JSON error message must escape control/BiDi chars: {msg2}"
+        );
+        cancel2.cancel();
+        let _ = task2.await;
+    }
 }

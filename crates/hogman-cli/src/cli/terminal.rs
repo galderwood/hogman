@@ -198,11 +198,40 @@ where
     outcome
 }
 
+/// Maximum permitted byte length of a single secret line read via
+/// [`read_secret_line_no_echo`] (`1 KiB`). Inputs exceeding this bound are rejected
+/// fail-closed without truncation.
+pub const MAX_SECRET_LINE_BYTES: u64 = 1024;
+
+/// Reads a single newline-terminated secret line from `reader` bounded strictly to
+/// `max_bytes` using `Read::take(max_bytes + 1)`, rejecting oversized inputs without
+/// truncating and zeroizing the raw buffer on drop.
+pub(crate) fn read_bounded_secret_line<R: BufRead>(
+    reader: R,
+    max_bytes: u64,
+) -> io::Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(Vec::new());
+    let n = reader
+        .take(max_bytes.saturating_add(1))
+        .read_until(b'\n', &mut raw)?;
+    if (n as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret input exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "secret input is not valid UTF-8")
+    })?;
+    Ok(Zeroizing::new(text.trim().to_owned()))
+}
+
 /// Prompts `prompt` on stderr with terminal echo disabled via [`NoEchoGuard`], reads one line
-/// from stdin into a [`Zeroizing`] buffer while handling Ctrl-C cleanly so echo is always
-/// restored, and returns the trimmed secret.
+/// from stdin into a bounded [`Zeroizing`] buffer (`<= MAX_SECRET_LINE_BYTES`) while handling
+/// Ctrl-C cleanly so echo is always restored, and returns the trimmed secret.
 ///
-/// Fails closed if terminal echo cannot be disabled (never reads the secret with echo ON).
+/// Fails closed if terminal echo cannot be disabled (never reads the secret with echo ON)
+/// or if the entered line exceeds [`MAX_SECRET_LINE_BYTES`].
 pub async fn read_secret_line_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
     // Fail closed BEFORE printing the interactive prompt if terminal echo cannot be disabled.
     let guard = NoEchoGuard::disable_echo()?;
@@ -216,11 +245,7 @@ pub async fn read_secret_line_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<
     std::thread::Builder::new()
         .name("hogman-secret-stdin".to_owned())
         .spawn(move || {
-            let mut line = Zeroizing::new(String::new());
-            let res = io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .map(|_| Zeroizing::new(line.trim().to_owned()));
+            let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
             let _ = tx.send(res);
         })
         .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
@@ -253,4 +278,36 @@ pub fn sanitize_cli_display(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_secret_line_accepts_within_cap_and_rejects_oversized_without_truncation() {
+        let exact = "A".repeat(MAX_SECRET_LINE_BYTES as usize);
+        let read_exact = read_bounded_secret_line(Cursor::new(exact.as_bytes()), MAX_SECRET_LINE_BYTES)
+            .expect("exact cap without trailing newline must succeed");
+        assert_eq!(read_exact.as_str(), exact);
+
+        let normal = b"  PIG-AAAA-BBBB\r\nsecond-line-ignored\n";
+        let read_normal =
+            read_bounded_secret_line(Cursor::new(normal.as_slice()), MAX_SECRET_LINE_BYTES)
+                .expect("normal secret line succeeds");
+        assert_eq!(read_normal.as_str(), "PIG-AAAA-BBBB");
+
+        let oversized = format!("{}\n", "B".repeat(MAX_SECRET_LINE_BYTES as usize));
+        let err = read_bounded_secret_line(Cursor::new(oversized.as_bytes()), MAX_SECRET_LINE_BYTES)
+            .expect_err("line exceeding MAX_SECRET_LINE_BYTES must fail without truncating");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"));
+
+        let huge_no_nl = "C".repeat(MAX_SECRET_LINE_BYTES as usize + 512);
+        let err2 =
+            read_bounded_secret_line(Cursor::new(huge_no_nl.as_bytes()), MAX_SECRET_LINE_BYTES)
+                .expect_err("unterminated line exceeding cap must fail without truncating");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
 }

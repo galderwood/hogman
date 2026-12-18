@@ -63,7 +63,7 @@ pub const ADMISSION_VOUCHER_VERSION: &str = "v1";
 
 /// Ed25519-signed V2 signup admission voucher minted by `deploy/signup` and verified
 /// identically by `hogman-registry` (`POST /v2/pens`) and `ns1` (`challenge-dns`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignupAdmissionVoucher {
     pub version: String,
@@ -74,6 +74,21 @@ pub struct SignupAdmissionVoucher {
     pub expires_at: i64,
     pub nonce: String,
     pub signature_hex: String,
+}
+
+impl std::fmt::Debug for SignupAdmissionVoucher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignupAdmissionVoucher")
+            .field("version", &self.version)
+            .field("group_id", &self.group_id)
+            .field("pen_slug", &self.pen_slug)
+            .field("tier", &self.tier)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .field("nonce", &"<redacted>")
+            .field("signature_hex", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SignupAdmissionVoucher {
@@ -1778,5 +1793,26 @@ mod voucher_tests {
         let mut v = base;
         v.expires_at = v.issued_at - 1;
         assert!(v.validate().is_err());
+    }
+
+    #[test]
+    fn signup_admission_voucher_debug_redacts_nonce_and_signature() {
+        let voucher = valid_voucher();
+        let rendered = format!("{voucher:?}");
+        assert!(rendered.contains(&voucher.version));
+        assert!(rendered.contains(&voucher.group_id));
+        assert!(rendered.contains(&voucher.pen_slug));
+        assert!(rendered.contains(&voucher.tier));
+        assert!(rendered.contains(&voucher.issued_at.to_string()));
+        assert!(rendered.contains(&voucher.expires_at.to_string()));
+        assert!(rendered.contains("<redacted>"));
+        assert!(
+            !rendered.contains(&voucher.nonce),
+            "Debug output MUST NOT leak voucher nonce: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&voucher.signature_hex),
+            "Debug output MUST NOT leak voucher signature_hex: {rendered}"
+        );
     }
 }

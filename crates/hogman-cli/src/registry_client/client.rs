@@ -187,6 +187,79 @@ impl RegistryClient {
         })
     }
 
+    /// Performs a single-request read-only probe (`GET /v2/pens/{group_id}/entries?since_seq=0&limit=1`)
+    /// to check whether `group_id` already exists on `hogman-registry`.
+    ///
+    /// - Returns `Ok(Some(meta))` when the pen already exists (`200 OK`), verifying the returned
+    ///   `group_id`, `head_hash`, and any returned entry signature(s).
+    /// - Returns `Ok(None)` strictly on `404 Not Found`.
+    /// - Returns `Err(_)` on any transport failure, `401`/`403`/`5xx` HTTP status, or invalid
+    ///   response so callers fail closed before redeeming single-use signup claim codes.
+    pub async fn probe_pen_exists(
+        &self,
+        sk_member: &Ed25519SecretKey,
+        group_id: &GroupId,
+    ) -> Result<Option<EntriesMeta>> {
+        let rel_path_and_query =
+            format!("/v2/pens/{}/entries?since_seq=0&limit=1", group_id.to_hex());
+        let (status, resp_bytes) = self
+            .send_signed(sk_member, Method::GET, &rel_path_and_query, Vec::new(), None)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure_success_status(status, &resp_bytes)?;
+        let page: WireEntriesPage = serde_json::from_slice(&resp_bytes).map_err(|err| {
+            RegistryClientError::Protocol(format!("invalid /entries JSON response: {err}"))
+        })?;
+        let resp_gid = GroupId::from_hex(&page.group_id)?;
+        if resp_gid != *group_id {
+            return Err(RegistryClientError::Protocol(format!(
+                "registry /entries returned mismatched group_id {}",
+                page.group_id
+            )));
+        }
+        let head_hash = EntryHash::from_hex(&page.head_hash)?;
+        for item in page.entries {
+            let raw_cbor = hex::decode(&item.entry_cbor_hex).map_err(|err| {
+                RegistryClientError::Protocol(format!(
+                    "invalid entry_cbor_hex at seq {}: {err}",
+                    item.seq
+                ))
+            })?;
+            let entry = SignedLogEntry::from_canonical_cbor(&raw_cbor)?;
+            let verified_hash = entry.verify_signatures_strict()?;
+            if entry.body.group_id != *group_id
+                || entry.body.seq != item.seq
+                || entry.body.owner_epoch != item.owner_epoch
+            {
+                return Err(RegistryClientError::Protocol(format!(
+                    "entry at seq {} has mismatched group_id, seq, or owner_epoch",
+                    item.seq
+                )));
+            }
+            let expected_hash = EntryHash::from_hex(&item.entry_hash)?;
+            if verified_hash != expected_hash {
+                return Err(RegistryClientError::Protocol(format!(
+                    "entry at seq {} hash mismatch between CBOR and wire metadata",
+                    item.seq
+                )));
+            }
+        }
+        Ok(Some(EntriesMeta {
+            group_id: resp_gid,
+            head_seq: page.head_seq,
+            head_hash,
+            owner_epoch: page.owner_epoch,
+            recovery_epoch: page.recovery_epoch,
+            gmk_epoch: page.gmk_epoch,
+            frozen: page.frozen,
+            plan_tier: page.plan_tier,
+            pinned_relay_url: page.pinned_relay_url,
+            allowed_relay_urls: page.allowed_relay_urls,
+        }))
+    }
+
     /// Appends a signed Layer-0 entry (`POST /v2/pens/{group_id}/entries`) with optional
     /// out-of-line `CheckpointBlob` and per-device `WrappedGmk` uploads.
     pub async fn append_entry(

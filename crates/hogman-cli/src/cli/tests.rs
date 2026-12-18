@@ -2544,3 +2544,90 @@ fn admission_cli_forbids_argv_secrets_and_enforces_mutual_exclusion() {
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode_or_offline() {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-l2-admission-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work).unwrap();
+
+    // 1. Online `hogman init` against https:// without admission input MUST fail fast BEFORE network.
+    let err_init = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "init",
+            "--pen",
+            "prodpen",
+            "--handle",
+            "alice",
+            "--registry",
+            "https://127.0.0.1:9",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("online init against https:// without admission input must fail fast");
+    let init_msg = err_init.to_string();
+    assert!(
+        init_msg.contains("--claim-code-stdin")
+            && init_msg.contains("--admission-voucher-file")
+            && init_msg.contains("--offline"),
+        "expected actionable admission flags in error, got: {init_msg}"
+    );
+    assert!(
+        ClientStore::open(work.clone()).unwrap().list_pens().is_empty(),
+        "fail-fast admission check must not persist a partial pen"
+    );
+
+    // 2. `--offline` init without admission input MUST still succeed cleanly.
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "prodpen",
+            "--handle",
+            "alice",
+            "--registry",
+            "https://127.0.0.1:9",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("--offline init without admission input must succeed");
+
+    // 3. Online `hogman pen register` against https:// without admission input or saved voucher
+    //    MUST fail fast BEFORE hitting the network.
+    let err_reg = run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            work.to_str().unwrap(),
+            "pen",
+            "register",
+            "prodpen",
+            "--registry",
+            "https://127.0.0.1:9",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect_err("online pen register against https:// without admission input must fail fast");
+    let reg_msg = err_reg.to_string();
+    assert!(
+        reg_msg.contains("--claim-code-stdin") && reg_msg.contains("--admission-voucher-file"),
+        "expected actionable admission flags in pen register error, got: {reg_msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -99,7 +99,8 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes  # omit for JIT runtimes (e.g., Node.js, Python/PyPy, JVM)
+# Omit MemoryDenyWriteExecute for JIT runtimes (e.g., Node.js, Python/PyPy, JVM)
+MemoryDenyWriteExecute=yes
 MemoryMax=64M
 UMask=0007
 Restart=on-failure

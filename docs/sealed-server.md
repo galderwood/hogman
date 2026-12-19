@@ -2,6 +2,8 @@
 
 Run any Dockerized web application inside a container with **zero internet or LAN access** (`network_mode: none`), reachable only by active members of your Hogman pen over mutually authenticated direct-first QUIC + TLS 1.3 (`ALPN_WEB`).
 
+For native Linux services that can bind a Unix domain socket directly without Docker (such as an internal ops dashboard), see [docs/zero-network-systemd.md](zero-network-systemd.md).
+
 ## What it guarantees (and what it does not)
 
 - **Inside the app container:** `app` runs with `network_mode: none` (`lo` only). It has no `eth0`, no default route, no LAN access, no cloud metadata access (`169.254.169.254` / `fd00:ec2::254`), and no external DNS. Even if the application has hidden telemetry, a compromised dependency, or a prompt-injected agent, direct outbound connections fail at the kernel level (`Network is unreachable`).
@@ -96,8 +98,8 @@ All upstream targets live strictly in local `hostd.json` and are never accepted 
         "kind": "unix_socket",
         "path": "/run/hogman-in/app.sock",
         "upstream_host": "127.0.0.1:8080",
-        "access_mode": { "mode": "private_uid" },
-        "peer_cred_policy": { "policy": "require_uid", "uid": 65532 }
+        "access_mode": { "mode": "private_owner_only" },
+        "peer_cred_policy": { "expected_uid": 65532, "allowed_gid": null }
       }
     }
   ]

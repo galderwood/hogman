@@ -2,7 +2,7 @@
 
 Private HTTPS web apps, static folders, and direct-only game sharing over direct-first post-quantum QUIC (`iroh` + `aws-lc-rs`), with real single-SAN browser certificates, no VPN client, and a payload-blind registry.
 
-See [docs/architecture.md](docs/architecture.md) for the architecture specification, threat model, and formal verification invariants.
+See [docs/architecture.md](docs/architecture.md) for the architecture specification, threat model, and formal verification invariants. For zero-network private services on Linux, see [docs/zero-network-systemd.md](docs/zero-network-systemd.md) (native systemd + Unix socket) and [docs/sealed-server.md](docs/sealed-server.md) (Docker 3-container sidecar).
 
 ## Install
 

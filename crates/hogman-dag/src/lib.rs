@@ -215,14 +215,15 @@ pub use crate::crypto::{
 pub use crate::door::{
     CloseDoorPayload, DOOR_CLOSE_SIG_DOMAIN, DOOR_CODE_ALPHABET, DOOR_CODE_LEN,
     DOOR_DEFAULT_TTL_SECS, DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_HEARTBEAT_LEASE_SECS,
-    DOOR_HEARTBEAT_SIG_DOMAIN, DOOR_KNOCK_COMMIT_DOMAIN, DOOR_KNOCK_POP_DOMAIN,
-    DOOR_KNOCK_TTL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DOOR_MAX_TTL_SECS, DOOR_META_AAD_DOMAIN,
-    DOOR_META_KEM_DOMAIN, DOOR_META_PAD_LEN, DOOR_OPEN_SIG_DOMAIN, DOOR_SAS_DOMAIN,
-    DoorHeartbeatPayload, DoorKnockMeta, DoorOpenerKind, DoorSasInput, MAX_DOOR_META_CT_LEN,
-    OpenDoorPayload, SealedDoorKnockMeta, compute_door_knock_commitment, compute_door_sas,
-    is_valid_door_code, open_door_knock_meta, parse_door_duration, seal_door_knock_meta,
-    sign_close_door, sign_door_heartbeat, sign_door_knock_pop, sign_open_door, verify_close_door,
-    verify_door_heartbeat, verify_door_knock_pop, verify_open_door,
+    DOOR_HEARTBEAT_SIG_DOMAIN, DOOR_KNOCK_COMMIT_DOMAIN, DOOR_KNOCK_META_HASH_DOMAIN,
+    DOOR_KNOCK_POP_DOMAIN, DOOR_KNOCK_TTL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DOOR_MAX_TTL_SECS,
+    DOOR_META_AAD_DOMAIN, DOOR_META_KEM_DOMAIN, DOOR_META_PAD_LEN, DOOR_OPEN_SIG_DOMAIN,
+    DOOR_SAS_DOMAIN, DoorHeartbeatPayload, DoorKnockMeta, DoorOpenerKind, DoorSasInput,
+    MAX_DOOR_META_CT_LEN, OpenDoorPayload, SealedDoorKnockMeta, compute_door_knock_commitment,
+    compute_door_knock_meta_hash, compute_door_sas, is_valid_door_code, open_door_knock_meta,
+    parse_door_duration, seal_door_knock_meta, sign_close_door, sign_door_heartbeat,
+    sign_door_knock_pop, sign_open_door, verify_close_door, verify_door_heartbeat,
+    verify_door_knock_pop, verify_open_door,
 };
 pub use crate::invite::{
     BindKey, DEVICE_ADD_AAD_DOMAIN, DEVICE_ADD_CT_LEN, DEVICE_ADD_ENVELOPE_SIG_DOMAIN,

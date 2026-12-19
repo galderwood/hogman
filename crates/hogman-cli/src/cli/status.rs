@@ -328,24 +328,41 @@ fn build_pen_status_view(
         .collect();
 
     let mut staged_recovery_keys = Vec::new();
-    let read_staged_epoch = |slot: KeychainSlot| -> Option<u64> {
+    let inspect_staged = |slot: KeychainSlot, label: &str| -> Option<String> {
         let p = state_dir
             .join("keys")
             .join(format!("{}.key", slot.slot_id()));
-        let bytes = read_private_file_bounded_readonly(&p, 8192).ok()??;
-        let arr: [u8; 8] = bytes.get(0..8)?.try_into().ok()?;
-        Some(u64::from_be_bytes(arr))
+        match read_private_file_bounded_readonly(&p, 8192) {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+                Some(arr) => {
+                    let target_epoch = u64::from_be_bytes(arr);
+                    Some(format!(
+                        "{label} staged for owner_epoch={target_epoch} (current={owner_epoch})"
+                    ))
+                }
+                None => Some(format!(
+                    "{label} file is corrupt or truncated (expected >= 8 bytes, got {})",
+                    bytes.len()
+                )),
+            },
+            Err(err) => Some(format!(
+                "{label} file could not be read safely ({})",
+                sanitize_cli_display(&err.to_string())
+            )),
+        }
     };
-    if let Some(target_epoch) = read_staged_epoch(KeychainSlot::pending_owner_key(rec.group_id)) {
-        staged_recovery_keys.push(format!(
-            "pending_owner_key staged for owner_epoch={target_epoch} (current={owner_epoch})"
-        ));
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_key(rec.group_id),
+        "pending_owner_key",
+    ) {
+        staged_recovery_keys.push(note);
     }
-    if let Some(target_epoch) = read_staged_epoch(KeychainSlot::pending_owner_kem_key(rec.group_id))
-    {
-        staged_recovery_keys.push(format!(
-            "pending_owner_kem_key staged for owner_epoch={target_epoch} (current={owner_epoch})"
-        ));
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_kem_key(rec.group_id),
+        "pending_owner_kem_key",
+    ) {
+        staged_recovery_keys.push(note);
     }
 
     PenStatusView {
@@ -1078,6 +1095,89 @@ mod tests {
         let json = serde_json::to_string_pretty(&report).unwrap();
         let sk_hex = hex::encode(staged_sk.as_bytes());
         assert!(!plain.contains(&sk_hex) && !json.contains(&sk_hex));
+        assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn status_warns_on_corrupt_and_unreadable_staged_recovery_keys() {
+        let work = TempDirGuard::new("staged-corrupt");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let keys_dir = state_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let gid = GroupId::generate().unwrap();
+        let pk = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            hogman_dag::EntryHash([0x33; 32]),
+            "corruptpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x33; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let sk_path = keys_dir.join(format!(
+            "{}.key",
+            KeychainSlot::pending_owner_key(gid).slot_id()
+        ));
+        std::fs::write(&sk_path, [0xde, 0xad]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            let kem_path = keys_dir.join(format!(
+                "{}.key",
+                KeychainSlot::pending_owner_kem_key(gid).slot_id()
+            ));
+            let target = state_dir.join("missing-target");
+            std::os::unix::fs::symlink(&target, &kem_path).unwrap();
+        }
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let notes = &report.pens[0].staged_recovery_keys;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_key") && n.contains("corrupt or truncated")),
+            "notes={notes:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_kem_key")
+                    && n.contains("could not be read safely")),
+            "notes={notes:?}"
+        );
+        let plain = render_status_plain(&report);
         assert!(!plain.contains('\x1b'));
     }
 }

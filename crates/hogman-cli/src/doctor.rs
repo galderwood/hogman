@@ -740,23 +740,38 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                         let kem_path = state_dir
                             .join("keys")
                             .join(format!("{}.key", kem_slot.slot_id()));
-                        let read_epoch = |p: &std::path::Path| -> Option<u64> {
-                            let bytes = crate::state::read_private_file_bounded_readonly(p, 8192)
-                                .ok()??;
-                            let arr: [u8; 8] = bytes.get(0..8)?.try_into().ok()?;
-                            Some(u64::from_be_bytes(arr))
+                        let inspect_staged = |p: &std::path::Path, label: &str| -> Option<String> {
+                            match crate::state::read_private_file_bounded_readonly(p, 8192) {
+                                Ok(None) => None,
+                                Ok(Some(bytes)) => {
+                                    match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok())
+                                    {
+                                        Some(arr) => {
+                                            let target_epoch = u64::from_be_bytes(arr);
+                                            Some(format!(
+                                                "{}: staged {label} for owner_epoch={target_epoch} (current={})",
+                                                pen.pen_slug, pen.owner_epoch
+                                            ))
+                                        }
+                                        None => Some(format!(
+                                            "{}: {label} file is corrupt or truncated (expected >= 8 bytes, got {})",
+                                            pen.pen_slug,
+                                            bytes.len()
+                                        )),
+                                    }
+                                }
+                                Err(err) => Some(format!(
+                                    "{}: {label} file could not be read safely ({})",
+                                    pen.pen_slug,
+                                    crate::cli::sanitize_cli_display(&err.to_string())
+                                )),
+                            }
                         };
-                        if let Some(target_epoch) = read_epoch(&sk_path) {
-                            staged_notes.push(format!(
-                                "{}: staged pending_owner_key for owner_epoch={target_epoch} (current={})",
-                                pen.pen_slug, pen.owner_epoch
-                            ));
+                        if let Some(note) = inspect_staged(&sk_path, "pending_owner_key") {
+                            staged_notes.push(note);
                         }
-                        if let Some(target_epoch) = read_epoch(&kem_path) {
-                            staged_notes.push(format!(
-                                "{}: staged pending_owner_kem_key for owner_epoch={target_epoch} (current={})",
-                                pen.pen_slug, pen.owner_epoch
-                            ));
+                        if let Some(note) = inspect_staged(&kem_path, "pending_owner_kem_key") {
+                            staged_notes.push(note);
                         }
                     }
                 }
@@ -1710,6 +1725,101 @@ mod tests {
             !check_warn
                 .detail
                 .contains(&hex::encode(staged_sk.as_bytes()))
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+        use url::Url;
+
+        use crate::state::{ClientStore, KeychainSlot, PenClientRecord};
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "hm-doctor-staged-corrupt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let keys_dir = state_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let gid = GroupId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec = PenClientRecord::new_active(
+            gid,
+            EntryHash([0x22; 32]),
+            "corruptpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([0x22; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let sk_path = keys_dir.join(format!(
+            "{}.key",
+            KeychainSlot::pending_owner_key(gid).slot_id()
+        ));
+        std::fs::write(&sk_path, [0x01, 0x02, 0x03]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            let kem_path = keys_dir.join(format!(
+                "{}.key",
+                KeychainSlot::pending_owner_kem_key(gid).slot_id()
+            ));
+            let target = state_dir.join("nonexistent-target");
+            std::os::unix::fs::symlink(&target, &kem_path).unwrap();
+        }
+
+        let report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "staged_recovery_keys")
+            .expect("expected staged_recovery_keys check");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("pending_owner_key")
+                && check.detail.contains("corrupt or truncated"),
+            "detail={}",
+            check.detail
+        );
+        #[cfg(unix)]
+        assert!(
+            check.detail.contains("pending_owner_kem_key")
+                && check.detail.contains("could not be read safely"),
+            "detail={}",
+            check.detail
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);

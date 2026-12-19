@@ -77,6 +77,9 @@ pub const DOOR_CLOSE_SIG_DOMAIN: &[u8] = b"hogman-door-close/v1";
 /// Domain separator for joiner commit-then-reveal commitment hash.
 pub const DOOR_KNOCK_COMMIT_DOMAIN: &[u8] = b"hogman-door-knock-commit/v1";
 
+/// Domain separator for hashing canonical joiner metadata (`DoorKnockMeta`) into the SAS transcript.
+pub const DOOR_KNOCK_META_HASH_DOMAIN: &[u8] = b"hogman-door-knock-meta/v1";
+
 /// Domain separator for joiner Proof-of-Possession signature over `(window_id, knock_id, commitment)`.
 pub const DOOR_KNOCK_POP_DOMAIN: &[u8] = b"hogman-door-knock-pop/v1";
 
@@ -790,23 +793,44 @@ pub fn open_door_knock_meta(
     DoorKnockMeta::from_canonical_cbor(&pt[2..2 + inner_len])
 }
 
-/// Computes the joiner's commit-then-reveal commitment:
-/// `C = BLAKE3("hogman-door-knock-commit/v1" || pk_joiner || len_u32_be(kem_cbor) || kem_cbor || n_j)`.
+/// Computes the domain-separated BLAKE3 hash of canonicalized [`DoorKnockMeta`] for SAS binding:
+/// `meta_hash = BLAKE3("hogman-door-knock-meta/v1" || meta_cbor)`.
+pub fn compute_door_knock_meta_hash(meta: &DoorKnockMeta) -> Result<[u8; 32]> {
+    let validated = DoorKnockMeta::validated(&meta.handle, &meta.device_name)?;
+    let meta_cbor = validated.to_canonical_cbor()?;
+    let mut h = blake3::Hasher::new();
+    h.update(DOOR_KNOCK_META_HASH_DOMAIN);
+    h.update(&meta_cbor);
+    Ok(*h.finalize().as_bytes())
+}
+
+/// Computes the joiner's commit-then-reveal commitment binding the sealed metadata envelope:
+/// `C = BLAKE3("hogman-door-knock-commit/v1" || pk_joiner || len_u32_be(kem_cbor) || kem_cbor || n_j || len_u32_be(sealed_meta_cbor) || sealed_meta_cbor)`.
 pub fn compute_door_knock_commitment(
     pk_joiner: &Ed25519PublicKey,
     joiner_kem_pub: &HybridKemPublicKey,
     n_j: &[u8; 32],
+    sealed_meta_cbor: &[u8],
 ) -> Result<[u8; 32]> {
     pk_joiner.validate()?;
+    if sealed_meta_cbor.is_empty() {
+        return Err(DagError::InvalidInvite(
+            "sealed_meta_cbor must not be empty".to_owned(),
+        ));
+    }
     let kem_cbor = joiner_kem_pub.to_canonical_cbor()?;
     let kem_len = u32::try_from(kem_cbor.len())
         .map_err(|_| DagError::InvalidKey("joiner_kem_pub too large".to_owned()))?;
+    let meta_len = u32::try_from(sealed_meta_cbor.len())
+        .map_err(|_| DagError::InvalidInvite("sealed_meta_cbor too large".to_owned()))?;
     let mut h = blake3::Hasher::new();
     h.update(DOOR_KNOCK_COMMIT_DOMAIN);
     h.update(pk_joiner.as_bytes());
     h.update(&kem_len.to_be_bytes());
     h.update(&kem_cbor);
     h.update(n_j);
+    h.update(&meta_len.to_be_bytes());
+    h.update(sealed_meta_cbor);
     Ok(*h.finalize().as_bytes())
 }
 
@@ -862,9 +886,12 @@ pub struct DoorSasInput {
     pub joiner_kem_pub: HybridKemPublicKey,
     pub n_opener: [u8; 32],
     pub n_j: [u8; 32],
+    /// Domain-separated hash of canonical [`DoorKnockMeta`] from [`compute_door_knock_meta_hash`].
+    pub meta_hash: [u8; 32],
 }
 
-/// Computes `(transcript_hash, sas_code_0_to_999999)` from the full commit-then-reveal transcript.
+/// Computes `(transcript_hash, sas_code_0_to_999999)` from the full commit-then-reveal transcript
+/// (including `meta_hash` bound via [`compute_door_knock_meta_hash`]).
 pub fn compute_door_sas(input: &DoorSasInput) -> Result<([u8; 32], u32)> {
     input.pk_owner.validate()?;
     input.pk_opener_device.validate()?;
@@ -885,6 +912,7 @@ pub fn compute_door_sas(input: &DoorSasInput) -> Result<([u8; 32], u32)> {
     h.update(&kem_cbor);
     h.update(&input.n_opener);
     h.update(&input.n_j);
+    h.update(&input.meta_hash);
     let transcript = *h.finalize().as_bytes();
     let raw = u64::from_be_bytes([
         transcript[0],
@@ -1033,8 +1061,32 @@ mod tests {
         let wid = [0x66u8; 16];
         let kid = [0x77u8; 16];
 
-        let c =
-            compute_door_knock_commitment(&sk_joiner.public_key(), &joiner_kem_pub, &n_j).unwrap();
+        let door_kp = HybridKemKeyPair::generate().unwrap();
+        let meta = DoorKnockMeta::validated("alice", "Alice-Laptop").unwrap();
+        let meta_hash = compute_door_knock_meta_hash(&meta).unwrap();
+        let sealed_meta_cbor = seal_door_knock_meta(
+            &meta,
+            &door_kp.public_key().unwrap(),
+            &GroupId([0xAA; 32]),
+            &wid,
+            &kid,
+        )
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+
+        assert!(
+            compute_door_knock_commitment(&sk_joiner.public_key(), &joiner_kem_pub, &n_j, &[])
+                .is_err()
+        );
+
+        let c = compute_door_knock_commitment(
+            &sk_joiner.public_key(),
+            &joiner_kem_pub,
+            &n_j,
+            &sealed_meta_cbor,
+        )
+        .unwrap();
         let pop = sign_door_knock_pop(&sk_joiner, &wid, &kid, &c);
         verify_door_knock_pop(&sk_joiner.public_key(), &wid, &kid, &c, &pop).unwrap();
         assert!(verify_door_knock_pop(&sk_opener.public_key(), &wid, &kid, &c, &pop).is_err());
@@ -1042,8 +1094,38 @@ mod tests {
         bad_nj[0] ^= 1;
         assert_ne!(
             c,
-            compute_door_knock_commitment(&sk_joiner.public_key(), &joiner_kem_pub, &bad_nj)
-                .unwrap()
+            compute_door_knock_commitment(
+                &sk_joiner.public_key(),
+                &joiner_kem_pub,
+                &bad_nj,
+                &sealed_meta_cbor,
+            )
+            .unwrap()
+        );
+        let mut bad_meta_cbor = sealed_meta_cbor.clone();
+        bad_meta_cbor[0] ^= 1;
+        assert_ne!(
+            c,
+            compute_door_knock_commitment(
+                &sk_joiner.public_key(),
+                &joiner_kem_pub,
+                &n_j,
+                &bad_meta_cbor,
+            )
+            .unwrap()
+        );
+        let mut bad_meta_tail = sealed_meta_cbor;
+        let last = bad_meta_tail.len() - 1;
+        bad_meta_tail[last] ^= 1;
+        assert_ne!(
+            c,
+            compute_door_knock_commitment(
+                &sk_joiner.public_key(),
+                &joiner_kem_pub,
+                &n_j,
+                &bad_meta_tail,
+            )
+            .unwrap()
         );
 
         let base = DoorSasInput {
@@ -1057,6 +1139,7 @@ mod tests {
             joiner_kem_pub,
             n_opener: n_o,
             n_j,
+            meta_hash,
         };
         let (h0, code0) = compute_door_sas(&base).unwrap();
         assert!(code0 < 1_000_000);
@@ -1097,8 +1180,22 @@ mod tests {
         x.n_opener[0] ^= 1;
         assert_ne!(compute_door_sas(&x).unwrap().0, h0);
 
-        let mut x = base;
+        let mut x = base.clone();
         x.n_j[0] ^= 1;
+        assert_ne!(compute_door_sas(&x).unwrap().0, h0);
+
+        let mut x = base.clone();
+        x.meta_hash =
+            compute_door_knock_meta_hash(&DoorKnockMeta::validated("bob", "Alice-Laptop").unwrap())
+                .unwrap();
+        assert_ne!(x.meta_hash, meta_hash);
+        assert_ne!(compute_door_sas(&x).unwrap().0, h0);
+
+        let mut x = base;
+        x.meta_hash =
+            compute_door_knock_meta_hash(&DoorKnockMeta::validated("alice", "Other-Box").unwrap())
+                .unwrap();
+        assert_ne!(x.meta_hash, meta_hash);
         assert_ne!(compute_door_sas(&x).unwrap().0, h0);
     }
 }

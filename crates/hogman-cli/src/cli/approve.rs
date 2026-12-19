@@ -637,29 +637,6 @@ pub(super) fn select_candidate_interactive_io<IO: ApprovePromptIo>(
             sanitize_cli_display(pen)
         );
     }
-    let approvable_count = candidates
-        .iter()
-        .filter(|c| c.unapprovable_reason.is_none())
-        .count();
-    let door_vouched_only = candidates
-        .iter()
-        .filter(|c| c.unapprovable_reason.is_none())
-        .all(|c| c.is_door_vouched);
-    if approvable_count == 1 && door_vouched_only {
-        io.write_prompt(&listing)?;
-        let idx = candidates
-            .iter()
-            .position(|c| c.unapprovable_reason.is_none())
-            .expect("one approvable candidate");
-        return Ok(candidates.into_iter().nth(idx).expect("checked index"));
-    }
-    if door_vouched_only && approvable_count > 1 {
-        io.write_prompt(&listing)?;
-        bail!(
-            "multiple door-vouched device-add requests are pending for pen '{}'; pass --invite-id <hex> to select one",
-            sanitize_cli_display(pen)
-        );
-    }
     listing.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
     io.write_prompt(&listing)?;
     io.write_prompt(VERIFY_CODE_PROMPT)?;

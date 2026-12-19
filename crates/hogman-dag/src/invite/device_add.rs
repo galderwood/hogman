@@ -43,6 +43,12 @@ pub const DEVICE_ADD_ENVELOPE_VERSION_V2: u8 = 2;
 /// Maximum AEAD ciphertext length for v2 [`SealedDeviceAddEnvelope`] payloads.
 pub const MAX_DEVICE_ADD_V2_CT_LEN: usize = 2048;
 
+/// Fixed padded plaintext size in bytes for v2 [`DoorDeviceAddPayload`] envelopes.
+/// Plaintext layout: `u16_be(inner_len) || canonical_cbor || zero padding`.
+pub const DOOR_DEVICE_ADD_PADDED_LEN: usize = 1600;
+
+const _: () = assert!(DOOR_DEVICE_ADD_PADDED_LEN + 16 <= MAX_DEVICE_ADD_V2_CT_LEN);
+
 /// Domain separator for the hybrid KEM KDF in [`SealedDeviceAddEnvelope`].
 pub const DEVICE_ADD_KEM_DOMAIN: &[u8] = b"hogman-v2-device-add-kem";
 
@@ -632,7 +638,23 @@ impl SealedDeviceAddEnvelope {
             expected_owner_epoch,
             expected_invite_id,
         )?;
-        DoorDeviceAddPayload::from_canonical_cbor(pt.as_slice())
+        if pt.len() != DOOR_DEVICE_ADD_PADDED_LEN {
+            return Err(DagError::InvalidInvite(
+                "SealedDeviceAddEnvelope v2 invalid plaintext length".to_owned(),
+            ));
+        }
+        let inner_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
+        if inner_len == 0 || 2 + inner_len > pt.len() {
+            return Err(DagError::InvalidInvite(
+                "SealedDeviceAddEnvelope v2 invalid padding prefix".to_owned(),
+            ));
+        }
+        if pt[2 + inner_len..].iter().any(|&b| b != 0) {
+            return Err(DagError::InvalidInvite(
+                "SealedDeviceAddEnvelope v2 non-zero padding bytes".to_owned(),
+            ));
+        }
+        DoorDeviceAddPayload::from_canonical_cbor(&pt[2..2 + inner_len])
     }
 }
 
@@ -906,10 +928,22 @@ pub fn seal_door_device_add_envelope(
     requester_sk: &Ed25519SecretKey,
     expires_at_unix: i64,
 ) -> Result<SealedDeviceAddEnvelope> {
-    let pt = Zeroizing::new(payload.to_canonical_cbor()?);
+    let raw = Zeroizing::new(payload.to_canonical_cbor()?);
+    if 2 + raw.len() > DOOR_DEVICE_ADD_PADDED_LEN {
+        return Err(DagError::InvalidInvite(format!(
+            "DoorDeviceAddPayload exceeds padded size ({} > {})",
+            2 + raw.len(),
+            DOOR_DEVICE_ADD_PADDED_LEN
+        )));
+    }
+    let inner_len = u16::try_from(raw.len())
+        .map_err(|_| DagError::InvalidInvite("DoorDeviceAddPayload too large".to_owned()))?;
+    let mut padded = Zeroizing::new([0u8; DOOR_DEVICE_ADD_PADDED_LEN]);
+    padded[0..2].copy_from_slice(&inner_len.to_be_bytes());
+    padded[2..2 + raw.len()].copy_from_slice(raw.as_slice());
     seal_envelope_inner(
         DEVICE_ADD_ENVELOPE_VERSION_V2,
-        pt.as_slice(),
+        padded.as_slice(),
         owner_ek,
         expected_owner_ek_hash,
         group_id,
@@ -918,4 +952,103 @@ pub fn seal_door_device_add_envelope(
         requester_sk,
         expires_at_unix,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::sign_device_pop;
+
+    #[test]
+    fn v2_door_device_add_fixed_padding_and_tamper_rejection() {
+        let owner_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_ek = owner_kem.public_key().unwrap();
+        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+        let requester_sk = Ed25519SecretKey::generate().unwrap();
+        let new_dev_sk = Ed25519SecretKey::generate().unwrap();
+        let new_dev_kem = HybridKemKeyPair::generate().unwrap();
+        let new_dev_kem_pub = new_dev_kem.public_key().unwrap();
+        let group_id = GroupId([0x42; 32]);
+        let invite_id = InviteId([0x20; 16]);
+        let expires_at = 1_800_000_000;
+        let device_pop = sign_device_pop(&new_dev_sk, &group_id, &new_dev_kem_pub).unwrap();
+
+        let short_payload = DoorDeviceAddPayload {
+            pk_new_device: new_dev_sk.public_key(),
+            new_kem_pub: new_dev_kem_pub.clone(),
+            device_name: "a".to_owned(),
+            door_transcript_hash: [0xAB; 32],
+            device_pop,
+        };
+        let long_payload = DoorDeviceAddPayload {
+            pk_new_device: new_dev_sk.public_key(),
+            new_kem_pub: new_dev_kem_pub,
+            device_name: "a".repeat(32),
+            door_transcript_hash: [0xAB; 32],
+            device_pop,
+        };
+
+        let env_short = seal_door_device_add_envelope(
+            &short_payload,
+            &owner_ek,
+            &owner_ek_hash,
+            group_id,
+            1,
+            invite_id,
+            &requester_sk,
+            expires_at,
+        )
+        .unwrap();
+        let env_long = seal_door_device_add_envelope(
+            &long_payload,
+            &owner_ek,
+            &owner_ek_hash,
+            group_id,
+            1,
+            invite_id,
+            &requester_sk,
+            expires_at,
+        )
+        .unwrap();
+
+        assert_eq!(env_short.ciphertext.len(), DOOR_DEVICE_ADD_PADDED_LEN + 16);
+        assert_eq!(env_short.ciphertext.len(), env_long.ciphertext.len());
+
+        assert_eq!(
+            env_short
+                .open_door_device_add_envelope(&owner_kem, &group_id, 1, &invite_id)
+                .unwrap(),
+            short_payload
+        );
+        assert_eq!(
+            env_long
+                .open_door_device_add_envelope(&owner_kem, &group_id, 1, &invite_id)
+                .unwrap(),
+            long_payload
+        );
+
+        // Non-zero trailing padding byte must be rejected even with a valid signature & AEAD tag.
+        let raw = short_payload.to_canonical_cbor().unwrap();
+        let mut padded_bad = [0u8; DOOR_DEVICE_ADD_PADDED_LEN];
+        padded_bad[0..2].copy_from_slice(&(raw.len() as u16).to_be_bytes());
+        padded_bad[2..2 + raw.len()].copy_from_slice(&raw);
+        padded_bad[DOOR_DEVICE_ADD_PADDED_LEN - 1] = 0x01;
+        let env_bad_pad = seal_envelope_inner(
+            DEVICE_ADD_ENVELOPE_VERSION_V2,
+            &padded_bad,
+            &owner_ek,
+            &owner_ek_hash,
+            group_id,
+            1,
+            invite_id,
+            &requester_sk,
+            expires_at,
+        )
+        .unwrap();
+        assert!(
+            env_bad_pad
+                .open_door_device_add_envelope(&owner_kem, &group_id, 1, &invite_id)
+                .is_err()
+        );
+    }
 }

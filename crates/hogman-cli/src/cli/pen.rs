@@ -67,6 +67,10 @@ pub const CLAIM_CODE_UNUSED_NOTICE: &str = "Your sign-up code was NOT used; it i
 /// Warning emitted on stderr when a `PIG-XXXX-XXXX` sign-up code is passed via argv (`#4651` inv. 10).
 pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "Warning: passing a sign-up code on the command line can appear in shell history and process listings. Run `hogman init` without the code in a terminal or use `--claim-code-stdin` on shared machines.";
 
+/// Arguments for `hogman init`.
+///
+/// Note: when `--json` is passed, `recovery_phrase` is emitted on stdout; callers should avoid
+/// piping JSON output to logs or shared terminals.
 pub(super) struct InitCommandArgs {
     pub code: Option<String>,
     pub pen: Option<String>,
@@ -224,6 +228,10 @@ fn attach_unused_code_notice(
     }
 }
 
+/// Runs `hogman init`, persisting the pen locally and optionally syncing Genesis + default
+/// hosting setup to the registry.
+///
+/// Note: `init --json` emits `recovery_phrase` on stdout — avoid piping it to logs.
 pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow::Result<()> {
     let InitCommandArgs {
         code,
@@ -402,6 +410,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             claim_code_supplied = true;
         }
         let pen = resolved_pen;
+
+        let all_relay_strs: Vec<String> = relays.iter().map(Url::to_string).collect();
+        parse_and_validate_relays(&all_relay_strs, ctx.allow_insecure_http)?;
 
         let store = ClientStore::open(ctx.state_dir.clone())?;
         let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
@@ -662,9 +673,47 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     store.upsert_pen(rec)?;
     store.save_pen_authority_log(&state_check)?;
 
+    let words = rec_bundle.phrase.to_phrase_string();
+    let mut phrase_printed = false;
+    let print_recovery_phrase_once =
+        |printed: &mut bool,
+         registry_synced: bool,
+         effective_pen: &str,
+         group_id: &hogman_dag::GroupId,
+         registry: &Url,
+         words: &Zeroizing<String>| {
+            if ctx.json || *printed {
+                return;
+            }
+            let use_color = style::stdout_color(ctx.json);
+            println!(
+                "Initialized pen '{}' (GroupID: {})",
+                style::pen_name(effective_pen, use_color),
+                style::code(&group_id.to_hex(), use_color)
+            );
+            if registry_synced {
+                println!("Genesis committed to registry {registry} (seq=1).");
+            } else {
+                println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
+            }
+            let mut callout = format_recovery_phrase_callout(words, use_color);
+            if use_color {
+                println!("\n{}", &*callout);
+            } else {
+                println!("{}", &*callout);
+            }
+            callout.zeroize();
+            *printed = true;
+        };
+
     let mut registry_synced = false;
     let mut host_grant_seq: Option<u64> = None;
     if !offline {
+        // B3: validate any local relays strictly before calling `create_pen` so bad relay URLs
+        // never leave a live pen with no recovery phrase shown.
+        let pre_relay_strs: Vec<String> = effective_relays.iter().map(Url::to_string).collect();
+        parse_and_validate_relays(&pre_relay_strs, ctx.allow_insecure_http)?;
+
         let client = RegistryClient::new_with_proxy(
             registry.clone(),
             ctx.allow_insecure_http,
@@ -686,154 +735,199 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
                 );
             }
         };
-        store.clear_pending_op(&group_id, genesis.body.seq)?;
-        let registry_relays =
-            parse_and_validate_relays(&create_resp.allowed_relay_urls, ctx.allow_insecure_http)?;
-        if effective_relays.is_empty() && !registry_relays.is_empty() {
-            effective_relays = registry_relays;
-            let relays_for_store = effective_relays.clone();
-            store.mutate_pen_atomic(&group_id, |updated_rec| {
-                updated_rec.allowed_relay_urls = relays_for_store;
-                Ok(())
-            })?;
-        }
         registry_synced = true;
+
+        // B3: print the 24-word recovery phrase IMMEDIATELY after `create_pen` succeeds — before
+        // seq=2 `IssueCertGrant`, `init_hostd_config`, service install, or browser setup.
+        print_recovery_phrase_once(
+            &mut phrase_printed,
+            registry_synced,
+            &effective_pen,
+            &group_id,
+            &registry,
+            &words,
+        );
+
+        if let Err(err) = store.clear_pending_op(&group_id, genesis.body.seq) {
+            eprintln!(
+                "Warning: could not clear pending Genesis op locally ({err}); run `hogman sync` once ready."
+            );
+        }
+        match parse_and_validate_relays(&create_resp.allowed_relay_urls, ctx.allow_insecure_http) {
+            Ok(registry_relays) => {
+                if effective_relays.is_empty() && !registry_relays.is_empty() {
+                    effective_relays = registry_relays;
+                    let relays_for_store = effective_relays.clone();
+                    if let Err(err) = store.mutate_pen_atomic(&group_id, |updated_rec| {
+                        updated_rec.allowed_relay_urls = relays_for_store;
+                        Ok(())
+                    }) {
+                        eprintln!(
+                            "Warning: could not save registry relay URLs locally ({err}); run `hogman sync` once ready."
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: registry returned invalid relay URL(s) ({err}); ignoring untrusted relay list. Run `hogman sync` or `hogman pen set-relays` once connected."
+                );
+            }
+        }
 
         // D-98: when default hosting is enabled, immediately grant the founding device a
         // 90-day Root-Pen ACME CertGrant (seq=2) so `hogman share` works with zero extra steps.
+        // B3: failures here are non-fatal so the recovery phrase is never lost.
         if enable_hosting {
-            let now_unix = unix_now_secs();
-            let grant_id = GrantId::generate()?;
-            let expires_at_unix = now_unix
-                .saturating_add(crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
-            let ns1_grant_sig = sign_acme_root_grant(
-                &sk_owner,
-                &group_id,
-                state_check.owner_epoch(),
-                &grant_id,
-                &sk_transport.public_key(),
-                expires_at_unix,
-            );
-            let grant_entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id,
-                seq: state_check.head_seq() + 1,
-                prev_hash: state_check.head_hash(),
-                owner_epoch: state_check.owner_epoch(),
-                recovery_epoch: state_check.recovery_epoch(),
-                author: sk_owner.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            let grant_res: anyhow::Result<u64> = async {
+                let now_unix = unix_now_secs();
+                let grant_id = GrantId::generate()?;
+                let expires_at_unix = now_unix.saturating_add(
+                    crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400),
+                );
+                let ns1_grant_sig = sign_acme_root_grant(
+                    &sk_owner,
+                    &group_id,
+                    state_check.owner_epoch(),
+                    &grant_id,
+                    &sk_transport.public_key(),
+                    expires_at_unix,
+                );
+                let grant_entry = UnsignedLogEntry {
+                    protocol_version: PROTOCOL_VERSION,
+                    group_id,
+                    seq: state_check.head_seq() + 1,
+                    prev_hash: state_check.head_hash(),
+                    owner_epoch: state_check.owner_epoch(),
+                    recovery_epoch: state_check.recovery_epoch(),
+                    author: sk_owner.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: None,
+                    op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                        grant_id,
+                        host_pubkey: sk_transport.public_key(),
+                        scope: CertGrantScope::RootPen,
+                        expires_at_unix,
+                        ns1_grant_sig,
+                    }),
+                }
+                .sign(&sk_owner)?;
+                state_check.apply_entry(grant_entry.clone(), None)?;
+                store.persist_pending_op(&grant_entry)?;
+                client
+                    .append_entry(&sk_owner, &group_id, &grant_entry, None, &[])
+                    .await?;
+                store.clear_pending_op(&group_id, grant_entry.body.seq)?;
+                store.save_pen_authority_log(&state_check)?;
+                let auto_grant = AutoRenewGrantRecord {
                     grant_id,
                     host_pubkey: sk_transport.public_key(),
-                    scope: CertGrantScope::RootPen,
+                    scope: AutoRenewScope::RootPen,
+                    ttl_days: crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
+                    last_renewed_at_unix: now_unix,
                     expires_at_unix,
-                    ns1_grant_sig,
-                }),
+                };
+                store.mutate_pen_atomic(&group_id, |updated_rec| {
+                    updated_rec.record_verified_authority_head(&state_check);
+                    updated_rec.auto_renew_grants.push(auto_grant);
+                    Ok(())
+                })?;
+                Ok(grant_entry.body.seq)
             }
-            .sign(&sk_owner)?;
-            state_check.apply_entry(grant_entry.clone(), None)?;
-            store.persist_pending_op(&grant_entry)?;
-            client
-                .append_entry(&sk_owner, &group_id, &grant_entry, None, &[])
-                .await?;
-            store.clear_pending_op(&group_id, grant_entry.body.seq)?;
-            store.save_pen_authority_log(&state_check)?;
-            let auto_grant = AutoRenewGrantRecord {
-                grant_id,
-                host_pubkey: sk_transport.public_key(),
-                scope: AutoRenewScope::RootPen,
-                ttl_days: crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            };
-            store.mutate_pen_atomic(&group_id, |updated_rec| {
-                updated_rec.record_verified_authority_head(&state_check);
-                updated_rec.auto_renew_grants.push(auto_grant);
-                Ok(())
-            })?;
-            host_grant_seq = Some(grant_entry.body.seq);
+            .await;
+            match grant_res {
+                Ok(gs) => {
+                    host_grant_seq = Some(gs);
+                    if !ctx.json {
+                        println!("Host ACME certificate grant committed (seq={gs}).");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: pen was created, but issuing the initial host ACME certificate grant (seq=2) failed ({err}). Run `hogman server enable {handle}` once connected."
+                    );
+                }
+            }
         }
+    } else {
+        print_recovery_phrase_once(
+            &mut phrase_printed,
+            registry_synced,
+            &effective_pen,
+            &group_id,
+            &registry,
+            &words,
+        );
     }
 
+    let mut install_hostd = enable_hosting;
     if enable_hosting && !offline && ctx.using_default_state_dir {
         let default_hostd_cfg = ctx.state_dir.join("hostd.json");
-        if matches!(
-            std::fs::symlink_metadata(&default_hostd_cfg),
-            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-        ) {
-            let acme_ns1 = default_acme_ns1_for_auto_init(&registry, ctx.allow_insecure_http);
-            let _ = init_hostd_config(
-                &mut store,
-                &keychain,
-                InitHostdConfigRequest {
-                    pen: group_id.to_hex(),
-                    out_path: default_hostd_cfg,
-                    key_out_path: ctx.state_dir.join("hostd.key"),
-                    acme_ns1,
-                    acme_dir: None,
-                    acme_storage_dir: None,
-                    acme_contact: None,
-                    bind_addrs: Vec::new(),
-                    allow_insecure_http: ctx.allow_insecure_http,
-                    force: false,
-                },
-            );
+        match std::fs::symlink_metadata(&default_hostd_cfg) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let acme_ns1 = default_acme_ns1_for_auto_init(&registry, ctx.allow_insecure_http);
+                if let Err(err) = init_hostd_config(
+                    &mut store,
+                    &keychain,
+                    InitHostdConfigRequest {
+                        pen: group_id.to_hex(),
+                        out_path: default_hostd_cfg,
+                        key_out_path: ctx.state_dir.join("hostd.key"),
+                        acme_ns1,
+                        acme_dir: None,
+                        acme_storage_dir: None,
+                        acme_contact: None,
+                        bind_addrs: Vec::new(),
+                        allow_insecure_http: ctx.allow_insecure_http,
+                        force: false,
+                    },
+                ) {
+                    eprintln!(
+                        "Warning: could not initialize hostd.json ({err}); skipping hogman-hostd service installation."
+                    );
+                    install_hostd = false;
+                }
+            }
+            Ok(_) => {
+                eprintln!(
+                    "Note: {} already exists; leaving existing hostd.json unchanged.",
+                    default_hostd_cfg.display()
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not inspect {} ({err}); skipping hogman-hostd service installation.",
+                    default_hostd_cfg.display()
+                );
+                install_hostd = false;
+            }
         }
     }
 
     let relay_url_out = effective_relays.first().map(Url::to_string);
 
-    let words = rec_bundle.phrase.to_phrase_string();
     if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": group_id.to_hex(),
-                "genesis_hash": genesis_hash.to_hex(),
-                "pk_owner": sk_owner.public_key().to_hex(),
-                "device_pubkey": sk_transport.public_key().to_hex(),
-                "pk_recovery": rec_bundle.pk_recovery.to_hex(),
-                "pen": effective_pen,
-                "pen_slug": effective_pen,
-                "pen_apex": apex,
-                "handle": handle,
-                "device_name": device_name,
-                "is_host": enable_hosting,
-                "host_cert_grant_seq": host_grant_seq,
-                "recovery_phrase": &*words,
-                "registry_url": registry.to_string(),
-                "relay_url": relay_url_out,
-                "registry_synced": registry_synced,
-                "has_admission_voucher": has_admission_voucher,
-            }))?
-        );
-    } else {
-        let use_color = style::stdout_color(ctx.json);
-        println!(
-            "Initialized pen '{}' (GroupID: {})",
-            style::pen_name(&effective_pen, use_color),
-            style::code(&group_id.to_hex(), use_color)
-        );
-        if registry_synced {
-            let seq_note = if let Some(gs) = host_grant_seq {
-                format!("seq=1, host grant seq={gs}")
-            } else {
-                "seq=1".to_owned()
-            };
-            println!("Genesis committed to registry {} ({seq_note}).", registry);
-        } else {
-            println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
-        }
-        let mut callout = format_recovery_phrase_callout(&words, use_color);
-        if use_color {
-            println!("\n{callout}");
-        } else {
-            println!("{callout}");
-        }
-        callout.zeroize();
+        let json_out = Zeroizing::new(serde_json::to_string_pretty(&serde_json::json!({
+            "group_id": group_id.to_hex(),
+            "genesis_hash": genesis_hash.to_hex(),
+            "pk_owner": sk_owner.public_key().to_hex(),
+            "device_pubkey": sk_transport.public_key().to_hex(),
+            "pk_recovery": rec_bundle.pk_recovery.to_hex(),
+            "pen": effective_pen,
+            "pen_slug": effective_pen,
+            "pen_apex": apex,
+            "handle": handle,
+            "device_name": device_name,
+            "is_host": enable_hosting,
+            "host_cert_grant_seq": host_grant_seq,
+            "recovery_phrase": &*words,
+            "registry_url": registry.to_string(),
+            "relay_url": relay_url_out,
+            "registry_synced": registry_synced,
+            "has_admission_voucher": has_admission_voucher,
+        }))?);
+        println!("{}", &*json_out);
     }
 
     super::service::maybe_auto_setup_after_enrollment(
@@ -842,7 +936,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         no_service,
         no_browser_setup,
         true,
-        enable_hosting,
+        install_hostd,
     );
     Ok(())
 }
@@ -859,13 +953,14 @@ pub(crate) fn should_use_color(stdout_is_tty: bool, no_color: Option<&OsStr>) ->
 /// high-contrast ANSI box with bold bright-yellow border/header and bold bright-white wrapped words.
 /// When `use_color` is `false` (piped output or `NO_COLOR` set), emits clean plain text with
 /// zero ANSI escape sequences.
-pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> String {
+pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Zeroizing<String> {
     let words: Vec<&str> = phrase.split_whitespace().collect();
     if !use_color {
-        return format!(
+        let joined = Zeroizing::new(words.join(" "));
+        return Zeroizing::new(format!(
             "Write down your 24-word offline recovery phrase (shown ONCE):\n  {}",
-            words.join(" ")
-        );
+            &*joined
+        ));
     }
 
     const HEADER: &str =
@@ -874,12 +969,12 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> S
     const ANSI_WHITE: &str = "\x1b[1;97m";
     const ANSI_RESET: &str = "\x1b[0m";
 
-    let mut wrapped_lines: Vec<String> = Vec::new();
+    let mut wrapped_lines: Vec<Zeroizing<String>> = Vec::new();
     for chunk in words.chunks(6) {
-        wrapped_lines.push(chunk.join(" "));
+        wrapped_lines.push(Zeroizing::new(chunk.join(" ")));
     }
     if wrapped_lines.is_empty() {
-        wrapped_lines.push(String::new());
+        wrapped_lines.push(Zeroizing::new(String::new()));
     }
 
     let inner_width = wrapped_lines
@@ -890,7 +985,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> S
         .max(HEADER.chars().count());
     let horiz = "═".repeat(inner_width + 2);
 
-    let mut out = String::new();
+    let mut out = Zeroizing::new(String::new());
     out.push_str(&format!("{ANSI_GOLD}╔{horiz}╗{ANSI_RESET}\n"));
     let header_pad = " ".repeat(inner_width.saturating_sub(HEADER.chars().count()));
     out.push_str(&format!(
@@ -903,7 +998,8 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> S
     for line in &wrapped_lines {
         let pad = " ".repeat(inner_width.saturating_sub(line.chars().count()));
         out.push_str(&format!(
-            "{ANSI_GOLD}║ {ANSI_WHITE}{line}{pad}{ANSI_GOLD} ║{ANSI_RESET}\n"
+            "{ANSI_GOLD}║ {ANSI_WHITE}{}{pad}{ANSI_GOLD} ║{ANSI_RESET}\n",
+            &**line
         ));
     }
     out.push_str(&format!("{ANSI_GOLD}╚{horiz}╝{ANSI_RESET}"));

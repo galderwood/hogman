@@ -26,7 +26,8 @@ The installer checks the release's Ed25519 signature (plus the dedicated promoti
 
 ```sh
 # 1. Create a pen on your host machine (opens the browser sign-up hand-off;
-#    free pens get an automatic 8-char name; hosting is enabled by default)
+#    free pens get an automatic 8-char name assigned by the signup service;
+#    hosting is enabled by default)
 hogman init --handle alice
 
 #    For a cold-owner laptop that should NOT host shares, pass --client-only:
@@ -40,7 +41,7 @@ hogman open                        # prints an 8-char join code (default 5m; --f
 hogman join r8t3v6n2               # on the joining device; compare the 6-digit code out-of-band
 ```
 
-Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. On default installs, the owner key and `hogman-hostd` share one machine and user (so compromising `hostd` compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server, and `hogman invite` / `hogman approve` or `hogman device add`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt (if `hostd.json` initialization fails, it warns and skips `hogman-hostd` service installation). Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and `hogman-hostd` share one machine and user (so compromising `hostd` compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server, and `hogman invite` / `hogman approve` or `hogman device add`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman admin` whenever you want the local web dashboard.
 

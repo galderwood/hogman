@@ -32,7 +32,7 @@ use tokio::sync::{Mutex, oneshot};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::admission::validate_pig_claim_code;
+use super::admission::{read_claim_code_stdin_or_prompt, validate_pig_claim_code};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
 pub const CLI_CALLBACK_MAX_BODY_BYTES: usize = 4096;
@@ -181,6 +181,13 @@ pub(crate) fn should_open_cli_browser(
     !in_ssh
 }
 
+/// Returns the program and argument list used to open `url` in the default Windows browser
+/// without invoking `cmd.exe` (so `&state=` query parameters are never split by the shell).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2]) {
+    ("rundll32", ["url.dll,FileProtocolHandler", url])
+}
+
 fn open_url_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open")
@@ -199,13 +206,15 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
         .status()?;
 
     #[cfg(windows)]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
+    let status = {
+        let (program, args) = windows_browser_open_command(url);
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?
+    };
 
     if status.success() {
         Ok(())
@@ -260,7 +269,7 @@ pub async fn run_cli_loopback_handoff(
         tx: Arc::new(Mutex::new(Some(tx))),
     });
 
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -273,21 +282,67 @@ pub async fn run_cli_loopback_handoff(
         std::env::var_os("SSH_CONNECTION").as_deref(),
         std::env::var_os("SSH_TTY").as_deref(),
     );
-    eprintln!("Opening sign-up page in your browser:");
-    eprintln!("  {handoff_url}");
-    eprintln!(
-        "(If your browser blocks the automatic hand-off, copy the PIG-XXXX-XXXX code shown on the page and press Ctrl-C or wait to paste it here.)"
-    );
-    if should_open && let Err(err) = open_url_in_browser(handoff_url.as_str()) {
-        eprintln!("Could not open browser automatically ({err}); open the link above manually.");
+    let mut browser_launched = false;
+    if should_open {
+        eprintln!("Opening sign-up page in your browser:");
+        eprintln!("  {handoff_url}");
+        match open_url_in_browser(handoff_url.as_str()) {
+            Ok(()) => {
+                browser_launched = true;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Could not open browser automatically ({err}); open the link above in a browser and paste your PIG-XXXX-XXXX code below."
+                );
+            }
+        }
+    } else {
+        eprintln!("Open this sign-up page in a browser:");
+        eprintln!("  {handoff_url}");
     }
 
-    let outcome = match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok((code, pen_slug))) => CliHandoffOutcome::Received { code, pen_slug },
-        Ok(Err(_)) | Err(_) => CliHandoffOutcome::TimedOut,
+    if !browser_launched {
+        // SSH, --no-browser-open, or failed browser launch: shut down the unused listener and
+        // prompt immediately instead of waiting 10 minutes.
+        let _ = shutdown_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(2), &mut server)
+            .await
+            .is_err()
+        {
+            server.abort();
+        }
+        eprintln!("Paste your PIG-XXXX-XXXX sign-up code below:");
+        let code = read_claim_code_stdin_or_prompt().await?;
+        return Ok(CliHandoffOutcome::Received {
+            code,
+            pen_slug: None,
+        });
+    }
+
+    eprintln!("Waiting for browser hand-off (or paste your PIG-XXXX-XXXX code below):");
+    let outcome = tokio::select! {
+        res = tokio::time::timeout(timeout, rx) => match res {
+            Ok(Ok((code, pen_slug))) => {
+                eprintln!();
+                CliHandoffOutcome::Received { code, pen_slug }
+            }
+            Ok(Err(_)) | Err(_) => CliHandoffOutcome::TimedOut,
+        },
+        paste_res = read_claim_code_stdin_or_prompt() => {
+            let code = paste_res?;
+            CliHandoffOutcome::Received {
+                code,
+                pen_slug: None,
+            }
+        }
     };
     let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut server)
+        .await
+        .is_err()
+    {
+        server.abort();
+    }
     Ok(outcome)
 }
 
@@ -420,5 +475,32 @@ mod tests {
         assert_eq!(r.status(), StatusCode::GONE);
 
         let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn windows_browser_open_command_preserves_ampersand_url_without_cmd() {
+        let url =
+            "https://get.hogman.network/cli?port=12345&state=0123456789abcdef0123456789abcdef";
+        let (program, args) = windows_browser_open_command(url);
+        assert_eq!(program, "rundll32");
+        assert!(!program.eq_ignore_ascii_case("cmd") && !program.eq_ignore_ascii_case("cmd.exe"));
+        assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+        assert!(args[1].contains("?port=12345&state="));
+    }
+
+    #[test]
+    fn should_open_cli_browser_respects_flag_and_ssh_env() {
+        assert!(should_open_cli_browser(true, None, None));
+        assert!(!should_open_cli_browser(false, None, None));
+        assert!(!should_open_cli_browser(
+            true,
+            Some(OsStr::new("192.0.2.1 22 192.0.2.2 22")),
+            None
+        ));
+        assert!(!should_open_cli_browser(
+            true,
+            None,
+            Some(OsStr::new("/dev/pts/0"))
+        ));
     }
 }

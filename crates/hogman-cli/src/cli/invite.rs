@@ -13,10 +13,11 @@ use hogman_dag::{
     CanonicalCbor, DOOR_KNOCK_TTL_SECS, DefaultDeviceNameProposal, DoorKnockMeta, DoorOpenerKind,
     DoorSasInput, Ed25519PublicKey, Ed25519Signature, EntryHash, GroupId, HybridKemKeyPair,
     InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, OpenDoorPayload, SigAlg,
-    compute_door_knock_commitment, compute_door_sas, decrypt_invite_bundle,
-    derive_invite_verify_code, derive_pen_transport_key, format_verify_code, is_valid_door_code,
-    normalize_and_validate_device_name, normalize_member_handle, parse_invite_token,
-    seal_door_knock_meta, sign_device_pop, sign_door_knock_pop, verify_open_door,
+    compute_door_knock_commitment, compute_door_knock_meta_hash, compute_door_sas,
+    decrypt_invite_bundle, derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
+    is_valid_door_code, normalize_and_validate_device_name, normalize_member_handle,
+    parse_invite_token, seal_door_knock_meta, sign_device_pop, sign_door_knock_pop,
+    verify_open_door,
 };
 
 use crate::config::{HogmanConfig, resolve_effective_pen_arg};
@@ -680,6 +681,9 @@ async fn run_join_via_door_code(
     if GroupId::from_hex(&door_info.group_id_hex)? != gid {
         bail!("door info group_id mismatch");
     }
+    if door_info.window_id_hex != hex::encode(window_id) {
+        bail!("door info window_id mismatch");
+    }
     ensure_joinable_pen_state(&ctx.state_dir, &gid, "")?;
 
     let interactive = std::io::stdin().is_terminal() && !ctx.json;
@@ -706,8 +710,8 @@ async fn run_join_via_door_code(
     let joiner_kem_pub = dev_kem.public_key()?;
 
     let knock_id: [u8; 16] = random_bytes()?;
+    let knock_id_expected_hex = hex::encode(knock_id);
     let n_j: [u8; 32] = random_bytes()?;
-    let commitment = compute_door_knock_commitment(&pk_joiner, &joiner_kem_pub, &n_j)?;
     let meta = DoorKnockMeta::validated(&handle, &device_name)?;
     let sealed_meta = seal_door_knock_meta(
         &meta,
@@ -716,10 +720,17 @@ async fn run_join_via_door_code(
         &window_id,
         &knock_id,
     )?;
+    let sealed_meta_cbor = sealed_meta.to_canonical_cbor()?;
+    let commitment =
+        compute_door_knock_commitment(&pk_joiner, &joiner_kem_pub, &n_j, &sealed_meta_cbor)?;
+    let meta_hash = compute_door_knock_meta_hash(&meta)?;
 
     let commit_resp = client
         .submit_door_knock_commit(&door_code, &knock_id, &commitment, &sealed_meta)
         .await?;
+    if commit_resp.knock_id_hex != knock_id_expected_hex {
+        bail!("door registry returned mismatched knock_id");
+    }
     let knock_id_hex = commit_resp.knock_id_hex;
     let knock_token_hex = commit_resp.knock_token_hex;
 
@@ -790,6 +801,7 @@ async fn run_join_via_door_code(
         joiner_kem_pub,
         n_opener,
         n_j,
+        meta_hash,
     })?;
     let sas_fmt = format_verify_code(sas_code);
     if !ctx.json {
@@ -831,15 +843,17 @@ async fn run_join_via_door_code(
         }
     };
 
-    // Store device hybrid KEM & pending/active PenClientRecord now that opener accepted!
-    store_device_hybrid_kem(&keychain, gid, &dev_kem)?;
+    // Validate door-returned pen_slug/pen_apex BEFORE persisting keys/records or syncing (`S3`).
     let pen_slug = final_status
         .pen_slug
         .clone()
         .unwrap_or_else(|| gid.to_hex()[..8].to_owned());
     let pen_apex = final_status.pen_apex.clone().unwrap_or(effective_apex);
+    validate_pen_slug(&pen_slug).context("door returned invalid pen_slug")?;
+    validate_pen_apex(&pen_apex).context("door returned invalid pen_apex")?;
     let relays = parse_and_validate_relays(&final_status.relay_urls, ctx.allow_insecure_http)
         .unwrap_or_default();
+    // Door relays are NOT owner-signed for this joiner; store ONLY in unsigned allowed_relay_urls.
     let _ = persist_joined_pen_record(
         store.root_dir(),
         gid,
@@ -852,11 +866,13 @@ async fn run_join_via_door_code(
         false,
         effective_registry,
         relays,
-        true,
+        false,
         pen_slug.clone(),
         pen_apex,
         None,
     )?;
+    // Store device hybrid KEM only after validation & record persistence succeed.
+    store_device_hybrid_kem(&keychain, gid, &dev_kem)?;
 
     let mut synced = false;
     if final_status.state == "approved" {

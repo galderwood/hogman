@@ -10,11 +10,12 @@ use subtle::ConstantTimeEq;
 use tracing::warn;
 
 use hogman_dag::{
-    AuthorityState, BindKey, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId,
-    HybridKemKeyPair, InviteId, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS,
-    SealedDeviceAddEnvelope, SubPenId, derive_invite_verify_code, format_device_name_for_render,
-    format_verify_code, normalize_and_validate_device_name, normalize_member_handle,
-    sanitize_device_name_for_render,
+    AuthorityState, BindKey, CanonicalCbor, DEVICE_ADD_ENVELOPE_VERSION_V2, DeviceKeyPop,
+    DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId, HybridKemKeyPair, HybridKemPublicKey,
+    InviteId, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS, SealedDeviceAddEnvelope,
+    SigAlg, SubPenId, derive_invite_verify_code, format_device_name_for_render, format_verify_code,
+    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
+    verify_device_pop,
 };
 
 use crate::registry_client::{PendingDeviceAddInviteItem, RegistryClient};
@@ -61,6 +62,9 @@ pub struct PreparedApproveInvite {
     pub is_additional_device: bool,
     /// True iff this approval originates from a member-initiated `hogman device add` sealed envelope.
     pub is_device_add: bool,
+    /// True iff this device-add originates from a member-opened Timed Door (`SealedDeviceAddEnvelope` v2)
+    /// where the member device already completed commit-then-reveal 6-digit SAS pairing (`D-98`, `#4795`).
+    pub is_door_vouched: bool,
     /// Active member device pubkey that initiated a `device add` request (`is_device_add == true`).
     pub requester_device_pubkey: Option<Ed25519PublicKey>,
     /// Sanitized display name of the requesting member device (`dir.members[requester_device_pubkey]`).
@@ -301,8 +305,12 @@ pub(super) struct VerifiedDeviceAddSubmission {
     pub requester_device_pubkey: Ed25519PublicKey,
     pub requester_device_name: String,
     pub authoritative_handle: String,
-    pub bind_key: BindKey,
-    pub submission: InviteSubmission,
+    pub bind_key: Option<BindKey>,
+    pub is_door_vouched: bool,
+    pub device_pubkey: Ed25519PublicKey,
+    pub device_key_alg: SigAlg,
+    pub device_ek: HybridKemPublicKey,
+    pub device_pop: DeviceKeyPop,
     pub meta: InviteSubmissionMeta,
 }
 
@@ -317,12 +325,6 @@ pub(super) fn verify_device_add_item(
     if now_unix >= item.expires_at_unix {
         bail!("device-add invite {} has expired", item.invite_id.to_hex());
     }
-    let Some(ref sub_cbor) = item.step2_submission_cbor else {
-        bail!(
-            "device-add invite {} has not been submitted by the joining device yet",
-            item.invite_id.to_hex()
-        );
-    };
 
     let envelope =
         SealedDeviceAddEnvelope::from_canonical_cbor(&item.sealed_device_add_envelope_cbor)?;
@@ -375,16 +377,7 @@ pub(super) fn verify_device_add_item(
         bail!("SealedDeviceAddEnvelope owner_ek_hash does not match Layer-0 owner_ek_hash");
     }
 
-    // 3. Open (bind_key, invite_meta_key) strictly with Owner's local owner_dk.
-    let secrets = envelope.open_device_add_envelope(
-        owner_kem,
-        &rec.group_id,
-        state.owner_epoch(),
-        &item.invite_id,
-    )?;
-    let bind_key = BindKey::from_bytes(secrets.bind_key);
-
-    // 4. Resolve handle AND requester device name STRICTLY from Owner's live verified directory.
+    // 3. Resolve handle AND requester device name STRICTLY from Owner's live verified directory.
     let Some(req_profile) = dir.members.get(&req_pk) else {
         bail!(
             "device-add requester {} has no member profile in pen '{}' directory",
@@ -394,6 +387,69 @@ pub(super) fn verify_device_add_item(
     };
     let authoritative_handle = normalize_member_handle(&req_profile.handle)?;
     let requester_device_name = format_device_name_for_render(&req_profile.device_name, &req_pk);
+
+    // 4. Branch on envelope version: v2 (member-opened Timed Door) vs v1 (`hogman device add`).
+    if envelope.version == DEVICE_ADD_ENVELOPE_VERSION_V2 {
+        let payload = envelope.open_door_device_add_envelope(
+            owner_kem,
+            &rec.group_id,
+            state.owner_epoch(),
+            &item.invite_id,
+        )?;
+        verify_device_pop(
+            &payload.pk_new_device,
+            &rec.group_id,
+            &payload.new_kem_pub,
+            &payload.device_pop,
+        )?;
+        if state.active_devices().contains_key(&payload.pk_new_device) {
+            bail!(
+                "device {} is already an active device in pen '{}'",
+                payload.pk_new_device.to_hex(),
+                rec.pen_slug
+            );
+        }
+        if state.revoked_pubkeys().contains(&payload.pk_new_device) {
+            bail!(
+                "device {} was previously revoked in pen '{}'",
+                payload.pk_new_device.to_hex(),
+                rec.pen_slug
+            );
+        }
+        validate_owner_ingested_device_name(&payload.device_name)?;
+        return Ok(VerifiedDeviceAddSubmission {
+            requester_device_pubkey: req_pk,
+            requester_device_name,
+            authoritative_handle: authoritative_handle.clone(),
+            bind_key: None,
+            is_door_vouched: true,
+            device_pubkey: payload.pk_new_device,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: payload.new_kem_pub,
+            device_pop: payload.device_pop,
+            meta: InviteSubmissionMeta {
+                handle: authoritative_handle,
+                device_name: payload.device_name,
+                requested_server: false,
+            },
+        });
+    }
+
+    let Some(ref sub_cbor) = item.step2_submission_cbor else {
+        bail!(
+            "device-add invite {} has not been submitted by the joining device yet",
+            item.invite_id.to_hex()
+        );
+    };
+
+    // Open (bind_key, invite_meta_key) strictly with Owner's local owner_dk.
+    let secrets = envelope.open_device_add_envelope(
+        owner_kem,
+        &rec.group_id,
+        state.owner_epoch(),
+        &item.invite_id,
+    )?;
+    let bind_key = BindKey::from_bytes(secrets.bind_key);
 
     // 5. Verify Step-2 InviteSubmission and decrypt InviteSubmissionMeta.
     let submission = InviteSubmission::from_canonical_cbor(sub_cbor)?;
@@ -437,8 +493,12 @@ pub(super) fn verify_device_add_item(
         requester_device_pubkey: req_pk,
         requester_device_name,
         authoritative_handle,
-        bind_key,
-        submission,
+        bind_key: Some(bind_key),
+        is_door_vouched: false,
+        device_pubkey: submission.device_pubkey,
+        device_key_alg: submission.device_key_alg,
+        device_ek: submission.device_ek,
+        device_pop: submission.device_pop,
         meta,
     })
 }
@@ -582,6 +642,7 @@ pub async fn prepare_approve_invite_with_options(
             is_additional_device: pending.pinned_handle.is_some(),
             pinned_handle: pending.pinned_handle.clone(),
             is_device_add: false,
+            is_door_vouched: false,
             requester_device_pubkey: None,
             requester_device_name: None,
             verify_code,
@@ -647,20 +708,23 @@ pub async fn prepare_approve_invite_with_options(
         bail!(
             "member '{}' already has an active device named '{}' in pen '{}'; choose a distinct device name",
             verified.authoritative_handle,
-            format_device_name_for_render(
-                &verified.meta.device_name,
-                &verified.submission.device_pubkey
-            ),
+            format_device_name_for_render(&verified.meta.device_name, &verified.device_pubkey),
             rec.pen_slug
         );
     }
 
-    let verify_code = derive_invite_verify_code(
-        &verified.bind_key,
-        &verified.submission.device_pubkey,
-        &verified.meta.handle,
-        verified.meta.requested_server,
-    );
+    let (verify_code, verify_code_formatted) = match verified.bind_key.as_ref() {
+        Some(bk) => {
+            let vc = derive_invite_verify_code(
+                bk,
+                &verified.device_pubkey,
+                &verified.meta.handle,
+                verified.meta.requested_server,
+            );
+            (vc, format_verify_code(vc))
+        }
+        None => (0, "DOOR-VOUCHED".to_owned()),
+    };
 
     Ok(PreparedApproveInvite {
         group_id: rec.group_id,
@@ -668,8 +732,8 @@ pub async fn prepare_approve_invite_with_options(
         pen_apex: rec.pen_apex,
         invite_id: inv_id,
         invite_id_hex: inv_id.to_hex(),
-        submitter_device_pubkey: verified.submission.device_pubkey,
-        submitter_fingerprint: format_device_fingerprint(&verified.submission.device_pubkey),
+        submitter_device_pubkey: verified.device_pubkey,
+        submitter_fingerprint: format_device_fingerprint(&verified.device_pubkey),
         submitted_handle: verified.meta.handle,
         handle: verified.authoritative_handle,
         device_name: verified.meta.device_name,
@@ -678,10 +742,11 @@ pub async fn prepare_approve_invite_with_options(
         pinned_handle: None,
         is_additional_device: true,
         is_device_add: true,
+        is_door_vouched: verified.is_door_vouched,
         requester_device_pubkey: Some(verified.requester_device_pubkey),
         requester_device_name: Some(verified.requester_device_name),
         verify_code,
-        verify_code_formatted: format_verify_code(verify_code),
+        verify_code_formatted,
         handle_collision: false,
         device_name_collision: false,
         active_handles,
@@ -862,6 +927,7 @@ pub async fn list_verified_pending_approvals(
             is_additional_device: pending.pinned_handle.is_some(),
             pinned_handle: pending.pinned_handle.clone(),
             is_device_add: false,
+            is_door_vouched: false,
             requester_device_pubkey: None,
             requester_device_name: None,
             verify_code,
@@ -879,7 +945,13 @@ pub async fn list_verified_pending_approvals(
         && let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, rec.group_id)?
     {
         for item in &remote_device_adds {
-            if seen_invite_ids.contains(&item.invite_id) || item.step2_submission_cbor.is_none() {
+            if seen_invite_ids.contains(&item.invite_id) {
+                continue;
+            }
+            let is_v2 =
+                SealedDeviceAddEnvelope::from_canonical_cbor(&item.sealed_device_add_envelope_cbor)
+                    .is_ok_and(|e| e.version == DEVICE_ADD_ENVELOPE_VERSION_V2);
+            if !is_v2 && item.step2_submission_cbor.is_none() {
                 continue;
             }
             let verified = match verify_device_add_item(
@@ -907,12 +979,18 @@ pub async fn list_verified_pending_approvals(
                 &verified.authoritative_handle,
                 &verified.meta.device_name,
             );
-            let verify_code = derive_invite_verify_code(
-                &verified.bind_key,
-                &verified.submission.device_pubkey,
-                &verified.meta.handle,
-                verified.meta.requested_server,
-            );
+            let (verify_code, verify_code_formatted) = match verified.bind_key.as_ref() {
+                Some(bk) => {
+                    let vc = derive_invite_verify_code(
+                        bk,
+                        &verified.device_pubkey,
+                        &verified.meta.handle,
+                        verified.meta.requested_server,
+                    );
+                    (vc, format_verify_code(vc))
+                }
+                None => (0, "DOOR-VOUCHED".to_owned()),
+            };
 
             candidates.push(PreparedApproveInvite {
                 group_id: rec.group_id,
@@ -920,10 +998,8 @@ pub async fn list_verified_pending_approvals(
                 pen_apex: rec.pen_apex.clone(),
                 invite_id: item.invite_id,
                 invite_id_hex: item.invite_id.to_hex(),
-                submitter_device_pubkey: verified.submission.device_pubkey,
-                submitter_fingerprint: format_device_fingerprint(
-                    &verified.submission.device_pubkey,
-                ),
+                submitter_device_pubkey: verified.device_pubkey,
+                submitter_fingerprint: format_device_fingerprint(&verified.device_pubkey),
                 submitted_handle: verified.meta.handle,
                 handle: verified.authoritative_handle,
                 device_name: verified.meta.device_name,
@@ -932,10 +1008,11 @@ pub async fn list_verified_pending_approvals(
                 pinned_handle: None,
                 is_additional_device: true,
                 is_device_add: true,
+                is_door_vouched: verified.is_door_vouched,
                 requester_device_pubkey: Some(verified.requester_device_pubkey),
                 requester_device_name: Some(verified.requester_device_name),
                 verify_code,
-                verify_code_formatted: format_verify_code(verify_code),
+                verify_code_formatted,
                 handle_collision: false,
                 device_name_collision,
                 active_handles: active_handles.clone(),

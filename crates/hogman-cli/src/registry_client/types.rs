@@ -97,6 +97,8 @@ pub(super) struct RegisterInviteRequest {
     pub(super) enc_bundle_cbor_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) sealed_device_add_envelope_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) submitted_device_pubkey_hex: Option<String>,
 }
 
 /// Pending member-initiated `device add` invite returned by `GET /v2/pens/{group_id}/invites`.

@@ -8,6 +8,7 @@
 pub mod acme_proof;
 pub mod cbor;
 pub mod crypto;
+pub mod door;
 pub mod invite;
 pub mod log;
 pub mod names;
@@ -211,24 +212,38 @@ pub use crate::crypto::{
     validate_relay_url, validate_x25519_public_key, verify_and_decrypt_host_shares,
     verify_device_pop, wrap_gmk,
 };
+pub use crate::door::{
+    CloseDoorPayload, DOOR_CLOSE_SIG_DOMAIN, DOOR_CODE_ALPHABET, DOOR_CODE_LEN,
+    DOOR_DEFAULT_TTL_SECS, DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_HEARTBEAT_LEASE_SECS,
+    DOOR_HEARTBEAT_SIG_DOMAIN, DOOR_KNOCK_COMMIT_DOMAIN, DOOR_KNOCK_META_HASH_DOMAIN,
+    DOOR_KNOCK_POP_DOMAIN, DOOR_KNOCK_TTL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DOOR_MAX_TTL_SECS,
+    DOOR_META_AAD_DOMAIN, DOOR_META_KEM_DOMAIN, DOOR_META_PAD_LEN, DOOR_OPEN_SIG_DOMAIN,
+    DOOR_SAS_DOMAIN, DoorHeartbeatPayload, DoorKnockMeta, DoorOpenerKind, DoorSasInput,
+    MAX_DOOR_META_CT_LEN, OpenDoorPayload, SealedDoorKnockMeta, compute_door_knock_commitment,
+    compute_door_knock_meta_hash, compute_door_sas, is_valid_door_code, open_door_knock_meta,
+    parse_door_duration, seal_door_knock_meta, sign_close_door, sign_door_heartbeat,
+    sign_door_knock_pop, sign_open_door, verify_close_door, verify_door_heartbeat,
+    verify_door_knock_pop, verify_open_door,
+};
 pub use crate::invite::{
     BindKey, DEVICE_ADD_AAD_DOMAIN, DEVICE_ADD_CT_LEN, DEVICE_ADD_ENVELOPE_SIG_DOMAIN,
-    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_KEM_DOMAIN, DEVICE_ADD_SECRETS_LEN,
-    DeviceAddOwnerSecrets, EncryptedInviteBundle, EncryptedSubmissionMeta, FetchToken,
-    FetchTokenHash, INVITE_BIND_KDF_CONTEXT, INVITE_BIND_MAC_DOMAIN, INVITE_BUNDLE_AAD_DOMAIN,
-    INVITE_BUNDLE_MAX_BYTES, INVITE_BUNDLE_OWNER_SIG_DOMAIN, INVITE_BUNDLE_PAD_BUCKETS,
-    INVITE_BUNDLE_REQUESTER_SIG_DOMAIN, INVITE_FETCH_HASH_KDF_CONTEXT, INVITE_FETCH_KDF_CONTEXT,
-    INVITE_ID_KDF_CONTEXT, INVITE_META_KDF_CONTEXT, INVITE_SUBMISSION_META_AAD_DOMAIN,
-    INVITE_SUBMISSION_META_MAX_BYTES, INVITE_SUBMISSION_META_PAD_BUCKETS,
-    INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT, INVITE_TOKEN_PREFIX,
-    INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBindMac, InviteBundle, InviteId,
-    InviteSecret, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS,
-    MAX_MEMBER_HANDLE_LEN, SealedDeviceAddEnvelope, SubmitToken, SubmitTokenHash, compute_bind_mac,
-    compute_submit_token_hash, decrypt_invite_bundle, decrypt_submission_meta, derive_bind_key,
-    derive_fetch_token, derive_invite_id, derive_invite_meta_key, derive_invite_verify_code,
-    derive_submit_token, encrypt_invite_bundle, encrypt_submission_meta, format_invite_token,
-    format_verify_code, hash_fetch_token, hash_submit_token, normalize_member_handle,
-    parse_invite_token, parse_verify_code, seal_device_add_envelope, verify_fetch_token,
+    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_ENVELOPE_VERSION_V2, DEVICE_ADD_KEM_DOMAIN,
+    DEVICE_ADD_SECRETS_LEN, DeviceAddOwnerSecrets, DoorDeviceAddPayload, EncryptedInviteBundle,
+    EncryptedSubmissionMeta, FetchToken, FetchTokenHash, INVITE_BIND_KDF_CONTEXT,
+    INVITE_BIND_MAC_DOMAIN, INVITE_BUNDLE_AAD_DOMAIN, INVITE_BUNDLE_MAX_BYTES,
+    INVITE_BUNDLE_OWNER_SIG_DOMAIN, INVITE_BUNDLE_PAD_BUCKETS, INVITE_BUNDLE_REQUESTER_SIG_DOMAIN,
+    INVITE_FETCH_HASH_KDF_CONTEXT, INVITE_FETCH_KDF_CONTEXT, INVITE_ID_KDF_CONTEXT,
+    INVITE_META_KDF_CONTEXT, INVITE_SUBMISSION_META_AAD_DOMAIN, INVITE_SUBMISSION_META_MAX_BYTES,
+    INVITE_SUBMISSION_META_PAD_BUCKETS, INVITE_SUBMIT_HASH_KDF_CONTEXT, INVITE_SUBMIT_KDF_CONTEXT,
+    INVITE_TOKEN_PREFIX, INVITE_TOKEN_VERSION_V1, INVITE_VERIFY_CODE_KDF_CONTEXT, InviteBindMac,
+    InviteBundle, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta,
+    MAX_DEVICE_ADD_V2_CT_LEN, MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN, SealedDeviceAddEnvelope,
+    SubmitToken, SubmitTokenHash, compute_bind_mac, compute_submit_token_hash,
+    decrypt_invite_bundle, decrypt_submission_meta, derive_bind_key, derive_fetch_token,
+    derive_invite_id, derive_invite_meta_key, derive_invite_verify_code, derive_submit_token,
+    encrypt_invite_bundle, encrypt_submission_meta, format_invite_token, format_verify_code,
+    hash_fetch_token, hash_submit_token, normalize_member_handle, parse_invite_token,
+    parse_verify_code, seal_device_add_envelope, seal_door_device_add_envelope, verify_fetch_token,
     verify_submit_token,
 };
 pub use crate::log::{
@@ -241,8 +256,10 @@ pub use crate::log::{
     next_prefix_chain_hash,
 };
 pub use crate::names::{
-    DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
-    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
+    DEFAULT_PEN_APEX, FREE_BASE32_ALPHABET, FREE_LEGACY_MAX_BASE_LEN, FREE_LEGACY_SUFFIX_LEN,
+    FREE_RANDOM_PEN_LEN, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
+    is_v2_free_random_pen_slug, is_v2_free_suffixed_pen_slug, validate_pen_apex,
+    validate_pen_slug, validate_share_slug, validate_subpen_slug,
 };
 pub use crate::recovery::{
     EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,

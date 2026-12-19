@@ -7,12 +7,17 @@ use anyhow::{Context, bail};
 use url::Url;
 use zeroize::Zeroizing;
 
+use hogman_dag::crypto::random_bytes;
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    CanonicalCbor, DefaultDeviceNameProposal, Ed25519PublicKey, EntryHash, GroupId,
-    HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, SigAlg,
-    decrypt_invite_bundle, derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
+    AuthorityState, CanonicalCbor, CheckpointBlob, DOOR_KNOCK_TTL_SECS, DefaultDeviceNameProposal,
+    DoorKnockMeta, DoorOpenerKind, DoorSasInput, Ed25519PublicKey, Ed25519Signature, EntryHash,
+    GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta,
+    LogOp, OpenDoorPayload, SigAlg, SignedLogEntry, compute_door_knock_commitment,
+    compute_door_knock_meta_hash, compute_door_sas, decrypt_invite_bundle,
+    derive_invite_verify_code, derive_pen_transport_key, format_verify_code, is_valid_door_code,
     normalize_and_validate_device_name, normalize_member_handle, parse_invite_token,
+    seal_door_knock_meta, sign_device_pop, sign_door_knock_pop, verify_open_door,
 };
 
 use crate::config::{HogmanConfig, resolve_effective_pen_arg};
@@ -28,6 +33,7 @@ use crate::state::{
 };
 
 use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::style;
 use super::terminal::{
     default_device_name, default_device_name_with_config, prompt_device_name_proposal_with_io,
     prompt_handle_with_io, propose_default_device_name_with_config, read_secret_line_no_echo,
@@ -40,6 +46,12 @@ use super::{
 
 /// Exact `#4380` / `#4419` warning emitted when a positional `hoginv_` invite key is passed via argv.
 pub const POSITIONAL_INVITE_ARGV_WARNING: &str = "Warning: passing invite key on the command line is visible to other users of this machine and saved in shell history. Run `hogman join` without the key or use `--stdin` on shared machines.";
+
+/// Extra polling grace past `DOOR_KNOCK_TTL_SECS` after reveal succeeds so a slow approval near
+/// the knock deadline still lands cleanly and persists `dev_kem` (`S5`).
+const DOOR_JOINER_POST_REVEAL_GRACE_SECS: u64 = 60;
+const DOOR_GENESIS_FETCH_MAX_RETRIES: usize = 2;
+const DOOR_GENESIS_FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(serde::Serialize)]
 struct JoinOutput {
@@ -240,6 +252,17 @@ pub fn resolve_join_prompts_with_io<IO: ApprovePromptIo>(
 }
 
 async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::Result<()> {
+    // Route 8-char ephemeral Timed Door codes (`hogman open` -> `hogman join <code>`) cleanly
+    // before attempting `hoginv_` invite-token parsing (`D-98`, `#4795`).
+    if !args.offline
+        && !args.stdin
+        && let Some(ref candidate) = args.invite_token
+        && is_valid_door_code(candidate.trim())
+    {
+        let code = candidate.trim().to_owned();
+        return run_join_via_door_code(ctx, code, args).await;
+    }
+
     let raw_token = read_invite_token(args.invite_token.take(), args.stdin).await?;
     let secret = parse_invite_token(&raw_token).context("invalid 1-key invite token")?;
     drop(raw_token);
@@ -594,7 +617,11 @@ fn emit_join_output(
                 sanitize_cli_display(&prepared.device_name),
             );
         }
-        println!("  Verification code: {}", prepared.verify_code);
+        let use_color = style::stdout_color(ctx.json);
+        println!(
+            "  Verification code: {}",
+            style::code(&prepared.verify_code, use_color)
+        );
         println!(
             "  Read this 6-digit code to the pen owner out-of-band so they can verify and approve you."
         );
@@ -612,6 +639,466 @@ fn emit_join_output(
         }
     }
     Ok(())
+}
+
+async fn run_join_via_door_code(
+    ctx: &CliContext,
+    door_code: String,
+    mut args: JoinCommandArgs,
+) -> anyhow::Result<()> {
+    if args.server {
+        bail!(
+            "door joins enroll personal devices only; after joining, ask your pen owner to run: hogman server enable <handle> <device>"
+        );
+    }
+    let effective_registry = match args.registry.take() {
+        Some(u) => u,
+        None => match ctx.config.validated_registry_url(ctx.allow_insecure_http)? {
+            Some(u) => u,
+            None => Url::parse(DEFAULT_REGISTRY_URL).expect("default registry URL is valid"),
+        },
+    };
+    let effective_apex = args
+        .apex
+        .take()
+        .or_else(|| ctx.config.apex.clone())
+        .unwrap_or_else(|| DEFAULT_PEN_APEX.to_owned());
+    let proxy = ctx.config.validated_proxy_url()?;
+    validate_control_plane_url("registry", &effective_registry, ctx.allow_insecure_http)?;
+
+    let client = RegistryClient::new_with_proxy(
+        effective_registry.clone(),
+        ctx.allow_insecure_http,
+        proxy.as_ref(),
+    )?;
+    let Some(door_info) = client.fetch_door_info(&door_code).await? else {
+        bail!("door code '{door_code}' is not open, expired, or invalid");
+    };
+    let open_payload =
+        OpenDoorPayload::from_canonical_cbor(&hex::decode(&door_info.open_payload_cbor_hex)?)?;
+    let raw_sig: [u8; 64] = hex::decode(&door_info.opener_sig_hex)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid opener_sig length"))?;
+    let opener_sig = Ed25519Signature(raw_sig);
+    verify_open_door(&open_payload, &opener_sig)?;
+
+    let gid = open_payload.group_id;
+    let window_id = open_payload.window_id;
+    if GroupId::from_hex(&door_info.group_id_hex)? != gid {
+        bail!("door info group_id mismatch");
+    }
+    if door_info.window_id_hex != hex::encode(window_id) {
+        bail!("door info window_id mismatch");
+    }
+    ensure_joinable_pen_state(&ctx.state_dir, &gid, "")?;
+
+    let interactive = std::io::stdin().is_terminal() && !ctx.json;
+    let mut std_io = StdApproveIo;
+    let is_member_door = open_payload.opener_kind == DoorOpenerKind::Member;
+    let (handle, device_name) = resolve_join_prompts_with_io(
+        is_member_door,
+        None,
+        false,
+        args.handle.as_deref(),
+        args.device_name.as_deref(),
+        &ctx.config,
+        interactive,
+        &mut std_io,
+    )?;
+
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let previous_kem = keychain.load_secret(&KeychainSlot::device_hybrid_kem(gid))?;
+    let master_seed = load_or_init_master_seed(&keychain)?;
+    let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+    let pk_joiner = sk_transport.public_key();
+    let dev_kem = HybridKemKeyPair::generate()?;
+    let joiner_kem_pub = dev_kem.public_key()?;
+
+    let knock_id: [u8; 16] = random_bytes()?;
+    let knock_id_expected_hex = hex::encode(knock_id);
+    let n_j: [u8; 32] = random_bytes()?;
+    let meta = DoorKnockMeta::validated(&handle, &device_name)?;
+    let sealed_meta = seal_door_knock_meta(
+        &meta,
+        &open_payload.door_kem_pk,
+        &gid,
+        &window_id,
+        &knock_id,
+    )?;
+    let sealed_meta_cbor = sealed_meta.to_canonical_cbor()?;
+    let commitment =
+        compute_door_knock_commitment(&pk_joiner, &joiner_kem_pub, &n_j, &sealed_meta_cbor)?;
+    let meta_hash = compute_door_knock_meta_hash(&meta)?;
+
+    let commit_resp = client
+        .submit_door_knock_commit(&door_code, &knock_id, &commitment, &sealed_meta)
+        .await?;
+    if commit_resp.knock_id_hex != knock_id_expected_hex {
+        bail!("door registry returned mismatched knock_id");
+    }
+    let knock_id_hex = commit_resp.knock_id_hex;
+    let knock_token_hex = commit_resp.knock_token_hex;
+
+    let use_color = style::stdout_color(ctx.json);
+    if !ctx.json {
+        println!(
+            "Connected to door '{}'. Waiting for challenge...",
+            style::code(&door_code, use_color)
+        );
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(DOOR_KNOCK_TTL_SECS);
+    let n_opener: [u8; 32] = loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for door challenge");
+        }
+        let st = client
+            .poll_door_knock(&door_code, &knock_id_hex, &knock_token_hex)
+            .await?;
+        match st.state.as_str() {
+            "challenge_ready" => {
+                let raw = hex::decode(
+                    st.n_opener_hex
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("missing n_opener in challenge"))?,
+                )?;
+                break raw
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid n_opener length"))?;
+            }
+            "rejected" | "expired" => {
+                bail!(
+                    "{}",
+                    st.message
+                        .as_deref()
+                        .unwrap_or("door knock rejected or expired")
+                );
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(1000)).await,
+        }
+    };
+
+    let pop_sig = sign_door_knock_pop(&sk_transport, &window_id, &knock_id, &commitment);
+    let device_pop = sign_device_pop(&sk_transport, &gid, &joiner_kem_pub)?;
+    let kem_cbor_hex = hex::encode(joiner_kem_pub.to_canonical_cbor()?);
+    client
+        .submit_door_knock_reveal(
+            &door_code,
+            &knock_id_hex,
+            &knock_token_hex,
+            &pk_joiner.to_hex(),
+            &kem_cbor_hex,
+            &n_j,
+            &hex::encode(pop_sig.as_bytes()),
+            &hex::encode(device_pop.signature.as_bytes()),
+        )
+        .await?;
+
+    let (_transcript_hash, sas_code) = compute_door_sas(&DoorSasInput {
+        genesis_hash: open_payload.genesis_hash,
+        pk_owner: open_payload.pk_owner,
+        owner_epoch: open_payload.owner_epoch,
+        owner_ek_hash: open_payload.owner_ek_hash,
+        window_id,
+        pk_opener_device: open_payload.opener_device_pubkey,
+        pk_joiner,
+        joiner_kem_pub,
+        n_opener,
+        n_j,
+        meta_hash,
+    })?;
+    let sas_fmt = format_verify_code(sas_code);
+    if !ctx.json {
+        println!("  Verification code: {}", style::code(&sas_fmt, use_color));
+        println!(
+            "  Compare this 6-digit code over a channel outside Hogman (in person, phone call, or chat)."
+        );
+        println!("  Waiting for approval...");
+    }
+
+    let approval_deadline =
+        deadline + std::time::Duration::from_secs(DOOR_JOINER_POST_REVEAL_GRACE_SECS);
+    let final_status = loop {
+        if tokio::time::Instant::now() >= approval_deadline {
+            bail!("timed out waiting for door approval");
+        }
+        let st = client
+            .poll_door_knock(&door_code, &knock_id_hex, &knock_token_hex)
+            .await?;
+        match st.state.as_str() {
+            "approved" | "pending_owner_approval" => break st,
+            "rejected" | "expired" => {
+                // Restore previous KEM if any; never leave orphaned pending pen records.
+                if let Some(prev) = previous_kem {
+                    let _ = keychain.store_secret(
+                        &KeychainSlot::device_hybrid_kem(gid),
+                        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                        &prev,
+                    );
+                } else {
+                    let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(gid));
+                }
+                bail!(
+                    "{}",
+                    st.message
+                        .as_deref()
+                        .unwrap_or("join request rejected or expired")
+                );
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(1200)).await,
+        }
+    };
+
+    // Validate door-returned pen_slug/pen_apex BEFORE persisting keys/records or syncing (`S3`).
+    let pen_slug = final_status
+        .pen_slug
+        .clone()
+        .unwrap_or_else(|| gid.to_hex()[..8].to_owned());
+    let pen_apex = final_status.pen_apex.clone().unwrap_or(effective_apex);
+    validate_pen_slug(&pen_slug).context("door returned invalid pen_slug")?;
+    validate_pen_apex(&pen_apex).context("door returned invalid pen_apex")?;
+    let relays = parse_and_validate_relays(&final_status.relay_urls, ctx.allow_insecure_http)
+        .unwrap_or_default();
+
+    // If the pen has ever run RotateOwner (owner_epoch > 1), open_payload.pk_owner is the active
+    // rotated owner key, NOT the immutable epoch-1 genesis_pk_owner. Fetch and verify the Layer-0
+    // chain before persisting so we pin the true genesis_pk_owner without changing wire formats.
+    let pinned_genesis_pk_owner =
+        if final_status.state == "approved" && open_payload.owner_epoch > 1 {
+            fetch_verified_genesis_pk_owner(&client, &sk_transport, &gid, &open_payload)
+                .await
+                .context(
+                    "failed to verify epoch-1 genesis_pk_owner for rotated pen after door approval",
+                )?
+        } else {
+            open_payload.pk_owner
+        };
+
+    // Door relays are NOT owner-signed for this joiner; store ONLY in unsigned allowed_relay_urls.
+    let _ = persist_joined_pen_record(
+        store.root_dir(),
+        gid,
+        open_payload.genesis_hash,
+        pinned_genesis_pk_owner,
+        open_payload.pk_owner,
+        open_payload.owner_epoch,
+        0,
+        pk_joiner,
+        false,
+        effective_registry,
+        relays,
+        false,
+        pen_slug.clone(),
+        pen_apex,
+        None,
+    )?;
+    // Store device hybrid KEM only after validation & record persistence succeed.
+    store_device_hybrid_kem(&keychain, gid, &dev_kem)?;
+
+    let mut synced = false;
+    if final_status.state == "approved" {
+        let mut store_mut = ClientStore::open(ctx.state_dir.clone())?;
+        synced = crate::ops::sync_authority_state_from_registry(
+            &mut store_mut,
+            &client,
+            &sk_transport,
+            &gid,
+        )
+        .await
+        .is_ok();
+    }
+
+    super::service::maybe_auto_setup_after_enrollment(
+        ctx,
+        false,
+        args.no_service,
+        args.no_browser_setup,
+        true,
+        false,
+    );
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": final_status.state,
+                "group_id": gid.to_hex(),
+                "pen_slug": pen_slug,
+                "verify_code": sas_fmt,
+                "synced": synced,
+                "invite_id_hex": final_status.invite_id_hex,
+            }))?
+        );
+    } else if final_status.state == "approved" {
+        println!(
+            "{}",
+            style::ok(&format!("Joined pen '{pen_slug}'!"), use_color)
+        );
+        if synced {
+            println!("Keys and shares synced.");
+        }
+    } else {
+        println!(
+            "{}",
+            style::ok(
+                &format!(
+                    "Device vouched for pen '{pen_slug}'! Waiting for the pen owner to run `hogman approve`."
+                ),
+                use_color
+            )
+        );
+    }
+    Ok(())
+}
+
+async fn fetch_verified_genesis_pk_owner(
+    client: &RegistryClient,
+    sk_transport: &hogman_dag::Ed25519SecretKey,
+    gid: &GroupId,
+    open_payload: &OpenDoorPayload,
+) -> anyhow::Result<Ed25519PublicKey> {
+    let mut last_err = None;
+    for attempt in 0..=DOOR_GENESIS_FETCH_MAX_RETRIES {
+        if attempt > 0 {
+            tokio::time::sleep(DOOR_GENESIS_FETCH_RETRY_DELAY).await;
+        }
+        let fetched = async {
+            let (mut stored, _) = client
+                .fetch_entries_paginated(sk_transport, gid, 0)
+                .await
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+            stored.sort_by_key(|e| e.seq);
+            let mut pairs = Vec::with_capacity(stored.len());
+            for item in stored {
+                let blob = if let LogOp::EmitCheckpoint(ref cp_op) = item.entry.body.op {
+                    Some(
+                        client
+                            .fetch_checkpoint_blob(sk_transport, gid, &cp_op.checkpoint_blob_hash)
+                            .await
+                            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?,
+                    )
+                } else {
+                    None
+                };
+                pairs.push((item.entry, blob));
+            }
+            extract_and_verify_genesis_pk_owner_from_entries(gid, open_payload, pairs)
+        }
+        .await;
+        match fetched {
+            Ok(pk) => return Ok(pk),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.expect("loop ran at least once"))
+}
+
+fn extract_and_verify_genesis_pk_owner_from_entries(
+    gid: &GroupId,
+    open_payload: &OpenDoorPayload,
+    pairs: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+) -> anyhow::Result<Ed25519PublicKey> {
+    let (genesis_entry, _) = pairs
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("registry returned zero authority log entries"))?;
+    if genesis_entry.body.seq != 1 {
+        bail!("registry entry list does not start at Genesis (seq 1)");
+    }
+    if genesis_entry.body.group_id != *gid {
+        bail!("Genesis group_id mismatch");
+    }
+    if genesis_entry.entry_hash()? != open_payload.genesis_hash {
+        bail!("Genesis hash does not match signed door payload");
+    }
+    let LogOp::Genesis(ref gen_op) = genesis_entry.body.op else {
+        bail!("seq 1 entry is not a Genesis operation");
+    };
+    let genesis_pk_owner = gen_op.pk_owner;
+    genesis_pk_owner.validate()?;
+
+    let contiguous = pairs
+        .iter()
+        .enumerate()
+        .all(|(idx, (e, _))| e.body.seq == (idx as u64) + 1);
+    let latest_cp_idx = pairs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
+        .map(|(i, _)| i);
+
+    let state = if contiguous {
+        let mut iter = pairs.iter().cloned();
+        let (genesis, _) = iter.next().expect("checked non-empty");
+        let mut st = AuthorityState::from_genesis(genesis)?;
+        st.verify_genesis_and_epoch_pin(&open_payload.genesis_hash, &genesis_pk_owner, 1)?;
+        for (entry, blob) in iter {
+            st.apply_entry(entry, blob)?;
+        }
+        st
+    } else {
+        let cp_idx = latest_cp_idx.ok_or_else(|| {
+            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
+        })?;
+        let mut full_spine = Vec::with_capacity(1 + cp_idx);
+        full_spine.push(pairs[0].0.clone());
+        full_spine.extend(
+            pairs[1..cp_idx]
+                .iter()
+                .filter(|(e, _)| e.body.op.is_spine_op())
+                .map(|(e, _)| e.clone()),
+        );
+        let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
+        let cp_blob = cp_blob_opt
+            .as_ref()
+            .expect("checkpoint blob checked present");
+        let tail = &pairs[cp_idx + 1..];
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(cp_entry),
+            Some(cp_blob),
+            &open_payload.genesis_hash,
+            &genesis_pk_owner,
+            1,
+            tail,
+        )?
+    };
+
+    if state.group_id() != *gid {
+        bail!("reconstructed authority state group_id mismatch");
+    }
+    if state.owner_epoch() < open_payload.owner_epoch {
+        bail!(
+            "registry owner_epoch {} is behind signed door owner_epoch {}",
+            state.owner_epoch(),
+            open_payload.owner_epoch
+        );
+    }
+    let epoch_matched = if open_payload.owner_epoch == 1 {
+        genesis_pk_owner == open_payload.pk_owner
+    } else {
+        pairs.iter().any(|(entry, _)| {
+            matches!(
+                &entry.body.op,
+                LogOp::RotateOwner(ro)
+                    if ro.new_owner_epoch == open_payload.owner_epoch
+                        && ro.pk_owner_new == open_payload.pk_owner
+            )
+        })
+    };
+    if !epoch_matched {
+        bail!(
+            "verified Layer-0 chain does not match door payload (owner_epoch={})",
+            open_payload.owner_epoch
+        );
+    }
+    if state.owner_epoch() == open_payload.owner_epoch && state.pk_owner() != open_payload.pk_owner
+    {
+        bail!("reconstructed active pk_owner does not match signed door payload");
+    }
+    Ok(genesis_pk_owner)
 }
 
 fn ensure_joinable_pen_state(

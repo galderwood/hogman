@@ -18,6 +18,7 @@ use crate::ops::{
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
+use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
 
@@ -258,14 +259,18 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
     };
 
     if !ctx.json {
+        let use_color = style::stdout_color(ctx.json);
         let mut summary = String::new();
         summary.push('\n');
         summary.push_str(&format!(
             "Pending device approval for pen '{}':\n",
-            sanitize_cli_display(&selected.pen_slug)
+            style::pen_name(&sanitize_cli_display(&selected.pen_slug), use_color)
         ));
         if let Some(warning) = selected.stolen_device_warning() {
-            summary.push_str(&format!("  WARNING: {warning}\n"));
+            summary.push_str(&format!(
+                "  {}\n",
+                style::warn(&format!("WARNING: {warning}"), use_color)
+            ));
         }
         summary.push_str(&format!(
             "  Assigned handle: {}\n",
@@ -293,12 +298,24 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
             "  Fingerprint:     {}\n",
             selected.submitter_fingerprint
         ));
-        summary.push_str(&format!(
-            "  Verify code:     {}\n",
-            selected.verify_code_formatted
-        ));
-        if !prompted_sas_warning {
-            summary.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
+        if selected.is_door_vouched {
+            let via = selected
+                .requester_device_name
+                .as_deref()
+                .map(sanitize_cli_display)
+                .unwrap_or_else(|| "member device".to_owned());
+            summary.push_str(&format!(
+                "  Vouched via:     {} (SAS verified over member's Timed Door)\n",
+                style::ok(&via, use_color)
+            ));
+        } else {
+            summary.push_str(&format!(
+                "  Verify code:     {}\n",
+                style::code(&selected.verify_code_formatted, use_color)
+            ));
+            if !prompted_sas_warning {
+                summary.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
+            }
         }
         io.write_prompt(&summary)?;
     }
@@ -517,7 +534,14 @@ fn format_pending_candidate_line(cand: &PreparedApproveInvite) -> String {
         "personal"
     };
     let mut notes = String::new();
-    if cand.is_device_add {
+    if cand.is_door_vouched {
+        let req = cand
+            .requester_device_name
+            .as_deref()
+            .map(sanitize_cli_display)
+            .unwrap_or_else(|| "device".to_owned());
+        notes.push_str(&format!(" [DOOR-VOUCHED via {req}]"));
+    } else if cand.is_device_add {
         let req = cand
             .requester_device_name
             .as_deref()
@@ -590,6 +614,29 @@ pub(super) fn select_candidate_interactive_io<IO: ApprovePromptIo>(
             sanitize_cli_display(pen)
         );
     }
+    let approvable_count = candidates
+        .iter()
+        .filter(|c| c.unapprovable_reason.is_none())
+        .count();
+    let door_vouched_only = candidates
+        .iter()
+        .filter(|c| c.unapprovable_reason.is_none())
+        .all(|c| c.is_door_vouched);
+    if approvable_count == 1 && door_vouched_only {
+        io.write_prompt(&listing)?;
+        let idx = candidates
+            .iter()
+            .position(|c| c.unapprovable_reason.is_none())
+            .expect("one approvable candidate");
+        return Ok(candidates.into_iter().nth(idx).expect("checked index"));
+    }
+    if door_vouched_only && approvable_count > 1 {
+        io.write_prompt(&listing)?;
+        bail!(
+            "multiple door-vouched device-add requests are pending for pen '{}'; pass --invite-id <hex> to select one",
+            sanitize_cli_display(pen)
+        );
+    }
     listing.push_str(&format!("  {SAS_VERIFY_CODE_WARNING}\n"));
     io.write_prompt(&listing)?;
     io.write_prompt(VERIFY_CODE_PROMPT)?;
@@ -611,6 +658,11 @@ pub(super) fn verify_selected_code_interactive_io<IO: ApprovePromptIo>(
     prepared: &PreparedApproveInvite,
     io: &mut IO,
 ) -> anyhow::Result<()> {
+    if prepared.is_door_vouched {
+        // Member-opened Timed Door already completed commit-then-reveal 6-digit SAS pairing
+        // and sealed `DoorDeviceAddPayload` under `owner_ek` (`D-98`, `#4795`).
+        return Ok(());
+    }
     let mut listing = format!(
         "Pending submitted invite for pen '{}':\n",
         sanitize_cli_display(&prepared.pen_slug)

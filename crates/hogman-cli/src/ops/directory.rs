@@ -162,7 +162,7 @@ pub async fn set_pen_relays(
     })
 }
 
-pub(super) async fn publish_directory_with_state(
+pub(crate) async fn publish_directory_with_state(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     state: &AuthorityState,
@@ -329,7 +329,7 @@ async fn publish_directory_with_state_inner(
     })
 }
 
-pub(super) struct HydratedDirectory {
+pub(crate) struct HydratedDirectory {
     pub snapshot: DirectorySnapshot,
     pub dir_seq: u64,
 }
@@ -360,7 +360,7 @@ fn state_has_inline_directory(state: &AuthorityState) -> bool {
     false
 }
 
-pub(super) async fn load_or_hydrate_directory(
+pub(crate) async fn load_or_hydrate_directory(
     store: &ClientStore,
     keychain: &dyn KeychainStore,
     state: &AuthorityState,

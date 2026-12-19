@@ -1366,7 +1366,7 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
 
     // Custom serde Deserialize enforces validate_envelope_shape() (bad version, low-order X25519).
     let mut bad_ver_env = env.clone();
-    bad_ver_env.version = 2;
+    bad_ver_env.version = 3;
     let bad_ver_serde = encode_canonical(&bad_ver_env).unwrap();
     assert!(decode_canonical::<SealedDeviceAddEnvelope>(&bad_ver_serde).is_err());
 

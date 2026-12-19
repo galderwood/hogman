@@ -44,6 +44,51 @@ pub const MAX_FQDN_LEN: usize = 253;
 /// Exact reserved share slugs blocked on all pens.
 pub const RESERVED_EXACT_SHARE_SLUGS: &[&str] = &["home", "admin", "console", "_psl", "_dmarc"];
 
+/// Unambiguous lowercase base32 alphabet (31 symbols, excluding `0`, `o`, `1`, `l`, `i`)
+/// used for auto-generated Free pen slugs and ephemeral Timed Door join codes.
+pub const FREE_BASE32_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+/// Exact character length of auto-generated Free pen slugs (`~40` bits of entropy).
+pub const FREE_RANDOM_PEN_LEN: usize = 8;
+
+/// Length of the legacy Free pen random suffix (`<base>-<4chars>`).
+pub const FREE_LEGACY_SUFFIX_LEN: usize = 4;
+
+/// Maximum base length of a legacy Free pen slug (`<base(3..=15)>-<4chars>`).
+pub const FREE_LEGACY_MAX_BASE_LEN: usize = 15;
+
+/// Returns `true` if `slug` is an 8-character lowercase unambiguous base32 Free pen slug.
+pub fn is_v2_free_random_pen_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    bytes.len() == FREE_RANDOM_PEN_LEN && bytes.iter().all(|b| FREE_BASE32_ALPHABET.contains(b))
+}
+
+/// Returns `true` if `slug` matches the legacy `<base(3..=15)>-<4char base32 or hex>` Free pen
+/// format preserved for existing live pens.
+pub fn is_v2_free_suffixed_pen_slug(slug: &str) -> bool {
+    if validate_pen_slug(slug).is_err() {
+        return false;
+    }
+    let Some((base, suffix)) = slug.rsplit_once('-') else {
+        return false;
+    };
+    if base.len() < MIN_PEN_LEN || base.len() > FREE_LEGACY_MAX_BASE_LEN {
+        return false;
+    }
+    if !is_rfc1123_lower_label(base) || base.contains("--") {
+        return false;
+    }
+    let sb = suffix.as_bytes();
+    if sb.len() != FREE_LEGACY_SUFFIX_LEN {
+        return false;
+    }
+    let is_base32 = sb.iter().all(|b| FREE_BASE32_ALPHABET.contains(b));
+    let is_hex = sb
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    is_base32 || is_hex
+}
+
 /// Returns `true` if `slug` is a reserved share slug (`home`, `admin`, `console`,
 /// `ns*`, `_psl`, `_dmarc`).
 pub fn is_reserved_share_slug(slug: &str) -> bool {
@@ -70,7 +115,12 @@ pub fn validate_pen_slug(slug: &str) -> Result<()> {
     validate_slug_common("pen", slug, MIN_PEN_LEN, MAX_PEN_LEN)
 }
 
-fn validate_slug_common(kind: &'static str, slug: &str, min_len: usize, max_len: usize) -> Result<()> {
+fn validate_slug_common(
+    kind: &'static str,
+    slug: &str,
+    min_len: usize,
+    max_len: usize,
+) -> Result<()> {
     if slug.len() < min_len || slug.len() > max_len {
         return Err(DagError::InvalidName(format!(
             "{kind} slug {slug:?} must be {min_len}..={max_len} bytes, got {}",

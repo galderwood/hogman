@@ -35,8 +35,9 @@ pub use bundle::{
 };
 pub use device_add::{
     DEVICE_ADD_AAD_DOMAIN, DEVICE_ADD_CT_LEN, DEVICE_ADD_ENVELOPE_SIG_DOMAIN,
-    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_KEM_DOMAIN, DEVICE_ADD_SECRETS_LEN,
-    DeviceAddOwnerSecrets, SealedDeviceAddEnvelope, seal_device_add_envelope,
+    DEVICE_ADD_ENVELOPE_VERSION_V1, DEVICE_ADD_ENVELOPE_VERSION_V2, DEVICE_ADD_KEM_DOMAIN,
+    DEVICE_ADD_SECRETS_LEN, DeviceAddOwnerSecrets, DoorDeviceAddPayload, MAX_DEVICE_ADD_V2_CT_LEN,
+    SealedDeviceAddEnvelope, seal_device_add_envelope, seal_door_device_add_envelope,
 };
 pub use kdf::{
     compute_submit_token_hash, derive_bind_key, derive_fetch_token, derive_invite_id,

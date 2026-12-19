@@ -943,6 +943,7 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
             pinned_handle: None,
             is_additional_device: false,
             is_device_add: false,
+            is_door_vouched: false,
             requester_device_pubkey: None,
             requester_device_name: None,
             verify_code: code,
@@ -1039,6 +1040,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
             pinned_handle: None,
             is_additional_device: false,
             is_device_add: false,
+            is_door_vouched: false,
             requester_device_pubkey: None,
             requester_device_name: None,
             verify_code: code,
@@ -1189,6 +1191,7 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
         pinned_handle: None,
         is_additional_device: false,
         is_device_add: false,
+        is_door_vouched: false,
         requester_device_pubkey: None,
         requester_device_name: None,
         verify_code: 123_456,
@@ -4181,9 +4184,10 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             })
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
+        let max_flags = if path == "hogman init" { 4 } else { 3 };
         assert!(
-            visible_opts.len() <= 3,
-            "public command `{path}` has {} visible flags (max 3): {visible_opts:?}",
+            visible_opts.len() <= max_flags,
+            "public command `{path}` has {} visible flags (max {max_flags}): {visible_opts:?}",
             visible_opts.len()
         );
         for sub in cmd.get_subcommands() {
@@ -4730,39 +4734,18 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
     let kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
     let rec = store.find_by_slug("s12pen").unwrap().clone();
-    // Enable owner device as host offline in Layer-0 so resolve_single_device(require_host=true) succeeds.
+    // Default `hogman init` (without `--client-only`) already marks the owner device as a host.
     {
-        let sk_owner = crate::ops::load_owner_secret_key(&kc, rec.group_id).unwrap();
-        let mut st = store
+        let st = store
             .load_pen_authority_log(&rec.group_id)
             .unwrap()
             .unwrap();
-        let entry = hogman_dag::UnsignedLogEntry {
-            protocol_version: hogman_dag::PROTOCOL_VERSION,
-            group_id: rec.group_id,
-            seq: st.head_seq() + 1,
-            prev_hash: st.head_hash(),
-            owner_epoch: st.owner_epoch(),
-            recovery_epoch: st.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: hogman_dag::SigAlg::Ed25519,
-            wrap_alg: None,
-            op: hogman_dag::LogOp::SetDeviceHost(hogman_dag::SetDeviceHostOp {
-                device_pubkey: rec.device_pubkey,
-                is_host: true,
-            }),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        st.apply_entry(entry, None).unwrap();
-        store.save_pen_authority_log(&st).unwrap();
-        store
-            .mutate_pen_atomic(&rec.group_id, |r| {
-                r.record_verified_authority_head(&st);
-                Ok(())
-            })
-            .unwrap();
+        assert!(
+            st.active_devices()
+                .iter()
+                .any(|(pk, d)| *pk == rec.device_pubkey && d.is_host),
+            "default hogman init must set is_host = true on founding device"
+        );
     }
     let _sp = crate::ops::create_subpen(&mut store, &kc, "s12pen", "dev", None, true, false)
         .await
@@ -5136,4 +5119,55 @@ async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn init_client_only_sets_founding_device_is_host_false() {
+    let mut r = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r)
+        .expect("rng");
+    let dir = std::env::temp_dir().join(format!("hogman-cli-init-client-only-{}", hex::encode(r)));
+
+    let cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "init",
+        "--pen",
+        "clientpen",
+        "--handle",
+        "alice",
+        "--device-name",
+        "alice-laptop",
+        "--registry",
+        "http://127.0.0.1:8080",
+        "--relay",
+        "http://127.0.0.1:3340",
+        "--client-only",
+        "--offline",
+    ])
+    .unwrap();
+    run_cli(cli)
+        .await
+        .expect("init --client-only offline succeeds");
+
+    let mut store = ClientStore::open(dir.clone()).unwrap();
+    let rec = store.find_by_slug("clientpen").expect("pen stored").clone();
+    assert!(
+        !rec.is_host,
+        "hogman init --client-only must set rec.is_host = false"
+    );
+    let st = store
+        .load_pen_authority_log(&rec.group_id)
+        .unwrap()
+        .expect("genesis log saved");
+    assert!(
+        st.active_devices()
+            .iter()
+            .any(|(pk, d)| *pk == rec.device_pubkey && !d.is_host),
+        "hogman init --client-only must set is_host = false on founding device in authority log"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

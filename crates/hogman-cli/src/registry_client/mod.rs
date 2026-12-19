@@ -10,6 +10,7 @@
 //!   single-use hex nonce, and BLAKE3 body hash.
 
 mod client;
+mod doors;
 mod invites;
 mod types;
 mod wire;
@@ -20,6 +21,10 @@ mod tests;
 use std::time::Duration;
 
 pub use client::RegistryClient;
+pub use doors::{
+    DoorHeartbeatResponse, DoorKnockView, JoinerKnockStatus, OpenDoorResponse, PublicDoorInfo,
+    SubmitDoorKnockCommitResponse,
+};
 pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
     ListHostSharesResponse, PendingDeviceAddInviteItem, PutHostSharesResponse,

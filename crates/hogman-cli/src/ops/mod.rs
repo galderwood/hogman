@@ -64,6 +64,9 @@ pub use directory::{
     SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,
     set_pen_relays,
 };
+pub(crate) use directory::{
+    HydratedDirectory, load_or_hydrate_directory, publish_directory_with_state,
+};
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
@@ -172,6 +175,20 @@ pub fn store_owner_secret_key(
 }
 
 /// Loads this pen's cold non-syncable `sk_owner` signing key from `keychain`.
+pub fn load_owner_secret_key_opt(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<Ed25519SecretKey>> {
+    let Some(raw) = keychain.load_secret(&KeychainSlot::owner_key(group_id))? else {
+        return Ok(None);
+    };
+    let arr: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
+    Ok(Some(Ed25519SecretKey::from_bytes(arr)))
+}
+
 pub fn load_owner_secret_key(
     keychain: &dyn KeychainStore,
     group_id: GroupId,

@@ -1018,6 +1018,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
             "owner",
             "--device-name",
             "owner-mac",
+            "--client-only",
             "--registry",
             &reg_url,
         ],

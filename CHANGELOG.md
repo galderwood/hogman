@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.3]
+
+### Added
+- **RFC 8252 `/cli` loopback handoff and default-hosting `hogman init` (`hogman-cli`, `hogman-dag`):**
+  - Interactive online `hogman init` opens `get.hogman.network/cli?port=<port>&state=<hex32>` and accepts a single `POST /callback` on `127.0.0.1:0` (exact `Host` header check, 4 KiB body cap, constant-time single-use `state`, `PIG-XXXX-XXXX` validation, static done HTML, 10-minute timeout with manual-paste fallback).
+  - Free pens drop the pen-name prompt and adopt an automatic 8-character CSPRNG unambiguous base32 slug (`~40` bits; existing `name-xxxx` Free pens remain supported; Paid pens continue using vanity slugs and retry interactively on `pen_required` without consuming the sign-up code).
+  - Hosting is enabled by default on `hogman init` with zero `sudo` (sets `initial_device_is_host: true`, issues the initial 90-day Root-Pen ACME certificate grant at `seq=2`, initializes default `hostd.json` / `hostd.key`, and prints the 24-word recovery phrase clearly once with no typed confirmation prompt). Pass `--client-only` for cold-owner devices.
+- **Foreground Timed Doors (`hogman open [--for <dur> | --no-timeout]` -> `hogman join <code>`) (`hogman-dag`, `hogman-cli`):**
+  - Added `crates/hogman-dag/src/door.rs` with 8-character CSPRNG door-code validation, strict duration parsing (`^[1-9][0-9]*[smhd]$`, max `7d`, never clamps), signed `OpenDoorPayload` / monotonic `DoorHeartbeatPayload` / `CloseDoorPayload`, sealed joiner metadata, and commit-then-reveal 6-digit SAS derivation binding the full transcript (`genesis_hash`, `pk_owner`, `owner_epoch`, `owner_ek_hash`, `window_id`, `pk_opener_device`, `pk_joiner`, `joiner_kem_pub`, `n_opener`, `n_j`).
+  - Added `hogman open` (foreground loop with `20s` signed heartbeats inside a `60s` rolling lease, explicit signed close on Ctrl-C/timeout, `10`-knock lifetime cap) and 8-character door-code routing in `hogman join <code>`.
+  - Owner doors handle new members, Owner own-device requests (with explicit `"a device claiming to be YOURS"` warning, `is_host=false`, never copying owner keys), and auto-reject collisions against another existing member's handle.
+  - Member doors reuse `SealedDeviceAddEnvelope` v2 (`DoorDeviceAddPayload` including `device_pop`) through the existing `device add` endpoint and caps, approved asynchronously via `hogman approve` without re-entering the 6-digit SAS code.
+- **Shared CLI terminal colors and stale recovery key diagnostics (`hogman-cli`):**
+  - Added `cli/style.rs` highlighting `GroupID`, pen names, `Ready:` URLs, 6-digit SAS codes, 24-word recovery phrase callouts, status headings, and `[PASS]`/`[WARN]`/`[FAIL]` badges on interactive TTYs while strictly honoring `NO_COLOR`, non-TTY pipes, and `--json`.
+  - Added `staged_recovery_keys` check in `hogman doctor` and read-only `staged_recovery_keys` reporting in `hogman status` for pending `pending_owner_key` / `pending_owner_kem_key` slots.
+
+### Security
+- **Accepted default-install trade-offs (`hogman init` and Timed Doors):**
+  - On default `hogman init` installs, the owner key and `hogman-hostd` run on the same machine and user (compromising `hostd` compromises the owner key); use `--client-only` plus a dedicated host for separation.
+  - The 24-word recovery phrase is shown once without typed confirmation; skipping it loses owner recovery.
+  - Approving a Timed Door request without comparing the 6-digit SAS over a channel outside Hogman admits a stranger.
+  - A thief holding a member's unlocked device can request device adds; owner approval and the new-device notice are the controls.
+
 ## [0.2.2]
 
 ### Added

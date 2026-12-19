@@ -4,15 +4,18 @@ mod admission;
 mod approve;
 mod args;
 mod browser_setup;
+mod cli_handoff;
 mod device;
 mod invite;
 mod kick;
+mod open;
 mod pen;
 mod runtime;
 mod server;
 mod service;
 mod share;
 mod status;
+pub(crate) mod style;
 mod subpen;
 mod sync;
 mod terminal;
@@ -182,6 +185,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             registry,
             relays,
             server,
+            client_only,
+            no_browser_open,
             offline,
             no_service,
             no_browser_setup,
@@ -203,6 +208,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     registry,
                     relays,
                     server,
+                    client_only,
+                    no_browser_open,
                     offline,
                     no_service,
                     no_browser_setup,
@@ -215,6 +222,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             ))
             .await
         }
+        Commands::Open {
+            pen,
+            duration,
+            no_timeout,
+        } => Box::pin(open::run_open(&ctx, pen, duration, no_timeout)).await,
         Commands::Status { pen } => status::run_status(&ctx, &default_sock, pen),
         Commands::Invite {
             pen,

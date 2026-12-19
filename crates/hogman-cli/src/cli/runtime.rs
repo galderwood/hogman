@@ -645,7 +645,10 @@ pub(super) async fn run_doctor_cmd(
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", report.render_plain());
+        print!(
+            "{}",
+            report.render_with_color(super::style::stdout_color(ctx.json))
+        );
     }
     if !report.is_healthy() {
         bail!("hogman doctor detected one or more failures");

@@ -82,9 +82,17 @@ pub enum Commands {
         #[arg(long = "relay", hide = true)]
         relays: Vec<Url>,
 
-        /// Mark the founding device as a `hostd` server (grants hosting & ACME certificate rights).
-        #[arg(long, hide = true)]
+        /// Mark the founding device as a `hostd` server (default on unless `--client-only` is set).
+        #[arg(long, hide = true, conflicts_with = "client_only")]
         server: bool,
+
+        /// Keep this device as a cold-owner client only (disables default hosting on `hogman init`).
+        #[arg(long, conflicts_with = "server")]
+        client_only: bool,
+
+        /// Skip launching the system browser automatically during `/cli` hand-off (prints the link instead).
+        #[arg(long, hide = true)]
+        no_browser_open: bool,
 
         /// Create Genesis locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
@@ -166,7 +174,22 @@ pub enum Commands {
         action: ServerCommand,
     },
 
-    /// Join a pen using a 1-key `hoginv_` invite token (submits Step-2 `InviteSubmission` and prints 6-digit verify code).
+    /// Open a foreground Timed Door (`hogman join <code>`) with a fresh 8-character code and 6-digit SAS.
+    Open {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Maximum door duration (`^[1-9][0-9]*[smhd]$`, max `7d`; default `5m`).
+        #[arg(long = "for", value_name = "DUR", conflicts_with = "no_timeout")]
+        duration: Option<String>,
+
+        /// Keep the door open until Ctrl-C (still guarded by 60s signed heartbeat lease and knock cap).
+        #[arg(long, conflicts_with = "duration")]
+        no_timeout: bool,
+    },
+
+    /// Join a pen using a 1-key `hoginv_` invite token or an 8-character Timed Door code (`hogman open`).
     Join {
         /// Optional positional 1-key invite token (`hoginv_...`). Omit for interactive no-echo prompt or use `--stdin`.
         invite_token: Option<String>,

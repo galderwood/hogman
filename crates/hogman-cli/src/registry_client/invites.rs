@@ -60,6 +60,7 @@ impl RegistryClient {
             fetch_token_hash_hex,
             enc_bundle_cbor_hex,
             sealed_device_add_envelope_cbor_hex: None,
+            submitted_device_pubkey_hex: None,
         };
         let body = serde_json::to_vec(&payload).map_err(|err| {
             RegistryClientError::Protocol(redact_invite_tokens(&format!(
@@ -122,10 +123,64 @@ impl RegistryClient {
             fetch_token_hash_hex: Some(hex::encode(fetch_token_hash.as_bytes())),
             enc_bundle_cbor_hex: Some(hex::encode(bundle_cbor)),
             sealed_device_add_envelope_cbor_hex: Some(hex::encode(env_cbor)),
+            submitted_device_pubkey_hex: None,
         };
         let body = serde_json::to_vec(&payload).map_err(|err| {
             RegistryClientError::Protocol(redact_invite_tokens(&format!(
                 "failed serializing device-add RegisterInviteRequest: {err}"
+            )))
+        })?;
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk_requester,
+                Method::POST,
+                &rel_path,
+                body,
+                Some("application/json"),
+                MAX_SMALL_BODY_BYTES,
+            )
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+        serde_json::from_slice(&resp_bytes).map_err(|err| {
+            RegistryClientError::Protocol(redact_invite_tokens(&format!(
+                "invalid RegisterInviteResponse JSON: {err}"
+            )))
+        })
+    }
+
+    /// Registers a member-opened Timed Door v2 `SealedDeviceAddEnvelope` (`POST /v2/pens/{group_id}/invites`),
+    /// reusing the exact `device add` endpoint, caps (`3/device`, `20/pen`), and owner `approve` queue.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_door_device_add_invite(
+        &self,
+        sk_requester: &Ed25519SecretKey,
+        group_id: &GroupId,
+        invite_id: &InviteId,
+        submit_token_hash: &SubmitTokenHash,
+        ttl_secs: u64,
+        submitted_device_pubkey: &Ed25519PublicKey,
+        sealed_envelope: &SealedDeviceAddEnvelope,
+    ) -> Result<RegisterInviteResponse> {
+        let env_cbor = sealed_envelope.to_canonical_cbor()?;
+        if env_cbor.len() > MAX_DEVICE_ADD_ENVELOPE_BYTES {
+            return Err(RegistryClientError::Protocol(format!(
+                "SealedDeviceAddEnvelope ({} bytes) exceeds maximum {MAX_DEVICE_ADD_ENVELOPE_BYTES} bytes",
+                env_cbor.len()
+            )));
+        }
+        let rel_path = format!("/v2/pens/{}/invites", group_id.to_hex());
+        let payload = RegisterInviteRequest {
+            invite_id: hex::encode(invite_id.as_bytes()),
+            submit_token_hash: hex::encode(submit_token_hash.as_bytes()),
+            ttl_secs,
+            fetch_token_hash_hex: None,
+            enc_bundle_cbor_hex: None,
+            sealed_device_add_envelope_cbor_hex: Some(hex::encode(env_cbor)),
+            submitted_device_pubkey_hex: Some(submitted_device_pubkey.to_hex()),
+        };
+        let body = serde_json::to_vec(&payload).map_err(|err| {
+            RegistryClientError::Protocol(redact_invite_tokens(&format!(
+                "failed serializing door device-add RegisterInviteRequest: {err}"
             )))
         })?;
         let (status, resp_bytes) = self

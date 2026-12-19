@@ -320,7 +320,12 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 }))?
             );
         } else {
-            println!("Ready: {connect_cmd}");
+            let use_color = super::style::stdout_color(ctx.json);
+            println!(
+                "{} {}",
+                super::style::ok("Ready:", use_color),
+                super::style::code(&connect_cmd, use_color)
+            );
         }
         return Ok(());
     }
@@ -374,7 +379,12 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     let waited = !args.offline && out.hostd_signaled && !args.no_wait;
     match cert_status {
         Some(ShareCertStatus::Ready { .. }) => {
-            println!("Ready: https://{safe_fqdn}/");
+            let use_color = super::style::stdout_color(ctx.json);
+            println!(
+                "{} {}",
+                super::style::ok("Ready:", use_color),
+                super::style::url(&format!("https://{safe_fqdn}/"), use_color)
+            );
         }
         Some(ShareCertStatus::RateLimited {
             retry_after_unix,

@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
-use hogman_dag::{GroupId, SignupAdmissionVoucher, validate_pen_slug};
+use hogman_dag::{
+    GroupId, SignupAdmissionVoucher, is_v2_free_random_pen_slug, is_v2_free_suffixed_pen_slug,
+    validate_pen_slug,
+};
 
 use super::terminal::{read_secret_line_no_echo, sanitize_cli_display};
 
@@ -69,7 +72,22 @@ struct AdmitPenResponse {
 #[derive(Deserialize)]
 struct SignupErrorResponse {
     error: String,
+    #[serde(default)]
+    code: Option<String>,
 }
+
+/// Typed error marker returned when a Paid/Work claim code is submitted without a vanity pen name
+/// (the code was NOT consumed).
+#[derive(Debug)]
+pub(crate) struct PenRequiredForPaidTier(pub(crate) String);
+
+impl fmt::Display for PenRequiredForPaidTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PenRequiredForPaidTier {}
 
 /// Validates a signup admission base URL:
 /// - Strictly `https://` in release builds (zero plaintext HTTP downgrade).
@@ -273,21 +291,20 @@ pub async fn read_claim_code_stdin_or_prompt() -> anyhow::Result<Zeroizing<Strin
     }
 }
 
-/// Verifies that the signup-assigned pen slug is strictly bound to the user's requested
-/// `requested_pen` according to `tier`:
-/// - `"paid"` / `"work"`: `assigned_pen` MUST equal `requested_pen` exactly.
-/// - `"free"`: `requested_pen.len() + 5 <= MAX_PEN_LEN` and `assigned_pen` MUST match
-///   `{requested_pen}-[a-z0-9]{4}` (exact 4 lowercase ASCII alphanumeric suffix).
+/// Verifies that the signup-assigned pen slug is valid for `tier` (`D-98`, `#4785`):
+/// - `"paid"` / `"work"`: `requested_pen` MUST be non-empty and equal `assigned_pen` exactly.
+/// - `"free"`: `assigned_pen` MUST be an 8-char CSPRNG base32 slug (when `requested_pen` is
+///   empty) or either a random 8-char slug or a legacy `{requested_pen}-<4char>` slug.
 pub(crate) fn validate_adopted_pen_slug(
     requested_pen: &str,
     assigned_pen: &str,
     tier: &str,
 ) -> anyhow::Result<()> {
-    validate_pen_slug(requested_pen)?;
     validate_pen_slug(assigned_pen)
         .with_context(|| format!("signup returned invalid pen slug {assigned_pen:?}"))?;
     match tier {
         "paid" | "work" => {
+            validate_pen_slug(requested_pen)?;
             if assigned_pen != requested_pen {
                 bail!(
                     "signup returned mismatched {tier} pen slug {assigned_pen:?} (expected exact requested slug {requested_pen:?})"
@@ -296,6 +313,18 @@ pub(crate) fn validate_adopted_pen_slug(
             Ok(())
         }
         "free" => {
+            if requested_pen.is_empty() {
+                if is_v2_free_random_pen_slug(assigned_pen) {
+                    return Ok(());
+                }
+                bail!(
+                    "signup returned invalid automatic free pen slug {assigned_pen:?} (expected 8 unambiguous lowercase base32 characters)"
+                );
+            }
+            validate_pen_slug(requested_pen)?;
+            if is_v2_free_random_pen_slug(assigned_pen) {
+                return Ok(());
+            }
             if requested_pen.len() + 5 > hogman_dag::names::MAX_PEN_LEN {
                 bail!(
                     "requested pen slug {requested_pen:?} ({} bytes) exceeds maximum free-tier base length ({} bytes) for a 4-character suffix",
@@ -304,21 +333,14 @@ pub(crate) fn validate_adopted_pen_slug(
                 );
             }
             let expected_prefix = format!("{requested_pen}-");
-            let Some(suffix) = assigned_pen.strip_prefix(&expected_prefix) else {
-                bail!(
-                    "signup returned free pen slug {assigned_pen:?} that does not start with requested prefix {expected_prefix:?}"
-                );
-            };
-            if suffix.len() != 4
-                || !suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            if is_v2_free_suffixed_pen_slug(assigned_pen)
+                && assigned_pen.starts_with(&expected_prefix)
             {
-                bail!(
-                    "signup returned free pen slug {assigned_pen:?} with invalid suffix {suffix:?} (expected 4 lowercase ASCII alphanumeric characters)"
-                );
+                return Ok(());
             }
-            Ok(())
+            bail!(
+                "signup returned free pen slug {assigned_pen:?} that is neither an 8-char random free slug nor {expected_prefix}<4chars>"
+            );
         }
         other => bail!("signup returned unsupported tier {other:?} (expected free, paid, or work)"),
     }
@@ -363,7 +385,9 @@ pub async fn admit_pen_via_signup_with_proxy(
     // not know the claim code's tier beforehand and server-side `signup` validates length
     // before consuming the code, we only enforce `validate_pen_slug(pen)` (`<= MAX_PEN_LEN`)
     // here and enforce `pen.len() + 5 <= MAX_PEN_LEN` once `parsed.tier == "free"` is returned.
-    validate_pen_slug(pen)?;
+    if !pen.is_empty() {
+        validate_pen_slug(pen)?;
+    }
     let norm_email = email.map(validate_signup_email).transpose()?;
     let validated_code = validate_claim_code_text(claim_code.as_bytes())?;
 
@@ -420,8 +444,10 @@ pub async fn admit_pen_via_signup_with_proxy(
     }
 
     if !status.is_success() {
-        let detail = serde_json::from_slice::<SignupErrorResponse>(&body)
-            .ok()
+        let parsed_err = serde_json::from_slice::<SignupErrorResponse>(&body).ok();
+        let err_code = parsed_err.as_ref().and_then(|e| e.code.as_deref());
+        let detail = parsed_err
+            .as_ref()
             .map(|e| sanitize_cli_display(e.error.trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
@@ -431,6 +457,12 @@ pub async fn admit_pen_via_signup_with_proxy(
                     body.len()
                 )
             });
+        if status == reqwest::StatusCode::BAD_REQUEST && err_code == Some("pen_required") {
+            return Err(anyhow::Error::new(PenRequiredForPaidTier(format!(
+                "signup admission failed (HTTP {}): {detail}",
+                status.as_u16()
+            ))));
+        }
         bail!(
             "signup admission failed (HTTP {}): {detail}",
             status.as_u16()
@@ -573,11 +605,13 @@ mod tests {
             );
         }
 
-        // Free: strict `<pen>-[a-z0-9]{4}` and `pen.len() + 5 <= MAX_PEN_LEN`.
+        // Free: strict 8-char random base32 OR legacy `<pen>-<4char>` and `pen.len() + 5 <= MAX_PEN_LEN`.
         validate_adopted_pen_slug("myhome", "myhome-k7m2", "free")
             .expect("valid free suffix accepted");
-        validate_adopted_pen_slug("fifteenchars123", "fifteenchars123-a9z0", "free")
-            .expect("15-char base + 5 == 20 accepted");
+        validate_adopted_pen_slug("fifteenchars123", "fifteenchars123-a9z2", "free")
+            .expect("15-char base + 5 == 20 base32 accepted");
+        validate_adopted_pen_slug("fifteenchars123", "fifteenchars123-a9f0", "free")
+            .expect("15-char base + 5 == 20 legacy hex accepted");
 
         for bad_assigned in [
             "evil-k7m2",    // attacker base slug

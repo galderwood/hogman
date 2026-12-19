@@ -25,19 +25,22 @@ The installer checks the release's Ed25519 signature (plus the dedicated promoti
 ## Quickstart
 
 ```sh
-# 1. Create a pen on your host machine (prompts for your claim code; pass --offline locally)
-hogman init --pen myfarm --handle alice --server --claim-code-stdin --email alice@example.com
+# 1. Create a pen on your host machine (opens the browser sign-up hand-off;
+#    free pens get an automatic 8-char name; hosting is enabled by default)
+hogman init --handle alice
+
+#    For a cold-owner laptop that should NOT host shares, pass --client-only:
+#    hogman init --client-only --handle alice
 
 # 2. Share a local web app, static folder, or game server
 hogman share notes http://127.0.0.1:8080
 
-# 3. Invite another device (creates a single-use hoginv_ invite token)
-hogman invite --pen myfarm
-
-# 4. Join on the second device (prints a 6-digit verify code), then approve on the owner device
-hogman join --handle bob         # on the second device
-hogman approve --pen myfarm      # on the owner device
+# 3. Open a foreground Timed Door to add a new member or another device
+hogman open                        # prints an 8-char join code (default 5m; --for 2h or --no-timeout)
+hogman join r8t3v6n2               # on the joining device; compare the 6-digit code out-of-band
 ```
+
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. On default installs, the owner key and `hogman-hostd` share one machine and user (so compromising `hostd` compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server, and `hogman invite` / `hogman approve` or `hogman device add`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman admin` whenever you want the local web dashboard.
 

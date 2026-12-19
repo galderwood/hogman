@@ -96,16 +96,21 @@ impl DoctorReport {
         !self.checks.iter().any(|c| c.status == CheckStatus::Fail)
     }
 
-    /// Formats a plain-text terminal report.
+    /// Formats a plain-text terminal report (zero ANSI escape codes).
     pub fn render_plain(&self) -> String {
+        self.render_with_color(false)
+    }
+
+    /// Formats a terminal report with semantic ANSI colors when `use_color` is `true`.
+    pub fn render_with_color(&self, use_color: bool) -> String {
         let mut out = String::new();
         for c in &self.checks {
             let tag = match c.status {
-                CheckStatus::Pass => "PASS",
-                CheckStatus::Warn => "WARN",
-                CheckStatus::Fail => "FAIL",
+                CheckStatus::Pass => crate::cli::style::ok("[PASS]", use_color),
+                CheckStatus::Warn => crate::cli::style::warn("[WARN]", use_color),
+                CheckStatus::Fail => crate::cli::style::error("[FAIL]", use_color),
             };
-            out.push_str(&format!("[{tag}] {}: {}\n", c.name, c.detail));
+            out.push_str(&format!("{tag} {}: {}\n", c.name, c.detail));
             if let Some(fix) = &c.remediation {
                 out.push_str(&format!("       fix: {fix}\n"));
             }
@@ -718,6 +723,61 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                         name: "share_certs".to_string(),
                         status: CheckStatus::Pass,
                         detail: format!("{cert_ready_count} share HTTPS certificate(s) ready"),
+                        remediation: None,
+                    });
+                }
+
+                // Surface stale/pending staged owner recovery keys (`#4719`, `#4737`).
+                let mut staged_notes = Vec::new();
+                if let Some(ref state_dir) = config.state_dir {
+                    for pen in &pens {
+                        let sk_slot = crate::state::KeychainSlot::pending_owner_key(pen.group_id);
+                        let kem_slot =
+                            crate::state::KeychainSlot::pending_owner_kem_key(pen.group_id);
+                        let sk_path = state_dir
+                            .join("keys")
+                            .join(format!("{}.key", sk_slot.slot_id()));
+                        let kem_path = state_dir
+                            .join("keys")
+                            .join(format!("{}.key", kem_slot.slot_id()));
+                        let read_epoch = |p: &std::path::Path| -> Option<u64> {
+                            let bytes = crate::state::read_private_file_bounded_readonly(p, 8192)
+                                .ok()??;
+                            let arr: [u8; 8] = bytes.get(0..8)?.try_into().ok()?;
+                            Some(u64::from_be_bytes(arr))
+                        };
+                        if let Some(target_epoch) = read_epoch(&sk_path) {
+                            staged_notes.push(format!(
+                                "{}: staged pending_owner_key for owner_epoch={target_epoch} (current={})",
+                                pen.pen_slug, pen.owner_epoch
+                            ));
+                        }
+                        if let Some(target_epoch) = read_epoch(&kem_path) {
+                            staged_notes.push(format!(
+                                "{}: staged pending_owner_kem_key for owner_epoch={target_epoch} (current={})",
+                                pen.pen_slug, pen.owner_epoch
+                            ));
+                        }
+                    }
+                }
+                if !staged_notes.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "staged_recovery_keys".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "unlanded staged recovery/encryption key(s) present: {}",
+                            staged_notes.join("; ")
+                        ),
+                        remediation: Some(
+                            "Run `hogman sync` to reconcile or complete the pending owner rotation / key commitment."
+                                .to_string(),
+                        ),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "staged_recovery_keys".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: "no stale staged owner recovery or encryption keys".to_string(),
                         remediation: None,
                     });
                 }
@@ -1559,5 +1619,99 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("~/.hogman/config.json") && r.contains("\"proxy\""))
         );
+    }
+
+    #[tokio::test]
+    async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, HybridKemKeyPair};
+        use url::Url;
+
+        use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "hm-doctor-staged-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec = PenClientRecord::new_active(
+            gid,
+            EntryHash([0x22; 32]),
+            "stagedpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([0x22; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let report_clean = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let check_clean = report_clean
+            .checks
+            .iter()
+            .find(|c| c.name == "staged_recovery_keys")
+            .expect("expected staged_recovery_keys check");
+        assert_eq!(check_clean.status, CheckStatus::Pass);
+
+        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let staged_sk = Ed25519SecretKey::generate().unwrap();
+        let staged_kem = HybridKemKeyPair::generate().unwrap();
+        crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
+        crate::ops::store_pending_owner_kem_keypair(&kc, gid, 3, &staged_kem).unwrap();
+
+        let report_warn = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let check_warn = report_warn
+            .checks
+            .iter()
+            .find(|c| c.name == "staged_recovery_keys")
+            .expect("expected staged_recovery_keys check");
+        assert_eq!(check_warn.status, CheckStatus::Warn);
+        assert!(
+            check_warn
+                .detail
+                .contains("pending_owner_key for owner_epoch=2"),
+            "detail={}",
+            check_warn.detail
+        );
+        assert!(
+            check_warn
+                .detail
+                .contains("pending_owner_kem_key for owner_epoch=3"),
+            "detail={}",
+            check_warn.detail
+        );
+        assert!(
+            !check_warn
+                .detail
+                .contains(&hex::encode(staged_sk.as_bytes()))
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -49,6 +49,8 @@ pub struct PenStatusView {
     pub members: Vec<MemberStatusView>,
     pub subpens: Vec<SubpenStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staged_recovery_keys: Vec<String>,
 }
 
 /// Safe read-only projection of a persisted [`PendingNotice`] for `hogman status` (`#4665` §2):
@@ -325,6 +327,27 @@ fn build_pen_status_view(
         })
         .collect();
 
+    let mut staged_recovery_keys = Vec::new();
+    let read_staged_epoch = |slot: KeychainSlot| -> Option<u64> {
+        let p = state_dir
+            .join("keys")
+            .join(format!("{}.key", slot.slot_id()));
+        let bytes = read_private_file_bounded_readonly(&p, 8192).ok()??;
+        let arr: [u8; 8] = bytes.get(0..8)?.try_into().ok()?;
+        Some(u64::from_be_bytes(arr))
+    };
+    if let Some(target_epoch) = read_staged_epoch(KeychainSlot::pending_owner_key(rec.group_id)) {
+        staged_recovery_keys.push(format!(
+            "pending_owner_key staged for owner_epoch={target_epoch} (current={owner_epoch})"
+        ));
+    }
+    if let Some(target_epoch) = read_staged_epoch(KeychainSlot::pending_owner_kem_key(rec.group_id))
+    {
+        staged_recovery_keys.push(format!(
+            "pending_owner_kem_key staged for owner_epoch={target_epoch} (current={owner_epoch})"
+        ));
+    }
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -336,6 +359,7 @@ fn build_pen_status_view(
         members,
         subpens,
         pending_notices,
+        staged_recovery_keys,
     }
 }
 
@@ -398,14 +422,21 @@ pub fn build_status_report(
 
 /// Renders [`StatusReport`] for human terminal output.
 pub fn render_status_plain(report: &StatusReport) -> String {
+    render_status_with_color(report, false)
+}
+
+pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -> String {
     let mut out = String::new();
     let default_label = report.default_pen.as_deref().unwrap_or("(none)");
     let daemon_label = if report.daemon_socket_ready {
-        "running"
+        super::style::ok("running", use_color)
     } else {
-        "not running"
+        super::style::warn("not running", use_color)
     };
-    out.push_str(&format!("Default pen: {default_label}\n"));
+    out.push_str(&format!(
+        "Default pen: {}\n",
+        super::style::pen_name(default_label, use_color)
+    ));
     out.push_str(&format!("State dir:   {}\n", report.state_dir));
     out.push_str(&format!("Daemon:      {daemon_label}\n"));
 
@@ -418,12 +449,25 @@ pub fn render_status_plain(report: &StatusReport) -> String {
         let owner_badge = if pen.is_owner { " [Owner]" } else { "" };
         out.push_str(&format!(
             "\nPen: {} ({}) — {}{owner_badge}\n",
-            pen.pen_slug, pen.pen_apex, pen.status
+            super::style::pen_name(&pen.pen_slug, use_color),
+            pen.pen_apex,
+            super::style::heading(&pen.status, use_color)
         ));
         out.push_str(&format!(
             "  seq={}, owner_epoch={}, gmk_epoch={}\n",
             pen.head_seq, pen.owner_epoch, pen.gmk_epoch
         ));
+        if !pen.staged_recovery_keys.is_empty() {
+            for note in &pen.staged_recovery_keys {
+                out.push_str(&format!(
+                    "  {}\n",
+                    super::style::warn(
+                        &format!("! Staged recovery key: {note} — run `hogman sync`"),
+                        use_color
+                    )
+                ));
+            }
+        }
 
         if pen.members.is_empty() {
             out.push_str("  Members: (none synced yet)\n");
@@ -501,7 +545,10 @@ pub(super) fn run_status(
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", render_status_plain(&report));
+        print!(
+            "{}",
+            render_status_with_color(&report, super::style::stdout_color(ctx.json))
+        );
     }
     Ok(())
 }
@@ -961,5 +1008,76 @@ mod tests {
                 "hogman status --json output MUST NOT contain secret {secret:?}:\n{json}"
             );
         }
+    }
+
+    #[test]
+    fn status_reports_staged_recovery_keys_without_leaking_secrets() {
+        let work = TempDirGuard::new("staged");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+
+        let gid = GroupId::generate().unwrap();
+        let pk = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            hogman_dag::EntryHash([0x33; 32]),
+            "stagedpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x33; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let clean = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(clean.pens[0].staged_recovery_keys.is_empty());
+
+        let staged_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let staged_kem = HybridKemKeyPair::generate().unwrap();
+        crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
+        crate::ops::store_pending_owner_kem_keypair(&kc, gid, 4, &staged_kem).unwrap();
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let notes = &report.pens[0].staged_recovery_keys;
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_key") && n.contains("owner_epoch=2"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_kem_key") && n.contains("owner_epoch=4"))
+        );
+
+        let plain = render_status_plain(&report);
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        let sk_hex = hex::encode(staged_sk.as_bytes());
+        assert!(!plain.contains(&sk_hex) && !json.contains(&sk_hex));
+        assert!(!plain.contains('\x1b'));
     }
 }

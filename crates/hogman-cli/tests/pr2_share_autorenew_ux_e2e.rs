@@ -640,6 +640,7 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
             "renewpen",
             "--handle",
             "owner",
+            "--client-only",
             "--registry",
             &reg_url,
         ],

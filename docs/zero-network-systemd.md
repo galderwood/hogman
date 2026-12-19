@@ -99,7 +99,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+MemoryDenyWriteExecute=yes  # omit for JIT runtimes (e.g., Node.js, Python/PyPy, JVM)
 MemoryMax=64M
 UMask=0007
 Restart=on-failure
@@ -162,7 +162,7 @@ ProtectHome=yes
 PrivateTmp=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 MemoryMax=256M
 UMask=0077
 Restart=on-failure
@@ -185,3 +185,4 @@ WantedBy=multi-user.target
 - Keep any snapshot or input file strictly read-only (`0640 root:ops-ro`) and free of secrets or personal data.
 - Serve static dashboards with a strict Content-Security-Policy (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, and HTML-escaped output so compromised snapshot data cannot execute scripts in an operator's browser.
 - Authorized pen members viewing the page in a normal browser are outside the network seal.
+- A `"scope": { "kind": "root_pen" }` share is reachable by every active device in the pen (including enrolled bots). Use a Sub-Pen scope to restrict access to a subset of devices (authorization-only; see [docs/architecture.md](architecture.md)).

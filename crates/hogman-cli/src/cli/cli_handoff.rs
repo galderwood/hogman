@@ -32,7 +32,11 @@ use tokio::sync::{Mutex, oneshot};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::admission::{read_claim_code_stdin_or_prompt, validate_pig_claim_code};
+use super::admission::{
+    MAX_CLAIM_CODE_FILE_BYTES, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
+};
+#[cfg(unix)]
+use super::terminal::{MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
 pub const CLI_CALLBACK_MAX_BODY_BYTES: usize = 4096;
@@ -247,6 +251,99 @@ pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> an
     Ok(u)
 }
 
+#[cfg(unix)]
+fn validate_pasted_claim_code(raw: &str) -> anyhow::Result<Zeroizing<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("claim code must not be empty");
+    }
+    if (trimmed.len() as u64) > MAX_CLAIM_CODE_FILE_BYTES {
+        bail!("claim code exceeds {MAX_CLAIM_CODE_FILE_BYTES}-byte limit");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("claim code must be a single token without whitespace or control characters");
+    }
+    validate_pig_claim_code(trimmed)
+}
+
+#[cfg(unix)]
+async fn wait_for_readable_fd<T: std::os::unix::io::AsRawFd>(
+    async_fd: &tokio::io::unix::AsyncFd<T>,
+) -> std::io::Result<()> {
+    let guard = async_fd.readable().await?;
+    drop(guard);
+    Ok(())
+}
+
+/// Waits for pasted claim-code input without spawning a detached blocking stdin reader thread
+/// while the browser callback race is still active.
+///
+/// On Unix, registers stdin with `tokio::io::unix::AsyncFd` (pure safe Rust; compatible with
+/// `#![forbid(unsafe_code)]`). If the browser callback wins the `tokio::select!` race, the
+/// `AsyncFd` and `NoEchoGuard` are dropped immediately with zero stdin lock held and zero bytes
+/// consumed, so subsequent prompts (`prompt_pen_name_with_io`) receive the user's first line.
+#[cfg(unix)]
+async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
+    use std::io::{IsTerminal, Write};
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    let is_tty = std::io::stdin().is_terminal();
+    // Tokio 1.54+ deprecated `AsyncFd::with_interest` in favor of `unsafe register_with_interest`
+    // because arbitrary `AsRawFd` types could close/swap their fd while registered. `hogman-cli`
+    // enforces `#![forbid(unsafe_code)]`, and `std::io::Stdin` never closes or swaps fd 0.
+    #[allow(deprecated)]
+    let async_fd = match AsyncFd::with_interest(std::io::stdin(), Interest::READABLE) {
+        Ok(fd) => fd,
+        Err(_) => {
+            // Regular files or `/dev/null` cannot be registered with epoll/kqueue and read
+            // without blocking indefinitely.
+            return read_claim_code_stdin_or_prompt().await;
+        }
+    };
+
+    if is_tty {
+        // Hold NoEchoGuard while waiting on the TTY so pasted codes are never echoed,
+        // and restore echo immediately on Ctrl-C or when the browser callback drops this future.
+        let guard = NoEchoGuard::disable_echo()?;
+        {
+            let mut stderr = std::io::stderr().lock();
+            write!(stderr, "Enter sign-up code (PIG-XXXX-XXXX): ")?;
+            stderr.flush()?;
+        }
+        let read_res = tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("canceled by interrupt")),
+            ready = wait_for_readable_fd(&async_fd) => {
+                ready?;
+                drop(async_fd);
+                let line = tokio::task::spawn_blocking(|| {
+                    read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
+                })
+                .await
+                .map_err(|err| anyhow::anyhow!("stdin reader task failed: {err}"))??;
+                Ok(line)
+            }
+        };
+        drop(guard);
+        let _ = writeln!(std::io::stderr());
+        let entered = read_res?;
+        validate_pasted_claim_code(&entered)
+    } else {
+        wait_for_readable_fd(&async_fd).await?;
+        drop(async_fd);
+        read_claim_code_stdin_or_prompt().await
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
+    read_claim_code_stdin_or_prompt().await
+}
+
 /// Starts a single-use RFC 8252 loopback listener on `127.0.0.1:0`, optionally opens the browser
 /// at `<signup_url>/cli?port=<port>&state=<hex32>`, and waits up to `timeout` for a single valid
 /// `POST /callback`.
@@ -328,7 +425,7 @@ pub async fn run_cli_loopback_handoff(
             }
             Ok(Err(_)) | Err(_) => CliHandoffOutcome::TimedOut,
         },
-        paste_res = read_claim_code_stdin_or_prompt() => {
+        paste_res = wait_for_claim_code_paste() => {
             let code = paste_res?;
             CliHandoffOutcome::Received {
                 code,
@@ -502,5 +599,73 @@ mod tests {
             None,
             Some(OsStr::new("/dev/pts/0"))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_fd_callback_win_does_not_steal_subsequent_line() {
+        use std::io::{BufRead, BufReader, Write};
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let (read_end, mut write_end) = std::io::pipe().expect("pipe");
+        // `PipeReader` is an owned stdlib fd that never closes/swaps while inside `AsyncFd`.
+        #[allow(deprecated)]
+        let async_fd = AsyncFd::with_interest(read_end, Interest::READABLE).expect("AsyncFd");
+
+        let (tx, rx) = oneshot::channel::<&'static str>();
+        let _ = tx.send("callback-won");
+
+        let winner = tokio::select! {
+            res = rx => res.unwrap(),
+            ready = wait_for_readable_fd(&async_fd) => {
+                ready.unwrap();
+                "stdin-won"
+            }
+        };
+        assert_eq!(winner, "callback-won");
+
+        let read_end = async_fd.into_inner();
+        write_end.write_all(b"my-vanity-pen\n").unwrap();
+        drop(write_end);
+
+        let mut line = String::new();
+        BufReader::new(read_end).read_line(&mut line).unwrap();
+        assert_eq!(line, "my-vanity-pen\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_fd_wakes_on_pasted_claim_code() {
+        use std::io::{BufRead, BufReader, Write};
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let (read_end, mut write_end) = std::io::pipe().expect("pipe");
+        // `PipeReader` is an owned stdlib fd that never closes/swaps while inside `AsyncFd`.
+        #[allow(deprecated)]
+        let async_fd = AsyncFd::with_interest(read_end, Interest::READABLE).expect("AsyncFd");
+        let (_tx, rx) = oneshot::channel::<&'static str>();
+
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            write_end.write_all(b"PIG-ABCD-EFGH\n").unwrap();
+        });
+
+        let winner = tokio::select! {
+            res = rx => res.unwrap(),
+            ready = wait_for_readable_fd(&async_fd) => {
+                ready.unwrap();
+                "stdin-won"
+            }
+        };
+        writer.await.unwrap();
+        assert_eq!(winner, "stdin-won");
+
+        let read_end = async_fd.into_inner();
+        let mut line = String::new();
+        BufReader::new(read_end).read_line(&mut line).unwrap();
+        let code = validate_pasted_claim_code(&line).unwrap();
+        assert_eq!(code.as_str(), "PIG-ABCD-EFGH");
     }
 }

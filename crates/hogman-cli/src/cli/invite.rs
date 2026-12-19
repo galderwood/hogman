@@ -10,14 +10,14 @@ use zeroize::Zeroizing;
 use hogman_dag::crypto::random_bytes;
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    CanonicalCbor, DOOR_KNOCK_TTL_SECS, DefaultDeviceNameProposal, DoorKnockMeta, DoorOpenerKind,
-    DoorSasInput, Ed25519PublicKey, Ed25519Signature, EntryHash, GroupId, HybridKemKeyPair,
-    InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, OpenDoorPayload, SigAlg,
-    compute_door_knock_commitment, compute_door_knock_meta_hash, compute_door_sas,
-    decrypt_invite_bundle, derive_invite_verify_code, derive_pen_transport_key, format_verify_code,
-    is_valid_door_code, normalize_and_validate_device_name, normalize_member_handle,
-    parse_invite_token, seal_door_knock_meta, sign_device_pop, sign_door_knock_pop,
-    verify_open_door,
+    AuthorityState, CanonicalCbor, CheckpointBlob, DOOR_KNOCK_TTL_SECS, DefaultDeviceNameProposal,
+    DoorKnockMeta, DoorOpenerKind, DoorSasInput, Ed25519PublicKey, Ed25519Signature, EntryHash,
+    GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta,
+    LogOp, OpenDoorPayload, SigAlg, SignedLogEntry, compute_door_knock_commitment,
+    compute_door_knock_meta_hash, compute_door_sas, decrypt_invite_bundle,
+    derive_invite_verify_code, derive_pen_transport_key, format_verify_code, is_valid_door_code,
+    normalize_and_validate_device_name, normalize_member_handle, parse_invite_token,
+    seal_door_knock_meta, sign_device_pop, sign_door_knock_pop, verify_open_door,
 };
 
 use crate::config::{HogmanConfig, resolve_effective_pen_arg};
@@ -46,6 +46,12 @@ use super::{
 
 /// Exact `#4380` / `#4419` warning emitted when a positional `hoginv_` invite key is passed via argv.
 pub const POSITIONAL_INVITE_ARGV_WARNING: &str = "Warning: passing invite key on the command line is visible to other users of this machine and saved in shell history. Run `hogman join` without the key or use `--stdin` on shared machines.";
+
+/// Extra polling grace past `DOOR_KNOCK_TTL_SECS` after reveal succeeds so a slow approval near
+/// the knock deadline still lands cleanly and persists `dev_kem` (`S5`).
+const DOOR_JOINER_POST_REVEAL_GRACE_SECS: u64 = 60;
+const DOOR_GENESIS_FETCH_MAX_RETRIES: usize = 2;
+const DOOR_GENESIS_FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(serde::Serialize)]
 struct JoinOutput {
@@ -812,8 +818,10 @@ async fn run_join_via_door_code(
         println!("  Waiting for approval...");
     }
 
+    let approval_deadline =
+        deadline + std::time::Duration::from_secs(DOOR_JOINER_POST_REVEAL_GRACE_SECS);
     let final_status = loop {
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= approval_deadline {
             bail!("timed out waiting for door approval");
         }
         let st = client
@@ -853,12 +861,27 @@ async fn run_join_via_door_code(
     validate_pen_apex(&pen_apex).context("door returned invalid pen_apex")?;
     let relays = parse_and_validate_relays(&final_status.relay_urls, ctx.allow_insecure_http)
         .unwrap_or_default();
+
+    // If the pen has ever run RotateOwner (owner_epoch > 1), open_payload.pk_owner is the active
+    // rotated owner key, NOT the immutable epoch-1 genesis_pk_owner. Fetch and verify the Layer-0
+    // chain before persisting so we pin the true genesis_pk_owner without changing wire formats.
+    let pinned_genesis_pk_owner =
+        if final_status.state == "approved" && open_payload.owner_epoch > 1 {
+            fetch_verified_genesis_pk_owner(&client, &sk_transport, &gid, &open_payload)
+                .await
+                .context(
+                    "failed to verify epoch-1 genesis_pk_owner for rotated pen after door approval",
+                )?
+        } else {
+            open_payload.pk_owner
+        };
+
     // Door relays are NOT owner-signed for this joiner; store ONLY in unsigned allowed_relay_urls.
     let _ = persist_joined_pen_record(
         store.root_dir(),
         gid,
         open_payload.genesis_hash,
-        open_payload.pk_owner,
+        pinned_genesis_pk_owner,
         open_payload.pk_owner,
         open_payload.owner_epoch,
         0,
@@ -928,6 +951,154 @@ async fn run_join_via_door_code(
         );
     }
     Ok(())
+}
+
+async fn fetch_verified_genesis_pk_owner(
+    client: &RegistryClient,
+    sk_transport: &hogman_dag::Ed25519SecretKey,
+    gid: &GroupId,
+    open_payload: &OpenDoorPayload,
+) -> anyhow::Result<Ed25519PublicKey> {
+    let mut last_err = None;
+    for attempt in 0..=DOOR_GENESIS_FETCH_MAX_RETRIES {
+        if attempt > 0 {
+            tokio::time::sleep(DOOR_GENESIS_FETCH_RETRY_DELAY).await;
+        }
+        let fetched = async {
+            let (mut stored, _) = client
+                .fetch_entries_paginated(sk_transport, gid, 0)
+                .await
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+            stored.sort_by_key(|e| e.seq);
+            let mut pairs = Vec::with_capacity(stored.len());
+            for item in stored {
+                let blob = if let LogOp::EmitCheckpoint(ref cp_op) = item.entry.body.op {
+                    Some(
+                        client
+                            .fetch_checkpoint_blob(sk_transport, gid, &cp_op.checkpoint_blob_hash)
+                            .await
+                            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?,
+                    )
+                } else {
+                    None
+                };
+                pairs.push((item.entry, blob));
+            }
+            extract_and_verify_genesis_pk_owner_from_entries(gid, open_payload, pairs)
+        }
+        .await;
+        match fetched {
+            Ok(pk) => return Ok(pk),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.expect("loop ran at least once"))
+}
+
+fn extract_and_verify_genesis_pk_owner_from_entries(
+    gid: &GroupId,
+    open_payload: &OpenDoorPayload,
+    pairs: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+) -> anyhow::Result<Ed25519PublicKey> {
+    let (genesis_entry, _) = pairs
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("registry returned zero authority log entries"))?;
+    if genesis_entry.body.seq != 1 {
+        bail!("registry entry list does not start at Genesis (seq 1)");
+    }
+    if genesis_entry.body.group_id != *gid {
+        bail!("Genesis group_id mismatch");
+    }
+    if genesis_entry.entry_hash()? != open_payload.genesis_hash {
+        bail!("Genesis hash does not match signed door payload");
+    }
+    let LogOp::Genesis(ref gen_op) = genesis_entry.body.op else {
+        bail!("seq 1 entry is not a Genesis operation");
+    };
+    let genesis_pk_owner = gen_op.pk_owner;
+    genesis_pk_owner.validate()?;
+
+    let contiguous = pairs
+        .iter()
+        .enumerate()
+        .all(|(idx, (e, _))| e.body.seq == (idx as u64) + 1);
+    let latest_cp_idx = pairs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
+        .map(|(i, _)| i);
+
+    let state = if contiguous {
+        let mut iter = pairs.iter().cloned();
+        let (genesis, _) = iter.next().expect("checked non-empty");
+        let mut st = AuthorityState::from_genesis(genesis)?;
+        st.verify_genesis_and_epoch_pin(&open_payload.genesis_hash, &genesis_pk_owner, 1)?;
+        for (entry, blob) in iter {
+            st.apply_entry(entry, blob)?;
+        }
+        st
+    } else {
+        let cp_idx = latest_cp_idx.ok_or_else(|| {
+            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
+        })?;
+        let mut full_spine = Vec::with_capacity(1 + cp_idx);
+        full_spine.push(pairs[0].0.clone());
+        full_spine.extend(
+            pairs[1..cp_idx]
+                .iter()
+                .filter(|(e, _)| e.body.op.is_spine_op())
+                .map(|(e, _)| e.clone()),
+        );
+        let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
+        let cp_blob = cp_blob_opt
+            .as_ref()
+            .expect("checkpoint blob checked present");
+        let tail = &pairs[cp_idx + 1..];
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(cp_entry),
+            Some(cp_blob),
+            &open_payload.genesis_hash,
+            &genesis_pk_owner,
+            1,
+            tail,
+        )?
+    };
+
+    if state.group_id() != *gid {
+        bail!("reconstructed authority state group_id mismatch");
+    }
+    if state.owner_epoch() < open_payload.owner_epoch {
+        bail!(
+            "registry owner_epoch {} is behind signed door owner_epoch {}",
+            state.owner_epoch(),
+            open_payload.owner_epoch
+        );
+    }
+    let epoch_matched = if open_payload.owner_epoch == 1 {
+        genesis_pk_owner == open_payload.pk_owner
+    } else {
+        pairs.iter().any(|(entry, _)| {
+            matches!(
+                &entry.body.op,
+                LogOp::RotateOwner(ro)
+                    if ro.new_owner_epoch == open_payload.owner_epoch
+                        && ro.pk_owner_new == open_payload.pk_owner
+            )
+        })
+    };
+    if !epoch_matched {
+        bail!(
+            "verified Layer-0 chain does not match door payload (owner_epoch={})",
+            open_payload.owner_epoch
+        );
+    }
+    if state.owner_epoch() == open_payload.owner_epoch && state.pk_owner() != open_payload.pk_owner
+    {
+        bail!("reconstructed active pk_owner does not match signed door payload");
+    }
+    Ok(genesis_pk_owner)
 }
 
 fn ensure_joinable_pen_state(

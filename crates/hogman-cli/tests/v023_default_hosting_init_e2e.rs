@@ -5,6 +5,9 @@
 //! - B3 regression: mock registry returns HTTP 500 on seq=2 `POST /v2/pens/{gid}/entries` and
 //!   verifies the 24-word recovery phrase is STILL printed cleanly with a `hogman server enable`
 //!   warning instead of being lost on post-Genesis failure.
+//! - B3 regression: mock registry returns HTTP 500 on `POST /v2/pens` (`create_pen`) and verifies
+//!   `hogman init` exits non-zero AND still prints the 24-word recovery phrase strictly once (both
+//!   in plain text and `--json` mode via stderr).
 
 mod common;
 
@@ -329,4 +332,117 @@ async fn b3_init_still_prints_recovery_phrase_when_seq2_append_returns_500() {
 
     cancel.cancel();
     let _ = proxy_task.await;
+}
+
+async fn always_500_create_pen(method: Method, uri: Uri) -> Response {
+    if method == Method::POST && uri.path() == "/v2/pens" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "simulated create_pen failure",
+        )
+            .into_response();
+    }
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+#[tokio::test]
+async fn b3_init_prints_recovery_phrase_once_when_create_pen_returns_500() {
+    let app = Router::new().fallback(any(always_500_create_pen));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind mock 500 registry");
+    let addr = listener.local_addr().expect("mock addr");
+    let reg_url = format!("http://{addr}");
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { cancel_bg.cancelled().await })
+            .await;
+    });
+
+    // 1. Non-JSON mode: exits non-zero and prints the 24-word recovery phrase strictly once on stdout.
+    let home = TempDirGuard::new("b3-create-500");
+    let (ok, stdout, stderr) = run_default_state_dir_hogman(
+        home.path(),
+        &[
+            "--allow-insecure-http",
+            "init",
+            "--registry",
+            &reg_url,
+            "--pen",
+            "failpen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "hostbox",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    assert!(
+        !ok,
+        "hogman init must exit non-zero when POST /v2/pens returns 500:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
+    assert!(
+        stderr.contains("hogman pen register failpen"),
+        "expected stderr error instructing retry via `hogman pen register failpen`:\n{stderr}"
+    );
+
+    // 2. `--json` mode: exits non-zero and still prints the 24-word recovery phrase strictly once on stderr.
+    let home_json = TempDirGuard::new("b3-create-500-json");
+    let (ok_j, stdout_j, stderr_j) = run_default_state_dir_hogman(
+        home_json.path(),
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--registry",
+            &reg_url,
+            "--pen",
+            "failpenjson",
+            "--handle",
+            "alice",
+            "--device-name",
+            "hostbox",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    assert!(
+        !ok_j,
+        "hogman init --json must exit non-zero when POST /v2/pens returns 500:\nstdout:\n{stdout_j}\nstderr:\n{stderr_j}"
+    );
+    assert_eq!(
+        stderr_j.matches(PHRASE_HEADER).count(),
+        1,
+        "expected recovery phrase header strictly once on stderr for --json failure:\nstdout:\n{stdout_j}\nstderr:\n{stderr_j}"
+    );
+    assert_eq!(
+        stdout_j.matches(PHRASE_HEADER).count(),
+        0,
+        "recovery phrase header must not appear on stdout for failed --json init:\nstdout:\n{stdout_j}"
+    );
+    let after_header = stderr_j
+        .split_once(PHRASE_HEADER)
+        .expect("header on stderr")
+        .1;
+    let phrase_line = after_header
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .expect("expected phrase line after header")
+        .trim();
+    assert_eq!(phrase_line.split_whitespace().count(), 24);
+    RecoveryPhrase::parse(phrase_line).expect("valid BIP-39 phrase on stderr");
+    assert_eq!(
+        stdout_j.matches(phrase_line).count() + stderr_j.matches(phrase_line).count(),
+        1,
+        "recovery phrase must appear strictly once across stdout/stderr"
+    );
+
+    cancel.cancel();
+    let _ = srv_task.await;
 }

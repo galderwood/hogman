@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::ffi::OsStr;
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::bail;
@@ -677,10 +677,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     let mut phrase_printed = false;
     let print_recovery_phrase_once =
         |printed: &mut bool,
-         registry_synced: bool,
+         offline_mode: bool,
          effective_pen: &str,
          group_id: &hogman_dag::GroupId,
-         registry: &Url,
          words: &Zeroizing<String>| {
             if ctx.json || *printed {
                 return;
@@ -691,10 +690,10 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
                 style::pen_name(effective_pen, use_color),
                 style::code(&group_id.to_hex(), use_color)
             );
-            if registry_synced {
-                println!("Genesis committed to registry {registry} (seq=1).");
-            } else {
+            if offline_mode {
                 println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
+            } else {
+                println!("Genesis op persisted locally for exact-byte POST (seq=1).");
             }
             let mut callout = format_recovery_phrase_callout(words, use_color);
             if use_color {
@@ -703,28 +702,62 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
                 println!("{}", &*callout);
             }
             callout.zeroize();
+            if !offline_mode {
+                println!(
+                    "If registration fails, keep this phrase and retry with `hogman pen register {effective_pen}`."
+                );
+            }
             *printed = true;
         };
+    let print_recovery_phrase_stderr_on_error = |printed: &mut bool, words: &Zeroizing<String>| {
+        if !ctx.json || *printed {
+            return;
+        }
+        let mut callout = format_recovery_phrase_callout(words, false);
+        eprintln!("{}", &*callout);
+        callout.zeroize();
+        *printed = true;
+    };
+
+    // B3: print the 24-word recovery phrase IMMEDIATELY after local persistence (before any
+    // relay validation, `POST /v2/pens`, seq=2 `IssueCertGrant`, `init_hostd_config`, service
+    // install, or browser setup) so a registry or client failure never loses it.
+    print_recovery_phrase_once(
+        &mut phrase_printed,
+        offline,
+        &effective_pen,
+        &group_id,
+        &words,
+    );
 
     let mut registry_synced = false;
     let mut host_grant_seq: Option<u64> = None;
     if !offline {
-        // B3: validate any local relays strictly before calling `create_pen` so bad relay URLs
-        // never leave a live pen with no recovery phrase shown.
+        // B3: validate any local relays strictly before calling `create_pen`.
         let pre_relay_strs: Vec<String> = effective_relays.iter().map(Url::to_string).collect();
-        parse_and_validate_relays(&pre_relay_strs, ctx.allow_insecure_http)?;
+        if let Err(err) = parse_and_validate_relays(&pre_relay_strs, ctx.allow_insecure_http) {
+            print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
+            return Err(err);
+        }
 
-        let client = RegistryClient::new_with_proxy(
+        let client = match RegistryClient::new_with_proxy(
             registry.clone(),
             ctx.allow_insecure_http,
             proxy.as_ref(),
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
+                return Err(err.into());
+            }
+        };
         let create_resp = match client
             .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
             .await
         {
             Ok(resp) => resp,
             Err(err) => {
+                print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
                 if has_admission_voucher {
                     bail!(
                         "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
@@ -736,17 +769,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             }
         };
         registry_synced = true;
-
-        // B3: print the 24-word recovery phrase IMMEDIATELY after `create_pen` succeeds — before
-        // seq=2 `IssueCertGrant`, `init_hostd_config`, service install, or browser setup.
-        print_recovery_phrase_once(
-            &mut phrase_printed,
-            registry_synced,
-            &effective_pen,
-            &group_id,
-            &registry,
-            &words,
-        );
+        if !ctx.json {
+            println!("Genesis committed to registry {registry} (seq=1).");
+        }
 
         if let Err(err) = store.clear_pending_op(&group_id, genesis.body.seq) {
             eprintln!(
@@ -850,15 +875,6 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
                 }
             }
         }
-    } else {
-        print_recovery_phrase_once(
-            &mut phrase_printed,
-            registry_synced,
-            &effective_pen,
-            &group_id,
-            &registry,
-            &words,
-        );
     }
 
     let mut install_hostd = enable_hosting;
@@ -908,26 +924,52 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     let relay_url_out = effective_relays.first().map(Url::to_string);
 
     if ctx.json {
-        let json_out = Zeroizing::new(serde_json::to_string_pretty(&serde_json::json!({
-            "group_id": group_id.to_hex(),
-            "genesis_hash": genesis_hash.to_hex(),
-            "pk_owner": sk_owner.public_key().to_hex(),
-            "device_pubkey": sk_transport.public_key().to_hex(),
-            "pk_recovery": rec_bundle.pk_recovery.to_hex(),
-            "pen": effective_pen,
-            "pen_slug": effective_pen,
-            "pen_apex": apex,
-            "handle": handle,
-            "device_name": device_name,
-            "is_host": enable_hosting,
-            "host_cert_grant_seq": host_grant_seq,
-            "recovery_phrase": &*words,
-            "registry_url": registry.to_string(),
-            "relay_url": relay_url_out,
-            "registry_synced": registry_synced,
-            "has_admission_voucher": has_admission_voucher,
-        }))?);
-        println!("{}", &*json_out);
+        #[derive(serde::Serialize)]
+        struct InitJsonOutput<'a> {
+            group_id: String,
+            genesis_hash: String,
+            pk_owner: String,
+            device_pubkey: String,
+            pk_recovery: String,
+            pen: &'a str,
+            pen_slug: &'a str,
+            pen_apex: &'a str,
+            handle: &'a str,
+            device_name: &'a str,
+            is_host: bool,
+            host_cert_grant_seq: Option<u64>,
+            recovery_phrase: &'a str,
+            registry_url: String,
+            relay_url: Option<String>,
+            registry_synced: bool,
+            has_admission_voucher: bool,
+        }
+        let payload = InitJsonOutput {
+            group_id: group_id.to_hex(),
+            genesis_hash: genesis_hash.to_hex(),
+            pk_owner: sk_owner.public_key().to_hex(),
+            device_pubkey: sk_transport.public_key().to_hex(),
+            pk_recovery: rec_bundle.pk_recovery.to_hex(),
+            pen: &effective_pen,
+            pen_slug: &effective_pen,
+            pen_apex: &apex,
+            handle: &handle,
+            device_name: &device_name,
+            is_host: enable_hosting,
+            host_cert_grant_seq: host_grant_seq,
+            recovery_phrase: &words,
+            registry_url: registry.to_string(),
+            relay_url: relay_url_out,
+            registry_synced,
+            has_admission_voucher,
+        };
+        let mut json_buf = Zeroizing::new(Vec::with_capacity(2048));
+        serde_json::to_writer_pretty(&mut *json_buf, &payload)?;
+        json_buf.push(b'\n');
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&json_buf)?;
+        stdout.flush()?;
+        json_buf.zeroize();
     }
 
     super::service::maybe_auto_setup_after_enrollment(
@@ -956,11 +998,13 @@ pub(crate) fn should_use_color(stdout_is_tty: bool, no_color: Option<&OsStr>) ->
 pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Zeroizing<String> {
     let words: Vec<&str> = phrase.split_whitespace().collect();
     if !use_color {
+        const PLAIN_PREFIX: &str =
+            "Write down your 24-word offline recovery phrase (shown ONCE):\n  ";
         let joined = Zeroizing::new(words.join(" "));
-        return Zeroizing::new(format!(
-            "Write down your 24-word offline recovery phrase (shown ONCE):\n  {}",
-            &*joined
-        ));
+        let mut out = Zeroizing::new(String::with_capacity(PLAIN_PREFIX.len() + joined.len()));
+        out.push_str(PLAIN_PREFIX);
+        out.push_str(&joined);
+        return out;
     }
 
     const HEADER: &str =
@@ -984,8 +1028,8 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
         .unwrap_or(0)
         .max(HEADER.chars().count());
     let horiz = "═".repeat(inner_width + 2);
-
-    let mut out = Zeroizing::new(String::new());
+    let est_cap = (wrapped_lines.len() + 4) * (inner_width + 64);
+    let mut out = Zeroizing::new(String::with_capacity(est_cap));
     out.push_str(&format!("{ANSI_GOLD}╔{horiz}╗{ANSI_RESET}\n"));
     let header_pad = " ".repeat(inner_width.saturating_sub(HEADER.chars().count()));
     out.push_str(&format!(
@@ -997,10 +1041,15 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
     ));
     for line in &wrapped_lines {
         let pad = " ".repeat(inner_width.saturating_sub(line.chars().count()));
-        out.push_str(&format!(
-            "{ANSI_GOLD}║ {ANSI_WHITE}{}{pad}{ANSI_GOLD} ║{ANSI_RESET}\n",
-            &**line
-        ));
+        out.push_str(ANSI_GOLD);
+        out.push_str("║ ");
+        out.push_str(ANSI_WHITE);
+        out.push_str(line);
+        out.push_str(&pad);
+        out.push_str(ANSI_GOLD);
+        out.push_str(" ║");
+        out.push_str(ANSI_RESET);
+        out.push('\n');
     }
     out.push_str(&format!("{ANSI_GOLD}╚{horiz}╝{ANSI_RESET}"));
     out

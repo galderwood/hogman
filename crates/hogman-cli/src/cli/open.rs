@@ -35,7 +35,7 @@ use hogman_dag::{
     wrap_gmk,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
@@ -53,7 +53,10 @@ use super::{CliContext, note_implicit_pen};
 
 const DOOR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const DOOR_MEMBER_DEVICE_ADD_TTL_SECS: u64 = 24 * 3600;
+const DOOR_COMMIT_TTL_MARGIN_SECS: u64 = 30;
 const MAX_CHALLENGE_ATTEMPTS: u8 = 3;
+const POST_APPEND_MAX_RETRIES: usize = 2;
+const POST_APPEND_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 /// Resolves `--for` / `--no-timeout` into `max_duration_secs` (rejects malformed or over-7d values).
 pub(crate) fn resolve_door_duration(
@@ -108,22 +111,60 @@ impl PinnedKnock {
         now_mono >= self.first_seen + Duration::from_secs(DOOR_KNOCK_TTL_SECS)
             || now_unix >= self.expires_at
     }
+
+    fn has_commit_margin(&self, now_mono: tokio::time::Instant, now_unix: u64) -> bool {
+        let margin = Duration::from_secs(DOOR_COMMIT_TTL_MARGIN_SECS);
+        let mono_remaining = (self.first_seen + Duration::from_secs(DOOR_KNOCK_TTL_SECS))
+            .saturating_duration_since(now_mono);
+        mono_remaining >= margin
+            && self.expires_at.saturating_sub(now_unix) >= DOOR_COMMIT_TTL_MARGIN_SECS
+    }
 }
 
-/// Shared liveness state between the heartbeat task and the foreground door loop (`S4`).
+/// Shared liveness state between the heartbeat task, Ctrl-C watcher, and foreground door loop (`S4`).
 #[derive(Clone)]
 pub(crate) struct DoorLiveness {
-    pub heartbeat_alive: Arc<AtomicBool>,
-    pub door_closed_notify: Arc<Notify>,
+    pub open_rx: watch::Receiver<bool>,
+    pub ctrl_c_flag: Arc<AtomicBool>,
     pub deadline: Option<tokio::time::Instant>,
 }
 
 impl DoorLiveness {
     fn is_still_open(&self) -> bool {
-        self.heartbeat_alive.load(Ordering::SeqCst)
+        *self.open_rx.borrow()
+            && !self.ctrl_c_flag.load(Ordering::SeqCst)
             && self
                 .deadline
                 .is_none_or(|dl| tokio::time::Instant::now() < dl)
+    }
+
+    async fn wait_closed(&self) -> &'static str {
+        let mut rx = self.open_rx.clone();
+        loop {
+            if !*rx.borrow_and_update() || self.ctrl_c_flag.load(Ordering::SeqCst) {
+                return if self.ctrl_c_flag.load(Ordering::SeqCst) {
+                    "closed by Ctrl-C"
+                } else {
+                    "door closed by registry or heartbeat failure"
+                };
+            }
+            if rx.changed().await.is_err() {
+                return "door closed by registry or heartbeat failure";
+            }
+        }
+    }
+
+    fn closed_reason(&self) -> &'static str {
+        if self.ctrl_c_flag.load(Ordering::SeqCst) {
+            "closed by Ctrl-C"
+        } else if self
+            .deadline
+            .is_some_and(|dl| tokio::time::Instant::now() >= dl)
+        {
+            "door duration reached"
+        } else {
+            "heartbeat ended or door closed"
+        }
     }
 }
 
@@ -146,33 +187,33 @@ async fn read_prompt_line_cancelable<IO: ApprovePromptIo>(
     use_stdin_blocking: bool,
 ) -> anyhow::Result<PromptReadOutcome> {
     if !liveness.is_still_open() {
-        return Ok(PromptReadOutcome::DoorClosed(
-            "door closed or expired before prompt",
-        ));
+        return Ok(PromptReadOutcome::DoorClosed(liveness.closed_reason()));
     }
     io.write_prompt(prompt_text)?;
     if !use_stdin_blocking {
         return Ok(PromptReadOutcome::Line(io.read_line()?));
     }
-    let mut read_task = tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        let n = std::io::stdin().lock().read_line(&mut line)?;
-        if n == 0 {
-            Ok::<_, std::io::Error>(None)
-        } else {
-            Ok(Some(line))
-        }
-    });
+    // Detached OS thread so dropping the Tokio runtime after Ctrl-C/deadline/close never blocks
+    // waiting for Enter on stdin (matching `read_secret_line_no_echo`).
+    let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<Option<String>>>();
+    std::thread::Builder::new()
+        .name("hogman-door-stdin".to_owned())
+        .spawn(move || {
+            let mut line = String::new();
+            let res = std::io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map(|n| if n == 0 { None } else { Some(line) });
+            let _ = tx.send(res);
+        })
+        .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
     tokio::select! {
-        res = &mut read_task => {
-            let line = res.context("stdin reader task panicked")??;
+        res = rx => {
+            let line = res.context("stdin reader thread exited without sending")??;
             Ok(PromptReadOutcome::Line(line))
         }
-        _ = tokio::signal::ctrl_c() => {
-            Ok(PromptReadOutcome::DoorClosed("closed by Ctrl-C"))
-        }
-        _ = liveness.door_closed_notify.notified() => {
-            Ok(PromptReadOutcome::DoorClosed("door closed by registry or heartbeat failure"))
+        reason = liveness.wait_closed() => {
+            Ok(PromptReadOutcome::DoorClosed(reason))
         }
         _ = wait_for_deadline(liveness.deadline) => {
             Ok(PromptReadOutcome::DoorClosed("door duration reached"))
@@ -434,15 +475,31 @@ pub(super) async fn run_open(
     println!("  Press Ctrl-C at any time to close this door immediately.");
     println!();
 
-    // Heartbeat task (monotonic seq=1,2,... every 20s) with shared liveness signaling (`S4`).
-    let heartbeat_alive = Arc::new(AtomicBool::new(true));
-    let door_closed_notify = Arc::new(Notify::new());
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    // Heartbeat task (monotonic seq=1,2,... every 20s) + persistent Ctrl-C watcher backed by a
+    // race-free watch channel (`S4`).
+    let (open_tx, open_rx) = watch::channel(true);
+    let ctrl_c_flag = Arc::new(AtomicBool::new(false));
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let cc_flag = Arc::clone(&ctrl_c_flag);
+    let cc_open_tx = open_tx.clone();
+    let mut cc_stop_rx = stop_rx.clone();
+    let cc_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = cc_stop_rx.changed() => {}
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    cc_flag.store(true, Ordering::SeqCst);
+                    let _ = cc_open_tx.send(false);
+                }
+            }
+        }
+    });
+
     let hb_client = client.clone();
     let hb_sk = sk_auth.clone();
     let hb_gid = rec.group_id;
-    let hb_alive = Arc::clone(&heartbeat_alive);
-    let hb_notify = Arc::clone(&door_closed_notify);
+    let hb_open_tx = open_tx.clone();
     let hb_task = tokio::spawn(async move {
         let mut seq: u64 = 0;
         let mut interval = tokio::time::interval(Duration::from_secs(DOOR_HEARTBEAT_INTERVAL_SECS));
@@ -472,14 +529,13 @@ pub(super) async fn run_open(
                 }
             }
         }
-        hb_alive.store(false, Ordering::SeqCst);
-        hb_notify.notify_waiters();
+        let _ = hb_open_tx.send(false);
     });
 
     let deadline = max_duration_secs.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
     let liveness = DoorLiveness {
-        heartbeat_alive,
-        door_closed_notify,
+        open_rx,
+        ctrl_c_flag,
         deadline,
     };
     let mut pinned_knocks: HashMap<String, PinnedKnock> = HashMap::new();
@@ -487,21 +543,13 @@ pub(super) async fn run_open(
     let mut null_prompt_io = NullPromptIo;
 
     let exit_reason = loop {
-        if !liveness.heartbeat_alive.load(Ordering::SeqCst) {
-            break "heartbeat ended or door closed";
-        }
-        if let Some(dl) = liveness.deadline
-            && tokio::time::Instant::now() >= dl
-        {
-            break "door duration reached";
+        if !liveness.is_still_open() {
+            break liveness.closed_reason();
         }
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                break "closed by Ctrl-C";
-            }
-            _ = liveness.door_closed_notify.notified() => {
-                break "door closed by registry or heartbeat failure";
+            reason = liveness.wait_closed() => {
+                break reason;
             }
             _ = wait_for_deadline(liveness.deadline) => {
                 break "door duration reached";
@@ -509,8 +557,8 @@ pub(super) async fn run_open(
             _ = tokio::time::sleep(DOOR_POLL_INTERVAL) => {}
         }
 
-        if !liveness.heartbeat_alive.load(Ordering::SeqCst) {
-            break "heartbeat ended or door closed";
+        if !liveness.is_still_open() {
+            break liveness.closed_reason();
         }
 
         let knocks = match client
@@ -551,7 +599,9 @@ pub(super) async fn run_open(
     };
 
     let _ = stop_tx.send(true);
+    let _ = open_tx.send(false);
     let _ = hb_task.await;
+    let _ = cc_task.await;
     let close_payload = CloseDoorPayload {
         group_id: rec.group_id,
         window_id,
@@ -565,8 +615,8 @@ pub(super) async fn run_open(
     Ok(())
 }
 
-/// Placeholder `ApprovePromptIo` used when `use_stdin_blocking == true` so stdin reads run inside
-/// `tokio::task::spawn_blocking` and race against Ctrl-C / deadline / heartbeat shutdown (`S4`).
+/// Placeholder `ApprovePromptIo` used when `use_stdin_blocking == true` so stdin reads run on a
+/// detached OS thread and race against Ctrl-C / deadline / heartbeat shutdown (`S4`).
 struct NullPromptIo;
 
 impl ApprovePromptIo for NullPromptIo {
@@ -844,6 +894,7 @@ pub(crate) async fn process_door_poll<IO: ApprovePromptIo>(
                         .await;
                     continue;
                 }
+                let mut committed_to_layer0 = false;
                 let res = handle_revealed_knock(
                     store,
                     keychain,
@@ -862,6 +913,7 @@ pub(crate) async fn process_door_poll<IO: ApprovePromptIo>(
                     use_color,
                     use_stdin_blocking,
                     io,
+                    &mut committed_to_layer0,
                 )
                 .await;
                 match res {
@@ -870,24 +922,34 @@ pub(crate) async fn process_door_poll<IO: ApprovePromptIo>(
                         return Ok(PollOutcome::CloseDoor(reason));
                     }
                     Err(err) => {
-                        eprintln!(
-                            "{}",
-                            style::warn(&format!("Knock rejected: {err}"), use_color)
-                        );
-                        let _ = client
-                            .resolve_door_knock(
-                                sk_auth,
-                                &rec.group_id,
-                                window_id,
-                                &knock.knock_id_hex,
-                                "rejected",
-                                Some("verification failed or rejected by opener"),
-                                None,
-                                None,
-                                &[],
-                                None,
-                            )
-                            .await;
+                        if committed_to_layer0 {
+                            eprintln!(
+                                "{}",
+                                style::warn(
+                                    "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
+                                    use_color
+                                )
+                            );
+                        } else {
+                            eprintln!(
+                                "{}",
+                                style::warn(&format!("Knock rejected: {err}"), use_color)
+                            );
+                            let _ = client
+                                .resolve_door_knock(
+                                    sk_auth,
+                                    &rec.group_id,
+                                    window_id,
+                                    &knock.knock_id_hex,
+                                    "rejected",
+                                    Some("verification failed or rejected by opener"),
+                                    None,
+                                    None,
+                                    &[],
+                                    None,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -950,6 +1012,7 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
     use_color: bool,
     use_stdin_blocking: bool,
     io: &mut IO,
+    committed_to_layer0: &mut bool,
 ) -> anyhow::Result<KnockStepOutcome> {
     if !is_valid_knock_id_hex(&knock.knock_id_hex) {
         bail!("invalid knock_id format");
@@ -1224,50 +1287,7 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                 return Ok(KnockStepOutcome::Done);
             }
 
-            // S4: Re-check door deadline & heartbeat liveness immediately before committing AddDevice.
-            if !liveness.is_still_open() {
-                let msg =
-                    "door closed or expired before approval completed; please re-run `hogman join`";
-                eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::DoorClosed("door closed during approval"));
-            }
-
-            // S5: Re-check knock TTL immediately before committing AddDevice.
-            if pinned.is_expired(tokio::time::Instant::now(), current_unix_secs_u64()) {
-                let msg = "knock expired while awaiting approval; please re-run `hogman join`";
-                eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::Done);
-            }
-
-            // S2: Re-refresh Layer-0 + encrypted directory immediately before AddDevice + publish
+            // S2: Re-refresh Layer-0 + encrypted directory before AddDevice + publish
             // so mid-door added members are never collided with or dropped.
             let (commit_state, _) =
                 sync_authority_state_from_registry(store, client, sk_auth, &rec.group_id).await?;
@@ -1368,12 +1388,71 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                 })),
             }
             .sign(sk_auth)?;
+
+            // S4: Re-check door deadline & heartbeat/Ctrl-C liveness immediately before committing AddDevice.
+            if !liveness.is_still_open() {
+                let msg =
+                    "door closed or expired before approval completed; please re-run `hogman join`";
+                eprintln!("{}", style::warn(msg, use_color));
+                let _ = client
+                    .resolve_door_knock(
+                        sk_auth,
+                        &rec.group_id,
+                        window_id,
+                        &knock.knock_id_hex,
+                        "rejected",
+                        Some(msg),
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .await;
+                return Ok(KnockStepOutcome::DoorClosed(liveness.closed_reason()));
+            }
+
+            // S5: Require >= DOOR_COMMIT_TTL_MARGIN_SECS remaining immediately before committing AddDevice.
+            if !pinned.has_commit_margin(tokio::time::Instant::now(), current_unix_secs_u64()) {
+                let msg = format!(
+                    "knock is too close to expiry (<{DOOR_COMMIT_TTL_MARGIN_SECS}s remaining); please re-run `hogman join`"
+                );
+                eprintln!("{}", style::warn(&msg, use_color));
+                let _ = client
+                    .resolve_door_knock(
+                        sk_auth,
+                        &rec.group_id,
+                        window_id,
+                        &knock.knock_id_hex,
+                        "rejected",
+                        Some(&msg),
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .await;
+                return Ok(KnockStepOutcome::Done);
+            }
+
             state.apply_entry(add_entry.clone(), None)?;
             store.persist_pending_op(&add_entry)?;
             client
                 .append_entry(sk_auth, &rec.group_id, &add_entry, None, &[])
                 .await?;
-            store.clear_pending_op(&rec.group_id, add_entry.body.seq)?;
+            // Layer-0 commit succeeded: NEVER send "rejected" on any subsequent error.
+            *committed_to_layer0 = true;
+
+            let mut post_append_incomplete = false;
+            if let Err(err) = store.clear_pending_op(&rec.group_id, add_entry.body.seq) {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Warning: failed clearing pending op: {err}"),
+                        use_color
+                    )
+                );
+                post_append_incomplete = true;
+            }
 
             hydrated.snapshot.members.insert(
                 pk_joiner,
@@ -1382,52 +1461,135 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                     device_name: meta.device_name.clone(),
                 },
             );
-            let published = publish_directory_with_state(
-                store,
-                keychain,
-                state,
-                Some(client),
-                sk_auth,
-                hydrated.snapshot.clone(),
-                hydrated.dir_seq,
-            )
-            .await
-            .context("failed publishing updated directory snapshot")?;
-            hydrated.dir_seq = published.dir_seq;
-            store.save_pen_authority_log(state)?;
-            store.mutate_pen_atomic(&rec.group_id, |r| {
+            let mut published_dir_seq: Option<u64> = None;
+            let mut last_dir_err = None;
+            for attempt in 0..=POST_APPEND_MAX_RETRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(POST_APPEND_RETRY_DELAY).await;
+                }
+                match publish_directory_with_state(
+                    store,
+                    keychain,
+                    state,
+                    Some(client),
+                    sk_auth,
+                    hydrated.snapshot.clone(),
+                    hydrated.dir_seq,
+                )
+                .await
+                {
+                    Ok(published) => {
+                        hydrated.dir_seq = published.dir_seq;
+                        published_dir_seq = Some(published.dir_seq);
+                        last_dir_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_dir_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = last_dir_err {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Warning: failed publishing updated directory snapshot: {err}"),
+                        use_color
+                    )
+                );
+                post_append_incomplete = true;
+            }
+
+            if let Err(err) = store.save_pen_authority_log(state) {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Warning: failed saving local authority log: {err}"),
+                        use_color
+                    )
+                );
+                post_append_incomplete = true;
+            }
+            if let Err(err) = store.mutate_pen_atomic(&rec.group_id, |r| {
                 r.record_verified_authority_head(state);
-                r.directory = Some(hydrated.snapshot.clone());
-                r.directory_seq = published.dir_seq;
+                if let Some(dir_seq) = published_dir_seq {
+                    r.directory = Some(hydrated.snapshot.clone());
+                    r.directory_seq = dir_seq;
+                }
                 Ok(())
-            })?;
+            }) {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Warning: failed updating local pen record: {err}"),
+                        use_color
+                    )
+                );
+                post_append_incomplete = true;
+            }
 
             let relay_urls: Vec<String> = rec
                 .allowed_relay_urls
                 .iter()
                 .map(|u| u.to_string())
                 .collect();
-            client
-                .resolve_door_knock(
-                    sk_auth,
-                    &rec.group_id,
-                    window_id,
-                    &knock.knock_id_hex,
-                    "approved",
-                    Some("approved"),
-                    Some(&rec.pen_slug),
-                    Some(&rec.pen_apex),
-                    &relay_urls,
-                    None,
-                )
-                .await?;
-            println!(
-                "{}",
-                style::ok(
-                    &format!("Approved '{safe_handle}' ({safe_dev})."),
-                    use_color
-                )
-            );
+            let mut last_resolve_err = None;
+            for attempt in 0..=POST_APPEND_MAX_RETRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(POST_APPEND_RETRY_DELAY).await;
+                }
+                match client
+                    .resolve_door_knock(
+                        sk_auth,
+                        &rec.group_id,
+                        window_id,
+                        &knock.knock_id_hex,
+                        "approved",
+                        Some("approved"),
+                        Some(&rec.pen_slug),
+                        Some(&rec.pen_apex),
+                        &relay_urls,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        last_resolve_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_resolve_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = last_resolve_err {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Warning: failed resolving approved knock: {err}"),
+                        use_color
+                    )
+                );
+                post_append_incomplete = true;
+            }
+
+            if post_append_incomplete {
+                println!(
+                    "{}",
+                    style::warn(
+                        "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
+                        use_color
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    style::ok(
+                        &format!("Approved '{safe_handle}' ({safe_dev})."),
+                        use_color
+                    )
+                );
+            }
         }
         DoorOpenerKind::Member => {
             // Low #6: Non-owner-key devices (including cold-owner --client-only laptops) cannot
@@ -1561,49 +1723,6 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                 return Ok(KnockStepOutcome::Done);
             }
 
-            // S4: Re-check door deadline & heartbeat liveness immediately before registering v2 envelope.
-            if !liveness.is_still_open() {
-                let msg =
-                    "door closed or expired before approval completed; please re-run `hogman join`";
-                eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::DoorClosed("door closed during approval"));
-            }
-
-            // S5: Re-check knock TTL immediately before registering v2 envelope.
-            if pinned.is_expired(tokio::time::Instant::now(), current_unix_secs_u64()) {
-                let msg = "knock expired while awaiting approval; please re-run `hogman join`";
-                eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::Done);
-            }
-
             let owner_ek = hydrated
                 .snapshot
                 .owner_ek
@@ -1638,6 +1757,51 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                 sk_transport,
                 expires_at_unix,
             )?;
+
+            // S4: Re-check door deadline & heartbeat/Ctrl-C liveness immediately before registering v2 envelope.
+            if !liveness.is_still_open() {
+                let msg =
+                    "door closed or expired before approval completed; please re-run `hogman join`";
+                eprintln!("{}", style::warn(msg, use_color));
+                let _ = client
+                    .resolve_door_knock(
+                        sk_auth,
+                        &rec.group_id,
+                        window_id,
+                        &knock.knock_id_hex,
+                        "rejected",
+                        Some(msg),
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .await;
+                return Ok(KnockStepOutcome::DoorClosed(liveness.closed_reason()));
+            }
+
+            // S5: Require >= DOOR_COMMIT_TTL_MARGIN_SECS remaining immediately before registering v2 envelope.
+            if !pinned.has_commit_margin(tokio::time::Instant::now(), current_unix_secs_u64()) {
+                let msg = format!(
+                    "knock is too close to expiry (<{DOOR_COMMIT_TTL_MARGIN_SECS}s remaining); please re-run `hogman join`"
+                );
+                eprintln!("{}", style::warn(&msg, use_color));
+                let _ = client
+                    .resolve_door_knock(
+                        sk_auth,
+                        &rec.group_id,
+                        window_id,
+                        &knock.knock_id_hex,
+                        "rejected",
+                        Some(&msg),
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .await;
+                return Ok(KnockStepOutcome::Done);
+            }
             let reg_resp = client
                 .register_door_device_add_invite(
                     sk_transport,
@@ -1744,6 +1908,8 @@ mod tests {
         entries: Vec<hogman_dag::SignedLogEntry>,
         directory_cbor: Option<Vec<u8>>,
         challenge_fail_remaining: usize,
+        dir_put_fail_remaining: usize,
+        resolve_approved_fail_remaining: usize,
         challenge_nonces: Vec<(String, String)>,
         resolved: Vec<(String, String, Option<String>)>,
         device_add_invites: Vec<String>,
@@ -1839,13 +2005,26 @@ mod tests {
                         let dir_seq = signed.body.dir_seq;
                         let owner_epoch = signed.body.owner_epoch;
                         let gmk_epoch = signed.body.gmk_epoch;
-                        st.lock().unwrap().directory_cbor = Some(body.to_vec());
-                        Json(serde_json::json!({
-                            "ok": true,
-                            "owner_epoch": owner_epoch,
-                            "gmk_epoch": gmk_epoch,
-                            "dir_seq": dir_seq,
-                        }))
+                        let mut guard = st.lock().unwrap();
+                        if guard.dir_put_fail_remaining > 0 {
+                            guard.dir_put_fail_remaining -= 1;
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "dir publish unavailable" })),
+                            )
+                                .into_response();
+                        }
+                        guard.directory_cbor = Some(body.to_vec());
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "owner_epoch": owner_epoch,
+                                "gmk_epoch": gmk_epoch,
+                                "dir_seq": dir_seq,
+                            })),
+                        )
+                            .into_response()
                     },
                 ),
             )
@@ -1878,8 +2057,17 @@ mod tests {
                      Json(body): Json<serde_json::Value>| async move {
                         let status = body["status"].as_str().unwrap_or_default().to_owned();
                         let msg = body["message"].as_str().map(str::to_owned);
-                        st.lock().unwrap().resolved.push((kid, status, msg));
-                        Json(serde_json::json!({ "ok": true }))
+                        let mut guard = st.lock().unwrap();
+                        if status == "approved" && guard.resolve_approved_fail_remaining > 0 {
+                            guard.resolve_approved_fail_remaining -= 1;
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "resolve unavailable" })),
+                            )
+                                .into_response();
+                        }
+                        guard.resolved.push((kid, status, msg));
+                        (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
                     },
                 ),
             )
@@ -2191,11 +2379,26 @@ mod tests {
     }
 
     fn open_liveness(deadline: Option<tokio::time::Instant>) -> DoorLiveness {
+        let (_tx, rx) = watch::channel(true);
         DoorLiveness {
-            heartbeat_alive: Arc::new(AtomicBool::new(true)),
-            door_closed_notify: Arc::new(Notify::new()),
+            open_rx: rx,
+            ctrl_c_flag: Arc::new(AtomicBool::new(false)),
             deadline,
         }
+    }
+
+    fn open_liveness_with_tx(
+        deadline: Option<tokio::time::Instant>,
+    ) -> (DoorLiveness, watch::Sender<bool>) {
+        let (tx, rx) = watch::channel(true);
+        (
+            DoorLiveness {
+                open_rx: rx,
+                ctrl_c_flag: Arc::new(AtomicBool::new(false)),
+                deadline,
+            },
+            tx,
+        )
     }
 
     #[test]
@@ -2729,11 +2932,10 @@ mod tests {
         let exp = unix_now_secs() + 120;
         let mut pinned = HashMap::new();
         let mut handled = BTreeSet::new();
-        let liveness = open_liveness(None);
-        let hb_flag = Arc::clone(&liveness.heartbeat_alive);
+        let (liveness, open_tx) = open_liveness_with_tx(None);
         let mut io = ScriptedIo::with_answers(&["y"]);
         io.on_read = Some(Box::new(move || {
-            hb_flag.store(false, Ordering::SeqCst);
+            let _ = open_tx.send(false);
         }));
 
         process_door_poll(
@@ -3106,5 +3308,331 @@ mod tests {
             fx.mock_state.lock().unwrap().resolved[0].1,
             "pending_owner_approval"
         );
+    }
+
+    #[tokio::test]
+    async fn b1_rejects_consistent_swapped_commitment_after_challenge() {
+        let mut fx = setup_fixture("b1-consistent-swap").await;
+        let k = build_knock(&fx, "alice", "Phone");
+        let exp = unix_now_secs() + 120;
+        let mut pinned = HashMap::new();
+        let mut handled = BTreeSet::new();
+        let liveness = open_liveness(None);
+        let mut io = ScriptedIo::with_answers(&["y"]);
+
+        process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![committed_view(&k, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        let n_o = pinned[&k.knock_id_hex].n_o;
+
+        // Core grinding attack: attacker constructs a different, internally consistent C' over
+        // attacker (pk_M, kem_M, n_M, sealed_meta_cbor_M) with valid PoP and device_pop.
+        let sk_m = Ed25519SecretKey::generate().unwrap();
+        let kem_m = HybridKemKeyPair::generate().unwrap();
+        let kem_m_pub = kem_m.public_key().unwrap();
+        let n_m: [u8; 32] = random_bytes().unwrap();
+        let meta_m = DoorKnockMeta::validated("mallory", "GrindDevice").unwrap();
+        let sealed_m = seal_door_knock_meta(
+            &meta_m,
+            &fx.door_kem.public_key().unwrap(),
+            &fx.rec.group_id,
+            &fx.window_id,
+            &k.knock_id,
+        )
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+        let c_prime =
+            compute_door_knock_commitment(&sk_m.public_key(), &kem_m_pub, &n_m, &sealed_m).unwrap();
+        let pop_m = sign_door_knock_pop(&sk_m, &fx.window_id, &k.knock_id, &c_prime);
+        let device_pop_m = sign_device_pop(&sk_m, &fx.rec.group_id, &kem_m_pub).unwrap();
+        assert_ne!(c_prime, k.commitment);
+
+        let swapped_view = DoorKnockView {
+            knock_id_hex: k.knock_id_hex.clone(),
+            commitment_hex: hex::encode(c_prime),
+            sealed_meta_cbor_hex: hex::encode(&sealed_m),
+            state: "waiting_approval".to_owned(),
+            n_opener_hex: Some(hex::encode(n_o)),
+            pk_joiner_hex: Some(sk_m.public_key().to_hex()),
+            joiner_kem_pub_cbor_hex: Some(hex::encode(kem_m_pub.to_canonical_cbor().unwrap())),
+            n_j_hex: Some(hex::encode(n_m)),
+            pop_sig_hex: Some(hex::encode(pop_m.as_bytes())),
+            device_pop_sig_hex: Some(hex::encode(device_pop_m.signature.as_bytes())),
+            expires_at_unix: exp,
+        };
+
+        process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![swapped_view],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !fx.state
+                .active_devices()
+                .contains_key(&k.sk_joiner.public_key())
+        );
+        assert!(!fx.state.active_devices().contains_key(&sk_m.public_key()));
+        let resolved = fx.mock_state.lock().unwrap().resolved.clone();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].1, "rejected");
+    }
+
+    #[tokio::test]
+    async fn post_append_failures_never_send_rejected() {
+        // Case 1: directory publish fails on all attempts after AddDevice append succeeded.
+        let mut fx = setup_fixture("post-append-dir-fail").await;
+        fx.mock_state.lock().unwrap().dir_put_fail_remaining = 10;
+        let k = build_knock(&fx, "alice", "Phone");
+        let exp = unix_now_secs() + 120;
+        let mut pinned = HashMap::new();
+        let mut handled = BTreeSet::new();
+        let liveness = open_liveness(None);
+        let mut io = ScriptedIo::with_answers(&["y"]);
+
+        process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![committed_view(&k, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        let n_o = pinned[&k.knock_id_hex].n_o;
+        let out = process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![revealed_view(&k, &n_o, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, PollOutcome::Continue);
+        assert!(
+            fx.state
+                .active_devices()
+                .contains_key(&k.sk_joiner.public_key())
+        );
+        let resolved = fx.mock_state.lock().unwrap().resolved.clone();
+        assert!(
+            resolved.iter().all(|(_, status, _)| status != "rejected"),
+            "must never send rejected after AddDevice append: {resolved:?}"
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].1, "approved");
+
+        // Case 2: resolve("approved") fails on all attempts after AddDevice append succeeded.
+        let mut fx2 = setup_fixture("post-append-resolve-fail").await;
+        fx2.mock_state
+            .lock()
+            .unwrap()
+            .resolve_approved_fail_remaining = 10;
+        let k2 = build_knock(&fx2, "carol", "Laptop");
+        let mut pinned2 = HashMap::new();
+        let mut handled2 = BTreeSet::new();
+        let liveness2 = open_liveness(None);
+        let mut io2 = ScriptedIo::with_answers(&["y"]);
+
+        process_door_poll(
+            &mut fx2.store,
+            &fx2.keychain,
+            &fx2.client,
+            &fx2.rec,
+            &mut fx2.state,
+            &mut fx2.hydrated,
+            DoorOpenerKind::Owner,
+            &fx2.sk_owner,
+            &fx2.sk_owner_transport,
+            &fx2.door_kem,
+            &fx2.window_id,
+            vec![committed_view(&k2, exp)],
+            &mut pinned2,
+            &mut handled2,
+            &liveness2,
+            false,
+            false,
+            &mut io2,
+        )
+        .await
+        .unwrap();
+        let n_o2 = pinned2[&k2.knock_id_hex].n_o;
+        let out2 = process_door_poll(
+            &mut fx2.store,
+            &fx2.keychain,
+            &fx2.client,
+            &fx2.rec,
+            &mut fx2.state,
+            &mut fx2.hydrated,
+            DoorOpenerKind::Owner,
+            &fx2.sk_owner,
+            &fx2.sk_owner_transport,
+            &fx2.door_kem,
+            &fx2.window_id,
+            vec![revealed_view(&k2, &n_o2, exp)],
+            &mut pinned2,
+            &mut handled2,
+            &liveness2,
+            false,
+            false,
+            &mut io2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2, PollOutcome::Continue);
+        assert!(
+            fx2.state
+                .active_devices()
+                .contains_key(&k2.sk_joiner.public_key())
+        );
+        let resolved2 = fx2.mock_state.lock().unwrap().resolved.clone();
+        assert!(
+            resolved2.is_empty(),
+            "must never send rejected when resolve(approved) fails: {resolved2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s5_commit_ttl_margin_refuses_under_30s_remaining() {
+        let mut fx = setup_fixture("s5-margin").await;
+        let k = build_knock(&fx, "alice", "Phone");
+        let exp = unix_now_secs() + (DOOR_COMMIT_TTL_MARGIN_SECS as i64) - 5;
+        let mut pinned = HashMap::new();
+        let mut handled = BTreeSet::new();
+        let liveness = open_liveness(None);
+        let mut io = ScriptedIo::with_answers(&["y"]);
+
+        process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![committed_view(&k, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        let n_o = pinned[&k.knock_id_hex].n_o;
+        let out = process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![revealed_view(&k, &n_o, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, PollOutcome::Continue);
+        assert!(
+            !fx.state
+                .active_devices()
+                .contains_key(&k.sk_joiner.public_key())
+        );
+        let resolved = fx.mock_state.lock().unwrap().resolved.clone();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].1, "rejected");
+        assert!(resolved[0].2.as_deref().unwrap().contains("hogman join"));
+    }
+
+    #[tokio::test]
+    async fn watch_liveness_delivers_prior_close_and_ctrl_c_without_missed_wakeup() {
+        let (liveness, tx) = open_liveness_with_tx(None);
+        // Signal close AND Ctrl-C BEFORE anyone awaits wait_closed().
+        liveness.ctrl_c_flag.store(true, Ordering::SeqCst);
+        let _ = tx.send(false);
+        assert!(!liveness.is_still_open());
+        let reason = tokio::time::timeout(Duration::from_millis(200), liveness.wait_closed())
+            .await
+            .expect("wait_closed must return immediately without missed wakeup");
+        assert_eq!(reason, "closed by Ctrl-C");
     }
 }

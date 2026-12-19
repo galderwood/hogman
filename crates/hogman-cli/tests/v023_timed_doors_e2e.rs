@@ -1387,3 +1387,328 @@ async fn low1_and_low2_registry_client_rejects_bad_ids_and_reads_large_knocks_li
     assert_eq!(listed.len(), 10);
     srv.abort();
 }
+
+#[tokio::test]
+async fn owner_door_join_after_rotate_owner_pins_true_genesis_pk_owner() {
+    let tmp = make_temp_dir("owner-rotated-e2e");
+    let bob_dir = tmp.join("bob");
+    let reg_state = Arc::new(Mutex::new(DoorTestRegistryState::default()));
+    let (reg_url, srv) = start_door_registry(Arc::clone(&reg_state)).await;
+
+    let orig_owner = Ed25519SecretKey::generate().unwrap();
+    let new_owner = Ed25519SecretKey::generate().unwrap();
+    let (gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
+        &orig_owner.public_key(),
+        hogman_dag::WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let orig_owner_kem = HybridKemKeyPair::generate().unwrap();
+    let orig_owner_ek = orig_owner_kem.public_key().unwrap();
+    let new_owner_kem = HybridKemKeyPair::generate().unwrap();
+    let new_owner_ek = new_owner_kem.public_key().unwrap();
+    let new_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&new_owner_ek).unwrap();
+    let gmk1 = hogman_dag::Gmk::generate().unwrap();
+    let gmk2 = hogman_dag::Gmk::generate().unwrap();
+
+    let dir1 = hogman_dag::DirectorySnapshot {
+        pen_name: "Rotated Pen".to_owned(),
+        pen_slug: "rotpen".to_owned(),
+        owner_ek: Some(orig_owner_ek.clone()),
+        ..Default::default()
+    };
+    let owner_wrap1 =
+        wrap_gmk(&gmk1, &orig_owner_ek, &gid, 1, 1, &orig_owner.public_key()).unwrap();
+    let rec_wrap1 = wrap_gmk(
+        &gmk1,
+        &rec_bundle.ek_recovery,
+        &gid,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: hogman_dag::EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: orig_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(owner_wrap1.wrap_alg),
+        op: LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
+            pk_owner: orig_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: orig_owner.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: orig_owner_ek.clone(),
+            initial_device_pop: sign_device_pop(&orig_owner, &gid, &orig_owner_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: owner_wrap1,
+            recovery_wrap: rec_wrap1,
+            key_commit: hogman_dag::compute_key_commit(&gid, 1, 1, &gmk1),
+            directory: hogman_dag::encrypt_directory(
+                &gmk1,
+                &gid,
+                1,
+                1,
+                1,
+                &orig_owner.public_key(),
+                &dir1,
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: hogman_dag::WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                gid,
+                unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(hogman_dag::compute_owner_ek_hash(&orig_owner_ek).unwrap()),
+        })),
+    }
+    .sign(&orig_owner)
+    .unwrap();
+    let genesis_hash = genesis.entry_hash().unwrap();
+
+    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let dir2 = hogman_dag::DirectorySnapshot {
+        pen_name: "Rotated Pen".to_owned(),
+        pen_slug: "rotpen".to_owned(),
+        owner_ek: Some(new_owner_ek.clone()),
+        ..Default::default()
+    };
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: genesis_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(hogman_dag::WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(hogman_dag::RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: new_owner.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: hogman_dag::compute_key_commit(&gid, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rec_bundle.ek_recovery,
+                &gid,
+                2,
+                2,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: hogman_dag::encrypt_directory(
+                &gmk2,
+                &gid,
+                2,
+                2,
+                2,
+                &new_owner.public_key(),
+                &dir2,
+            )
+            .unwrap(),
+            ns1_rotate_sig: hogman_dag::sign_acme_owner_rotate(
+                &rec_bundle.sk_recovery,
+                &gid,
+                2,
+                &new_owner.public_key(),
+            ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                gid,
+                2,
+                1,
+                1,
+                *genesis_hash.as_bytes(),
+                unix_now_secs() - 30,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(new_owner_ek_hash),
+        })),
+    }
+    .sign(&rec_bundle.sk_recovery)
+    .unwrap();
+    state.apply_entry(rotate_entry.clone(), None).unwrap();
+    assert_eq!(state.owner_epoch(), 2);
+    assert_eq!(state.pk_owner(), new_owner.public_key());
+    assert_ne!(orig_owner.public_key(), new_owner.public_key());
+
+    let door_kem = HybridKemKeyPair::generate().unwrap();
+    let window_id: [u8; 16] = random_bytes().unwrap();
+    let open_payload = OpenDoorPayload {
+        group_id: gid,
+        owner_epoch: 2,
+        window_id,
+        opener_kind: DoorOpenerKind::Owner,
+        opener_pubkey: new_owner.public_key(),
+        opener_device_pubkey: new_owner.public_key(),
+        door_kem_pk: door_kem.public_key().unwrap(),
+        opened_at_unix: unix_now_secs(),
+        max_duration_secs: Some(300),
+        nonce: random_bytes().unwrap(),
+        genesis_hash,
+        pk_owner: new_owner.public_key(),
+        owner_ek_hash: new_owner_ek_hash,
+    };
+    let sig = sign_open_door(&open_payload, &new_owner).unwrap();
+    let door_code = "mnpq4567";
+    let n_opener: [u8; 32] = random_bytes().unwrap();
+    {
+        let mut guard = reg_state.lock().unwrap();
+        guard
+            .entries
+            .insert(gid.to_hex(), vec![genesis.clone(), rotate_entry.clone()]);
+        guard.doors_by_code.insert(
+            door_code.to_owned(),
+            DoorRecord {
+                group_id: gid,
+                window_id,
+                open_payload_cbor_hex: hex::encode(open_payload.to_canonical_cbor().unwrap()),
+                opener_sig_hex: hex::encode(sig.as_bytes()),
+                hard_expires_at_unix: Some(unix_now_secs() + 300),
+            },
+        );
+        guard.auto_challenge_nonce = Some(n_opener);
+    }
+
+    let reg_url_join = reg_url.clone();
+    let bob_dir_join = bob_dir.clone();
+    let join_task = tokio::spawn(async move {
+        run_hogman_json(
+            &bob_dir_join,
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "join",
+                door_code,
+                "--handle",
+                "bob",
+                "--device-name",
+                "Phone",
+                "--registry",
+                &reg_url_join,
+                "--no-service",
+                "--no-browser-setup",
+            ],
+        )
+        .await
+    });
+
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let revealed = loop {
+        let opt = reg_state
+            .lock()
+            .unwrap()
+            .knocks
+            .values()
+            .find(|k| k.state == "waiting_approval")
+            .cloned();
+        if let Some(k) = opt {
+            break k;
+        }
+        if join_task.is_finished() {
+            let res = join_task.await.unwrap();
+            panic!("join_task finished before waiting_approval: {res:?}");
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for knock reveal"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let pk_joiner = Ed25519PublicKey::from_hex(revealed.pk_joiner_hex.as_deref().unwrap()).unwrap();
+    let joiner_kem_pub = HybridKemPublicKey::from_canonical_cbor(
+        &hex::decode(revealed.joiner_kem_pub_cbor_hex.as_deref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let device_pop = DeviceKeyPop {
+        signature: Ed25519Signature(
+            hex::decode(revealed.device_pop_sig_hex.as_deref().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+    };
+    let device_wrap = wrap_gmk(&gmk2, &joiner_kem_pub, &gid, 2, 2, &pk_joiner).unwrap();
+    let add_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(device_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: pk_joiner,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: joiner_kem_pub,
+            device_pop,
+            is_host: false,
+            device_wrap,
+        })),
+    }
+    .sign(&new_owner)
+    .unwrap();
+    state.apply_entry(add_entry.clone(), None).unwrap();
+
+    let mut updated_dir = dir2.clone();
+    updated_dir.members.insert(
+        pk_joiner,
+        MemberProfile {
+            handle: "bob".to_owned(),
+            device_name: "Phone".to_owned(),
+        },
+    );
+    let signed_dir =
+        SignedDirectorySnapshot::sign(&new_owner, gid, 2, 2, 1, &gmk2, &updated_dir).unwrap();
+    {
+        let mut guard = reg_state.lock().unwrap();
+        guard
+            .entries
+            .get_mut(&gid.to_hex())
+            .unwrap()
+            .push(add_entry);
+        guard
+            .directories
+            .insert(gid.to_hex(), signed_dir.to_canonical_cbor().unwrap());
+        let k = guard.knocks.get_mut(&revealed.knock_id_hex).unwrap();
+        k.state = "approved".to_owned();
+        k.pen_slug = Some("rotpen".to_owned());
+        k.pen_apex = Some("p.hogpen.network".to_owned());
+        k.relay_urls = vec!["https://relay-door.example.test".to_owned()];
+    }
+
+    let join_json = join_task.await.unwrap();
+    assert_eq!(join_json["status"], "approved");
+    assert_eq!(join_json["synced"], true);
+
+    let bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_rec = bob_store.get_pen(&gid).unwrap();
+    assert_eq!(bob_rec.genesis_pk_owner, orig_owner.public_key());
+    assert_eq!(bob_rec.pk_owner, new_owner.public_key());
+    assert_eq!(bob_rec.owner_epoch, 2);
+    assert_eq!(bob_rec.head_seq, 3);
+    drop(bob_store);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

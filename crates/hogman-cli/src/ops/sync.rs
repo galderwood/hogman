@@ -1135,10 +1135,12 @@ async fn maybe_upgrade_legacy_owner_ek(
             %err,
             "legacy owner_ek auto-upgrade deferred; continuing sync"
         );
-        eprintln!(
-            "Warning: legacy owner_ek upgrade deferred for pen '{}': {err}",
-            crate::cli::sanitize_cli_display(&outcome.pen_slug)
-        );
+        if !crate::tui::is_tui_active() {
+            eprintln!(
+                "Warning: legacy owner_ek upgrade deferred for pen '{}': {err}",
+                crate::cli::sanitize_cli_display(&outcome.pen_slug)
+            );
+        }
     }
 }
 
@@ -1279,10 +1281,12 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
                                 committed_owner_ek_hash = %hex::encode(committed_hash),
                                 "Layer-0 committed owner_ek_hash matches neither local active nor pending owner_kem_key; run `hogman recover` to re-key owner_ek"
                             );
-                            eprintln!(
-                                "Warning: pen '{}' already committed a Layer-0 owner_ek_hash that matches neither your active nor pending owner KEM key; run `hogman recover` to re-key owner_ek.",
-                                crate::cli::sanitize_cli_display(&outcome.pen_slug),
-                            );
+                            if !crate::tui::is_tui_active() {
+                                eprintln!(
+                                    "Warning: pen '{}' already committed a Layer-0 owner_ek_hash that matches neither your active nor pending owner KEM key; run `hogman recover` to re-key owner_ek.",
+                                    crate::cli::sanitize_cli_display(&outcome.pen_slug),
+                                );
+                            }
                         }
                         if let Some(ek) = matched_ek
                             && outcome

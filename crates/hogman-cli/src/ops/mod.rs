@@ -6,6 +6,7 @@ mod approve_commit;
 mod cert_status;
 mod device_add;
 mod directory;
+pub mod door;
 mod host_shares;
 mod hostd_config;
 mod invite;

@@ -269,43 +269,61 @@ fn validate_pasted_claim_code(raw: &str) -> anyhow::Result<Zeroizing<String>> {
     validate_pig_claim_code(trimmed)
 }
 
+/// Waits until a duplicated non-regular Unix fd becomes readable.
+///
+/// Immediately returns `Ok(false)` for regular files (`S_ISREG`) to avoid kqueue/epoll hangs on
+/// empty regular files on macOS, and for fds that `pipe::Receiver` cannot register.
 #[cfg(unix)]
-async fn wait_for_readable_fd<T: std::os::unix::io::AsRawFd>(
-    async_fd: &tokio::io::unix::AsyncFd<T>,
-) -> std::io::Result<()> {
-    let guard = async_fd.readable().await?;
-    drop(guard);
-    Ok(())
+async fn wait_readable_non_regular_fd(dup_fd: std::os::fd::OwnedFd) -> std::io::Result<bool> {
+    use tokio::net::unix::pipe::Receiver;
+
+    let file = std::fs::File::from(dup_fd);
+    if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Ok(false);
+    }
+    let dup_fd: std::os::fd::OwnedFd = file.into();
+    let Ok(pipe_rx) = Receiver::from_owned_fd_unchecked(dup_fd) else {
+        return Ok(false);
+    };
+    pipe_rx.readable().await?;
+    Ok(true)
 }
 
 /// Waits for pasted claim-code input without spawning a detached blocking stdin reader thread
 /// while the browser callback race is still active.
 ///
-/// On Unix, registers stdin with `tokio::io::unix::AsyncFd` (pure safe Rust; compatible with
-/// `#![forbid(unsafe_code)]`). If the browser callback wins the `tokio::select!` race, the
-/// `AsyncFd` and `NoEchoGuard` are dropped immediately with zero stdin lock held and zero bytes
-/// consumed, so subsequent prompts (`prompt_pen_name_with_io`) receive the user's first line.
+/// On Unix, duplicates stdin's fd, checks for regular files (`S_ISREG`, avoiding macOS kqueue
+/// hangs on empty regular files), and registers non-regular fds with
+/// `tokio::net::unix::pipe::Receiver::from_owned_fd_unchecked` (pure safe Rust; compatible with
+/// `#![forbid(unsafe_code)]`, does not call `is_pipe` or toggle `O_NONBLOCK`). Dropping the
+/// `Receiver` closes only the duplicated fd, leaving fd 0 open, blocking, and unconsumed so
+/// subsequent prompts (`prompt_pen_name_with_io`) receive the user's first line.
 #[cfg(unix)]
 async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
     use std::io::{IsTerminal, Write};
-    use tokio::io::Interest;
-    use tokio::io::unix::AsyncFd;
+    use std::os::fd::{AsFd, OwnedFd};
+    use tokio::net::unix::pipe::Receiver;
 
     let is_tty = std::io::stdin().is_terminal();
-    // Tokio 1.54+ deprecated `AsyncFd::with_interest` in favor of `unsafe register_with_interest`
-    // because arbitrary `AsRawFd` types could close/swap their fd while registered. `hogman-cli`
-    // enforces `#![forbid(unsafe_code)]`, and `std::io::Stdin` never closes or swaps fd 0.
-    #[allow(deprecated)]
-    let async_fd = match AsyncFd::with_interest(std::io::stdin(), Interest::READABLE) {
+    let dup_fd = match std::io::stdin().as_fd().try_clone_to_owned() {
         Ok(fd) => fd,
-        Err(_) => {
-            // Regular files or `/dev/null` cannot be registered with epoll/kqueue and read
-            // without blocking indefinitely.
-            return read_claim_code_stdin_or_prompt().await;
-        }
+        Err(_) => return read_claim_code_stdin_or_prompt().await,
     };
+    let file = std::fs::File::from(dup_fd);
+    if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        drop(file);
+        return read_claim_code_stdin_or_prompt().await;
+    }
+    let dup_fd: OwnedFd = file.into();
 
     if is_tty {
+        let pipe_rx = match Receiver::from_owned_fd_unchecked(dup_fd) {
+            Ok(rx) => rx,
+            Err(_) => {
+                // Non-pollable fd (e.g. `/dev/null` on some platforms); fall back to direct read.
+                return read_claim_code_stdin_or_prompt().await;
+            }
+        };
         // Hold NoEchoGuard while waiting on the TTY so pasted codes are never echoed,
         // and restore echo immediately on Ctrl-C or when the browser callback drops this future.
         let guard = NoEchoGuard::disable_echo()?;
@@ -317,9 +335,9 @@ async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
         let read_res = tokio::select! {
             biased;
             _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("canceled by interrupt")),
-            ready = wait_for_readable_fd(&async_fd) => {
+            ready = pipe_rx.readable() => {
                 ready?;
-                drop(async_fd);
+                drop(pipe_rx);
                 let line = tokio::task::spawn_blocking(|| {
                     read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
                 })
@@ -333,8 +351,7 @@ async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
         let entered = read_res?;
         validate_pasted_claim_code(&entered)
     } else {
-        wait_for_readable_fd(&async_fd).await?;
-        drop(async_fd);
+        let _ = wait_readable_non_regular_fd(dup_fd).await?;
         read_claim_code_stdin_or_prompt().await
     }
 }
@@ -603,29 +620,28 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn async_fd_callback_win_does_not_steal_subsequent_line() {
+    async fn pipe_receiver_callback_win_does_not_steal_subsequent_line() {
         use std::io::{BufRead, BufReader, Write};
-        use tokio::io::Interest;
-        use tokio::io::unix::AsyncFd;
+        use std::os::fd::AsFd;
+        use tokio::net::unix::pipe::Receiver;
 
         let (read_end, mut write_end) = std::io::pipe().expect("pipe");
-        // `PipeReader` is an owned stdlib fd that never closes/swaps while inside `AsyncFd`.
-        #[allow(deprecated)]
-        let async_fd = AsyncFd::with_interest(read_end, Interest::READABLE).expect("AsyncFd");
+        let dup_fd = read_end.as_fd().try_clone_to_owned().expect("dup read_end");
+        let pipe_rx = Receiver::from_owned_fd_unchecked(dup_fd).expect("pipe Receiver");
 
         let (tx, rx) = oneshot::channel::<&'static str>();
         let _ = tx.send("callback-won");
 
         let winner = tokio::select! {
             res = rx => res.unwrap(),
-            ready = wait_for_readable_fd(&async_fd) => {
+            ready = pipe_rx.readable() => {
                 ready.unwrap();
                 "stdin-won"
             }
         };
         assert_eq!(winner, "callback-won");
 
-        let read_end = async_fd.into_inner();
+        drop(pipe_rx);
         write_end.write_all(b"my-vanity-pen\n").unwrap();
         drop(write_end);
 
@@ -636,15 +652,14 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn async_fd_wakes_on_pasted_claim_code() {
+    async fn pipe_receiver_wakes_on_pasted_claim_code() {
         use std::io::{BufRead, BufReader, Write};
-        use tokio::io::Interest;
-        use tokio::io::unix::AsyncFd;
+        use std::os::fd::AsFd;
+        use tokio::net::unix::pipe::Receiver;
 
         let (read_end, mut write_end) = std::io::pipe().expect("pipe");
-        // `PipeReader` is an owned stdlib fd that never closes/swaps while inside `AsyncFd`.
-        #[allow(deprecated)]
-        let async_fd = AsyncFd::with_interest(read_end, Interest::READABLE).expect("AsyncFd");
+        let dup_fd = read_end.as_fd().try_clone_to_owned().expect("dup read_end");
+        let pipe_rx = Receiver::from_owned_fd_unchecked(dup_fd).expect("pipe Receiver");
         let (_tx, rx) = oneshot::channel::<&'static str>();
 
         let writer = tokio::spawn(async move {
@@ -654,7 +669,7 @@ mod tests {
 
         let winner = tokio::select! {
             res = rx => res.unwrap(),
-            ready = wait_for_readable_fd(&async_fd) => {
+            ready = pipe_rx.readable() => {
                 ready.unwrap();
                 "stdin-won"
             }
@@ -662,10 +677,37 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(winner, "stdin-won");
 
-        let read_end = async_fd.into_inner();
+        drop(pipe_rx);
         let mut line = String::new();
         BufReader::new(read_end).read_line(&mut line).unwrap();
         let code = validate_pasted_claim_code(&line).unwrap();
         assert_eq!(code.as_str(), "PIG-ABCD-EFGH");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_readable_non_regular_fd_skips_empty_regular_file_without_hanging() {
+        use std::os::fd::OwnedFd;
+
+        let path = std::env::temp_dir().join(format!(
+            "hm-empty-regular-fd-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<8>().unwrap())
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp file");
+        let fd: OwnedFd = file.into();
+        let ready =
+            tokio::time::timeout(Duration::from_millis(500), wait_readable_non_regular_fd(fd))
+                .await
+                .expect("empty regular file must return immediately instead of hanging")
+                .expect("wait_readable_non_regular_fd should succeed");
+        let _ = std::fs::remove_file(&path);
+        assert!(!ready, "empty regular file must report false (fallback)");
     }
 }

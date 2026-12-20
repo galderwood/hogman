@@ -17,7 +17,7 @@ async fn async_main() -> anyhow::Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(hogman_cli::tui::tracing_sink::TuiAwareMakeWriter)
         .try_init();
 
     // Multi-call Native Messaging dispatch: when invoked as `hogman-native-host`

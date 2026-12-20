@@ -569,6 +569,16 @@ pub enum Commands {
         #[arg(long)]
         admin: bool,
     },
+
+    /// Open the live pen console (VT100 terminal)
+    Vt100 {
+        /// Initial pen slug to focus (optional; switch pens inside with Tab, 1-9, or /pen)
+        #[arg(long)]
+        pen: Option<String>,
+        /// Periodic state refresh interval in seconds (clamped to 2..=300)
+        #[arg(long, default_value_t = 5)]
+        refresh_secs: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]

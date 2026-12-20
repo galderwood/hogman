@@ -20,11 +20,11 @@
 
 <div id="banner" class="banner" role="alert" hidden></div>
 <div id="perm-row" class="banner" role="status" hidden>
-  <p>Firefox has not granted access to <code>*.pens.hogman.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
+  <p>Firefox has not granted access to <code>*.p.hogpen.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
   <button id="perm-btn" type="button">Grant host permission</button>
 </div>
 <div id="paused-row" class="banner warn" role="status" hidden>
-  Paused: pen sites (<code>*.pens.hogman.network</code>) are blocked until resumed. Ordinary browsing is unaffected.
+  Paused: pen sites (<code>*.p.hogpen.network</code>) are blocked until resumed. Ordinary browsing is unaffected.
 </div>
 <div id="override-row" class="banner warn" role="status" hidden>
   <p id="override-text"></p>
@@ -37,26 +37,23 @@
 <div id="incognito-row" class="banner warn" role="status" hidden>
   Private Windows send pen names to public DNS unless you enable "Run in Private Windows" for Hogman in Add-ons.
 </div>
-
-<div class="dashboard-bar">
-  <a id="open-dashboard" class="dashboard-btn is-disabled" aria-disabled="true" tabindex="-1">Open Dashboard</a>
-  <label id="dashboard-opt-in-row" class="dashboard-opt-in" hidden>
-    <input id="allow-dashboard-toggle" type="checkbox">
-    <span>Enable dashboard in this profile</span>
-  </label>
+<div id="multi-pen-warning" class="banner warn" role="status" hidden>
+  Multiple pens are enabled in this browser profile before <code>*.p.hogpen.network</code> is on the Public Suffix List. Use separate browser profiles for strict cross-pen cookie isolation.
 </div>
 
 <section>
   <div class="row-hdr">
     <h2>Pens in this profile</h2>
+    <a id="all-shares-link" class="all-shares-link" href="home.html" target="_blank" rel="noopener noreferrer" hidden>All Shares</a>
   </div>
-  <p class="muted hint">Blocked by default in each browser profile. Enable only the pens you want to use in this profile.</p>
+  <p class="muted hint">Your first pen is enabled automatically in a new profile. Additional pens start blocked until you enable them.</p>
   <ul id="pen-list" class="pens"></ul>
   <p id="empty" class="muted" hidden>No pens found. Run <code>hogman</code> to join a pen, or <code>hogman browser-setup</code> to register this browser.</p>
 </section>
 
 <footer class="ftr muted">
-  Routes enabled <code>*.pens.hogman.network</code> pens to your local <code>hogman</code> proxy; disabled pens stay blocked, and everything else goes direct (through your VPN if active).
+  <p class="admin-hint">Manage a pen: run <code>hogman vt100</code>.</p>
+  <p>Routes enabled <code>*.p.hogpen.network</code> pens to your local <code>hogman</code> proxy; disabled pens stay blocked, and everything else goes direct (through your VPN if active).</p>
 </footer>
 
 <script type="module" src="popup.js"></script>

@@ -1065,7 +1065,7 @@ jobs:
         self.assertIn("on.workflow_dispatch", proc.stderr)
 
     def test_reject_missing_paths_ignore_on_required_check_workflows(self) -> None:
-        for wf_name in ("e2e.yml", "security.yml", "vuln.yml"):
+        for wf_name in ("ci.yml", "security.yml"):
             wfs = self._copy_real_workflows()
             target = wfs / wf_name
             text = target.read_text(encoding="utf-8")
@@ -1134,11 +1134,11 @@ jobs:
 
     def test_reject_pull_request_paths_on_required_check_workflow(self) -> None:
         wfs = self._copy_real_workflows()
-        target = wfs / "e2e.yml"
+        target = wfs / "ci.yml"
         text = target.read_text(encoding="utf-8")
         text = text.replace(
             '    paths-ignore:\n      - "docs/ideas/**"\n      - "docs/planning/**"\n',
-            '    paths:\n      - "core/**"\n',
+            '    paths:\n      - "crates/**"\n',
         )
         target.write_text(text, encoding="utf-8")
         proc = self._run_check(wfs)

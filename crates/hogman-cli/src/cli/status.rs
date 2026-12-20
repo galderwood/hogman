@@ -1,0 +1,1238 @@
+//! Strictly local, read-only `hogman status [--pen <slug>] [--json]` (`#4664`, `#4665` §5).
+//!
+//! Security invariants:
+//! - Strictly local & read-only: zero network calls, zero file creations, zero mutations.
+//! - NEVER prints invite IDs, keys, secrets, tokens, vouchers, proxy credentials, or grant
+//!   material in either human output or `--json`.
+//! - Sanitizes all display names via `sanitize_device_name_for_render` and `sanitize_cli_display`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use hogman_dag::{
+    Ed25519PublicKey, Ed25519SecretKey, GroupId, format_device_name_for_render,
+    sanitize_device_name_for_render,
+};
+
+use crate::config::HogmanConfig;
+use crate::state::{
+    ClientStore, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    read_private_file_bounded_readonly,
+};
+
+use super::CliContext;
+use super::terminal::sanitize_cli_display;
+
+/// Machine-readable JSON output for `hogman status --json` (strictly free of keys, secrets,
+/// invite IDs, tokens, or grant material per `#4665` §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusReport {
+    pub default_pen: Option<String>,
+    pub state_dir: String,
+    pub daemon_socket_ready: bool,
+    pub pens: Vec<PenStatusView>,
+}
+
+/// Summary view of one joined pen in [`StatusReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PenStatusView {
+    pub pen_slug: String,
+    pub pen_apex: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_at_unix: Option<i64>,
+    pub is_owner: bool,
+    pub head_seq: u64,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub members: Vec<MemberStatusView>,
+    pub subpens: Vec<SubpenStatusView>,
+    pub pending_notices: Vec<PendingNoticeStatusView>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub self_revokes_since_gmk_rotation: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staged_recovery_keys: Vec<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Safe read-only projection of a persisted [`PendingNotice`] for `hogman status` (`#4665` §2):
+/// exposes ONLY notice kind, sanitized display handle/device name, and short fingerprint
+/// (`XXXX-XXXX`), NEVER full 64-hex keys or secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingNoticeStatusView {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow_count: Option<u64>,
+}
+
+/// Member-grouped device summary in [`PenStatusView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberStatusView {
+    pub handle: String,
+    pub devices: Vec<DeviceStatusView>,
+}
+
+/// Individual active device view in [`MemberStatusView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceStatusView {
+    pub device_name: String,
+    pub fingerprint: String,
+    pub role: &'static str,
+    pub is_this_device: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_count: Option<usize>,
+}
+
+/// Sub-Pen summary view in [`PenStatusView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubpenStatusView {
+    pub slug: String,
+    pub member_count: usize,
+    pub server_count: usize,
+}
+
+fn sanitize_render(raw: &str) -> String {
+    sanitize_cli_display(&sanitize_device_name_for_render(raw))
+}
+
+fn sanitize_device_render(raw: &str, pk: &Ed25519PublicKey) -> String {
+    sanitize_cli_display(&format_device_name_for_render(raw, pk))
+}
+
+fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
+    let hex_str = pk.to_hex().to_ascii_uppercase();
+    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
+}
+
+fn check_local_owner_readonly(
+    state_dir: &Path,
+    group_id: GroupId,
+    active_pk_owner: &Ed25519PublicKey,
+) -> bool {
+    let slot = KeychainSlot::owner_key(group_id);
+    let key_path = state_dir
+        .join("keys")
+        .join(format!("{}.key", slot.slot_id()));
+    let Ok(Some(bytes)) = read_private_file_bounded_readonly(&key_path, 64) else {
+        return false;
+    };
+    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
+        return false;
+    };
+    let sk = Ed25519SecretKey::from_bytes(*arr);
+    sk.public_key() == *active_pk_owner
+}
+
+fn check_daemon_socket_ready(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        crate::native_host::verify_unix_socket_ownership(socket_path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        socket_path.exists()
+    }
+}
+
+fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(cached) = rec.cached_host_shares.get(host_pk) {
+        for entry in cached {
+            let sub = entry.subpen_slug.as_deref().unwrap_or("");
+            keys.insert(format!("{sub}/{}", entry.slug));
+        }
+    }
+    if let Some(ref dir) = rec.directory {
+        for def in dir.shares.values() {
+            if def.host_pubkey == *host_pk {
+                let sub = def
+                    .subpen_id
+                    .and_then(|id| dir.subpens.get(&id))
+                    .map(|sp| sp.slug.as_str())
+                    .unwrap_or("");
+                keys.insert(format!("{sub}/{}", def.share_slug));
+            }
+        }
+    }
+    keys.len()
+}
+
+fn build_pen_status_view(
+    state_dir: &Path,
+    store: &ClientStore,
+    rec: &PenClientRecord,
+) -> PenStatusView {
+    let auth_state = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten();
+
+    let (status, delete_seq, delete_at_unix) = match &rec.status {
+        PenLifecycleStatus::Active if rec.head_seq == 0 => {
+            ("pending approval".to_owned(), None, None)
+        }
+        PenLifecycleStatus::Active => ("active".to_owned(), None, None),
+        PenLifecycleStatus::Quarantined { .. } => ("quarantined".to_owned(), None, None),
+        PenLifecycleStatus::Frozen { .. } => ("frozen".to_owned(), None, None),
+        PenLifecycleStatus::PendingDelete {
+            delete_seq,
+            delete_at_unix,
+            ..
+        } => (
+            "pending delete".to_owned(),
+            Some(*delete_seq),
+            *delete_at_unix,
+        ),
+    };
+
+    let effective_pk_owner = auth_state.as_ref().map_or(rec.pk_owner, |st| st.pk_owner());
+    let head_seq = auth_state.as_ref().map_or(rec.head_seq, |st| st.head_seq());
+    let owner_epoch = auth_state
+        .as_ref()
+        .map_or(rec.owner_epoch, |st| st.owner_epoch());
+    let gmk_epoch = auth_state
+        .as_ref()
+        .map_or(rec.gmk_epoch, |st| st.gmk_epoch());
+    let is_owner = check_local_owner_readonly(state_dir, rec.group_id, &effective_pk_owner);
+
+    let mut grouped: BTreeMap<String, Vec<DeviceStatusView>> = BTreeMap::new();
+    if let Some(ref st) = auth_state {
+        for (pk, dev_rec) in st.active_devices() {
+            let is_host = dev_rec.is_host && st.is_host_active(pk);
+            let (raw_handle, raw_dev_name) = rec
+                .directory
+                .as_ref()
+                .and_then(|d| d.members.get(pk))
+                .map(|p| (p.handle.as_str(), p.device_name.as_str()))
+                .unwrap_or(("(unknown)", "device"));
+            let handle = sanitize_render(raw_handle);
+            let device_name = sanitize_device_render(raw_dev_name, pk);
+            let share_count = if is_host {
+                Some(count_server_shares_local(rec, pk))
+            } else {
+                None
+            };
+            grouped.entry(handle).or_default().push(DeviceStatusView {
+                device_name,
+                fingerprint: short_device_fingerprint(pk),
+                role: if is_host { "SERVER" } else { "personal" },
+                is_this_device: *pk == rec.device_pubkey,
+                share_count,
+            });
+        }
+    } else if let Some(ref dir) = rec.directory {
+        for (pk, profile) in &dir.members {
+            let is_host = *pk == rec.device_pubkey && rec.is_host;
+            let handle = sanitize_render(&profile.handle);
+            let device_name = sanitize_device_render(&profile.device_name, pk);
+            let share_count = if is_host {
+                Some(count_server_shares_local(rec, pk))
+            } else {
+                None
+            };
+            grouped.entry(handle).or_default().push(DeviceStatusView {
+                device_name,
+                fingerprint: short_device_fingerprint(pk),
+                role: if is_host { "SERVER" } else { "personal" },
+                is_this_device: *pk == rec.device_pubkey,
+                share_count,
+            });
+        }
+    }
+
+    let mut members: Vec<MemberStatusView> = Vec::with_capacity(grouped.len());
+    for (handle, mut devices) in grouped {
+        devices.sort_by(|a, b| {
+            a.device_name
+                .cmp(&b.device_name)
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
+        members.push(MemberStatusView { handle, devices });
+    }
+
+    let mut subpens: Vec<SubpenStatusView> = Vec::new();
+    if let Some(ref dir) = rec.directory {
+        for (sp_id, sp_profile) in &dir.subpens {
+            if let Some(ref st) = auth_state
+                && !st.subpen_commits().contains_key(sp_id)
+            {
+                continue;
+            }
+            let (member_count, server_count) = match auth_state
+                .as_ref()
+                .and_then(|st| st.subpen_members().get(sp_id))
+            {
+                Some(pks) => {
+                    let st = auth_state.as_ref().expect("checked Some");
+                    let mut servers = 0usize;
+                    let mut active_members = 0usize;
+                    for pk in pks {
+                        if !st.active_devices().contains_key(pk) {
+                            continue;
+                        }
+                        if st.is_host_active(pk) {
+                            servers += 1;
+                        } else {
+                            active_members += 1;
+                        }
+                    }
+                    (active_members, servers)
+                }
+                None => (0, 0),
+            };
+            subpens.push(SubpenStatusView {
+                slug: sanitize_render(&sp_profile.slug),
+                member_count,
+                server_count,
+            });
+        }
+        subpens.sort_by(|a, b| a.slug.cmp(&b.slug));
+    }
+
+    let pending_notices: Vec<PendingNoticeStatusView> = rec
+        .pending_notices
+        .iter()
+        .map(|notice| match notice {
+            PendingNotice::NewMemberDevice {
+                handle,
+                device_name,
+                device_pubkey_hex,
+                fingerprint,
+            } => {
+                let (safe_dn, short_fp) = match Ed25519PublicKey::from_hex(device_pubkey_hex) {
+                    Ok(pk) => (
+                        sanitize_device_render(device_name, &pk),
+                        short_device_fingerprint(&pk),
+                    ),
+                    Err(_) => {
+                        let short: String = fingerprint.chars().take(9).collect();
+                        (sanitize_render(device_name), sanitize_cli_display(&short))
+                    }
+                };
+                PendingNoticeStatusView {
+                    kind: "new_member_device",
+                    handle: Some(sanitize_render(handle)),
+                    device_name: Some(safe_dn),
+                    short_fingerprint: Some(short_fp),
+                    overflow_count: None,
+                }
+            }
+            PendingNotice::NewMemberDeviceOverflow { count } => PendingNoticeStatusView {
+                kind: "new_member_device_overflow",
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+                overflow_count: Some(*count),
+            },
+            PendingNotice::HostingEnabled => PendingNoticeStatusView {
+                kind: "hosting_enabled",
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+                overflow_count: None,
+            },
+        })
+        .collect();
+
+    let mut staged_recovery_keys = Vec::new();
+    let inspect_staged = |slot: KeychainSlot, label: &str| -> Option<String> {
+        let p = state_dir
+            .join("keys")
+            .join(format!("{}.key", slot.slot_id()));
+        match read_private_file_bounded_readonly(&p, 8192) {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+                Some(arr) => {
+                    let target_epoch = u64::from_be_bytes(arr);
+                    Some(format!(
+                        "{label} staged for owner_epoch={target_epoch} (current={owner_epoch})"
+                    ))
+                }
+                None => Some(format!(
+                    "{label} file is corrupt or truncated (expected >= 8 bytes, got {})",
+                    bytes.len()
+                )),
+            },
+            Err(err) => Some(format!(
+                "{label} file could not be read safely ({})",
+                sanitize_cli_display(&err.to_string())
+            )),
+        }
+    };
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_key(rec.group_id),
+        "pending_owner_key",
+    ) {
+        staged_recovery_keys.push(note);
+    }
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_kem_key(rec.group_id),
+        "pending_owner_kem_key",
+    ) {
+        staged_recovery_keys.push(note);
+    }
+
+    let self_revokes_since_gmk_rotation = if is_owner {
+        auth_state
+            .as_ref()
+            .map_or(0, crate::ops::count_self_revokes_since_last_gmk_rotation)
+    } else {
+        0
+    };
+
+    PenStatusView {
+        pen_slug: sanitize_render(&rec.pen_slug),
+        pen_apex: sanitize_render(&rec.pen_apex),
+        status,
+        delete_seq,
+        delete_at_unix,
+        is_owner,
+        head_seq,
+        owner_epoch,
+        gmk_epoch,
+        members,
+        subpens,
+        pending_notices,
+        self_revokes_since_gmk_rotation,
+        staged_recovery_keys,
+    }
+}
+
+/// Builds a strictly read-only [`StatusReport`] from local state + config (zero network calls,
+/// zero file writes).
+pub fn build_status_report(
+    state_dir: &Path,
+    config: &HogmanConfig,
+    socket_path: &Path,
+    pen_filter: Option<&str>,
+) -> anyhow::Result<StatusReport> {
+    let store = ClientStore::open_readonly(state_dir.to_path_buf())?;
+
+    let mut active_slugs: Vec<String> = store
+        .list_pens()
+        .into_iter()
+        .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
+        .map(|r| r.pen_slug.clone())
+        .collect();
+    active_slugs.sort();
+
+    let default_pen = if active_slugs.len() == 1 {
+        Some(sanitize_render(&active_slugs[0]))
+    } else if let Some(ref configured) = config.default_pen {
+        store
+            .find_by_slug(configured)
+            .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
+            .map(|r| sanitize_render(&r.pen_slug))
+    } else {
+        None
+    };
+
+    let mut records: Vec<&PenClientRecord> = match pen_filter {
+        Some(slug) => {
+            let rec = store
+                .find_by_slug(slug)
+                .ok_or_else(|| anyhow::anyhow!("pen '{slug}' not found in local state"))?;
+            vec![rec]
+        }
+        None => store.list_pens(),
+    };
+    records.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let pens = records
+        .into_iter()
+        .map(|rec| build_pen_status_view(state_dir, &store, rec))
+        .collect();
+
+    Ok(StatusReport {
+        default_pen,
+        state_dir: sanitize_cli_display(&state_dir.display().to_string()),
+        daemon_socket_ready: check_daemon_socket_ready(socket_path),
+        pens,
+    })
+}
+
+/// Renders [`StatusReport`] for human terminal output.
+pub fn render_status_plain(report: &StatusReport) -> String {
+    render_status_with_color(report, false)
+}
+
+pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -> String {
+    let mut out = String::new();
+    let default_label = report.default_pen.as_deref().unwrap_or("(none)");
+    let daemon_label = if report.daemon_socket_ready {
+        super::style::ok("running", use_color)
+    } else {
+        super::style::warn("not running", use_color)
+    };
+    out.push_str(&format!(
+        "Default pen: {}\n",
+        super::style::pen_name(default_label, use_color)
+    ));
+    out.push_str(&format!("State dir:   {}\n", report.state_dir));
+    out.push_str(&format!("Daemon:      {daemon_label}\n"));
+
+    if report.pens.is_empty() {
+        out.push_str("\nNo pens configured locally. Run `hogman init` or `hogman join`.\n");
+        return out;
+    }
+
+    for pen in &report.pens {
+        let owner_badge = if pen.is_owner { " [Owner]" } else { "" };
+        out.push_str(&format!(
+            "\nPen: {} ({}) — {}{owner_badge}\n",
+            super::style::pen_name(&pen.pen_slug, use_color),
+            pen.pen_apex,
+            super::style::heading(&pen.status, use_color)
+        ));
+        out.push_str(&format!(
+            "  seq={}, owner_epoch={}, gmk_epoch={}\n",
+            pen.head_seq, pen.owner_epoch, pen.gmk_epoch
+        ));
+        if let Some(delete_seq) = pen.delete_seq {
+            let when = match pen.delete_at_unix {
+                Some(ts) => format!(", scheduled purge at unix {ts}"),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "  {}\n",
+                super::style::warn(
+                    &format!(
+                        "! Pending deletion (delete_seq={delete_seq}{when}; 72-hour freeze window) — cancel with `hogman pen cancel-delete {}`",
+                        pen.pen_slug
+                    ),
+                    use_color
+                )
+            ));
+        }
+        if !pen.staged_recovery_keys.is_empty() {
+            for note in &pen.staged_recovery_keys {
+                out.push_str(&format!(
+                    "  {}\n",
+                    super::style::warn(
+                        &format!("! Staged recovery key: {note} — run `hogman sync`"),
+                        use_color
+                    )
+                ));
+            }
+        }
+
+        if pen.members.is_empty() {
+            out.push_str("  Members: (none synced yet)\n");
+        } else {
+            out.push_str("  Members:\n");
+            for member in &pen.members {
+                out.push_str(&format!("    {}\n", member.handle));
+                for dev in &member.devices {
+                    let self_marker = if dev.is_this_device {
+                        " (this device)"
+                    } else {
+                        ""
+                    };
+                    let shares_suffix = match dev.share_count {
+                        Some(n) => format!(", {n} share(s)"),
+                        None => String::new(),
+                    };
+                    out.push_str(&format!(
+                        "      - {} [{}] ({}{shares_suffix}){self_marker}\n",
+                        dev.device_name, dev.fingerprint, dev.role
+                    ));
+                }
+            }
+        }
+
+        if !pen.subpens.is_empty() {
+            out.push_str("  Sub-Pens:\n");
+            for sp in &pen.subpens {
+                out.push_str(&format!(
+                    "    - {} ({} member(s), {} server(s))\n",
+                    sp.slug, sp.member_count, sp.server_count
+                ));
+            }
+        }
+
+        if !pen.pending_notices.is_empty() {
+            out.push_str("  Pending notices:\n");
+            for notice in &pen.pending_notices {
+                match notice.kind {
+                    "new_member_device" => {
+                        let dn = notice.device_name.as_deref().unwrap_or("device");
+                        let fp = notice.short_fingerprint.as_deref().unwrap_or("????-????");
+                        let handle = notice.handle.as_deref().unwrap_or("your account");
+                        out.push_str(&format!(
+                            "    ! Notice: new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner.\n"
+                        ));
+                    }
+                    "new_member_device_overflow" => {
+                        let count = notice.overflow_count.unwrap_or(0);
+                        out.push_str(&format!(
+                            "    ! Notice: {count} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner.\n"
+                        ));
+                    }
+                    "hosting_enabled" => {
+                        out.push_str(
+                            "    ! Notice: hosting enabled for this device; run 'hogman share' to start.\n",
+                        );
+                    }
+                    other => {
+                        out.push_str(&format!("    ! Notice: {other}\n"));
+                    }
+                }
+            }
+        }
+
+        if pen.self_revokes_since_gmk_rotation > 0 {
+            out.push_str(&format!(
+                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).\n",
+                pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
+            ));
+        }
+    }
+    out
+}
+
+pub(super) fn run_status(
+    ctx: &CliContext,
+    default_sock: &Path,
+    pen: Option<String>,
+) -> anyhow::Result<()> {
+    let report = build_status_report(&ctx.state_dir, &ctx.config, default_sock, pen.as_deref())?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!(
+            "{}",
+            render_status_with_color(&report, super::style::stdout_color(ctx.json))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, BindKey, DirectorySnapshot, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
+        InviteId, LogOp, MemberProfile, PROTOCOL_VERSION, ScopeSalt, ShareDefinition, SigAlg,
+        SignupAdmissionVoucher, SubPenId, SubPenProfile, UnsignedLogEntry, WrapAlg,
+        compute_dns_scope_commit, compute_key_commit, encrypt_directory,
+        sign_acme_subpen_delegation, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+    use url::Url;
+
+    use crate::state::{KeySyncPolicy, KeychainStore, LocalFileKeychain, PendingInviteRecord};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+                .expect("rng");
+            Self(std::env::temp_dir().join(format!("hm-status-{label}-{}", hex::encode(rnd))))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn status_is_strictly_readonly_on_nonexistent_and_populated_state_dir() {
+        let work = TempDirGuard::new("readonly");
+        let missing_dir = work.path().join("never-created");
+        let sock = missing_dir.join("daemon.sock");
+
+        let report =
+            build_status_report(&missing_dir, &HogmanConfig::default(), &sock, None).unwrap();
+        assert!(report.pens.is_empty());
+        assert_eq!(report.default_pen, None);
+        assert!(!report.daemon_socket_ready);
+        assert!(
+            !missing_dir.exists(),
+            "hogman status MUST NOT create missing state_dir"
+        );
+
+        // Create a populated minimal state_dir WITHOUT .state.lock, keys/, logs/, pending/, invites/.
+        let min_dir = work.path().join("minimal");
+        std::fs::create_dir_all(&min_dir).unwrap();
+        let before_entries: BTreeSet<_> = std::fs::read_dir(&min_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let report2 = build_status_report(
+            &min_dir,
+            &HogmanConfig::default(),
+            &min_dir.join("d.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(report2.pens.is_empty());
+        let after_entries: BTreeSet<_> = std::fs::read_dir(&min_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            before_entries, after_entries,
+            "hogman status MUST NOT create lockfiles or subdirectories"
+        );
+    }
+
+    #[test]
+    fn status_renders_members_devices_subpens_and_excludes_all_secrets() {
+        let work = TempDirGuard::new("secrets");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev = Ed25519SecretKey::generate().unwrap();
+        let owner_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_ek = owner_kem.public_key().unwrap();
+        let server_dev = Ed25519SecretKey::generate().unwrap();
+        let server_kem = HybridKemKeyPair::generate().unwrap();
+        let server_ek = server_kem.public_key().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now = crate::ops::unix_now_secs();
+
+        keychain
+            .store_secret(
+                &KeychainSlot::owner_key(gid),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                sk_owner.as_bytes(),
+            )
+            .unwrap();
+        keychain
+            .store_secret(
+                &KeychainSlot::pen_gmk(gid),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                gmk.as_bytes(),
+            )
+            .unwrap();
+
+        let subpen_id = SubPenId::from_bytes([0x44; 16]);
+        let scope_salt = ScopeSalt::from_bytes([0x55u8; 32]);
+        let grant_id = GrantId::from_bytes([0x77; 16]);
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Home Pen".to_owned(),
+            pen_slug: "homepen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            owner_dev.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "macbook-pro".to_owned(),
+            },
+        );
+        dir.members.insert(
+            server_dev.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "nas-box".to_owned(),
+            },
+        );
+        dir.subpens.insert(
+            subpen_id,
+            SubPenProfile {
+                name: "Family".to_owned(),
+                slug: "family".to_owned(),
+                scope_salt,
+            },
+        );
+        dir.shares.insert(
+            "photos--homepen".to_owned(),
+            ShareDefinition {
+                share_slug: "photos".to_owned(),
+                subpen_id: None,
+                host_pubkey: server_dev.public_key(),
+                display_name: "Photos".to_owned(),
+                grant_id: Some(grant_id),
+            },
+        );
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: owner_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev, &gid, &owner_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(&gmk, &owner_ek, &gid, 1, 1, &owner_dev.public_key())
+                    .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let add_srv = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: server_dev.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: server_ek.clone(),
+                device_pop: sign_device_pop(&server_dev, &gid, &server_ek).unwrap(),
+                is_host: true,
+                device_wrap: wrap_gmk(&gmk, &server_ek, &gid, 1, 1, &server_dev.public_key())
+                    .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_srv, None).unwrap();
+
+        let dns_scope_commit = compute_dns_scope_commit(&gid, "family", &scope_salt).unwrap();
+        let ns1_delegation_sig = sign_acme_subpen_delegation(
+            &sk_owner,
+            &gid,
+            1,
+            &subpen_id,
+            &owner_dev.public_key(),
+            &dns_scope_commit,
+        );
+        let grant_sp = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+                subpen_id,
+                device_pubkey: owner_dev.public_key(),
+                dns_scope_commit,
+                ns1_delegation_sig,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(grant_sp, None).unwrap();
+
+        // Populate sensitive local records: pending invite with bind_key + admission voucher!
+        let invite_id = InviteId::from_bytes([0xAB; 16]);
+        let bind_key = BindKey::from_bytes([0xCD; 32]);
+        store
+            .save_pending_invite(
+                &gid,
+                &invite_id,
+                &PendingInviteRecord {
+                    bind_key: bind_key.clone(),
+                    invite_meta_key: [0xEF; 32],
+                    pinned_handle: Some("carol".to_owned()),
+                    expires_at_unix: now + 3600,
+                },
+            )
+            .unwrap();
+
+        // Inject hostile ANSI + BiDi sequences into the cached local directory to prove
+        // `hogman status` sanitizes untrusted display names defensively at render time!
+        let mut cached_dir = dir;
+        cached_dir
+            .members
+            .get_mut(&owner_dev.public_key())
+            .unwrap()
+            .device_name = "mac\x1b[31mbook\u{202E}pro".to_owned();
+
+        let mut rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            "homepen".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            owner_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.hogman.example").unwrap(),
+            Vec::new(),
+            Some(cached_dir),
+        );
+        rec.record_verified_authority_head(&state);
+        rec.directory_seq = 1;
+        rec.admission_voucher = Some(SignupAdmissionVoucher {
+            version: "v1".to_owned(),
+            group_id: gid.to_hex(),
+            pen_slug: "homepen".to_owned(),
+            tier: "free".to_owned(),
+            issued_at: now,
+            expires_at: now + 3600,
+            nonce: "VOUCHER_SECRET_NONCE_999".to_owned(),
+            signature_hex: "VOUCHER_SECRET_SIG_888".to_owned(),
+        });
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        // Add a second pen in pending-approval (head_seq == 0) and a third in Quarantined state.
+        let pending_gid = GroupId::from_bytes([0x22; 32]);
+        let pending_rec = PenClientRecord::new_active(
+            pending_gid,
+            EntryHash::from_bytes([0x23; 32]),
+            "pendingpen".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            owner_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            0,
+            0,
+            EntryHash::ZERO,
+            Url::parse("https://registry.hogman.example").unwrap(),
+            Vec::new(),
+            None,
+        );
+        store.upsert_pen(pending_rec).unwrap();
+
+        let q_gid = GroupId::from_bytes([0x33; 32]);
+        let mut q_rec = PenClientRecord::new_active(
+            q_gid,
+            EntryHash::from_bytes([0x34; 32]),
+            "kickedpen".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            owner_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            9,
+            EntryHash::from_bytes([0x35; 32]),
+            Url::parse("https://registry.hogman.example").unwrap(),
+            Vec::new(),
+            None,
+        );
+        q_rec.status = PenLifecycleStatus::Quarantined {
+            revoked_at_seq: Some(9),
+            reason: "revoked_secret_detail".to_owned(),
+            webview_cache_purged: true,
+        };
+        store.upsert_pen(q_rec).unwrap();
+
+        let cfg = HogmanConfig {
+            default_pen: Some("homepen".to_owned()),
+            proxy: Some("https://proxyuser:TOPSECRET_PROXY_PASS@proxy.example:8443".to_owned()),
+            ..Default::default()
+        };
+
+        let report =
+            build_status_report(&state_dir, &cfg, &state_dir.join("daemon.sock"), None).unwrap();
+        assert_eq!(report.default_pen.as_deref(), Some("homepen"));
+        assert_eq!(report.pens.len(), 3);
+
+        let home = report
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == "homepen")
+            .unwrap();
+        assert_eq!(home.status, "active");
+        assert!(home.is_owner);
+        assert_eq!(home.head_seq, 3);
+        assert_eq!(home.owner_epoch, 1);
+        assert_eq!(home.gmk_epoch, 1);
+        assert_eq!(home.members.len(), 2);
+        assert_eq!(home.subpens.len(), 1);
+        assert_eq!(home.subpens[0].slug, "family");
+
+        let alice = home.members.iter().find(|m| m.handle == "alice").unwrap();
+        assert_eq!(alice.devices.len(), 1);
+        assert!(alice.devices[0].is_this_device);
+        assert_eq!(alice.devices[0].role, "personal");
+        assert_eq!(alice.devices[0].fingerprint.len(), 9); // XXXX-XXXX
+
+        let bob = home.members.iter().find(|m| m.handle == "bob").unwrap();
+        assert_eq!(bob.devices[0].role, "SERVER");
+        assert_eq!(bob.devices[0].share_count, Some(1));
+
+        let pending = report
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == "pendingpen")
+            .unwrap();
+        assert_eq!(pending.status, "pending approval");
+
+        let kicked = report
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == "kickedpen")
+            .unwrap();
+        assert_eq!(kicked.status, "quarantined");
+
+        // Filter by `--pen homepen`.
+        let filtered = build_status_report(
+            &state_dir,
+            &cfg,
+            &state_dir.join("daemon.sock"),
+            Some("homepen"),
+        )
+        .unwrap();
+        assert_eq!(filtered.pens.len(), 1);
+        assert_eq!(filtered.pens[0].pen_slug, "homepen");
+
+        // #4665 §5 [MUST]: Verify NEITHER plain text NOR JSON leaks ANY secret, key, invite ID,
+        // grant ID, voucher, proxy password, or raw ANSI/BiDi sequences!
+        let plain = render_status_plain(&report);
+        let json = serde_json::to_string_pretty(&report).unwrap();
+
+        let forbidden = [
+            invite_id.to_hex(),
+            hex::encode(bind_key.as_bytes()),
+            hex::encode(sk_owner.as_bytes()),
+            sk_owner.public_key().to_hex(),
+            owner_dev.public_key().to_hex(),
+            server_dev.public_key().to_hex(),
+            hex::encode(gmk.as_bytes()),
+            grant_id.to_hex(),
+            gid.to_hex(),
+            scope_salt.to_hex(),
+            "VOUCHER_SECRET_NONCE_999".to_owned(),
+            "VOUCHER_SECRET_SIG_888".to_owned(),
+            "proxyuser".to_owned(),
+            "TOPSECRET_PROXY_PASS".to_owned(),
+            "\x1b".to_owned(),
+            "\u{202E}".to_owned(),
+        ];
+        for secret in &forbidden {
+            assert!(
+                !plain.contains(secret.as_str()),
+                "hogman status plain output MUST NOT contain secret {secret:?}:\n{plain}"
+            );
+            assert!(
+                !json.contains(secret.as_str()),
+                "hogman status --json output MUST NOT contain secret {secret:?}:\n{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_reports_staged_recovery_keys_without_leaking_secrets() {
+        let work = TempDirGuard::new("staged");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+
+        let gid = GroupId::generate().unwrap();
+        let pk = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            hogman_dag::EntryHash([0x33; 32]),
+            "stagedpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x33; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let clean = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(clean.pens[0].staged_recovery_keys.is_empty());
+
+        let staged_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let staged_kem = HybridKemKeyPair::generate().unwrap();
+        crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
+        crate::ops::store_pending_owner_kem_keypair(&kc, gid, 4, &staged_kem).unwrap();
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let notes = &report.pens[0].staged_recovery_keys;
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_key") && n.contains("owner_epoch=2"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_kem_key") && n.contains("owner_epoch=4"))
+        );
+
+        let plain = render_status_plain(&report);
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        let sk_hex = hex::encode(staged_sk.as_bytes());
+        assert!(!plain.contains(&sk_hex) && !json.contains(&sk_hex));
+        assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn status_warns_on_corrupt_and_unreadable_staged_recovery_keys() {
+        let work = TempDirGuard::new("staged-corrupt");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let keys_dir = state_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let gid = GroupId::generate().unwrap();
+        let pk = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            hogman_dag::EntryHash([0x33; 32]),
+            "corruptpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x33; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let sk_path = keys_dir.join(format!(
+            "{}.key",
+            KeychainSlot::pending_owner_key(gid).slot_id()
+        ));
+        std::fs::write(&sk_path, [0xde, 0xad]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            let kem_path = keys_dir.join(format!(
+                "{}.key",
+                KeychainSlot::pending_owner_kem_key(gid).slot_id()
+            ));
+            let target = state_dir.join("missing-target");
+            std::os::unix::fs::symlink(&target, &kem_path).unwrap();
+        }
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let notes = &report.pens[0].staged_recovery_keys;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_key") && n.contains("corrupt or truncated")),
+            "notes={notes:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending_owner_kem_key")
+                    && n.contains("could not be read safely")),
+            "notes={notes:?}"
+        );
+        let plain = render_status_plain(&report);
+        assert!(!plain.contains('\x1b'));
+    }
+}

@@ -1,0 +1,45 @@
+//! Local client state store, Quarantined revocation handling, exact-byte pending
+//! signed-op retry persistence, and non-syncable OS Keychain abstraction.
+//!
+//! Contracts implemented (V2 Blueprint Section 4.1.3):
+//! - `sk_owner` is strictly device-local, non-syncable OS Keychain material
+//!   (`kSecAttrSynchronizable = false` / `ThisDeviceOnly` on Apple; non-roaming local
+//!   DPAPI on Windows), strictly separate from hot per-pen HKDF `sk_transport`.
+//! - Before POSTing any signed Layer-0 op to `hogman-registry`, the client persists the
+//!   exact canonical CBOR bytes locally so retries are byte-identical.
+//! - On `RevokeDevice(self)`, the client immediately disconnects, zeroes `GMK`, purges
+//!   cached directory/WebView state, and enters [`PenLifecycleStatus::Quarantined`]
+//!   *without* deleting its pen identity keypair or `pk_recovery` pin until explicit user
+//!   removal — allowing seamless recovery after `RotateOwner`.
+
+mod authority;
+mod fs_security;
+mod invites;
+mod storage;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use authority::{
+    find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
+    load_authority_state_from_file_with_pin,
+};
+pub(crate) use fs_security::{
+    acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
+    ensure_private_dir, read_private_file_bounded_readonly,
+    read_regular_file_nofollow_bounded_optional,
+    read_regular_file_owner_nofollow_bounded_optional, wipe_and_remove_private_file,
+};
+#[cfg(unix)]
+pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
+pub use invites::{PendingInviteRecord, list_pending_invites};
+pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
+pub use types::{
+    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
+    KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
+    MAX_PENDING_NOTICES, PenClientRecord, PenLifecycleStatus, PendingInviteOwnerPin, PendingNotice,
+    PendingSignedOp, ReactivatedDevice, assert_owner_transport_key_separation,
+    canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    is_loopback_control_plane_host, validate_control_plane_url,
+};

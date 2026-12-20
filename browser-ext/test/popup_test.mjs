@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { computeEffectiveRoutes, maybeAutoEnableSolePen, sanitizeNativeSnapshot } from "../src/shared/pac.js";
 import { createPopupController } from "../src/shared/popup.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 class FakeElement {
   constructor(tag, id = "") {
@@ -70,17 +76,18 @@ function makeFakePopupDOM() {
     "override-active-text",
     "restore-os-proxy-btn",
     "incognito-row",
+    "multi-pen-warning",
+    "all-shares-link",
     "pause",
     "refresh",
-    "open-dashboard",
-    "dashboard-opt-in-row",
-    "allow-dashboard-toggle",
     "pen-list",
     "empty",
   ]) {
-    byId[id] = new FakeElement(id === "allow-dashboard-toggle" ? "input" : "div", id);
-    if (id === "allow-dashboard-toggle") byId[id].type = "checkbox";
+    byId[id] = new FakeElement("div", id);
   }
+  byId["multi-pen-warning"].hidden = true;
+  byId["all-shares-link"].hidden = true;
+
   const doc = {
     getElementById(id) {
       const el = byId[id];
@@ -96,7 +103,6 @@ function makeFakePopupDOM() {
         collectMatching(byId["pen-list"], (e) => e.tag === "input" && e.type === "checkbox", out);
       }
       for (const id of [
-        "allow-dashboard-toggle",
         "refresh",
         "pause",
         "override-btn",
@@ -114,10 +120,19 @@ function makeFakePopupDOM() {
 test("toggling a valid pen keeps squatted pen checkboxes disabled after re-render", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const storage = { [STORAGE_KEYS.enabledZones]: {} };
+  const sentMessages = [];
+  const popupStorageWrites = [];
 
   const api = {
     runtime: {
-      async sendMessage() {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const next = { ...(storage[STORAGE_KEYS.enabledZones] || {}) };
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
         const enabled = storage[STORAGE_KEYS.enabledZones] || {};
         return {
           state: {
@@ -131,14 +146,16 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
             missingHostPermission: false,
             entries: [
               {
-                zone: "good.pens.hogman.network",
-                port: 18000,
-                allowedByProfile: Boolean(enabled["good.pens.hogman.network"]),
+                pen: "good",
+                zone: "good.p.hogpen.network",
+                port: 54321,
+                allowedByProfile: Boolean(enabled["good.p.hogpen.network"]),
                 squatted: false,
-                routeStatus: enabled["good.pens.hogman.network"] ? "active" : "disabled",
+                routeStatus: enabled["good.p.hogpen.network"] ? "active" : "disabled",
               },
               {
-                zone: "squat.pens.hogman.network",
+                pen: "squat",
+                zone: "squat.p.hogpen.network",
                 port: 0,
                 allowedByProfile: false,
                 squatted: true,
@@ -157,6 +174,7 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
           return out;
         },
         async set(obj) {
+          popupStorageWrites.push(obj);
           Object.assign(storage, obj);
         },
       },
@@ -171,13 +189,23 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
   assert.equal(boxes[0].disabled, false);
   assert.equal(boxes[1].disabled, true);
 
-  // Enable the valid pen: triggers storageSet + load() -> render() inside try,
-  // followed by setControlsDisabled(false) in finally.
+  // Enable the valid pen: routes through background setZoneEnabled message instead of
+  // writing storage.local directly from the popup.
   boxes[0].checked = true;
   await boxes[0].onchange();
 
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
-  assert.equal(storage[STORAGE_KEYS.enabledZones]["good.pens.hogman.network"], true);
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "good.p.hogpen.network",
+    enabled: true,
+  });
+  assert.equal(
+    popupStorageWrites.length,
+    0,
+    "popup checkbox toggle must serialize via background message rather than direct storage.local.set",
+  );
+  assert.equal(storage[STORAGE_KEYS.enabledZones]["good.p.hogpen.network"], true);
   assert.equal(boxes[0].checked, true);
   assert.equal(boxes[0].disabled, false);
   assert.equal(boxes[1].disabled, true, "squatted checkbox must stay disabled after toggle re-render");
@@ -209,44 +237,41 @@ test("IPC failure renders error banner instead of blank popup", async () => {
   assert.equal(byId.empty.hidden, true);
 });
 
-test("only active, unpaused, valid pens render clickable home links", async () => {
+test("V2 active pens link to extension-local home.html#pen=<pen> without legacy https://home.<zone> links", async () => {
   const { doc, byId } = makeFakePopupDOM();
-  let paused = false;
   const entries = [
     {
-      zone: "good.pens.hogman.network",
-      port: 18000,
+      pen: "42farm",
+      zone: "42farm.p.hogpen.network",
+      port: 54321,
+      up: true,
       allowedByProfile: true,
       squatted: false,
+      deleted: false,
+      quarantined: false,
       routeStatus: "active",
     },
     {
-      zone: "off.pens.hogman.network",
-      port: 18001,
+      pen: "myfarm",
+      zone: "myfarm.p.hogpen.network",
+      port: 54322,
+      up: true,
+      allowedByProfile: true,
+      squatted: false,
+      deleted: false,
+      quarantined: false,
+      routeStatus: "active",
+    },
+    {
+      pen: "offpen",
+      zone: "offpen.p.hogpen.network",
+      port: 54323,
+      up: true,
       allowedByProfile: false,
       squatted: false,
+      deleted: false,
+      quarantined: false,
       routeStatus: "disabled",
-    },
-    {
-      zone: "down.pens.hogman.network",
-      port: 0,
-      allowedByProfile: true,
-      squatted: false,
-      routeStatus: "offline",
-    },
-    {
-      zone: "squat.pens.hogman.network",
-      port: 0,
-      allowedByProfile: true,
-      squatted: true,
-      routeStatus: "squatted",
-    },
-    {
-      zone: "evil.example.com",
-      port: 18002,
-      allowedByProfile: true,
-      squatted: false,
-      routeStatus: "active",
     },
   ];
   const api = {
@@ -255,7 +280,7 @@ test("only active, unpaused, valid pens render clickable home links", async () =
         return {
           state: {
             browser: "chrome",
-            paused,
+            paused: false,
             nativeError: "",
             proxyError: "",
             conflict: "",
@@ -274,20 +299,28 @@ test("only active, unpaused, valid pens render clickable home links", async () =
   await ctrl.load();
 
   const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
-  assert.equal(links.length, 1, "only active valid pen should render a link");
-  assert.equal(links[0].href, "https://home.good.pens.hogman.network");
-  assert.equal(links[0].target, "_blank");
-  assert.equal(links[0].rel, "noopener noreferrer");
-  assert.equal(links[0].textContent, "good.pens.hogman.network");
+  assert.equal(
+    links.some((a) => String(a.href || "").includes("https://home.")),
+    false,
+    "V2 pens must never generate legacy https://home.<zone> links",
+  );
+  assert.deepEqual(
+    links.map((a) => [a.className, a.href, a.target, a.rel, a.textContent]),
+    [
+      ["pen-zone-link", "home.html#pen=42farm", "_blank", "noopener noreferrer", "42farm.p.hogpen.network"],
+      ["pen-zone-link", "home.html#pen=myfarm", "_blank", "noopener noreferrer", "myfarm.p.hogpen.network"],
+    ],
+  );
+  assert.equal(byId["all-shares-link"].hidden, false, "All Shares link must show when >=1 pen is active");
 
-  // When paused, no pen should render a clickable link.
-  paused = true;
-  await ctrl.load();
-  const pausedLinks = collectMatching(byId["pen-list"], (e) => e.tag === "a");
-  assert.equal(pausedLinks.length, 0, "paused extension must not render active pen links");
+  // Disabled pen renders plain text without any link.
+  const zones = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone");
+  assert.equal(zones.length, 3);
+  assert.equal(zones[2].textContent, "offpen.p.hogpen.network");
+  assert.equal(collectMatching(zones[2], (e) => e.tag === "a").length, 0);
 });
 
-test("deleted pens render red deleted pill, leave hint, disabled checkbox, and never a clickable link", async () => {
+test("deleted and quarantined pens render red pills, recovery/leave hints, disabled unchecked checkboxes, and zero links", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const api = {
     runtime: {
@@ -304,12 +337,24 @@ test("deleted pens render red deleted pill, leave hint, disabled checkbox, and n
             missingHostPermission: false,
             entries: [
               {
-                zone: "gone.pens.hogman.network",
+                pen: "gone",
+                zone: "gone.p.hogpen.network",
                 port: 0,
                 allowedByProfile: true,
                 squatted: false,
                 deleted: true,
+                quarantined: false,
                 routeStatus: "deleted",
+              },
+              {
+                pen: "quar",
+                zone: "quar.p.hogpen.network",
+                port: 0,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: true,
+                routeStatus: "quarantined",
               },
             ],
           },
@@ -322,24 +367,33 @@ test("deleted pens render red deleted pill, leave hint, disabled checkbox, and n
   const ctrl = createPopupController(doc, api);
   await ctrl.load();
 
-  const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
-  assert.equal(links.length, 0, "deleted pen must never render clickable home link");
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.tag === "a").length, 0);
 
   const pills = collectMatching(byId["pen-list"], (e) => e.className.includes("pill"));
-  assert.equal(pills.length, 1);
-  assert.equal(pills[0].className, "pill deleted");
-  assert.equal(pills[0].textContent, "deleted");
+  assert.deepEqual(
+    pills.map((p) => [p.className, p.textContent]),
+    [
+      ["pill deleted", "deleted"],
+      ["pill quarantined", "quarantined"],
+    ],
+  );
 
   const spans = collectMatching(byId["pen-list"], (e) => e.tag === "span");
   assert.ok(
-    spans.some((s) => s.textContent === "run ~/hogman leave gone.pens.hogman.network"),
-    "expected leave hint for deleted pen",
+    spans.some((s) => s.textContent === "run hogman leave gone"),
+    "expected V2 leave hint for deleted pen",
+  );
+  assert.ok(
+    spans.some((s) => s.textContent === "quarantined (run hogman recover)"),
+    "expected recovery hint for quarantined pen",
   );
 
   const checkboxes = collectMatching(byId["pen-list"], (e) => e.tag === "input" && e.type === "checkbox");
-  assert.equal(checkboxes.length, 1);
-  assert.equal(checkboxes[0].disabled, true);
-  assert.equal(checkboxes[0].checked, false);
+  assert.equal(checkboxes.length, 2);
+  for (const box of checkboxes) {
+    assert.equal(box.disabled, true);
+    assert.equal(box.checked, false);
+  }
 });
 
 test("OS proxy override shows Restore OS proxy banner and clears allowOSProxyOverride when clicked", async () => {
@@ -465,8 +519,9 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
       missingHostPermission: false,
       entries: [
         {
-          zone: "pushed.pens.hogman.network",
-          port: 18055,
+          pen: "pushed",
+          zone: "pushed.p.hogpen.network",
+          port: 54355,
           allowedByProfile: true,
           squatted: false,
           routeStatus: "active",
@@ -474,15 +529,333 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
       ],
     },
   });
-  const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
-  assert.equal(links.length, 1);
-  assert.equal(links[0].textContent, "pushed.pens.hogman.network");
+  const zones = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone");
+  assert.equal(zones.length, 1);
+  const zoneLinks = collectMatching(zones[0], (e) => e.className === "pen-zone-link");
+  assert.equal(zoneLinks.length, 1);
+  assert.equal(zoneLinks[0].textContent, "pushed.p.hogpen.network");
+  assert.equal(zoneLinks[0].href, "home.html#pen=pushed");
 });
 
-test("Open Dashboard button requires per-profile enablement (enabled pen or explicit opt-in) and disables safely otherwise", async () => {
+test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in one profile", async () => {
   const { doc, byId } = makeFakePopupDOM();
-  const storage = {};
-  let stateObj = {
+
+  let pslListed = false;
+  let entries = [
+    { pen: "alpha", zone: "alpha.p.hogpen.network", port: 54321, allowedByProfile: true, routeStatus: "active" },
+    { pen: "beta", zone: "beta.p.hogpen.network", port: 54322, allowedByProfile: false, routeStatus: "disabled" },
+  ];
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            pslListed,
+            entries,
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, true, "1 enabled pen should not show warning");
+
+  entries[1].allowedByProfile = true;
+  entries[1].routeStatus = "active";
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, false, "2 enabled pens pre-PSL must show warning");
+
+  pslListed = true;
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, true, "PSL-listed apex clears multi-pen warning");
+});
+
+test("enabled active pen renders verified clickable share links with Sub-Pen badge, rel, and textContent escaping", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "myfarm",
+                apex: "p.hogpen.network",
+                zone: "myfarm.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [
+                  {
+                    name: "photos",
+                    display_name: "Family <script>alert(1)</script> Photos",
+                    url: "https://photos--myfarm.p.hogpen.network/",
+                  },
+                  {
+                    name: "docs",
+                    display_name: "Eng Docs",
+                    url: "https://docs--eng--myfarm.p.hogpen.network/",
+                    subpen: "eng",
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  const links = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.equal(links.length, 2);
+
+  // Pen name itself links to home.html#pen=myfarm.
+  const zoneLinks = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link");
+  assert.equal(zoneLinks.length, 1);
+  assert.equal(zoneLinks[0].href, "home.html#pen=myfarm");
+  assert.equal(zoneLinks[0].target, "_blank");
+  assert.equal(zoneLinks[0].rel, "noopener noreferrer");
+
+  // First share: root share with HTML chars safely in textContent only (never innerHTML).
+  assert.equal(links[0].href, "https://photos--myfarm.p.hogpen.network/");
+  assert.equal(links[0].attrs.href, "https://photos--myfarm.p.hogpen.network/");
+  assert.equal(links[0].target, "_blank");
+  assert.equal(links[0].rel, "noopener noreferrer");
+  assert.equal(links[0].attrs.rel, "noopener noreferrer");
+  assert.equal("innerHTML" in links[0], false);
+  const name0 = collectMatching(links[0], (e) => e.className === "share-name");
+  assert.equal(name0.length, 1);
+  assert.equal(name0[0].textContent, "Family <script>alert(1)</script> Photos");
+  assert.equal("innerHTML" in name0[0], false);
+  assert.equal(collectMatching(links[0], (e) => e.className === "share-subpen").length, 0);
+
+  // Second share: Sub-Pen share renders subtle Sub-Pen badge.
+  assert.equal(links[1].href, "https://docs--eng--myfarm.p.hogpen.network/");
+  assert.equal(links[1].target, "_blank");
+  assert.equal(links[1].rel, "noopener noreferrer");
+  const name1 = collectMatching(links[1], (e) => e.className === "share-name");
+  assert.equal(name1[0].textContent, "Eng Docs");
+  const subpen1 = collectMatching(links[1], (e) => e.className === "share-subpen");
+  assert.equal(subpen1.length, 1);
+  assert.equal(subpen1[0].textContent, "eng");
+});
+
+test("disabled, down, paused, and quarantined pens hide share links and malicious URLs are never rendered", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  let paused = false;
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "activepen",
+                apex: "p.hogpen.network",
+                zone: "activepen.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [
+                  { name: "legit", display_name: "Legit", url: "https://legit--activepen.p.hogpen.network/" },
+                  { name: "xss", display_name: "XSS", url: "javascript:alert(1)" },
+                  { name: "http", display_name: "HTTP", url: "http://http--activepen.p.hogpen.network/" },
+                  { name: "evil", display_name: "Wrong Apex", url: "https://evil--activepen.evil.com/" },
+                  { name: "foo", display_name: "Wrong Pen", url: "https://foo--otherpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "disabledpen",
+                apex: "p.hogpen.network",
+                zone: "disabledpen.p.hogpen.network",
+                port: 54322,
+                up: true,
+                allowedByProfile: false,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "disabled",
+                shares: [
+                  { name: "app", display_name: "Disabled App", url: "https://app--disabledpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "downpen",
+                apex: "p.hogpen.network",
+                zone: "downpen.p.hogpen.network",
+                port: 0,
+                up: false,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "down",
+                shares: [
+                  { name: "app", display_name: "Down App", url: "https://app--downpen.p.hogpen.network/" },
+                ],
+              },
+              {
+                pen: "quarpen",
+                apex: "p.hogpen.network",
+                zone: "quarpen.p.hogpen.network",
+                port: 0,
+                up: false,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: true,
+                routeStatus: "quarantined",
+                shares: [
+                  { name: "app", display_name: "Quar App", url: "https://app--quarpen.p.hogpen.network/" },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  // Only the single valid share on `activepen` is rendered; all malicious URLs and all
+  // disabled/down/quarantined pen shares are strictly suppressed.
+  const shareLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.deepEqual(
+    shareLinks.map((a) => a.href),
+    ["https://legit--activepen.p.hogpen.network/"],
+  );
+  // Only the single active enabled pen gets a clickable pen-zone-link (never disabled/down/quarantined).
+  const zoneLinks = collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link");
+  assert.deepEqual(
+    zoneLinks.map((a) => a.href),
+    ["home.html#pen=activepen"],
+  );
+  assert.equal(byId["all-shares-link"].hidden, false);
+
+  // When paused, even the active enabled pen hides all clickable links and All Shares.
+  paused = true;
+  await ctrl.load();
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.tag === "a").length, 0);
+  assert.equal(byId["all-shares-link"].hidden, true);
+});
+
+test("popup caps inline shares at 6 and renders View all N shares link to home.html#pen=<pen>", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  const shares = Array.from({ length: 8 }, (_, idx) => ({
+    name: `app${idx + 1}`,
+    display_name: `App ${idx + 1}`,
+    url: `https://app${idx + 1}--myfarm.p.hogpen.network/`,
+  }));
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "myfarm",
+                apex: "p.hogpen.network",
+                zone: "myfarm.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares,
+              },
+            ],
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  const inlineLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-link");
+  assert.equal(inlineLinks.length, 6, "popup should cap inline shares at 6");
+  const moreLinks = collectMatching(byId["pen-list"], (e) => e.className === "share-more-link");
+  assert.equal(moreLinks.length, 1);
+  assert.equal(moreLinks[0].href, "home.html#pen=myfarm");
+  assert.equal(moreLinks[0].target, "_blank");
+  assert.equal(moreLinks[0].rel, "noopener noreferrer");
+  assert.equal(moreLinks[0].textContent, "View all 8 shares \u2192");
+});
+
+test("popup hides EVERY clickable link for every blocking state in linksAllowed(st)", async () => {
+  const shares = Array.from({ length: 8 }, (_, idx) => ({
+    name: `app${idx + 1}`,
+    display_name: `App ${idx + 1}`,
+    url: `https://app${idx + 1}--myfarm.p.hogpen.network/`,
+  }));
+  const activeEntry = {
+    pen: "myfarm",
+    apex: "p.hogpen.network",
+    zone: "myfarm.p.hogpen.network",
+    port: 54321,
+    up: true,
+    allowedByProfile: true,
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+    routeStatus: "active",
+    shares,
+  };
+  const baseState = {
     browser: "chrome",
     paused: false,
     nativeError: "",
@@ -491,23 +864,179 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
     conflictDetail: "",
     incognitoAllowed: true,
     missingHostPermission: false,
-    allowDashboard: false,
-    dashboardAllowed: false,
-    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
-    adminPort: 18500,
-    entries: [],
+    entries: [activeEntry],
   };
+
+  let current = baseState;
+  const { doc, byId } = makeFakePopupDOM();
   const api = {
     runtime: {
       async sendMessage() {
-        const allowDashboard = Boolean(storage[STORAGE_KEYS.allowDashboard]);
+        return { state: current };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+  const ctrl = createPopupController(doc, api);
+
+  // Baseline healthy state shows All Shares, pen-zone-link, 6 inline share-links, and View all 8 shares.
+  await ctrl.load();
+  assert.equal(byId["all-shares-link"].hidden, false);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "pen-zone-link").length, 1);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-link").length, 6);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-more-link").length, 1);
+
+  const blockingCases = [
+    ["paused", { ...baseState, paused: true }],
+    ["nativeError", { ...baseState, nativeError: "native host disconnected" }],
+    ["proxyError", { ...baseState, proxyError: "proxy write failed" }],
+    ["conflict:other_extension", { ...baseState, conflict: "other_extension", conflictDetail: "Other VPN controls proxy." }],
+    ["conflict:policy", { ...baseState, conflict: "policy", conflictDetail: "Locked by policy." }],
+    ["conflict:os_proxy", { ...baseState, conflict: "os_proxy", conflictDetail: "Corporate PAC" }],
+    ["missingHostPermission (Firefox)", { ...baseState, browser: "firefox", missingHostPermission: true }],
+  ];
+
+  for (const [label, blockedState] of blockingCases) {
+    current = blockedState;
+    await ctrl.load();
+    assert.equal(
+      byId["all-shares-link"].hidden,
+      true,
+      `#all-shares-link must be hidden for ${label}`,
+    );
+    assert.equal(
+      collectMatching(byId["pen-list"], (e) => e.tag === "a").length,
+      0,
+      `popup must render ZERO <a> links (pen, share, or view-all) for ${label}`,
+    );
+  }
+});
+
+test("popup displays explicit non-clickable notice when shares are omitted or exceed 64 (D-56)", async () => {
+  const overCapShares = Array.from({ length: 65 }, (_, i) => ({
+    name: `app${String(i).padStart(3, "0")}`,
+    display_name: `App ${i}`,
+    url: `https://app${String(i).padStart(3, "0")}--overpen.p.hogpen.network/`,
+  }));
+  const { doc, byId } = makeFakePopupDOM();
+  const api = {
+    runtime: {
+      async sendMessage() {
         return {
           state: {
-            ...stateObj,
-            allowDashboard,
-            dashboardAllowed: Boolean(stateObj.dashboardAllowed) || allowDashboard,
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            entries: [
+              {
+                pen: "bigpen",
+                apex: "p.hogpen.network",
+                zone: "bigpen.p.hogpen.network",
+                port: 54321,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: [],
+                sharesOmitted: true,
+                shareCount: 72,
+              },
+              {
+                pen: "overpen",
+                apex: "p.hogpen.network",
+                zone: "overpen.p.hogpen.network",
+                port: 54322,
+                up: true,
+                allowedByProfile: true,
+                squatted: false,
+                deleted: false,
+                quarantined: false,
+                routeStatus: "active",
+                shares: overCapShares,
+              },
+            ],
           },
         };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-link").length, 0);
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.className === "share-more-link").length, 0);
+  const notices = collectMatching(byId["pen-list"], (e) => e.className === "share-omitted-notice");
+  assert.deepEqual(
+    notices.map((n) => n.textContent),
+    [
+      "Too many shares to list (72); run hogman share list.",
+      "Too many shares to list (65); run hogman share list.",
+    ],
+  );
+  for (const n of notices) {
+    assert.equal(collectMatching(n, (e) => e.tag === "a").length, 0, "omitted notice must be non-clickable");
+  }
+});
+
+test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enable it, and popup.html copy matches v0.2.2", async () => {
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../src/shared/popup.html"), "utf8");
+  assert.match(
+    popupHtml,
+    /Your first pen is enabled automatically in a new profile\. Additional pens start blocked until you enable them\./,
+  );
+  assert.equal(popupHtml.includes("Blocked by default in each browser profile."), false);
+
+  const { doc, byId } = makeFakePopupDOM();
+  const storage = {}; // fresh profile: STORAGE_KEYS.enabledZones is undefined
+  const rawSnapshot = {
+    ok: true,
+    version: "2",
+    pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54321, up: true }],
+  };
+
+  function computeBackgroundState() {
+    const snap = sanitizeNativeSnapshot(rawSnapshot);
+    const autoEnable = maybeAutoEnableSolePen(snap.pens, storage[STORAGE_KEYS.enabledZones]);
+    if (autoEnable.shouldPersist) {
+      storage[STORAGE_KEYS.enabledZones] = autoEnable.enabledZones;
+    }
+    const { entries } = computeEffectiveRoutes(snap.pens, { enabledZones: autoEnable.enabledZones });
+    return {
+      browser: "chrome",
+      paused: false,
+      nativeError: "",
+      proxyError: "",
+      conflict: "",
+      conflictDetail: "",
+      incognitoAllowed: true,
+      missingHostPermission: false,
+      entries,
+    };
+  }
+
+  const sentMessages = [];
+  const popupStorageWrites = [];
+  const api = {
+    runtime: {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg && msg.type === "setZoneEnabled") {
+          const cur = storage[STORAGE_KEYS.enabledZones];
+          const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+          if (msg.enabled) next[msg.zone] = true;
+          else delete next[msg.zone];
+          storage[STORAGE_KEYS.enabledZones] = next;
+        }
+        return { state: computeBackgroundState() };
       },
     },
     storage: {
@@ -518,6 +1047,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
           return out;
         },
         async set(obj) {
+          popupStorageWrites.push(obj);
           Object.assign(storage, obj);
         },
       },
@@ -527,92 +1057,31 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
   const ctrl = createPopupController(doc, api);
   await ctrl.load();
 
-  // Zero-pen profile with allowDashboard=false -> button disabled, opt-in toggle shown!
-  const dash = byId["open-dashboard"];
-  const optInRow = byId["dashboard-opt-in-row"];
-  const allowToggle = byId["allow-dashboard-toggle"];
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.className, "dashboard-btn is-disabled");
-  assert.equal(dash.attrs["aria-disabled"], "true");
-  assert.equal(dash.attrs.tabindex, "-1");
-  assert.match(dash.title, /enable a pen|dashboard in this profile/i);
-  assert.equal(optInRow.hidden, false);
-  assert.equal(allowToggle.checked, false);
+  // First load on fresh profile auto-enables sole pen.
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+  let boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].checked, true);
 
-  // Toggling "Enable dashboard in this profile" persists allowDashboard and enables the button!
-  allowToggle.checked = true;
-  await allowToggle.onchange();
-  assert.equal(storage[STORAGE_KEYS.allowDashboard], true);
-  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
-  assert.equal(dash.target, "_blank");
-  assert.equal(dash.rel, "noopener noreferrer");
-  assert.equal(dash.className, "dashboard-btn");
-  assert.equal(dash.attrs["aria-disabled"], "false");
-  assert.equal(dash.attrs.tabindex, undefined);
+  // User unchecks sole pen -> popup sends setZoneEnabled to background (zero direct storage writes).
+  boxes[0].checked = false;
+  await boxes[0].onchange();
 
-  // Having an enabled pen hides the zero-pen opt-in row and enables Open Dashboard even with allowDashboard=false.
-  storage[STORAGE_KEYS.allowDashboard] = false;
-  stateObj = {
-    ...stateObj,
-    entries: [
-      {
-        zone: "alpha.pens.hogman.network",
-        port: 18500,
-        allowedByProfile: true,
-        squatted: false,
-        deleted: false,
-        routeStatus: "active",
-      },
-    ],
-  };
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setZoneEnabled",
+    zone: "alpha.p.hogpen.network",
+    enabled: false,
+  });
+  assert.equal(popupStorageWrites.length, 0);
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  assert.equal(STORAGE_KEYS.enabledZones in storage, true);
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
+
+  // Clicking Refresh or reopening popup must keep the pen unchecked and blocked.
+  await byId.refresh.onclick();
   await ctrl.load();
-  assert.equal(optInRow.hidden, true);
-  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
-  assert.equal(dash.attrs["aria-disabled"], "false");
-
-  // Paused -> disabled with tooltip, href removed.
-  stateObj = { ...stateObj, paused: true };
-  await ctrl.load();
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.className, "dashboard-btn is-disabled");
-  assert.equal(dash.attrs["aria-disabled"], "true");
-  assert.equal(dash.attrs.tabindex, "-1");
-  assert.match(dash.title, /resume/i);
-
-  // No running agent (adminPort: 0) -> disabled.
-  stateObj = { ...stateObj, paused: false, adminPort: 0 };
-  await ctrl.load();
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.attrs["aria-disabled"], "true");
-  assert.match(dash.title, /start a pen agent/i);
-
-  // Invalid / non-admin host -> disabled (never links to arbitrary host).
-  stateObj = { ...stateObj, adminHost: "evil.example.com", adminPort: 18500 };
-  await ctrl.load();
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.attrs["aria-disabled"], "true");
-
-  // Proxy conflict -> disabled.
-  stateObj = {
-    ...stateObj,
-    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
-    adminPort: 18500,
-    conflict: "os_proxy",
-  };
-  await ctrl.load();
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.attrs["aria-disabled"], "true");
-  assert.match(dash.title, /conflict/i);
-
-  // Firefox missing host permission -> disabled.
-  stateObj = {
-    ...stateObj,
-    browser: "firefox",
-    conflict: "",
-    missingHostPermission: true,
-  };
-  await ctrl.load();
-  assert.equal(dash.href, undefined);
-  assert.equal(dash.attrs["aria-disabled"], "true");
-  assert.match(dash.title, /permission/i);
+  assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
+  boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
+  assert.equal(boxes[0].checked, false);
 });

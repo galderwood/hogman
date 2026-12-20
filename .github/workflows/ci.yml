@@ -1,0 +1,374 @@
+# Hogman V2 continuous integration.
+#
+# Draft PRs fail closed immediately in `ci (v2 gate)` without checking out or
+# burning runner minutes on heavy jobs. Ready PRs touching only docs, Markdown,
+# or changelog.d/ skip downstream build/test jobs (still running the fast
+# privacy/anonymity scan inside `changes`). Working-docs PRs under docs/ideas/
+# and docs/planning/ do not trigger CI at all (enforced by paths-ignore and the
+# release-time backstop in deploy/verify-working-docs-backstop.py).
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "docs/ideas/**"
+      - "docs/planning/**"
+  schedule:
+    - cron: "11 7 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: changes
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_ios: ${{ steps.classify.outputs.run_ios }}
+      run_ext: ${{ steps.classify.outputs.run_ext }}
+      run_quint: ${{ steps.classify.outputs.run_quint }}
+      run_sidecar: ${{ steps.classify.outputs.run_sidecar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Privacy and anonymity scan
+        run: |
+          set -euo pipefail
+          # Reject local personal filesystem paths and private Tailscale MagicDNS
+          # hostnames across all tracked files (character classes avoid self-matching).
+          if hits="$(git grep -nE '([/]Users/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+|[a-z0-9-]+\.ts\.net\b)' -- .)"; then
+            echo "privacy/anonymity gate failed — forbidden local path or private hostname found:" >&2
+            printf '%s\n' "$hits" >&2
+            exit 1
+          fi
+          echo "privacy/anonymity scan clean"
+      - name: Classify changed paths
+        id: classify
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          code=true
+          run_rust=true
+          run_ios=true
+          run_ext=true
+          run_quint=true
+          run_sidecar=true
+          # Fail closed: on non-PR events or if the branch diff is empty/unavailable,
+          # run the full verification matrix.
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)" && [ -n "$files" ]; then
+            if ! grep -qvE '^docs/|\.md$|^changelog\.d/' <<<"$files"; then
+              code=false
+            fi
+            run_rust=false
+            run_ios=false
+            run_ext=false
+            run_quint=false
+            run_sidecar=false
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*|.github/workflows/ci.yml)
+                  run_rust=true
+                  ;;
+              esac
+              case "$f" in
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|crates/hogman-dag/*|crates/hogman-net/*|crates/hogman-mobile/*|mobile/ios/*|.github/workflows/ci.yml)
+                  run_ios=true
+                  ;;
+              esac
+              case "$f" in
+                browser-ext/*|.github/workflows/ci.yml)
+                  run_ext=true
+                  ;;
+              esac
+              case "$f" in
+                *.md)
+                  ;;
+                formal/*|crates/hogman-dag/*|.github/workflows/ci.yml)
+                  run_quint=true
+                  ;;
+              esac
+              case "$f" in
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
+                  run_sidecar=true
+                  ;;
+              esac
+            done <<<"$files"
+          fi
+          {
+            echo "code=$code"
+            echo "run_rust=$run_rust"
+            echo "run_ios=$run_ios"
+            echo "run_ext=$run_ext"
+            echo "run_quint=$run_quint"
+            echo "run_sidecar=$run_sidecar"
+          } >> "$GITHUB_OUTPUT"
+          echo "CI gates: code=$code run_rust=$run_rust run_ios=$run_ios run_ext=$run_ext run_quint=$run_quint run_sidecar=$run_sidecar"
+
+  quick-checks:
+    name: quick checks (browser-ext, changelog, workflows)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test browser extension (Node and Python packager)
+        if: needs.changes.outputs.run_ext != 'false'
+        run: |
+          set -euo pipefail
+          node --test browser-ext/test/*_test.mjs
+          python3 -IB -m unittest discover -s browser-ext/test -p 'test_*.py' -v
+      - name: Validate changelog fragments
+        run: |
+          set -euo pipefail
+          deploy/changelog-fold.sh --check
+          deploy/test-changelog-fold.sh
+      - name: Validate workflow policy and working-docs backstop
+        run: |
+          set -euo pipefail
+          python3 -IB deploy/check-workflows.py .github/workflows
+          python3 -IB deploy/test-working-docs-backstop.py
+      - name: Test V2 installers and pinned key parity
+        run: ./deploy/test-install.sh
+
+  rust:
+    name: rust workspace (clippy, test)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_rust != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain and clippy
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            rust-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Clippy (workspace, all targets)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (workspace)
+        run: cargo test --workspace --locked
+
+  windows-smoke:
+    name: windows smoke (config, acl, cli)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_rust != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain and NASM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --version=2.16.03 --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Test Windows config and ACL checks (pwsh)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Windows config and ACL checks (cmd)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmd.exe /c "set PSModulePath=&& cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and smoke-test hogman.exe on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build -p hogman-cli --bin hogman --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hogman = Join-Path $PWD "target\debug\hogman.exe"
+          $stateDir = Join-Path $env:RUNNER_TEMP "hogman-win-smoke"
+          if (Test-Path $stateDir) { Remove-Item -Recurse -Force $stateDir }
+          & $hogman --state-dir $stateDir init --offline --pen smoke --handle alice --device-name winbox --no-service --no-browser-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $hogman --state-dir $stateDir pen use smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $hogman --state-dir $stateDir status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $hogman --state-dir $stateDir doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  ios-check:
+    name: mobile iOS check (aarch64-apple-ios)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_ios != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure pinned Rust toolchain and aarch64-apple-ios target
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add aarch64-apple-ios
+          rustc --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check hogman-mobile for aarch64-apple-ios
+        run: cargo check -p hogman-mobile --target aarch64-apple-ios --locked
+
+  quint:
+    name: formal quint (Gate 5)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_quint != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache npm tarball store for SHA-pinned Quint toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: quint-npm-v1-${{ runner.os }}-${{ hashFiles('formal/penlock/package-lock.json') }}
+      - name: Verify Gate 5 Quint spec (formal/hogman_v2.qnt)
+        run: |
+          set -euo pipefail
+          (cd formal/penlock && npm ci --ignore-scripts --no-audit --no-fund --prefer-offline)
+          quint="formal/penlock/node_modules/.bin/quint"
+          "$quint" typecheck formal/hogman_v2.qnt
+          "$quint" test --backend typescript --seed 1 formal/hogman_v2.qnt
+          "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=AllInvariants --verbosity=1 formal/hogman_v2.qnt
+
+  sidecar-check:
+    name: sidecar docker check
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_sidecar != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and verify FROM scratch sidecar image (linux/amd64)
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load \
+            --cache-from type=gha,scope=sidecar-v2 \
+            --cache-to type=gha,mode=max,scope=sidecar-v2 \
+            -f deploy/sidecar/Dockerfile.sidecar -t hogman-sidecar:ci .
+          img_user="$(docker inspect -f '{{.Config.User}}' hogman-sidecar:ci)"
+          [ "$img_user" = "65532:65532" ] || { echo "unexpected sidecar User: $img_user" >&2; exit 1; }
+          if docker run --rm --entrypoint /bin/sh hogman-sidecar:ci -c true >/dev/null 2>&1; then
+            echo "sidecar image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
+          docker run --rm hogman-sidecar:ci --version
+
+  # Single fail-closed aggregator check for branch protection / rulesets:
+  # - Draft PRs exit 1 immediately with zero checkout so drafts cannot merge as skipped=pass.
+  # - Ready docs-only PRs skip cleanly (0 extra minutes).
+  # - Ready code PRs and scheduled/manual runs verify every enabled job succeeded.
+  ci:
+    name: ci (v2 gate)
+    needs: [changes, quick-checks, rust, windows-smoke, ios-check, quint, sidecar-check]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required V2 CI jobs passed
+        env:
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          CHANGES: ${{ needs.changes.result }}
+          QUICK: ${{ needs.quick-checks.result }}
+          RUST: ${{ needs.rust.result }}
+          WINDOWS_SMOKE: ${{ needs.windows-smoke.result }}
+          IOS: ${{ needs.ios-check.result }}
+          QUINT: ${{ needs.quint.result }}
+          SIDECAR: ${{ needs.sidecar-check.result }}
+          RUN_RUST: ${{ needs.changes.outputs.run_rust }}
+          RUN_IOS: ${{ needs.changes.outputs.run_ios }}
+          RUN_QUINT: ${{ needs.changes.outputs.run_quint }}
+          RUN_SIDECAR: ${{ needs.changes.outputs.run_sidecar }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
+            exit 1
+          fi
+          echo "changes=$CHANGES quick-checks=$QUICK rust=$RUST(run=$RUN_RUST) windows-smoke=$WINDOWS_SMOKE(run=$RUN_RUST) ios=$IOS(run=$RUN_IOS) quint=$QUINT(run=$RUN_QUINT) sidecar=$SIDECAR(run=$RUN_SIDECAR)"
+          [ "$CHANGES" = "success" ] || { echo "changes job did not succeed ($CHANGES)" >&2; exit 1; }
+          [ "$QUICK" = "success" ] || { echo "quick-checks job did not succeed ($QUICK)" >&2; exit 1; }
+          check_gated() {
+            local name="$1" flag="$2" res="$3"
+            if [ "$flag" = "false" ]; then
+              [ "$res" = "skipped" ] || [ "$res" = "success" ] || { echo "$name failed ($res)" >&2; exit 1; }
+            else
+              [ "$res" = "success" ] || { echo "$name required to succeed, got $res" >&2; exit 1; }
+            fi
+          }
+          check_gated "rust" "$RUN_RUST" "$RUST"
+          check_gated "windows-smoke" "$RUN_RUST" "$WINDOWS_SMOKE"
+          check_gated "ios-check" "$RUN_IOS" "$IOS"
+          check_gated "quint" "$RUN_QUINT" "$QUINT"
+          check_gated "sidecar-check" "$RUN_SIDECAR" "$SIDECAR"

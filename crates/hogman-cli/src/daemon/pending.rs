@@ -1,0 +1,285 @@
+//! Background pending-join auto-sync poller, TTL expiry local cleanup (`#4392`, `#4395`),
+//! and on-disk `ClientStore` watcher for newly joined pens.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, info};
+
+use hogman_dag::GroupId;
+
+use crate::ops;
+use crate::state::{
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
+};
+
+use super::reconcile::LockFreeSyncOutcome;
+use super::runtime::DaemonInner;
+
+impl DaemonInner {
+    /// Removes an expired pending-join pen (`head_seq == 0` past `pending_invite_expires_at_unix`)
+    /// from local `ClientStore` and wipes its local keychain slots so it never polls forever (`#4395`).
+    pub(super) async fn cleanup_expired_pending_pen(&self, group_id: &GroupId) {
+        let removed = {
+            let _guard = self.store_lock.lock().await;
+            let Ok(mut store) = ClientStore::open(self.config.state_dir.clone()) else {
+                return;
+            };
+            let removed_pending = store
+                .remove_pending_pen_if_still_pending(group_id, ops::unix_now_secs())
+                .unwrap_or(false);
+            if !removed_pending {
+                return;
+            }
+            if let Ok(keychain) = LocalFileKeychain::open(self.config.state_dir.join("keys")) {
+                let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(*group_id));
+                let _ = keychain.delete_secret(&KeychainSlot::pen_gmk(*group_id));
+            }
+            true
+        };
+        if removed {
+            info!(
+                group_id = %group_id.to_hex(),
+                "removed expired pending-join pen after invite TTL elapsed"
+            );
+        }
+    }
+
+    pub(super) fn prune_pending_tasks_not_in(&self, known_ids: &HashSet<GroupId>) {
+        let mut tasks = self
+            .pending_join_tasks
+            .lock()
+            .expect("pending_join_tasks lock poisoned");
+        let stale: Vec<GroupId> = tasks
+            .keys()
+            .copied()
+            .filter(|gid| !known_ids.contains(gid))
+            .collect();
+        for gid in stale {
+            if let Some(handle) = tasks.remove(&gid) {
+                handle.abort();
+            }
+        }
+    }
+
+    pub(super) fn stop_pending_join_task(&self, group_id: &GroupId) {
+        if let Some(handle) = self
+            .pending_join_tasks
+            .lock()
+            .expect("pending_join_tasks lock poisoned")
+            .remove(group_id)
+        {
+            handle.abort();
+        }
+    }
+
+    pub(super) fn ensure_pending_join_poller(self: &Arc<Self>, group_id: GroupId) {
+        let mut tasks = self
+            .pending_join_tasks
+            .lock()
+            .expect("pending_join_tasks lock poisoned");
+        if let Some(existing) = tasks.get(&group_id)
+            && !existing.is_finished()
+        {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let cancel = self.cancel.clone();
+        let interval_dur = self.config.sync_interval.max(Duration::from_millis(50));
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                // Check TTL expiry locally before hitting the registry (#4395).
+                let expired_or_gone = {
+                    let _guard = inner.store_lock.lock().await;
+                    match ClientStore::open(inner.config.state_dir.clone())
+                        .ok()
+                        .and_then(|s| s.get_pen(&group_id).cloned())
+                    {
+                        None => Some(false),
+                        Some(rec)
+                            if rec.head_seq > 0
+                                || !matches!(rec.status, PenLifecycleStatus::Active) =>
+                        {
+                            Some(false)
+                        }
+                        Some(rec)
+                            if rec
+                                .pending_invite_expires_at_unix
+                                .is_some_and(|exp| ops::unix_now_secs() >= exp) =>
+                        {
+                            Some(true)
+                        }
+                        Some(_) => None,
+                    }
+                };
+                if let Some(is_expired) = expired_or_gone {
+                    if is_expired {
+                        inner.cleanup_expired_pending_pen(&group_id).await;
+                        inner.publish_snapshots().await;
+                    }
+                    let _ = inner
+                        .pending_join_tasks
+                        .lock()
+                        .expect("pending_join_tasks lock poisoned")
+                        .remove(&group_id);
+                    break;
+                }
+
+                match inner.sync_pen_lock_free(group_id, true).await {
+                    Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            "pending join removed locally; stopping poller"
+                        );
+                        let _ = inner
+                            .pending_join_tasks
+                            .lock()
+                            .expect("pending_join_tasks lock poisoned")
+                            .remove(&group_id);
+                        let _ = inner.refresh_from_store().await;
+                        break;
+                    }
+                    Ok(LockFreeSyncOutcome::Applied(res))
+                        if res.0.head_seq > 0
+                            && res.0.gmk_unwrap_ok
+                            && !res.0.revoked
+                            && !res.0.frozen
+                            && !res.0.pending_delete =>
+                    {
+                        let out = res.0;
+                        info!(
+                            pen = %out.pen_slug,
+                            group_id = %group_id.to_hex(),
+                            head_seq = out.head_seq,
+                            "pending join approved and synced; activating pen proxy & endpoint"
+                        );
+                        // Detach this poller's own JoinHandle without aborting before
+                        // `refresh_from_store()` calls `stop_pending_join_task(&group_id)` so
+                        // we never self-abort mid-activation.
+                        let _ = inner
+                            .pending_join_tasks
+                            .lock()
+                            .expect("pending_join_tasks lock poisoned")
+                            .remove(&group_id);
+                        let _ = inner.refresh_from_store().await;
+                        break;
+                    }
+                    Ok(LockFreeSyncOutcome::Applied(res))
+                        if res.0.registry_access_denied
+                            && !res.0.revoked
+                            && !res.0.pending_delete =>
+                    {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            "pending join still awaiting owner approval (HTTP 403)"
+                        );
+                    }
+                    Ok(LockFreeSyncOutcome::Applied(_)) => {}
+                    Err(err) => {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "pending join poll failed; will retry"
+                        );
+                    }
+                }
+            }
+        });
+        tasks.insert(group_id, handle);
+    }
+
+    /// Spawns a lightweight background watcher that notices newly joined pens written to
+    /// `client_state.json` by `hogman join` while the daemon is already running (`#4392`).
+    pub(super) fn spawn_store_watcher(self: &Arc<Self>) -> JoinHandle<()> {
+        let inner = Arc::clone(self);
+        let cancel = self.cancel.clone();
+        let interval_dur = self.config.sync_interval.max(Duration::from_millis(100));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                let disk_active_ids: Vec<(GroupId, bool, Option<i64>)> = {
+                    let _guard = inner.store_lock.lock().await;
+                    match ClientStore::open(inner.config.state_dir.clone()) {
+                        Ok(store) => store
+                            .list_pens()
+                            .into_iter()
+                            .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
+                            .map(|p| {
+                                (
+                                    p.group_id,
+                                    p.head_seq == 0,
+                                    p.pending_invite_expires_at_unix,
+                                )
+                            })
+                            .collect(),
+                        Err(_) => continue,
+                    }
+                };
+                let now_unix = ops::unix_now_secs();
+                let active_keys: HashSet<GroupId> =
+                    inner.active_pens.lock().await.keys().copied().collect();
+                let pending_keys: HashSet<GroupId> = inner
+                    .pending_join_tasks
+                    .lock()
+                    .expect("pending_join_tasks lock poisoned")
+                    .keys()
+                    .copied()
+                    .collect();
+
+                let disk_active_ready: HashSet<GroupId> = disk_active_ids
+                    .iter()
+                    .filter(|(_, is_pending, _)| !*is_pending)
+                    .map(|(gid, _, _)| *gid)
+                    .collect();
+                let disk_pending: HashSet<GroupId> = disk_active_ids
+                    .iter()
+                    .filter(|(_, is_pending, _)| *is_pending)
+                    .map(|(gid, _, _)| *gid)
+                    .collect();
+
+                let needs_refresh = disk_active_ids.iter().any(|(gid, is_pending, exp_opt)| {
+                    if *is_pending {
+                        let expired = exp_opt.is_some_and(|exp| now_unix >= exp);
+                        expired || !pending_keys.contains(gid)
+                    } else {
+                        !active_keys.contains(gid)
+                    }
+                }) || active_keys
+                    .iter()
+                    .any(|gid| !disk_active_ready.contains(gid))
+                    || pending_keys.iter().any(|gid| !disk_pending.contains(gid));
+                if needs_refresh {
+                    let _ = inner.refresh_from_store().await;
+                }
+            }
+        })
+    }
+}

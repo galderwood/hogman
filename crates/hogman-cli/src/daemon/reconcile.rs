@@ -1,0 +1,641 @@
+//! Per-pen lifecycle reconciliation: starting/stopping `ManagedPenEndpoint` +
+//! `BlindConnectProxy`, background pending-join auto-sync + TTL expiry cleanup (`#4392`, `#4395`),
+//! lock-free registry sync (`C5`), verified Layer-0 route table updates (`C4`), and teardown.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+use url::Url;
+
+use hogman_dag::{Ed25519SecretKey, GroupId, derive_pen_transport_key};
+use hogman_net::endpoint::PenEndpointConfig;
+
+use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
+use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
+use crate::state::{
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus, validate_control_plane_url,
+};
+
+use super::autorenew::run_autorenew_pass_for_pen;
+use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
+use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
+use super::runtime::{DaemonInner, RunningPen};
+use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher};
+
+struct PenSnapshotFromDisk {
+    rec: PenClientRecord,
+    has_gmk: bool,
+    authority_routes: VerifiedAuthorityRoutes,
+    resolved_shares: Vec<ResolvedShareRoute>,
+    master_seed: Option<[u8; 32]>,
+}
+
+pub(super) type LockFreeSyncResult = (
+    SyncPenOutcome,
+    Option<PenClientRecord>,
+    VerifiedAuthorityRoutes,
+    Vec<ResolvedShareRoute>,
+    bool,
+);
+
+pub(super) enum LockFreeSyncOutcome {
+    Applied(Box<LockFreeSyncResult>),
+    PenRemovedLocally,
+}
+
+impl DaemonInner {
+    pub(super) async fn refresh_from_store(self: &Arc<Self>) -> anyhow::Result<()> {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        let disk_pens: Vec<PenSnapshotFromDisk> = {
+            let _guard = self.store_lock.lock().await;
+            let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            let records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
+            if records.is_empty() {
+                Vec::new()
+            } else {
+                let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+                // Never initialize a new master seed here so a running daemon cannot
+                // regenerate a seed wiped by `hogman leave` (#4928 B3).
+                let master_seed =
+                    match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
+                        Some(existing) => {
+                            let arr: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
+                                anyhow::anyhow!("corrupt device transport master seed length")
+                            })?;
+                            Some(arr)
+                        }
+                        None => None,
+                    };
+                let mut out = Vec::with_capacity(records.len());
+                let now_unix = ops::unix_now_secs();
+                for rec in records {
+                    let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
+                    let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
+                    let authority_routes = authority_opt
+                        .as_ref()
+                        .map(VerifiedAuthorityRoutes::from_authority_state)
+                        .unwrap_or_default();
+                    let resolved_shares = authority_opt
+                        .as_ref()
+                        .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
+                        .unwrap_or_default();
+                    out.push(PenSnapshotFromDisk {
+                        rec,
+                        has_gmk,
+                        authority_routes,
+                        resolved_shares,
+                        master_seed,
+                    });
+                }
+                out
+            }
+        };
+
+        let known_ids: HashSet<GroupId> = disk_pens.iter().map(|p| p.rec.group_id).collect();
+        let stale_active_ids: Vec<GroupId> = {
+            self.active_pens
+                .lock()
+                .await
+                .keys()
+                .copied()
+                .filter(|gid| !known_ids.contains(gid))
+                .collect()
+        };
+        for gid in stale_active_ids {
+            self.teardown_pen(&gid, true, false).await;
+        }
+        self.prune_pending_tasks_not_in(&known_ids);
+
+        let now_unix = ops::unix_now_secs();
+        for item in disk_pens {
+            let gid = item.rec.group_id;
+            let is_active_status = matches!(item.rec.status, PenLifecycleStatus::Active);
+
+            // Pending join (head_seq == 0) while not quarantined/frozen (#4392, #4395).
+            if is_active_status && item.rec.head_seq == 0 {
+                self.teardown_pen(&gid, true, false).await;
+                if let Some(exp) = item.rec.pending_invite_expires_at_unix
+                    && now_unix >= exp
+                {
+                    self.stop_pending_join_task(&gid);
+                    self.cleanup_expired_pending_pen(&gid).await;
+                    continue;
+                }
+                self.ensure_pending_join_poller(gid);
+                continue;
+            }
+
+            if !is_active_status || !item.has_gmk {
+                self.stop_pending_join_task(&gid);
+                self.teardown_pen(&gid, true, false).await;
+                continue;
+            }
+
+            // Pen is now active with GMK: stop any pending-join poller cleanly.
+            self.stop_pending_join_task(&gid);
+
+            let Some(master_seed) = item.master_seed else {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    "skipping pen startup: device transport master seed absent"
+                );
+                continue;
+            };
+            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+            if sk_transport.public_key() != item.rec.device_pubkey {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    "skipping pen startup: derived sk_transport does not match stored device_pubkey"
+                );
+                continue;
+            }
+
+            let needs_restart_or_start = {
+                let mut pens = self.active_pens.lock().await;
+                if let Some(running) = pens.get_mut(&gid) {
+                    if running.pen_slug != item.rec.pen_slug
+                        || running.pen_apex != item.rec.pen_apex
+                    {
+                        true
+                    } else {
+                        running.head_seq.store(item.rec.head_seq, Ordering::Release);
+                        running
+                            .routes
+                            .write()
+                            .expect("route table lock poisoned")
+                            .update(
+                                item.resolved_shares.clone(),
+                                item.rec.allowed_relay_urls.clone(),
+                                item.authority_routes.clone(),
+                            );
+                        let relays_changed = running.allowed_relays != item.rec.allowed_relay_urls
+                            && !item.rec.allowed_relay_urls.is_empty();
+                        if relays_changed {
+                            running.allowed_relays = item.rec.allowed_relay_urls.clone();
+                        }
+                        if relays_changed {
+                            let new_relays = item.rec.allowed_relay_urls.clone();
+                            drop(pens);
+                            if let Err(err) = self
+                                .endpoint_mgr
+                                .sync_pen_relays(gid.as_bytes(), new_relays)
+                                .await
+                            {
+                                warn!(%err, group_id = %gid.to_hex(), "failed syncing pen relays");
+                            }
+                        }
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+
+            if needs_restart_or_start {
+                self.teardown_pen(&gid, true, false).await;
+                if let Err(err) = self
+                    .start_pen_runtime(
+                        &item.rec,
+                        sk_transport,
+                        item.authority_routes,
+                        item.resolved_shares,
+                    )
+                    .await
+                {
+                    warn!(
+                        pen = %item.rec.pen_slug,
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed starting live pen endpoint/proxy"
+                    );
+                }
+            }
+        }
+
+        self.publish_snapshots().await;
+        Ok(())
+    }
+
+    async fn start_pen_runtime(
+        self: &Arc<Self>,
+        rec: &PenClientRecord,
+        sk_transport: Ed25519SecretKey,
+        authority_routes: VerifiedAuthorityRoutes,
+        resolved_shares: Vec<ResolvedShareRoute>,
+    ) -> anyhow::Result<()> {
+        for relay in &rec.allowed_relay_urls {
+            validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
+        }
+
+        let mut ep_cfg = PenEndpointConfig::new(
+            *rec.group_id.as_bytes(),
+            *sk_transport.as_bytes(),
+            rec.allowed_relay_urls.clone(),
+        );
+        ep_cfg.allow_insecure_http = self.config.allow_insecure_http;
+        ep_cfg.allow_relay_disabled =
+            self.config.allow_relay_disabled && ep_cfg.allowed_relay_urls.is_empty();
+        ep_cfg.bind_addrs = self.config.bind_addrs.clone();
+        ep_cfg.revocation_verifier = Some(Arc::new(Layer0RevocationVerifier::for_daemon(
+            self,
+            rec.group_id,
+        )));
+
+        let endpoint = self.endpoint_mgr.activate_pen(ep_cfg).await?;
+        let hints = self
+            .direct_hints
+            .read()
+            .expect("direct_hints lock poisoned")
+            .get(&rec.group_id)
+            .cloned()
+            .unwrap_or_default();
+        let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+            resolved_shares,
+            rec.allowed_relay_urls.clone(),
+            authority_routes,
+            hints,
+            Some(rec.device_pubkey),
+        )));
+        let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
+        let dialer = Arc::new(
+            IrohPenTunnelDialer::new(endpoint, Arc::clone(&resolver) as _)
+                .with_gossip_provider(resolver.gossip_provider()),
+        );
+        let proxy = BlindConnectProxy::start(
+            BlindProxyConfig::new(rec.pen_slug.clone(), rec.pen_apex.clone())?,
+            dialer,
+        )
+        .await?;
+
+        let pen_cancel = self.cancel.child_token();
+        let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
+        let sync_notify = Arc::new(Notify::new());
+
+        let sse_task = match crate::config::load_configured_proxy(
+            &self.config.state_dir,
+            self.config.allow_insecure_http,
+        ) {
+            Ok(sse_proxy) => Some(spawn_pen_sse_watcher(PenSseWatchParams {
+                group_id: rec.group_id,
+                registry_url: rec.registry_url.clone(),
+                proxy: sse_proxy,
+                sk_transport,
+                head_seq: Arc::clone(&head_seq),
+                sync_notify: Arc::clone(&sync_notify),
+                allow_insecure_http: self.config.allow_insecure_http,
+                initial_backoff: self.config.sse_initial_backoff,
+                max_backoff: self.config.sse_max_backoff,
+                cancel: pen_cancel.clone(),
+            })),
+            Err(err) => {
+                tracing::error!(
+                    group_id = %rec.group_id.to_hex(),
+                    %err,
+                    "refusing to start daemon SSE watch because config.json could not be loaded safely (will not fall back to direct unproxied connection)"
+                );
+                None
+            }
+        };
+
+        let sync_task = self.spawn_pen_reconcile_loop(
+            rec.group_id,
+            Arc::clone(&sync_notify),
+            pen_cancel.clone(),
+        );
+
+        info!(
+            pen = %rec.pen_slug,
+            apex = %rec.pen_apex,
+            proxy_addr = %proxy.local_addr(),
+            "started live pen BlindConnectProxy + iroh endpoint"
+        );
+
+        let running = RunningPen {
+            pen_slug: rec.pen_slug.clone(),
+            pen_apex: rec.pen_apex.clone(),
+            proxy,
+            routes,
+            head_seq,
+            allowed_relays: rec.allowed_relay_urls.clone(),
+            cancel: pen_cancel,
+            sse_task,
+            sync_task,
+        };
+        if self.cancel.is_cancelled() {
+            teardown_running_pen(running, false).await;
+            return Ok(());
+        }
+        let displaced = self.active_pens.lock().await.insert(rec.group_id, running);
+        if let Some(prev) = displaced {
+            warn!(
+                group_id = %rec.group_id.to_hex(),
+                "displaced an existing RunningPen during reconcile; tearing down previous instance"
+            );
+            teardown_running_pen(prev, false).await;
+        }
+        Ok(())
+    }
+
+    fn spawn_pen_reconcile_loop(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        sync_notify: Arc<Notify>,
+        pen_cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let inner = Arc::clone(self);
+        let interval_dur = self.config.sync_interval.max(Duration::from_millis(200));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = pen_cancel.cancelled() => break,
+                    _ = sync_notify.notified() => {}
+                    _ = ticker.tick() => {}
+                }
+                if pen_cancel.is_cancelled() {
+                    break;
+                }
+                match inner.sync_and_apply_pen_outcome(group_id, true).await {
+                    Ok(None) => {
+                        break;
+                    }
+                    Ok(Some(out))
+                        if (out.revoked || out.frozen || out.pending_delete)
+                            && out.layer0_revocation_confirmed =>
+                    {
+                        break;
+                    }
+                    Ok(Some(out)) => {
+                        if !out.registry_access_denied && !pen_cancel.is_cancelled() {
+                            match run_autorenew_pass_for_pen(
+                                &inner.config.state_dir,
+                                group_id,
+                                &inner.store_lock,
+                                inner.config.allow_insecure_http,
+                                ops::unix_now_secs(),
+                            )
+                            .await
+                            {
+                                Ok(ar) if !ar.renewed.is_empty() || ar.pruned > 0 => {
+                                    let _ = inner.refresh_from_store().await;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    debug!(
+                                        group_id = %group_id.to_hex(),
+                                        %err,
+                                        "auto-renew pass deferred"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "periodic pen sync failed; continuing offline"
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    /// Executes lock-free 3-stage sync (`C5`): `store_lock` is NEVER held across async HTTP I/O.
+    pub(super) async fn sync_pen_lock_free(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        treat_pending_403_as_pending: bool,
+    ) -> anyhow::Result<LockFreeSyncOutcome> {
+        // Stage 1 (brief lock): load local record + keys, release lock before network I/O.
+        let prepared = {
+            let _guard = self.store_lock.lock().await;
+            let store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
+            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+            ops::prepare_pen_sync(
+                &store,
+                &keychain,
+                &group_id.to_hex(),
+                None,
+                self.config.allow_insecure_http,
+            )?
+        };
+
+        // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+            Ok(res) => res,
+            Err(err) => {
+                let removed_locally = {
+                    let _guard = self.store_lock.lock().await;
+                    ClientStore::open(self.config.state_dir.clone())
+                        .ok()
+                        .is_some_and(|s| s.get_pen(&group_id).is_none())
+                };
+                if removed_locally {
+                    return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                }
+                return Err(err);
+            }
+        };
+
+        // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
+        let result = {
+            let _guard = self.store_lock.lock().await;
+            let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
+            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+            let device_pubkey = prepared.rec.device_pubkey;
+            let (outcome, state_opt) = match ops::apply_pen_sync_result(
+                &mut store,
+                &keychain,
+                &prepared,
+                fetched,
+                false,
+                treat_pending_403_as_pending,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if store.reload().is_ok() && store.get_pen(&group_id).is_none() {
+                        return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                    }
+                    return Err(err);
+                }
+            };
+            ops::log_sync_pending_notices_warn(&outcome);
+
+            let verified_revoked_or_frozen =
+                (outcome.revoked || outcome.frozen || outcome.pending_delete)
+                    && outcome.layer0_revocation_confirmed
+                    && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
+
+            let updated_rec = store.get_pen(&group_id).cloned();
+            let authority_routes = state_opt
+                .as_ref()
+                .map(VerifiedAuthorityRoutes::from_authority_state)
+                .unwrap_or_default();
+            let now_unix = ops::unix_now_secs();
+            let resolved_shares = match (&state_opt, &updated_rec) {
+                (Some(st), Some(rec)) => ops::resolve_effective_pen_shares(st, rec, now_unix),
+                _ => Vec::new(),
+            };
+            (
+                outcome,
+                updated_rec,
+                authority_routes,
+                resolved_shares,
+                verified_revoked_or_frozen,
+            )
+        };
+
+        Ok(LockFreeSyncOutcome::Applied(Box::new(result)))
+    }
+
+    pub(super) async fn sync_and_apply_pen_outcome(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        from_sync_task: bool,
+    ) -> anyhow::Result<Option<SyncPenOutcome>> {
+        let (outcome, updated_rec, authority_routes, resolved_shares, verified_revoked_or_frozen) =
+            match self.sync_pen_lock_free(group_id, false).await? {
+                LockFreeSyncOutcome::PenRemovedLocally => {
+                    info!(
+                        group_id = %group_id.to_hex(),
+                        "pen was removed from local store during sync; tearing down pen proxy and endpoint"
+                    );
+                    self.teardown_pen(&group_id, true, from_sync_task).await;
+                    self.publish_snapshots().await;
+                    return Ok(None);
+                }
+                LockFreeSyncOutcome::Applied(res) => *res,
+            };
+
+        if verified_revoked_or_frozen {
+            warn!(
+                group_id = %group_id.to_hex(),
+                revoked = outcome.revoked,
+                frozen = outcome.frozen,
+                pending_delete = outcome.pending_delete,
+                "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
+            );
+            self.teardown_pen(&group_id, true, from_sync_task).await;
+            self.publish_snapshots().await;
+            return Ok(Some(outcome));
+        }
+
+        // Zero unsigned-403 cloud kill-switch: keep proxy, endpoint, and route table intact.
+        if outcome.registry_access_denied
+            && !outcome.revoked
+            && !outcome.frozen
+            && !outcome.pending_delete
+        {
+            return Ok(Some(outcome));
+        }
+
+        if let Some(rec) = updated_rec {
+            let mut relay_sync_target: Option<Vec<Url>> = None;
+            {
+                let mut pens = self.active_pens.lock().await;
+                if let Some(running) = pens.get_mut(&group_id) {
+                    running.head_seq.store(rec.head_seq, Ordering::Release);
+                    running
+                        .routes
+                        .write()
+                        .expect("route table lock poisoned")
+                        .update(
+                            resolved_shares,
+                            rec.allowed_relay_urls.clone(),
+                            authority_routes,
+                        );
+                    if running.allowed_relays != rec.allowed_relay_urls
+                        && !rec.allowed_relay_urls.is_empty()
+                    {
+                        running.allowed_relays = rec.allowed_relay_urls.clone();
+                        relay_sync_target = Some(rec.allowed_relay_urls.clone());
+                    }
+                }
+            }
+            if let Some(new_relays) = relay_sync_target
+                && let Err(err) = self
+                    .endpoint_mgr
+                    .sync_pen_relays(group_id.as_bytes(), new_relays)
+                    .await
+            {
+                warn!(%err, group_id = %group_id.to_hex(), "failed syncing updated pen relays");
+            }
+            self.publish_snapshots().await;
+        }
+
+        Ok(Some(outcome))
+    }
+
+    pub(super) async fn sync_and_apply_pen(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        from_sync_task: bool,
+    ) -> anyhow::Result<SyncPenOutcome> {
+        match self
+            .sync_and_apply_pen_outcome(group_id, from_sync_task)
+            .await
+        {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(anyhow::anyhow!(
+                "pen {} was removed from local store",
+                group_id.to_hex()
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn teardown_pen(
+        &self,
+        group_id: &GroupId,
+        deactivate_endpoint: bool,
+        from_sync_task: bool,
+    ) {
+        let removed = self.active_pens.lock().await.remove(group_id);
+        if let Some(running) = removed {
+            teardown_running_pen(running, from_sync_task).await;
+        }
+        if deactivate_endpoint {
+            let _ = self.endpoint_mgr.deactivate_pen(group_id.as_bytes()).await;
+        }
+    }
+}
+
+async fn teardown_running_pen(running: RunningPen, from_sync_task: bool) {
+    running.cancel.cancel();
+    running
+        .routes
+        .write()
+        .expect("route table lock poisoned")
+        .clear();
+    if let Some(sse_task) = running.sse_task {
+        sse_task.abort();
+    }
+    if !from_sync_task {
+        running.sync_task.abort();
+    }
+    running.proxy.shutdown().await;
+}

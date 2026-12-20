@@ -4,7 +4,7 @@
 Default (store build):
   Builds unpacked directories and reproducible .zip bundles for Chrome (MV3) and
   Firefox (MV3) under browser-ext/dist/ along with SHA256SUMS, strictly scoped
-  to pens.hogman.network.
+  to p.hogpen.network.
 
 Staging / custom-domain test build (--zone-suffix <suffix>):
   Builds unpacked-only, never-published extensions under
@@ -26,7 +26,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-DEFAULT_ZONE_SUFFIX = "pens.hogman.network"
+DEFAULT_ZONE_SUFFIX = "p.hogpen.network"
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 IGNORED_NAMES = frozenset({"Thumbs.db", "__pycache__"})
 IGNORED_SUFFIXES = (".swp", ".swo", ".tmp", ".pyc", "~")
@@ -168,7 +168,7 @@ def build_staging_target(
         gecko["id"] = f"hogman-browser-staging@{suffix}"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Update popup.html labels so the staging build is visually unmistakable.
+    # 3. Update popup.html and home.html labels so the staging build is visually unmistakable.
     popup_path = unpacked / "popup.html"
     if not popup_path.is_file():
         raise ValueError(f"{popup_path}: missing popup.html")
@@ -185,6 +185,23 @@ def build_staging_target(
     if DEFAULT_ZONE_SUFFIX in popup:
         raise ValueError(f"{popup_path}: production zone suffix {DEFAULT_ZONE_SUFFIX!r} remained after staging transform")
     popup_path.write_text(popup, encoding="utf-8")
+
+    home_path = unpacked / "home.html"
+    if not home_path.is_file():
+        raise ValueError(f"{home_path}: missing home.html")
+    home = home_path.read_text(encoding="utf-8")
+    if home.count("<title>Hogman — Pen Home</title>") != 1:
+        raise ValueError(f"{home_path}: expected exactly one <title>Hogman — Pen Home</title>")
+    if home.count("<h1>Hogman</h1>") != 1:
+        raise ValueError(f"{home_path}: expected exactly one <h1>Hogman</h1>")
+    if home.count(f"*.{DEFAULT_ZONE_SUFFIX}") < 1:
+        raise ValueError(f"{home_path}: expected at least one *.{DEFAULT_ZONE_SUFFIX} label")
+    home = home.replace("<title>Hogman — Pen Home</title>", "<title>Hogman (staging) — Pen Home</title>", 1)
+    home = home.replace("<h1>Hogman</h1>", "<h1>Hogman (staging)</h1>", 1)
+    home = home.replace(f"*.{DEFAULT_ZONE_SUFFIX}", f"*.{suffix}")
+    if DEFAULT_ZONE_SUFFIX in home:
+        raise ValueError(f"{home_path}: production zone suffix {DEFAULT_ZONE_SUFFIX!r} remained after staging transform")
+    home_path.write_text(home, encoding="utf-8")
 
     return unpacked
 
@@ -217,9 +234,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Built unpacked-only staging extensions for *.{suffix} (never publish):")
         print(f"  Chrome:  {chrome_dir}")
         print(f"  Firefox: {firefox_dir} (id: hogman-browser-staging@{suffix})")
-        print("Load into a separate browser profile and explicitly register the ID:")
-        print("  ~/hogman browser-setup --chrome-id <32-char-unpacked-id>")
-        print(f"  ~/hogman browser-setup --firefox-id hogman-browser-staging@{suffix}")
+        print("Load into a separate browser profile using a debug build of hogman (register ID + set HOGMAN_DEV_EXT_IDS):")
+        print("  hogman browser-setup --chrome-id <32-char-unpacked-id>   # + HOGMAN_DEV_EXT_IDS=<32-char-unpacked-id>")
+        print(f"  hogman browser-setup --firefox-id hogman-browser-staging@{suffix}   # + HOGMAN_DEV_EXT_IDS=hogman-browser-staging@{suffix}")
         return
 
     DIST.mkdir(parents=True, exist_ok=True)

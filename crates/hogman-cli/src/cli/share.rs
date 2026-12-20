@@ -1,0 +1,816 @@
+//! 1-command host share publishing (`hogman share <name> <target>`), `hogman unshare`,
+//! share listing with validated `cert_status.json` (`#4393`, `#4434`, `#4441`, `#4442`,
+//! `#4447`, `#4450`), share URL / static PAC, Owner directory catalog commands, and `hostd`
+//! configuration CLI handlers.
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::bail;
+
+use hogman_dag::HostShareKind;
+use hogman_dag::names::ShareLabel;
+
+use crate::config::resolve_effective_pen_arg;
+use crate::ops::{
+    InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
+    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_auto_init,
+    default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
+    init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
+    parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
+    resolve_pen, unix_now_secs,
+};
+use crate::pac::{PacPenEntry, generate_static_pac};
+use crate::state::{ClientStore, LocalFileKeychain};
+
+use super::args::{CliGameProto, ShareArgs};
+use super::terminal::sanitize_cli_display;
+use super::{CliContext, HostdCommand, ShareCommand, note_implicit_pen};
+
+/// Default maximum time `hogman share` waits for `hogman-hostd` to report `Ready` /
+/// `RateLimited` / `Error` in `cert_status.json` (`#4441`, `#4447`).
+pub const DEFAULT_CERT_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Polling interval while waiting for `cert_status.json` transitions.
+const CERT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+fn effective_cert_wait_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("HOGMAN_CERT_WAIT_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.min(60_000));
+    }
+    DEFAULT_CERT_WAIT_TIMEOUT
+}
+
+/// Resolves `--pen <pen[/subpen]>` via shared default-pen resolution (`#4649`).
+fn resolve_host_pen_target(
+    ctx: &CliContext,
+    store: &ClientStore,
+    pen_arg: Option<&str>,
+) -> anyhow::Result<PenTarget> {
+    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    note_implicit_pen(ctx, &resolved);
+    parse_pen_target(&resolved.pen)
+}
+
+/// Resolves `--pen` for read-only `hogman share list`, using shared default-pen resolution (`#4649`).
+fn resolve_list_pen_target(
+    ctx: &CliContext,
+    store: &ClientStore,
+    pen_arg: Option<&str>,
+) -> anyhow::Result<(String, Option<String>)> {
+    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    if resolved.pen.contains('/') {
+        let parsed = parse_pen_target(&resolved.pen)?;
+        Ok((parsed.pen_slug, parsed.subpen_slug))
+    } else {
+        Ok((resolved.pen, None))
+    }
+}
+
+/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
+/// `--default-port`, `--allow-dir-listing`, `--download-only`, and `--trusted-site`.
+pub(crate) fn infer_publish_target(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    allow_dir_listing: bool,
+    download_only: bool,
+    trusted_site: bool,
+) -> anyhow::Result<PublishShareTarget> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        bail!("share target must not be empty");
+    }
+    if download_only && trusted_site {
+        bail!("--trusted-site cannot be combined with --download-only");
+    }
+
+    if let Some(proto) = game {
+        if allow_dir_listing {
+            bail!("--allow-dir-listing is only valid for folder shares");
+        }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
+        return Ok(PublishShareTarget::Game {
+            proto: proto.into(),
+            backend_addr: trimmed.to_owned(),
+            default_port,
+        });
+    }
+
+    if default_port.is_some() {
+        bail!("--default-port is only valid together with --game <tcp|udp|tcp_udp>");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if allow_dir_listing {
+            bail!("--allow-dir-listing is only valid for folder shares");
+        }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
+        return Ok(PublishShareTarget::Web {
+            url: trimmed.to_owned(),
+            upstream_host: None,
+            upstream_ca_pem: None,
+            upstream_cert_sha256: None,
+            upstream_server_name: None,
+        });
+    }
+
+    // Bare `host:port` web target (e.g. `127.0.0.1:2283`, `[::1]:8080`, `localhost:3000`).
+    if is_bare_host_port(trimmed) {
+        if allow_dir_listing {
+            bail!("--allow-dir-listing is only valid for folder shares");
+        }
+        if download_only {
+            bail!("--download-only is only valid for folder shares");
+        }
+        if trusted_site {
+            bail!("--trusted-site is only valid for folder shares");
+        }
+        return Ok(PublishShareTarget::Web {
+            url: format!("http://{trimmed}"),
+            upstream_host: None,
+            upstream_ca_pem: None,
+            upstream_cert_sha256: None,
+            upstream_server_name: None,
+        });
+    }
+
+    // Existing directory path (or explicit filesystem path -> validated strictly by
+    // `validate_folder_target` inside `publish_host_share`).
+    // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
+    // and `trusted_site: false` (sandboxed static site).
+    let path = Path::new(trimmed);
+    if path.exists()
+        || path.is_absolute()
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+    {
+        let _ = allow_dir_listing;
+        return Ok(PublishShareTarget::Folder {
+            root_dir: PathBuf::from(trimmed),
+            allow_directory_listing: true,
+            download_only,
+            trusted_site,
+        });
+    }
+
+    bail!(
+        "could not infer share type for target '{}': pass an http(s):// URL, host:port, existing directory path, or --game <tcp|udp|tcp_udp> <host:port>",
+        sanitize_cli_display(trimmed)
+    )
+}
+
+fn is_bare_host_port(s: &str) -> bool {
+    if s.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+        && !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Result<()> {
+    if let Some(action) = args.action {
+        return run_share_subcommand(ctx, action).await;
+    }
+
+    let Some(name) = args.name else {
+        bail!(
+            "usage: `hogman share <name> <target> [--pen <pen[/subpen]>]` or `hogman share <list|url|pac|add|remove>`"
+        );
+    };
+    let Some(raw_target) = args.target else {
+        bail!("missing <target> for `hogman share {name} <target>`");
+    };
+
+    let target = infer_publish_target(
+        &raw_target,
+        args.game,
+        args.default_port,
+        args.allow_dir_listing,
+        args.download_only,
+        args.trusted_site,
+    )?;
+
+    if args.trusted_site {
+        eprintln!(
+            "warning: --trusted-site disables the folder sandbox CSP; only use for folders whose HTML/JS you fully trust."
+        );
+    }
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
+
+    let out = publish_host_share(
+        &mut store,
+        &keychain,
+        PublishHostShareRequest {
+            pen_target: pen_target.clone(),
+            slug: name.clone(),
+            target,
+            display_name: args.display_name,
+            shares_file_override: args.shares_file,
+            pid_file_override: args.pid_file,
+            forbidden_self_ports: Vec::new(),
+            offline: args.offline,
+            allow_insecure_http: ctx.allow_insecure_http,
+        },
+    )
+    .await?;
+
+    // Uniform hosting gate (`#4665` §3, `#4669`): now that `state.is_host_active` is verified true
+    // for this device, auto-init `<state_dir>/hostd.json` + `hostd.key` if missing and ensure the
+    // local `hogman-hostd` service is installed/started (strictly on user-invoked `hogman share`).
+    if let Some(rec) = store.get_pen(&out.group_id).cloned() {
+        let default_hostd_cfg = ctx.state_dir.join("hostd.json");
+        if rec.hostd_config_path.is_none()
+            && matches!(
+                std::fs::symlink_metadata(&default_hostd_cfg),
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            let default_hostd_key = ctx.state_dir.join("hostd.key");
+            let acme_ns1 =
+                default_acme_ns1_for_auto_init(&rec.registry_url, ctx.allow_insecure_http);
+            match init_hostd_config(
+                &mut store,
+                &keychain,
+                InitHostdConfigRequest {
+                    pen: out.group_id.to_hex(),
+                    out_path: default_hostd_cfg.clone(),
+                    key_out_path: default_hostd_key,
+                    acme_ns1,
+                    acme_dir: None,
+                    acme_storage_dir: None,
+                    acme_contact: None,
+                    bind_addrs: Vec::new(),
+                    allow_insecure_http: ctx.allow_insecure_http,
+                    force: false,
+                },
+            ) {
+                Ok(_) => {
+                    if !ctx.json {
+                        eprintln!(
+                            "Initialized local hogman-hostd configuration at {}.",
+                            default_hostd_cfg.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %out.group_id.to_hex(),
+                        error = %err,
+                        "could not auto-initialize hostd.json on `hogman share`"
+                    );
+                }
+            }
+        }
+    }
+    super::service::maybe_auto_setup_hostd_on_share(ctx, args.offline);
+
+    // Game shares NEVER wait for HTTPS certificates (#4441).
+    if out.kind == HostShareKind::Game {
+        let connect_cmd = format!(
+            "hogman game connect --pen {} {}",
+            sanitize_cli_display(&pen_target.display_target()),
+            sanitize_cli_display(&out.slug),
+        );
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "group_id": out.group_id.to_hex(),
+                    "pen_slug": out.pen_slug,
+                    "subpen_slug": out.subpen_slug,
+                    "slug": out.slug,
+                    "fqdn": out.fqdn,
+                    "url": out.url,
+                    "kind": out.kind,
+                    "shares_file": out.shares_file,
+                    "shares_seq": out.shares_seq,
+                    "gmk_epoch": out.gmk_epoch,
+                    "registry_synced": out.registry_synced,
+                    "hostd_signaled": out.hostd_signaled,
+                    "hostd_pid": out.hostd_pid,
+                    "hostd_signal_note": out.hostd_signal_note,
+                    "connect_command": connect_cmd,
+                    "cert_status": serde_json::Value::Null,
+                }))?
+            );
+        } else {
+            let use_color = super::style::stdout_color(ctx.json);
+            println!(
+                "{} {}",
+                super::style::ok("Ready:", use_color),
+                super::style::code(&connect_cmd, use_color)
+            );
+        }
+        return Ok(());
+    }
+
+    // Web / Folder shares: strictly validate `0600` + `O_NOFOLLOW` + owner-UID `cert_status.json`.
+    let cert_status_path = default_cert_status_path(&out.shares_file);
+    let cert_status: Option<ShareCertStatus> =
+        if !args.offline && out.hostd_signaled && !args.no_wait {
+            if !ctx.json {
+                println!("Waiting for HTTPS certificate...");
+                let _ = std::io::stdout().flush();
+            }
+            poll_share_cert_status(
+                &cert_status_path,
+                &out.fqdn,
+                effective_cert_wait_timeout(),
+                CERT_WAIT_POLL_INTERVAL,
+            )
+            .await?
+        } else {
+            load_cert_status_file_optional(&cert_status_path)?
+                .and_then(|file| file.shares.get(&out.fqdn).cloned())
+        };
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "group_id": out.group_id.to_hex(),
+                "pen_slug": out.pen_slug,
+                "subpen_slug": out.subpen_slug,
+                "slug": out.slug,
+                "fqdn": out.fqdn,
+                "url": out.url,
+                "kind": out.kind,
+                "shares_file": out.shares_file,
+                "shares_seq": out.shares_seq,
+                "gmk_epoch": out.gmk_epoch,
+                "registry_synced": out.registry_synced,
+                "hostd_signaled": out.hostd_signaled,
+                "hostd_pid": out.hostd_pid,
+                "hostd_signal_note": out.hostd_signal_note,
+                "cert_status": cert_status,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let safe_name = sanitize_cli_display(&out.slug);
+    let safe_fqdn = sanitize_cli_display(&out.fqdn);
+    let waited = !args.offline && out.hostd_signaled && !args.no_wait;
+    match cert_status {
+        Some(ShareCertStatus::Ready { .. }) => {
+            let use_color = super::style::stdout_color(ctx.json);
+            println!(
+                "{} {}",
+                super::style::ok("Ready:", use_color),
+                super::style::url(&format!("https://{safe_fqdn}/"), use_color)
+            );
+        }
+        Some(ShareCertStatus::RateLimited {
+            retry_after_unix,
+            scope,
+        }) => {
+            let wait_mins = compute_retry_wait_minutes(retry_after_unix, unix_now_secs());
+            println!(
+                "Share '{safe_name}' saved — waiting for an HTTPS certificate slot ({}; next automatic retry in ~{wait_mins} min). You can close this terminal; hogman-hostd will bring it online automatically. Check status with: hogman share list",
+                sanitize_cli_display(&scope),
+            );
+        }
+        Some(ShareCertStatus::Error { message }) => {
+            println!(
+                "Share '{safe_name}' saved — HTTPS certificate status: {}. Check status with: hogman share list",
+                sanitize_cli_display(&message),
+            );
+        }
+        Some(ShareCertStatus::Minting { .. }) | None if waited => {
+            println!(
+                "Share '{safe_name}' saved — HTTPS certificate is still issuing in the background. Check status with: hogman share list"
+            );
+        }
+        _ => {
+            println!("Share '{safe_name}' saved (https://{safe_fqdn}/).");
+            if let Some(ref note) = out.hostd_signal_note {
+                println!("Note: {}", sanitize_cli_display(note));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) async fn run_unshare(
+    ctx: &CliContext,
+    name: String,
+    pen: Option<String>,
+    shares_file: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let pen_target = resolve_host_pen_target(ctx, &store, pen.as_deref())?;
+
+    let out = remove_host_share(
+        &mut store,
+        &keychain,
+        &pen_target,
+        &name,
+        shares_file,
+        pid_file,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "Unshared '{}' ({}) from '{}' (shares_seq={}, registry_synced={}, hostd_signaled={}).",
+            sanitize_cli_display(&out.slug),
+            sanitize_cli_display(&out.fqdn),
+            sanitize_cli_display(&pen_target.display_target()),
+            out.shares_seq,
+            out.registry_synced,
+            out.hostd_signaled,
+        );
+    }
+    Ok(())
+}
+
+async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow::Result<()> {
+    match action {
+        ShareCommand::Url {
+            pen,
+            share,
+            subpen,
+            apex,
+        } => {
+            let (pen_slug, subpen_slug) = if pen.contains('/') {
+                if subpen.is_some() {
+                    bail!("specify Sub-Pen either as --pen <pen>/<subpen> OR --subpen, not both");
+                }
+                let parsed = parse_pen_target(&pen)?;
+                (parsed.pen_slug, parsed.subpen_slug)
+            } else {
+                (pen, subpen)
+            };
+            let label = ShareLabel::new(&share, subpen_slug.as_deref(), &pen_slug)?;
+            let fqdn = label.to_fqdn(&apex)?;
+            let url = format!("https://{fqdn}/");
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "fqdn": fqdn,
+                        "url": url,
+                    }))?
+                );
+            } else {
+                println!("{url}");
+            }
+            Ok(())
+        }
+        ShareCommand::Pac {
+            pen,
+            port,
+            apex,
+            no_fail_closed,
+        } => {
+            let entry = PacPenEntry::new(pen, apex, port)?;
+            let script = generate_static_pac(&[entry], !no_fail_closed)?;
+            print!("{script}");
+            Ok(())
+        }
+        ShareCommand::Add {
+            pen,
+            share,
+            host_pubkey,
+            display_name,
+            subpen,
+            grant_id,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let out = add_share(
+                &mut store,
+                &keychain,
+                &pen,
+                &share,
+                &host_pubkey,
+                display_name,
+                subpen,
+                grant_id,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Added share '{}' ({}) hosted by {} (dir_seq={}, registry_synced={}).",
+                    sanitize_cli_display(&out.share_key),
+                    sanitize_cli_display(&out.url),
+                    out.host_pubkey.to_hex(),
+                    out.dir_seq,
+                    out.registry_synced,
+                );
+            }
+            Ok(())
+        }
+        ShareCommand::Remove {
+            pen,
+            share,
+            subpen,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let out = remove_share(
+                &mut store,
+                &keychain,
+                &pen,
+                &share,
+                subpen,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Removed share '{}' ({}) from pen '{}' (dir_seq={}, registry_synced={}).",
+                    sanitize_cli_display(&out.share_key),
+                    sanitize_cli_display(&out.fqdn),
+                    sanitize_cli_display(&out.pen_slug),
+                    out.dir_seq,
+                    out.registry_synced,
+                );
+            }
+            Ok(())
+        }
+        ShareCommand::List { pen } => run_share_list(ctx, pen),
+    }
+}
+
+fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let (pen_sel, subpen_filter) = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
+    let rec = resolve_pen(&store, &pen_sel)?.clone();
+    let now_unix = unix_now_secs();
+
+    let cert_status_path =
+        default_cert_status_path(&default_shares_file_path(&ctx.state_dir, &rec.group_id));
+    let cert_file = load_cert_status_file_optional(&cert_status_path)?;
+
+    struct ShareListItem {
+        share_key: String,
+        share_slug: String,
+        subpen_slug: Option<String>,
+        fqdn: String,
+        url: String,
+        display_name: String,
+        kind: HostShareKind,
+        game_proto: Option<hogman_dag::GameProtocol>,
+        default_port: Option<u16>,
+        host_pubkey: hogman_dag::Ed25519PublicKey,
+        grant_active: bool,
+    }
+
+    let mut by_fqdn: std::collections::BTreeMap<String, ShareListItem> =
+        std::collections::BTreeMap::new();
+
+    for r in list_effective_shares(&mut store, &rec.pen_slug)? {
+        let share_key = ShareLabel::new(&r.share_slug, r.subpen_slug.as_deref(), &rec.pen_slug)
+            .map(|l| l.as_label().to_owned())
+            .unwrap_or_else(|_| r.scope_key.clone());
+        by_fqdn.insert(
+            r.fqdn.clone(),
+            ShareListItem {
+                share_key,
+                share_slug: r.share_slug,
+                subpen_slug: r.subpen_slug,
+                fqdn: r.fqdn,
+                url: r.url,
+                display_name: r.display_name,
+                kind: r.kind,
+                game_proto: r.game_proto,
+                default_port: r.default_port,
+                host_pubkey: r.host_pubkey,
+                grant_active: true,
+            },
+        );
+    }
+
+    // Also include Owner-signed directory catalog entries whose CertGrant is not yet active
+    // so `hogman share list` never hides configured catalog shares.
+    for s in list_shares(&store, &rec.pen_slug)? {
+        by_fqdn.entry(s.fqdn.clone()).or_insert(ShareListItem {
+            share_key: s.share_key,
+            share_slug: s.share_slug,
+            subpen_slug: s.subpen_slug,
+            fqdn: s.fqdn,
+            url: s.url,
+            display_name: s.display_name,
+            kind: HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            host_pubkey: s.host_pubkey,
+            grant_active: false,
+        });
+    }
+
+    let items: Vec<ShareListItem> = by_fqdn
+        .into_values()
+        .filter(|r| match &subpen_filter {
+            Some(sp) => r.subpen_slug.as_deref() == Some(sp.as_str()),
+            None => true,
+        })
+        .collect();
+
+    if ctx.json {
+        let rows: Vec<serde_json::Value> = items
+            .iter()
+            .map(|r| {
+                let cs = if r.kind == HostShareKind::Game {
+                    None
+                } else {
+                    cert_file
+                        .as_ref()
+                        .and_then(|f| f.shares.get(&r.fqdn))
+                        .cloned()
+                };
+                let cs_summary = cs.as_ref().map(|s| s.display_summary(now_unix));
+                serde_json::json!({
+                    "share_key": r.share_key,
+                    "share_slug": r.share_slug,
+                    "subpen_slug": r.subpen_slug,
+                    "fqdn": r.fqdn,
+                    "url": r.url,
+                    "display_name": r.display_name,
+                    "kind": r.kind,
+                    "game_proto": r.game_proto,
+                    "default_port": r.default_port,
+                    "host_pubkey": r.host_pubkey.to_hex(),
+                    "grant_active": r.grant_active,
+                    "cert_status": cs,
+                    "cert_status_summary": cs_summary,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "pen": rec.pen_slug,
+                "shares": rows,
+            }))?
+        );
+    } else if items.is_empty() {
+        println!("No shares configured in pen '{}'.", rec.pen_slug);
+    } else {
+        for r in &items {
+            let cert_status = cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn));
+            println!(
+                "{}",
+                format_share_list_line(
+                    &r.share_key,
+                    &r.url,
+                    &r.host_pubkey.to_hex(),
+                    r.kind,
+                    r.grant_active,
+                    cert_status,
+                    now_unix,
+                    &r.display_name,
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_share_list_line(
+    share_key: &str,
+    url: &str,
+    host_pubkey_hex: &str,
+    kind: HostShareKind,
+    grant_active: bool,
+    cert_status: Option<&ShareCertStatus>,
+    now_unix: i64,
+    display_name: &str,
+) -> String {
+    let status_tag = if kind == HostShareKind::Game {
+        Some("game (direct-only)".to_owned())
+    } else if let Some(cs) = cert_status {
+        Some(format!("cert={}", cs.display_summary(now_unix)))
+    } else if !grant_active {
+        Some("cert=pending_grant".to_owned())
+    } else {
+        None
+    };
+
+    match status_tag {
+        Some(tag) => format!(
+            "{}  {}  host={}  [{}]  ({})",
+            sanitize_cli_display(share_key),
+            sanitize_cli_display(url),
+            host_pubkey_hex,
+            sanitize_cli_display(&tag),
+            sanitize_cli_display(display_name),
+        ),
+        None => format!(
+            "{}  {}  host={}  ({})",
+            sanitize_cli_display(share_key),
+            sanitize_cli_display(url),
+            host_pubkey_hex,
+            sanitize_cli_display(display_name),
+        ),
+    }
+}
+
+pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
+    match action {
+        HostdCommand::InitConfig {
+            pen,
+            out,
+            key_out,
+            acme_ns1,
+            no_acme,
+            acme_dir,
+            acme_storage_dir,
+            acme_contact,
+            bind_addrs,
+            force,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let resolved_pen = resolved.pen;
+            let out_path = out.unwrap_or_else(|| ctx.state_dir.join("hostd.json"));
+            let key_out_path = key_out.unwrap_or_else(|| ctx.state_dir.join("hostd.key"));
+            let effective_acme_ns1 = match (acme_ns1, no_acme) {
+                (Some(explicit), _) => Some(explicit),
+                (None, true) => None,
+                (None, false) => {
+                    let rec = resolve_pen(&store, &resolved_pen)?;
+                    default_acme_ns1_for_init_config(&rec.registry_url, ctx.allow_insecure_http)
+                }
+            };
+            let res = init_hostd_config(
+                &mut store,
+                &keychain,
+                InitHostdConfigRequest {
+                    pen: resolved_pen,
+                    out_path,
+                    key_out_path,
+                    acme_ns1: effective_acme_ns1,
+                    acme_dir,
+                    acme_storage_dir,
+                    acme_contact,
+                    bind_addrs,
+                    allow_insecure_http: ctx.allow_insecure_http,
+                    force,
+                },
+            )?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Wrote 0600 hostd config {} and 0600 key {} for pen '{}' (host_pubkey={}).",
+                    res.config_path.display(),
+                    res.key_path.display(),
+                    sanitize_cli_display(&res.pen_slug),
+                    res.host_pubkey.to_hex(),
+                );
+            }
+            Ok(())
+        }
+    }
+}

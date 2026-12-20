@@ -2,8 +2,11 @@ import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
 import {
   buildPACScript,
   computeEffectiveRoutes,
-  isDashboardAllowedInProfile,
+  isValidV2Zone,
+  maybeAutoEnableSolePen,
+  normalizeHost,
   sanitizeNativeSnapshot,
+  shouldWarnMultiPenPrePsl,
 } from "./pac.js";
 import {
   applyBadge,
@@ -18,6 +21,52 @@ export const RECONNECT_BASE_MS = 5000;
 export const RECONNECT_MAX_MS = 60000;
 
 const HOST_MISSING_RE = /not found|does not exist|not registered/i;
+
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function pruneEnabledZones(pens, enabledZones) {
+  if (!isPlainObject(enabledZones)) {
+    return { enabledZones, pruned: false };
+  }
+  const liveZones = new Set(pens.map((p) => p.zone));
+  const next = {};
+  let pruned = false;
+  for (const key of Object.keys(enabledZones)) {
+    if (liveZones.has(key)) {
+      next[key] = enabledZones[key];
+    } else {
+      pruned = true;
+    }
+  }
+  return pruned ? { enabledZones: next, pruned: true } : { enabledZones, pruned: false };
+}
+
+function normalizePendingDeleteSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.pens)) {
+    return raw;
+  }
+  const hasPendingDelete = raw.pens.some(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete"),
+  );
+  if (!hasPendingDelete) {
+    return raw;
+  }
+  return {
+    ...raw,
+    pens: raw.pens.map((item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete")
+        ? { ...item, port: 0, up: false }
+        : item,
+    ),
+  };
+}
 
 export function createChromeBackgroundController(chromeApi, opts = {}) {
   const proxyErrorCooldownMs = opts.proxyErrorCooldownMs ?? PROXY_ERROR_COOLDOWN_MS;
@@ -36,6 +85,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   let lastProxyErrorRefreshAt = 0;
   let nativeReplySeq = 0;
   let pendingRefreshWaiters = [];
+  const pendingZoneToggles = [];
   let destroyed = false;
   const state = createInitialState("chrome");
 
@@ -85,15 +135,13 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     const stored = await chromeApi.storage.local.get([
       STORAGE_KEYS.paused,
       STORAGE_KEYS.enabledZones,
-      STORAGE_KEYS.allowDashboard,
       STORAGE_KEYS.allowOSProxyOverride,
       STORAGE_KEYS.lastKnownOSProxyConflict,
       STORAGE_KEYS.lastKnownOSProxyKind,
     ]);
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
-      enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
-      allowDashboard: Boolean(stored[STORAGE_KEYS.allowDashboard]),
+      enabledZones: stored[STORAGE_KEYS.enabledZones],
       allowOSProxyOverride: Boolean(stored[STORAGE_KEYS.allowOSProxyOverride]),
       lastKnownOSProxyConflict: Boolean(stored[STORAGE_KEYS.lastKnownOSProxyConflict]),
       lastKnownOSProxyKind:
@@ -117,21 +165,31 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
   async function applyProxyConfigOnce() {
     const prefs = await loadPrefs();
+    if (pendingZoneToggles.length > 0) {
+      const toggles = pendingZoneToggles.splice(0, pendingZoneToggles.length);
+      const nextEnabled =
+        prefs.enabledZones &&
+        typeof prefs.enabledZones === "object" &&
+        !Array.isArray(prefs.enabledZones)
+          ? { ...prefs.enabledZones }
+          : {};
+      for (const toggle of toggles) {
+        if (toggle.enabled) nextEnabled[toggle.zone] = true;
+        else delete nextEnabled[toggle.zone];
+      }
+      await chromeApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: nextEnabled });
+      prefs.enabledZones = nextEnabled;
+    }
     state.paused = prefs.paused;
-    state.allowDashboard = prefs.allowDashboard;
     state.allowOSProxyOverride = prefs.allowOSProxyOverride;
 
     let snap = null;
     let routes = {};
-    let adminRoute = null;
     let nextEntries = [];
-    let dashboardAllowed = false;
     if (lastSnapshot) {
-      snap = sanitizeNativeSnapshot(lastSnapshot);
+      snap = sanitizeNativeSnapshot(normalizePendingDeleteSnapshot(lastSnapshot));
       state.osProxyConflict = snap.osProxyConflict;
       state.osProxyKind = snap.osProxyKind;
-      state.adminHost = snap.adminHost;
-      state.adminPort = snap.adminPort;
       if (
         snap.osProxyConflict !== prefs.lastKnownOSProxyConflict ||
         snap.osProxyKind !== prefs.lastKnownOSProxyKind
@@ -142,24 +200,73 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         });
       }
 
-      const computed = computeEffectiveRoutes(snap.pens, prefs);
+      let effectiveEnabledZones = prefs.enabledZones;
+      const pruned = snap.ok
+        ? pruneEnabledZones(snap.pens, prefs.enabledZones)
+        : { enabledZones: prefs.enabledZones, pruned: false };
+      if (pruned.pruned) {
+        effectiveEnabledZones = pruned.enabledZones;
+        if (pendingZoneToggles.length === 0) {
+          // Re-read enabledZones right before writing so a concurrent user
+          // toggle or external storage write is never overwritten.
+          const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+          const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+          if (pendingZoneToggles.length > 0) {
+            effectiveEnabledZones = pruned.enabledZones;
+          } else if (isPlainObject(freshEnabledZones)) {
+            const freshPruned = pruneEnabledZones(snap.pens, freshEnabledZones);
+            effectiveEnabledZones = freshPruned.enabledZones;
+            if (freshPruned.pruned) {
+              await chromeApi.storage.local.set({
+                [STORAGE_KEYS.enabledZones]: freshPruned.enabledZones,
+              });
+            }
+          } else {
+            effectiveEnabledZones = {};
+          }
+        }
+      } else {
+        const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+        effectiveEnabledZones = autoEnable.enabledZones;
+        if (autoEnable.shouldPersist) {
+          if (pendingZoneToggles.length > 0) {
+            // A serialized popup toggle arrived while this pass was awaiting I/O;
+            // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
+            effectiveEnabledZones = {};
+          } else {
+            // Re-read enabledZones right before writing as defense in depth against
+            // any external storage write racing with an in-flight auto-enable.
+            const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+            const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+            if (pendingZoneToggles.length > 0) {
+              effectiveEnabledZones = {};
+            } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+              effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+            } else {
+              await chromeApi.storage.local.set({
+                [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+              });
+            }
+          }
+        }
+      }
+
+      const computed = computeEffectiveRoutes(snap.pens, {
+        ...prefs,
+        enabledZones: effectiveEnabledZones,
+      });
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
-      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
-      if (!prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0) {
-        adminRoute = { host: snap.adminHost, port: snap.adminPort };
-      }
+      state.pslListed = Boolean(snap.pslListed);
+      state.multiPenWarning = shouldWarnMultiPenPrePsl(nextEntries, { pslListed: state.pslListed });
     } else {
       state.osProxyConflict = prefs.lastKnownOSProxyConflict;
       state.osProxyKind = prefs.lastKnownOSProxyKind;
-      state.adminHost = "";
-      state.adminPort = 0;
+      state.pslListed = false;
+      state.multiPenWarning = false;
       nextEntries = [];
       routes = {};
-      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
-      adminRoute = null;
     }
-    state.dashboardAllowed = dashboardAllowed;
 
     // Inspect levelOfControl before writing chrome.proxy.settings so we never
     // silently override another VPN/proxy extension or organization policy.
@@ -198,9 +305,9 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
     // Always fail closed in every controllable state (including no host, zero pens,
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
-    // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
+    // p.hogpen.network and *.p.hogpen.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
-    const pacData = buildPACScript(routes, adminRoute);
+    const pacData = buildPACScript(routes);
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",
@@ -263,8 +370,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         nativePort = null;
         lastSnapshot = null;
         state.connected = false;
-        state.adminHost = "";
-        state.adminPort = 0;
         state.nativeError = errMsg;
         // If the native host was uninstalled/missing, clear any persisted OS proxy
         // conflict flag so Chrome does not stay stepped aside forever, and stop
@@ -293,8 +398,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       nativePort = null;
       lastSnapshot = null;
       state.connected = false;
-      state.adminHost = "";
-      state.adminPort = 0;
       state.nativeError = errMsg;
       hostMissing = HOST_MISSING_RE.test(errMsg);
       applyProxyConfig().finally(() => settleRefreshWaiters(seq));
@@ -337,6 +440,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     await applyProxyConfig();
   }
 
+  function setZoneEnabled(zone, enabled) {
+    const normZone = normalizeHost(zone);
+    if (normZone && isValidV2Zone(normZone)) {
+      pendingZoneToggles.push({ zone: normZone, enabled: Boolean(enabled) });
+    }
+    return applyProxyConfig();
+  }
+
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== "object") return false;
     if (msg.type === "get_state") {
@@ -352,11 +463,17 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         .catch(() => sendResponse({ state }));
       return true;
     }
+    if (msg.type === "setZoneEnabled") {
+      setZoneEnabled(msg.zone, msg.enabled)
+        .then(() => sendResponse({ state }))
+        .catch(() => sendResponse({ state }));
+      return true;
+    }
     return false;
   }
 
   function handleProxyError() {
-    // Wakes a sleeping worker when an unmapped *.pens.hogman.network hits fail-closed,
+    // Wakes a sleeping worker when an unmapped *.p.hogpen.network hits fail-closed,
     // throttled so repeated subresource errors do not hammer the native host.
     const now = nowFn();
     if (now - lastProxyErrorRefreshAt < proxyErrorCooldownMs) return;
@@ -383,7 +500,6 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         area === "local" &&
         (changes[STORAGE_KEYS.paused] ||
           changes[STORAGE_KEYS.enabledZones] ||
-          changes[STORAGE_KEYS.allowDashboard] ||
           changes[STORAGE_KEYS.allowOSProxyOverride])
       ) {
         applyProxyConfig().catch(() => {});
@@ -410,6 +526,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     applyProxyConfig,
     connectWatch,
     refreshNow,
+    setZoneEnabled,
     handleMessage,
     handleProxyError,
     start,

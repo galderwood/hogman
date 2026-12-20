@@ -1,0 +1,947 @@
+//! Pure V2 per-user background service management (`hogman service`) with zero `sudo`
+//! and strict `#4401` binary ownership/permission enforcement.
+//!
+//! Supported user-space service managers:
+//! - macOS: `launchd` LaunchAgent (`~/Library/LaunchAgents/network.hogman.{daemon,hostd}.plist`,
+//!   mode `0600`, `O_NOFOLLOW`)
+//! - Linux: `systemd --user` (`~/.config/systemd/user/hogman-{daemon,hostd}.service`,
+//!   mode `0644`, `O_NOFOLLOW`, `UMask=0077`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
+//!   with quiet skip when user systemd is unavailable)
+//! - Windows: per-user Scheduled Task (`\HogmanDaemon`, `\HogmanHostd`, `ONLOGON`, zero UAC,
+//!   direct `schtasks.exe` argv arrays — never `cmd /c`)
+
+pub mod launchd;
+pub mod systemd;
+pub mod windows;
+pub mod windows_acl;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use windows_acl::verify_windows_staging_dir_acl;
+pub use windows_acl::{
+    WINDOWS_FORBIDDEN_WRITE_MASK, WINDOWS_TRUSTED_INSTALLER_SID, strip_windows_verbatim_prefix,
+    strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
+};
+
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+/// Managed Hogman V2 per-user background service kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceKind {
+    /// Desktop client daemon (`hogman daemon`).
+    Daemon,
+    /// Host share daemon (`hogman-hostd serve`).
+    Hostd,
+}
+
+impl ServiceKind {
+    /// Short CLI/service identifier (`hogman-daemon` or `hogman-hostd`).
+    pub const fn service_name(self) -> &'static str {
+        match self {
+            Self::Daemon => "hogman-daemon",
+            Self::Hostd => "hogman-hostd",
+        }
+    }
+
+    /// Human-readable description embedded in service descriptors.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Daemon => "Hogman V2 background client daemon",
+            Self::Hostd => "Hogman V2 host share daemon",
+        }
+    }
+
+    /// Foreground fallback command shown when no per-user service manager is active.
+    pub const fn foreground_command(self) -> &'static str {
+        match self {
+            Self::Daemon => "hogman daemon",
+            Self::Hostd => "hogman-hostd serve",
+        }
+    }
+}
+
+/// Target per-user service manager platform (injectable for cross-platform tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServicePlatform {
+    Launchd,
+    Systemd,
+    Windows,
+}
+
+impl ServicePlatform {
+    /// Returns the service manager platform for the current OS.
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Launchd
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Systemd
+        }
+    }
+
+    /// Lowercase platform name for structured status output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Launchd => "launchd",
+            Self::Systemd => "systemd",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// Captured output of a subprocess invoked via argv arrays (never a shell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Injectable command executor so unit tests exercise every platform manager without
+/// invoking live `launchctl`, `systemctl`, `schtasks.exe`, or `reg.exe`.
+pub trait CommandRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput>;
+}
+
+/// Default production command runner invoking `std::process::Command` strictly with argv arrays.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
+        let out = std::process::Command::new(program).args(args).output()?;
+        Ok(CmdOutput {
+            success: out.status.success(),
+            exit_code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Injectable filesystem/environment configuration for per-user service management.
+///
+/// Tests construct a [`ServiceEnv`] backed by a temporary directory so real user directories
+/// (`~/Library/LaunchAgents`, `~/.config/systemd/user`) are never modified.
+#[derive(Debug, Clone)]
+pub struct ServiceEnv {
+    pub platform: ServicePlatform,
+    pub home_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub state_dir: PathBuf,
+    /// Optional explicit directory overriding `~/Library/LaunchAgents` or `~/.config/systemd/user`.
+    pub service_dir_override: Option<PathBuf>,
+    /// Current effective Unix UID (`None` on Windows).
+    pub uid: Option<u32>,
+}
+
+impl ServiceEnv {
+    /// Builds a [`ServiceEnv`] from the current OS environment.
+    pub fn from_system(state_dir: PathBuf) -> Self {
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        #[cfg(unix)]
+        let uid = crate::peer_uid::current_uid().ok();
+        #[cfg(not(unix))]
+        let uid = None;
+
+        Self {
+            platform: ServicePlatform::current(),
+            home_dir,
+            xdg_config_home,
+            xdg_runtime_dir,
+            state_dir,
+            service_dir_override: None,
+            uid,
+        }
+    }
+
+    /// Returns the effective Unix UID from `self.uid` or `crate::peer_uid::current_uid()`.
+    pub fn effective_uid(&self) -> anyhow::Result<u32> {
+        if let Some(uid) = self.uid {
+            return Ok(uid);
+        }
+        #[cfg(unix)]
+        {
+            crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("Unix UID is unavailable on this platform")
+        }
+    }
+}
+
+/// Request parameters for installing a per-user background service.
+#[derive(Debug, Clone)]
+pub struct ServiceInstallRequest {
+    pub kind: ServiceKind,
+    pub binary_path: PathBuf,
+    /// Optional explicit `hostd.json` path when installing [`ServiceKind::Hostd`].
+    /// Defaults to `<state_dir>/hostd.json`.
+    pub hostd_config: Option<PathBuf>,
+}
+
+/// Structured outcome returned by [`install_service`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ServiceInstallOutcome {
+    Installed {
+        kind: ServiceKind,
+        platform: ServicePlatform,
+        label: String,
+        unit_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wants_symlink_path: Option<String>,
+        binary_path: String,
+        started: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Skipped {
+        kind: ServiceKind,
+        platform: ServicePlatform,
+        reason: String,
+        hint: String,
+    },
+}
+
+/// Structured status returned by [`service_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub kind: ServiceKind,
+    pub platform: ServicePlatform,
+    pub label: String,
+    pub unit_path: String,
+    pub installed: bool,
+    pub running: bool,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub detail: String,
+}
+
+/// Structured outcome returned by [`uninstall_service`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceUninstallOutcome {
+    pub kind: ServiceKind,
+    pub platform: ServicePlatform,
+    pub label: String,
+    pub unit_path: String,
+    pub removed: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Rejects NUL or any ASCII control characters (`\r`, `\n`, `< 0x20`, `0x7f`) in interpolated strings.
+pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("{label} must not contain NUL or ASCII control characters");
+    }
+    Ok(())
+}
+
+/// Rejects NUL or ASCII control characters in a UTF-8 path and returns its string form.
+pub(crate) fn path_to_safe_utf8<'a>(label: &str, path: &'a Path) -> anyhow::Result<&'a str> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{label} path must be valid UTF-8"))?;
+    validate_no_control_chars(label, s)?;
+    Ok(s)
+}
+
+/// Resolves an arbitrary path to a clean absolute path without requiring the final component
+/// to exist yet (canonicalizing the deepest existing ancestor).
+pub(crate) fn resolve_clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p != existing => existing = p,
+            _ => break,
+        }
+    }
+    if let Ok(mut canon) = std::fs::canonicalize(existing) {
+        for seg in tail.into_iter().rev() {
+            canon.push(seg);
+        }
+        return Ok(strip_windows_verbatim_prefix(&canon));
+    }
+    Ok(strip_windows_verbatim_prefix(&normalized))
+}
+
+/// Enforces `#4401` binary security invariants on Unix and Windows before writing a service
+/// descriptor or Native Messaging launcher:
+/// - Must be an **absolute** path with no NUL or ASCII control characters.
+/// - Canonicalizes symlinks and verifies the canonical target is a **regular file**.
+/// - On Unix (`#![forbid(unsafe_code)]`):
+///   - Owned by `current_uid()` (or UID `0` for system-wide root-installed binaries).
+///   - Executable and NOT setuid/setgid (`(mode & 0o6000) == 0`).
+///   - NOT group- or world-writable (`(mode & 0o022) == 0`).
+///   - Immediate parent directory is neither group- nor world-writable (`(mode & 0o022) == 0`),
+///     and no ancestor directory is group- or world-writable unless root-owned and sticky
+///     (`duid == 0 && (mode & 0o1000) != 0`).
+/// - On Windows:
+///   - Strips `\\?\` verbatim prefix and verifies owner SID + DACL (rejecting untrusted owners,
+///     null/empty DACLs, and non-read-only Allow ACEs for Everyone, Authenticated Users, Users, or
+///     foreign SIDs) on the binary and every non-root ancestor directory.
+pub fn verify_executable_binary(raw_path: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let my_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        verify_executable_binary_for_uid(raw_path, my_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        verify_executable_binary_non_unix(raw_path)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_executable_binary_for_uid(
+    raw_path: &Path,
+    expected_uid: u32,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let raw_str = path_to_safe_utf8("binary", raw_path)?;
+    if !raw_path.is_absolute() {
+        bail!(
+            "refusing non-absolute binary path '{raw_str}': service and native-host binaries must use an absolute path"
+        );
+    }
+
+    // Check raw_path's immediate parent directory too before following any symlink (B5).
+    if let Some(raw_parent) = raw_path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(pmeta) = std::fs::metadata(raw_parent)
+    {
+        let pmode = pmeta.permissions().mode() & 0o7777;
+        if (pmode & 0o022) != 0 {
+            bail!(
+                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
+                raw_path.display(),
+                raw_parent.display(),
+                pmode
+            );
+        }
+    }
+
+    let canon = std::fs::canonicalize(raw_path)
+        .with_context(|| format!("cannot resolve binary path '{}'", raw_path.display()))?;
+    let _ = path_to_safe_utf8("canonical binary", &canon)?;
+    if !canon.is_absolute() {
+        bail!(
+            "canonical binary path '{}' is not absolute",
+            canon.display()
+        );
+    }
+
+    // Reject symlinks/non-regular files prior to opening (prevents hanging on FIFOs/devices).
+    let lmeta = std::fs::symlink_metadata(&canon)
+        .with_context(|| format!("cannot stat binary '{}'", canon.display()))?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        bail!(
+            "refusing binary '{}': must be a regular file",
+            canon.display()
+        );
+    }
+
+    // Open with O_NOFOLLOW | O_NONBLOCK and inspect fstat metadata to defeat path-swap TOCTOU.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+        .open(&canon)
+        .with_context(|| {
+            format!(
+                "failed opening binary '{}' with O_NOFOLLOW",
+                canon.display()
+            )
+        })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing binary '{}': must be a regular file",
+            canon.display()
+        );
+    }
+
+    let uid = meta.uid();
+    if uid != expected_uid && uid != 0 {
+        bail!(
+            "refusing binary '{}' owned by UID {uid} (must be owned by current UID {expected_uid} or root)",
+            canon.display()
+        );
+    }
+
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o6000) != 0 {
+        bail!(
+            "refusing setuid/setgid binary '{}' (mode {:04o})",
+            canon.display(),
+            mode
+        );
+    }
+    if (mode & 0o022) != 0 {
+        bail!(
+            "refusing group- or world-writable binary '{}' (mode {:04o}); chmod go-w first",
+            canon.display(),
+            mode
+        );
+    }
+    let executable = if uid == expected_uid {
+        (mode & 0o100) != 0
+    } else {
+        (mode & 0o111) != 0
+    };
+    if !executable {
+        bail!(
+            "refusing non-executable binary '{}' (mode {:04o})",
+            canon.display(),
+            mode
+        );
+    }
+
+    // Verify immediate parent and every ancestor directory up to '/'.
+    let mut is_immediate_parent = true;
+    let mut cur = canon.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let dmeta = std::fs::symlink_metadata(dir).with_context(|| {
+            format!(
+                "cannot stat ancestor directory '{}' for binary '{}'",
+                dir.display(),
+                canon.display()
+            )
+        })?;
+        let dmode = dmeta.permissions().mode() & 0o7777;
+        verify_ancestor_dir_policy(
+            &canon,
+            dir,
+            is_immediate_parent,
+            dmeta.file_type().is_dir(),
+            dmeta.file_type().is_symlink(),
+            dmeta.uid(),
+            dmode,
+            expected_uid,
+        )?;
+        is_immediate_parent = false;
+        cur = dir.parent();
+    }
+
+    Ok(canon)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ancestor_dir_policy(
+    canon: &Path,
+    dir: &Path,
+    is_immediate_parent: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    duid: u32,
+    dmode: u32,
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    let label = if is_immediate_parent {
+        "parent"
+    } else {
+        "ancestor"
+    };
+    if is_symlink || !is_dir {
+        bail!(
+            "refusing binary '{}': {label} directory '{}' must be a real directory (not a symlink)",
+            canon.display(),
+            dir.display()
+        );
+    }
+    if duid != expected_uid && duid != 0 {
+        bail!(
+            "refusing binary '{}': {label} directory '{}' is owned by UID {duid} (expected {expected_uid} or root)",
+            canon.display(),
+            dir.display()
+        );
+    }
+    if is_immediate_parent {
+        if (dmode & 0o022) != 0 {
+            bail!(
+                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
+                canon.display(),
+                dir.display(),
+                dmode
+            );
+        }
+    } else if (dmode & 0o022) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
+        bail!(
+            "refusing binary '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
+            canon.display(),
+            dir.display(),
+            dmode
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf> {
+    let raw_str = path_to_safe_utf8("binary", raw_path)?;
+    if !raw_path.is_absolute() {
+        bail!(
+            "refusing non-absolute binary path '{raw_str}': service and native-host binaries must use an absolute path"
+        );
+    }
+    let canon = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(raw_path)
+            .with_context(|| format!("cannot resolve binary path '{}'", raw_path.display()))?,
+    );
+    let _ = path_to_safe_utf8("canonical binary", &canon)?;
+    let meta = std::fs::metadata(&canon)?;
+    if !meta.is_file() {
+        bail!(
+            "refusing binary '{}': must be a regular file",
+            canon.display()
+        );
+    }
+    #[cfg(windows)]
+    windows_acl::verify_windows_path_and_ancestors_acl(&canon, true)?;
+    Ok(canon)
+}
+
+/// Creates missing components of `dir` without loosening permissions on pre-existing directories,
+/// refusing symlinks or non-directories along created segments.
+pub(crate) fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> anyhow::Result<()> {
+    if dir == Path::new(".") || dir == Path::new("/") {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("directory path '{}' must not contain '..'", dir.display());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_symlink() && !meta.is_dir() {
+                            bail!("ancestor '{}' is not a directory", cur.display());
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    std::fs::set_permissions(
+                                        &cur,
+                                        std::fs::Permissions::from_mode(create_mode),
+                                    )?;
+                                }
+                                #[cfg(not(unix))]
+                                let _ = create_mode;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                let meta = std::fs::symlink_metadata(&cur)?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    bail!("ancestor '{}' is not a real directory", cur.display());
+                                }
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `target` with `O_NOFOLLOW`, owner verification, regular-file
+/// verification, explicit mode enforcement, CSPRNG temp staging, and parent directory `fsync`.
+pub(crate) fn atomic_write_verified_file(
+    target: &Path,
+    bytes: &[u8],
+    file_mode: u32,
+    create_dir_mode: u32,
+) -> anyhow::Result<()> {
+    let base_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "refusing to write '{}': path must end in a valid UTF-8 filename",
+            target.display()
+        )
+    })?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to write '{}': missing parent directory",
+                target.display()
+            )
+        })?;
+
+    create_dir_all_with_mode(parent, create_dir_mode)?;
+
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        bail!(
+            "refusing to write '{}': parent '{}' is a symlink or not a directory",
+            target.display(),
+            parent.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if parent_meta.uid() != expected_uid {
+            bail!(
+                "refusing to write '{}': parent directory '{}' is owned by UID {} (expected {expected_uid})",
+                target.display(),
+                parent.display(),
+                parent_meta.uid()
+            );
+        }
+    }
+
+    verify_existing_regular_target(target)?;
+
+    let mut rand_suffix = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
+    let tmp_path = parent.join(format!(".{base_name}.tmp-{}", hex::encode(rand_suffix)));
+    rand_suffix.zeroize();
+
+    let res: anyhow::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(file_mode)
+                .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = file_mode;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Re-verify existing target right before atomic rename.
+        verify_existing_regular_target(target)?;
+        std::fs::rename(&tmp_path, target)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut dir_opts = std::fs::OpenOptions::new();
+            dir_opts
+                .read(true)
+                .custom_flags(crate::state::unix_o_nofollow());
+            if let Ok(dir_file) = dir_opts.open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn verify_existing_regular_target(target: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink '{}'", target.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to overwrite non-regular file '{}'",
+                    target.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                let expected_uid =
+                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+                if meta.uid() != expected_uid {
+                    bail!(
+                        "refusing to overwrite '{}' owned by UID {} (expected {expected_uid})",
+                        target.display(),
+                        meta.uid()
+                    );
+                }
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+                    .open(target)
+                    .with_context(|| {
+                        format!(
+                            "refusing to overwrite '{}' (O_NOFOLLOW check failed)",
+                            target.display()
+                        )
+                    })?;
+                let fmeta = f.metadata()?;
+                if !fmeta.file_type().is_file() || fmeta.uid() != expected_uid {
+                    bail!(
+                        "refusing to overwrite '{}': target changed during verification",
+                        target.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Safely removes an existing regular file owned by the current user, refusing symlinks,
+/// directories, or foreign-owned files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
+pub(crate) fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to remove symlink '{}'", target.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!("refusing to remove non-regular file '{}'", target.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let expected_uid =
+                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+                if meta.uid() != expected_uid {
+                    bail!(
+                        "refusing to remove '{}' owned by UID {} (expected {expected_uid})",
+                        target.display(),
+                        meta.uid()
+                    );
+                }
+            }
+            std::fs::remove_file(target)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Builds the validated argv vector `[abs_binary, args...]` for the requested service.
+///
+/// Always bakes the resolved `--state-dir <abs>` into `hogman daemon` invocations to avoid
+/// XDG / environment divergence between interactive login shells and launchd/systemd/Task Scheduler.
+pub(crate) fn build_service_program_args(
+    env: &ServiceEnv,
+    req: &ServiceInstallRequest,
+    verified_binary: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let clean_bin = strip_windows_verbatim_prefix(verified_binary);
+    let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
+    let mut argv = vec![bin_str];
+    match req.kind {
+        ServiceKind::Daemon => {
+            let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
+            let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
+            argv.push("--state-dir".to_owned());
+            argv.push(state_str);
+            argv.push("daemon".to_owned());
+        }
+        ServiceKind::Hostd => {
+            let cfg_raw = req
+                .hostd_config
+                .clone()
+                .unwrap_or_else(|| env.state_dir.join("hostd.json"));
+            let abs_cfg = resolve_clean_absolute_path(&cfg_raw)?;
+            let cfg_str = path_to_safe_utf8("hostd config", &abs_cfg)?.to_owned();
+            argv.push("serve".to_owned());
+            argv.push("--config".to_owned());
+            argv.push(cfg_str);
+        }
+    }
+    Ok(argv)
+}
+
+/// Locates a sibling `hogman-hostd` (or `hogman-hostd.exe` on Windows) next to the running
+/// `hogman` executable.
+pub fn find_sibling_hostd_binary() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let dir = current.parent()?;
+    #[cfg(windows)]
+    let name = "hogman-hostd.exe";
+    #[cfg(not(windows))]
+    let name = "hogman-hostd";
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Resolves the target executable path for `hogman service install`.
+pub fn resolve_service_binary(
+    kind: ServiceKind,
+    binary_override: Option<PathBuf>,
+    hostd_binary_override: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    match kind {
+        ServiceKind::Daemon => match binary_override {
+            Some(path) => Ok(path),
+            None => {
+                std::env::current_exe().context("cannot determine current hogman executable path")
+            }
+        },
+        ServiceKind::Hostd => {
+            if let Some(path) = hostd_binary_override.or(binary_override) {
+                return Ok(path);
+            }
+            if let Some(sibling) = find_sibling_hostd_binary() {
+                return Ok(sibling);
+            }
+            bail!(
+                "could not find sibling 'hogman-hostd' binary next to 'hogman'; pass --hostd-binary <abs-path>"
+            )
+        }
+    }
+}
+
+/// Installs and starts the requested per-user background service.
+pub fn install_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    req: &ServiceInstallRequest,
+) -> anyhow::Result<ServiceInstallOutcome> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::install(env, runner, req),
+        ServicePlatform::Systemd => systemd::install(env, runner, req),
+        ServicePlatform::Windows => windows::install(env, runner, req),
+    }
+}
+
+/// Queries status for the requested per-user background service.
+pub fn service_status(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+) -> anyhow::Result<ServiceStatus> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::status(env, runner, kind),
+        ServicePlatform::Systemd => systemd::status(env, runner, kind),
+        ServicePlatform::Windows => windows::status(env, runner, kind),
+    }
+}
+
+/// Starts an already-installed per-user background service.
+pub fn start_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+) -> anyhow::Result<String> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::start(env, runner, kind),
+        ServicePlatform::Systemd => systemd::start(env, runner, kind),
+        ServicePlatform::Windows => windows::start(env, runner, kind),
+    }
+}
+
+/// Stops a running per-user background service.
+pub fn stop_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+) -> anyhow::Result<String> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::stop(env, runner, kind),
+        ServicePlatform::Systemd => systemd::stop(env, runner, kind),
+        ServicePlatform::Windows => windows::stop(env, runner, kind),
+    }
+}
+
+/// Restarts a per-user background service.
+pub fn restart_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+) -> anyhow::Result<String> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::restart(env, runner, kind),
+        ServicePlatform::Systemd => systemd::restart(env, runner, kind),
+        ServicePlatform::Windows => windows::restart(env, runner, kind),
+    }
+}
+
+/// Stops, disables/unloads, and removes a per-user background service.
+pub fn uninstall_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+) -> anyhow::Result<ServiceUninstallOutcome> {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::uninstall(env, runner, kind),
+        ServicePlatform::Systemd => systemd::uninstall(env, runner, kind),
+        ServicePlatform::Windows => windows::uninstall(env, runner, kind),
+    }
+}

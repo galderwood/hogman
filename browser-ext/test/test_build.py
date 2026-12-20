@@ -65,7 +65,7 @@ class TestBuildExtension(unittest.TestCase):
 
     def test_repo_manifests_match(self) -> None:
         ver = build.verify_manifest_versions()
-        self.assertRegex(ver, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(ver, "0.2.2")
 
     def test_real_builds_include_all_local_module_imports(self) -> None:
         import_re = re.compile(r"""from\s+["']\./([^"']+\.js)["']""")
@@ -77,6 +77,8 @@ class TestBuildExtension(unittest.TestCase):
                 with zipfile.ZipFile(zip_path) as zf:
                     names = set(zf.namelist())
                     self.assertIn("manifest.json", names)
+                    for required in ("popup.html", "popup.css", "popup.js", "home.html", "home.css", "home.js"):
+                        self.assertIn(required, names, f"{target} zip missing {required}")
                     for name in sorted(names):
                         if name.endswith(".js"):
                             body = zf.read(name).decode("utf-8")
@@ -98,14 +100,14 @@ class TestBuildExtension(unittest.TestCase):
                     self.assertEqual(manifest["name"], "Hogman")
                     self.assertNotIn("staging", json.dumps(manifest).lower())
                     self.assertNotIn("<all_urls>", json.dumps(manifest))
-                    self.assertIn('export const ZONE_SUFFIX = "pens.hogman.network";', constants)
+                    self.assertIn('export const ZONE_SUFFIX = "p.hogpen.network";', constants)
                     self.assertNotIn("staging", constants.lower())
                     if target == "chrome":
                         self.assertNotIn("host_permissions", manifest)
                     else:
                         self.assertEqual(
                             manifest["host_permissions"],
-                            ["*://*.pens.hogman.network/*", "*://pens.hogman.network/*"],
+                            ["*://*.p.hogpen.network/*", "*://p.hogpen.network/*"],
                         )
                         self.assertEqual(
                             manifest["browser_specific_settings"]["gecko"]["id"],
@@ -137,7 +139,7 @@ class TestBuildExtension(unittest.TestCase):
             self.assertEqual(chrome_manifest["action"]["default_title"], "Hogman (staging)")
             self.assertNotIn("host_permissions", chrome_manifest)
             self.assertNotIn("key", chrome_manifest)
-            self.assertNotIn("pens.hogman.network", json.dumps(chrome_manifest))
+            self.assertNotIn("p.hogpen.network", json.dumps(chrome_manifest))
 
             ff_manifest = json.loads((firefox_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(ff_manifest["name"], "Hogman (staging)")
@@ -147,18 +149,22 @@ class TestBuildExtension(unittest.TestCase):
                 ff_manifest["browser_specific_settings"]["gecko"]["id"],
                 f"hogman-browser-staging@{suffix}",
             )
-            self.assertNotIn("pens.hogman.network", json.dumps(ff_manifest))
+            self.assertNotIn("p.hogpen.network", json.dumps(ff_manifest))
 
             for d in (chrome_dir, firefox_dir):
                 const_text = (d / "constants.js").read_text(encoding="utf-8")
                 popup_text = (d / "popup.html").read_text(encoding="utf-8")
+                home_text = (d / "home.html").read_text(encoding="utf-8")
                 self.assertIn(f'export const ZONE_SUFFIX = "{suffix}";', const_text)
-                self.assertNotIn("pens.hogman.network", const_text)
+                self.assertNotIn("p.hogpen.network", const_text)
                 self.assertIn("<h1>Hogman (staging)</h1>", popup_text)
                 self.assertIn(f"*.{suffix}", popup_text)
-                self.assertNotIn("pens.hogman.network", popup_text)
+                self.assertNotIn("p.hogpen.network", popup_text)
+                self.assertIn("<h1>Hogman (staging)</h1>", home_text)
+                self.assertIn(f"*.{suffix}", home_text)
+                self.assertNotIn("p.hogpen.network", home_text)
 
-            # Execute the staged pac.js in Node to prove routing and fail-closed scoping.
+            # Execute the staged pac.js in Node to prove V2 routing and fail-closed scoping.
             script = f"""
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -167,40 +173,46 @@ import {{ pathToFileURL }} from "node:url";
 const pac = await import(pathToFileURL({json.dumps(str(chrome_dir / "pac.js"))}).href);
 const snap = pac.sanitizeNativeSnapshot({{
   ok: true,
-  admin_host: "admin-k7m3x5p2q4w6.{suffix}",
-  admin_port: 20001,
+  version: "2",
   pens: [
-    {{ zone: "smoke1.{suffix}", port: 20001, up: true, hosted: false }},
-    {{ zone: "prod.pens.hogman.network", port: 20002, up: true, hosted: true }},
+    {{
+      pen: "smoke1",
+      apex: "{suffix}",
+      port: 54321,
+      up: true,
+      shares: [
+        {{ name: "app", display_name: "Staging App", url: "https://app--smoke1.{suffix}/" }},
+        {{ name: "prod", display_name: "Wrong Apex", url: "https://prod--smoke1.p.hogpen.network/" }},
+      ],
+    }},
+    {{ pen: "prod", apex: "p.hogpen.network", port: 54322, up: true }},
   ],
 }});
 assert.deepEqual(snap.pens.map((p) => p.zone), ["smoke1.{suffix}"]);
-assert.equal(snap.adminHost, "admin-k7m3x5p2q4w6.{suffix}");
-assert.equal(snap.adminPort, 20001);
-assert.equal(pac.isValidAdminHost("admin-k7m3x5p2q4w6.pens.hogman.network"), false);
+assert.deepEqual(snap.pens[0].shares, [
+  {{ name: "app", display_name: "Staging App", url: "https://app--smoke1.{suffix}/" }},
+]);
 
 const {{ routes }} = pac.computeEffectiveRoutes(snap.pens, {{
   enabledZones: {{ "smoke1.{suffix}": true }},
 }});
-const adminRoute = {{ host: snap.adminHost, port: snap.adminPort }};
-const scriptSrc = pac.buildPACScript(routes, adminRoute);
-const ctx = {{
-  dnsDomainIs: (host, domain) => host.endsWith(domain),
-}};
+const scriptSrc = pac.buildPACScript(routes);
+const ctx = {{}};
 vm.runInNewContext(scriptSrc, ctx);
-assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:20001");
-assert.equal(ctx.FindProxyForURL("https://admin-k7m3x5p2q4w6.{suffix}/", "admin-k7m3x5p2q4w6.{suffix}"), "PROXY 127.0.0.1:20001");
-assert.equal(ctx.FindProxyForURL("https://admin-a2b3c4d5e6f7.{suffix}/", "admin-a2b3c4d5e6f7.{suffix}"), "PROXY 127.0.0.1:1");
+assert.equal(ctx.FindProxyForURL("https://app--smoke1.{suffix}/", "app--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
+assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
+assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:1");
+assert.equal(ctx.FindProxyForURL("https://a.b--smoke1.{suffix}/", "a.b--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://other.{suffix}/", "other.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://{suffix}/", "{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://home.prod.pens.hogman.network/", "home.prod.pens.hogman.network"), "DIRECT");
+assert.equal(ctx.FindProxyForURL("https://app--prod.p.hogpen.network/", "app--prod.p.hogpen.network"), "DIRECT");
 assert.equal(ctx.FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 
-assert.deepEqual(pac.resolveFirefoxProxy("home.smoke1.{suffix}", routes, adminRoute), {{ type: "http", host: "127.0.0.1", port: 20001 }});
-assert.deepEqual(pac.resolveFirefoxProxy("admin-k7m3x5p2q4w6.{suffix}", routes, adminRoute), {{ type: "http", host: "127.0.0.1", port: 20001 }});
-assert.deepEqual(pac.resolveFirefoxProxy("admin-a2b3c4d5e6f7.{suffix}", routes, adminRoute), pac.FAIL_CLOSED_FIREFOX);
-assert.deepEqual(pac.resolveFirefoxProxy("other.{suffix}", routes, adminRoute), pac.FAIL_CLOSED_FIREFOX);
-assert.equal(pac.resolveFirefoxProxy("home.prod.pens.hogman.network", routes, adminRoute), undefined);
+assert.deepEqual(pac.resolveFirefoxProxy("app--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
+assert.deepEqual(pac.resolveFirefoxProxy("app--dev--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
+assert.deepEqual(pac.resolveFirefoxProxy("home.smoke1.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
+assert.deepEqual(pac.resolveFirefoxProxy("other.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
+assert.equal(pac.resolveFirefoxProxy("app--prod.p.hogpen.network", routes), undefined);
 """
             res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"node check failed:\nstdout={res.stdout}\nstderr={res.stderr}")
@@ -214,8 +226,8 @@ assert.equal(pac.resolveFirefoxProxy("home.prod.pens.hogman.network", routes, ad
             for bad in (
                 "",
                 "   ",
-                "pens.hogman.network",
-                "PENS.HOGMAN.NETWORK",
+                "p.hogpen.network",
+                "P.HOGPEN.NETWORK",
                 "singlelabel",
                 "*.pens.staging.example",
                 "https://pens.staging.example",

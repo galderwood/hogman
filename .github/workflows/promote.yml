@@ -1,20 +1,35 @@
-# Promote a staging-verified Hogman core prerelease to `latest`.
+# Promote a staging-verified Hogman V2 prerelease to `latest`.
 #
-# Runs only from main inside the protected `release` environment (requiring
-# maintainer approval). Requires an explicit tag (never "newest") plus
-# format-validated governance references (`decision_ref`, `staging_signoff_ref`),
-# re-verifies release asset SHA-256 sums, GitHub SLSA provenance
-# (`release.yml@refs/heads/main`), and the attested GHCR sidecar digest, asserts
-# `publishedAt` (CORE_SERIAL) stays invariant across promotion, then flips the
-# release to `latest` and moves `ghcr.io/<owner>/hogman-sidecar:latest` to that
-# exact attested digest.
+# Security isolation (`R2-B1`, `R2-C1`): split into two jobs so dedicated
+# promotion signing secrets (`PROMOTE_SIGNING_KEY`, `PROMOTE_MLDSA87_KEY`,
+# strictly separate from `release.yml`'s `CORE_RELEASE_*` keys) and
+# `contents: write` are NEVER exposed to candidate artifact downloads or execution:
+#   1. `verify-candidate`: zero secrets, `contents: read`, `attestations: read`,
+#      `packages: read`, no protected environment. Validates governance refs,
+#      downloads assets, checks exact asset set (allowing and verifying a full
+#      pre-existing `hogman-PROMOTION*` triple against the pinned promotion
+#      keyring for safe re-runs), verifies dual-signed `hogman-SHA256SUMS`
+#      against the pinned release keyring + serial monotonicity + SLSA
+#      provenance + GHCR sidecar, runs Linux binary and sidecar `--version`
+#      smoke checks strictly inside `--network none --read-only --cap-drop ALL
+#      --security-opt no-new-privileges:true` containers, and emits strictly
+#      regex-validated outputs.
+#   2. `sign-and-promote`: runs inside protected main-only `environment: promote`
+#      (maintainer approval) with `contents: write` and `packages: write`.
+#      NEVER downloads or executes any candidate binary or container. Re-validates
+#      every job output and governance ref, signs and self-verifies canonical LF
+#      `hogman-PROMOTION` against the pinned promotion keyring in an isolated
+#      step without `GH_TOKEN`, then uploads the promotion triple, flips GitHub
+#      Release to `latest` (asserting `publishedAt` invariance), and moves
+#      `ghcr.io/<owner>/hogman-sidecar:latest` to the attested digest in separate
+#      steps without signing keys.
 name: promote
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Verified core prerelease tag to promote to latest (e.g. v2026.12.02-85ea840)."
+        description: "Verified V2 prerelease tag to promote to latest (e.g. v0.2.0)."
         required: true
         type: string
       decision_ref:
@@ -23,6 +38,10 @@ on:
         type: string
       staging_signoff_ref:
         description: "Recorded independent staging verification sign-off message reference (format: #<number>, e.g. #4064)."
+        required: true
+        type: string
+      cutover_decision_ref:
+        description: "Approved decision reference (e.g., D-99) authorizing V2 /releases/latest promotion"
         required: true
         type: string
 
@@ -35,16 +54,23 @@ permissions:
   contents: read
 
 jobs:
-  promote:
-    name: promote core prerelease to latest
+  verify-candidate:
+    name: verify candidate prerelease (isolated, zero secrets)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: release
     permissions:
-      contents: write      # flip prerelease -> latest on GitHub Releases
-      attestations: read   # re-verify SLSA provenance before promotion
-      packages: write      # tag ghcr.io/<owner>/hogman-sidecar:latest
+      contents: read
+      attestations: read
+      packages: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      cand_serial: ${{ steps.verify.outputs.cand_serial }}
+      sha256sums_sha256: ${{ steps.verify.outputs.sha256sums_sha256 }}
+      prev_latest_tag: ${{ steps.verify.outputs.prev_latest_tag }}
+      prev_latest_serial: ${{ steps.verify.outputs.prev_latest_serial }}
+      published_at_before: ${{ steps.verify.outputs.published_at_before }}
+      sidecar_digest: ${{ steps.verify.outputs.sidecar_digest }}
     env:
       GH_TOKEN: ${{ github.token }}
       TAG_INPUT: ${{ inputs.tag }}
@@ -54,11 +80,13 @@ jobs:
         env:
           DECISION_REF: ${{ inputs.decision_ref }}
           STAGING_SIGNOFF_REF: ${{ inputs.staging_signoff_ref }}
+          CUTOVER_DECISION_REF: ${{ inputs.cutover_decision_ref }}
         run: |
           set -euo pipefail
           export LC_ALL=C
           decision_ref="${DECISION_REF:-}"
           staging_signoff_ref="${STAGING_SIGNOFF_REF:-}"
+          cutover_decision_ref="${CUTOVER_DECISION_REF:-}"
           tag="${TAG_INPUT:-}"
 
           if ! [[ "$decision_ref" =~ ^D-[1-9][0-9]*$ ]]; then
@@ -69,8 +97,16 @@ jobs:
             printf 'promote: invalid staging_signoff_ref %q (want ^#[1-9][0-9]*$, e.g. #4064)\n' "$staging_signoff_ref" >&2
             exit 1
           fi
-          if ! [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$ ]] || [[ "$tag" == *..* ]]; then
-            printf 'promote: invalid core prerelease tag %q (want vYYYY.MM.DD-<7hex>)\n' "$tag" >&2
+          if ! [[ "$cutover_decision_ref" =~ ^D-[1-9][0-9]*$ ]]; then
+            printf 'promote: invalid cutover_decision_ref %q (want ^D-[1-9][0-9]*$, e.g. D-99)\n' "$cutover_decision_ref" >&2
+            exit 1
+          fi
+          if [ "$cutover_decision_ref" = "$decision_ref" ]; then
+            printf 'promote: cutover_decision_ref (%s) must differ from decision_ref (%s)\n' "$cutover_decision_ref" "$decision_ref" >&2
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$tag" == *..* ]]; then
+            printf 'promote: invalid V2 prerelease tag %q (want vX.Y.Z or vX.Y.Z-pre, e.g. v0.2.0)\n' "$tag" >&2
             exit 1
           fi
 
@@ -82,10 +118,11 @@ jobs:
               printf '| `tag` | `%s` |\n' "$tag"
               printf '| `decision_ref` | `%s` |\n' "$decision_ref"
               printf '| `staging_signoff_ref` | `%s` |\n' "$staging_signoff_ref"
+              printf '| `cutover_decision_ref` | `%s` |\n' "$cutover_decision_ref"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          echo "governance validated: tag=$tag decision_ref=$decision_ref staging_signoff_ref=$staging_signoff_ref"
+          echo "governance validated: tag=$tag decision_ref=$decision_ref staging_signoff_ref=$staging_signoff_ref cutover_decision_ref=$cutover_decision_ref"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,11 +131,11 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: core/go.mod
+          go-version: "1.27.5"
           cache: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Validate prerelease metadata, digests, and SLSA provenance
+      - name: Validate prerelease metadata, dual signatures, digests, sandboxed binaries, and SLSA provenance
         id: verify
         env:
           REPO_OWNER: ${{ github.repository_owner }}
@@ -106,8 +143,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="${TAG_INPUT:-}"
-          [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$ ]] && [[ "$tag" != *..* ]] \
-            || { echo "promote: invalid core prerelease tag '$tag' (want vYYYY.MM.DD-<7hex>)" >&2; exit 1; }
+          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
+            || { echo "promote: invalid V2 prerelease tag '$tag'" >&2; exit 1; }
           ver="${tag#v}"
           owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           image="ghcr.io/$owner_lc/hogman-sidecar"
@@ -118,7 +155,7 @@ jobs:
 
           parsed="$(python3 -c '
           import json, re, sys
-          want_tag, want_ver, want_image = sys.argv[1:4]
+          want_tag, want_image = sys.argv[1:3]
           d = json.load(sys.stdin)
           got_tag = d.get("tagName")
           if got_tag != want_tag:
@@ -131,31 +168,53 @@ jobs:
               sys.stderr.write(f"promote: refusing {want_tag}: not a prerelease (already promoted?)\n")
               sys.exit(1)
           pub_at = d.get("publishedAt") or ""
-          if not isinstance(pub_at, str) or not pub_at:
-              sys.stderr.write(f"promote: missing publishedAt on {want_tag}\n")
+          if not isinstance(pub_at, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z", pub_at):
+              sys.stderr.write(f"promote: missing or unexpected publishedAt {pub_at!r} on {want_tag}\n")
               sys.exit(1)
           target = d.get("targetCommitish") or ""
           if not re.fullmatch(r"[0-9a-f]{40}", target):
               sys.stderr.write(f"promote: unexpected targetCommitish {target!r}\n")
               sys.exit(1)
-          want_assets = {
-              f"hogman-{want_ver}.tar.gz",
-              f"hogman-bin-{want_ver}.tar.gz",
+          want_base_assets = {
               "SHA256SUMS",
               "hogman-SHA256SUMS",
               "hogman-SHA256SUMS.sig",
               "hogman-SHA256SUMS.mldsa87.sig",
+              "install.sh",
+              "install.ps1",
               "latest",
-              "hogman-Darwin-arm64",
-              "hogman-Darwin-x86_64",
-              "hogman-Linux-x86_64",
-              "hogman-Linux-aarch64",
+              "hogman-darwin-amd64",
+              "hogman-darwin-arm64",
+              "hogman-hostd-darwin-amd64",
+              "hogman-hostd-darwin-arm64",
+              "hogman-hostd-linux-amd64",
+              "hogman-hostd-linux-arm64",
+              "hogman-hostd-windows-amd64.exe",
+              "hogman-linux-amd64",
+              "hogman-linux-arm64",
               "hogman-windows-amd64.exe",
-              "hogman-windows-arm64.exe",
+          }
+          promo_assets = {
+              "hogman-PROMOTION",
+              "hogman-PROMOTION.sig",
+              "hogman-PROMOTION.ml-dsa-87.sig",
           }
           got_assets = {a.get("name") for a in d.get("assets", []) if isinstance(a, dict)}
-          if got_assets != want_assets:
-              sys.stderr.write(f"promote: asset set mismatch (missing={sorted(want_assets - got_assets)}, extra={sorted(got_assets - want_assets)})\n")
+          missing_base = sorted(want_base_assets - got_assets)
+          if missing_base:
+              sys.stderr.write(f"promote: missing required release assets: {missing_base}\n")
+              sys.exit(1)
+          extra = got_assets - want_base_assets
+          if not extra:
+              has_preexisting_promo = "false"
+          elif extra == promo_assets:
+              has_preexisting_promo = "true"
+          else:
+              missing_promo = sorted(promo_assets - extra) if (extra & promo_assets) else []
+              unexpected = sorted(extra - promo_assets)
+              sys.stderr.write(
+                  f"promote: asset set mismatch (unexpected={unexpected}, missing_promo={missing_promo})\n"
+              )
               sys.exit(1)
           body = d.get("body") or ""
           pat = re.compile(re.escape(want_image) + r":" + re.escape(want_tag) + r"@(sha256:[0-9a-f]{64})")
@@ -166,29 +225,40 @@ jobs:
           print(pub_at)
           print(target)
           print(matches[0])
-          ' "$tag" "$ver" "$image" <<<"$meta")"
+          print(has_preexisting_promo)
+          ' "$tag" "$image" <<<"$meta")"
 
           {
             IFS= read -r published_at_before
             IFS= read -r target_commit
             IFS= read -r sidecar_digest
+            IFS= read -r has_preexisting_promo
           } <<<"$parsed"
 
-          # Bind target_commit strictly to origin/main history and exact tag date + short SHA.
-          git rev-parse --verify "${target_commit}^{commit}" >/dev/null \
-            || { echo "promote: targetCommitish $target_commit not found in git history" >&2; exit 1; }
+          # Bind target_commit strictly to origin/main history and exact Cargo workspace version.
+          git fetch --no-tags origin main "+refs/tags/${tag}:refs/tags/${tag}"
+          tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
+          [ "$tag_commit" = "$target_commit" ] \
+            || { echo "promote: git tag $tag points to $tag_commit != release targetCommitish $target_commit" >&2; exit 1; }
           git merge-base --is-ancestor "$target_commit" origin/main \
             || { echo "promote: targetCommitish $target_commit is not an ancestor of origin/main" >&2; exit 1; }
-          expected_ver="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d "$target_commit")-${target_commit:0:7}"
-          [ "$expected_ver" = "$ver" ] \
-            || { echo "promote: tag version '$ver' does not match targetCommitish $target_commit ('$expected_ver')" >&2; exit 1; }
+          cargo_ver="$(git show "${target_commit}:Cargo.toml" | awk '
+            /^\[workspace\.package\]/ { in_sec=1; next }
+            /^\[/ { in_sec=0 }
+            in_sec && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ')"
+          [ "$cargo_ver" = "$ver" ] \
+            || { echo "promote: Cargo.toml workspace version '$cargo_ver' at $target_commit != '$ver'" >&2; exit 1; }
           echo "verified targetCommitish $target_commit is on main and matches $tag"
 
-          # Refuse downgrade via promote: candidate prerelease must be strictly
-          # newer (by publishedAt) than the current promoted `latest` release.
-          # Fail closed if the release list query fails; only allow missing `latest`
-          # when the repository explicitly has zero non-draft, non-prerelease releases
-          # (initial repository bootstrap).
+          # Refuse downgrade via promote: candidate prerelease must be strictly newer
+          # (by publishedAt) than the current promoted `latest` release.
+          prev_latest_tag=""
+          prev_latest_serial=""
           non_pre_count="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq 'length')" \
             || { echo "promote: could not list promoted releases in $GITHUB_REPOSITORY" >&2; exit 1; }
           if [ "$non_pre_count" = "0" ]; then
@@ -218,42 +288,468 @@ jobs:
           mkdir -p "$work"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work"
 
-          tarball="hogman-$ver.tar.gz"
-          bins="hogman-bin-$ver.tar.gz"
-          cli_bins=(
-            hogman-Darwin-arm64
-            hogman-Darwin-x86_64
-            hogman-Linux-x86_64
-            hogman-Linux-aarch64
+          bins=(
+            hogman-darwin-amd64
+            hogman-darwin-arm64
+            hogman-hostd-darwin-amd64
+            hogman-hostd-darwin-arm64
+            hogman-hostd-linux-amd64
+            hogman-hostd-linux-arm64
+            hogman-hostd-windows-amd64.exe
+            hogman-linux-amd64
+            hogman-linux-arm64
             hogman-windows-amd64.exe
-            hogman-windows-arm64.exe
           )
 
           got_latest="$(tr -d '\r\n' < "$work/latest")"
           [ "$got_latest" = "$ver" ] \
             || { echo "promote: latest asset '$got_latest' != expected '$ver'" >&2; exit 1; }
 
-          sums_names() { awk '!/^[[:space:]]*#/ && NF >= 2 { sub(/^\*/, "", $2); print $2 }' "$1" | sort; }
-          [ "$(sums_names "$work/SHA256SUMS")" = "$(printf '%s\n' "$tarball" "$bins" | sort)" ] \
-            || { echo "promote: SHA256SUMS does not list exact release archives" >&2; exit 1; }
-          [ "$(sums_names "$work/hogman-SHA256SUMS")" = "$(printf '%s\n' "${cli_bins[@]}" | sort)" ] \
-            || { echo "promote: hogman-SHA256SUMS does not list exact client binaries" >&2; exit 1; }
-          ( cd "$work" && sha256sum -c --quiet SHA256SUMS && sha256sum -c --quiet hogman-SHA256SUMS )
-          sig_meta="$(cd core && GOPROXY=off CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
-              --in "$work/hogman-SHA256SUMS" \
-              --ed-sig "$work/hogman-SHA256SUMS.sig" \
-              --mldsa87-sig "$work/hogman-SHA256SUMS.mldsa87.sig" \
-              --expect-version "$ver" \
-              --print-metadata)"
+          sums_names() { awk '!/^[[:space:]]*#/ && NF >= 2 { sub(/^\*/, "", $2); print $2 }' "$1" | LC_ALL=C sort; }
+          want_sum_list="$(printf '%s\n' "${bins[@]}" install.sh install.ps1 | LC_ALL=C sort)"
+          [ "$(sums_names "$work/SHA256SUMS")" = "$want_sum_list" ] \
+            || { echo "promote: SHA256SUMS does not list exact V2 release assets" >&2; exit 1; }
+          [ "$(sums_names "$work/hogman-SHA256SUMS")" = "$want_sum_list" ] \
+            || { echo "promote: hogman-SHA256SUMS does not list exact V2 release assets" >&2; exit 1; }
+          (
+            cd "$work"
+            sha256sum -c --strict --quiet SHA256SUMS
+            grep -v '^# hogman-release-' hogman-SHA256SUMS | sha256sum -c --strict --quiet -
+          )
+
+          sha256sums_sha256="$(sha256sum "$work/hogman-SHA256SUMS" | awk '{print $1}')"
+          [[ "$sha256sums_sha256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: failed computing SHA-256 of hogman-SHA256SUMS" >&2; exit 1; }
+
+          # Verify detached Ed25519 + FIPS 204 ML-DSA-87 signatures (strict AND)
+          # using Go 1.27.5 stdlib against the pinned production release keyrings.
+          vtool="$RUNNER_TEMP/release-sig-verify"
+          rm -rf "$vtool"
+          mkdir -p "$vtool"
+          cat > "$vtool/go.mod" <<'GOMOD'
+          module release-sig-verify
+
+          go 1.27.5
+          GOMOD
+          cat > "$vtool/main.go" <<'GOEOF'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/ed25519"
+          	"crypto/mldsa"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"errors"
+          	"fmt"
+          	"os"
+          	"regexp"
+          	"strconv"
+          	"strings"
+          )
+
+          const (
+          	sigContextV2   = "hogman-client-release-v2"
+          	sigContextV1   = "hogman-client-release-v1"
+          	promoteContext = "hogman-client-promote-v2"
+          	pinnedEdPEM    = `-----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
+          -----END PUBLIC KEY-----
+          `
+          	pinnedPQPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
+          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
+          -----END ML-DSA-87 PUBLIC KEY-----
+          `
+          	pinnedPromoteEdPEM = `-----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58=
+          -----END PUBLIC KEY-----
+          `
+          	pinnedPromotePQPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
+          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
+          -----END ML-DSA-87 PUBLIC KEY-----
+          `
+          )
+
+          var (
+          	serialRE   = regexp.MustCompile(`^[1-9][0-9]*$`)
+          	decisionRE = regexp.MustCompile(`^D-[1-9][0-9]*$`)
+          	signoffRE  = regexp.MustCompile(`^#[1-9][0-9]*$`)
+          	sha256RE   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+          )
+
+          func die(err error) {
+          	fmt.Fprintf(os.Stderr, "release-sig-verify: %v\n", err)
+          	os.Exit(1)
+          }
+
+          func parseKeys(edPEM, pqPEM string) ([]ed25519.PublicKey, []*mldsa.PublicKey, error) {
+          	var edKeys []ed25519.PublicKey
+          	for rest := []byte(edPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := x509.ParsePKIXPublicKey(blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		edKeys = append(edKeys, k.(ed25519.PublicKey))
+          	}
+          	var pqKeys []*mldsa.PublicKey
+          	for rest := []byte(pqPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := mldsa.NewPublicKey(mldsa.MLDSA87(), blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		pqKeys = append(pqKeys, k)
+          	}
+          	return edKeys, pqKeys, nil
+          }
+
+          func parsePQEnv(raw []byte, wantCtx string) ([]byte, error) {
+          	trimmed := strings.TrimRight(string(raw), "\r\n")
+          	lines := strings.Split(trimmed, "\n")
+          	if len(lines) != 3 {
+          		return nil, fmt.Errorf("malformed ML-DSA-87 envelope (%d lines)", len(lines))
+          	}
+          	var alg, ctx, sigB64 string
+          	for _, line := range lines {
+          		k, v, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
+          		if !ok {
+          			return nil, errors.New("malformed ML-DSA-87 envelope line")
+          		}
+          		switch k {
+          		case "alg":
+          			alg = v
+          		case "context":
+          			ctx = v
+          		case "sig":
+          			sigB64 = v
+          		default:
+          			return nil, fmt.Errorf("unexpected ML-DSA-87 field %q", k)
+          		}
+          	}
+          	if alg != "ml-dsa-87" || ctx != wantCtx {
+          		return nil, fmt.Errorf("unexpected ML-DSA-87 alg=%q context=%q (want %q)", alg, ctx, wantCtx)
+          	}
+          	sig, err := base64.StdEncoding.DecodeString(sigB64)
+          	if err != nil {
+          		return nil, err
+          	}
+          	if len(sig) != 4627 {
+          		return nil, fmt.Errorf("invalid ML-DSA-87 sig length %d", len(sig))
+          	}
+          	return sig, nil
+          }
+
+          func verifyDualSig(payload, edSig, pqEnv []byte, wantCtx string, useEdDomainPrefix bool, edPEM, pqPEM, keyringLabel string) error {
+          	if len(edSig) != ed25519.SignatureSize {
+          		return fmt.Errorf("invalid Ed25519 sig len %d", len(edSig))
+          	}
+          	pqSig, err := parsePQEnv(pqEnv, wantCtx)
+          	if err != nil {
+          		return err
+          	}
+          	edKeys, pqKeys, err := parseKeys(edPEM, pqPEM)
+          	if err != nil {
+          		return err
+          	}
+          	var edMsg []byte
+          	if useEdDomainPrefix {
+          		edMsg = make([]byte, 0, len(wantCtx)+1+len(payload))
+          		edMsg = append(edMsg, wantCtx...)
+          		edMsg = append(edMsg, '\n')
+          		edMsg = append(edMsg, payload...)
+          	} else {
+          		edMsg = payload
+          	}
+          	edOK := false
+          	for _, pk := range edKeys {
+          		if ed25519.Verify(pk, edMsg, edSig) {
+          			edOK = true
+          			break
+          		}
+          	}
+          	if !edOK {
+          		return fmt.Errorf("Ed25519 (%s) signature did not match any pinned %s key", wantCtx, keyringLabel)
+          	}
+          	pqOK := false
+          	for _, pk := range pqKeys {
+          		if mldsa.Verify(pk, payload, pqSig, &mldsa.Options{Context: wantCtx}) == nil {
+          			pqOK = true
+          			break
+          		}
+          	}
+          	if !pqOK {
+          		return fmt.Errorf("ML-DSA-87 (%s) signature did not match any pinned %s key", wantCtx, keyringLabel)
+          	}
+          	return nil
+          }
+
+          func verifyPromotion(promo, edSig, pqEnv []byte, expectTag, expectSerial, expectSumsSHA string) error {
+          	if err := verifyDualSig(promo, edSig, pqEnv, promoteContext, true, pinnedPromoteEdPEM, pinnedPromotePQPEM, "promotion"); err != nil {
+          		return err
+          	}
+          	if !bytes.HasSuffix(promo, []byte("\n")) || bytes.ContainsRune(promo, '\r') {
+          		return errors.New("pre-existing hogman-PROMOTION must use strict LF endings")
+          	}
+          	lines := strings.Split(strings.TrimSuffix(string(promo), "\n"), "\n")
+          	if len(lines) != 7 || lines[0] != promoteContext {
+          		return fmt.Errorf("pre-existing hogman-PROMOTION malformed header/line count (%d)", len(lines))
+          	}
+          	fields := map[string]string{}
+          	for _, line := range lines[1:] {
+          		k, v, ok := strings.Cut(line, "=")
+          		if !ok || v == "" {
+          			return fmt.Errorf("pre-existing hogman-PROMOTION malformed line %q", line)
+          		}
+          		if _, dup := fields[k]; dup {
+          			return fmt.Errorf("pre-existing hogman-PROMOTION duplicate field %q", k)
+          		}
+          		fields[k] = v
+          	}
+          	if len(fields) != 6 {
+          		return errors.New("pre-existing hogman-PROMOTION missing fields")
+          	}
+          	if fields["version"] != expectTag {
+          		return fmt.Errorf("pre-existing hogman-PROMOTION version %q != %q", fields["version"], expectTag)
+          	}
+          	if fields["serial"] != expectSerial {
+          		return fmt.Errorf("pre-existing hogman-PROMOTION serial %q != %q", fields["serial"], expectSerial)
+          	}
+          	if !sha256RE.MatchString(fields["sha256sums_sha256"]) || fields["sha256sums_sha256"] != expectSumsSHA {
+          		return fmt.Errorf("pre-existing hogman-PROMOTION sha256sums_sha256 %q != %q", fields["sha256sums_sha256"], expectSumsSHA)
+          	}
+          	if !decisionRE.MatchString(fields["decision_ref"]) || !signoffRE.MatchString(fields["staging_signoff_ref"]) || !decisionRE.MatchString(fields["cutover_decision_ref"]) {
+          		return errors.New("pre-existing hogman-PROMOTION has invalid governance reference format")
+          	}
+          	if fields["decision_ref"] == fields["cutover_decision_ref"] {
+          		return errors.New("pre-existing hogman-PROMOTION cutover_decision_ref must differ from decision_ref")
+          	}
+          	return nil
+          }
+
+          func main() {
+          	if len(os.Args) < 5 {
+          		die(errors.New("usage: release-sig-verify <v2|v1|promote> <file> <ed-sig> <pq-sig> [args...]"))
+          	}
+          	mode := os.Args[1]
+          	payload, err := os.ReadFile(os.Args[2])
+          	if err != nil {
+          		die(err)
+          	}
+          	edSig, err := os.ReadFile(os.Args[3])
+          	if err != nil {
+          		die(err)
+          	}
+          	pqEnv, err := os.ReadFile(os.Args[4])
+          	if err != nil {
+          		die(err)
+          	}
+
+          	if mode == "promote" {
+          		if len(os.Args) != 8 {
+          			die(errors.New("usage: release-sig-verify promote <promo> <ed-sig> <pq-sig> <tag> <serial> <sums-sha256>"))
+          		}
+          		if err := verifyPromotion(payload, edSig, pqEnv, os.Args[5], os.Args[6], os.Args[7]); err != nil {
+          			die(err)
+          		}
+          		fmt.Printf("verified-preexisting-promotion tag=%s serial=%s\n", os.Args[5], os.Args[6])
+          		return
+          	}
+
+          	if len(os.Args) != 5 && len(os.Args) != 6 {
+          		die(errors.New("usage: release-sig-verify <v2|v1> <manifest> <ed-sig> <pq-sig> [expect-ver]"))
+          	}
+          	var wantCtx string
+          	var useEdDomainPrefix bool
+          	switch mode {
+          	case "v2":
+          		wantCtx = sigContextV2
+          		useEdDomainPrefix = true
+          	case "v1":
+          		wantCtx = sigContextV1
+          		useEdDomainPrefix = false
+          	default:
+          		die(fmt.Errorf("invalid verification mode %q (want v2, v1, or promote)", mode))
+          	}
+          	if err := verifyDualSig(payload, edSig, pqEnv, wantCtx, useEdDomainPrefix, pinnedEdPEM, pinnedPQPEM, "release"); err != nil {
+          		die(err)
+          	}
+
+          	var gotVer, gotSerial string
+          	for _, rawLine := range strings.Split(string(payload), "\n") {
+          		line := strings.TrimRight(rawLine, "\r")
+          		if strings.HasPrefix(line, "# hogman-release-version: ") {
+          			if gotVer != "" {
+          				die(errors.New("duplicate release version header"))
+          			}
+          			gotVer = strings.TrimPrefix(line, "# hogman-release-version: ")
+          		} else if strings.HasPrefix(line, "# hogman-release-serial: ") {
+          			if gotSerial != "" {
+          				die(errors.New("duplicate release serial header"))
+          			}
+          			gotSerial = strings.TrimPrefix(line, "# hogman-release-serial: ")
+          		} else if strings.HasPrefix(line, "# hogman-release-") {
+          			die(fmt.Errorf("unrecognized release header %q", line))
+          		}
+          	}
+          	if gotVer == "" || !serialRE.MatchString(gotSerial) {
+          		die(errors.New("missing or invalid signed version/serial header"))
+          	}
+          	if _, err := strconv.ParseUint(gotSerial, 10, 64); err != nil {
+          		die(err)
+          	}
+          	if len(os.Args) == 6 && gotVer != os.Args[5] {
+          		die(fmt.Errorf("signed version %q != expected %q", gotVer, os.Args[5]))
+          	}
+          	fmt.Printf("version=%s\nserial=%s\n", gotVer, gotSerial)
+          }
+          GOEOF
+
+          sig_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v2 \
+            "$work/hogman-SHA256SUMS" \
+            "$work/hogman-SHA256SUMS.sig" \
+            "$work/hogman-SHA256SUMS.mldsa87.sig" \
+            "$ver")"
           cand_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$sig_meta")"
           [[ "$cand_serial" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: missing valid signed release serial in hogman-SHA256SUMS" >&2; exit 1; }
-          echo "verified dual Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS (version=$ver serial=$cand_serial)"
+          echo "verified dual V2 Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS (version=$ver serial=$cand_serial)"
+
+          # W3: If re-running promote.yml after a partial prior run uploaded all three
+          # hogman-PROMOTION* assets, verify them cleanly against pinned keys & SHA256SUMS.
+          if [ "$has_preexisting_promo" = "true" ]; then
+            (cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . promote \
+              "$work/hogman-PROMOTION" \
+              "$work/hogman-PROMOTION.sig" \
+              "$work/hogman-PROMOTION.ml-dsa-87.sig" \
+              "$tag" \
+              "$cand_serial" \
+              "$sha256sums_sha256")
+          fi
 
           # If a promoted latest release already carries a signed serial, require strict monotonicity.
+          # On the initial V1 -> V2 cutover, verify legacy V1 CalVer releases (vYYYY.MM.DD-<sha>
+          # with context=hogman-client-release-v1) under V1 rules while enforcing strict V2 domain-separated
+          # Ed25519 + V2 ML-DSA-87 verification on all SemVer V2 releases (including v0.* / v1.*).
           if [ "$non_pre_count" != "0" ]; then
             lat_tag="$(jq -r '.tagName // empty' <<<"$cur_latest")"
             [ -n "$lat_tag" ] || { echo "promote: could not resolve current latest tagName" >&2; exit 1; }
+            prev_latest_tag="$lat_tag"
             lat_work="$work/cur-latest"
             mkdir -p "$lat_work"
             gh release download "$lat_tag" --repo "$GITHUB_REPOSITORY" \
@@ -262,44 +758,90 @@ jobs:
             [ -f "$lat_work/hogman-SHA256SUMS" ] \
               || { echo "promote: current latest $lat_tag is missing hogman-SHA256SUMS" >&2; exit 1; }
             if grep -q '^# hogman-release-serial: ' "$lat_work/hogman-SHA256SUMS"; then
-              lat_meta="$(cd core && GOPROXY=off CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
-                --in "$lat_work/hogman-SHA256SUMS" \
-                --ed-sig "$lat_work/hogman-SHA256SUMS.sig" \
-                --mldsa87-sig "$lat_work/hogman-SHA256SUMS.mldsa87.sig" \
-                --print-metadata)"
-              lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
-              [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
-                || { echo "promote: invalid signed serial on current latest $lat_tag" >&2; exit 1; }
-              [ "$cand_serial" -gt "$lat_serial" ] \
-                || { echo "promote: refusing rollback — candidate serial $cand_serial <= current latest $lat_tag serial $lat_serial" >&2; exit 1; }
-              echo "verified signed release serial $cand_serial > current latest $lat_tag serial $lat_serial"
+              lat_is_v1_tag=0
+              if [[ "$lat_tag" =~ ^v20[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]+$ ]]; then
+                lat_is_v1_tag=1
+              fi
+              if [ "$lat_is_v1_tag" = "1" ] \
+                && [ -f "$lat_work/hogman-SHA256SUMS.mldsa87.sig" ] \
+                && grep -qx 'context=hogman-client-release-v1' "$lat_work/hogman-SHA256SUMS.mldsa87.sig"; then
+                lat_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v1 \
+                  "$lat_work/hogman-SHA256SUMS" \
+                  "$lat_work/hogman-SHA256SUMS.sig" \
+                  "$lat_work/hogman-SHA256SUMS.mldsa87.sig")"
+                lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
+                [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
+                  || { echo "promote: invalid V1 signed serial on current latest $lat_tag" >&2; exit 1; }
+                [ "$cand_serial" -gt "$lat_serial" ] \
+                  || { echo "promote: refusing rollback across V1->V2 cutover — candidate serial $cand_serial <= legacy V1 latest $lat_tag serial $lat_serial" >&2; exit 1; }
+                prev_latest_serial="$lat_serial"
+                echo "verified legacy V1 latest $lat_tag (context=hogman-client-release-v1) serial $lat_serial < V2 candidate serial $cand_serial"
+              else
+                lat_meta="$(cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . v2 \
+                  "$lat_work/hogman-SHA256SUMS" \
+                  "$lat_work/hogman-SHA256SUMS.sig" \
+                  "$lat_work/hogman-SHA256SUMS.mldsa87.sig")"
+                lat_serial="$(awk -F= '$1 == "serial" { print $2 }' <<<"$lat_meta")"
+                [[ "$lat_serial" =~ ^[1-9][0-9]*$ ]] \
+                  || { echo "promote: invalid signed serial on current latest $lat_tag" >&2; exit 1; }
+                [ "$cand_serial" -gt "$lat_serial" ] \
+                  || { echo "promote: refusing rollback — candidate serial $cand_serial <= current latest $lat_tag serial $lat_serial" >&2; exit 1; }
+                prev_latest_serial="$lat_serial"
+                echo "verified V2 signed release serial $cand_serial > current latest $lat_tag serial $lat_serial"
+              fi
             else
-              echo "note: current latest $lat_tag predates signed '# hogman-release-serial:' metadata (pre-HGA-017 bootstrap transition); skipping serial delta check"
+              echo "note: current latest $lat_tag predates signed '# hogman-release-serial:' metadata; skipping serial delta check"
             fi
           fi
+          rm -rf "$vtool"
 
-          # Verify embedded --version on the downloaded Linux client binary matches $ver.
-          chmod 0755 "$work/hogman-Linux-x86_64"
-          bin_ver_out="$("$work/hogman-Linux-x86_64" --version)"
-          bin_ver="$(printf '%s\n' "$bin_ver_out" | awk '{print $2}')"
-          bin_ver="${bin_ver#v}"
-          [ "$bin_ver" = "$ver" ] && grep -q 'linux/amd64' <<<"$bin_ver_out" \
-            || { echo "promote: hogman-Linux-x86_64 --version '$bin_ver_out' != expected '$ver' (linux/amd64)" >&2; exit 1; }
-          echo "verified hogman-Linux-x86_64 --version: $bin_ver_out"
+          # R2-B1: Verify embedded --version on downloaded static Linux musl binaries
+          # strictly inside an isolated FROM scratch container (never execute candidate
+          # binaries on the host runner, and this job has zero signing secrets).
+          for linux_bin in hogman-linux-amd64 hogman-hostd-linux-amd64; do
+            smoke_ctx="$RUNNER_TEMP/promote-smoke-${linux_bin}"
+            rm -rf "$smoke_ctx"
+            mkdir -p "$smoke_ctx"
+            cp "$work/$linux_bin" "$smoke_ctx/cand"
+            chmod 0555 "$smoke_ctx/cand"
+            smoke_img="promote-smoke-${linux_bin}:verify"
+            docker build -q -t "$smoke_img" -f - "$smoke_ctx" <<'DOCKEREOF' >/dev/null
+          FROM scratch
+          COPY cand /bin/cand
+          USER 65532:65532
+          ENTRYPOINT ["/bin/cand"]
+          DOCKEREOF
+            got_bin_ver="$(docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges:true --user 65532:65532 \
+              "$smoke_img" --version)"
+            docker rmi -f "$smoke_img" >/dev/null 2>&1 || true
+            rm -rf "$smoke_ctx"
+            grep -qF "$ver" <<<"$got_bin_ver" \
+              || { echo "promote: $linux_bin --version '$got_bin_ver' != expected '$ver'" >&2; exit 1; }
+            echo "verified sandboxed $linux_bin --version: $got_bin_ver"
+          done
 
-          # Re-verify SLSA provenance for every attested release asset, binding BOTH
-          # exact SHA-256 digest AND subject[].name inside the verified in-toto statement.
-          verify_subject_binding() {
-            local want_name="$1" want_sha="$2"
-            python3 -IB - "$want_name" "$want_sha" <<'PY'
+          # Re-verify SLSA provenance for every attested release asset, binding
+          # exact SHA-256 digest, subject[].name, and Fulcio OIDC sourceRepositoryRef
+          # (`refs/heads/main` or `refs/tags/<tag>`).
+          verify_subject_and_ref() {
+            local want_name="$1" want_sha="$2" want_tag="$3" att_path="$4"
+            python3 -IB - "$want_name" "$want_sha" "$want_tag" "$att_path" <<'PY'
           import json, sys
-          want_name, want_sha = sys.argv[1], sys.argv[2].lower()
-          att_list = json.load(sys.stdin)
+          want_name, want_sha, want_tag, att_path = sys.argv[1], sys.argv[2].lower(), sys.argv[3], sys.argv[4]
+          allowed_refs = {"refs/heads/main", f"refs/tags/{want_tag}"}
+          with open(att_path, "r", encoding="utf-8") as fp:
+              att_list = json.load(fp)
           if not isinstance(att_list, list) or not att_list:
               sys.exit(f"promote: empty attestation response for {want_name}")
           matched = False
           for item in att_list:
-              stmt = (item.get("verificationResult") or {}).get("statement") or {}
+              vr = item.get("verificationResult") or {}
+              cert = (vr.get("signature") or {}).get("certificate") or {}
+              src_ref = str(cert.get("sourceRepositoryRef") or "")
+              if src_ref not in allowed_refs:
+                  continue
+              stmt = vr.get("statement") or {}
               for subj in stmt.get("subject") or []:
                   sname = str(subj.get("name") or "")
                   sdig = str((subj.get("digest") or {}).get("sha256") or "").lower()
@@ -309,45 +851,48 @@ jobs:
               if matched:
                   break
           if not matched:
-              sys.exit(f"promote: SLSA attestation subject mismatch for {want_name} (sha256:{want_sha})")
+              sys.exit(f"promote: SLSA attestation subject/ref mismatch for {want_name} (sha256:{want_sha}, allowed_refs={sorted(allowed_refs)})")
           PY
           }
 
-          for f in "$tarball" "$bins" "SHA256SUMS" "latest" "hogman-SHA256SUMS" "hogman-SHA256SUMS.sig" "hogman-SHA256SUMS.mldsa87.sig" "${cli_bins[@]}"; do
+          att_file="$work/.att.json"
+          for f in "SHA256SUMS" "latest" "hogman-SHA256SUMS" "hogman-SHA256SUMS.sig" "hogman-SHA256SUMS.mldsa87.sig" "install.sh" "install.ps1" "${bins[@]}"; do
             f_sha="$(sha256sum "$work/$f" | awk '{print $1}')"
-            att_json="$(gh attestation verify "$work/$f" \
+            rm -f "$att_file"
+            gh attestation verify "$work/$f" \
               --repo "$GITHUB_REPOSITORY" \
               --deny-self-hosted-runners \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "refs/heads/main" \
-              --format json)"
-            verify_subject_binding "$f" "$f_sha" <<<"$att_json"
+              --format json > "$att_file"
+            verify_subject_and_ref "$f" "$f_sha" "$tag" "$att_file"
           done
-          echo "verified asset digests, subject[].name bindings, and SLSA provenance (release.yml@refs/heads/main) for $tag"
+          rm -f "$att_file"
+          echo "verified asset digests, subject[].name bindings, and SLSA provenance (release.yml) for $tag"
 
           # Verify GHCR sidecar :$TAG digest matches release notes, SLSA provenance
-          # (subject[].name + digest), multi-arch manifest list, UID 65532, and --version.
+          # (API + OCI referrer), multi-arch manifest list, UID 65532, no shell, and --version.
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           got_tag_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$image:$tag" | jq -r .)"
           [ "$got_tag_digest" = "$sidecar_digest" ] \
             || { echo "promote: $image:$tag resolved to $got_tag_digest, expected attested $sidecar_digest" >&2; exit 1; }
 
           sidecar_sha="${sidecar_digest#sha256:}"
-          oci_att_api="$(gh attestation verify "oci://$image@$sidecar_digest" \
+          rm -f "$att_file"
+          gh attestation verify "oci://$image@$sidecar_digest" \
             --repo "$GITHUB_REPOSITORY" \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --source-ref "refs/heads/main" \
-            --format json)"
-          verify_subject_binding "$image" "$sidecar_sha" <<<"$oci_att_api"
-          oci_att_reg="$(gh attestation verify "oci://$image@$sidecar_digest" \
+            --format json > "$att_file"
+          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
+          rm -f "$att_file"
+          gh attestation verify "oci://$image@$sidecar_digest" \
             --repo "$GITHUB_REPOSITORY" \
             --bundle-from-oci \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --source-ref "refs/heads/main" \
-            --format json)"
-          verify_subject_binding "$image" "$sidecar_sha" <<<"$oci_att_reg"
+            --format json > "$att_file"
+          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
+          rm -f "$att_file"
 
           insp="$(docker buildx imagetools inspect "$image@$sidecar_digest")"
           grep -q 'linux/amd64' <<<"$insp" || { echo "promote: sidecar manifest list missing linux/amd64" >&2; exit 1; }
@@ -355,27 +900,367 @@ jobs:
           docker pull -q "$image@$sidecar_digest"
           img_user="$(docker inspect -f '{{.Config.User}}' "$image@$sidecar_digest")"
           [ "$img_user" = "65532:65532" ] || { echo "promote: sidecar User = $img_user, want 65532:65532" >&2; exit 1; }
-          ctr_ver_out="$(docker run --rm "$image@$sidecar_digest" --version)"
-          ctr_ver="$(printf '%s\n' "$ctr_ver_out" | awk '{print $2}')"
-          ctr_ver="${ctr_ver#v}"
-          [ "$ctr_ver" = "$ver" ] && grep -q 'linux/amd64' <<<"$ctr_ver_out" \
-            || { echo "promote: sidecar --version '$ctr_ver_out' != expected '$ver' (linux/amd64)" >&2; exit 1; }
-          echo "verified GHCR $image:$tag == $sidecar_digest (API + OCI provenance + subject[].name + UID 65532 + --version '$ctr_ver_out')"
+          if docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --entrypoint /bin/sh \
+            "$image@$sidecar_digest" -c true >/dev/null 2>&1; then
+            echo "promote: sidecar image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
+          ctr_ver_out="$(docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            "$image@$sidecar_digest" --version)"
+          grep -qF "$ver" <<<"$ctr_ver_out" \
+            || { echo "promote: sidecar --version '$ctr_ver_out' != expected '$ver'" >&2; exit 1; }
+          echo "verified GHCR $image:$tag == $sidecar_digest (API + OCI provenance + UID 65532 + sandboxed --version '$ctr_ver_out')"
 
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "ver=$ver" >> "$GITHUB_OUTPUT"
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "digest=$sidecar_digest" >> "$GITHUB_OUTPUT"
-          echo "published_at_before=$published_at_before" >> "$GITHUB_OUTPUT"
-          echo "target_commit=$target_commit" >> "$GITHUB_OUTPUT"
+          # Strictly regex-validate every emitted job output before handing off to sign-and-promote.
+          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
+            || { echo "promote: invalid output tag '$tag'" >&2; exit 1; }
+          [[ "$cand_serial" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid output cand_serial '$cand_serial'" >&2; exit 1; }
+          [[ "$sha256sums_sha256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid output sha256sums_sha256 '$sha256sums_sha256'" >&2; exit 1; }
+          if [ -n "$prev_latest_tag" ]; then
+            [[ "$prev_latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$prev_latest_tag" != *..* ]] \
+              || { echo "promote: invalid output prev_latest_tag '$prev_latest_tag'" >&2; exit 1; }
+          fi
+          if [ -n "$prev_latest_serial" ]; then
+            [[ "$prev_latest_serial" =~ ^[1-9][0-9]*$ ]] \
+              || { echo "promote: invalid output prev_latest_serial '$prev_latest_serial'" >&2; exit 1; }
+          fi
+          [[ "$published_at_before" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
+            || { echo "promote: invalid output published_at_before '$published_at_before'" >&2; exit 1; }
+          [[ "$sidecar_digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid output sidecar_digest '$sidecar_digest'" >&2; exit 1; }
 
-      - name: Promote GitHub Release to latest and check serial invariance
+          {
+            echo "tag=$tag"
+            echo "cand_serial=$cand_serial"
+            echo "sha256sums_sha256=$sha256sums_sha256"
+            echo "prev_latest_tag=$prev_latest_tag"
+            echo "prev_latest_serial=$prev_latest_serial"
+            echo "published_at_before=$published_at_before"
+            echo "sidecar_digest=$sidecar_digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io >/dev/null 2>&1 || true
+
+  sign-and-promote:
+    name: sign promotion attestation and promote to latest
+    needs: [verify-candidate]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: promote
+    permissions:
+      contents: write      # upload promotion attestation + flip prerelease -> latest on GitHub Releases
+      packages: write      # tag ghcr.io/<owner>/hogman-sidecar:latest
+    steps:
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # R2-B1, R2-C1: Dedicated promotion signing secrets are isolated strictly to
+      # this step inside main-only `environment: promote` with ZERO candidate
+      # downloads/execution and ZERO GH_TOKEN; upload, release edits, and GHCR
+      # tagging run in subsequent steps that never see the signing keys.
+      - name: Sign and self-verify promotion statement (Ed25519 + ML-DSA-87)
         env:
-          TAG: ${{ steps.verify.outputs.tag }}
-          VER: ${{ steps.verify.outputs.ver }}
-          PUBLISHED_AT_BEFORE: ${{ steps.verify.outputs.published_at_before }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          CAND_SERIAL: ${{ needs.verify-candidate.outputs.cand_serial }}
+          SHA256SUMS_SHA256: ${{ needs.verify-candidate.outputs.sha256sums_sha256 }}
+          DECISION_REF: ${{ inputs.decision_ref }}
+          STAGING_SIGNOFF_REF: ${{ inputs.staging_signoff_ref }}
+          CUTOVER_DECISION_REF: ${{ inputs.cutover_decision_ref }}
+          PROMOTE_SIGNING_KEY: ${{ secrets.PROMOTE_SIGNING_KEY }}
+          PROMOTE_MLDSA87_KEY: ${{ secrets.PROMOTE_MLDSA87_KEY }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
+          [ -n "${PROMOTE_SIGNING_KEY:-}" ] || { echo "promote: missing PROMOTE_SIGNING_KEY secret" >&2; exit 1; }
+          [ -n "${PROMOTE_MLDSA87_KEY:-}" ] || { echo "promote: missing PROMOTE_MLDSA87_KEY secret" >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
+            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          [[ "$CAND_SERIAL" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid CAND_SERIAL '$CAND_SERIAL'" >&2; exit 1; }
+          [[ "$SHA256SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid SHA256SUMS_SHA256 '$SHA256SUMS_SHA256'" >&2; exit 1; }
+          [[ "$DECISION_REF" =~ ^D-[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid DECISION_REF '$DECISION_REF'" >&2; exit 1; }
+          [[ "$STAGING_SIGNOFF_REF" =~ ^#[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid STAGING_SIGNOFF_REF '$STAGING_SIGNOFF_REF'" >&2; exit 1; }
+          [[ "$CUTOVER_DECISION_REF" =~ ^D-[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid CUTOVER_DECISION_REF '$CUTOVER_DECISION_REF'" >&2; exit 1; }
+          [ "$CUTOVER_DECISION_REF" != "$DECISION_REF" ] \
+            || { echo "promote: CUTOVER_DECISION_REF must differ from DECISION_REF" >&2; exit 1; }
+
+          out_dir="$RUNNER_TEMP/promote-attest"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+          promo_file="$out_dir/hogman-PROMOTION"
+          printf 'hogman-client-promote-v2\nversion=%s\nserial=%s\nsha256sums_sha256=%s\ndecision_ref=%s\nstaging_signoff_ref=%s\ncutover_decision_ref=%s\n' \
+            "$TAG" \
+            "$CAND_SERIAL" \
+            "$SHA256SUMS_SHA256" \
+            "$DECISION_REF" \
+            "$STAGING_SIGNOFF_REF" \
+            "$CUTOVER_DECISION_REF" > "$promo_file"
+
+          ptool="$RUNNER_TEMP/promote-sig-tool"
+          rm -rf "$ptool"
+          mkdir -p "$ptool"
+          cat > "$ptool/go.mod" <<'GOMOD'
+          module promote-sig
+
+          go 1.27.5
+          GOMOD
+          cat > "$ptool/main.go" <<'GOEOF'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/ed25519"
+          	"crypto/mldsa"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"errors"
+          	"fmt"
+          	"os"
+          )
+
+          const (
+          	promoteContext     = "hogman-client-promote-v2"
+          	pinnedPromoteEdPEM = `-----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58=
+          -----END PUBLIC KEY-----
+          `
+          	pinnedPromotePQPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
+          1vsENuqT8JsSzqqDqH/ZGWwbW1wSwS1aUxA16cq54//oabPkeoNTc1iCcdYu4wAL
+          lauTTHwba+3J1B9KhLmJHIvrQcnUXXiiBCxGvDCTsfCdqZYHxBgPocTzKH4muZJ1
+          KUjIKJcgT+FKS/DfXYJY12+nN51dJFnvZQeCBvmRy7xMTh5hYehccydJ/1y9gKyu
+          Gh71P5OjVufeSRbzJUnLVOUxwySJfVyHPTKDc0ySGvZcLnr3wVY8tow2t7CFtY7D
+          VNXmdUO5sfOxKR0/cn71INBSIeF/6rbyJ7MZE+sZDkoYJr4Oi0+nlNElwO6m8jIg
+          bnzPdj17SPbAFzGWrCiWh0ugDrSfan9S3fqiw5Dr6LAgS5x5ABhe3pmEQtdeyDU7
+          TRot+jebZdPjk7kknm4gCWVkOKR1j1D/DlPhzDgMDO09Gp95sRBCLfB9GoU0/Stf
+          GT8B999EJHUmxqKMIh8NhSumPEmLE7rGSbq3Gntm2nqQtiyX70XCVWo+JAQVuKc7
+          /KyEQJCS2tlItHXRNNvapMDvv9s0NXsAvri0nUKfHBjpvTtnzcYeczFrWUNxClcp
+          Xky0lWOb7PKdcQfZEttxs7/NylzdL/cPqxACKlaukAi1joVzIsNfXFPxXBIpIrEV
+          tQJmSvW/MKqmSZXZ2sUObQ8TkjmqHDo5OMlXv29UWvYuEGgdauXVVJYB/Xb8KK8M
+          4blCgLfrCMr2ytiC8t4pmIpolW572IfZueiWf5Pl19H2UpO9m048capy1lHzMYod
+          r1h9r9VpuR3PRdPwpvATvdZA5+xgF87oVsWYTAIF6X0uan3zeCD2TznCD2yG3qPy
+          +ycpHtNiN6gtdfbcxsiDuX1v4+2x28R1GMFZTLW0Y26+G5P56nT1WJOuP2inc5Hq
+          FAoBX/SnITPVWyq5nzpOym4BXGIqD/762FShRHUQ80eaSg0WpAGS0+Xpm8wZxENZ
+          RqmhQyMGYsxml81hTHRVZQi8VDC+ZlPDu62YH/PquhLYawtM/GWEDr8qGHkwkCvf
+          wa0XhhslzA0+KgGfmeJS5Itxjhn1AiiVy3jOPmlK4htMCJ0AlBbQSdgdxAVE8Gl3
+          X5oyxOycV5ZpGnmGk8mqCOKMuh90JnOw9IVXTno6bLNQqGDCIIleEL35ieoostOr
+          mm/GbaoClR/hYWmUO0J3UU8utI4rCgCvTYpfRfZpbOh3uJ6GdjhzNnvo556O1FdZ
+          T8uhaOd8eRaJWCNHXjNOm8hBc6TOSDYt3Uo58U+sYCTeRXTM2T27mF1DcUWeOfnE
+          St7CwDlvXoQkKByD0dIMdVEZuYb6J703NexnP7RTg0I96LbRlIIvtoxcg1l+YdJp
+          Wir0OPxKTBM2tPpsvTj6Sg5uioVTpW6pq/KzYHo+Zx2e335Pegsp1MGE5QvboIlG
+          m+73JG1UTBglFZHVGd8SPcgLixUqpI3B8gIpkYdishm6Mi2/rAs82lYS9R78KdpI
+          fIKzDdnR6ToHi65Pv9yuB9tpVQmEAGsZNZB/kqzBIDsiKq2RhZsWnjcmHaEVSbjY
+          +6py8N6Lj8v0iI+yiMmSe63bsHkgDQ8VXBdA969SKAYsOQ0eKbjRjxQYFKIX1qaH
+          fxQbJ7t9+/A03gWTpVlNwQr21Qzyl5wnDRcBgDF+d6U/c9L/3voupFKVJeicg/sX
+          kAlgGdZIo1FDEZ4TMNRkacdVoQySn8zrQwzBB9lclJ0WytFojwwMDPX2ldQtLGgr
+          UzOY8FiUg9Qhl1akeyL4P6ijdqVMyk1NtnWSdr+USj49sd8saWLmciWa/qDPNZIs
+          LI5lxi23jrm3HyRltrBlQ6l8CXP3P7Hmjy4BTpMdeAMao9TYFViuxJEa8q9Zo2LT
+          cYW+UdTOkXOHEBlp0w2+TheYcrQ7hBl6eeU381n0tY2eNUoJ6AtBhbEEV/m0yzh0
+          QbaF+AdXfI1DMCbfbV/Tk2HFSIhb7MOSsRYT9rQ/qI3fr9WB2EWDJHrn1tU27h9O
+          OUkXpu2t8/lYIX521/JuBmm9dE1O/NgqG9OiM+gGdwa/b0TElTjTviMp5/wsLcbj
+          eDO6AoOnlOIe9y95iQlt6nvv3/ntxdQLviR5CH7qZ0O+QikJRWw7dmKgoT2BPVXJ
+          Cg+SjK/QpN0O8J63I4vEFcBrgxffdhjxafNmYgE4SAUCN+FxJmuRYxSfyR7uRip/
+          bt7sKL8KpnJfr2tBbttI68Sl3JfCCkiPSoiIVAif8CBhq3g8LlTY7KqnF1EsxF2S
+          L82MDdY10MYzVbz80AzbiUVR9e0Y4je+ZzJ1YBGSlIWm70QvvLNmZHj9f0zHQAWr
+          5mQjMysUd+mVYZGrjKfKon4k7Q7e8QxsQ1xQaV9zFmrxg3KXMBa80EiHGJ6osDBs
+          WIYs7ptzW4DkIeHAD5KIo26plEJuoEe8a6Alc6ADiiuRPQlhDtGSA0JCM6vgNcxV
+          Arjy8JSrwRaZtOtXu+I+UohtZu736N4eZHtEgWClrNawQB8LtEPCGwXP2FJ1YQky
+          ujrCBG1PYxsafgiImsjCwosZxtdWRpaKBPPCYJfdvIRtnTwphWKJbEqS8zzV0e+2
+          Hl7Pos3Y5GrpUOB8q+xCSCEYrC7EN1yiZuxmuf6URpUuXYg8brc4Tw5OBANO0u1X
+          AUcNLNRwd7iwEQrjsFLHG4H6yptIYIFHDVmdeHTvN0xYdIg8e0uALYTbyr0uLDtR
+          X3G0d5+tzCMK0TG2CemScmMEbcIAlib0blHOE1kjgc7iVpBsPBTgD2IbY2r5Ex/m
+          yRLGeCuTbAMmSpe5zNbZ56AnWWjIBeTBl2dkeONexNWtJ1nIn6ImLUfrwvJfSddY
+          AJQnyNrsGkTg4ud5LUv8bZ4mMv7oELZ8UgGIXjey8Fc//Fir0Vz9eJ/y/N2htOb7
+          ax2hm4RljePOuGsBvwoHXiILrOvelUdhcinjzNlVR3xOFtGSzZrVuQJuS0cumB1K
+          4zCQE8mRQuqAHYr3uTWRrzicgAkxhdyUfr7c9Xv65QrUh1nFoX9bP5BbDpIqAfqP
+          8TvNaVcHNOJy7N3RWi9HAKLruK/QUeTrCxjYIKLUoSBJoSAMWpyGxCFvzGWI+mGa
+          kT/kKdU1JIDUVl7VlcSismBE8DtR7mGVx4ju+UqCxJhi1JkZObORPSKb8zLosNGp
+          +eVyELKFZZF66jxSKCU3o0Ah5+DOrou7GvhQXRLPyGeATB23PNnfgR31xRLsZ2do
+          E6dzJosD8VYlbTMfqyGactS+v4KhJnyjJ7LxckXKWyanr0DYM4aPSb+caa8SOWy8
+          9lXomM/XLZPwH8KDBY4uGLDLOa3vd6FLccpBkPYl51ew8WjIvs6X1EELfALSdpt8
+          9mesYJlBfzSeWJ2Mr0yVINMftCDtOu8sLd8qMRiYjjo9AvrsujYnksfZxWR1jFYY
+          +APtU99OU24h2gcyanZcHU3oUSI+v+D8Tj1qwFAy/BC49eSnU6Ezf4wZ+he0TH71
+          -----END ML-DSA-87 PUBLIC KEY-----
+          `
+          )
+
+          func die(err error) {
+          	fmt.Fprintf(os.Stderr, "promote-sig: %v\n", err)
+          	os.Exit(1)
+          }
+
+          func parseEdPriv(raw []byte) (ed25519.PrivateKey, error) {
+          	blk, rest := pem.Decode(raw)
+          	if blk == nil || blk.Type != "PRIVATE KEY" || len(bytes.TrimSpace(rest)) != 0 {
+          		return nil, errors.New("invalid Ed25519 PRIVATE KEY PEM")
+          	}
+          	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+          	if err != nil {
+          		return nil, err
+          	}
+          	sk, ok := k.(ed25519.PrivateKey)
+          	if !ok || len(sk) != ed25519.PrivateKeySize {
+          		return nil, errors.New("PKCS#8 key is not Ed25519")
+          	}
+          	return sk, nil
+          }
+
+          func parsePQPriv(raw []byte) (*mldsa.PrivateKey, error) {
+          	blk, rest := pem.Decode(raw)
+          	if blk == nil || blk.Type != "ML-DSA-87 PRIVATE SEED" || len(bytes.TrimSpace(rest)) != 0 {
+          		return nil, errors.New("invalid ML-DSA-87 PRIVATE SEED PEM")
+          	}
+          	if len(blk.Bytes) != mldsa.PrivateKeySize {
+          		return nil, fmt.Errorf("invalid ML-DSA-87 seed len %d", len(blk.Bytes))
+          	}
+          	return mldsa.NewPrivateKey(mldsa.MLDSA87(), blk.Bytes)
+          }
+
+          func parsePinnedKeys() ([]ed25519.PublicKey, []*mldsa.PublicKey, error) {
+          	var edKeys []ed25519.PublicKey
+          	for rest := []byte(pinnedPromoteEdPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := x509.ParsePKIXPublicKey(blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		edKeys = append(edKeys, k.(ed25519.PublicKey))
+          	}
+          	var pqKeys []*mldsa.PublicKey
+          	for rest := []byte(pinnedPromotePQPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := mldsa.NewPublicKey(mldsa.MLDSA87(), blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		pqKeys = append(pqKeys, k)
+          	}
+          	return edKeys, pqKeys, nil
+          }
+
+          func main() {
+          	if len(os.Args) != 4 {
+          		die(errors.New("usage: promote-sig <promo-file> <ed-sig-out> <pq-sig-out>"))
+          	}
+          	promo, err := os.ReadFile(os.Args[1])
+          	if err != nil {
+          		die(err)
+          	}
+          	if bytes.ContainsRune(promo, '\r') {
+          		die(errors.New("promotion statement must use strict LF line endings"))
+          	}
+          	edPriv, err := parseEdPriv([]byte(os.Getenv("PROMOTE_SIGNING_KEY")))
+          	if err != nil {
+          		die(err)
+          	}
+          	pqPriv, err := parsePQPriv([]byte(os.Getenv("PROMOTE_MLDSA87_KEY")))
+          	if err != nil {
+          		die(err)
+          	}
+
+          	edMsg := make([]byte, 0, len(promoteContext)+1+len(promo))
+          	edMsg = append(edMsg, promoteContext...)
+          	edMsg = append(edMsg, '\n')
+          	edMsg = append(edMsg, promo...)
+          	edSig := ed25519.Sign(edPriv, edMsg)
+          	pqSig, err := pqPriv.Sign(nil, promo, &mldsa.Options{Context: promoteContext})
+          	if err != nil {
+          		die(err)
+          	}
+          	pqEnv := []byte("alg=ml-dsa-87\ncontext=" + promoteContext + "\nsig=" + base64.StdEncoding.EncodeToString(pqSig) + "\n")
+
+          	// Self-verify against pinned dedicated promotion public keyrings (strict AND).
+          	edKeys, pqKeys, err := parsePinnedKeys()
+          	if err != nil {
+          		die(err)
+          	}
+          	edOK := false
+          	for _, pk := range edKeys {
+          		if ed25519.Verify(pk, edMsg, edSig) {
+          			edOK = true
+          			break
+          		}
+          	}
+          	if !edOK {
+          		die(errors.New("Ed25519 promotion signature did not verify against pinned promotion public keyring"))
+          	}
+          	pqOK := false
+          	for _, pk := range pqKeys {
+          		if mldsa.Verify(pk, promo, pqSig, &mldsa.Options{Context: promoteContext}) == nil {
+          			pqOK = true
+          			break
+          		}
+          	}
+          	if !pqOK {
+          		die(errors.New("ML-DSA-87 promotion signature did not verify against pinned promotion public keyring"))
+          	}
+
+          	if err := os.WriteFile(os.Args[2], edSig, 0644); err != nil {
+          		die(err)
+          	}
+          	if err := os.WriteFile(os.Args[3], pqEnv, 0644); err != nil {
+          		die(err)
+          	}
+          	fmt.Printf("dual-signed and verified hogman-PROMOTION (ed25519=%dB mldsa87=%dB)\n", len(edSig), len(pqSig))
+          }
+          GOEOF
+
+          (
+            cd "$ptool"
+            GOPROXY=off CGO_ENABLED=0 go run . \
+              "$promo_file" \
+              "$out_dir/hogman-PROMOTION.sig" \
+              "$out_dir/hogman-PROMOTION.ml-dsa-87.sig"
+          )
+          rm -rf "$ptool"
+          ls -lh "$out_dir"/hogman-PROMOTION*
+
+      - name: Upload promotion attestation, promote GitHub Release to latest, and check publishedAt invariance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          CAND_SERIAL: ${{ needs.verify-candidate.outputs.cand_serial }}
+          PREV_LATEST_TAG: ${{ needs.verify-candidate.outputs.prev_latest_tag }}
+          PREV_LATEST_SERIAL: ${{ needs.verify-candidate.outputs.prev_latest_serial }}
+          PUBLISHED_AT_BEFORE: ${{ needs.verify-candidate.outputs.published_at_before }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
+            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          [[ "$CAND_SERIAL" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid CAND_SERIAL '$CAND_SERIAL'" >&2; exit 1; }
+          [[ "$PUBLISHED_AT_BEFORE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
+            || { echo "promote: invalid PUBLISHED_AT_BEFORE '$PUBLISHED_AT_BEFORE'" >&2; exit 1; }
+          ver="${TAG#v}"
+
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.sig" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.ml-dsa-87.sig" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
 
           after="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,publishedAt)"
@@ -388,7 +1273,7 @@ jobs:
               sys.exit(1)
           got_pub = d.get("publishedAt") or ""
           if got_pub != want_pub:
-              sys.stderr.write(f"promote: publishedAt changed across promote ({want_pub!r} -> {got_pub!r}), breaking CORE_SERIAL invariance\n")
+              sys.stderr.write(f"promote: publishedAt changed across promote ({want_pub!r} -> {got_pub!r})\n")
               sys.exit(1)
           ' "$PUBLISHED_AT_BEFORE" <<<"$after"
 
@@ -399,26 +1284,36 @@ jobs:
           live=""
           for _ in 1 2 3 4 5; do
             live="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest" 2>/dev/null | tr -d '\r\n' || true)"
-            [ "$live" = "$VER" ] && break
+            [ "$live" = "$ver" ] && break
             sleep 2
           done
-          [ "$live" = "$VER" ] || { echo "promote: live latest returned '$live', expected '$VER'" >&2; exit 1; }
-          echo "promoted $TAG to latest (publishedAt invariant: $PUBLISHED_AT_BEFORE)"
+          [ "$live" = "$ver" ] || { echo "promote: live latest returned '$live', expected '$ver'" >&2; exit 1; }
+          echo "promoted $TAG (serial=$CAND_SERIAL, prev=${PREV_LATEST_TAG:-none}/${PREV_LATEST_SERIAL:-none}) to latest (publishedAt invariant: $PUBLISHED_AT_BEFORE)"
 
       - name: Move sidecar :latest tag to attested digest
         env:
-          TAG: ${{ steps.verify.outputs.tag }}
-          IMAGE: ${{ steps.verify.outputs.image }}
-          DIGEST: ${{ steps.verify.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          DIGEST: ${{ needs.verify-candidate.outputs.sidecar_digest }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE@$DIGEST"
-          for ref in "$IMAGE:$TAG" "$IMAGE:latest"; do
+          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
+            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid DIGEST '$DIGEST'" >&2; exit 1; }
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$owner_lc/hogman-sidecar"
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:latest" "$image@$DIGEST"
+          for ref in "$image:$TAG" "$image:latest"; do
             got="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$ref" | jq -r .)"
             [ "$got" = "$DIGEST" ] \
               || { echo "promote: $ref resolved to $got, expected $DIGEST" >&2; exit 1; }
           done
-          echo "tagged $IMAGE:latest -> $DIGEST (matches attested $IMAGE:$TAG)"
+          echo "tagged $image:latest -> $DIGEST (matches attested $image:$TAG)"
 
       - name: Log out of GHCR
         if: always()

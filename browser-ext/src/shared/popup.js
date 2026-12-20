@@ -1,11 +1,13 @@
+import { HOST_PERMISSION_ORIGINS, POPUP_INLINE_SHARE_LIMIT, STORAGE_KEYS } from "./constants.js";
+import { shouldWarnMultiPenPrePsl } from "./pac.js";
 import {
-  ADMIN_HOST_RE,
-  HOSTED_ZONE_RE,
-  HOST_PERMISSION_ORIGINS,
-  STORAGE_KEYS,
-} from "./constants.js";
-import { isValidHogmanPort } from "./pac.js";
-import { describePenDetail } from "./state.js";
+  buildPenHomeHref,
+  describePenDetail,
+  formatSharesOmittedNotice,
+  getRenderablePenShareState,
+  isPenActiveForLinks,
+  linksAllowed,
+} from "./state.js";
 
 // createPopupController isolates popup rendering, storage toggles, and IPC
 // against injected DOM + WebExtension APIs so it can be unit-tested in Node
@@ -21,14 +23,6 @@ export function createPopupController(doc, api) {
     }
   }
 
-  async function storageGet(keys) {
-    try {
-      return (await api.storage.local.get(keys)) || {};
-    } catch (_) {
-      return {};
-    }
-  }
-
   async function storageSet(obj) {
     try {
       await api.storage.local.set(obj);
@@ -39,7 +33,7 @@ export function createPopupController(doc, api) {
 
   function setControlsDisabled(disabled) {
     for (const el of doc.querySelectorAll(
-      "#pen-list input[type=checkbox], #allow-dashboard-toggle, #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn",
+      "#pen-list input[type=checkbox], #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn",
     )) {
       if (disabled) {
         el.dataset.prevDisabled = el.disabled ? "1" : "0";
@@ -56,86 +50,16 @@ export function createPopupController(doc, api) {
     }
   }
 
-  function disableDashboardButton(reason) {
-    const dashBtn = getOptionalById("open-dashboard");
-    if (!dashBtn) return;
-    if (typeof dashBtn.removeAttribute === "function") {
-      dashBtn.removeAttribute("href");
-      dashBtn.removeAttribute("target");
-      dashBtn.removeAttribute("rel");
-    }
-    delete dashBtn.href;
-    delete dashBtn.target;
-    delete dashBtn.rel;
-    dashBtn.className = "dashboard-btn is-disabled";
-    dashBtn.setAttribute("aria-disabled", "true");
-    dashBtn.setAttribute("tabindex", "-1");
-    dashBtn.title = reason;
-  }
-
-  function renderDashboardButton(st) {
-    const dashBtn = getOptionalById("open-dashboard");
-    const optInRow = getOptionalById("dashboard-opt-in-row");
-    const allowToggle = getOptionalById("allow-dashboard-toggle");
-    const entries = Array.isArray(st.entries) ? st.entries : [];
-    const hasEnabledPen = entries.some((e) => Boolean(e && e.allowedByProfile && !e.squatted && !e.deleted));
-    const dashboardAllowed =
-      Boolean(st.dashboardAllowed) || Boolean(st.allowDashboard) || hasEnabledPen;
-    const hasValidAdmin =
-      typeof st.adminHost === "string" &&
-      ADMIN_HOST_RE.test(st.adminHost) &&
-      isValidHogmanPort(st.adminPort);
-    if (optInRow && allowToggle) {
-      optInRow.hidden = hasEnabledPen || Boolean(st.nativeError || st.proxyError);
-      allowToggle.checked = Boolean(st.allowDashboard);
-      allowToggle.disabled = Boolean(st.paused || st.nativeError || st.proxyError);
-    }
-    if (!dashBtn) return;
-    const canOpen =
-      !st.paused &&
-      !st.nativeError &&
-      !st.proxyError &&
-      !st.conflict &&
-      !(st.browser === "firefox" && st.missingHostPermission) &&
-      hasValidAdmin &&
-      dashboardAllowed;
-    if (canOpen) {
-      const dashURL = `https://${st.adminHost}/`;
-      dashBtn.href = dashURL;
-      dashBtn.target = "_blank";
-      dashBtn.rel = "noopener noreferrer";
-      dashBtn.className = "dashboard-btn";
-      dashBtn.setAttribute("aria-disabled", "false");
-      if (typeof dashBtn.removeAttribute === "function") {
-        dashBtn.removeAttribute("tabindex");
-      }
-      dashBtn.title = `Open Hogman dashboard (${dashURL})`;
-      return;
-    }
-    let reason = "Start a pen agent to open the dashboard";
-    if (st.paused) {
-      reason = "Resume Hogman to open the dashboard";
-    } else if (st.nativeError) {
-      reason = "Hogman native host is not connected";
-    } else if (st.proxyError) {
-      reason = "Browser proxy settings could not be updated";
-    } else if (st.conflict) {
-      reason = "Resolve the proxy conflict to open the dashboard";
-    } else if (st.browser === "firefox" && st.missingHostPermission) {
-      reason = "Grant host permission to open the dashboard";
-    } else if (hasValidAdmin && !dashboardAllowed) {
-      reason = "Enable a pen or enable the dashboard in this profile";
-    }
-    disableDashboardButton(reason);
-  }
-
   function renderIPCError() {
     const banner = doc.getElementById("banner");
     const empty = doc.getElementById("empty");
+    const allSharesLink = getOptionalById("all-shares-link");
+    const list = getOptionalById("pen-list");
     banner.textContent = "Could not communicate with the Hogman extension background worker. Click Refresh.";
     banner.hidden = false;
     empty.hidden = true;
-    disableDashboardButton("Hogman extension background worker is unavailable");
+    if (allSharesLink) allSharesLink.hidden = true;
+    if (list) list.textContent = "";
   }
 
   function getOptionalById(id) {
@@ -156,6 +80,8 @@ export function createPopupController(doc, api) {
     const overrideActiveRow = getOptionalById("override-active-row");
     const overrideActiveText = getOptionalById("override-active-text");
     const incognitoRow = doc.getElementById("incognito-row");
+    const multiPenWarningRow = getOptionalById("multi-pen-warning");
+    const allSharesLink = getOptionalById("all-shares-link");
     const pauseBtn = doc.getElementById("pause");
     const list = doc.getElementById("pen-list");
     const empty = doc.getElementById("empty");
@@ -181,6 +107,9 @@ export function createPopupController(doc, api) {
     } else if (st.conflict === "os_proxy") {
       overrideText.textContent = `A non-Hogman system proxy is active (${st.conflictDetail}). Hogman stepped aside so your OS proxy keeps working; pen names follow that OS proxy until you override it. Overriding bypasses your OS proxy for non-Hogman browsing in this browser profile.`;
       overrideRow.hidden = false;
+    } else if (st.conflict) {
+      banner.textContent = st.conflictDetail || "Hogman proxy routing is inactive due to a proxy conflict.";
+      banner.hidden = false;
     } else if (st.browser === "chrome" && st.osProxyConflict && st.allowOSProxyOverride && overrideActiveRow && overrideActiveText) {
       const kind = st.osProxyKind || "non-Hogman OS proxy";
       overrideActiveText.textContent = `Hogman is overriding your system proxy (${kind}) in this browser profile. Non-Hogman browsing bypasses the OS proxy until restored.`;
@@ -188,37 +117,46 @@ export function createPopupController(doc, api) {
     }
 
     list.textContent = "";
-    renderDashboardButton(st);
     const entries = Array.isArray(st.entries) ? st.entries : [];
+    const allowLinks = linksAllowed(st);
+    const hasActivePen = allowLinks && entries.some((e) => isPenActiveForLinks(e, st));
+    if (allSharesLink) {
+      allSharesLink.hidden = !hasActivePen;
+    }
+    if (multiPenWarningRow) {
+      const showMultiPenWarn =
+        Boolean(st.multiPenWarning) ||
+        shouldWarnMultiPenPrePsl(entries, { pslListed: Boolean(st.pslListed) });
+      multiPenWarningRow.hidden = !showMultiPenWarn;
+    }
     empty.hidden = entries.length > 0 || Boolean(st.nativeError || st.proxyError);
 
     for (const e of entries) {
       const li = doc.createElement("li");
       li.className = "pen-item";
 
+      const row = doc.createElement("div");
+      row.className = "pen-row";
+
       const main = doc.createElement("div");
       main.className = "pen-main";
 
+      const penActive = allowLinks && isPenActiveForLinks(e, st);
       const zoneEl = doc.createElement("div");
       zoneEl.className = "pen-zone";
-      const canOpenHome =
-        !st.paused &&
-        e.routeStatus === "active" &&
-        !e.squatted &&
-        !e.deleted &&
-        Boolean(e.allowedByProfile) &&
-        typeof e.zone === "string" &&
-        HOSTED_ZONE_RE.test(e.zone);
-      if (canOpenHome) {
-        const homeURL = `https://home.${e.zone}`;
-        const link = doc.createElement("a");
-        link.className = "pen-link";
-        link.href = homeURL;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.title = `Open ${homeURL}`;
-        link.textContent = e.zone;
-        zoneEl.appendChild(link);
+      if (penActive) {
+        const homeHref = buildPenHomeHref(e.pen);
+        const zoneLink = doc.createElement("a");
+        zoneLink.className = "pen-zone-link";
+        zoneLink.href = homeHref;
+        zoneLink.target = "_blank";
+        zoneLink.rel = "noopener noreferrer";
+        zoneLink.title = `Open ${e.zone} Pen Home`;
+        zoneLink.setAttribute("href", homeHref);
+        zoneLink.setAttribute("target", "_blank");
+        zoneLink.setAttribute("rel", "noopener noreferrer");
+        zoneLink.textContent = e.zone;
+        zoneEl.appendChild(zoneLink);
       } else {
         zoneEl.textContent = e.zone;
       }
@@ -240,26 +178,91 @@ export function createPopupController(doc, api) {
 
       const toggle = doc.createElement("input");
       toggle.type = "checkbox";
-      toggle.checked = Boolean(e.allowedByProfile) && !e.deleted;
-      toggle.disabled = Boolean(e.squatted || e.deleted);
+      toggle.checked = Boolean(e.allowedByProfile) && !e.deleted && !e.quarantined;
+      toggle.disabled = Boolean(e.squatted || e.deleted || e.quarantined);
       toggle.title = `Allow ${e.zone} in this browser profile`;
       toggle.setAttribute("aria-label", `Allow ${e.zone} in this browser profile`);
       toggle.onchange = async () => {
         setControlsDisabled(true);
         try {
-          const prefs = await storageGet([STORAGE_KEYS.enabledZones]);
-          const enabled = { ...(prefs[STORAGE_KEYS.enabledZones] || {}) };
-          if (toggle.checked) enabled[e.zone] = true;
-          else delete enabled[e.zone];
-          await storageSet({ [STORAGE_KEYS.enabledZones]: enabled });
-          await load();
+          const resp = await sendMessage({
+            type: "setZoneEnabled",
+            zone: e.zone,
+            enabled: Boolean(toggle.checked),
+          });
+          if (resp && resp.state) render(resp.state);
+          else await load();
         } finally {
           setControlsDisabled(false);
         }
       };
 
-      li.appendChild(main);
-      li.appendChild(toggle);
+      row.appendChild(main);
+      row.appendChild(toggle);
+      li.appendChild(row);
+
+      const shareState = getRenderablePenShareState(e, st);
+      if (shareState.sharesOmitted) {
+        const noticeEl = doc.createElement("p");
+        noticeEl.className = "share-omitted-notice";
+        noticeEl.textContent = formatSharesOmittedNotice(shareState.shareCount);
+        li.appendChild(noticeEl);
+      } else if (shareState.shares.length > 0) {
+        const shareList = doc.createElement("ul");
+        shareList.className = "share-list";
+        const visibleShares = shareState.shares.slice(0, POPUP_INLINE_SHARE_LIMIT);
+        for (const share of visibleShares) {
+          const shareItem = doc.createElement("li");
+          shareItem.className = "share-item";
+
+          const link = doc.createElement("a");
+          link.className = "share-link";
+          link.href = share.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.title = share.url;
+          link.setAttribute("href", share.url);
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+
+          const nameEl = doc.createElement("span");
+          nameEl.className = "share-name";
+          nameEl.textContent = share.display_name || share.name;
+          link.appendChild(nameEl);
+
+          if (share.subpen) {
+            const subpenEl = doc.createElement("span");
+            subpenEl.className = "share-subpen";
+            subpenEl.textContent = share.subpen;
+            link.appendChild(subpenEl);
+          }
+
+          shareItem.appendChild(link);
+          shareList.appendChild(shareItem);
+        }
+
+        if (shareState.shares.length > POPUP_INLINE_SHARE_LIMIT) {
+          const moreItem = doc.createElement("li");
+          moreItem.className = "share-item";
+
+          const moreHref = buildPenHomeHref(e.pen);
+          const moreLink = doc.createElement("a");
+          moreLink.className = "share-more-link";
+          moreLink.href = moreHref;
+          moreLink.target = "_blank";
+          moreLink.rel = "noopener noreferrer";
+          moreLink.setAttribute("href", moreHref);
+          moreLink.setAttribute("target", "_blank");
+          moreLink.setAttribute("rel", "noopener noreferrer");
+          moreLink.textContent = `View all ${shareState.shares.length} shares \u2192`;
+
+          moreItem.appendChild(moreLink);
+          shareList.appendChild(moreItem);
+        }
+
+        li.appendChild(shareList);
+      }
+
       list.appendChild(li);
     }
   }
@@ -298,15 +301,6 @@ export function createPopupController(doc, api) {
       await storageSet({ [STORAGE_KEYS.allowOSProxyOverride]: true });
       await load();
     });
-
-  const allowDashboardToggle = getOptionalById("allow-dashboard-toggle");
-  if (allowDashboardToggle) {
-    allowDashboardToggle.onchange = () =>
-      withDisabledControls(async () => {
-        await storageSet({ [STORAGE_KEYS.allowDashboard]: Boolean(allowDashboardToggle.checked) });
-        await load();
-      });
-  }
 
   const restoreBtn = getOptionalById("restore-os-proxy-btn");
   if (restoreBtn) {

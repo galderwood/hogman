@@ -1,334 +1,221 @@
 # Sealed Pen-Only Server (Docker Sidecar)
 
-Run any Dockerized web app inside a container with **zero internet access** (`network_mode: none`), reachable only by active members of your Hogman pen over HTTPS (`:443`).
+Run any Dockerized web application inside a container with **zero internet or LAN access** (`network_mode: none`), reachable only by active members of your Hogman pen over mutually authenticated direct-first QUIC + TLS 1.3 (`ALPN_WEB`).
+
+For native Linux services that can bind a Unix domain socket directly without Docker (such as an internal ops dashboard), see [docs/zero-network-systemd.md](zero-network-systemd.md).
 
 ## What it guarantees (and what it does not)
 
-- **Inside the app container:** The app shares a Linux `network_mode: none` network namespace (`lo` only). It has no `eth0`, no default route, no LAN access, no cloud metadata (`169.254.169.254` / `fd00:ec2::254`), and no external DNS. Even if the app has hidden telemetry, a compromised dependency, or a prompt-injected AI agent, direct outbound connections fail at the kernel level (`Network is unreachable`).
-- **Inbound access:** Only active members of your Hogman pen can reach `https://<name>.<pen>` over mutual-WireGuard HTTPS (`:443`). Zero host ports are opened, and you do not have to modify the upstream app image.
-- **What is outside the seal (honest boundaries):**
-  - Anyone with root on the Docker host can change or remove container isolation; this protects a cooperative host operator's data from leaky or compromised apps, not against a hostile host admin.
-  - Authorized pen members viewing a page in a normal internet-connected browser are outside the container (they can copy/screenshot data, and a compromised web app can still attempt browser-side redirects or links if opened in a normal browser).
-  - Mount sensitive host folders read-only (`:ro`) into `app`; any writable host bind mount (especially synced cloud folders) is outside the network seal.
+- **Inside the app container:** `app` runs with `network_mode: none` (`lo` only). It has no `eth0`, no default route, no LAN access, no cloud metadata access (`169.254.169.254` / `fd00:ec2::254`), and no external DNS. Even if the application has hidden telemetry, a compromised dependency, or a prompt-injected agent, direct outbound connections fail at the kernel level (`Network is unreachable`).
+- **Inbound access:** Only active, non-revoked members of your pen (or designated Sub-Pen) can connect to `https://<share>--<pen>.<pen-apex>` (or `https://<share>--<subpen>--<pen>.<pen-apex>`). Zero host ports are opened, and you do not have to modify the upstream application image.
+- **Honest security boundaries:**
+  - Anyone with root on the Docker host can inspect or change container isolation. This protects a cooperative operator's data from leaky or compromised applications, not against a hostile host administrator.
+  - Authorized pen members viewing the application in a normal internet-connected browser are outside the container (they can copy or screenshot data, and a compromised web app can still attempt browser-side redirects or links if opened outside a confined browser).
+  - Mount sensitive host folders read-only (`:ro`) into `app`; any writable host bind mount (especially cloud-synced directories) is outside the network seal.
   - Real `network_mode: none` enforcement requires Linux network namespaces (Linux Docker/Podman, or Docker Desktop / OrbStack / Colima on macOS).
 
-## Architecture (3 containers, 1 sidecar image)
+## Architecture (3 containers, 1 `FROM scratch` image)
 
-1. **`hogman-sidecar`** (normal Docker egress network for Headscale/DERP/ACME, UID `65532`, `read_only`, `cap_drop: ALL`): joins the pen as `tag:server`, stores its WireGuard and ACME state privately in `hogman_state`, and mounts `hogman_ingress` **read-only** (`:ro`) to connect to `app.sock`.
-2. **`hogman-bridge`** (same image, `network_mode: none`, UID `65532`, `read_only`, `cap_drop: ALL`): creates `/run/hogman-in/app.sock` (`0600`) and forwards incoming connections to `127.0.0.1:8080`.
-3. **`app`** (your unmodified image — Jupyter, Open WebUI, Wiki.js, Flask, Node, etc.): runs with `network_mode: service:hogman-bridge` (`lo` only) and mounts **no** socket volumes.
+The `hogman-sidecar` image (`deploy/sidecar/Dockerfile.sidecar`) is a `FROM scratch` multi-arch (`linux/amd64` + `linux/arm64`) static musl binary (`/hogman-hostd`) running as `65532:65532` with no shell (`/bin/sh` absent) and a baked Mozilla CA bundle at `/etc/ssl/certs/ca-certificates.crt`.
+
+1. **`app`** (your unmodified image listening on `127.0.0.1:8080`):
+   - Runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`.
+   - Mounts **no** Hogman sockets or pen secrets.
+2. **`hogman-bridge`** (same `hogman-sidecar` image, `network_mode: "service:app"`):
+   - Shares `app`'s zero-internet network namespace (`lo` only).
+   - Runs `hogman-hostd bridge --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080 --peer-uid 65532`.
+   - Creates the shared socket directory with mode `0700` and the Unix socket with mode `0600` owned by UID `65532:65532`.
+   - Verifies every connecting peer with `SO_PEERCRED` (`uid == 65532`) and forwards streams strictly to `127.0.0.1:8080`.
+3. **`hogman-sidecar`** (same `hogman-sidecar` image, normal Docker egress network):
+   - Runs `hogman-hostd sidecar --config /etc/hogman/hostd.json` as UID `65532:65532`.
+   - Connects outward to allowed Hogman relays, `hogman-registry` watch streams, and ACME endpoints.
+   - Connects to `/run/hogman-in/app.sock` using `O_NOFOLLOW` symlink checks and `SO_PEERCRED` verification (`uid == 65532`).
+   - Terminates single-SAN TLS 1.3 (`ALPN_WEB`) with RFC 9113 Triple-Lock (`SNI == HTTP Host == Cert SAN`) and enforces Layer-0 pen/Sub-Pen membership on every request.
+
+```
+[Pen Client] --(QUIC + TLS 1.3 / ALPN_WEB)--> [hogman-sidecar (egress, UID 65532)]
+                                                       |
+                                      /run/hogman-in/app.sock (0700/0600, O_NOFOLLOW, SO_PEERCRED 65532)
+                                                       v
+[app (network_mode: none)] <--(127.0.0.1:8080)-- [hogman-bridge (service:app, UID 65532)]
+```
 
 ## Quick Start
 
-### 1. Choose the sidecar image
+### 1. Choose and verify the sidecar image
 
 **Option A — Prebuilt attested multi-arch image from GHCR (recommended):**
 
-Each [GitHub Release](https://github.com/galderwood/hogman/releases) publishes a multi-arch (`linux/amd64` + `linux/arm64`) scratch image built from the release's verified binaries and records its immutable digest (`ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>`). Verify its Sigstore build provenance and pin by version tag and digest:
+Each GitHub Release publishes a multi-arch (`linux/amd64` + `linux/arm64`) `FROM scratch` image and records its immutable digest (`ghcr.io/<owner>/hogman-sidecar:<tag>@sha256:<digest>`). Verify its Sigstore SLSA build provenance and pin by tag and digest:
 
 ```sh
-gh attestation verify oci://ghcr.io/galderwood/hogman-sidecar@sha256:<digest> \
-  --repo galderwood/hogman \
-  --signer-workflow galderwood/hogman/.github/workflows/release.yml
-export HOGMAN_SIDECAR_IMAGE="ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>"
+gh attestation verify oci://ghcr.io/<owner>/hogman-sidecar@sha256:<digest> \
+  --repo <owner>/hogman \
+  --deny-self-hosted-runners \
+  --signer-workflow <owner>/hogman/.github/workflows/release.yml
+export HOGMAN_SIDECAR_IMAGE="ghcr.io/<owner>/hogman-sidecar:<tag>@sha256:<digest>"
 ```
 
-*(For a quick throwaway evaluation only, `ghcr.io/galderwood/hogman-sidecar:latest` tracks the newest release; always pin `:v<ver>@sha256:<digest>` in real `docker-compose.yml` stacks.)*
+Pin `:v<ver>@sha256:<digest>` in production `docker-compose.yml` stacks rather than floating tags.
 
-**Option B — Build from source:**
+**Option B — Build locally from source:**
 
 ```sh
-docker build -f core/join/Dockerfile.sidecar -t hogman-sidecar core
+docker build -f deploy/sidecar/Dockerfile.sidecar -t hogman-sidecar:v2 .
 ```
 
-### 2. Create `docker-compose.yml`
+### 2. Provision the host secret key via Docker secrets
 
-```yaml
-services:
-  hogman-sidecar:
-    # Pin to the version + digest from GitHub Releases (recommended):
-    #   HOGMAN_SIDECAR_IMAGE=ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>
-    # Or build locally as `hogman-sidecar` (Option B above).
-    image: ${HOGMAN_SIDECAR_IMAGE:-hogman-sidecar}
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 192m
-    pids_limit: 128
-    tmpfs:
-      - /tmp:size=16m,noexec,nosuid,nodev
-    volumes:
-      - hogman_state:/var/lib/hogman
-      - hogman_ingress:/run/hogman-in:ro
-    command:
-      - share
-      - lab-notes
-      - unix:///run/hogman-in/app.sock
-      - --state-dir=/var/lib/hogman
-      # Optional: override Host header sent to strict dev servers (default: <name>.<zone>)
-      # - --upstream-host=localhost:8080
-      # Optional: pass verified X-Hogman-* caller identity headers to a local upstream app (off by default)
-      # - --identity-headers
-    depends_on:
-      hogman-bridge:
-        condition: service_healthy
-    restart: unless-stopped
-
-  hogman-bridge:
-    image: ${HOGMAN_SIDECAR_IMAGE:-hogman-sidecar}
-    network_mode: none
-    hostname: lab-notes
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 64m
-    pids_limit: 64
-    tmpfs:
-      - /tmp:size=4m,noexec,nosuid,nodev
-    volumes:
-      - hogman_ingress:/run/hogman-in
-    command:
-      - bridge
-      - --listen-unix=/run/hogman-in/app.sock
-      - --forward-tcp=127.0.0.1:8080
-    healthcheck:
-      test: ["CMD", "/hogman", "bridge", "--check", "/run/hogman-in/app.sock"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
-
-  app:
-    image: my-app:latest
-    network_mode: service:hogman-bridge
-    depends_on:
-      hogman-bridge:
-        condition: service_healthy
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 1g
-    pids_limit: 256
-    tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
-    volumes:
-      - ./data:/data:ro
-    restart: unless-stopped
-
-volumes:
-  hogman_state:
-  hogman_ingress:
-```
-
-### 3. Enroll once via stdin (no secret file left on disk)
-
-Get a one-time **server setup code or link** from your dashboard (*Servers → Connect a server*), then run:
+Keep the host's 32-byte per-pen secret key out of environment variables and out of version-controlled config files. Store it as a `0400` file owned by UID `65532:65532` and mount it into `hogman-sidecar` using Docker secrets at `/run/secrets/hostd_key`:
 
 ```sh
-docker compose run --rm -i hogman-sidecar \
-  join --server --no-console --no-service --enroll-only \
-  --state-dir=/var/lib/hogman --link-stdin
+install -d -m 0700 -o 65532 -g 65532 ./secrets
+# Write the 64-hex-character host key to ./secrets/hostd_key with mode 0400:
+chmod 0400 ./secrets/hostd_key
+chown 65532:65532 ./secrets/hostd_key
 ```
 
-Paste the server setup code or link and press `Ctrl-D`. Hogman enrolls the server node into `/var/lib/hogman`, deletes the one-time key, and exits `0`. When you start the stack below, `hogman share` claims `lab-notes`, obtains its HTTPS certificate, and serves it in the foreground.
+Never mount `/run/secrets/hostd_key` into `app` or `hogman-bridge`.
 
-### 4. Start the stack
+### 3. Create `hostd.json`
 
-```sh
-docker compose up -d
-```
-
-## Caller Identity Headers (`--identity-headers`)
-
-Apps behind `hogman share` (or `hogman-sidecar`) can identify who in the pen is calling without building passwords or session cookies.
-
-- **Off by default:** pass `--identity-headers` on `hogman share` to enable. Only allowed for local upstream targets (`unix://` socket, `localhost`, `127.0.0.1`, or `::1` — refused for static folders and LAN targets).
-- **Always stripped on ingress:** `hogman share` strips every inbound `X-Hogman-*` header (regardless of casing, suffix, or hyphen/underscore spelling such as `X_Hogman_Handle`) before forwarding, **whether or not `--identity-headers` is enabled**, so a caller in the pen can never forge identity headers — including in CGI, PHP, WSGI, and Rack apps that fold `-` and `_` together.
-- **Headers set on the local hop** (resolved from the authenticated WireGuard peer via `tsnet` `WhoIs`):
-  - `X-Hogman-Handle` — the member's Hogman handle (personal devices only; omitted for tagged server nodes).
-  - `X-Hogman-Node` — the peer's device name (display/audit only — **never** use `X-Hogman-Node` for access decisions).
-  - `X-Hogman-IP` — the peer's mesh IP address.
-  - `X-Hogman-Tags` — comma-separated ACL tags (e.g. `tag:server`), omitted for personal devices.
-- **Fail closed in your app:** only accept traffic from the sealed bridge socket (never publish host `ports:`), read caller identity **only** from `X-Hogman-Handle`, and return `403 Forbidden` whenever `X-Hogman-Handle` is missing or not on your allowlist (and reject requests with `X-Hogman-Tags` if only personal devices should have access).
-
-### Automatic sign-in safely
-
-**Do not enable header-based automatic sign-in over a host loopback TCP port (`hogman share app 8080 --identity-headers`).** Hogman strips forged `X-Hogman-*` headers coming from the pen, **but the app listening on `127.0.0.1:8080` cannot tell Hogman's connection apart from any other connection to `127.0.0.1:8080`**:
-
-- Any local process or OS user on the sharing computer can connect directly to `127.0.0.1:<port>` and send `X-Hogman-Handle: <any-member>`.
-- A DNS-rebinding web page opened in a browser on the sharing machine may also be able to reach `127.0.0.1:<port>` (browser protections vary).
-- For apps that auto-sign-in from a proxy header (such as Filebrowser `authMethod: proxy`, Forgejo reverse-proxy auth, or JupyterHub remote-user), that means forging any member's account — up to admin takeover or code execution. `hogman share` prints a one-time warning whenever `--identity-headers` targets loopback TCP.
-
-**Supported pattern — sealed mode (`network_mode: none` + Unix-socket bridge):**
-
-Run the app inside the 3-container sealed topology with **no host `ports:`** published. Because `app` shares `hogman-bridge`'s `network_mode: none` namespace (`lo` only), neither host processes, other Docker containers, nor browser DNS-rebinding pages can reach `127.0.0.1:8080`. The only ingress path is `/run/hogman-in/app.sock` (`0600`, inside a `0700` UID `65532` named volume), mounted `:ro` exclusively by `hogman-sidecar`.
-
-1. Verify and pin the sidecar image digest from the [GitHub Release](https://github.com/galderwood/hogman/releases):
-
-```sh
-gh attestation verify oci://ghcr.io/galderwood/hogman-sidecar@sha256:<digest> \
-  --repo galderwood/hogman \
-  --signer-workflow galderwood/hogman/.github/workflows/release.yml
-export HOGMAN_SIDECAR_IMAGE="ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>"
-```
-
-2. Use `docker-compose.yml` with `--identity-headers` on `hogman-sidecar` and your header-auth app in `network_mode: service:hogman-bridge` (binding only `127.0.0.1:8080`, zero `ports:`):
-
-```yaml
-services:
-  hogman-sidecar:
-    image: ${HOGMAN_SIDECAR_IMAGE:?pin ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>}
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 192m
-    pids_limit: 128
-    tmpfs:
-      - /tmp:size=16m,noexec,nosuid,nodev
-    volumes:
-      - hogman_state:/var/lib/hogman
-      - hogman_ingress:/run/hogman-in:ro
-    command:
-      - share
-      - my-app
-      - unix:///run/hogman-in/app.sock
-      - --state-dir=/var/lib/hogman
-      - --identity-headers
-    depends_on:
-      hogman-bridge:
-        condition: service_healthy
-    restart: unless-stopped
-
-  hogman-bridge:
-    image: ${HOGMAN_SIDECAR_IMAGE:?pin ghcr.io/galderwood/hogman-sidecar:v<ver>@sha256:<digest>}
-    network_mode: none
-    hostname: my-app
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 64m
-    pids_limit: 64
-    tmpfs:
-      - /tmp:size=4m,noexec,nosuid,nodev
-    volumes:
-      - hogman_ingress:/run/hogman-in
-    command:
-      - bridge
-      - --listen-unix=/run/hogman-in/app.sock
-      - --forward-tcp=127.0.0.1:8080
-    healthcheck:
-      test: ["CMD", "/hogman", "bridge", "--check", "/run/hogman-in/app.sock"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
-
-  app:
-    # Replace with your header-auth app image configured to trust X-Hogman-Handle
-    # and listen on 127.0.0.1:8080 (never publish host ports:).
-    image: my-header-auth-app:pinned
-    network_mode: service:hogman-bridge
-    depends_on:
-      hogman-bridge:
-        condition: service_healthy
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 1g
-    pids_limit: 256
-    tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
-    volumes:
-      - ./data:/data:ro
-    restart: unless-stopped
-
-volumes:
-  hogman_state:
-  hogman_ingress:
-```
-
-3. Enroll once via stdin and start the stack:
-
-```sh
-docker compose run --rm -i hogman-sidecar \
-  join --server --no-console --no-service --enroll-only \
-  --state-dir=/var/lib/hogman --link-stdin
-docker compose up -d
-```
-
-**Additional app-specific boundaries to keep in mind:**
-
-- **Code-execution apps (e.g., JupyterHub):** any pen member signed into a notebook can execute arbitrary code inside the app container, and code in one member's notebook can call the hub on `127.0.0.1:8080` with any `X-Hogman-Handle` — so with header-based sign-in, members can impersonate each other (including admins). Sealed mode stops outsiders on the host or network, not insiders running code inside the same sealed namespace; treat pen membership as full trust inside that container.
-- **Auto-registration / username matching (e.g., Forgejo):** header-based auto-registration binds to any existing account with the same username, including an existing admin account — verify username and admin role mappings before enabling it.
-- **Direct `unix://` outside Docker sealed mode:** if you share a host Unix socket with `--identity-headers` without `network_mode: none`, place the socket in a `0700` directory accessible only to the sharing user and app user so other local OS users cannot connect and forge headers.
-
-## Private Site Names (`--private-name`) & Headless Discovery
-
-Every shared site gets its own publicly trusted TLS certificate, so its hostname (`<site>.<pen>.pens.hogman.network`) appears in public certificate logs. If you don't want descriptive names (`cameras`, `cooler-3`, `payroll`) in certificate logs, pass `--private-name` with `--note "Label"`:
-
-- The registrar assigns a 12-character random hostname (e.g. `k7p3m9x2q4v8.<pen>.pens.hogman.network`), which is the only name in DNS and the TLS certificate. Once stopped, a private name is permanently retired and never recycled.
-- Your friendly `--note` label stays inside the pen (shown as the primary link text on the pen's home page, with the random hostname in muted monospace below and the owner's handle alongside it).
-- **What `--private-name` does not hide:** the random hostname itself, the pen name, the number of sites in the pen, and when each certificate is issued or renewed remain visible in public certificate logs. It does not change certificate limits (large fleets still need the Work plan's limits).
-
-### Enrolling a sealed container with `--private-name`
-
-First enroll the server node once via stdin:
-
-```sh
-docker compose run --rm -i hogman-sidecar \
-  join --server --no-console --no-service --enroll-only \
-  --state-dir=/var/lib/hogman --link-stdin
-```
-
-Then set the service command in `docker-compose.yml` to:
-
-```yaml
-command:
-  - share
-  - --private-name
-  - unix:///run/hogman-in/app.sock
-  - --note=Cooler 3 - North Bay
-  - --state-dir=/var/lib/hogman
-```
-
-On first startup, `hogman-sidecar` claims a random hostname and saves it in `/var/lib/hogman/<zone>/pen.json`. On subsequent restarts, it reuses that saved hostname without minting a new name.
-
-### Discovering private sites from a headless managing server (no browser)
-
-A headless managing server on the pen can query `GET /api/directory` without a browser or extra credentials, map each `note` to its random `https://<name>` address, and call each controller over HTTPS:
-
-- **With `hogman` (no Tailscale, local proxy):** join the managing host with a member invite or personal device link (`hogman join '<join link>' --no-open --no-system-proxy` — personal devices accept zero inbound connections while reaching every site on `:443`; server setup codes are for `hogman join --server`):
-
-```sh
-# 1. Read the local proxy port for the pen from `hogman status --json`
-PORT="$(hogman status --json | jq -r '.pens[] | select(.zone == "acme.pens.hogman.network") | .port')"
-
-# 2. Fetch the pen's site directory through the local proxy
-curl -fsS --proxy "http://127.0.0.1:${PORT}" https://home.acme.pens.hogman.network/api/directory
-```
-
-- **From a `tag:server` node directly on the pen:** `GET /api/directory` is also open to `tag:server` devices (no browser, authenticated by WireGuard IP), so a managing server joined as `tag:server` can fetch `https://home.acme.pens.hogman.network/api/directory` directly over the pen mesh.
-
-Example response:
+All upstream targets live strictly in local `hostd.json` and are never accepted from remote authority logs. Example for the 3-container topology:
 
 ```json
-[
-  {
-    "name": "k7p3m9x2q4v8.acme.pens.hogman.network",
-    "member": "ops",
-    "note": "Cooler 3 - North Bay",
-    "private": true,
-    "online": true,
-    "last_seen": "2026-11-24T16:30:00Z"
-  }
-]
+{
+  "group_id": "<64-hex-group-id>",
+  "pen_apex": "pens.example",
+  "host_secret_key_file": "/run/secrets/hostd_key",
+  "allowed_relay_urls": ["https://relay-1.example"],
+  "authority_log_path": "/var/lib/hogman/authority.cbor",
+  "acme_storage_dir": "/var/lib/hogman/acme",
+  "sealed_sidecar": true,
+  "shares": [
+    {
+      "fqdn": "notes--lab.pens.example",
+      "scope": { "kind": "root_pen" },
+      "target": {
+        "kind": "unix_socket",
+        "path": "/run/hogman-in/app.sock",
+        "upstream_host": "127.0.0.1:8080",
+        "access_mode": { "mode": "private_owner_only" },
+        "peer_cred_policy": { "expected_uid": 65532, "allowed_gid": null }
+      }
+    }
+  ]
+}
 ```
 
-The managing server can then call each controller directly over HTTPS through the same local proxy (`curl --proxy "http://127.0.0.1:${PORT}" https://k7p3m9x2q4v8.acme.pens.hogman.network/...`) or directly over the mesh from a `tag:server` node. Note that a sealed container using `network_mode: none` intentionally has no outbound network access; run the managing client on a normal pen-joined host or service.
+### 4. Create `docker-compose.yml`
 
-## Operational Notes
+See also the reference stack in [compose.sealed.yml](../deploy/sidecar/compose.sealed.yml).
 
-- **Firewalled networks blocking `1.1.1.1:53` / `8.8.8.8:53`:** If your lab firewall blocks direct public DNS from containers, set `HOGMAN_ACME_RESOLVERS` on `hogman-sidecar` to your local recursive resolver (e.g., `10.0.0.53:53`) so DNS-01 propagation checks succeed on first enrollment.
-- **Restarting `hogman-bridge`:** Because `app` shares `hogman-bridge`'s network namespace (`network_mode: service:hogman-bridge`), if `hogman-bridge` is recreated, recreate `app` as well (`docker compose up -d --force-recreate hogman-bridge app`). `hogman-sidecar` reconnects automatically to the new Unix socket on the next request.
-- **Socket parent directory permissions (`hogman bridge`):** `--listen-unix` requires the socket's parent directory to be owned by the bridge user (UID `65532`) and not group- or world-writable (e.g., `0700`), with no group- or world-writable non-sticky ancestors. On platforms where a shared scratch volume mounts as `0777` or root-owned (such as Kubernetes `emptyDir`), set ownership/permissions to `0700` for UID `65532` in an init container (or use a sticky root-owned mount like `1777` with a `0700` UID-`65532` subdirectory) before starting `hogman-bridge`.
-- **macOS Docker Desktop / Podman:** Always use Docker **named volumes** (`hogman_ingress:`) rather than host bind mounts (`./sock:/run/hogman-in`); Unix sockets live cleanly inside the Linux VM on named volumes, whereas VirtioFS host bind mounts do not support Unix sockets.
+```yaml
+services:
+  app:
+    # Replace with any unmodified web app listening on 127.0.0.1:8080.
+    image: ghcr.io/example/internal-app:latest
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - ./data:/data:ro
+    restart: unless-stopped
+
+  hogman-bridge:
+    image: ${HOGMAN_SIDECAR_IMAGE:-hogman-sidecar:v2}
+    network_mode: "service:app"
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    pids_limit: 64
+    command:
+      - bridge
+      - --listen-unix
+      - /run/hogman-in/app.sock
+      - --forward-tcp
+      - 127.0.0.1:8080
+      - --peer-uid
+      - "65532"
+    volumes:
+      - hogman_sock:/run/hogman-in
+    healthcheck:
+      test:
+        - CMD
+        - /hogman-hostd
+        - bridge
+        - --check-unix
+        - /run/hogman-in/app.sock
+        - --peer-uid
+        - "65532"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+    restart: unless-stopped
+
+  hogman-sidecar:
+    image: ${HOGMAN_SIDECAR_IMAGE:-hogman-sidecar:v2}
+    depends_on:
+      hogman-bridge:
+        condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    pids_limit: 128
+    command:
+      - sidecar
+      - --config
+      - /etc/hogman/hostd.json
+    secrets:
+      - source: hostd_key
+        target: hostd_key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+    # Optional runtime CA bundle override (takes precedence over baked CAs):
+    # environment:
+    #   SSL_CERT_FILE: /etc/hogman/ca-certificates.crt
+    volumes:
+      - hogman_sock:/run/hogman-in
+      - hogman_state:/var/lib/hogman
+      - ./hostd.json:/etc/hogman/hostd.json:ro
+      # - /etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro
+    restart: unless-stopped
+
+secrets:
+  hostd_key:
+    file: ./secrets/hostd_key
+
+volumes:
+  # Private 0700 Unix-socket directory shared strictly between bridge and sidecar.
+  hogman_sock:
+  # Persistent state directory for single-SAN ACME certificates and authority log.
+  hogman_state:
+```
+
+## Runtime CA Certificates (`SSL_CERT_FILE`)
+
+Because the sidecar image is `FROM scratch`, it ships with a baked copy of Mozilla's CA roots at `/etc/ssl/certs/ca-certificates.crt` plus a build timestamp at `/etc/ssl/certs/ca-certificates.timestamp`.
+
+- `hogman-hostd sidecar` always honors `SSL_CERT_FILE` at runtime ahead of the baked bundle. Mount the host's CA bundle read-only (for example `/etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro`) and set `SSL_CERT_FILE=/etc/hogman/ca-certificates.crt` when you want automatic host CA updates or need to trust an internal corporate inspection CA.
+- If `SSL_CERT_FILE` is not set and the baked bundle is older than 12 months, `hogman-hostd` logs a warning so you know to pull a refreshed sidecar image or mount a current host CA bundle.
+
+## Optional 2-Container `SharedGid` Mode
+
+If your sealed application natively speaks HTTP over a Unix domain socket and runs under a different non-root UID (for example UID `1000` instead of `65532`), you can omit `hogman-bridge` and connect `hogman-sidecar` directly to the application's Unix socket using a dedicated shared group (`SharedGid`):
+
+1. Pick a dedicated numeric GID (for example `10655`), add `group_add: ["10655"]` to both `app` and `hogman-sidecar`, and set the shared socket directory permissions to `0750` and the socket permissions to `0660` (group `10655`).
+2. Configure the share in `hostd.json` with `access_mode: { "mode": "shared_gid", "gid": 10655 }` and `peer_cred_policy: { "policy": "require_uid", "uid": 1000 }` (or `require_gid` for group-level peer verification via `SO_PEERCRED`).
+3. If you use `hogman-bridge` with a shared group instead of private UID `65532`, pass `--shared-gid 10655` to `hogman-hostd bridge`.
+
+In both 3-container (`0700`/`0600`, UID `65532`) and 2-container `SharedGid` (`0750`/`0660`) modes, `hogman-sidecar` refuses symlinks (`O_NOFOLLOW`), rejects world-accessible directories or sockets, and verifies peer credentials with `SO_PEERCRED` before forwarding traffic.

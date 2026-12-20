@@ -1,0 +1,986 @@
+//! Pure-safe-Rust (`#![forbid(unsafe_code)]`) loopback TCP and UDP local peer UID
+//! verification for `hogman-cli` local listeners (`#4322 #6`).
+//!
+//! Security contract (V1 parity):
+//! - Prevents other local OS users on a multi-user host from connecting to the
+//!   blind `CONNECT` proxy or Direct-Only game TCP/UDP tunnels
+//!   bound on `127.0.0.1` / `::1`.
+//! - Linux: parses `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, and
+//!   `/proc/net/udp6` directly; reads current effective UID from `/proc/self/status`
+//!   (falling back to `/proc/self` metadata UID).
+//! - macOS: runs `/usr/sbin/sysctl -b net.inet.tcp.pcblist64` and
+//!   `/usr/sbin/sysctl -b net.inet.udp.pcblist64` and parses the XNU binary
+//!   `xinpgen` / `xtcpcb64` / `xinpcb64` records (ABI-identical `#pragma pack(4)`
+//!   layout on `darwin/arm64` and `darwin/amd64`); caches current UID via
+//!   `/usr/bin/id -u`.
+//! - Fails closed if the peer socket is missing, non-loopback, ambiguous across
+//!   UIDs (e.g. multi-UID `SO_REUSEPORT`), or owned by a different UID.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::OnceLock;
+
+/// Unmaps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their canonical IPv4 form.
+#[inline]
+pub fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Returns the current process's effective Unix UID using zero `unsafe` code,
+/// cached in a process-wide [`OnceLock`].
+pub fn current_uid() -> Result<u32, String> {
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+
+    #[cfg(target_os = "linux")]
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(euid) = status.lines().find_map(|line| {
+                let rest = line.strip_prefix("Uid:")?;
+                let mut cols = rest.split_whitespace();
+                let _real = cols.next()?;
+                let eff = cols.next()?;
+                eff.parse::<u32>().ok()
+            })
+        {
+            euid
+        } else {
+            std::fs::metadata("/proc/self")
+                .map_err(|err| format!("failed reading /proc/self UID: {err}"))?
+                .uid()
+        }
+    };
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let uid = {
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .map_err(|err| format!("failed executing /usr/bin/id -u: {err}"))?;
+        if !out.status.success() {
+            return Err(format!("/usr/bin/id -u exited with status {}", out.status));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .map_err(|err| format!("invalid UID returned by /usr/bin/id -u: {err}"))?
+    };
+
+    #[cfg(not(unix))]
+    {
+        return Err("loopback peer UID verification is unsupported on this OS".to_owned());
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = CACHED_UID.set(uid);
+        Ok(uid)
+    }
+}
+
+/// Validates that `peer` and `local` are concrete loopback TCP endpoints of the same IP
+/// family with non-zero ports and returns `(peer_ip, peer_port, server_ip, server_port)`.
+pub fn parse_loopback_tcp_tuple(
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Result<(IpAddr, u16, IpAddr, u16), String> {
+    if peer.port() == 0 || local.port() == 0 {
+        return Err("invalid TCP port 0".to_owned());
+    }
+    let peer_ip = unmap_ip(peer.ip());
+    let server_ip = unmap_ip(local.ip());
+    if !peer_ip.is_loopback() || !server_ip.is_loopback() {
+        return Err("non-loopback TCP peer rejected".to_owned());
+    }
+    if peer_ip.is_ipv4() != server_ip.is_ipv4() {
+        return Err("mismatched TCP IP family".to_owned());
+    }
+    Ok((peer_ip, peer.port(), server_ip, local.port()))
+}
+
+/// Validates that `local` (listener) and `peer` (sender) are valid loopback UDP endpoints
+/// of the same IP family with non-zero ports and distinct addresses.
+pub fn parse_loopback_udp_tuple(
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> Result<(IpAddr, u16, IpAddr, u16), String> {
+    if local.port() == 0 || peer.port() == 0 {
+        return Err("invalid UDP port 0".to_owned());
+    }
+    let server_ip = unmap_ip(local.ip());
+    let peer_ip = unmap_ip(peer.ip());
+    if !server_ip.is_loopback() || !peer_ip.is_loopback() {
+        return Err("non-loopback UDP peer rejected".to_owned());
+    }
+    if server_ip.is_ipv4() != peer_ip.is_ipv4() {
+        return Err("mismatched UDP IP family".to_owned());
+    }
+    if server_ip == peer_ip && local.port() == peer.port() {
+        return Err("self-addressed UDP packet rejected".to_owned());
+    }
+    Ok((server_ip, local.port(), peer_ip, peer.port()))
+}
+
+fn parse_proc_net_addr_port(field: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
+    let (addr_hex, port_hex) = field.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    if !is_v6 {
+        if addr_hex.len() != 8 {
+            return None;
+        }
+        let word = u32::from_str_radix(addr_hex, 16).ok()?;
+        let octets = word.to_ne_bytes();
+        Some((IpAddr::V4(Ipv4Addr::from(octets)), port))
+    } else {
+        if addr_hex.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for i in 0..4 {
+            let word = u32::from_str_radix(&addr_hex[i * 8..(i + 1) * 8], 16).ok()?;
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        Some((unmap_ip(IpAddr::V6(Ipv6Addr::from(bytes))), port))
+    }
+}
+
+/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` content and returns the owning UID for
+/// the ESTABLISHED (`01`) client socket matching `(local == peer_ip:peer_port,
+/// remote == server_ip:server_port)`.
+///
+/// Fails closed (`None`) if missing, malformed, or ambiguously duplicated across UIDs/inodes.
+pub fn parse_proc_net_tcp_peer_uid(
+    content: &str,
+    is_v6: bool,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+) -> Option<u32> {
+    let mut matched: Option<(u32, &str)> = None;
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if idx == 0 && line.starts_with("sl") {
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        // State 01 == TCP_ESTABLISHED
+        if fields[3] != "01" {
+            continue;
+        }
+        let (loc_ip, loc_port) = parse_proc_net_addr_port(fields[1], is_v6)?;
+        if loc_port != peer_port || loc_ip != peer_ip {
+            continue;
+        }
+        let (rem_ip, rem_port) = parse_proc_net_addr_port(fields[2], is_v6)?;
+        if rem_port != server_port || rem_ip != server_ip {
+            continue;
+        }
+        let uid: u32 = fields[7].parse().ok()?;
+        let inode = fields[9];
+        if let Some((prev_uid, prev_inode)) = matched {
+            // Linux seq_file can emit the identical socket twice during hash-table churn;
+            // reject any differing UID or inode fail-closed.
+            if uid == prev_uid && !inode.is_empty() && inode != "0" && inode == prev_inode {
+                continue;
+            }
+            return None;
+        }
+        matched = Some((uid, inode));
+    }
+    matched.map(|(uid, _)| uid)
+}
+
+/// Reports whether a kernel UDP socket bound to `(sock_local_ip, sock_local_port)` with
+/// optional connected foreign endpoint `(sock_foreign_ip, sock_foreign_port)` could have
+/// sent a datagram from `peer_ip:peer_port` to `server_ip:server_port`.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_socket_matches_peer(
+    sock_local_ip: IpAddr,
+    sock_local_port: u16,
+    sock_foreign_ip: IpAddr,
+    sock_foreign_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+) -> bool {
+    if sock_local_port != peer_port {
+        return false;
+    }
+    let loc_ip = unmap_ip(sock_local_ip);
+    // Client socket may be bound explicitly to peer_ip (e.g. 127.0.0.1) or wildcard (0.0.0.0 / ::).
+    if loc_ip != peer_ip && !loc_ip.is_unspecified() {
+        return false;
+    }
+    if sock_foreign_port == 0 {
+        return unmap_ip(sock_foreign_ip).is_unspecified();
+    }
+    sock_foreign_port == server_port && unmap_ip(sock_foreign_ip) == server_ip
+}
+
+/// Parses Linux `/proc/net/udp` or `/proc/net/udp6` content and returns the owning UIDs of
+/// EVERY UDP socket that could have sent a datagram from `peer_ip:peer_port` to
+/// `server_ip:server_port`. Returns `None` if a matching row is malformed.
+pub fn parse_proc_net_udp_peer_uids(
+    content: &str,
+    is_v6: bool,
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+) -> Option<Vec<u32>> {
+    let mut uids = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if idx == 0 && line.starts_with("sl") {
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        // st=07 (unconnected UDP) or st=01 (connected UDP)
+        if fields[3] != "07" && fields[3] != "01" {
+            continue;
+        }
+        let Some((loc_ip, loc_port)) = parse_proc_net_addr_port(fields[1], is_v6) else {
+            continue;
+        };
+        let Some((rem_ip, rem_port)) = parse_proc_net_addr_port(fields[2], is_v6) else {
+            continue;
+        };
+        if !udp_socket_matches_peer(
+            loc_ip,
+            loc_port,
+            rem_ip,
+            rem_port,
+            server_ip,
+            server_port,
+            peer_ip,
+            peer_port,
+        ) {
+            continue;
+        }
+        let uid: u32 = fields[7].parse().ok()?;
+        uids.push(uid);
+    }
+    Some(uids)
+}
+
+/// Enforces fail-closed ownership across all matched UDP sockets: at least one matching
+/// socket MUST exist, and EVERY matching socket MUST belong strictly to `expected_uid`
+/// (defeating multi-UID `SO_REUSEPORT` bindings).
+pub fn verify_matching_uids(uids: &[u32], expected_uid: u32) -> Result<(), String> {
+    if uids.is_empty() {
+        return Err("loopback UDP peer not found in kernel UDP table".to_owned());
+    }
+    for &uid in uids {
+        if uid != expected_uid {
+            return Err(format!(
+                "loopback UDP peer UID {uid} does not match current UID {expected_uid}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// macOS `net.inet.tcp.pcblist64` and `net.inet.udp.pcblist64` binary layout constants
+// (`#pragma pack(4)`, ABI-identical on darwin/arm64 and darwin/amd64 from XNU
+// `<netinet/in_pcb.h>`, `<netinet/tcp_var.h>`, `<netinet/tcp_fsm.h>`, `<sys/socketvar.h>`).
+const DARWIN_XINPGEN_MIN_LEN: usize = 24;
+const DARWIN_XTCPCB64_MIN_LEN: usize = 472;
+const DARWIN_TCP_OFF_INP_FPORT: usize = 20;
+const DARWIN_TCP_OFF_INP_LPORT: usize = 22;
+const DARWIN_TCP_OFF_INP_VFLAG: usize = 96;
+const DARWIN_TCP_OFF_INP_FADDR6: usize = 100;
+const DARWIN_TCP_OFF_INP_FADDR4: usize = 112;
+const DARWIN_TCP_OFF_INP_LADDR6: usize = 116;
+const DARWIN_TCP_OFF_INP_LADDR4: usize = 128;
+const DARWIN_TCP_OFF_XSO_SO: usize = 152;
+const DARWIN_TCP_OFF_SO_UID: usize = 252;
+const DARWIN_TCP_OFF_T_STATE: usize = 292;
+
+const DARWIN_XINPCB64_MIN_LEN: usize = 260;
+const DARWIN_UDP_OFF_INP_FPORT: usize = 16;
+const DARWIN_UDP_OFF_INP_LPORT: usize = 18;
+const DARWIN_UDP_OFF_INP_VFLAG: usize = 92;
+const DARWIN_UDP_OFF_INP_FADDR6: usize = 96;
+const DARWIN_UDP_OFF_INP_FADDR4: usize = 108;
+const DARWIN_UDP_OFF_INP_LADDR6: usize = 112;
+const DARWIN_UDP_OFF_INP_LADDR4: usize = 124;
+const DARWIN_UDP_OFF_SO_UID: usize = 248;
+
+const DARWIN_INP_IPV4: u8 = 0x1;
+const DARWIN_INP_IPV6: u8 = 0x2;
+const DARWIN_TCPS_ESTABLISHED: u32 = 4;
+
+fn read_u16_be(buf: &[u8], off: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Parses raw bytes from macOS `sysctl -b net.inet.tcp.pcblist64` and returns `so_uid`
+/// for the ESTABLISHED client TCP socket matching `(local == peer_ip:peer_port,
+/// foreign == server_ip:server_port)`.
+pub fn parse_darwin_tcp_pcblist64(
+    buf: &[u8],
+    peer_ip: IpAddr,
+    peer_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+) -> Option<u32> {
+    if buf.len() < DARWIN_XINPGEN_MIN_LEN {
+        return None;
+    }
+    let head_len = read_u32_le(buf, 0)? as usize;
+    if head_len < DARWIN_XINPGEN_MIN_LEN || head_len > buf.len() {
+        return None;
+    }
+
+    let mut matched: Option<(u32, u64)> = None;
+    let mut off = head_len;
+    let total = buf.len();
+
+    while off.saturating_add(DARWIN_XINPGEN_MIN_LEN) <= total {
+        let xlen = read_u32_le(buf, off)? as usize;
+        if xlen < DARWIN_XINPGEN_MIN_LEN {
+            return None;
+        }
+        if xlen == DARWIN_XINPGEN_MIN_LEN {
+            // Trailing struct xinpgen terminator.
+            break;
+        }
+        if xlen > total - off {
+            return None;
+        }
+        if xlen >= DARWIN_XTCPCB64_MIN_LEN {
+            let rec = &buf[off..off + xlen];
+            let state = read_u32_le(rec, DARWIN_TCP_OFF_T_STATE)?;
+            if state == DARWIN_TCPS_ESTABLISHED {
+                let fport = read_u16_be(rec, DARWIN_TCP_OFF_INP_FPORT)?;
+                let lport = read_u16_be(rec, DARWIN_TCP_OFF_INP_LPORT)?;
+                if lport == peer_port && fport == server_port {
+                    let vflag = rec[DARWIN_TCP_OFF_INP_VFLAG];
+                    let addrs = if (vflag & DARWIN_INP_IPV4) != 0 {
+                        let l4: [u8; 4] = rec[DARWIN_TCP_OFF_INP_LADDR4..DARWIN_TCP_OFF_INP_LADDR4 + 4]
+                            .try_into()
+                            .ok()?;
+                        let f4: [u8; 4] = rec[DARWIN_TCP_OFF_INP_FADDR4..DARWIN_TCP_OFF_INP_FADDR4 + 4]
+                            .try_into()
+                            .ok()?;
+                        Some((IpAddr::V4(Ipv4Addr::from(l4)), IpAddr::V4(Ipv4Addr::from(f4))))
+                    } else if (vflag & DARWIN_INP_IPV6) != 0 {
+                        let l16: [u8; 16] =
+                            rec[DARWIN_TCP_OFF_INP_LADDR6..DARWIN_TCP_OFF_INP_LADDR6 + 16]
+                                .try_into()
+                                .ok()?;
+                        let f16: [u8; 16] =
+                            rec[DARWIN_TCP_OFF_INP_FADDR6..DARWIN_TCP_OFF_INP_FADDR6 + 16]
+                                .try_into()
+                                .ok()?;
+                        Some((
+                            unmap_ip(IpAddr::V6(Ipv6Addr::from(l16))),
+                            unmap_ip(IpAddr::V6(Ipv6Addr::from(f16))),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((loc_ip, rem_ip)) = addrs
+                        && loc_ip == peer_ip
+                        && rem_ip == server_ip
+                    {
+                        let uid = read_u32_le(rec, DARWIN_TCP_OFF_SO_UID)?;
+                        let so_ptr = read_u64_le(rec, DARWIN_TCP_OFF_XSO_SO)?;
+                        if let Some((prev_uid, prev_so)) = matched {
+                            if uid == prev_uid && so_ptr != 0 && so_ptr == prev_so {
+                                off += xlen;
+                                continue;
+                            }
+                            return None;
+                        }
+                        matched = Some((uid, so_ptr));
+                    }
+                }
+            }
+        }
+        off += xlen;
+    }
+
+    matched.map(|(uid, _)| uid)
+}
+
+/// Parses raw bytes from macOS `sysctl -b net.inet.udp.pcblist64` and returns `so_uid`
+/// for EVERY matching UDP PCB that could have sent a datagram from `peer_ip:peer_port`
+/// to `server_ip:server_port`. Fails closed (`None`) if truncated or missing terminator.
+pub fn parse_darwin_udp_pcblist64(
+    buf: &[u8],
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+) -> Option<Vec<u32>> {
+    if buf.len() < DARWIN_XINPGEN_MIN_LEN {
+        return None;
+    }
+    let head_len = read_u32_le(buf, 0)? as usize;
+    if head_len < DARWIN_XINPGEN_MIN_LEN || head_len > buf.len() {
+        return None;
+    }
+
+    let mut uids = Vec::new();
+    let mut saw_terminator = false;
+    let mut off = head_len;
+    let total = buf.len();
+
+    while off.saturating_add(DARWIN_XINPGEN_MIN_LEN) <= total {
+        let xlen = read_u32_le(buf, off)? as usize;
+        if xlen < DARWIN_XINPGEN_MIN_LEN {
+            return None;
+        }
+        if xlen == DARWIN_XINPGEN_MIN_LEN {
+            saw_terminator = true;
+            break;
+        }
+        if xlen > total - off {
+            return None;
+        }
+        if xlen >= DARWIN_XINPCB64_MIN_LEN {
+            let rec = &buf[off..off + xlen];
+            let fport = read_u16_be(rec, DARWIN_UDP_OFF_INP_FPORT)?;
+            let lport = read_u16_be(rec, DARWIN_UDP_OFF_INP_LPORT)?;
+            if lport == peer_port {
+                let vflag = rec[DARWIN_UDP_OFF_INP_VFLAG];
+                let addrs = if (vflag & DARWIN_INP_IPV4) != 0 {
+                    let l4: [u8; 4] = rec[DARWIN_UDP_OFF_INP_LADDR4..DARWIN_UDP_OFF_INP_LADDR4 + 4]
+                        .try_into()
+                        .ok()?;
+                    let f4: [u8; 4] = rec[DARWIN_UDP_OFF_INP_FADDR4..DARWIN_UDP_OFF_INP_FADDR4 + 4]
+                        .try_into()
+                        .ok()?;
+                    Some((IpAddr::V4(Ipv4Addr::from(l4)), IpAddr::V4(Ipv4Addr::from(f4))))
+                } else if (vflag & DARWIN_INP_IPV6) != 0 {
+                    let l16: [u8; 16] =
+                        rec[DARWIN_UDP_OFF_INP_LADDR6..DARWIN_UDP_OFF_INP_LADDR6 + 16]
+                            .try_into()
+                            .ok()?;
+                    let f16: [u8; 16] =
+                        rec[DARWIN_UDP_OFF_INP_FADDR6..DARWIN_UDP_OFF_INP_FADDR6 + 16]
+                            .try_into()
+                            .ok()?;
+                    Some((
+                        unmap_ip(IpAddr::V6(Ipv6Addr::from(l16))),
+                        unmap_ip(IpAddr::V6(Ipv6Addr::from(f16))),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((loc_ip, rem_ip)) = addrs
+                    && udp_socket_matches_peer(
+                        loc_ip,
+                        lport,
+                        rem_ip,
+                        fport,
+                        server_ip,
+                        server_port,
+                        peer_ip,
+                        peer_port,
+                    )
+                {
+                    let uid = read_u32_le(rec, DARWIN_UDP_OFF_SO_UID)?;
+                    uids.push(uid);
+                }
+            }
+        }
+        off += xlen;
+    }
+
+    if !saw_terminator {
+        return None;
+    }
+    Some(uids)
+}
+
+/// Verifies that the remote loopback TCP client (`peer`) connected to our listener (`local`)
+/// belongs strictly to the current OS user (`current_uid()`), failing closed otherwise.
+pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Result<(), String> {
+    let (peer_ip, peer_port, server_ip, server_port) = parse_loopback_tcp_tuple(peer, local)?;
+    let my_uid = current_uid()?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let (path, is_v6) = if peer_ip.is_ipv4() {
+            ("/proc/net/tcp", false)
+        } else {
+            ("/proc/net/tcp6", true)
+        };
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading {path}: {err}"))?;
+        let Some(peer_uid) = parse_proc_net_tcp_peer_uid(
+            &content,
+            is_v6,
+            peer_ip,
+            peer_port,
+            server_ip,
+            server_port,
+        ) else {
+            return Err("loopback TCP peer not found in kernel TCP table".to_owned());
+        };
+        if peer_uid != my_uid {
+            return Err(format!(
+                "loopback TCP peer UID {peer_uid} does not match current UID {my_uid}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-b", "net.inet.tcp.pcblist64"])
+            .output()
+            .map_err(|err| format!("failed executing /usr/sbin/sysctl net.inet.tcp.pcblist64: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "sysctl net.inet.tcp.pcblist64 failed with status {}",
+                out.status
+            ));
+        }
+        let Some(peer_uid) = parse_darwin_tcp_pcblist64(
+            &out.stdout,
+            peer_ip,
+            peer_port,
+            server_ip,
+            server_port,
+        ) else {
+            return Err("loopback TCP peer not found in kernel TCP PCB table".to_owned());
+        };
+        if peer_uid != my_uid {
+            return Err(format!(
+                "loopback TCP peer UID {peer_uid} does not match current UID {my_uid}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (peer_ip, peer_port, server_ip, server_port, my_uid);
+        Err("loopback TCP peer UID verification is unsupported on this OS".to_owned())
+    }
+}
+
+/// Verifies that every local UDP socket capable of sending from `peer` to `local` belongs
+/// strictly to the current OS user (`current_uid()`), failing closed otherwise.
+pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Result<(), String> {
+    let (server_ip, server_port, peer_ip, peer_port) = parse_loopback_udp_tuple(local, peer)?;
+    let my_uid = current_uid()?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut all_uids = Vec::new();
+        if peer_ip.is_ipv4() {
+            let v4 = std::fs::read_to_string("/proc/net/udp")
+                .map_err(|err| format!("failed reading /proc/net/udp: {err}"))?;
+            let u4 = parse_proc_net_udp_peer_uids(
+                &v4,
+                false,
+                server_ip,
+                server_port,
+                peer_ip,
+                peer_port,
+            )
+            .ok_or_else(|| "malformed /proc/net/udp table".to_owned())?;
+            all_uids.extend(u4);
+
+            // Also inspect /proc/net/udp6 for dual-stack :: sockets sending to IPv4 loopback.
+            match std::fs::read_to_string("/proc/net/udp6") {
+                Ok(v6) => {
+                    let u6 = parse_proc_net_udp_peer_uids(
+                        &v6,
+                        true,
+                        server_ip,
+                        server_port,
+                        peer_ip,
+                        peer_port,
+                    )
+                    .ok_or_else(|| "malformed /proc/net/udp6 table".to_owned())?;
+                    all_uids.extend(u6);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("failed reading /proc/net/udp6: {err}")),
+            }
+        } else {
+            let v6 = std::fs::read_to_string("/proc/net/udp6")
+                .map_err(|err| format!("failed reading /proc/net/udp6: {err}"))?;
+            let u6 = parse_proc_net_udp_peer_uids(
+                &v6,
+                true,
+                server_ip,
+                server_port,
+                peer_ip,
+                peer_port,
+            )
+            .ok_or_else(|| "malformed /proc/net/udp6 table".to_owned())?;
+            all_uids.extend(u6);
+        }
+        verify_matching_uids(&all_uids, my_uid)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-b", "net.inet.udp.pcblist64"])
+            .output()
+            .map_err(|err| format!("failed executing /usr/sbin/sysctl net.inet.udp.pcblist64: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "sysctl net.inet.udp.pcblist64 failed with status {}",
+                out.status
+            ));
+        }
+        let Some(uids) = parse_darwin_udp_pcblist64(
+            &out.stdout,
+            server_ip,
+            server_port,
+            peer_ip,
+            peer_port,
+        ) else {
+            return Err("failed parsing kernel UDP PCB table".to_owned());
+        };
+        verify_matching_uids(&uids, my_uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (server_ip, server_port, peer_ip, peer_port, my_uid);
+        Err("loopback UDP peer UID verification is unsupported on this OS".to_owned())
+    }
+}
+
+/// Async wrapper running [`verify_loopback_tcp_peer_uid`] on Tokio's blocking pool so
+/// kernel table inspection never blocks Tokio worker threads.
+pub async fn verify_loopback_tcp_peer_uid_async(
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || verify_loopback_tcp_peer_uid(peer, local))
+        .await
+        .map_err(|err| format!("peer UID verification task failed: {err}"))?
+}
+
+/// Async wrapper running [`verify_loopback_udp_peer_uid`] on Tokio's blocking pool.
+pub async fn verify_loopback_udp_peer_uid_async(
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || verify_loopback_udp_peer_uid(local, peer))
+        .await
+        .map_err(|err| format!("UDP peer UID verification task failed: {err}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc_ipv4_hex(ip: Ipv4Addr) -> String {
+        let word = u32::from_ne_bytes(ip.octets());
+        format!("{word:08X}")
+    }
+
+    fn build_darwin_tcp_pcblist(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0u8; DARWIN_XINPGEN_MIN_LEN];
+        out[0..4].copy_from_slice(&(DARWIN_XINPGEN_MIN_LEN as u32).to_le_bytes());
+        for rec in records {
+            out.extend_from_slice(rec);
+        }
+        let mut trailer = vec![0u8; DARWIN_XINPGEN_MIN_LEN];
+        trailer[0..4].copy_from_slice(&(DARWIN_XINPGEN_MIN_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&trailer);
+        out
+    }
+
+    fn make_darwin_tcp_v4_record(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        foreign_ip: Ipv4Addr,
+        foreign_port: u16,
+        state: u32,
+        uid: u32,
+        so_ptr: u64,
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; DARWIN_XTCPCB64_MIN_LEN];
+        rec[0..4].copy_from_slice(&(DARWIN_XTCPCB64_MIN_LEN as u32).to_le_bytes());
+        rec[DARWIN_TCP_OFF_INP_FPORT..DARWIN_TCP_OFF_INP_FPORT + 2]
+            .copy_from_slice(&foreign_port.to_be_bytes());
+        rec[DARWIN_TCP_OFF_INP_LPORT..DARWIN_TCP_OFF_INP_LPORT + 2]
+            .copy_from_slice(&local_port.to_be_bytes());
+        rec[DARWIN_TCP_OFF_INP_VFLAG] = DARWIN_INP_IPV4;
+        rec[DARWIN_TCP_OFF_INP_FADDR4..DARWIN_TCP_OFF_INP_FADDR4 + 4]
+            .copy_from_slice(&foreign_ip.octets());
+        rec[DARWIN_TCP_OFF_INP_LADDR4..DARWIN_TCP_OFF_INP_LADDR4 + 4]
+            .copy_from_slice(&local_ip.octets());
+        rec[DARWIN_TCP_OFF_XSO_SO..DARWIN_TCP_OFF_XSO_SO + 8]
+            .copy_from_slice(&so_ptr.to_le_bytes());
+        rec[DARWIN_TCP_OFF_SO_UID..DARWIN_TCP_OFF_SO_UID + 4].copy_from_slice(&uid.to_le_bytes());
+        rec[DARWIN_TCP_OFF_T_STATE..DARWIN_TCP_OFF_T_STATE + 4]
+            .copy_from_slice(&state.to_le_bytes());
+        rec
+    }
+
+    fn make_darwin_udp_v4_record(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        foreign_ip: Ipv4Addr,
+        foreign_port: u16,
+        uid: u32,
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; DARWIN_XINPCB64_MIN_LEN];
+        rec[0..4].copy_from_slice(&(DARWIN_XINPCB64_MIN_LEN as u32).to_le_bytes());
+        rec[DARWIN_UDP_OFF_INP_FPORT..DARWIN_UDP_OFF_INP_FPORT + 2]
+            .copy_from_slice(&foreign_port.to_be_bytes());
+        rec[DARWIN_UDP_OFF_INP_LPORT..DARWIN_UDP_OFF_INP_LPORT + 2]
+            .copy_from_slice(&local_port.to_be_bytes());
+        rec[DARWIN_UDP_OFF_INP_VFLAG] = DARWIN_INP_IPV4;
+        rec[DARWIN_UDP_OFF_INP_FADDR4..DARWIN_UDP_OFF_INP_FADDR4 + 4]
+            .copy_from_slice(&foreign_ip.octets());
+        rec[DARWIN_UDP_OFF_INP_LADDR4..DARWIN_UDP_OFF_INP_LADDR4 + 4]
+            .copy_from_slice(&local_ip.octets());
+        rec[DARWIN_UDP_OFF_SO_UID..DARWIN_UDP_OFF_SO_UID + 4].copy_from_slice(&uid.to_le_bytes());
+        rec
+    }
+
+    #[test]
+    fn proc_net_tcp_parser_matches_same_uid_rejects_other_uid_and_missing() {
+        let lo = proc_ipv4_hex(Ipv4Addr::LOCALHOST);
+        let peer_port: u16 = 54321;
+        let server_port: u16 = 8080;
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {lo}:{peer_port:04X} {lo}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1000        0 998877\n\
+               1: {lo}:{server_port:04X} {lo}:{peer_port:04X} 01 00000000:00000000 00:00000000 00000000  2000        0 998878\n"
+        );
+
+        let uid = parse_proc_net_tcp_peer_uid(
+            &table,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_port,
+        );
+        assert_eq!(uid, Some(1000));
+
+        // Missing socket fails closed.
+        let missing = parse_proc_net_tcp_peer_uid(
+            &table,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            55555,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_port,
+        );
+        assert_eq!(missing, None);
+
+        // Conflicting duplicate UID fails closed.
+        let ambiguous = format!(
+            "{table}   2: {lo}:{peer_port:04X} {lo}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1001        0 998879\n"
+        );
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(
+                &ambiguous,
+                false,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn proc_net_udp_parser_handles_same_uid_and_rejects_reuseport_other_uid() {
+        let lo = proc_ipv4_hex(Ipv4Addr::LOCALHOST);
+        let any = proc_ipv4_hex(Ipv4Addr::UNSPECIFIED);
+        let peer_port: u16 = 40000;
+        let server_port: u16 = 2456;
+
+        let single_ok = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {any}:{peer_port:04X} {any}:0000 07 00000000:00000000 00:00000000 00000000  1000        0 12345\n"
+        );
+        let uids = parse_proc_net_udp_peer_uids(
+            &single_ok,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_port,
+        )
+        .unwrap();
+        assert!(verify_matching_uids(&uids, 1000).is_ok());
+        assert!(verify_matching_uids(&uids, 2000).is_err());
+
+        // Multi-UID SO_REUSEPORT attack: one socket owned by 1000, another by 1001 -> MUST FAIL CLOSED!
+        let mixed = format!(
+            "{single_ok}   1: {lo}:{peer_port:04X} {any}:0000 07 00000000:00000000 00:00000000 00000000  1001        0 12346\n"
+        );
+        let mixed_uids = parse_proc_net_udp_peer_uids(
+            &mixed,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_port,
+        )
+        .unwrap();
+        assert!(verify_matching_uids(&mixed_uids, 1000).is_err());
+
+        // Missing entry fails closed.
+        assert!(verify_matching_uids(&[], 1000).is_err());
+    }
+
+    #[test]
+    fn darwin_pcblist64_tcp_and_udp_parsers_verify_uid_and_fail_closed() {
+        let peer_port: u16 = 51234;
+        let server_port: u16 = 12345;
+        let tcp_rec = make_darwin_tcp_v4_record(
+            Ipv4Addr::LOCALHOST,
+            peer_port,
+            Ipv4Addr::LOCALHOST,
+            server_port,
+            DARWIN_TCPS_ESTABLISHED,
+            501,
+            0xdead_beef,
+        );
+        let tcp_buf = build_darwin_tcp_pcblist(&[tcp_rec]);
+        assert_eq!(
+            parse_darwin_tcp_pcblist64(
+                &tcp_buf,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            Some(501)
+        );
+        // Non-matching port returns None.
+        assert_eq!(
+            parse_darwin_tcp_pcblist64(
+                &tcp_buf,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                51235,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            None
+        );
+
+        let udp_rec_ok = make_darwin_udp_v4_record(
+            Ipv4Addr::UNSPECIFIED,
+            peer_port,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            501,
+        );
+        let udp_buf = build_darwin_tcp_pcblist(&[udp_rec_ok]);
+        let uids = parse_darwin_udp_pcblist64(
+            &udp_buf,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_port,
+        )
+        .unwrap();
+        assert!(verify_matching_uids(&uids, 501).is_ok());
+        assert!(verify_matching_uids(&uids, 502).is_err());
+
+        // Truncated UDP buffer without trailing xinpgen terminator fails closed.
+        let truncated = &udp_buf[..udp_buf.len() - DARWIN_XINPGEN_MIN_LEN];
+        assert!(
+            parse_darwin_udp_pcblist64(
+                truncated,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn live_os_loopback_tcp_and_udp_same_uid_verification_succeeds() {
+        // Live TCP loopback verification on the running OS kernel.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback tcp");
+        let local_addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(local_addr);
+        let accept_fut = listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_fut, accept_fut);
+        let _client = client_res.expect("connect");
+        let (_server_stream, peer_addr) = accept_res.expect("accept");
+
+        verify_loopback_tcp_peer_uid_async(peer_addr, local_addr)
+            .await
+            .expect("live same-UID loopback TCP peer must pass");
+
+        // Bogus non-existent peer port must fail closed.
+        let bogus_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        assert!(
+            verify_loopback_tcp_peer_uid_async(bogus_peer, local_addr)
+                .await
+                .is_err()
+        );
+
+        // Live UDP loopback verification on the running OS kernel.
+        let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp server");
+        let udp_local = udp_server.local_addr().unwrap();
+        let udp_client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp client");
+        udp_client.send_to(b"hello", udp_local).await.unwrap();
+        let mut buf = [0u8; 32];
+        let (_n, udp_peer) = udp_server.recv_from(&mut buf).await.unwrap();
+
+        verify_loopback_udp_peer_uid_async(udp_local, udp_peer)
+            .await
+            .expect("live same-UID loopback UDP peer must pass");
+
+        // Non-loopback peer rejected immediately.
+        let remote_addr = SocketAddr::from(([192, 168, 1, 5], 50000));
+        assert!(verify_loopback_udp_peer_uid(udp_local, remote_addr).is_err());
+    }
+}

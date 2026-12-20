@@ -1,0 +1,483 @@
+#[cfg(unix)]
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{HostdError, Result};
+
+/// Default unprivileged numeric UID for sealed `FROM scratch` sidecar containers.
+pub const SIDECAR_UID: u32 = 65532;
+
+/// Default unprivileged numeric GID for sealed `FROM scratch` sidecar containers.
+pub const SIDECAR_GID: u32 = 65532;
+
+/// Default private socket parent directory mode (`rwx------`).
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// Default private Unix socket file mode (`rw-------`).
+pub const PRIVATE_SOCK_MODE: u32 = 0o600;
+
+/// Optional shared-GID socket parent directory mode (`rwxr-x---`).
+pub const SHARED_GID_DIR_MODE: u32 = 0o750;
+
+/// Optional shared-GID Unix socket file mode (`rw-rw----`).
+pub const SHARED_GID_SOCK_MODE: u32 = 0o660;
+
+/// Platform-exact `O_NONBLOCK` flag value for Unix `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+pub const fn unix_o_nonblock() -> i32 {
+    libc::O_NONBLOCK
+}
+
+/// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+pub const fn unix_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+/// Filesystem permission mode for the sealed sidecar <-> bridge Unix socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UnixSocketAccessMode {
+    /// Strict owner-only `0700` dir / `0600` socket (default 3-container topology).
+    #[default]
+    PrivateOwnerOnly,
+    /// Shared-GID `0750` dir / `0660` socket for direct Unix-socket apps sharing a GID.
+    SharedGid { gid: u32 },
+}
+
+impl UnixSocketAccessMode {
+    /// Required parent directory permission bits.
+    #[inline]
+    pub const fn dir_mode(self) -> u32 {
+        match self {
+            Self::PrivateOwnerOnly => PRIVATE_DIR_MODE,
+            Self::SharedGid { .. } => SHARED_GID_DIR_MODE,
+        }
+    }
+
+    /// Required socket file permission bits.
+    #[inline]
+    pub const fn socket_mode(self) -> u32 {
+        match self {
+            Self::PrivateOwnerOnly => PRIVATE_SOCK_MODE,
+            Self::SharedGid { .. } => SHARED_GID_SOCK_MODE,
+        }
+    }
+}
+
+/// Peer credential (`SO_PEERCRED` / `LOCAL_PEERCRED`) verification policy for Unix sockets.
+///
+/// Defaults strictly to [`Self::sealed_default`] (`expected_uid: Some(65532)`).
+/// Leaving both `expected_uid` and `allowed_gid` as `None` fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnixPeerCredPolicy {
+    /// If `Some(uid)`, peer effective UID must match `uid` (unless `allowed_gid` matches).
+    pub expected_uid: Option<u32>,
+    /// Optional shared GID permitted when connecting in `0750`/`0660` direct-socket mode.
+    pub allowed_gid: Option<u32>,
+}
+
+impl Default for UnixPeerCredPolicy {
+    fn default() -> Self {
+        Self::sealed_default()
+    }
+}
+
+impl UnixPeerCredPolicy {
+    /// Strict default policy for sealed containers (`UID 65532`).
+    pub const fn sealed_default() -> Self {
+        Self {
+            expected_uid: Some(SIDECAR_UID),
+            allowed_gid: None,
+        }
+    }
+
+    /// Policy requiring exact UID match.
+    pub const fn exact_uid(uid: u32) -> Self {
+        Self {
+            expected_uid: Some(uid),
+            allowed_gid: None,
+        }
+    }
+
+    /// Policy permitting either `expected_uid` or shared group `gid`.
+    pub const fn shared_gid(expected_uid: Option<u32>, gid: u32) -> Self {
+        Self {
+            expected_uid,
+            allowed_gid: Some(gid),
+        }
+    }
+
+    /// Validates that at least one of `expected_uid` or `allowed_gid` is set (fail-closed).
+    pub fn validate(&self) -> Result<()> {
+        if self.expected_uid.is_none() && self.allowed_gid.is_none() {
+            return Err(HostdError::Forbidden(
+                "UnixPeerCredPolicy requires expected_uid and/or allowed_gid (fail-closed)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates whether a peer's `(uid, gid)` satisfies this policy.
+    pub fn check(&self, peer_uid: u32, peer_gid: u32) -> Result<()> {
+        match (self.expected_uid, self.allowed_gid) {
+            (Some(want_uid), Some(want_gid)) => {
+                if peer_uid == want_uid || peer_gid == want_gid {
+                    Ok(())
+                } else {
+                    Err(HostdError::Forbidden(format!(
+                        "SO_PEERCRED mismatch: peer uid={peer_uid} gid={peer_gid}, expected uid={want_uid} or gid={want_gid}"
+                    )))
+                }
+            }
+            (Some(want_uid), None) => {
+                if peer_uid == want_uid {
+                    Ok(())
+                } else {
+                    Err(HostdError::Forbidden(format!(
+                        "SO_PEERCRED mismatch: peer uid={peer_uid}, expected uid={want_uid}"
+                    )))
+                }
+            }
+            (None, Some(want_gid)) => {
+                if peer_gid == want_gid {
+                    Ok(())
+                } else {
+                    Err(HostdError::Forbidden(format!(
+                        "SO_PEERCRED mismatch: peer gid={peer_gid}, expected gid={want_gid}"
+                    )))
+                }
+            }
+            (None, None) => Err(HostdError::Forbidden(
+                "SO_PEERCRED policy has neither expected_uid nor allowed_gid configured (fail-closed)"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+/// Validates that `raw` is a clean absolute filesystem Unix socket path
+/// (never an abstract Linux `@socket`, relative path, NUL, `..`, or directory).
+pub fn validate_unix_socket_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(HostdError::Sidecar(format!(
+            "invalid Unix socket path {raw:?}"
+        )));
+    }
+    if raw.starts_with('@') {
+        return Err(HostdError::Sidecar(format!(
+            "abstract Unix sockets ({raw:?}) are forbidden; use a filesystem path"
+        )));
+    }
+    if !raw.starts_with('/') {
+        return Err(HostdError::Sidecar(format!(
+            "Unix socket path {raw:?} must be absolute"
+        )));
+    }
+    if raw.ends_with('/') {
+        return Err(HostdError::Sidecar(format!(
+            "Unix socket path {raw:?} must name a socket file, not a directory"
+        )));
+    }
+    for seg in raw.split('/') {
+        if seg == ".." {
+            return Err(HostdError::Sidecar(format!(
+                "Unix socket path {raw:?} must not contain '..'"
+            )));
+        }
+    }
+
+    let path = PathBuf::from(raw);
+    if path.parent().is_none() || path == Path::new("/") {
+        return Err(HostdError::Sidecar(format!(
+            "Unix socket path {raw:?} must have a parent directory"
+        )));
+    }
+    Ok(path)
+}
+
+/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`).
+pub fn validate_loopback_tcp_target(addr: &str) -> Result<SocketAddr> {
+    let sock: SocketAddr = addr.parse().map_err(|err| {
+        HostdError::Sidecar(format!(
+            "invalid --forward-tcp address {addr:?} (expected 127.0.0.1:<port> or [::1]:<port>): {err}"
+        ))
+    })?;
+    if sock.port() == 0 {
+        return Err(HostdError::Sidecar(format!(
+            "--forward-tcp port must be 1..=65535, got {addr:?}"
+        )));
+    }
+    let ip = crate::ssrf::unmap_ip(sock.ip());
+    if !ip.is_loopback() {
+        return Err(HostdError::Sidecar(format!(
+            "--forward-tcp {addr:?} must be a loopback IP literal (127.0.0.1 or [::1])"
+        )));
+    }
+    match ip {
+        IpAddr::V4(_) | IpAddr::V6(_) => Ok(SocketAddr::new(ip, sock.port())),
+    }
+}
+
+#[cfg(unix)]
+fn is_allowed_os_compat_symlink(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/tmp" | "/var" | "/var/run" | "/var/lock")
+    )
+}
+
+/// Walks every ancestor directory strictly above `dir` and rejects:
+/// - symlinks other than root-owned OS compatibility symlinks (`/tmp`, `/var`, `/var/run`, `/var/lock`)
+///   inside a root-owned non-group/world-writable parent, and
+/// - group- or world-writable ancestor directories unless sticky and root-owned (e.g. `/tmp`).
+#[cfg(unix)]
+pub fn verify_safe_ancestor_dirs(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in dir.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            components.push(seg);
+        }
+    }
+    if components.len() <= 1 {
+        return Ok(());
+    }
+
+    let mut cur = PathBuf::from("/");
+    for seg in &components[..components.len() - 1] {
+        let parent_dir = cur.clone();
+        cur.push(seg);
+        let lmeta = fs::symlink_metadata(&cur).map_err(|err| {
+            HostdError::Sidecar(format!(
+                "failed to stat ancestor directory {}: {err}",
+                cur.display()
+            ))
+        })?;
+
+        if lmeta.file_type().is_symlink() {
+            let pmeta = fs::symlink_metadata(&parent_dir).map_err(|err| {
+                HostdError::Sidecar(format!(
+                    "failed to stat parent of symlink {}: {err}",
+                    parent_dir.display()
+                ))
+            })?;
+            let pmode = pmeta.permissions().mode() & 0o777;
+            if !is_allowed_os_compat_symlink(&cur)
+                || lmeta.uid() != 0
+                || pmeta.uid() != 0
+                || (pmode & 0o022) != 0
+            {
+                return Err(HostdError::Sidecar(format!(
+                    "refusing Unix socket path under untrusted symlink {}",
+                    cur.display()
+                )));
+            }
+            let rmeta = fs::metadata(&cur).map_err(|err| {
+                HostdError::Sidecar(format!(
+                    "failed to resolve OS compat symlink {}: {err}",
+                    cur.display()
+                ))
+            })?;
+            let rmode = rmeta.permissions().mode();
+            if (rmode & 0o022) != 0 && (rmeta.uid() != 0 || (rmode & 0o1000) == 0) {
+                return Err(HostdError::Sidecar(format!(
+                    "refusing Unix socket path under writable ancestor {} (mode {:04o})",
+                    cur.display(),
+                    rmode & 0o7777
+                )));
+            }
+            continue;
+        }
+
+        let mode = lmeta.permissions().mode();
+        if (mode & 0o022) != 0 && (lmeta.uid() != 0 || (mode & 0o1000) == 0) {
+            return Err(HostdError::Sidecar(format!(
+                "refusing Unix socket path under writable ancestor {} (mode {:04o})",
+                cur.display(),
+                mode & 0o7777
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `parent` is a real non-symlink directory (opened with `O_NOFOLLOW`),
+/// with safe ancestors and non-world-writable permissions matching `access_mode`.
+#[cfg(unix)]
+pub fn verify_unix_socket_parent_nofollow(
+    parent: &Path,
+    access_mode: UnixSocketAccessMode,
+) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    verify_safe_ancestor_dirs(parent)?;
+
+    // Open with O_NOFOLLOW so a symlink parent fails atomically in the kernel (ELOOP).
+    let dir_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_o_nofollow())
+        .open(parent)
+        .map_err(|err| {
+            HostdError::Sidecar(format!(
+                "refusing Unix socket parent {} (O_NOFOLLOW open failed): {err}",
+                parent.display()
+            ))
+        })?;
+
+    let meta = dir_file.metadata().map_err(|err| {
+        HostdError::Sidecar(format!(
+            "failed to stat Unix socket parent {}: {err}",
+            parent.display()
+        ))
+    })?;
+
+    if !meta.is_dir() {
+        return Err(HostdError::Sidecar(format!(
+            "Unix socket parent {} is not a directory",
+            parent.display()
+        )));
+    }
+
+    let perm = meta.permissions().mode() & 0o777;
+    if (perm & 0o022) != 0 {
+        return Err(HostdError::Sidecar(format!(
+            "Unix socket parent {} must not be group- or world-writable (mode {:04o})",
+            parent.display(),
+            perm
+        )));
+    }
+    if matches!(access_mode, UnixSocketAccessMode::SharedGid { .. }) && (perm & 0o007) != 0 {
+        return Err(HostdError::Sidecar(format!(
+            "SharedGid Unix socket parent {} must not grant world permissions (mode {:04o}; max 0750)",
+            parent.display(),
+            perm
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that `sock_path` and its parent directory contain no symlinks, that
+/// `sock_path` is a real Unix domain socket, and that its mode bits match `access_mode`.
+#[cfg(unix)]
+pub fn verify_unix_socket_nofollow(
+    sock_path: &Path,
+    access_mode: UnixSocketAccessMode,
+) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let parent = sock_path.parent().ok_or_else(|| {
+        HostdError::Sidecar(format!(
+            "Unix socket {} has no parent directory",
+            sock_path.display()
+        ))
+    })?;
+    verify_unix_socket_parent_nofollow(parent, access_mode)?;
+
+    let meta = fs::symlink_metadata(sock_path).map_err(|err| {
+        HostdError::Sidecar(format!(
+            "failed to lstat Unix socket {}: {err}",
+            sock_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(HostdError::Sidecar(format!(
+            "refusing Unix socket {}: symlinks are forbidden",
+            sock_path.display()
+        )));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(HostdError::Sidecar(format!(
+            "refusing {}: path is not a Unix domain socket",
+            sock_path.display()
+        )));
+    }
+
+    let sock_mode = meta.permissions().mode() & 0o777;
+    match access_mode {
+        UnixSocketAccessMode::PrivateOwnerOnly => {
+            if (sock_mode & 0o077) != 0 {
+                return Err(HostdError::Sidecar(format!(
+                    "PrivateOwnerOnly Unix socket {} must not grant group or world permissions (mode {:04o})",
+                    sock_path.display(),
+                    sock_mode
+                )));
+            }
+        }
+        UnixSocketAccessMode::SharedGid { .. } => {
+            if (sock_mode & 0o007) != 0 {
+                return Err(HostdError::Sidecar(format!(
+                    "SharedGid Unix socket {} must not grant world permissions (mode {:04o})",
+                    sock_path.display(),
+                    sock_mode
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Connects to a sealed Unix domain socket after `O_NOFOLLOW` parent verification
+/// and verifies the peer's kernel credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`).
+#[cfg(unix)]
+pub async fn connect_verified_unix_socket(
+    sock_path: &Path,
+    access_mode: UnixSocketAccessMode,
+    cred_policy: &UnixPeerCredPolicy,
+) -> Result<tokio::net::UnixStream> {
+    cred_policy.validate()?;
+    let raw = sock_path.to_str().ok_or_else(|| {
+        HostdError::Sidecar("Unix socket path must be valid UTF-8".to_owned())
+    })?;
+    let validated = validate_unix_socket_path(raw)?;
+    verify_unix_socket_nofollow(&validated, access_mode)?;
+
+    let stream = tokio::net::UnixStream::connect(&validated)
+        .await
+        .map_err(|err| {
+            HostdError::Upstream(format!(
+                "failed to connect to Unix socket {}: {err}",
+                validated.display()
+            ))
+        })?;
+
+    let cred = stream.peer_cred().map_err(|err| {
+        HostdError::Sidecar(format!(
+            "SO_PEERCRED verification failed on {}: {err}",
+            validated.display()
+        ))
+    })?;
+    cred_policy.check(cred.uid(), cred.gid())?;
+    Ok(stream)
+}
+
+/// Healthcheck probe for `hogman-hostd bridge --check-unix <path>`.
+#[cfg(unix)]
+pub async fn check_unix_socket_health(
+    sock_path: &Path,
+    access_mode: UnixSocketAccessMode,
+    cred_policy: &UnixPeerCredPolicy,
+    timeout: Duration,
+) -> Result<()> {
+    let _stream = tokio::time::timeout(
+        timeout,
+        connect_verified_unix_socket(sock_path, access_mode, cred_policy),
+    )
+    .await
+    .map_err(|_| {
+        HostdError::Sidecar(format!(
+            "timed out checking Unix socket {}",
+            sock_path.display()
+        ))
+    })??;
+    Ok(())
+}

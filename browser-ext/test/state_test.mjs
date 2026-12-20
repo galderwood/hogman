@@ -4,38 +4,44 @@ import test from "node:test";
 import { BADGE_COLORS, HOST_PERMISSION_ORIGINS, NATIVE_HOST, STORAGE_KEYS } from "../src/shared/constants.js";
 import {
   applyBadge,
+  buildPenHomeHref,
   computeBadge,
   createInitialState,
   createSerializedRunner,
   describePenDetail,
   formatErrorMessage,
+  formatSharesOmittedNotice,
+  getRenderablePenShareState,
+  getRenderablePenShares,
+  isPenActiveForLinks,
+  linksAllowed,
+  sanitizeNativeShares,
 } from "../src/shared/state.js";
 
 test("shared constants and initial state defaults", () => {
   assert.equal(NATIVE_HOST, "network.hogman.browser");
   assert.deepEqual([...HOST_PERMISSION_ORIGINS], [
-    "*://*.pens.hogman.network/*",
-    "*://pens.hogman.network/*",
+    "*://*.p.hogpen.network/*",
+    "*://p.hogpen.network/*",
   ]);
   assert.equal(STORAGE_KEYS.enabledZones, "enabledZones");
-  assert.equal(STORAGE_KEYS.allowDashboard, "allowDashboard");
+  assert.equal("allowDashboard" in STORAGE_KEYS, false);
 
   const chrome = createInitialState("chrome");
   assert.equal(chrome.browser, "chrome");
   assert.equal(chrome.incognitoAllowed, true);
   assert.equal(chrome.proxyError, "");
-  assert.equal(chrome.allowDashboard, false);
-  assert.equal(chrome.dashboardAllowed, false);
-  assert.equal(chrome.adminHost, "");
-  assert.equal(chrome.adminPort, 0);
+  assert.equal("allowDashboard" in chrome, false);
+  assert.equal("adminHost" in chrome, false);
+  assert.equal("adminPort" in chrome, false);
   assert.deepEqual(chrome.entries, []);
 
   const firefox = createInitialState("firefox");
   assert.equal(firefox.browser, "firefox");
   assert.equal(firefox.incognitoAllowed, false);
   assert.equal(firefox.proxyError, "");
-  assert.equal(firefox.adminHost, "");
-  assert.equal(firefox.adminPort, 0);
+  assert.equal("adminHost" in firefox, false);
+  assert.equal("adminPort" in firefox, false);
 });
 
 test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then active count", () => {
@@ -151,11 +157,15 @@ test("createSerializedRunner coalesces overlapping calls into one trailing rerun
 test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(describePenDetail({ squatted: true, port: 0, allowedByProfile: true }), "blocked (unverified port listener)");
   assert.equal(
-    describePenDetail({ deleted: true, zone: "gone.pens.hogman.network", port: 0, allowedByProfile: true }),
-    "run ~/hogman leave gone.pens.hogman.network",
+    describePenDetail({ deleted: true, pen: "gone", zone: "gone.p.hogpen.network", port: 0, allowedByProfile: true }),
+    "run hogman leave gone",
   );
-  assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: false }), "blocked in this profile");
-  assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: true }), "127.0.0.1:18000");
+  assert.equal(
+    describePenDetail({ quarantined: true, pen: "quar", zone: "quar.p.hogpen.network", port: 0, allowedByProfile: true }),
+    "quarantined (run hogman recover)",
+  );
+  assert.equal(describePenDetail({ squatted: false, port: 54321, allowedByProfile: false }), "blocked in this profile");
+  assert.equal(describePenDetail({ squatted: false, port: 54321, allowedByProfile: true }), "127.0.0.1:54321");
   assert.equal(describePenDetail({ squatted: false, port: 0, allowedByProfile: true }), "unavailable");
 
   assert.deepEqual(
@@ -165,7 +175,7 @@ test("describePenDetail and formatErrorMessage cover all states", () => {
       nativeError: "",
       proxyError: "",
       missingHostPermission: false,
-      entries: [{ zone: "gone.pens.hogman.network", routeStatus: "deleted" }],
+      entries: [{ zone: "gone.p.hogpen.network", routeStatus: "deleted" }],
     }),
     { text: "", color: "#15803d" },
   );
@@ -174,4 +184,214 @@ test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(formatErrorMessage("raw string"), "raw string");
   assert.equal(formatErrorMessage(null, "fallback"), "fallback");
   assert.equal(formatErrorMessage("", "fallback"), "fallback");
+});
+
+test("sanitizeNativeShares strictly accepts matching V2 https URLs, rejects malicious entries, and never truncates >64", () => {
+  const result = sanitizeNativeShares(
+    [
+      {
+        name: "photos",
+        display_name: "Family Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      {
+        name: "docs",
+        display_name: "Eng Docs",
+        url: "https://docs--eng--myfarm.p.hogpen.network/",
+        subpen: "eng",
+      },
+      // Duplicate URL must be deduplicated.
+      {
+        name: "photos",
+        display_name: "Duplicate Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      // Blank display_name falls back to share name.
+      {
+        name: "wiki",
+        display_name: "   ",
+        url: "https://wiki--myfarm.p.hogpen.network/",
+      },
+      // Malicious / malformed URLs MUST all be dropped:
+      { name: "xss", display_name: "JS", url: "javascript:alert(1)" },
+      { name: "plain", display_name: "HTTP", url: "http://plain--myfarm.p.hogpen.network/" },
+      { name: "evil", display_name: "Off Apex", url: "https://evil--myfarm.evil.com/" },
+      { name: "other", display_name: "Wrong Pen", url: "https://other--otherpen.p.hogpen.network/" },
+      { name: "multi", display_name: "Multi Label", url: "https://a.multi--myfarm.p.hogpen.network/" },
+      { name: "admin", display_name: "Reserved", url: "https://admin--myfarm.p.hogpen.network/" },
+      { name: "path", display_name: "Path", url: "https://path--myfarm.p.hogpen.network/foo" },
+      { name: "query", display_name: "Query", url: "https://query--myfarm.p.hogpen.network/?a=1/" },
+      { name: "port", display_name: "Port", url: "https://port--myfarm.p.hogpen.network:8443/" },
+      { name: "auth", display_name: "Userinfo", url: "https://user@auth--myfarm.p.hogpen.network/" },
+      { name: "noslash", display_name: "No Slash", url: "https://noslash--myfarm.p.hogpen.network" },
+      { name: "mismatch", display_name: "Slug Mismatch", url: "https://other--myfarm.p.hogpen.network/" },
+      { name: "spbad", display_name: "Subpen Mismatch", url: "https://spbad--eng--myfarm.p.hogpen.network/" },
+      { name: "bidi", display_name: "Safe\u202ESpoof", url: "https://bidi--myfarm.p.hogpen.network/" },
+      { name: "ctrl", display_name: "Bad\nName", url: "https://ctrl--myfarm.p.hogpen.network/" },
+      { name: "toolong", display_name: "a".repeat(65), url: "https://toolong--myfarm.p.hogpen.network/" },
+    ],
+    "myfarm",
+    "p.hogpen.network",
+  );
+
+  assert.deepEqual(result, {
+    omitted: false,
+    shareCount: 3,
+    shares: [
+      {
+        name: "photos",
+        display_name: "Family Photos",
+        url: "https://photos--myfarm.p.hogpen.network/",
+      },
+      {
+        name: "docs",
+        display_name: "Eng Docs",
+        url: "https://docs--eng--myfarm.p.hogpen.network/",
+        subpen: "eng",
+      },
+      {
+        name: "wiki",
+        display_name: "wiki",
+        url: "https://wiki--myfarm.p.hogpen.network/",
+      },
+    ],
+  });
+
+  // Wrong apex on the pen itself yields empty non-omitted result.
+  assert.deepEqual(
+    sanitizeNativeShares(
+      [{ name: "app", display_name: "App", url: "https://app--myfarm.evil.com/" }],
+      "myfarm",
+      "evil.com",
+    ),
+    { shares: [], omitted: false, shareCount: 0 },
+  );
+
+  // Over-cap (>64) list is wholly omitted instead of truncated to 64.
+  const overCap = Array.from({ length: 65 }, (_, i) => ({
+    name: `app${String(i).padStart(3, "0")}`,
+    display_name: `App ${i}`,
+    url: `https://app${String(i).padStart(3, "0")}--myfarm.p.hogpen.network/`,
+  }));
+  assert.deepEqual(sanitizeNativeShares(overCap, "myfarm", "p.hogpen.network"), {
+    shares: [],
+    omitted: true,
+    shareCount: 65,
+  });
+});
+
+test("linksAllowed and link helpers fail closed for every inactive routing state and disabled/quarantined pens", () => {
+  const validShares = [
+    {
+      name: "photos",
+      display_name: "Family Photos",
+      url: "https://photos--myfarm.p.hogpen.network/",
+    },
+  ];
+  const activeEntry = {
+    pen: "myfarm",
+    apex: "p.hogpen.network",
+    zone: "myfarm.p.hogpen.network",
+    port: 54321,
+    up: true,
+    allowedByProfile: true,
+    routeStatus: "active",
+    squatted: false,
+    deleted: false,
+    quarantined: false,
+    shares: validShares,
+  };
+  const okChrome = createInitialState("chrome");
+  const okFirefox = createInitialState("firefox");
+
+  assert.equal(linksAllowed(null), false);
+  assert.equal(linksAllowed(undefined), false);
+  assert.equal(linksAllowed(okChrome), true);
+  assert.equal(linksAllowed(okFirefox), true);
+
+  // Missing state argument fails closed.
+  assert.equal(isPenActiveForLinks(activeEntry), false);
+  assert.deepEqual(getRenderablePenShares(activeEntry), []);
+
+  assert.equal(isPenActiveForLinks(activeEntry, okChrome), true);
+  assert.deepEqual(getRenderablePenShares(activeEntry, okChrome), validShares);
+
+  // Every single blocking state individually MUST return false from linksAllowed and block all links.
+  const blockingStates = [
+    ["paused", { ...okChrome, paused: true }],
+    ["nativeError", { ...okChrome, nativeError: "native host disconnected" }],
+    ["proxyError", { ...okChrome, proxyError: "proxy write rejected" }],
+    ["conflict:other_extension", { ...okChrome, conflict: "other_extension", conflictDetail: "Other VPN" }],
+    ["conflict:policy", { ...okChrome, conflict: "policy", conflictDetail: "Org policy" }],
+    ["conflict:os_proxy", { ...okChrome, conflict: "os_proxy", conflictDetail: "Corporate PAC" }],
+    ["missingHostPermission", { ...okFirefox, missingHostPermission: true }],
+  ];
+  for (const [label, st] of blockingStates) {
+    assert.equal(linksAllowed(st), false, `linksAllowed must be false for ${label}`);
+    assert.equal(isPenActiveForLinks(activeEntry, st), false, `isPenActiveForLinks must be false for ${label}`);
+    assert.deepEqual(getRenderablePenShares(activeEntry, st), [], `getRenderablePenShares must be [] for ${label}`);
+    assert.deepEqual(
+      getRenderablePenShareState(activeEntry, st),
+      { shares: [], sharesOmitted: false, shareCount: 0 },
+      `getRenderablePenShareState must fail closed for ${label}`,
+    );
+  }
+
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, allowedByProfile: false, routeStatus: "disabled" }, okChrome),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, up: false, port: 0, routeStatus: "down" }, okChrome),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, up: false, routeStatus: "offline" }, okChrome),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, quarantined: true, routeStatus: "quarantined" }, okChrome),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, deleted: true, routeStatus: "deleted" }, okChrome),
+    [],
+  );
+  assert.deepEqual(
+    getRenderablePenShares({ ...activeEntry, squatted: true, routeStatus: "squatted" }, okChrome),
+    [],
+  );
+
+  assert.equal(isPenActiveForLinks({ ...activeEntry, allowedByProfile: false }, okChrome), false);
+  assert.equal(isPenActiveForLinks({ ...activeEntry, apex: "evil.example" }, okChrome), false);
+
+  // D-56 omitted share state & notice formatting.
+  assert.deepEqual(
+    getRenderablePenShareState(
+      { ...activeEntry, shares: [], sharesOmitted: true, shareCount: 72 },
+      okChrome,
+    ),
+    { shares: [], sharesOmitted: true, shareCount: 72 },
+  );
+  assert.deepEqual(
+    getRenderablePenShareState(
+      { ...activeEntry, shares: [], shares_omitted: true, share_count: 88 },
+      okChrome,
+    ),
+    { shares: [], sharesOmitted: true, shareCount: 88 },
+  );
+  assert.equal(
+    formatSharesOmittedNotice(72),
+    "Too many shares to list (72); run hogman share list.",
+  );
+  assert.equal(
+    formatSharesOmittedNotice(0),
+    "Too many shares to list; run hogman share list.",
+  );
+
+  assert.equal(buildPenHomeHref("myfarm"), "home.html#pen=myfarm");
+  assert.equal(buildPenHomeHref("42farm"), "home.html#pen=42farm");
+  assert.equal(buildPenHomeHref("../evil"), "home.html");
+  assert.equal(buildPenHomeHref("bad--slug"), "home.html");
+  assert.equal(buildPenHomeHref(""), "home.html");
 });

@@ -3,25 +3,32 @@
 
 export const NATIVE_HOST = "network.hogman.browser";
 
-export const ZONE_SUFFIX = "pens.hogman.network";
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+export const ZONE_SUFFIX = "p.hogpen.network";
+export const V2_DEFAULT_PEN_APEX = ZONE_SUFFIX;
 
 export const HOST_PERMISSION_ORIGINS = Object.freeze([
   `*://*.${ZONE_SUFFIX}/*`,
   `*://${ZONE_SUFFIX}/*`,
 ]);
 
-export const HOSTED_ZONE_RE = new RegExp(
-  `^[a-z][a-z0-9-]{1,28}[a-z0-9]\\.${escapeRegExp(ZONE_SUFFIX)}$`,
-);
-export const ADMIN_HOST_RE = new RegExp(
-  `^admin-[a-z2-7]{12}\\.${escapeRegExp(ZONE_SUFFIX)}$`,
-);
-export const HOGMAN_PORT_MIN = 17000;
-export const HOGMAN_PORT_MAX = 26999;
+// Hogman V2 flattened URL grammar and ephemeral loopback port bounds:
+//   <share>--<pen>.<pen-apex>
+//   <share>--<subpen>--<pen>.<pen-apex>
+export const V2_EPHEMERAL_PORT_MIN = 1024;
+export const V2_EPHEMERAL_PORT_MAX = 65535;
+export const V2_MAX_SHARES_PER_PEN = 64;
+export const V2_MAX_DISPLAY_NAME_LEN = 64;
+export const POPUP_INLINE_SHARE_LIMIT = 6;
+export const V2_PEN_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])$/;
+export const V2_SHARE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])$/;
+export const V2_SUBPEN_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/;
+export const V2_RESERVED_SHARE_SLUGS = Object.freeze([
+  "home",
+  "admin",
+  "console",
+  "_psl",
+  "_dmarc",
+]);
 
 // Port 1 on 127.0.0.1 is used for fail-closed routing (never port 0, which
 // Chromium treats as invalid syntax and silently falls back to DIRECT).
@@ -41,7 +48,6 @@ export const BADGE_COLORS = Object.freeze({
 export const STORAGE_KEYS = Object.freeze({
   paused: "paused",
   enabledZones: "enabledZones",
-  allowDashboard: "allowDashboard",
   allowOSProxyOverride: "allowOSProxyOverride",
   lastKnownOSProxyConflict: "lastKnownOSProxyConflict",
   lastKnownOSProxyKind: "lastKnownOSProxyKind",

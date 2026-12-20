@@ -43,10 +43,10 @@ pub const WIDE_LAYOUT_MIN_WIDTH: u16 = 64;
 /// Interactive click target recorded during rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
-    /// Pen tab chip in row 2 of the top bar (0-based index into `dashboard.pens`).
-    PenTab { rect: Rect, index: usize },
-    /// Selectable row inside the `Ctrl-A` / `/admin` overlay.
-    AdminOverlayRow { rect: Rect, index: usize },
+    /// Pen tab chip in row 2 of the top bar, keyed by stable pen slug.
+    PenTab { rect: Rect, pen_slug: String },
+    /// Selectable row inside the `Ctrl-A` / `/admin` overlay, keyed by stable entry key.
+    AdminOverlayRow { rect: Rect, key: String },
 }
 
 /// Side-channel links, hit targets, and cursor geometry produced by [`render_with_output`].
@@ -250,7 +250,7 @@ fn build_pen_switcher_line<'a>(
         let chip_w = u16::try_from(chip_cols).unwrap_or(u16::MAX);
         hit_targets.push(HitTarget::PenTab {
             rect: Rect::new(chip_x, y, chip_w, 1),
-            index: idx,
+            pen_slug: pen.pen_slug.clone(),
         });
 
         let chip_style = if is_active { theme.bar() } else { theme.dim() };
@@ -672,10 +672,12 @@ fn render_admin_overlay(
     }
 
     let entries = build_admin_overlay_entries(state);
-    let selected = if entries.is_empty() {
-        0
+    let selected: Option<usize> = if entries.is_empty() {
+        None
+    } else if let Some(ref key) = state.admin_selected_key {
+        entries.iter().position(|e| &e.key == key)
     } else {
-        state.admin_selected.min(entries.len() - 1)
+        Some(state.admin_selected.min(entries.len() - 1))
     };
 
     let mut rows: Vec<OverlayRowKind> = Vec::new();
@@ -691,7 +693,7 @@ fn render_admin_overlay(
         rows.push(OverlayRowKind::Empty("  (no active members)"));
     } else {
         for (idx, entry) in members {
-            if idx == selected {
+            if selected == Some(idx) {
                 selected_visual_row = rows.len();
             }
             rows.push(OverlayRowKind::Entry {
@@ -711,7 +713,7 @@ fn render_admin_overlay(
         rows.push(OverlayRowKind::Empty("  (no shares)"));
     } else {
         for (idx, entry) in shares {
-            if idx == selected {
+            if selected == Some(idx) {
                 selected_visual_row = rows.len();
             }
             rows.push(OverlayRowKind::Entry {
@@ -732,7 +734,7 @@ fn render_admin_overlay(
             rows.push(OverlayRowKind::Empty("  (none pending)"));
         } else {
             for (idx, entry) in pending {
-                if idx == selected {
+                if selected == Some(idx) {
                     selected_visual_row = rows.len();
                 }
                 rows.push(OverlayRowKind::Entry {
@@ -768,7 +770,7 @@ fn render_admin_overlay(
                 lines.push(Line::from(Span::styled((*label).to_owned(), theme.dim())));
             }
             OverlayRowKind::Entry { index, entry } => {
-                let is_sel = *index == selected;
+                let is_sel = selected == Some(*index);
                 let row_style = if is_sel { theme.bar() } else { theme.base() };
                 let sec_style = if is_sel { theme.bar() } else { theme.dim() };
                 let marker = if is_sel { ">" } else { " " };
@@ -781,7 +783,7 @@ fn render_admin_overlay(
                 }
                 out.hit_targets.push(HitTarget::AdminOverlayRow {
                     rect: Rect::new(inner.x, y, inner.width, 1),
-                    index: *index,
+                    key: entry.key.clone(),
                 });
                 lines.push(Line::from(spans).style(row_style));
             }
@@ -792,11 +794,14 @@ fn render_admin_overlay(
         while lines.len() < list_height {
             lines.push(Line::from(Span::styled("", theme.base())));
         }
-        let preview = sanitize_single_line(&entries[selected].command_template);
-        lines.push(Line::from(Span::styled(
-            format!("Enter fills: {preview}"),
-            theme.dim(),
-        )));
+        let preview_line = match selected.and_then(|i| entries.get(i)) {
+            Some(entry) => {
+                let preview = sanitize_single_line(&entry.command_template);
+                format!("Enter fills: {preview}")
+            }
+            None => "Selection changed after refresh — move with ↑/↓ or press Esc".to_owned(),
+        };
+        lines.push(Line::from(Span::styled(preview_line, theme.dim())));
     }
 
     let para = Paragraph::new(lines).style(theme.base());

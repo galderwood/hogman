@@ -375,7 +375,10 @@ pub(crate) async fn run_terminal_with_door(
                     break Ok(());
                 };
                 match ev {
-                    Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                    Event::Key(key)
+                        if key.kind == KeyEventKind::Press
+                            || (key.kind == KeyEventKind::Repeat && key.code != KeyCode::Enter) =>
+                    {
                         let maybe_outcome = tokio::select! {
                             outcome = handle_key_event(&mut state, &cmd_ctx, key.code, key.modifiers) => Some(outcome),
                             _ = wait_for_ctrl_c(&mut ev_rx) => {
@@ -572,6 +575,15 @@ pub(crate) fn handle_mouse_event(
     mouse: MouseEvent,
     render_output: &RenderOutput,
 ) -> CommandOutcome {
+    handle_mouse_event_at(state, mouse, render_output, Instant::now())
+}
+
+pub(crate) fn handle_mouse_event_at(
+    state: &mut TuiState,
+    mouse: MouseEvent,
+    render_output: &RenderOutput,
+    now: Instant,
+) -> CommandOutcome {
     if state.pending_confirm.is_some() {
         return CommandOutcome::None;
     }
@@ -581,25 +593,30 @@ pub(crate) fn handle_mouse_event(
     let pos = Position::new(mouse.column, mouse.row);
     for target in &render_output.hit_targets {
         match target {
-            HitTarget::AdminOverlayRow { rect, index } if state.admin_overlay_open => {
+            HitTarget::AdminOverlayRow { rect, key } if state.admin_overlay_open => {
                 if rect.contains(pos) {
-                    fill_input_from_admin_overlay(state, *index);
+                    fill_input_from_admin_overlay_by_key(state, key, now);
                     return CommandOutcome::None;
                 }
             }
-            HitTarget::PenTab { rect, index } if !state.admin_overlay_open => {
-                if rect.contains(pos)
-                    && let Some(target_pen) = state.select_pen_index(*index)
-                {
+            HitTarget::PenTab { rect, pen_slug }
+                if !state.admin_overlay_open && rect.contains(pos) =>
+            {
+                if state.select_pen(pen_slug) {
                     state.push_log(
                         LogLevel::Info,
                         format!(
                             "Switched active pen to '{}'.",
-                            sanitize_single_line(&target_pen)
+                            sanitize_single_line(pen_slug)
                         ),
                     );
                     return CommandOutcome::RefreshSnapshot;
                 }
+                state.push_log(
+                    LogLevel::Warn,
+                    "Selection changed after refresh — try again.",
+                );
+                return CommandOutcome::None;
             }
             _ => {}
         }
@@ -607,11 +624,19 @@ pub(crate) fn handle_mouse_event(
     CommandOutcome::None
 }
 
-fn fill_input_from_admin_overlay(state: &mut TuiState, index: usize) {
+fn fill_input_from_admin_overlay_by_key(state: &mut TuiState, key: &str, now: Instant) {
     let entries = build_admin_overlay_entries(state);
-    if let Some(entry) = entries.get(index) {
+    if let Some((index, entry)) = entries.iter().enumerate().find(|(_, e)| e.key == key) {
         state.admin_selected = index;
-        state.set_input_text(entry.command_template.clone());
+        state.admin_selected_key = Some(entry.key.clone());
+        state.set_input_text(entry.command_template.clone(), now);
+    } else {
+        state.admin_selected = 0;
+        state.admin_selected_key = entries.first().map(|e| e.key.clone());
+        state.push_log(
+            LogLevel::Warn,
+            "Selection changed after refresh — try again.",
+        );
     }
     state.close_admin_overlay();
 }
@@ -709,16 +734,24 @@ pub(crate) async fn handle_key_event_at(
                 CommandOutcome::None
             }
             KeyCode::Home => {
-                state.admin_selected = 0;
+                state.admin_select_home();
                 CommandOutcome::None
             }
             KeyCode::End => {
-                let len = build_admin_overlay_entries(state).len();
-                state.admin_selected = len.saturating_sub(1);
+                state.admin_select_end();
                 CommandOutcome::None
             }
             KeyCode::Enter => {
-                fill_input_from_admin_overlay(state, state.admin_selected);
+                let target_key = state.admin_selected_key.clone().or_else(|| {
+                    build_admin_overlay_entries(state)
+                        .get(state.admin_selected)
+                        .map(|e| e.key.clone())
+                });
+                if let Some(key) = target_key {
+                    fill_input_from_admin_overlay_by_key(state, &key, now);
+                } else {
+                    state.close_admin_overlay();
+                }
                 CommandOutcome::None
             }
             KeyCode::Tab => {
@@ -777,6 +810,13 @@ pub(crate) async fn handle_key_event_at(
                 state.push_log(
                     LogLevel::Info,
                     "Confirmation just appeared — wait a moment and press Enter again.",
+                );
+                return CommandOutcome::None;
+            }
+            if state.pending_confirm.is_none() && state.is_input_fill_debounced(now) {
+                state.push_log(
+                    LogLevel::Info,
+                    "Command filled from overlay — wait a moment and press Enter again.",
                 );
                 return CommandOutcome::None;
             }

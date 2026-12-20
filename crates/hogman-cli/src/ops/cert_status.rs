@@ -2,7 +2,7 @@
 //! `cert_status.json` (`#4441`, `#4442`, `#4447`, `#4450`).
 //!
 //! Schema mirrors `hogman_hostd::config::CertStatusFile` byte-for-byte in JSON so
-//! `hogman share`, `hogman share list`, `hogman doctor`, and the Local Admin UI can
+//! `hogman share`, `hogman share list`, `hogman doctor`, and `hogman vt100` can
 //! inspect live HTTPS certificate state without a control socket.
 
 use std::collections::BTreeMap;

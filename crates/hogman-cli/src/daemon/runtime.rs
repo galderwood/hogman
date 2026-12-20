@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
@@ -73,12 +74,72 @@ pub struct DaemonRuntime {
     pub(crate) inner: Arc<DaemonInner>,
 }
 
+const MAX_RETIRED_ADMIN_SCAN_ENTRIES: usize = 4096;
+
+/// Best-effort, symlink-safe cleanup of files left behind by the retired Local Admin UI.
+///
+/// Uses `symlink_metadata` and removes only regular files (`file_type().is_file()`), never
+/// following symlinks or removing directories. Never fails daemon startup.
+pub(crate) fn cleanup_retired_admin_files(state_dir: &Path) {
+    let remove_regular_file = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(path = %path.display(), %err, "failed removing retired admin file");
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(path = %path.display(), %err, "failed inspecting retired admin file");
+        }
+    };
+
+    remove_regular_file(&state_dir.join("admin_logout_epoch"));
+
+    let entries = match std::fs::read_dir(state_dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(
+                path = %state_dir.display(),
+                %err,
+                "failed scanning state_dir for retired admin launch files"
+            );
+            return;
+        }
+    };
+
+    for entry in entries.take(MAX_RETIRED_ADMIN_SCAN_ENTRIES) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                warn!(
+                    path = %state_dir.display(),
+                    %err,
+                    "failed reading state_dir entry during retired admin cleanup"
+                );
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with("admin-launch-") && name.ends_with(".html") {
+            remove_regular_file(&entry.path());
+        }
+    }
+}
+
 impl DaemonRuntime {
     /// Starts the daemon runtime from `config`, performing best-effort initial sync
     /// per pen (falling back cleanly to offline persisted state if the registry is
     /// unreachable) and launching per-pen `ManagedPenEndpoint` + `BlindConnectProxy`.
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
+        cleanup_retired_admin_files(&config.state_dir);
         let initial_snap = {
             let store = ClientStore::open(config.state_dir.clone())?;
             build_native_host_snapshot(&store, &HashMap::new())
@@ -405,5 +466,61 @@ impl DaemonInner {
                 srv.shutdown().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_retired_admin_files;
+
+    #[test]
+    fn cleanup_retired_admin_files_removes_regular_files_and_skips_symlinks() {
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random bytes");
+        let root = std::env::temp_dir().join(format!("hm-cleanup-retired-{}", hex::encode(rnd)));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+        let epoch_file = state_dir.join("admin_logout_epoch");
+        let launch_file = state_dir.join("admin-launch-abc.html");
+        let keep_file = state_dir.join("other.html");
+        let target_file = root.join("external-target.html");
+        let symlink_path = state_dir.join("admin-launch-link.html");
+
+        std::fs::write(&epoch_file, b"42").expect("write epoch");
+        std::fs::write(&launch_file, b"<html></html>").expect("write launch");
+        std::fs::write(&keep_file, b"keep").expect("write keep");
+        std::fs::write(&target_file, b"precious").expect("write target");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target_file, &symlink_path).expect("create symlink");
+
+        cleanup_retired_admin_files(&state_dir);
+
+        assert!(!epoch_file.exists(), "admin_logout_epoch should be removed");
+        assert!(
+            !launch_file.exists(),
+            "admin-launch-abc.html should be removed"
+        );
+        assert!(keep_file.exists(), "unrelated files must remain");
+        assert!(
+            target_file.exists(),
+            "symlink target file must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).expect("read target"),
+            "precious"
+        );
+        assert!(
+            std::fs::symlink_metadata(&symlink_path)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink entry itself should not be followed or removed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

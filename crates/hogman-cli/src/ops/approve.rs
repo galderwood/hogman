@@ -175,7 +175,8 @@ pub struct ApproveCommitOptions {
     /// NEVER inherited implicitly (`#4433` #2, `#4665` §4).
     pub add_to_subpens: Vec<SubPenId>,
     /// Disable local `0600` automatic 90-day CertGrant renewal for `--server` approvals.
-    /// MUST be `true` when invoked via the Local Admin UI (`#4416`).
+    /// Defaults to `false` for interactive local owner approvals, including `hogman vt100`
+    /// (which requires exact `SERVER` confirmation before committing; `#4416`).
     pub no_auto_renew: bool,
 }
 

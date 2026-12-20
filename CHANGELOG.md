@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - **`hogman vt100` multi-pen VT100 console (`hogman-cli`):**
-  - Added interactive `hogman vt100 [--pen <slug>] [--refresh-secs <n>]` TUI with a top multi-pen switcher bar (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, bare `1`..`9` when the prompt is empty and no confirmation is pending, or `/pen <slug>`) displaying active pen highlight and per-pen pending approval badges.
+  - Added interactive `hogman vt100 [--pen <slug>] [--refresh-secs <n>]` TUI with a top multi-pen switcher bar (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, or `/pen <slug>`) displaying active pen highlight and per-pen pending approval badges.
   - Added ANSI/BiDi control sanitization (`sanitize_single_line` / `sanitize_multiline`), `NO_COLOR` monochrome fallback, slash commands (`/help`, `/status`, `/sync`, `/doctor`, `/pen`, `/approve`, `/share`, `/unshare`, `/kick`, `/open`, `/close`, `/quit`), and explicit confirmation gates (`SERVER` for server approvals, `y`/`KICK` for revocations, `y` for SAS-verified door knocks).
   - Wired `LiveDoorController` on top of the reusable `ops::door::DoorSession` engine for live heartbeats, knock polling, FIFO SAS verification prompts, and guaranteed door close on `/close`, `Ctrl-C`, and `/quit`.
 - **Terminal-first `hogman vt100` console refresh (`hogman-cli`):**

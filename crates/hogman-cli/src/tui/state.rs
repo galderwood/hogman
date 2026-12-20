@@ -139,6 +139,7 @@ pub enum AdminOverlaySection {
 /// `command_template`; it NEVER executes or confirms any action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOverlayEntry {
+    pub key: String,
     pub section: AdminOverlaySection,
     pub tag: &'static str,
     pub primary: String,
@@ -155,6 +156,7 @@ pub struct TuiState {
     pub log_lines: Vec<LogLine>,
     pub input: String,
     pub cursor: usize,
+    pub input_filled_at: Option<Instant>,
     input_cap_warned: bool,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
@@ -164,6 +166,7 @@ pub struct TuiState {
     pub in_flight_commit: Option<&'static str>,
     pub admin_overlay_open: bool,
     pub admin_selected: usize,
+    pub admin_selected_key: Option<String>,
     pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
     pub scroll_offset: usize,
     pub should_quit: bool,
@@ -180,6 +183,7 @@ impl TuiState {
             log_lines: Vec::new(),
             input: String::new(),
             cursor: 0,
+            input_filled_at: None,
             input_cap_warned: false,
             history: Vec::new(),
             history_index: None,
@@ -189,6 +193,7 @@ impl TuiState {
             in_flight_commit: None,
             admin_overlay_open: false,
             admin_selected: 0,
+            admin_selected_key: None,
             queued_door_knocks: VecDeque::new(),
             scroll_offset: 0,
             should_quit: false,
@@ -196,7 +201,8 @@ impl TuiState {
     }
 
     /// Replaces `self.snapshot`, preserving cached pending-approval badge counts for pens not
-    /// polled on this tick, and keeping `active_pen` pointing to an existing pen when possible.
+    /// polled on this tick, keeping `active_pen` pointing to an existing pen when possible, and
+    /// re-syncing `admin_selected` against `admin_selected_key`.
     pub fn apply_snapshot(&mut self, mut snapshot: TuiSnapshot) {
         for (slug, count) in &self.snapshot.pending_approvals_by_pen {
             if snapshot.dashboard.pens.iter().any(|p| p.pen_slug == *slug) {
@@ -212,8 +218,20 @@ impl TuiState {
             .is_some_and(|slug| snapshot.dashboard.pens.iter().any(|p| p.pen_slug == slug));
         if !current_valid {
             self.active_pen = resolve_initial_active_pen(self.active_pen.take(), &snapshot);
+            self.admin_selected = 0;
+            self.admin_selected_key = None;
         }
         self.snapshot = snapshot;
+        if let Some(ref key) = self.admin_selected_key {
+            let entries = build_admin_overlay_entries(self);
+            if let Some(pos) = entries.iter().position(|e| &e.key == key) {
+                self.admin_selected = pos;
+            } else {
+                // Keep the stale key until the user moves, closes, or confirms so Enter refuses
+                // rather than silently filling whichever row shifted into this index.
+                self.admin_selected = 0;
+            }
+        }
     }
 
     /// Installs `confirm` as the active confirmation prompt, clearing any in-progress input and
@@ -228,6 +246,7 @@ impl TuiState {
         self.admin_overlay_open = false;
         self.input.clear();
         self.cursor = 0;
+        self.input_filled_at = None;
         self.input_cap_warned = false;
         self.history_index = None;
         self.history_draft = None;
@@ -243,6 +262,7 @@ impl TuiState {
     pub fn clear_confirmation_at(&mut self, now: Instant) {
         self.pending_confirm = None;
         self.confirm_installed_at = None;
+        self.input_filled_at = None;
         self.promote_queued_door_knock_at(now);
     }
 
@@ -282,6 +302,13 @@ impl TuiState {
             && self
                 .confirm_installed_at
                 .is_some_and(|t| now.saturating_duration_since(t) < CONFIRM_ENTER_DEBOUNCE)
+    }
+
+    /// Returns `true` if `self.input` was recently filled from an overlay/click template and is
+    /// still inside [`CONFIRM_ENTER_DEBOUNCE`].
+    pub fn is_input_fill_debounced(&self, now: Instant) -> bool {
+        self.input_filled_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CONFIRM_ENTER_DEBOUNCE)
     }
 
     /// Installs an incoming door knock prompt if no confirmation is active, or queues it without
@@ -391,11 +418,17 @@ impl TuiState {
             return false;
         }
         self.admin_overlay_open = true;
-        let len = build_admin_overlay_entries(self).len();
-        if len == 0 {
+        let entries = build_admin_overlay_entries(self);
+        if entries.is_empty() {
             self.admin_selected = 0;
+            self.admin_selected_key = None;
+        } else if let Some(ref key) = self.admin_selected_key
+            && let Some(pos) = entries.iter().position(|e| &e.key == key)
+        {
+            self.admin_selected = pos;
         } else {
-            self.admin_selected = self.admin_selected.min(len - 1);
+            self.admin_selected = self.admin_selected.min(entries.len() - 1);
+            self.admin_selected_key = Some(entries[self.admin_selected].key.clone());
         }
         true
     }
@@ -407,34 +440,67 @@ impl TuiState {
 
     /// Moves admin overlay selection up by one row.
     pub fn admin_select_prev(&mut self) {
-        self.admin_selected = self.admin_selected.saturating_sub(1);
+        let entries = build_admin_overlay_entries(self);
+        if entries.is_empty() {
+            self.admin_selected = 0;
+            self.admin_selected_key = None;
+        } else {
+            self.admin_selected = self.admin_selected.saturating_sub(1).min(entries.len() - 1);
+            self.admin_selected_key = Some(entries[self.admin_selected].key.clone());
+        }
     }
 
     /// Moves admin overlay selection down by one row, clamped to available entries.
     pub fn admin_select_next(&mut self) {
-        let len = build_admin_overlay_entries(self).len();
-        if len == 0 {
+        let entries = build_admin_overlay_entries(self);
+        if entries.is_empty() {
             self.admin_selected = 0;
+            self.admin_selected_key = None;
         } else {
-            self.admin_selected = (self.admin_selected + 1).min(len - 1);
+            self.admin_selected = (self.admin_selected + 1).min(entries.len() - 1);
+            self.admin_selected_key = Some(entries[self.admin_selected].key.clone());
         }
     }
 
-    /// Fills `self.input` with `text` (capped to [`MAX_INPUT_BYTES`] on a UTF-8 boundary) and
-    /// moves the cursor to the end without submitting.
-    pub fn set_input_text(&mut self, mut text: String) {
+    /// Moves admin overlay selection to the first entry.
+    pub fn admin_select_home(&mut self) {
+        let entries = build_admin_overlay_entries(self);
+        self.admin_selected = 0;
+        self.admin_selected_key = entries.first().map(|e| e.key.clone());
+    }
+
+    /// Moves admin overlay selection to the last entry.
+    pub fn admin_select_end(&mut self) {
+        let entries = build_admin_overlay_entries(self);
+        if entries.is_empty() {
+            self.admin_selected = 0;
+            self.admin_selected_key = None;
+        } else {
+            self.admin_selected = entries.len() - 1;
+            self.admin_selected_key = Some(entries[self.admin_selected].key.clone());
+        }
+    }
+
+    /// Fills `self.input` with `text` and moves the cursor to the end without submitting,
+    /// arming [`CONFIRM_ENTER_DEBOUNCE`] via `input_filled_at`.
+    ///
+    /// Rejects (never truncates) templates exceeding [`MAX_INPUT_BYTES`], leaving `self.input`
+    /// and `self.cursor` unchanged and returning `false`.
+    pub fn set_input_text(&mut self, text: String, now: Instant) -> bool {
         if text.len() > MAX_INPUT_BYTES {
-            let mut end = MAX_INPUT_BYTES;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
+            self.push_log(
+                LogLevel::Warn,
+                format!("Command template exceeded {MAX_INPUT_BYTES}-byte input limit; rejected."),
+            );
+            return false;
         }
         self.input = text;
         self.cursor = self.input.len();
+        self.input_filled_at = Some(now);
         self.input_cap_warned = false;
         self.history_index = None;
         self.history_draft = None;
+        true
     }
 
     /// Returns all known pen slugs in sorted order from the dashboard snapshot.
@@ -458,6 +524,7 @@ impl TuiState {
         {
             self.active_pen = Some(slug.to_owned());
             self.admin_selected = 0;
+            self.admin_selected_key = None;
             true
         } else {
             false
@@ -469,6 +536,7 @@ impl TuiState {
         let slug = self.snapshot.dashboard.pens.get(index)?.pen_slug.clone();
         self.active_pen = Some(slug.clone());
         self.admin_selected = 0;
+        self.admin_selected_key = None;
         Some(slug)
     }
 
@@ -488,6 +556,7 @@ impl TuiState {
         let slug = pens[next_idx].pen_slug.clone();
         self.active_pen = Some(slug.clone());
         self.admin_selected = 0;
+        self.admin_selected_key = None;
         Some(slug)
     }
 
@@ -507,6 +576,7 @@ impl TuiState {
         let slug = pens[prev_idx].pen_slug.clone();
         self.active_pen = Some(slug.clone());
         self.admin_selected = 0;
+        self.admin_selected_key = None;
         Some(slug)
     }
 
@@ -602,6 +672,7 @@ impl TuiState {
     /// Takes the current input line, resets the buffer/cursor/history navigation, and returns it.
     pub fn take_input(&mut self) -> String {
         self.cursor = 0;
+        self.input_filled_at = None;
         self.input_cap_warned = false;
         self.history_index = None;
         self.history_draft = None;
@@ -720,6 +791,7 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
                 )
             };
             entries.push(AdminOverlayEntry {
+                key: format!("member:{}", m.device_pubkey_hex),
                 section: AdminOverlaySection::Members,
                 tag,
                 primary: handle,
@@ -744,6 +816,7 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
             };
             let secondary = (!name.is_empty() && name != slug).then_some(name);
             entries.push(AdminOverlayEntry {
+                key: format!("share:{}", s.fqdn),
                 section: AdminOverlaySection::Shares,
                 tag,
                 primary: slug,
@@ -764,6 +837,7 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
             let prefix =
                 sanitize_single_line(&item.invite_id_hex[..12.min(item.invite_id_hex.len())]);
             entries.push(AdminOverlayEntry {
+                key: format!("pending:{}:{}", item.pen_slug, item.invite_id_hex),
                 section: AdminOverlaySection::PendingApprovals,
                 tag: if item.approved_is_host {
                     "[REQ!]"

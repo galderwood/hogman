@@ -15,7 +15,7 @@ use crate::ops::{PreparedApproveInvite, SAS_VERIFY_CODE_WARNING};
 
 use super::app::{
     DoorController, DoorEvent, DoorFuture, check_tui_panicked, drain_door_events_at,
-    handle_key_event_at, handle_mouse_event, handle_paste_event,
+    handle_key_event_at, handle_mouse_event, handle_mouse_event_at, handle_paste_event,
 };
 use super::commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
@@ -1297,7 +1297,7 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
     assert!(state.pending_confirm.is_none());
 
     // 2. Esc closes overlay without modifying input.
-    state.set_input_text("draft".to_owned());
+    assert!(state.set_input_text("draft".to_owned(), now));
     let _ = handle_key_event_at(
         &mut state,
         &ctx,
@@ -1319,7 +1319,11 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
         .hit_targets
         .iter()
         .find_map(|t| match t {
-            HitTarget::AdminOverlayRow { rect, index } if *index == 0 => Some(*rect),
+            HitTarget::AdminOverlayRow { rect, key }
+                if key == &format!("member:{}", "aa".repeat(32)) =>
+            {
+                Some(*rect)
+            }
             _ => None,
         })
         .expect("overlay row hit target");
@@ -1330,7 +1334,7 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
         modifiers: KeyModifiers::NONE,
     };
     assert_eq!(
-        handle_mouse_event(&mut state, click, &out),
+        handle_mouse_event_at(&mut state, click, &out, now),
         CommandOutcome::None
     );
     assert!(!state.admin_overlay_open);
@@ -1343,7 +1347,7 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
         .hit_targets
         .iter()
         .find_map(|t| match t {
-            HitTarget::PenTab { rect, index } if *index == 1 => Some(*rect),
+            HitTarget::PenTab { rect, pen_slug } if pen_slug == "pen-b" => Some(*rect),
             _ => None,
         })
         .expect("pen tab 2 hit target");
@@ -1386,4 +1390,220 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
     )
     .await;
     assert!(!state.admin_overlay_open);
+}
+
+#[tokio::test]
+async fn overlay_enter_fill_debounces_immediate_submit_and_rejects_oversize_template() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let cfg = crate::config::HogmanConfig::default();
+    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
+    let ctx = CommandContext {
+        state_dir: &dir,
+        using_default_state_dir: false,
+        allow_insecure_http: false,
+        config: &cfg,
+    };
+    let t0 = Instant::now();
+
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].shares = vec![AdminShareView {
+        share_slug: "immich".to_owned(),
+        subpen_slug: None,
+        fqdn: "immich--homepen.p.example.net".to_owned(),
+        display_name: "Immich".to_owned(),
+        cert_status: Some("ready".to_owned()),
+    }];
+
+    // Open overlay, move to the `immich` share row (after 2 members -> index 2), press Enter.
+    assert!(state.open_admin_overlay());
+    state.admin_select_next();
+    state.admin_select_next();
+    assert_eq!(
+        state.admin_selected_key.as_deref(),
+        Some("share:immich--homepen.p.example.net")
+    );
+    let outcome =
+        handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, t0).await;
+    assert_eq!(outcome, CommandOutcome::None);
+    assert!(!state.admin_overlay_open);
+    assert_eq!(state.input, "/unshare immich");
+    assert_eq!(state.input_filled_at, Some(t0));
+
+    // Immediate second Enter (< 500ms) MUST NOT execute or clear state.input.
+    let outcome_early = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        t0 + Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(outcome_early, CommandOutcome::None);
+    assert_eq!(state.input, "/unshare immich");
+    assert_eq!(state.history.len(), 0);
+
+    // After >= 500ms, Enter submits cleanly and clears input_filled_at.
+    let outcome_ready = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        t0 + CONFIRM_ENTER_DEBOUNCE,
+    )
+    .await;
+    assert_eq!(outcome_ready, CommandOutcome::None);
+    assert!(state.input.is_empty());
+    assert!(state.input_filled_at.is_none());
+    assert_eq!(state.history, vec!["/unshare immich".to_owned()]);
+
+    // L1: set_input_text rejects (> MAX_INPUT_BYTES) without truncating or overwriting input.
+    assert!(state.set_input_text("keep-me".to_owned(), t0));
+    let before_cursor = state.cursor;
+    let oversized = "x".repeat(MAX_INPUT_BYTES + 10);
+    assert!(!state.set_input_text(oversized, t0 + Duration::from_secs(1)));
+    assert_eq!(state.input, "keep-me");
+    assert_eq!(state.cursor, before_cursor);
+    assert!(state.log_lines.iter().any(|l| {
+        l.level == LogLevel::Warn
+            && l.text
+                .contains("Command template exceeded 4096-byte input limit; rejected.")
+    }));
+}
+
+#[tokio::test]
+async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_removals() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let cfg = crate::config::HogmanConfig::default();
+    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
+    let ctx = CommandContext {
+        state_dir: &dir,
+        using_default_state_dir: false,
+        allow_insecure_http: false,
+        config: &cfg,
+    };
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    let share_a = AdminShareView {
+        share_slug: "alpha".to_owned(),
+        subpen_slug: None,
+        fqdn: "alpha--homepen.p.example.net".to_owned(),
+        display_name: "Alpha".to_owned(),
+        cert_status: Some("ready".to_owned()),
+    };
+    let share_b = AdminShareView {
+        share_slug: "beta".to_owned(),
+        subpen_slug: None,
+        fqdn: "beta--homepen.p.example.net".to_owned(),
+        display_name: "Beta".to_owned(),
+        cert_status: Some("ready".to_owned()),
+    };
+
+    // 1. Render overlay with [alpha, beta], then reorder snapshot to [beta, alpha] and click alpha's HitTarget.
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].shares = vec![share_a.clone(), share_b.clone()];
+    state.open_admin_overlay();
+    let (_, out) = render_with_output_to_terminal(100, 30, &state, &theme);
+    let alpha_rect = out
+        .hit_targets
+        .iter()
+        .find_map(|t| match t {
+            HitTarget::AdminOverlayRow { rect, key }
+                if key == "share:alpha--homepen.p.example.net" =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("alpha overlay hit target");
+
+    let mut reordered = state.snapshot.clone();
+    reordered.dashboard.pens[0].shares = vec![share_b.clone(), share_a.clone()];
+    state.apply_snapshot(reordered);
+
+    let click_alpha = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: alpha_rect.x,
+        row: alpha_rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        handle_mouse_event_at(&mut state, click_alpha, &out, now),
+        CommandOutcome::None
+    );
+    assert_eq!(state.input, "/unshare alpha");
+
+    // 2. Keyboard selection tracks stable key across reorder on apply_snapshot.
+    state.take_input();
+    state.open_admin_overlay();
+    state.admin_select_home();
+    // Move to index 2 (currently share_b in [m1, m2, share_b, share_a]).
+    state.admin_select_next();
+    state.admin_select_next();
+    assert_eq!(
+        state.admin_selected_key.as_deref(),
+        Some("share:beta--homepen.p.example.net")
+    );
+    let mut reordered_back = state.snapshot.clone();
+    reordered_back.dashboard.pens[0].shares = vec![share_a.clone(), share_b.clone()];
+    state.apply_snapshot(reordered_back);
+    assert_eq!(state.admin_selected, 3);
+    assert_eq!(
+        state.admin_selected_key.as_deref(),
+        Some("share:beta--homepen.p.example.net")
+    );
+    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
+    assert_eq!(state.input, "/unshare beta");
+
+    // 3. Removing the selected share refuses on Enter rather than filling the wrong item.
+    state.take_input();
+    state.open_admin_overlay();
+    assert_eq!(
+        state.admin_selected_key.as_deref(),
+        Some("share:beta--homepen.p.example.net")
+    );
+    let mut removed = state.snapshot.clone();
+    removed.dashboard.pens[0].shares = vec![share_a];
+    state.apply_snapshot(removed);
+    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
+    assert!(
+        state.input.is_empty(),
+        "removed key must never fill another row"
+    );
+    assert!(state.log_lines.iter().any(|l| {
+        l.text
+            .contains("Selection changed after refresh — try again.")
+    }));
+
+    // 4. Removing a pen tab between render and click refuses safely.
+    let mut mp = sample_multi_pen_state();
+    let (_, mp_out) = render_with_output_to_terminal(80, 24, &mp, &theme);
+    let tab_b = mp_out
+        .hit_targets
+        .iter()
+        .find_map(|t| match t {
+            HitTarget::PenTab { rect, pen_slug } if pen_slug == "pen-b" => Some(*rect),
+            _ => None,
+        })
+        .expect("pen-b tab target");
+    let mut mp_removed = mp.snapshot.clone();
+    mp_removed.dashboard.pens.retain(|p| p.pen_slug != "pen-b");
+    mp.apply_snapshot(mp_removed);
+    let click_tab_b = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tab_b.x,
+        row: tab_b.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        handle_mouse_event_at(&mut mp, click_tab_b, &mp_out, now),
+        CommandOutcome::None
+    );
+    assert_eq!(mp.active_pen.as_deref(), Some("pen-a"));
+    assert!(mp.log_lines.iter().any(|l| {
+        l.text
+            .contains("Selection changed after refresh — try again.")
+    }));
 }

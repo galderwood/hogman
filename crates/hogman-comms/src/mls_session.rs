@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor, Write};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -17,12 +17,16 @@ use openmls::prelude::{
     tls_codec::Deserialize as _, tls_codec::Serialize as _,
 };
 use openmls_traits::storage::StorageProvider;
-use serde_bytes::ByteBuf;
-use zeroize::{Zeroize, Zeroizing};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_bytes::Bytes;
+use zeroize::Zeroizing;
 
 use crate::crypto_provider::AwsLcOpenMlsProvider;
-use crate::envelope::{CommsMessage, MlsRoomId};
-use crate::identity::{CommsAuthority, CommsCredential, Layer0DeviceSigner, RoomScope};
+use crate::envelope::{CommsMessage, MlsRoomId, derive_mls_room_id};
+use crate::identity::{
+    CommsAuthority, CommsCredential, Layer0DeviceSigner, RoomScope, encode_room_scope,
+};
 use crate::storage::{StorageEntries, ZeroizingStorage, encode_storage_id};
 use crate::{
     COMMS_CIPHERSUITE, COMMS_PROTOCOL_VERSION, COMMS_STATE_AAD_DOMAIN, COMMS_STATE_KEY_CONTEXT,
@@ -31,6 +35,12 @@ use crate::{
 
 /// Maximum number of past epoch secrets retained for out-of-order message decryption.
 const MAX_PAST_EPOCHS: usize = 4;
+
+/// Maximum number of pending MLS proposals accepted within a single epoch.
+pub const MAX_PENDING_PROPOSALS_PER_EPOCH: usize = 64;
+
+/// Maximum total serialized byte budget for pending MLS proposals within a single epoch (1 MiB).
+pub const MAX_PENDING_PROPOSAL_BYTES: usize = 1024 * 1024;
 
 /// Length of the 2-byte big-endian state format version prefix.
 const STATE_VERSION_LEN: usize = 2;
@@ -47,14 +57,13 @@ const STATE_TAG_LEN: usize = 16;
 /// Combined byte length of `[version(2) || generation(8) || nonce(24)]` header.
 const STATE_HEADER_LEN: usize = STATE_VERSION_LEN + STATE_GENERATION_LEN + STATE_NONCE_LEN;
 
-/// Wire element used for canonical CBOR serialization of [`StorageEntries`].
-type EncodedStorageEntry = (String, ByteBuf, ByteBuf);
-
 /// An active or inactive RFC 9420 MLS room bound to a Hogman [`MlsRoomId`] and [`RoomScope`].
 pub struct CommsGroup {
+    mls: MlsGroup,
     room_id: MlsRoomId,
     scope: RoomScope,
-    mls: MlsGroup,
+    last_generation: u64,
+    pending_proposal_bytes: usize,
 }
 
 impl fmt::Debug for CommsGroup {
@@ -62,6 +71,7 @@ impl fmt::Debug for CommsGroup {
         f.debug_struct("CommsGroup")
             .field("room_id", &self.room_id)
             .field("scope", &self.scope)
+            .field("last_generation", &self.last_generation)
             .field("epoch", &self.epoch())
             .field("member_count", &self.member_count())
             .finish_non_exhaustive()
@@ -79,6 +89,12 @@ impl CommsGroup {
     #[inline]
     pub fn scope(&self) -> &RoomScope {
         &self.scope
+    }
+
+    /// Returns the highest state snapshot generation exported or loaded for this room.
+    #[inline]
+    pub fn last_generation(&self) -> u64 {
+        self.last_generation
     }
 
     /// Returns the current MLS epoch number.
@@ -187,7 +203,11 @@ impl CommsMlsEngine {
 
     /// Generates a fresh MLS `KeyPackage` bound to this engine's credential and
     /// stores its private key material in the engine's OpenMLS provider storage.
+    ///
+    /// Fails closed once this engine is bound to a room so unused `KeyPackage`
+    /// material cannot accumulate in memory.
     pub fn generate_key_package(&self) -> Result<Vec<u8>> {
+        self.ensure_unbound_engine()?;
         let bundle = KeyPackage::builder()
             .build(
                 COMMS_CIPHERSUITE,
@@ -200,6 +220,12 @@ impl CommsMlsEngine {
             .key_package()
             .tls_serialize_detached()
             .map_err(|_| CommsError::Mls("serialize MLS KeyPackage failed".to_owned()))
+    }
+
+    /// Removes unused `KeyPackage` entries and any `EncryptionKeyPair` not
+    /// owned by `group` from this engine's zeroizing OpenMLS storage.
+    pub fn prune_unused_key_packages(&self, group: &CommsGroup) -> Result<usize> {
+        prune_unused_key_packages_for_mls(&self.provider, &group.mls)
     }
 
     /// Deserializes (rejecting trailing bytes), cryptographically validates, and
@@ -219,17 +245,21 @@ impl CommsMlsEngine {
         Ok((kp, cred))
     }
 
-    /// Creates a new MLS room with this engine as the sole initial member.
+    /// Creates a new MLS room with this engine as the sole initial member,
+    /// deriving the immutable [`MlsRoomId`] from `(context_id, room_salt, &scope)`.
     ///
-    /// Fails closed if this engine is already bound to a room.
+    /// Fails closed if this engine is already bound to a room, and prunes any
+    /// unused pre-bind `KeyPackage` entries immediately after creation.
     pub fn create_room(
         &self,
-        room_id: MlsRoomId,
+        context_id: &[u8],
+        room_salt: &[u8; 32],
         scope: RoomScope,
         authority: &dyn CommsAuthority,
     ) -> Result<CommsGroup> {
         self.ensure_unbound_engine()?;
         self.verify_self_authorized(&scope, authority)?;
+        let room_id = derive_mls_room_id(context_id, room_salt, &scope)?;
         let config = create_config();
         let mls_group_id = openmls::group::GroupId::from_slice(room_id.as_bytes());
         let mls = MlsGroup::new_with_group_id(
@@ -240,10 +270,13 @@ impl CommsMlsEngine {
             self.signer.credential_with_key(),
         )
         .map_err(|_| CommsError::Mls("create MLS room failed".to_owned()))?;
+        prune_unused_key_packages_for_mls(&self.provider, &mls)?;
         Ok(CommsGroup {
+            mls,
             room_id,
             scope,
-            mls,
+            last_generation: 0,
+            pending_proposal_bytes: 0,
         })
     }
 
@@ -291,6 +324,7 @@ impl CommsMlsEngine {
             .mls
             .merge_pending_commit(&self.provider)
             .map_err(|_| CommsError::Mls("merge pending add commit failed".to_owned()))?;
+        group.pending_proposal_bytes = 0;
         let commit_tls = commit_msg
             .tls_serialize_detached()
             .map_err(|_| CommsError::Mls("serialize MLS commit failed".to_owned()))?;
@@ -305,17 +339,23 @@ impl CommsMlsEngine {
     }
 
     /// Joins an existing MLS room from a TLS-encoded `Welcome` message after
-    /// verifying single-room engine isolation, room ID, ciphersuite, capacity,
-    /// and every member leaf against `authority`.
+    /// deriving the expected [`MlsRoomId`] from `(context_id, room_salt, &scope)`
+    /// and verifying single-room engine isolation, room ID, ciphersuite,
+    /// capacity, and every member leaf against `authority`.
+    ///
+    /// Prunes any unused pre-join `KeyPackage` entries immediately after
+    /// finalizing the joined group.
     pub fn join_from_welcome(
         &self,
         welcome_tls: &[u8],
-        expected_room_id: MlsRoomId,
+        context_id: &[u8],
+        room_salt: &[u8; 32],
         scope: RoomScope,
         authority: &dyn CommsAuthority,
     ) -> Result<CommsGroup> {
         self.ensure_unbound_engine()?;
         self.verify_self_authorized(&scope, authority)?;
+        let expected_room_id = derive_mls_room_id(context_id, room_salt, &scope)?;
         let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_tls)
             .map_err(|_| CommsError::Mls("invalid MLS Welcome TLS encoding".to_owned()))?;
         let welcome = match msg_in.extract() {
@@ -369,11 +409,14 @@ impl CommsMlsEngine {
         let mls = staged
             .into_group(&self.provider)
             .map_err(|_| CommsError::Mls("finalize MLS group from Welcome failed".to_owned()))?;
+        prune_unused_key_packages_for_mls(&self.provider, &mls)?;
 
         Ok(CommsGroup {
+            mls,
             room_id: expected_room_id,
             scope,
-            mls,
+            last_generation: 0,
+            pending_proposal_bytes: 0,
         })
     }
 
@@ -482,13 +525,23 @@ impl CommsMlsEngine {
                     group,
                     authority,
                 )?;
-                if group.mls.pending_proposals().count() >= MAX_COMMS_ROOM_DEVICES {
+                if group.mls.pending_proposals().count() >= MAX_PENDING_PROPOSALS_PER_EPOCH {
                     return Err(CommsError::RoomFull);
                 }
+                let next_pending_bytes = group
+                    .pending_proposal_bytes
+                    .checked_add(mls_bytes.len())
+                    .filter(|&b| b <= MAX_PENDING_PROPOSAL_BYTES)
+                    .ok_or_else(|| {
+                        CommsError::InvalidMessage(
+                            "pending proposal byte budget exceeded".to_owned(),
+                        )
+                    })?;
                 group
                     .mls
                     .store_pending_proposal(self.provider.storage(), *queued)
                     .map_err(|_| CommsError::Mls("store pending MLS proposal failed".to_owned()))?;
+                group.pending_proposal_bytes = next_pending_bytes;
                 Ok(ProcessedCommsEvent::ProposalQueued {
                     sender: sender_cred,
                 })
@@ -560,33 +613,37 @@ impl CommsMlsEngine {
             .mls
             .merge_pending_commit(&self.provider)
             .map_err(|_| CommsError::Mls("merge pending remove commit failed".to_owned()))?;
+        group.pending_proposal_bytes = 0;
         let commit_tls = commit_msg
             .tls_serialize_detached()
             .map_err(|_| CommsError::Mls("serialize MLS remove commit failed".to_owned()))?;
         Ok(Some(commit_tls))
     }
 
-    /// Deterministically serializes and encrypts this engine's single-group
-    /// OpenMLS storage using a BLAKE3-derived key and AAD bound to
-    /// `(sk_transport, group_id, room_id, scope, generation)`.
+    /// Deterministically serializes and encrypts `group`'s single-group OpenMLS
+    /// storage using a BLAKE3-derived key and AAD bound to
+    /// `(sk_transport, group_id, room_id, scope, next_generation)`.
     ///
     /// Wire format:
     /// `[version(2 BE) || generation(8 BE) || nonce(24) || xchacha20poly1305_ciphertext_with_tag]`.
     ///
     /// # Isolation & anti-rollback
     ///
-    /// Each [`CommsMlsEngine`] holds at most one room, and only entries
-    /// belonging to `room_id` (plus its own leaf encryption key pairs) are
-    /// exported. `KeyPackage` and `Psk` entries are never exported.
-    /// `generation` is authenticated inside the AEAD AAD; callers persist the
-    /// highest accepted generation externally and pass it as `min_generation`
-    /// to [`Self::import_encrypted_storage`].
-    pub fn export_encrypted_storage(
-        &self,
-        room_id: MlsRoomId,
-        scope: &RoomScope,
-        generation: u64,
-    ) -> Result<Vec<u8>> {
+    /// `group.last_generation` is incremented monotonically on each successful
+    /// export using checked addition, and the returned `(blob, next_generation)`
+    /// carries that generation inside both the header and AEAD AAD. `KeyPackage`
+    /// and `Psk` entries are never exported.
+    ///
+    /// **Caller persistence contract:** The caller's persistent state store
+    /// (PR 2c daemon/CLI) MUST atomically persist the per-room `last_generation`
+    /// high-water mark alongside the state blob.
+    pub fn export_encrypted_storage(&self, group: &mut CommsGroup) -> Result<(Vec<u8>, u64)> {
+        let next_gen = group
+            .last_generation
+            .checked_add(1)
+            .ok_or_else(|| CommsError::Storage("state generation overflow".to_owned()))?;
+
+        let room_id = group.room_id;
         let mls_group_id = openmls::group::GroupId::from_slice(room_id.as_bytes());
         let mls = MlsGroup::load(self.provider.storage(), &mls_group_id)
             .map_err(|_| CommsError::Storage("load MLS group failed".to_owned()))?
@@ -605,26 +662,7 @@ impl CommsMlsEngine {
         }
         validate_group_context_extensions(mls.extensions())?;
 
-        let mut allowed_enc_keys = BTreeSet::new();
-        if let Some(own_leaf) = mls.own_leaf() {
-            allowed_enc_keys.insert(
-                encode_storage_id(own_leaf.encryption_key()).map_err(|_| {
-                    CommsError::Storage("encode MLS key identifier failed".to_owned())
-                })?,
-            );
-        }
-        let own_leaves: Vec<LeafNode> = self
-            .provider
-            .storage()
-            .own_leaf_nodes(&mls_group_id)
-            .map_err(|_| CommsError::Storage("read MLS own leaf nodes failed".to_owned()))?;
-        for leaf in &own_leaves {
-            allowed_enc_keys.insert(
-                encode_storage_id(leaf.encryption_key()).map_err(|_| {
-                    CommsError::Storage("encode MLS key identifier failed".to_owned())
-                })?,
-            );
-        }
+        let allowed_enc_keys = collect_allowed_enc_keys(&self.provider, &mls)?;
 
         // `Layer0DeviceSigner` keeps the Ed25519 signing key outside OpenMLS
         // storage, so no `SignatureKeyPair` entries should ever be exported.
@@ -647,9 +685,9 @@ impl CommsMlsEngine {
             self.signer.sk_transport(),
             &self.group_id(),
             &room_id,
-            scope,
+            &group.scope,
         )?;
-        let aad = state_aad(&self.group_id(), &room_id, scope, generation)?;
+        let aad = state_aad(&self.group_id(), &room_id, &group.scope, next_gen)?;
         let mut nonce = [0u8; STATE_NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -678,110 +716,100 @@ impl CommsMlsEngine {
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&COMMS_PROTOCOL_VERSION.to_be_bytes());
-        out.extend_from_slice(&generation.to_be_bytes());
+        out.extend_from_slice(&next_gen.to_be_bytes());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
-        Ok(out)
+        group.last_generation = next_gen;
+        Ok((out, next_gen))
     }
 
     /// Decrypts and restores an MLS engine, [`CommsGroup`], and authenticated
-    /// state `generation` previously saved by [`Self::export_encrypted_storage`].
+    /// state `generation` strictly newer than `min_generation`
+    /// (`generation > min_generation`).
     ///
-    /// AEAD decryption runs before validating `generation >= min_generation`,
+    /// Derives `expected_room_id` from `(context_id, room_salt, &scope)` and
+    /// runs AEAD decryption before checking `generation > min_generation`,
     /// ensuring tampered headers fail authentication rather than bypassing
-    /// rollback protection. Enforces single-group isolation and verifies the
-    /// local device remains authorized by `authority` (while permitting stale
-    /// peer leaves so callers can invoke [`Self::remove_unauthorized_members`]).
+    /// rollback protection. For same-generation crash-restart recovery, use
+    /// [`Self::reload_current_encrypted_storage`].
+    ///
+    /// **Caller persistence contract:** The caller's persistent state store
+    /// (PR 2c daemon/CLI) MUST atomically persist the per-room `last_generation`
+    /// high-water mark alongside the state blob.
+    #[allow(clippy::too_many_arguments)]
     pub fn import_encrypted_storage(
         local_device_secret: &Ed25519SecretKey,
         group_id: GroupId,
-        room_id: MlsRoomId,
+        context_id: &[u8],
+        room_salt: &[u8; 32],
         scope: RoomScope,
         min_generation: u64,
         authority: &dyn CommsAuthority,
         blob: &[u8],
     ) -> Result<(Self, CommsGroup, u64)> {
-        if blob.len() > MAX_LOCAL_STATE_BYTES {
-            return Err(CommsError::Storage(
-                "encrypted MLS state exceeds maximum allowed size".to_owned(),
-            ));
-        }
-        if blob.len() < STATE_HEADER_LEN + STATE_TAG_LEN {
-            return Err(CommsError::Storage(
-                "encrypted MLS state blob is truncated".to_owned(),
-            ));
-        }
-        let version = u16::from_be_bytes([blob[0], blob[1]]);
-        if version != COMMS_PROTOCOL_VERSION {
-            return Err(CommsError::Storage(
-                "unsupported encrypted MLS state version".to_owned(),
-            ));
-        }
-
-        let gen_end = STATE_VERSION_LEN + STATE_GENERATION_LEN;
-        let gen_bytes: [u8; STATE_GENERATION_LEN] = blob[STATE_VERSION_LEN..gen_end]
-            .try_into()
-            .map_err(|_| CommsError::Storage("invalid state generation length".to_owned()))?;
-        let generation = u64::from_be_bytes(gen_bytes);
-        let nonce: [u8; STATE_NONCE_LEN] = blob[gen_end..STATE_HEADER_LEN]
-            .try_into()
-            .map_err(|_| CommsError::Storage("invalid state nonce length".to_owned()))?;
-        let ciphertext = &blob[STATE_HEADER_LEN..];
-
-        let key = derive_state_key(local_device_secret, &group_id, &room_id, &scope)?;
-        let aad = state_aad(&group_id, &room_id, &scope, generation)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
-            .map_err(|_| CommsError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    &XNonce::from(nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| CommsError::Storage("MLS state AEAD decryption failed".to_owned()))?,
-        );
-
-        if generation < min_generation {
-            return Err(CommsError::Storage(
-                "encrypted MLS state rollback rejected".to_owned(),
-            ));
-        }
-
-        let entries = decode_storage_entries(plaintext.as_slice())?;
-        let mls_group_id = openmls::group::GroupId::from_slice(room_id.as_bytes());
-        let storage = ZeroizingStorage::from_single_group_entries(entries, &mls_group_id)
-            .map_err(|_| CommsError::Storage("invalid MLS state snapshot".to_owned()))?;
-        let provider = AwsLcOpenMlsProvider::with_storage(storage);
-        let mls = MlsGroup::load(provider.storage(), &mls_group_id)
-            .map_err(|_| CommsError::Storage("load MLS group failed".to_owned()))?
-            .ok_or_else(|| {
-                CommsError::Storage("encrypted MLS state does not contain expected room".to_owned())
-            })?;
-
-        if mls.group_id().as_slice() != room_id.as_bytes() {
-            return Err(CommsError::Storage(
-                "loaded MLS group_id does not match expected room_id".to_owned(),
-            ));
-        }
-        if mls.ciphersuite() != COMMS_CIPHERSUITE {
-            return Err(CommsError::Storage(
-                "loaded MLS group ciphersuite mismatch".to_owned(),
-            ));
-        }
-        validate_group_context_extensions(mls.extensions())?;
-
-        let signer = Layer0DeviceSigner::new(group_id, local_device_secret.clone());
-        let engine = Self { provider, signer };
-        engine.verify_self_authorized(&scope, authority)?;
-        let group = CommsGroup {
-            room_id,
+        let expected_room_id = derive_mls_room_id(context_id, room_salt, &scope)?;
+        import_encrypted_storage_inner(
+            local_device_secret,
+            group_id,
+            expected_room_id,
             scope,
-            mls,
-        };
-        Ok((engine, group, generation))
+            authority,
+            blob,
+            |generation| {
+                if generation <= min_generation {
+                    return Err(CommsError::Storage(
+                        "encrypted MLS state rollback rejected".to_owned(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Decrypts and restores the exact current persisted snapshot after a crash
+    /// or restart, requiring `expected_generation >= 1` and
+    /// `generation == expected_generation` after AEAD verification.
+    ///
+    /// Derives `expected_room_id` from `(context_id, room_salt, &scope)` and
+    /// enforces single-group isolation and local device authorization.
+    ///
+    /// **Caller persistence contract:** The caller's persistent state store
+    /// (PR 2c daemon/CLI) MUST atomically persist the per-room `last_generation`
+    /// high-water mark alongside the state blob.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reload_current_encrypted_storage(
+        local_device_secret: &Ed25519SecretKey,
+        group_id: GroupId,
+        context_id: &[u8],
+        room_salt: &[u8; 32],
+        scope: RoomScope,
+        expected_generation: u64,
+        authority: &dyn CommsAuthority,
+        blob: &[u8],
+    ) -> Result<(Self, CommsGroup)> {
+        if expected_generation == 0 {
+            return Err(CommsError::Storage(
+                "encrypted MLS state generation mismatch".to_owned(),
+            ));
+        }
+        let expected_room_id = derive_mls_room_id(context_id, room_salt, &scope)?;
+        let (engine, group, _gen) = import_encrypted_storage_inner(
+            local_device_secret,
+            group_id,
+            expected_room_id,
+            scope,
+            authority,
+            blob,
+            |generation| {
+                if generation != expected_generation {
+                    return Err(CommsError::Storage(
+                        "encrypted MLS state generation mismatch".to_owned(),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        Ok((engine, group))
     }
 
     fn ensure_unbound_engine(&self) -> Result<()> {
@@ -915,6 +943,7 @@ impl CommsMlsEngine {
             .mls
             .merge_staged_commit(&self.provider, staged)
             .map_err(|_| CommsError::Mls("MLS commit validation failed".to_owned()))?;
+        group.pending_proposal_bytes = 0;
 
         Ok(ProcessedCommsEvent::EpochAdvanced {
             new_epoch,
@@ -922,6 +951,150 @@ impl CommsMlsEngine {
             removed,
         })
     }
+}
+
+fn import_encrypted_storage_inner(
+    local_device_secret: &Ed25519SecretKey,
+    group_id: GroupId,
+    room_id: MlsRoomId,
+    scope: RoomScope,
+    authority: &dyn CommsAuthority,
+    blob: &[u8],
+    check_generation: impl FnOnce(u64) -> Result<()>,
+) -> Result<(CommsMlsEngine, CommsGroup, u64)> {
+    if blob.len() > MAX_LOCAL_STATE_BYTES {
+        return Err(CommsError::Storage(
+            "encrypted MLS state exceeds maximum allowed size".to_owned(),
+        ));
+    }
+    if blob.len() < STATE_HEADER_LEN + STATE_TAG_LEN {
+        return Err(CommsError::Storage(
+            "encrypted MLS state blob is truncated".to_owned(),
+        ));
+    }
+    let version = u16::from_be_bytes([blob[0], blob[1]]);
+    if version != COMMS_PROTOCOL_VERSION {
+        return Err(CommsError::Storage(
+            "unsupported encrypted MLS state version".to_owned(),
+        ));
+    }
+
+    let gen_end = STATE_VERSION_LEN + STATE_GENERATION_LEN;
+    let gen_bytes: [u8; STATE_GENERATION_LEN] = blob[STATE_VERSION_LEN..gen_end]
+        .try_into()
+        .map_err(|_| CommsError::Storage("invalid state generation length".to_owned()))?;
+    let generation = u64::from_be_bytes(gen_bytes);
+    let nonce: [u8; STATE_NONCE_LEN] = blob[gen_end..STATE_HEADER_LEN]
+        .try_into()
+        .map_err(|_| CommsError::Storage("invalid state nonce length".to_owned()))?;
+    let ciphertext = &blob[STATE_HEADER_LEN..];
+
+    let key = derive_state_key(local_device_secret, &group_id, &room_id, &scope)?;
+    let aad = state_aad(&group_id, &room_id, &scope, generation)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
+        .map_err(|_| CommsError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CommsError::Storage("MLS state AEAD decryption failed".to_owned()))?,
+    );
+
+    check_generation(generation)?;
+
+    let entries = decode_storage_entries(plaintext.as_slice())?;
+    let mls_group_id = openmls::group::GroupId::from_slice(room_id.as_bytes());
+    let storage = ZeroizingStorage::from_single_group_entries(entries, &mls_group_id)
+        .map_err(|_| CommsError::Storage("invalid MLS state snapshot".to_owned()))?;
+    let provider = AwsLcOpenMlsProvider::with_storage(storage);
+    let mls = MlsGroup::load(provider.storage(), &mls_group_id)
+        .map_err(|_| CommsError::Storage("load MLS group failed".to_owned()))?
+        .ok_or_else(|| {
+            CommsError::Storage("encrypted MLS state does not contain expected room".to_owned())
+        })?;
+
+    if mls.group_id().as_slice() != room_id.as_bytes() {
+        return Err(CommsError::Storage(
+            "loaded MLS group_id does not match expected room_id".to_owned(),
+        ));
+    }
+    if mls.ciphersuite() != COMMS_CIPHERSUITE {
+        return Err(CommsError::Storage(
+            "loaded MLS group ciphersuite mismatch".to_owned(),
+        ));
+    }
+    validate_group_context_extensions(mls.extensions())?;
+    let pending_proposal_bytes = compute_pending_proposal_bytes(&mls)?;
+
+    let signer = Layer0DeviceSigner::new(group_id, local_device_secret.clone());
+    let engine = CommsMlsEngine { provider, signer };
+    engine.verify_self_authorized(&scope, authority)?;
+    let group = CommsGroup {
+        mls,
+        room_id,
+        scope,
+        last_generation: generation,
+        pending_proposal_bytes,
+    };
+    Ok((engine, group, generation))
+}
+
+fn collect_allowed_enc_keys(
+    provider: &AwsLcOpenMlsProvider,
+    mls: &MlsGroup,
+) -> Result<BTreeSet<Vec<u8>>> {
+    let mut allowed_enc_keys = BTreeSet::new();
+    if let Some(own_leaf) = mls.own_leaf() {
+        allowed_enc_keys.insert(
+            encode_storage_id(own_leaf.encryption_key())
+                .map_err(|_| CommsError::Storage("encode MLS key identifier failed".to_owned()))?,
+        );
+    }
+    let own_leaves: Vec<LeafNode> = provider
+        .storage()
+        .own_leaf_nodes(mls.group_id())
+        .map_err(|_| CommsError::Storage("read MLS own leaf nodes failed".to_owned()))?;
+    for leaf in &own_leaves {
+        allowed_enc_keys.insert(
+            encode_storage_id(leaf.encryption_key())
+                .map_err(|_| CommsError::Storage("encode MLS key identifier failed".to_owned()))?,
+        );
+    }
+    Ok(allowed_enc_keys)
+}
+
+fn prune_unused_key_packages_for_mls(
+    provider: &AwsLcOpenMlsProvider,
+    mls: &MlsGroup,
+) -> Result<usize> {
+    let keep_enc_keys = collect_allowed_enc_keys(provider, mls)?;
+    provider
+        .storage()
+        .prune_unused_key_packages(&keep_enc_keys)
+        .map_err(|_| CommsError::Storage("prune unused MLS KeyPackages failed".to_owned()))
+}
+
+fn compute_pending_proposal_bytes(mls: &MlsGroup) -> Result<usize> {
+    let mut total = 0usize;
+    for queued in mls.pending_proposals() {
+        let len = queued
+            .proposal()
+            .tls_serialize_detached()
+            .map_err(|_| CommsError::Storage("serialize pending MLS proposal failed".to_owned()))?
+            .len();
+        total = total
+            .checked_add(len)
+            .filter(|&b| b <= MAX_PENDING_PROPOSAL_BYTES)
+            .ok_or_else(|| {
+                CommsError::Storage("pending proposal byte budget exceeded".to_owned())
+            })?;
+    }
+    Ok(total)
 }
 
 fn create_config() -> MlsGroupCreateConfig {
@@ -1004,7 +1177,7 @@ fn validate_add_proposal(
 fn validate_group_context_extensions(extensions: &Extensions<GroupContext>) -> Result<()> {
     if extensions.iter().next().is_some() {
         return Err(CommsError::Mls(
-            "unexpected MLS GroupContext extension".to_owned(),
+            "MLS GroupContext extensions are forbidden".to_owned(),
         ));
     }
     Ok(())
@@ -1103,32 +1276,77 @@ fn validate_proposal_allowed(
     }
 }
 
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "CBOR size overflow"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ZeroizingByteBuf(Zeroizing<Vec<u8>>);
+
+impl<'de> Deserialize<'de> for ZeroizingByteBuf {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ZeroizingByteBufVisitor;
+
+        impl Visitor<'_> for ZeroizingByteBufVisitor {
+            type Value = ZeroizingByteBuf;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a byte string")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingByteBuf(Zeroizing::new(v.to_vec())))
+            }
+
+            fn visit_byte_buf<E: de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingByteBuf(Zeroizing::new(v)))
+            }
+        }
+
+        deserializer.deserialize_byte_buf(ZeroizingByteBufVisitor)
+    }
+}
+
 fn encode_storage_entries(entries: StorageEntries) -> Result<Zeroizing<Vec<u8>>> {
-    let mut encoded: Vec<EncodedStorageEntry> = Vec::with_capacity(entries.len());
-    for ((label, key_bytes), value) in entries {
-        encoded.push((
-            label,
-            ByteBuf::from(key_bytes),
-            ByteBuf::from(value.to_vec()),
-        ));
-    }
-    let mut plaintext = Zeroizing::new(Vec::new());
-    let encode_res = ciborium::ser::into_writer(&encoded, &mut *plaintext);
-    for (_, _, value) in &mut encoded {
-        value.as_mut_slice().zeroize();
-    }
-    encode_res.map_err(|_| CommsError::Storage("CBOR encode MLS storage failed".to_owned()))?;
+    let encoded: Vec<(&str, &Bytes, &Bytes)> = entries
+        .iter()
+        .map(|((label, key_bytes), value)| {
+            (
+                label.as_str(),
+                Bytes::new(key_bytes.as_slice()),
+                Bytes::new(value.as_slice()),
+            )
+        })
+        .collect();
+    let mut counter = ByteCounter(0);
+    ciborium::ser::into_writer(&encoded, &mut counter)
+        .map_err(|_| CommsError::Storage("CBOR encode MLS storage failed".to_owned()))?;
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(counter.0));
+    ciborium::ser::into_writer(&encoded, &mut *plaintext)
+        .map_err(|_| CommsError::Storage("CBOR encode MLS storage failed".to_owned()))?;
     Ok(plaintext)
 }
 
 fn decode_storage_entries(plaintext: &[u8]) -> Result<StorageEntries> {
     let mut cursor = Cursor::new(plaintext);
-    let mut decoded: Vec<EncodedStorageEntry> = ciborium::de::from_reader(&mut cursor)
-        .map_err(|_| CommsError::Storage("CBOR decode MLS storage failed".to_owned()))?;
+    let decoded: Vec<(String, serde_bytes::ByteBuf, ZeroizingByteBuf)> =
+        ciborium::de::from_reader(&mut cursor)
+            .map_err(|_| CommsError::Storage("CBOR decode MLS storage failed".to_owned()))?;
     if cursor.position() as usize != plaintext.len() {
-        for (_, _, value) in &mut decoded {
-            value.as_mut_slice().zeroize();
-        }
         return Err(CommsError::Storage(
             "trailing bytes after CBOR MLS storage entries".to_owned(),
         ));
@@ -1136,58 +1354,23 @@ fn decode_storage_entries(plaintext: &[u8]) -> Result<StorageEntries> {
 
     let mut entries = StorageEntries::new();
     let mut prev_key: Option<(String, Vec<u8>)> = None;
-    let mut iter = decoded.into_iter();
-    while let Some((label, key_buf, val_buf)) = iter.next() {
+    for (label, key_buf, val_buf) in decoded {
         let key = (label, key_buf.into_vec());
-        let val = Zeroizing::new(val_buf.into_vec());
         if let Some(prev) = &prev_key
             && key <= *prev
         {
-            for (_, _, mut rem_val) in iter {
-                rem_val.as_mut_slice().zeroize();
-            }
             return Err(CommsError::Storage(
                 "non-canonical MLS storage entry ordering".to_owned(),
             ));
         }
         prev_key = Some(key.clone());
-        if entries.insert(key, val).is_some() {
-            for (_, _, mut rem_val) in iter {
-                rem_val.as_mut_slice().zeroize();
-            }
+        if entries.insert(key, val_buf.0).is_some() {
             return Err(CommsError::Storage(
                 "duplicate MLS storage entry".to_owned(),
             ));
         }
     }
     Ok(entries)
-}
-
-fn encode_room_scope(scope: &RoomScope) -> Result<Vec<u8>> {
-    match scope {
-        RoomScope::PenWide => Ok(vec![0x01]),
-        RoomScope::SubPen(sp_id) => {
-            let mut out = Vec::with_capacity(1 + sp_id.as_bytes().len());
-            out.push(0x02);
-            out.extend_from_slice(sp_id.as_bytes());
-            Ok(out)
-        }
-        RoomScope::DirectMessage { member_a, member_b } => {
-            let a_len = u16::try_from(member_a.len()).map_err(|_| {
-                CommsError::InvalidTarget("direct message handle exceeds maximum length".to_owned())
-            })?;
-            let b_len = u16::try_from(member_b.len()).map_err(|_| {
-                CommsError::InvalidTarget("direct message handle exceeds maximum length".to_owned())
-            })?;
-            let mut out = Vec::with_capacity(1 + 2 + member_a.len() + 2 + member_b.len());
-            out.push(0x03);
-            out.extend_from_slice(&a_len.to_be_bytes());
-            out.extend_from_slice(member_a.as_bytes());
-            out.extend_from_slice(&b_len.to_be_bytes());
-            out.extend_from_slice(member_b.as_bytes());
-            Ok(out)
-        }
-    }
 }
 
 fn derive_state_key(
@@ -1276,7 +1459,7 @@ mod tests {
     #[test]
     fn room_lifecycle_encrypt_decrypt_and_storage_roundtrip() {
         let pen = GroupId::from_bytes([0x11; 32]);
-        let room_id = MlsRoomId::from_bytes([0x22; 32]);
+        let salt = [0x22; 32];
         let scope = RoomScope::PenWide;
 
         let alice_sk = Ed25519SecretKey::generate().expect("alice key");
@@ -1287,10 +1470,11 @@ mod tests {
             AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &auth)
             .expect("create room");
         assert_eq!(alice_group.epoch(), 0);
         assert_eq!(alice_group.member_count(), 1);
+        assert_eq!(alice_group.last_generation(), 0);
 
         let bob_kp = bob.generate_key_package().expect("bob kp");
         let bundle = alice
@@ -1300,11 +1484,25 @@ mod tests {
         assert_eq!(alice_group.member_count(), 2);
 
         let mut bob_group = bob
-            .join_from_welcome(&bundle.welcome_tls, room_id, scope.clone(), &auth)
+            .join_from_welcome(
+                &bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                &auth,
+            )
             .expect("bob join");
         assert_eq!(bob_group.epoch(), 1);
         assert_eq!(bob_group.member_count(), 2);
         assert_eq!(bob_group.members().expect("members").len(), 2);
+        assert_eq!(bob_group.last_generation(), 0);
+
+        // Low 7: post-bind KeyPackage generation fails and unused KPs were pruned on join.
+        assert!(matches!(
+            bob.generate_key_package(),
+            Err(CommsError::Storage(_))
+        ));
+        assert_eq!(bob.prune_unused_key_packages(&bob_group).expect("prune"), 0);
 
         // Encrypt Alice -> Bob
         let msg = CommsMessage::new_text(1_700_000_000, "hello bob".to_owned()).expect("msg");
@@ -1322,14 +1520,102 @@ mod tests {
             }
         );
 
-        // Persist and restore Bob's state, then verify Bob can still decrypt and send.
-        let blob = bob
-            .export_encrypted_storage(room_id, &scope, 3)
-            .expect("export storage");
-        let (bob2, mut bob2_group, state_gen) =
-            CommsMlsEngine::import_encrypted_storage(&bob_sk, pen, room_id, scope, 3, &auth, &blob)
-                .expect("import storage");
-        assert_eq!(state_gen, 3);
+        // Persist and restore Bob's state (strictly newer generation on import,
+        // exact generation on reload), then verify Bob can still send.
+        let (blob1, gen1) = bob
+            .export_encrypted_storage(&mut bob_group)
+            .expect("export storage 1");
+        assert_eq!(gen1, 1);
+        assert_eq!(bob_group.last_generation(), 1);
+
+        let (blob2, gen2) = bob
+            .export_encrypted_storage(&mut bob_group)
+            .expect("export storage 2");
+        assert_eq!(gen2, 2);
+        assert_eq!(bob_group.last_generation(), 2);
+
+        // Strict > check rejects importing gen1 when min_generation == 1 and gen2 when min_generation == 2.
+        assert!(matches!(
+            CommsMlsEngine::import_encrypted_storage(
+                &bob_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                1,
+                &auth,
+                &blob1,
+            ),
+            Err(CommsError::Storage(ref m)) if m.contains("rollback")
+        ));
+        assert!(matches!(
+            CommsMlsEngine::import_encrypted_storage(
+                &bob_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                2,
+                &auth,
+                &blob2,
+            ),
+            Err(CommsError::Storage(ref m)) if m.contains("rollback")
+        ));
+
+        // Importing gen2 with min_generation == 1 succeeds.
+        let (_bob_imp, bob_imp_grp, imp_gen) = CommsMlsEngine::import_encrypted_storage(
+            &bob_sk,
+            pen,
+            pen.as_bytes(),
+            &salt,
+            scope.clone(),
+            1,
+            &auth,
+            &blob2,
+        )
+        .expect("import gen2 > 1");
+        assert_eq!(imp_gen, 2);
+        assert_eq!(bob_imp_grp.last_generation(), 2);
+
+        // Explicit crash-restart reload requires expected_generation >= 1 and exact match.
+        assert!(matches!(
+            CommsMlsEngine::reload_current_encrypted_storage(
+                &bob_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                0,
+                &auth,
+                &blob2,
+            ),
+            Err(CommsError::Storage(ref m)) if m.contains("mismatch")
+        ));
+        assert!(matches!(
+            CommsMlsEngine::reload_current_encrypted_storage(
+                &bob_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                1,
+                &auth,
+                &blob2,
+            ),
+            Err(CommsError::Storage(ref m)) if m.contains("mismatch")
+        ));
+        let (bob2, mut bob2_group) = CommsMlsEngine::reload_current_encrypted_storage(
+            &bob_sk,
+            pen,
+            pen.as_bytes(),
+            &salt,
+            scope,
+            2,
+            &auth,
+            &blob2,
+        )
+        .expect("reload current storage");
+        assert_eq!(bob2_group.last_generation(), 2);
 
         let reply = CommsMessage::new_text(1_700_000_001, "hello alice".to_owned()).expect("reply");
         let reply_ct = bob2
@@ -1350,7 +1636,7 @@ mod tests {
     #[test]
     fn revocation_and_unauthorized_member_removal() {
         let pen = GroupId::from_bytes([0x33; 32]);
-        let room_id = MlsRoomId::from_bytes([0x44; 32]);
+        let salt = [0x44; 32];
         let scope = RoomScope::PenWide;
 
         let alice = make_engine(pen);
@@ -1363,14 +1649,20 @@ mod tests {
         ]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &full_auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &full_auth)
             .expect("create room");
         let bob_kp = bob.generate_key_package().expect("bob kp");
         let bob_bundle = alice
             .add_member(&mut alice_group, &bob_kp, &full_auth)
             .expect("add bob");
         let mut bob_group = bob
-            .join_from_welcome(&bob_bundle.welcome_tls, room_id, scope.clone(), &full_auth)
+            .join_from_welcome(
+                &bob_bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                &full_auth,
+            )
             .expect("bob join");
 
         let carol_kp = carol.generate_key_package().expect("carol kp");
@@ -1389,7 +1681,13 @@ mod tests {
             }
         );
         let mut carol_group = carol
-            .join_from_welcome(&carol_bundle.welcome_tls, room_id, scope, &full_auth)
+            .join_from_welcome(
+                &carol_bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope,
+                &full_auth,
+            )
             .expect("carol join");
 
         // No unauthorized members yet.
@@ -1438,8 +1736,8 @@ mod tests {
     #[test]
     fn rejects_trailing_bytes_wrong_room_and_tampered_storage() {
         let pen = GroupId::from_bytes([0x55; 32]);
-        let room_id = MlsRoomId::from_bytes([0x66; 32]);
-        let wrong_room = MlsRoomId::from_bytes([0x77; 32]);
+        let salt = [0x66; 32];
+        let wrong_salt = [0x77; 32];
         let scope = RoomScope::PenWide;
 
         let alice_sk = Ed25519SecretKey::generate().expect("alice key");
@@ -1449,7 +1747,7 @@ mod tests {
             AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &auth)
             .expect("create room");
         let mut bob_kp = bob.generate_key_package().expect("bob kp");
         bob_kp.push(0x00);
@@ -1460,19 +1758,26 @@ mod tests {
             .add_member(&mut alice_group, &bob_kp_valid, &auth)
             .expect("add bob");
         assert!(
-            bob.join_from_welcome(&bundle.welcome_tls, wrong_room, scope.clone(), &auth)
-                .is_err()
+            bob.join_from_welcome(
+                &bundle.welcome_tls,
+                pen.as_bytes(),
+                &wrong_salt,
+                scope.clone(),
+                &auth
+            )
+            .is_err()
         );
 
-        let mut blob = alice
-            .export_encrypted_storage(room_id, &scope, 1)
+        let (mut blob, _gen) = alice
+            .export_encrypted_storage(&mut alice_group)
             .expect("export storage");
-        // Wrong room_id fails AEAD.
+        // Wrong salt (derives wrong room_id) fails AEAD.
         assert!(matches!(
             CommsMlsEngine::import_encrypted_storage(
                 &alice_sk,
                 pen,
-                wrong_room,
+                pen.as_bytes(),
+                &wrong_salt,
                 scope.clone(),
                 0,
                 &auth,
@@ -1485,7 +1790,14 @@ mod tests {
         blob[last] ^= 0x01;
         assert!(matches!(
             CommsMlsEngine::import_encrypted_storage(
-                &alice_sk, pen, room_id, scope, 0, &auth, &blob
+                &alice_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                scope,
+                0,
+                &auth,
+                &blob,
             ),
             Err(CommsError::Storage(_))
         ));
@@ -1494,13 +1806,13 @@ mod tests {
     #[test]
     fn debug_redacts_secret_material() {
         let pen = GroupId::from_bytes([0x88; 32]);
-        let room_id = MlsRoomId::from_bytes([0x99; 32]);
+        let salt = [0x99; 32];
         let sk = Ed25519SecretKey::generate().expect("key");
         let sk_hex = hex::encode(sk.as_bytes());
         let engine = CommsMlsEngine::new(pen, sk);
         let auth = AllowSetAuthority::new([(pen, engine.device_pubkey())]);
         let group = engine
-            .create_room(room_id, RoomScope::PenWide, &auth)
+            .create_room(pen.as_bytes(), &salt, RoomScope::PenWide, &auth)
             .expect("create room");
 
         let engine_dbg = format!("{engine:?}");
@@ -1513,7 +1825,7 @@ mod tests {
     #[test]
     fn b2_queued_add_proposal_not_committed_by_add_or_remove() {
         let pen = GroupId::from_bytes([0xA1; 32]);
-        let room_id = MlsRoomId::from_bytes([0xA2; 32]);
+        let salt = [0xA2; 32];
         let scope = RoomScope::PenWide;
 
         let alice = make_engine(pen);
@@ -1528,14 +1840,20 @@ mod tests {
         ]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &full_auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &full_auth)
             .expect("create room");
         let bob_kp = bob.generate_key_package().expect("bob kp");
         let bob_bundle = alice
             .add_member(&mut alice_group, &bob_kp, &full_auth)
             .expect("add bob");
         let mut bob_group = bob
-            .join_from_welcome(&bob_bundle.welcome_tls, room_id, scope.clone(), &full_auth)
+            .join_from_welcome(
+                &bob_bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                &full_auth,
+            )
             .expect("bob join");
 
         // Bob queues a Proposal::Add for Carol while Carol is still authorized.
@@ -1628,7 +1946,7 @@ mod tests {
         use openmls::prelude::{LeafNodeParameters, NewSignerBundle};
 
         let pen = GroupId::from_bytes([0xB1; 32]);
-        let room_id = MlsRoomId::from_bytes([0xB2; 32]);
+        let salt = [0xB2; 32];
         let scope = RoomScope::PenWide;
 
         let alice = make_engine(pen);
@@ -1641,14 +1959,20 @@ mod tests {
         ]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &auth)
             .expect("create room");
         let bob_kp_bytes = bob.generate_key_package().expect("bob kp");
         let bob_bundle = alice
             .add_member(&mut alice_group, &bob_kp_bytes, &auth)
             .expect("add bob");
         let mut bob_group = bob
-            .join_from_welcome(&bob_bundle.welcome_tls, room_id, scope.clone(), &auth)
+            .join_from_welcome(
+                &bob_bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope.clone(),
+                &auth,
+            )
             .expect("bob join");
 
         // Direct guard check: Bob's leaf node cannot replace Alice's credential.
@@ -1757,7 +2081,7 @@ mod tests {
     #[test]
     fn s5_revoked_local_device_cannot_process_incoming() {
         let pen = GroupId::from_bytes([0xC1; 32]);
-        let room_id = MlsRoomId::from_bytes([0xC2; 32]);
+        let salt = [0xC2; 32];
         let scope = RoomScope::PenWide;
 
         let alice = make_engine(pen);
@@ -1766,14 +2090,20 @@ mod tests {
             AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
 
         let mut alice_group = alice
-            .create_room(room_id, scope.clone(), &full_auth)
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &full_auth)
             .expect("create room");
         let bob_kp = bob.generate_key_package().expect("bob kp");
         let bob_bundle = alice
             .add_member(&mut alice_group, &bob_kp, &full_auth)
             .expect("add bob");
         let mut bob_group = bob
-            .join_from_welcome(&bob_bundle.welcome_tls, room_id, scope, &full_auth)
+            .join_from_welcome(
+                &bob_bundle.welcome_tls,
+                pen.as_bytes(),
+                &salt,
+                scope,
+                &full_auth,
+            )
             .expect("bob join");
 
         let msg = CommsMessage::new_text(1_700_000_050, "secret".to_owned()).expect("msg");
@@ -1795,11 +2125,11 @@ mod tests {
     }
 
     #[test]
-    fn s6_storage_export_requires_room_and_binds_scope() {
+    fn s6_storage_export_binds_scope_and_increments_generation() {
         use hogman_dag::SubPenId;
 
         let pen = GroupId::from_bytes([0xD1; 32]);
-        let room_id = MlsRoomId::from_bytes([0xD2; 32]);
+        let salt = [0xD2; 32];
         let sp1 = RoomScope::SubPen(SubPenId::from_bytes([0x01; 16]));
         let sp2 = RoomScope::SubPen(SubPenId::from_bytes([0x02; 16]));
         let dm = RoomScope::direct_message("alice", "bob").expect("dm scope");
@@ -1808,25 +2138,21 @@ mod tests {
         let alice = CommsMlsEngine::new(pen, alice_sk.clone());
         let auth = AllowSetAuthority::new([(pen, alice.device_pubkey())]);
 
-        // Empty engine without the requested room fails closed on export.
-        assert!(matches!(
-            alice.export_encrypted_storage(room_id, &sp1, 1),
-            Err(CommsError::Storage(_))
-        ));
-
-        let _grp = alice
-            .create_room(room_id, sp1.clone(), &auth)
+        let mut grp = alice
+            .create_room(pen.as_bytes(), &salt, sp1.clone(), &auth)
             .expect("create subpen room");
-        let blob = alice
-            .export_encrypted_storage(room_id, &sp1, 5)
+        let (blob, gen1) = alice
+            .export_encrypted_storage(&mut grp)
             .expect("export subpen storage");
+        assert_eq!(gen1, 1);
 
-        // Importing under PenWide, DirectMessage, or a different SubPen must fail AEAD.
+        // Importing under PenWide, DirectMessage, or a different SubPen must fail.
         assert!(matches!(
             CommsMlsEngine::import_encrypted_storage(
                 &alice_sk,
                 pen,
-                room_id,
+                pen.as_bytes(),
+                &salt,
                 RoomScope::PenWide,
                 0,
                 &auth,
@@ -1835,35 +2161,56 @@ mod tests {
             Err(CommsError::Storage(_))
         ));
         assert!(matches!(
-            CommsMlsEngine::import_encrypted_storage(&alice_sk, pen, room_id, dm, 0, &auth, &blob),
+            CommsMlsEngine::import_encrypted_storage(
+                &alice_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                dm,
+                0,
+                &auth,
+                &blob,
+            ),
             Err(CommsError::Storage(_))
         ));
         assert!(matches!(
-            CommsMlsEngine::import_encrypted_storage(&alice_sk, pen, room_id, sp2, 0, &auth, &blob),
+            CommsMlsEngine::import_encrypted_storage(
+                &alice_sk,
+                pen,
+                pen.as_bytes(),
+                &salt,
+                sp2,
+                0,
+                &auth,
+                &blob,
+            ),
             Err(CommsError::Storage(_))
         ));
 
-        // Matching scope succeeds.
+        // Matching scope succeeds with min_generation < gen1.
         let (_reloaded, restored_grp, state_gen) = CommsMlsEngine::import_encrypted_storage(
             &alice_sk,
             pen,
-            room_id,
+            pen.as_bytes(),
+            &salt,
             sp1.clone(),
-            5,
+            0,
             &auth,
             &blob,
         )
         .expect("import with matching scope");
         assert_eq!(*restored_grp.scope(), sp1);
-        assert_eq!(state_gen, 5);
+        assert_eq!(state_gen, 1);
     }
 
     #[test]
     fn s4_multi_group_blob_import_rejected() {
         let pen = GroupId::from_bytes([0xD5; 32]);
-        let room_a = MlsRoomId::from_bytes([0xD6; 32]);
-        let room_b = MlsRoomId::from_bytes([0xD7; 32]);
+        let salt_a = [0xD6; 32];
+        let salt_b = [0xD7; 32];
         let scope = RoomScope::PenWide;
+        let room_a = derive_mls_room_id(pen.as_bytes(), &salt_a, &scope).expect("room a");
+        let room_b = derive_mls_room_id(pen.as_bytes(), &salt_b, &scope).expect("room b");
 
         let alice_sk = Ed25519SecretKey::generate().expect("alice key");
         let alice_a = CommsMlsEngine::new(pen, alice_sk.clone());
@@ -1871,10 +2218,10 @@ mod tests {
         let auth = AllowSetAuthority::new([(pen, alice_a.device_pubkey())]);
 
         let _grp_a = alice_a
-            .create_room(room_a, scope.clone(), &auth)
+            .create_room(pen.as_bytes(), &salt_a, scope.clone(), &auth)
             .expect("create room a");
         let _grp_b = alice_b
-            .create_room(room_b, scope.clone(), &auth)
+            .create_room(pen.as_bytes(), &salt_b, scope.clone(), &auth)
             .expect("create room b");
 
         let gid_a = openmls::group::GroupId::from_slice(room_a.as_bytes());
@@ -1914,7 +2261,14 @@ mod tests {
 
         assert!(matches!(
             CommsMlsEngine::import_encrypted_storage(
-                &alice_sk, pen, room_a, scope, 0, &auth, &blob
+                &alice_sk,
+                pen,
+                pen.as_bytes(),
+                &salt_a,
+                scope,
+                0,
+                &auth,
+                &blob,
             ),
             Err(CommsError::Storage(_))
         ));
@@ -1925,13 +2279,14 @@ mod tests {
         use openmls::prelude::PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
 
         let pen = GroupId::from_bytes([0xE1; 32]);
-        let room_id = MlsRoomId::from_bytes([0xE2; 32]);
+        let salt = [0xE2; 32];
         let scope = RoomScope::PenWide;
+        let room_id = derive_mls_room_id(pen.as_bytes(), &salt, &scope).expect("room id");
 
         let alice = make_engine(pen);
         let auth = AllowSetAuthority::new([(pen, alice.device_pubkey())]);
         let mut alice_group = alice
-            .create_room(room_id, scope, &auth)
+            .create_room(pen.as_bytes(), &salt, scope, &auth)
             .expect("create room");
 
         // Build a valid TLS-encoded PublicMessage for the same room_id on a separate engine.
@@ -1965,5 +2320,161 @@ mod tests {
             matches!(err, CommsError::Mls(ref m) if m.contains("PrivateMessage")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn s9_welcome_with_seeded_psk_hits_explicit_psk_guard() {
+        use openmls::schedule::psk::PreSharedKeyId;
+
+        let pen = GroupId::from_bytes([0xE5; 32]);
+        let salt = [0xE6; 32];
+        let scope = RoomScope::PenWide;
+        let room_id = derive_mls_room_id(pen.as_bytes(), &salt, &scope).expect("room id");
+
+        let alice = make_engine(pen);
+        let bob = make_engine(pen);
+        let auth =
+            AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
+
+        let psk_cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(COMMS_CIPHERSUITE)
+            .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut psk_group = MlsGroup::new_with_group_id(
+            &alice.provider,
+            &alice.signer,
+            &psk_cfg,
+            openmls::group::GroupId::from_slice(room_id.as_bytes()),
+            alice.signer.credential_with_key(),
+        )
+        .expect("create psk group");
+        let psk_id = PreSharedKeyId::external(b"hogman-forbidden-psk".to_vec(), vec![0x11; 32]);
+        psk_id
+            .store(&alice.provider, &[0xAA; 32])
+            .expect("store alice psk");
+        psk_id
+            .store(&bob.provider, &[0xAA; 32])
+            .expect("seed bob psk");
+        psk_group
+            .propose_pre_shared_key(&alice.provider, &alice.signer, psk_id)
+            .expect("propose psk");
+
+        let bob_kp_tls = bob.generate_key_package().expect("bob kp");
+        let (bob_kp, _) = bob
+            .validate_key_package(&bob_kp_tls, &scope, &auth)
+            .expect("validate bob kp");
+        let bundle = psk_group
+            .commit_builder()
+            .consume_proposal_store(true)
+            .propose_adds([bob_kp])
+            .load_psks(alice.provider.storage())
+            .expect("load psks")
+            .build(
+                alice.provider.rand(),
+                alice.provider.crypto(),
+                &alice.signer,
+                |_| true,
+            )
+            .expect("build psk commit")
+            .stage_commit(&alice.provider)
+            .expect("stage psk commit");
+        let (_, welcome_opt, _) = bundle.into_messages();
+        let welcome = welcome_opt.expect("add+psk commit emits Welcome");
+        let welcome_tls = welcome.tls_serialize_detached().expect("serialize welcome");
+
+        let err = bob
+            .join_from_welcome(&welcome_tls, pen.as_bytes(), &salt, scope, &auth)
+            .expect_err("seeded PSK Welcome must be rejected");
+        assert!(
+            matches!(err, CommsError::Mls(ref msg) if msg == "MLS Welcome with pre-shared keys is forbidden"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn low6_pending_proposal_cap_enforced() {
+        let pen = GroupId::from_bytes([0xF1; 32]);
+        let salt = [0xF2; 32];
+        let scope = RoomScope::PenWide;
+
+        let alice = make_engine(pen);
+        let bob = make_engine(pen);
+        let auth =
+            AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
+
+        let mut alice_group = alice
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &auth)
+            .expect("create room");
+        let bob_kp = bob.generate_key_package().expect("bob kp");
+        let bob_bundle = alice
+            .add_member(&mut alice_group, &bob_kp, &auth)
+            .expect("add bob");
+        let mut bob_group = bob
+            .join_from_welcome(&bob_bundle.welcome_tls, pen.as_bytes(), &salt, scope, &auth)
+            .expect("bob join");
+
+        for i in 0..MAX_PENDING_PROPOSALS_PER_EPOCH {
+            let (prop_msg, _) = bob_group
+                .mls
+                .propose_self_update(
+                    &bob.provider,
+                    &bob.signer,
+                    openmls::prelude::LeafNodeParameters::default(),
+                )
+                .expect("propose update");
+            let prop_bytes = prop_msg.tls_serialize_detached().expect("serialize prop");
+            let ev = alice
+                .process_incoming(&mut alice_group, &prop_bytes, &auth)
+                .unwrap_or_else(|e| panic!("proposal {i} failed: {e:?}"));
+            assert!(matches!(ev, ProcessedCommsEvent::ProposalQueued { .. }));
+        }
+
+        let (extra_msg, _) = bob_group
+            .mls
+            .propose_self_update(
+                &bob.provider,
+                &bob.signer,
+                openmls::prelude::LeafNodeParameters::default(),
+            )
+            .expect("extra proposal");
+        let extra_bytes = extra_msg.tls_serialize_detached().expect("serialize extra");
+        assert!(matches!(
+            alice.process_incoming(&mut alice_group, &extra_bytes, &auth),
+            Err(CommsError::RoomFull)
+        ));
+    }
+
+    #[test]
+    fn low7_join_prunes_unused_key_packages_and_rejects_post_bind_kp() {
+        let pen = GroupId::from_bytes([0xF5; 32]);
+        let salt = [0xF6; 32];
+        let scope = RoomScope::PenWide;
+
+        let alice = make_engine(pen);
+        let bob = make_engine(pen);
+        let auth =
+            AllowSetAuthority::new([(pen, alice.device_pubkey()), (pen, bob.device_pubkey())]);
+
+        let mut alice_group = alice
+            .create_room(pen.as_bytes(), &salt, scope.clone(), &auth)
+            .expect("create room");
+        // Generate an extra unused KeyPackage before joining.
+        let _unused_kp = bob.generate_key_package().expect("unused kp");
+        let used_kp = bob.generate_key_package().expect("used kp");
+        let bundle = alice
+            .add_member(&mut alice_group, &used_kp, &auth)
+            .expect("add bob");
+        let bob_group = bob
+            .join_from_welcome(&bundle.welcome_tls, pen.as_bytes(), &salt, scope, &auth)
+            .expect("bob join");
+
+        // All unused KeyPackages and their EncryptionKeyPairs were pruned on join.
+        assert_eq!(bob.prune_unused_key_packages(&bob_group).expect("prune"), 0);
+        // Generating another KeyPackage after binding fails closed.
+        assert!(matches!(
+            bob.generate_key_package(),
+            Err(CommsError::Storage(_))
+        ));
     }
 }

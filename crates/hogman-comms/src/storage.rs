@@ -8,11 +8,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::sync::RwLock;
 
 use openmls::prelude::GroupId as MlsGroupId;
 use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider, traits};
 use serde::Serialize;
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde_json::Value;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -329,6 +331,32 @@ impl ZeroizingStorage {
         Ok(Self {
             values: RwLock::new(entries),
         })
+    }
+
+    /// Removes all `KeyPackage` entries and any `EncryptionKeyPair` entry whose
+    /// unversioned key bytes (without the trailing 2-byte `CURRENT_VERSION`
+    /// big-endian suffix) are not present in `keep_enc_keys`.
+    ///
+    /// Every removed value is a [`Zeroizing<Vec<u8>>`] and is wiped in place
+    /// when dropped. Returns the total number of deleted entries.
+    pub fn prune_unused_key_packages(
+        &self,
+        keep_enc_keys: &BTreeSet<Vec<u8>>,
+    ) -> Result<usize, ZeroizingStorageError> {
+        let mut values = self
+            .values
+            .write()
+            .map_err(|_| ZeroizingStorageError::LockPoisoned)?;
+
+        let before = values.len();
+        values.retain(|(label, key_bytes), _| match label.as_str() {
+            KEY_PACKAGE_LABEL => false,
+            ENCRYPTION_KEY_PAIR_LABEL => {
+                strip_version(key_bytes).is_ok_and(|raw_key| keep_enc_keys.contains(raw_key))
+            }
+            _ => true,
+        });
+        Ok(before - values.len())
     }
 
     fn write<const VERSION: u16>(
@@ -1104,11 +1132,30 @@ impl StorageProvider<CURRENT_VERSION> for ZeroizingStorage {
     }
 }
 
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn to_zeroizing_json<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<Zeroizing<Vec<u8>>, ZeroizingStorageError> {
-    let bytes = serde_json::to_vec(value)?;
-    Ok(Zeroizing::new(bytes))
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(counter.0));
+    serde_json::to_writer(&mut *buf, value)?;
+    Ok(buf)
 }
 
 fn build_storage_key<const V: u16>(label: &str, mut key: Vec<u8>) -> (String, Vec<u8>) {
@@ -1155,16 +1202,207 @@ fn epoch_key_pairs_id(
 fn deserialize_zeroizing_list(
     list_bytes: &Zeroizing<Vec<u8>>,
 ) -> Result<Vec<Zeroizing<Vec<u8>>>, ZeroizingStorageError> {
-    let raw: Vec<Vec<u8>> = serde_json::from_slice(list_bytes)?;
-    Ok(raw.into_iter().map(Zeroizing::new).collect())
+    // First pass: measure outer and inner lengths without allocating any
+    // non-zeroizing secret byte buffers.
+    let mut deserializer = serde_json::Deserializer::from_slice(list_bytes);
+    let lengths = ListShapeSeed.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+
+    // Pre-size every buffer inside Zeroizing<Vec<u8>> so no secret bytes are
+    // ever copied to unwiped freed heap memory during reallocation or on error.
+    let mut items: Vec<Zeroizing<Vec<u8>>> = lengths
+        .iter()
+        .map(|&len| Zeroizing::new(Vec::with_capacity(len)))
+        .collect();
+
+    let mut deserializer = serde_json::Deserializer::from_slice(list_bytes);
+    FillListSeed {
+        items: &mut items,
+        expected_lengths: &lengths,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+
+    Ok(items)
 }
 
 fn serialize_zeroizing_list(
     items: &[Zeroizing<Vec<u8>>],
 ) -> Result<Zeroizing<Vec<u8>>, ZeroizingStorageError> {
     let refs: Vec<&[u8]> = items.iter().map(|item| item.as_slice()).collect();
-    let encoded = serde_json::to_vec(&refs)?;
-    Ok(Zeroizing::new(encoded))
+    to_zeroizing_json(&refs)
+}
+
+struct ByteArrayLenSeed;
+
+impl<'de> DeserializeSeed<'de> for ByteArrayLenSeed {
+    type Value = usize;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ByteArrayLenVisitor;
+
+        impl<'de> Visitor<'de> for ByteArrayLenVisitor {
+            type Value = usize;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut count = 0usize;
+                while seq.next_element::<u8>()?.is_some() {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| de::Error::custom("byte array length overflow"))?;
+                }
+                Ok(count)
+            }
+        }
+
+        deserializer.deserialize_seq(ByteArrayLenVisitor)
+    }
+}
+
+struct ListShapeSeed;
+
+impl<'de> DeserializeSeed<'de> for ListShapeSeed {
+    type Value = Vec<usize>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ListShapeVisitor;
+
+        impl<'de> Visitor<'de> for ListShapeVisitor {
+            type Value = Vec<usize>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of byte arrays")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut lengths = Vec::new();
+                while let Some(len) = seq.next_element_seed(ByteArrayLenSeed)? {
+                    lengths.push(len);
+                }
+                Ok(lengths)
+            }
+        }
+
+        deserializer.deserialize_seq(ListShapeVisitor)
+    }
+}
+
+struct FillBytesSeed<'a> {
+    buf: &'a mut Zeroizing<Vec<u8>>,
+    expected_len: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for FillBytesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FillBytesVisitor<'a> {
+            buf: &'a mut Zeroizing<Vec<u8>>,
+            expected_len: usize,
+        }
+
+        impl<'de> Visitor<'de> for FillBytesVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    if self.buf.len() >= self.expected_len {
+                        return Err(de::Error::custom("byte array length mismatch"));
+                    }
+                    self.buf.push(byte);
+                }
+                if self.buf.len() != self.expected_len {
+                    return Err(de::Error::custom("byte array length mismatch"));
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(FillBytesVisitor {
+            buf: self.buf,
+            expected_len: self.expected_len,
+        })
+    }
+}
+
+struct FillListSeed<'a> {
+    items: &'a mut [Zeroizing<Vec<u8>>],
+    expected_lengths: &'a [usize],
+}
+
+impl<'de> DeserializeSeed<'de> for FillListSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FillListVisitor<'a> {
+            items: &'a mut [Zeroizing<Vec<u8>>],
+            expected_lengths: &'a [usize],
+        }
+
+        impl<'de> Visitor<'de> for FillListVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of byte arrays")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut idx = 0usize;
+                for (item, &expected_len) in self.items.iter_mut().zip(self.expected_lengths.iter())
+                {
+                    let Some(()) = seq.next_element_seed(FillBytesSeed {
+                        buf: item,
+                        expected_len,
+                    })?
+                    else {
+                        return Err(de::Error::custom("list length mismatch"));
+                    };
+                    idx += 1;
+                }
+                if idx != self.items.len() || seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("list length mismatch"));
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(FillListVisitor {
+            items: self.items,
+            expected_lengths: self.expected_lengths,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1698,5 +1936,244 @@ mod tests {
         assert!(rendered.contains('1'));
         assert!(!rendered.contains(sentinel));
         assert!(!rendered.contains("EpochSecrets"));
+    }
+
+    #[test]
+    fn prune_unused_key_packages_removes_ephemeral_entries_and_preserves_group_state() {
+        let storage = ZeroizingStorage::default();
+        let g = gid(0x66);
+        let enc_keep_1 = tb(b"enc-keep-1");
+        let enc_keep_2 = tb(b"enc-keep-2");
+        let enc_drop = tb(b"enc-drop");
+        let sig_pk = tb(b"sig-pk");
+        let psk_id = tb(b"psk-id");
+
+        storage.write_context(&g, &tb(b"ctx")).expect("ctx");
+        storage.write_group_state(&g, &tb(b"st")).expect("st");
+        storage.write_tree(&g, &tb(b"tree")).expect("tree");
+        storage
+            .write_signature_key_pair(&sig_pk, &tb(b"sig-kp"))
+            .expect("sig");
+        storage.write_psk(&psk_id, &tb(b"psk-val")).expect("psk");
+
+        storage
+            .write_key_package(&tb(b"kp-1"), &tb(b"kp-secret-1"))
+            .expect("kp-1");
+        storage
+            .write_key_package(&tb(b"kp-2"), &tb(b"kp-secret-2"))
+            .expect("kp-2");
+        storage
+            .write_encryption_key_pair(&enc_keep_1, &tb(b"enc-val-1"))
+            .expect("enc-keep-1");
+        storage
+            .write_encryption_key_pair(&enc_keep_2, &tb(b"enc-val-2"))
+            .expect("enc-keep-2");
+        storage
+            .write_encryption_key_pair(&enc_drop, &tb(b"enc-val-drop"))
+            .expect("enc-drop");
+
+        // Wrong-version EncryptionKeyPair entry must also be pruned (fail closed).
+        let mut bad_enc_key = encode_storage_id(&tb(b"enc-bad-ver")).expect("id");
+        bad_enc_key.extend_from_slice(&(CURRENT_VERSION + 1).to_be_bytes());
+        storage.values.write().expect("lock").insert(
+            (ENCRYPTION_KEY_PAIR_LABEL.to_owned(), bad_enc_key),
+            Zeroizing::new(b"\"stale\"".to_vec()),
+        );
+
+        let mut keep = BTreeSet::new();
+        keep.insert(encode_storage_id(&enc_keep_1).expect("id 1"));
+        keep.insert(encode_storage_id(&enc_keep_2).expect("id 2"));
+
+        let removed = storage.prune_unused_key_packages(&keep).expect("prune");
+        assert_eq!(removed, 4);
+
+        // Idempotent on repeat call.
+        assert_eq!(
+            storage.prune_unused_key_packages(&keep).expect("prune 2"),
+            0
+        );
+
+        assert_eq!(
+            storage
+                .key_package::<_, TestBytes>(&tb(b"kp-1"))
+                .expect("read kp-1"),
+            None
+        );
+        assert_eq!(
+            storage
+                .key_package::<_, TestBytes>(&tb(b"kp-2"))
+                .expect("read kp-2"),
+            None
+        );
+        assert_eq!(
+            storage
+                .encryption_key_pair::<TestBytes, _>(&enc_drop)
+                .expect("read enc-drop"),
+            None
+        );
+        assert_eq!(
+            storage
+                .encryption_key_pair::<TestBytes, _>(&enc_keep_1)
+                .expect("read enc-keep-1"),
+            Some(tb(b"enc-val-1"))
+        );
+        assert_eq!(
+            storage
+                .encryption_key_pair::<TestBytes, _>(&enc_keep_2)
+                .expect("read enc-keep-2"),
+            Some(tb(b"enc-val-2"))
+        );
+
+        // Group state, signature key pair, and PSK remain intact.
+        assert_eq!(
+            storage.group_context::<_, TestBytes>(&g).expect("ctx"),
+            Some(tb(b"ctx"))
+        );
+        assert_eq!(
+            storage.group_state::<TestBytes, _>(&g).expect("st"),
+            Some(tb(b"st"))
+        );
+        assert_eq!(
+            storage.tree::<_, TestBytes>(&g).expect("tree"),
+            Some(tb(b"tree"))
+        );
+        assert_eq!(
+            storage
+                .signature_key_pair::<_, TestBytes>(&sig_pk)
+                .expect("sig"),
+            Some(tb(b"sig-kp"))
+        );
+        assert_eq!(
+            storage.psk::<TestBytes, _>(&psk_id).expect("psk"),
+            Some(tb(b"psk-val"))
+        );
+
+        // Empty allowlist removes remaining EncryptionKeyPair entries while keeping group state.
+        assert_eq!(
+            storage
+                .prune_unused_key_packages(&BTreeSet::new())
+                .expect("prune all"),
+            2
+        );
+        assert_eq!(
+            storage
+                .encryption_key_pair::<TestBytes, _>(&enc_keep_1)
+                .expect("read enc-keep-1 after"),
+            None
+        );
+        assert_eq!(
+            storage
+                .encryption_key_pair::<TestBytes, _>(&enc_keep_2)
+                .expect("read enc-keep-2 after"),
+            None
+        );
+        assert!(storage.has_any_group().expect("group intact"));
+    }
+
+    #[test]
+    fn to_zeroizing_json_and_list_ops_presize_and_roundtrip() {
+        // Exact pre-sizing for to_zeroizing_json.
+        for payload in [tb(b""), tb(b"secret"), tb(&[0xAB; 512])] {
+            let expected = serde_json::to_vec(&payload).expect("expected json");
+            let buf = to_zeroizing_json(&payload).expect("zeroizing json");
+            assert_eq!(buf.len(), buf.capacity());
+            assert_eq!(buf.as_slice(), expected.as_slice());
+        }
+
+        // ByteCounter overflow returns OutOfMemory.
+        let mut counter = ByteCounter(usize::MAX - 1);
+        let err = io::Write::write(&mut counter, &[1, 2]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+
+        // Exact pre-sizing and round-trip for serialize/deserialize_zeroizing_list.
+        let empty: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let encoded_empty = serialize_zeroizing_list(&empty).expect("encode empty");
+        assert_eq!(encoded_empty.len(), encoded_empty.capacity());
+        assert!(
+            deserialize_zeroizing_list(&encoded_empty)
+                .expect("decode empty")
+                .is_empty()
+        );
+
+        let items = vec![
+            Zeroizing::new(Vec::new()),
+            Zeroizing::new(b"alpha".to_vec()),
+            Zeroizing::new(vec![0u8, 127, 255]),
+        ];
+        let encoded = serialize_zeroizing_list(&items).expect("encode");
+        assert_eq!(encoded.len(), encoded.capacity());
+        let decoded = deserialize_zeroizing_list(&encoded).expect("decode");
+        assert_eq!(decoded.len(), items.len());
+        for (got, want) in decoded.iter().zip(items.iter()) {
+            assert_eq!(got.len(), got.capacity());
+            assert_eq!(got.as_slice(), want.as_slice());
+        }
+
+        // Malformed lists fail closed with Serialization error.
+        for bad in [
+            b"[[1,2],\"bad\"]".as_slice(),
+            b"[[1,2],[300]]".as_slice(),
+            b"{\"not\":\"a list\"}".as_slice(),
+            b"[[1,2]] trailing".as_slice(),
+        ] {
+            let bad_buf = Zeroizing::new(bad.to_vec());
+            assert_eq!(
+                deserialize_zeroizing_list(&bad_buf).unwrap_err(),
+                ZeroizingStorageError::Serialization
+            );
+        }
+
+        // append and remove_item keep stored list buffers exactly pre-sized and round-trip.
+        let storage = ZeroizingStorage::default();
+        let key = b"list-key".to_vec();
+        let storage_key = build_storage_key::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone());
+        let item_a = to_zeroizing_json(&tb(b"item-a")).expect("a");
+        let item_b = to_zeroizing_json(&tb(b"item-b")).expect("b");
+        let item_c = to_zeroizing_json(&tb(b"item-c")).expect("c");
+
+        storage
+            .append::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone(), item_a.clone())
+            .expect("append a");
+        storage
+            .append::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone(), item_b.clone())
+            .expect("append b");
+        storage
+            .append::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone(), item_c.clone())
+            .expect("append c");
+
+        {
+            let values = storage.values.read().expect("lock");
+            let raw = values.get(&storage_key).expect("list present");
+            assert_eq!(raw.len(), raw.capacity());
+        }
+        assert_eq!(
+            storage
+                .read_list::<CURRENT_VERSION, TestBytes>(OWN_LEAF_NODES_LABEL, key.clone())
+                .expect("read list"),
+            vec![tb(b"item-a"), tb(b"item-b"), tb(b"item-c")]
+        );
+
+        storage
+            .remove_item::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone(), &item_b)
+            .expect("remove b");
+        {
+            let values = storage.values.read().expect("lock");
+            let raw = values.get(&storage_key).expect("list present");
+            assert_eq!(raw.len(), raw.capacity());
+        }
+        assert_eq!(
+            storage
+                .read_list::<CURRENT_VERSION, TestBytes>(OWN_LEAF_NODES_LABEL, key.clone())
+                .expect("read list after remove"),
+            vec![tb(b"item-a"), tb(b"item-c")]
+        );
+
+        storage
+            .remove_item::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key.clone(), &item_a)
+            .expect("remove a");
+        storage
+            .remove_item::<CURRENT_VERSION>(OWN_LEAF_NODES_LABEL, key, &item_c)
+            .expect("remove c");
+        assert_eq!(entry_count(&storage), 0);
     }
 }

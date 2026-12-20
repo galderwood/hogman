@@ -1,12 +1,13 @@
 //! Layer-0 identity binding, MLS signer wrapper, fail-closed pen membership
 //! verification, and target/sender formatting for Hogman `COMMS`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, ED25519_PK_LEN, Ed25519PublicKey, Ed25519SecretKey,
-    GROUP_ID_LEN, GroupId, SubPenId, normalize_member_handle,
+    AuthorityState, ED25519_PK_LEN, Ed25519PublicKey, Ed25519SecretKey, GROUP_ID_LEN, GroupId,
+    SubPenId, normalize_member_handle,
 };
 use openmls::prelude::{
     BasicCredential, Credential, CredentialType, CredentialWithKey, SignaturePublicKey,
@@ -169,22 +170,165 @@ impl Signer for Layer0DeviceSigner {
     }
 }
 
+/// Canonicalized pair of distinct, strictly validated member handles for a
+/// direct-message room scope (`member_a < member_b`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DirectMessageScope {
+    member_a: String,
+    member_b: String,
+}
+
+impl DirectMessageScope {
+    pub fn member_a(&self) -> &str {
+        &self.member_a
+    }
+
+    pub fn member_b(&self) -> &str {
+        &self.member_b
+    }
+}
+
 /// Authorization scope of a `COMMS` MLS room.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RoomScope {
     PenWide,
     SubPen(SubPenId),
-    DirectMessage { member_a: String, member_b: String },
+    DirectMessage(DirectMessageScope),
 }
 
 impl RoomScope {
-    /// Constructs a canonicalized `DirectMessage` scope binding the two
+    /// Constructs a canonicalized `DirectMessage` scope binding two distinct,
     /// strictly validated, normalized member handles in sorted order.
     pub fn direct_message(handle_a: &str, handle_b: &str) -> Result<Self> {
         let a = validate_strict_handle(handle_a)?;
         let b = validate_strict_handle(handle_b)?;
-        let (member_a, member_b) = if a <= b { (a, b) } else { (b, a) };
-        Ok(Self::DirectMessage { member_a, member_b })
+        if a == b {
+            return Err(CommsError::InvalidTarget(
+                "direct message participants must be distinct handles".to_owned(),
+            ));
+        }
+        let (member_a, member_b) = if a < b { (a, b) } else { (b, a) };
+        Ok(Self::DirectMessage(DirectMessageScope {
+            member_a,
+            member_b,
+        }))
+    }
+}
+
+/// Encodes a [`RoomScope`] canonically with domain tags for key derivation and
+/// persistence binding.
+pub fn encode_room_scope(scope: &RoomScope) -> Result<Vec<u8>> {
+    match scope {
+        RoomScope::PenWide => Ok(vec![0x01]),
+        RoomScope::SubPen(sp_id) => {
+            let mut out = Vec::with_capacity(1 + sp_id.as_bytes().len());
+            out.push(0x02);
+            out.extend_from_slice(sp_id.as_bytes());
+            Ok(out)
+        }
+        RoomScope::DirectMessage(dm) => {
+            let member_a = dm.member_a();
+            let member_b = dm.member_b();
+            let a_len = u16::try_from(member_a.len()).map_err(|_| {
+                CommsError::InvalidTarget("direct message handle exceeds maximum length".to_owned())
+            })?;
+            let b_len = u16::try_from(member_b.len()).map_err(|_| {
+                CommsError::InvalidTarget("direct message handle exceeds maximum length".to_owned())
+            })?;
+            let mut out = Vec::with_capacity(1 + 2 + member_a.len() + 2 + member_b.len());
+            out.push(0x03);
+            out.extend_from_slice(&a_len.to_be_bytes());
+            out.extend_from_slice(member_a.as_bytes());
+            out.extend_from_slice(&b_len.to_be_bytes());
+            out.extend_from_slice(member_b.as_bytes());
+            Ok(out)
+        }
+    }
+}
+
+/// Owner-signed, decrypted Layer-1 directory verified against a Layer-0
+/// [`AuthorityState`] and minimum `dir_seq` freshness bound.
+///
+/// Multi-device users share the same normalized handle across their devices
+/// with distinct `device_name`s (enforced by `pk_owner` during approval);
+/// duplicate `(handle, device_name)` pairs across active devices are rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDirectory {
+    group_id: GroupId,
+    owner_epoch: u64,
+    gmk_epoch: u64,
+    dir_seq: u64,
+    members: BTreeMap<Ed25519PublicKey, String>,
+}
+
+impl VerifiedDirectory {
+    /// Returns the pen `GroupId` this directory snapshot is bound to.
+    pub const fn group_id(&self) -> GroupId {
+        self.group_id
+    }
+
+    /// Returns the verified monotonic directory sequence number.
+    pub const fn dir_seq(&self) -> u64 {
+        self.dir_seq
+    }
+
+    /// Returns the normalized handle bound to `device`, if present and active.
+    pub fn handle_for(&self, device: &Ed25519PublicKey) -> Option<&str> {
+        self.members.get(device).map(String::as_str)
+    }
+
+    /// Verifies an owner-signed Layer-1 directory snapshot against `state` and
+    /// `min_dir_seq`, decrypts it under `gmk`, and validates all active member
+    /// handles and `(handle, device_name)` uniqueness.
+    pub fn verify_and_decrypt(
+        signed: &hogman_dag::SignedDirectorySnapshot,
+        state: &AuthorityState,
+        gmk: &hogman_dag::Gmk,
+        min_dir_seq: u64,
+    ) -> Result<Self> {
+        if state.is_frozen() || state.is_pending_delete() {
+            return Err(CommsError::PenNotActive);
+        }
+        if signed.body.dir_seq == 0 || signed.body.dir_seq < min_dir_seq {
+            return Err(CommsError::Unauthorized(
+                "directory snapshot dir_seq is stale or zero".to_owned(),
+            ));
+        }
+        let snapshot = signed.verify_and_decrypt(
+            &state.group_id(),
+            &state.pk_owner(),
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            gmk,
+        )?;
+
+        let mut members = BTreeMap::new();
+        let mut seen_handle_devices = BTreeSet::new();
+        for (dev_pk, profile) in &snapshot.members {
+            if !state.active_devices().contains_key(dev_pk)
+                || state.revoked_pubkeys().contains(dev_pk)
+            {
+                continue;
+            }
+            let normalized_handle = validate_strict_handle(&profile.handle).map_err(|_| {
+                CommsError::Unauthorized("invalid member handle in verified directory".to_owned())
+            })?;
+            let normalized_device_name = validate_directory_device_name(&profile.device_name)?;
+            if !seen_handle_devices.insert((normalized_handle.clone(), normalized_device_name)) {
+                return Err(CommsError::Unauthorized(
+                    "duplicate handle and device_name in directory".to_owned(),
+                ));
+            }
+            members.insert(*dev_pk, normalized_handle);
+        }
+
+        Ok(Self {
+            group_id: state.group_id(),
+            owner_epoch: state.owner_epoch(),
+            gmk_epoch: state.gmk_epoch(),
+            dir_seq: signed.body.dir_seq,
+            members,
+        })
     }
 }
 
@@ -208,15 +352,15 @@ pub trait CommsAuthority {
 }
 
 /// [`CommsAuthority`] implementation backed by a reduced Layer-0 [`AuthorityState`]
-/// and an optional decrypted [`DirectorySnapshot`] for direct-message handle binding.
+/// and an optional [`VerifiedDirectory`] for direct-message handle binding.
 #[derive(Debug, Clone, Copy)]
 pub struct PenAuthorityVerifier<'a> {
     state: &'a AuthorityState,
-    directory: Option<&'a DirectorySnapshot>,
+    directory: Option<&'a VerifiedDirectory>,
 }
 
 impl<'a> PenAuthorityVerifier<'a> {
-    /// Creates a verifier without a directory snapshot. `DirectMessage` checks
+    /// Creates a verifier without a verified directory. `DirectMessage` checks
     /// fail closed with [`CommsError::Unauthorized`].
     pub const fn new(state: &'a AuthorityState) -> Self {
         Self {
@@ -225,11 +369,11 @@ impl<'a> PenAuthorityVerifier<'a> {
         }
     }
 
-    /// Creates a verifier with a decrypted directory snapshot for handle-bound
+    /// Creates a verifier with a verified directory for handle-bound
     /// `DirectMessage` authorization.
     pub const fn with_directory(
         state: &'a AuthorityState,
-        directory: &'a DirectorySnapshot,
+        directory: &'a VerifiedDirectory,
     ) -> Self {
         Self {
             state,
@@ -290,21 +434,26 @@ impl CommsAuthority for PenAuthorityVerifier<'_> {
                     ));
                 }
             }
-            RoomScope::DirectMessage { member_a, member_b } => {
+            RoomScope::DirectMessage(dm) => {
                 let Some(dir) = self.directory else {
                     return Err(CommsError::Unauthorized(
-                        "directory snapshot required for DirectMessage authorization".to_owned(),
+                        "verified directory required for DirectMessage authorization".to_owned(),
                     ));
                 };
-                let Some(profile) = dir.members.get(&cred.device_pubkey) else {
+                if dir.group_id != self.state.group_id()
+                    || dir.owner_epoch != self.state.owner_epoch()
+                    || dir.gmk_epoch != self.state.gmk_epoch()
+                {
                     return Err(CommsError::Unauthorized(
-                        "device_pubkey has no profile in the pen directory".to_owned(),
+                        "verified directory does not match pen authority state".to_owned(),
+                    ));
+                }
+                let Some(norm) = dir.handle_for(&cred.device_pubkey) else {
+                    return Err(CommsError::Unauthorized(
+                        "device_pubkey has no active profile in the verified directory".to_owned(),
                     ));
                 };
-                let norm = validate_strict_handle(&profile.handle).map_err(|e| {
-                    CommsError::Unauthorized(format!("invalid directory member handle: {e}"))
-                })?;
-                if norm != *member_a && norm != *member_b {
+                if norm != dm.member_a() && norm != dm.member_b() {
                     return Err(CommsError::Unauthorized(
                         "device member handle is not a participant in this DirectMessage"
                             .to_owned(),
@@ -336,7 +485,7 @@ impl CommsAuthority for PenAuthorityVerifier<'_> {
                 .state
                 .is_subpen_admin_active(&actor.device_pubkey, sp_id),
             // Ordinary member devices return false; the owner revokes via Layer-0.
-            RoomScope::PenWide | RoomScope::DirectMessage { .. } => {
+            RoomScope::PenWide | RoomScope::DirectMessage(_) => {
                 actor.device_pubkey == self.state.pk_owner()
             }
         }
@@ -409,28 +558,27 @@ fn split_optional_remote_pen(rest: &str) -> Result<(&str, Option<String>)> {
 fn validate_room_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_ROOM_NAME_LEN {
         return Err(CommsError::InvalidTarget(format!(
-            "room name must be 1..={MAX_ROOM_NAME_LEN} ASCII bytes, got {}",
-            name.len()
+            "room name must be 1..={MAX_ROOM_NAME_LEN} ASCII bytes"
         )));
     }
     let bytes = name.as_bytes();
     if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return Err(CommsError::InvalidTarget(format!(
-            "room name {name:?} must not start or end with '-'"
-        )));
+        return Err(CommsError::InvalidTarget(
+            "room name must not start or end with '-'".to_owned(),
+        ));
     }
     if name.contains("--") {
-        return Err(CommsError::InvalidTarget(format!(
-            "room name {name:?} must not contain consecutive hyphens"
-        )));
+        return Err(CommsError::InvalidTarget(
+            "room name must not contain consecutive hyphens".to_owned(),
+        ));
     }
     if !bytes
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(CommsError::InvalidTarget(format!(
-            "room name {name:?} may contain only lowercase ASCII [a-z0-9-]"
-        )));
+        return Err(CommsError::InvalidTarget(
+            "room name may contain only lowercase ASCII [a-z0-9-]".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -441,12 +589,23 @@ fn validate_strict_handle(raw: &str) -> Result<String> {
             .bytes()
             .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err(CommsError::InvalidTarget(format!(
-            "invalid user handle {raw:?}: must be non-empty printable ASCII without whitespace or control characters"
-        )));
+        return Err(CommsError::InvalidTarget(
+            "invalid user handle: must be non-empty printable ASCII without whitespace or control characters"
+                .to_owned(),
+        ));
     }
     normalize_member_handle(raw)
-        .map_err(|e| CommsError::InvalidTarget(format!("invalid user handle {raw:?}: {e}")))
+        .map_err(|_| CommsError::InvalidTarget("invalid user handle".to_owned()))
+}
+
+fn validate_directory_device_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || raw.bytes().any(|b| !b.is_ascii() || b.is_ascii_control()) {
+        return Err(CommsError::Unauthorized(
+            "invalid device_name in verified directory".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 fn validate_strict_pen_slug(raw: &str) -> Result<&str> {
@@ -455,12 +614,13 @@ fn validate_strict_pen_slug(raw: &str) -> Result<&str> {
             .bytes()
             .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err(CommsError::InvalidTarget(format!(
-            "invalid remote pen slug {raw:?}: must be non-empty printable ASCII without whitespace or control characters"
-        )));
+        return Err(CommsError::InvalidTarget(
+            "invalid remote pen slug: must be non-empty printable ASCII without whitespace or control characters"
+                .to_owned(),
+        ));
     }
     validate_pen_slug(raw)
-        .map_err(|e| CommsError::InvalidTarget(format!("invalid remote pen slug {raw:?}: {e}")))?;
+        .map_err(|_| CommsError::InvalidTarget("invalid remote pen slug".to_owned()))?;
     Ok(raw)
 }
 
@@ -484,9 +644,10 @@ pub fn format_sender_display(handle: &str, remote_pen: Option<&str>) -> Result<S
 mod tests {
     use super::*;
     use hogman_dag::{
-        AddDeviceOp, DeletePenOp, Ed25519Signature, EntryHash, GeneratedRecoveryBundle, GenesisOp,
-        Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION,
-        ScopeSalt, SelfRevokeDeviceOp, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, WrapAlg,
+        AddDeviceOp, DeletePenOp, DirectorySnapshot, Ed25519Signature, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp,
+        MemberProfile, PROTOCOL_VERSION, ScopeSalt, SelfRevokeDeviceOp, SigAlg,
+        SignedDirectorySnapshot, SubPenAddMemberOp, UnsignedLogEntry, WrapAlg,
         compute_dns_scope_commit, compute_key_commit, encrypt_directory,
         sign_acme_subpen_delegation, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
     };
@@ -1036,13 +1197,21 @@ mod tests {
         let dm_ab = RoomScope::direct_message("alice", "bob").unwrap();
         let dm_ba = RoomScope::direct_message("Bob", "Alice").unwrap();
         assert_eq!(dm_ab, dm_ba);
-        assert_eq!(
-            dm_ab,
-            RoomScope::DirectMessage {
-                member_a: "alice".to_owned(),
-                member_b: "bob".to_owned(),
+        match &dm_ab {
+            RoomScope::DirectMessage(dm) => {
+                assert_eq!(dm.member_a(), "alice");
+                assert_eq!(dm.member_b(), "bob");
             }
-        );
+            other => panic!("expected DirectMessage, got {other:?}"),
+        }
+        assert!(matches!(
+            RoomScope::direct_message("alice", "alice"),
+            Err(CommsError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            RoomScope::direct_message("Alice", "alice"),
+            Err(CommsError::InvalidTarget(_))
+        ));
         assert!(matches!(
             RoomScope::direct_message(" alice", "bob"),
             Err(CommsError::InvalidTarget(_))
@@ -1106,7 +1275,35 @@ mod tests {
             },
         );
 
-        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+        let signed_dir = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            1,
+            &fx.gmk,
+            &dir,
+        )
+        .unwrap();
+        let verified_dir =
+            VerifiedDirectory::verify_and_decrypt(&signed_dir, &fx.state, &fx.gmk, 1).unwrap();
+        assert_eq!(verified_dir.group_id(), fx.group_id);
+        assert_eq!(verified_dir.dir_seq(), 1);
+        assert_eq!(
+            verified_dir.handle_for(&fx.sk_alice.public_key()),
+            Some("alice")
+        );
+        assert_eq!(
+            verified_dir.handle_for(&sk_alice_2.public_key()),
+            Some("alice")
+        );
+        assert_eq!(
+            verified_dir.handle_for(&fx.sk_bob.public_key()),
+            Some("bob")
+        );
+        assert_eq!(verified_dir.handle_for(&fx.sk_host.public_key()), None);
+
+        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &verified_dir);
 
         // Both alice devices and bob are authorized.
         verifier
@@ -1121,8 +1318,50 @@ mod tests {
 
         // Device absent from directory fails closed.
         assert!(matches!(
-            verifier
-                .verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab,),
+            verifier.verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab),
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // Forged directory signed by non-owner device fails closed.
+        let forged_dir = SignedDirectorySnapshot::sign(
+            &fx.sk_alice,
+            fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            2,
+            &fx.gmk,
+            &dir,
+        )
+        .unwrap();
+        assert!(VerifiedDirectory::verify_and_decrypt(&forged_dir, &fx.state, &fx.gmk, 1).is_err());
+
+        // Stale dir_seq < min_dir_seq fails closed.
+        assert!(matches!(
+            VerifiedDirectory::verify_and_decrypt(&signed_dir, &fx.state, &fx.gmk, 2),
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // Duplicate (handle, device_name) across active devices fails closed.
+        let mut dup_dir = dir.clone();
+        dup_dir.members.insert(
+            sk_alice_2.public_key(),
+            MemberProfile {
+                handle: "ALICE".to_owned(),
+                device_name: " Laptop ".to_owned(),
+            },
+        );
+        let signed_dup = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            2,
+            &fx.gmk,
+            &dup_dir,
+        )
+        .unwrap();
+        assert!(matches!(
+            VerifiedDirectory::verify_and_decrypt(&signed_dup, &fx.state, &fx.gmk, 1),
             Err(CommsError::Unauthorized(_))
         ));
 
@@ -1134,10 +1373,21 @@ mod tests {
                 device_name: "server".to_owned(),
             },
         );
-        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+        let signed_carol = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            2,
+            &fx.gmk,
+            &dir,
+        )
+        .unwrap();
+        let verified_carol =
+            VerifiedDirectory::verify_and_decrypt(&signed_carol, &fx.state, &fx.gmk, 2).unwrap();
+        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &verified_carol);
         assert!(matches!(
-            verifier
-                .verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab,),
+            verifier.verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab),
             Err(CommsError::Unauthorized(_))
         ));
 
@@ -1149,15 +1399,61 @@ mod tests {
                 device_name: "laptop".to_owned(),
             },
         );
-        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+        let signed_bad_handle = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            3,
+            &fx.gmk,
+            &dir,
+        )
+        .unwrap();
         assert!(matches!(
-            verifier.verify_peer_authorized(
-                &alice_cred,
-                alice_cred.device_pubkey.as_bytes(),
-                &dm_ab,
-            ),
+            VerifiedDirectory::verify_and_decrypt(&signed_bad_handle, &fx.state, &fx.gmk, 3),
             Err(CommsError::Unauthorized(_))
         ));
+    }
+
+    #[test]
+    fn encode_room_scope_is_distinct_across_variants() {
+        let pen = encode_room_scope(&RoomScope::PenWide).unwrap();
+        let sp_id = SubPenId::generate().unwrap();
+        let subpen = encode_room_scope(&RoomScope::SubPen(sp_id)).unwrap();
+        let dm_ab = encode_room_scope(&RoomScope::direct_message("alice", "bob").unwrap()).unwrap();
+        let dm_ba = encode_room_scope(&RoomScope::direct_message("Bob", "Alice").unwrap()).unwrap();
+        let dm_ac =
+            encode_room_scope(&RoomScope::direct_message("alice", "carol").unwrap()).unwrap();
+
+        assert_eq!(pen, vec![0x01]);
+        assert_eq!(subpen[0], 0x02);
+        assert_eq!(&subpen[1..], sp_id.as_bytes());
+        assert_eq!(dm_ab[0], 0x03);
+        assert_eq!(dm_ab, dm_ba);
+        assert_ne!(pen, subpen);
+        assert_ne!(pen, dm_ab);
+        assert_ne!(subpen, dm_ab);
+        assert_ne!(dm_ab, dm_ac);
+    }
+
+    #[test]
+    fn validation_errors_do_not_echo_attacker_input() {
+        let err = validate_strict_handle("evil\x1b[31m")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("evil"), "error leaked input: {err}");
+        assert!(!err.contains('\x1b'), "error leaked escape byte: {err}");
+
+        let err = parse_comms_target("@evil\x1b[31m").unwrap_err().to_string();
+        assert!(!err.contains("evil"), "error leaked input: {err}");
+
+        let err = validate_room_name("-evil--room").unwrap_err().to_string();
+        assert!(!err.contains("evil"), "error leaked input: {err}");
+
+        let err = validate_strict_pen_slug("evil\x1bpen")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("evil"), "error leaked input: {err}");
     }
 
     #[test]

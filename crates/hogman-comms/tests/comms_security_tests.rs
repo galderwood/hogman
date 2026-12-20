@@ -19,6 +19,7 @@ use hogman_comms::envelope::{
 };
 use hogman_comms::identity::{
     CommsAuthority, CommsCredential, Layer0DeviceSigner, PenAuthorityVerifier, RoomScope,
+    VerifiedDirectory,
 };
 use hogman_comms::mailbox::{
     AppendMessageRequest, CommitOutcome, CommitRequest, FetchRequest, InMemoryBlindMailbox,
@@ -33,9 +34,10 @@ use hogman_comms::{
 use hogman_dag::{
     AddDeviceOp, AuthorityState, DeletePenOp, DirectorySnapshot, Ed25519SecretKey, EntryHash,
     GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, ScopeSalt, SelfRevokeDeviceOp, SigAlg, SubPenId, SubPenRemoveMemberOp,
-    UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit, encrypt_directory,
-    sign_acme_subpen_delegation, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    PROTOCOL_VERSION, ScopeSalt, SelfRevokeDeviceOp, SigAlg, SignedDirectorySnapshot, SubPenId,
+    SubPenRemoveMemberOp, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit,
+    encrypt_directory, sign_acme_subpen_delegation, sign_device_pop,
+    sign_genesis_freshness_attestation, wrap_gmk,
 };
 use openmls::prelude::{
     Extension, Extensions, ExternalSender, GroupContext, KeyPackage, MlsGroup,
@@ -304,19 +306,25 @@ fn scenario1_multi_member_e2ee_and_forward_secrecy() {
     add_device(&mut pen, &sk_carol);
 
     let auth = PenAuthorityVerifier::new(&pen.state);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0xAA; 32]);
+    let salt = [0xAA; 32];
 
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let bob = CommsMlsEngine::new(pen.group_id, sk_bob);
     let carol = CommsMlsEngine::new(pen.group_id, sk_carol);
 
     let mut alice_grp = alice
-        .create_room(room_id, RoomScope::PenWide, &auth)
+        .create_room(pen.group_id.as_bytes(), &salt, RoomScope::PenWide, &auth)
         .unwrap();
     let bob_kp = bob.generate_key_package().unwrap();
     let add_bob = alice.add_member(&mut alice_grp, &bob_kp, &auth).unwrap();
     let mut bob_grp = bob
-        .join_from_welcome(&add_bob.welcome_tls, room_id, RoomScope::PenWide, &auth)
+        .join_from_welcome(
+            &add_bob.welcome_tls,
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth,
+        )
         .unwrap();
 
     let msg1 = CommsMessage::new_text(100, "hello before carol".to_owned()).unwrap();
@@ -334,7 +342,13 @@ fn scenario1_multi_member_e2ee_and_forward_secrecy() {
         other => panic!("expected EpochAdvanced, got {other:?}"),
     }
     let mut carol_grp = carol
-        .join_from_welcome(&add_carol.welcome_tls, room_id, RoomScope::PenWide, &auth)
+        .join_from_welcome(
+            &add_carol.welcome_tls,
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth,
+        )
         .unwrap();
 
     // Forward secrecy: Carol joined at the newer epoch and MUST NOT decrypt epoch-1 ciphertext.
@@ -406,9 +420,9 @@ fn scenario2_spoofed_credential_and_key_mismatch_rejected() {
         alice.validate_key_package(&rogue_kp, &RoomScope::PenWide, &auth),
         Err(CommsError::Unauthorized(_))
     ));
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x22; 32]);
+    let salt = [0x22; 32];
     assert!(matches!(
-        rogue.create_room(room_id, RoomScope::PenWide, &auth),
+        rogue.create_room(pen.group_id.as_bytes(), &salt, RoomScope::PenWide, &auth),
         Err(CommsError::Unauthorized(_))
     ));
 
@@ -424,17 +438,27 @@ fn scenario3_cross_pen_replay_rejected() {
     let auth_a = PenAuthorityVerifier::new(&pen_a.state);
     let auth_b = PenAuthorityVerifier::new(&pen_b.state);
     let salt = [0x33; 32];
-    let room_a = derive_mls_room_id(pen_a.group_id.as_bytes(), &salt);
-    let room_b = derive_mls_room_id(pen_b.group_id.as_bytes(), &salt);
+    let room_a = derive_mls_room_id(pen_a.group_id.as_bytes(), &salt, &RoomScope::PenWide).unwrap();
+    let room_b = derive_mls_room_id(pen_b.group_id.as_bytes(), &salt, &RoomScope::PenWide).unwrap();
     assert_ne!(room_a, room_b);
 
     let alice_a = CommsMlsEngine::new(pen_a.group_id, pen_a.sk_alice.clone());
     let alice_b = CommsMlsEngine::new(pen_b.group_id, pen_b.sk_alice.clone());
     let mut grp_a = alice_a
-        .create_room(room_a, RoomScope::PenWide, &auth_a)
+        .create_room(
+            pen_a.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth_a,
+        )
         .unwrap();
     let mut grp_b = alice_b
-        .create_room(room_b, RoomScope::PenWide, &auth_b)
+        .create_room(
+            pen_b.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth_b,
+        )
         .unwrap();
 
     let msg = CommsMessage::new_text(200, "pen A secret".to_owned()).unwrap();
@@ -452,113 +476,273 @@ fn scenario3_cross_pen_replay_rejected() {
 
 #[test]
 fn scenario4_kick_and_subpen_removal_enforces_pcs() {
-    let mut pen = new_test_pen(0x50);
-    let sk_bob = Ed25519SecretKey::from_bytes([0x53; 32]);
-    let sk_carol = Ed25519SecretKey::from_bytes([0x54; 32]);
-    add_device(&mut pen, &sk_bob);
-    add_device(&mut pen, &sk_carol);
-    let sp_id = SubPenId::from_bytes([0x77; 16]);
-    let sk_alice_clone = pen.sk_alice.clone();
-    add_subpen_with_members(&mut pen, sp_id, &[&sk_alice_clone, &sk_bob, &sk_carol]);
+    // Part A: Pen-wide room (Alice, Bob, control member Dave).
+    {
+        let mut pen = new_test_pen(0x50);
+        let sk_bob = Ed25519SecretKey::from_bytes([0x53; 32]);
+        let sk_dave = Ed25519SecretKey::from_bytes([0x54; 32]);
+        add_device(&mut pen, &sk_bob);
+        add_device(&mut pen, &sk_dave);
 
-    let scope = RoomScope::SubPen(sp_id);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x55; 32]);
-    let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
-    let bob = CommsMlsEngine::new(pen.group_id, sk_bob);
-    let carol = CommsMlsEngine::new(pen.group_id, sk_carol.clone());
+        let salt = [0x55; 32];
+        let scope = RoomScope::PenWide;
+        let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
+        let bob = CommsMlsEngine::new(pen.group_id, sk_bob.clone());
+        let dave = CommsMlsEngine::new(pen.group_id, sk_dave);
 
-    let (mut alice_grp, mut bob_grp, mut carol_grp) = {
-        let auth = PenAuthorityVerifier::new(&pen.state);
-        let mut ag = alice.create_room(room_id, scope.clone(), &auth).unwrap();
-        let add_b = alice
-            .add_member(&mut ag, &bob.generate_key_package().unwrap(), &auth)
-            .unwrap();
-        let mut bg = bob
-            .join_from_welcome(&add_b.welcome_tls, room_id, scope.clone(), &auth)
-            .unwrap();
-        let add_c = alice
-            .add_member(&mut ag, &carol.generate_key_package().unwrap(), &auth)
-            .unwrap();
-        bob.process_incoming(&mut bg, &add_c.commit_tls, &auth)
-            .unwrap();
-        let cg = carol
-            .join_from_welcome(&add_c.welcome_tls, room_id, scope, &auth)
-            .unwrap();
-        (ag, bg, cg)
-    };
+        let (mut alice_grp, mut bob_grp, mut dave_grp) = {
+            let auth = PenAuthorityVerifier::new(&pen.state);
+            let mut ag = alice
+                .create_room(pen.group_id.as_bytes(), &salt, scope.clone(), &auth)
+                .unwrap();
+            let add_b = alice
+                .add_member(&mut ag, &bob.generate_key_package().unwrap(), &auth)
+                .unwrap();
+            let mut bg = bob
+                .join_from_welcome(
+                    &add_b.welcome_tls,
+                    pen.group_id.as_bytes(),
+                    &salt,
+                    scope.clone(),
+                    &auth,
+                )
+                .unwrap();
+            let add_d = alice
+                .add_member(&mut ag, &dave.generate_key_package().unwrap(), &auth)
+                .unwrap();
+            bob.process_incoming(&mut bg, &add_d.commit_tls, &auth)
+                .unwrap();
+            let dg = dave
+                .join_from_welcome(
+                    &add_d.welcome_tls,
+                    pen.group_id.as_bytes(),
+                    &salt,
+                    scope,
+                    &auth,
+                )
+                .unwrap();
+            (ag, bg, dg)
+        };
 
-    // Snapshot pre-removal Layer-0 state so Bob/Carol pass the local authority
-    // gate and we prove MLS cryptographic decryption itself fails (PCS).
-    let pre_removal_state = pen.state.clone();
+        let pre_removal_state = pen.state.clone();
+        self_revoke(&mut pen, &sk_bob);
 
-    // Bob is removed from the Sub-Pen; Carol self-revokes from the pen.
-    let subpen_rm = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: pen.state.owner_epoch(),
-        recovery_epoch: pen.state.recovery_epoch(),
-        author: pen.sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sp_id,
-            device_pubkey: bob.device_pubkey(),
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    pen.state.apply_entry(subpen_rm, None).unwrap();
-
-    self_revoke(&mut pen, &sk_carol);
-
-    let auth_after = PenAuthorityVerifier::new(&pen.state);
-    let remove_commit = alice
-        .remove_unauthorized_members(&mut alice_grp, &auth_after)
-        .unwrap()
-        .expect("should remove bob and carol");
-    assert_eq!(alice_grp.member_count(), 1);
-    assert!(
-        alice
+        let auth_after = PenAuthorityVerifier::new(&pen.state);
+        let remove_commit = alice
             .remove_unauthorized_members(&mut alice_grp, &auth_after)
             .unwrap()
-            .is_none()
-    );
+            .expect("should remove bob");
+        assert_eq!(alice_grp.member_count(), 2);
+        assert!(
+            alice
+                .remove_unauthorized_members(&mut alice_grp, &auth_after)
+                .unwrap()
+                .is_none()
+        );
 
-    let secret_after = CommsMessage::new_text(300, "post-removal secret".to_owned()).unwrap();
-    let ct_after = alice
-        .encrypt_message(&mut alice_grp, &secret_after, &auth_after)
+        // Authorized control member Dave processes the remove commit.
+        match dave
+            .process_incoming(&mut dave_grp, &remove_commit, &auth_after)
+            .unwrap()
+        {
+            ProcessedCommsEvent::EpochAdvanced { removed, .. } => {
+                assert_eq!(removed, vec![bob.credential()]);
+            }
+            other => panic!("expected Dave EpochAdvanced, got {other:?}"),
+        }
+        assert_eq!(dave_grp.member_count(), 2);
+
+        // Bob processes his own remove commit under pre-removal authority.
+        // Because Alice is not the pen owner (`is_scope_admin == false` for PenWide)
+        // and Bob is still authorized in `pre_removal_state`, our policy gate
+        // rejects the removal commit with Unauthorized before merging.
+        let auth_pre = PenAuthorityVerifier::new(&pre_removal_state);
+        assert!(
+            matches!(
+                bob.process_incoming(&mut bob_grp, &remove_commit, &auth_pre),
+                Err(CommsError::Unauthorized(ref msg)) if msg.contains("non-admin")
+            ),
+            "pre-removal PenWide view must reject non-admin remove commit"
+        );
+
+        let secret_after =
+            CommsMessage::new_text(300, "post-removal pen-wide secret".to_owned()).unwrap();
+        let ct_after = alice
+            .encrypt_message(&mut alice_grp, &secret_after, &auth_after)
+            .unwrap();
+
+        // Dave decrypts successfully (exact plaintext match).
+        match dave
+            .process_incoming(&mut dave_grp, &ct_after, &auth_after)
+            .unwrap()
+        {
+            ProcessedCommsEvent::Message { sender, message } => {
+                assert_eq!(sender, alice.credential());
+                assert_eq!(message, secret_after);
+            }
+            other => panic!("expected Dave Message, got {other:?}"),
+        }
+
+        // Bob MUST fail MLS decryption cryptographically even with pre-removal authority.
+        assert!(
+            matches!(
+                bob.process_incoming(&mut bob_grp, &ct_after, &auth_pre),
+                Err(CommsError::Mls(_))
+            ),
+            "removed pen-wide member must fail MLS decryption cryptographically"
+        );
+    }
+
+    // Part B: Sub-Pen room (Alice, Carol, control member Dave).
+    {
+        let mut pen = new_test_pen(0x58);
+        let sk_carol = Ed25519SecretKey::from_bytes([0x5B; 32]);
+        let sk_dave = Ed25519SecretKey::from_bytes([0x5C; 32]);
+        add_device(&mut pen, &sk_carol);
+        add_device(&mut pen, &sk_dave);
+        let sp_id = SubPenId::from_bytes([0x77; 16]);
+        let sk_alice_clone = pen.sk_alice.clone();
+        add_subpen_with_members(&mut pen, sp_id, &[&sk_alice_clone, &sk_carol, &sk_dave]);
+
+        let scope = RoomScope::SubPen(sp_id);
+        let salt = [0x5D; 32];
+        let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
+        let carol = CommsMlsEngine::new(pen.group_id, sk_carol);
+        let dave = CommsMlsEngine::new(pen.group_id, sk_dave);
+
+        let (mut alice_grp, mut carol_grp, mut dave_grp) = {
+            let auth = PenAuthorityVerifier::new(&pen.state);
+            let mut ag = alice
+                .create_room(pen.group_id.as_bytes(), &salt, scope.clone(), &auth)
+                .unwrap();
+            let add_c = alice
+                .add_member(&mut ag, &carol.generate_key_package().unwrap(), &auth)
+                .unwrap();
+            let mut cg = carol
+                .join_from_welcome(
+                    &add_c.welcome_tls,
+                    pen.group_id.as_bytes(),
+                    &salt,
+                    scope.clone(),
+                    &auth,
+                )
+                .unwrap();
+            let add_d = alice
+                .add_member(&mut ag, &dave.generate_key_package().unwrap(), &auth)
+                .unwrap();
+            carol
+                .process_incoming(&mut cg, &add_d.commit_tls, &auth)
+                .unwrap();
+            let dg = dave
+                .join_from_welcome(
+                    &add_d.welcome_tls,
+                    pen.group_id.as_bytes(),
+                    &salt,
+                    scope,
+                    &auth,
+                )
+                .unwrap();
+            (ag, cg, dg)
+        };
+
+        let pre_removal_state = pen.state.clone();
+        let subpen_rm = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen.group_id,
+            seq: pen.state.head_seq() + 1,
+            prev_hash: pen.state.head_hash(),
+            owner_epoch: pen.state.owner_epoch(),
+            recovery_epoch: pen.state.recovery_epoch(),
+            author: pen.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
+                subpen_id: sp_id,
+                device_pubkey: carol.device_pubkey(),
+            }),
+        }
+        .sign(&pen.sk_owner)
         .unwrap();
+        pen.state.apply_entry(subpen_rm, None).unwrap();
 
-    // Using pre-removal authority proves MLS decryption itself fails (not just the local gate).
-    let auth_pre = PenAuthorityVerifier::new(&pre_removal_state);
-    assert!(
-        matches!(
-            bob.process_incoming(&mut bob_grp, &ct_after, &auth_pre),
-            Err(CommsError::Mls(_))
-        ),
-        "removed Sub-Pen member must fail MLS decryption cryptographically"
-    );
-    assert!(
-        matches!(
-            carol.process_incoming(&mut carol_grp, &ct_after, &auth_pre),
-            Err(CommsError::Mls(_))
-        ),
-        "revoked member must fail MLS decryption cryptographically"
-    );
-    let _ = remove_commit;
+        let auth_after = PenAuthorityVerifier::new(&pen.state);
+        let remove_commit = alice
+            .remove_unauthorized_members(&mut alice_grp, &auth_after)
+            .unwrap()
+            .expect("should remove carol");
+        assert_eq!(alice_grp.member_count(), 2);
+        assert!(
+            alice
+                .remove_unauthorized_members(&mut alice_grp, &auth_after)
+                .unwrap()
+                .is_none()
+        );
+
+        // Authorized control member Dave processes the remove commit.
+        match dave
+            .process_incoming(&mut dave_grp, &remove_commit, &auth_after)
+            .unwrap()
+        {
+            ProcessedCommsEvent::EpochAdvanced { removed, .. } => {
+                assert_eq!(removed, vec![carol.credential()]);
+            }
+            other => panic!("expected Dave EpochAdvanced, got {other:?}"),
+        }
+        assert_eq!(dave_grp.member_count(), 2);
+
+        // Carol processes her own remove commit under pre-removal authority.
+        let auth_pre = PenAuthorityVerifier::new(&pre_removal_state);
+        match carol.process_incoming(&mut carol_grp, &remove_commit, &auth_pre) {
+            Ok(ProcessedCommsEvent::EpochAdvanced { removed, .. }) => {
+                assert_eq!(removed, vec![carol.credential()]);
+            }
+            Err(CommsError::Mls(_)) => {}
+            other => panic!("unexpected result when removed Carol processed commit: {other:?}"),
+        }
+
+        let secret_after =
+            CommsMessage::new_text(301, "post-removal subpen secret".to_owned()).unwrap();
+        let ct_after = alice
+            .encrypt_message(&mut alice_grp, &secret_after, &auth_after)
+            .unwrap();
+
+        // Dave decrypts successfully (exact plaintext match).
+        match dave
+            .process_incoming(&mut dave_grp, &ct_after, &auth_after)
+            .unwrap()
+        {
+            ProcessedCommsEvent::Message { sender, message } => {
+                assert_eq!(sender, alice.credential());
+                assert_eq!(message, secret_after);
+            }
+            other => panic!("expected Dave Message, got {other:?}"),
+        }
+
+        // Carol MUST fail MLS decryption cryptographically even with pre-removal authority.
+        assert!(
+            matches!(
+                carol.process_incoming(&mut carol_grp, &ct_after, &auth_pre),
+                Err(CommsError::Mls(_))
+            ),
+            "removed Sub-Pen member must fail MLS decryption cryptographically"
+        );
+    }
 }
 
 #[test]
 fn scenario5_delete_pen_fails_closed() {
     let mut pen = new_test_pen(0x60);
     let auth_before = PenAuthorityVerifier::new(&pen.state);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x61; 32]);
+    let salt = [0x61; 32];
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let mut grp = alice
-        .create_room(room_id, RoomScope::PenWide, &auth_before)
+        .create_room(
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth_before,
+        )
         .unwrap();
 
     let del = UnsignedLogEntry {
@@ -588,7 +772,12 @@ fn scenario5_delete_pen_fails_closed() {
     ));
     let other_engine = CommsMlsEngine::new(pen.group_id, pen.sk_alice);
     assert!(matches!(
-        other_engine.create_room(room_id, RoomScope::PenWide, &auth_after),
+        other_engine.create_room(
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth_after
+        ),
         Err(CommsError::PenNotActive)
     ));
 }
@@ -678,53 +867,92 @@ fn scenario6_padding_blindness_envelope_anti_transplant_and_mailbox_cas() {
 fn scenario7_encrypted_storage_roundtrip_rollback_and_tamper_rejection() {
     let pen = new_test_pen(0x80);
     let auth = PenAuthorityVerifier::new(&pen.state);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x81; 32]);
+    let salt = [0x81; 32];
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let mut grp = alice
-        .create_room(room_id, RoomScope::PenWide, &auth)
+        .create_room(pen.group_id.as_bytes(), &salt, RoomScope::PenWide, &auth)
         .unwrap();
+    assert_eq!(grp.last_generation(), 0);
+
+    let (blob1, gen1) = alice.export_encrypted_storage(&mut grp).unwrap();
+    assert_eq!(gen1, 1);
+    assert_eq!(grp.last_generation(), 1);
+
     let msg = CommsMessage::new_text(500, "persisted".to_owned()).unwrap();
     let _ = alice.encrypt_message(&mut grp, &msg, &auth).unwrap();
 
-    let mut blob = alice
-        .export_encrypted_storage(room_id, &RoomScope::PenWide, 7)
-        .unwrap();
-    let (reloaded, restored_grp, state_gen) = CommsMlsEngine::import_encrypted_storage(
-        &pen.sk_alice,
-        pen.group_id,
-        room_id,
-        RoomScope::PenWide,
-        7,
-        &auth,
-        &blob,
-    )
-    .unwrap();
-    assert_eq!(state_gen, 7);
-    assert_eq!(restored_grp.epoch(), grp.epoch());
-    assert_eq!(reloaded.device_pubkey(), alice.device_pubkey());
+    let (mut blob2, gen2) = alice.export_encrypted_storage(&mut grp).unwrap();
+    assert_eq!(gen2, gen1 + 1);
+    assert_eq!(grp.last_generation(), 2);
 
-    // S-5: Rollback rejection (generation < min_generation).
+    // SF-1: import_encrypted_storage requires strictly newer generation (generation > min_generation).
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             RoomScope::PenWide,
-            8,
+            1,
             &auth,
-            &blob,
+            &blob1,
         ),
-        Err(CommsError::Storage(_))
+        Err(CommsError::Storage(ref m)) if m.contains("rollback")
+    ));
+    assert!(matches!(
+        CommsMlsEngine::import_encrypted_storage(
+            &pen.sk_alice,
+            pen.group_id,
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            2,
+            &auth,
+            &blob2,
+        ),
+        Err(CommsError::Storage(ref m)) if m.contains("rollback")
     ));
 
-    // S-5: Tampered header generation must fail AEAD authentication.
-    let mut tampered_gen = blob.clone();
+    // Importing gen2 with min_generation = 1 succeeds.
+    let (_imp, imp_grp, imp_gen) = CommsMlsEngine::import_encrypted_storage(
+        &pen.sk_alice,
+        pen.group_id,
+        pen.group_id.as_bytes(),
+        &salt,
+        RoomScope::PenWide,
+        1,
+        &auth,
+        &blob2,
+    )
+    .unwrap();
+    assert_eq!(imp_gen, 2);
+    assert_eq!(imp_grp.last_generation(), 2);
+
+    // Explicit crash-restart reload requires expected_generation == 2.
+    let (reloaded, restored_grp) = CommsMlsEngine::reload_current_encrypted_storage(
+        &pen.sk_alice,
+        pen.group_id,
+        pen.group_id.as_bytes(),
+        &salt,
+        RoomScope::PenWide,
+        2,
+        &auth,
+        &blob2,
+    )
+    .unwrap();
+    assert_eq!(restored_grp.epoch(), grp.epoch());
+    assert_eq!(restored_grp.last_generation(), 2);
+    assert_eq!(reloaded.device_pubkey(), alice.device_pubkey());
+
+    // Tampered header generation must fail AEAD authentication.
+    let mut tampered_gen = blob2.clone();
     tampered_gen[2..10].copy_from_slice(&99u64.to_be_bytes());
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             RoomScope::PenWide,
             0,
             &auth,
@@ -733,33 +961,35 @@ fn scenario7_encrypted_storage_roundtrip_rollback_and_tamper_rejection() {
         Err(CommsError::Storage(_))
     ));
 
-    // Importing under a different RoomScope must fail AEAD authentication.
+    // Importing under a different RoomScope must fail closed.
     let other_scope = RoomScope::SubPen(SubPenId::from_bytes([0x82; 16]));
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             other_scope,
             0,
             &auth,
-            &blob,
+            &blob2,
         ),
         Err(CommsError::Storage(_))
     ));
 
     // Tampered ciphertext must fail closed.
-    let last = blob.len() - 1;
-    blob[last] ^= 0x01;
+    let last = blob2.len() - 1;
+    blob2[last] ^= 0x01;
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             RoomScope::PenWide,
             0,
             &auth,
-            &blob,
+            &blob2,
         ),
         Err(CommsError::Storage(_))
     ));
@@ -768,23 +998,29 @@ fn scenario7_encrypted_storage_roundtrip_rollback_and_tamper_rejection() {
 #[test]
 fn scenario7b_subpen_storage_cannot_be_imported_as_penwide() {
     let mut pen = new_test_pen(0x88);
+    let sk_bob = Ed25519SecretKey::from_bytes([0x8C; 32]);
+    add_device(&mut pen, &sk_bob);
     let sp_id = SubPenId::from_bytes([0x89; 16]);
     let other_sp_id = SubPenId::from_bytes([0x8A; 16]);
     let sk_alice_clone = pen.sk_alice.clone();
     add_subpen_with_members(&mut pen, sp_id, &[&sk_alice_clone]);
 
     let auth = PenAuthorityVerifier::new(&pen.state);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x8B; 32]);
+    let salt = [0x8B; 32];
     let scope = RoomScope::SubPen(sp_id);
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
-    let _grp = alice.create_room(room_id, scope.clone(), &auth).unwrap();
+    let mut grp = alice
+        .create_room(pen.group_id.as_bytes(), &salt, scope.clone(), &auth)
+        .unwrap();
 
-    let blob = alice.export_encrypted_storage(room_id, &scope, 1).unwrap();
+    let (blob, gen1) = alice.export_encrypted_storage(&mut grp).unwrap();
+    assert_eq!(gen1, 1);
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             RoomScope::PenWide,
             0,
             &auth,
@@ -793,10 +1029,24 @@ fn scenario7b_subpen_storage_cannot_be_imported_as_penwide() {
         Err(CommsError::Storage(_))
     ));
     assert!(matches!(
+        CommsMlsEngine::reload_current_encrypted_storage(
+            &pen.sk_alice,
+            pen.group_id,
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            1,
+            &auth,
+            &blob,
+        ),
+        Err(CommsError::Storage(_))
+    ));
+    assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             RoomScope::SubPen(other_sp_id),
             0,
             &auth,
@@ -804,10 +1054,11 @@ fn scenario7b_subpen_storage_cannot_be_imported_as_penwide() {
         ),
         Err(CommsError::Storage(_))
     ));
-    let (_reloaded, restored, state_gen) = CommsMlsEngine::import_encrypted_storage(
+    let (_reloaded, restored) = CommsMlsEngine::reload_current_encrypted_storage(
         &pen.sk_alice,
         pen.group_id,
-        room_id,
+        pen.group_id.as_bytes(),
+        &salt,
         scope.clone(),
         1,
         &auth,
@@ -815,7 +1066,33 @@ fn scenario7b_subpen_storage_cannot_be_imported_as_penwide() {
     )
     .unwrap();
     assert_eq!(*restored.scope(), scope);
-    assert_eq!(state_gen, 1);
+    assert_eq!(restored.last_generation(), 1);
+
+    // SF-2: A PenWide Welcome cannot be joined as a SubPen room.
+    let penwide_salt = [0x8D; 32];
+    let alice_pw = CommsMlsEngine::new(pen.group_id, pen.sk_alice);
+    let bob_pw = CommsMlsEngine::new(pen.group_id, sk_bob);
+    let mut pw_grp = alice_pw
+        .create_room(
+            pen.group_id.as_bytes(),
+            &penwide_salt,
+            RoomScope::PenWide,
+            &auth,
+        )
+        .unwrap();
+    let add_bob = alice_pw
+        .add_member(&mut pw_grp, &bob_pw.generate_key_package().unwrap(), &auth)
+        .unwrap();
+    assert!(matches!(
+        bob_pw.join_from_welcome(
+            &add_bob.welcome_tls,
+            pen.group_id.as_bytes(),
+            &penwide_salt,
+            RoomScope::SubPen(sp_id),
+            &auth,
+        ),
+        Err(CommsError::Mls(_) | CommsError::Unauthorized(_))
+    ));
 }
 
 #[test]
@@ -831,7 +1108,7 @@ fn scenario8_sanitizer_escapes_visibly_and_message_rejects_controls() {
     assert!(!clean.contains('\u{202E}'));
     assert!(!clean.contains('\r'));
     assert!(clean.starts_with(
-        "\\u{1b}[31mred\\u{1b}[0m\\u{1b}]52;c;evil\\u{7}\\u{1b}Pignored\\u{1b}\\\\u{202e}bidi    "
+        "\\u{1b}[31mred\\u{1b}[0m\\u{1b}]52;c;evil\\u{7}\\u{1b}Pignored\\u{1b}\\\\\\u{202e}bidi    "
     ));
     assert!(clean.contains(&long_tail));
     assert!(clean.ends_with("\nend"));
@@ -860,7 +1137,7 @@ fn s1_encrypt_and_add_fail_closed_with_revoked_member_until_removed() {
     add_device(&mut pen, &sk_bob);
     add_device(&mut pen, &sk_carol);
 
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0x95; 32]);
+    let salt = [0x95; 32];
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let bob = CommsMlsEngine::new(pen.group_id, sk_bob.clone());
     let carol = CommsMlsEngine::new(pen.group_id, sk_carol);
@@ -868,7 +1145,7 @@ fn s1_encrypt_and_add_fail_closed_with_revoked_member_until_removed() {
     let mut alice_grp = {
         let auth = PenAuthorityVerifier::new(&pen.state);
         let mut ag = alice
-            .create_room(room_id, RoomScope::PenWide, &auth)
+            .create_room(pen.group_id.as_bytes(), &salt, RoomScope::PenWide, &auth)
             .unwrap();
         let _ = alice
             .add_member(&mut ag, &bob.generate_key_package().unwrap(), &auth)
@@ -921,7 +1198,7 @@ fn s2_remove_authorization_enforced_for_non_admin_and_admin() {
     add_subpen_with_members(&mut pen, sp_id, &[&sk_alice_clone, &sk_bob, &sk_carol]);
 
     let scope = RoomScope::SubPen(sp_id);
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0xA6; 32]);
+    let salt = [0xA6; 32];
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let bob_provider = raw_provider();
     let bob_signer = Layer0DeviceSigner::new(pen.group_id, sk_bob);
@@ -929,7 +1206,9 @@ fn s2_remove_authorization_enforced_for_non_admin_and_admin() {
     let carol_signer = Layer0DeviceSigner::new(pen.group_id, sk_carol.clone());
 
     let auth = PenAuthorityVerifier::new(&pen.state);
-    let mut alice_grp = alice.create_room(room_id, scope.clone(), &auth).unwrap();
+    let mut alice_grp = alice
+        .create_room(pen.group_id.as_bytes(), &salt, scope.clone(), &auth)
+        .unwrap();
     let bob_kp = raw_key_package(&bob_provider, &bob_signer);
     let add_bob = alice
         .add_member(
@@ -1016,7 +1295,8 @@ fn s2_remove_authorization_enforced_for_non_admin_and_admin() {
 
     // Build a second room where Bob (CommsMlsEngine) receives a Remove commit from
     // Sub-Pen admin Alice (raw MlsGroup) for authorized Carol -> accepted!
-    let room_id_2 = derive_mls_room_id(pen.group_id.as_bytes(), &[0xA7; 32]);
+    let salt_2 = [0xA7; 32];
+    let room_id_2 = derive_mls_room_id(pen.group_id.as_bytes(), &salt_2, &scope).unwrap();
     let admin_provider = raw_provider();
     let admin_signer = Layer0DeviceSigner::new(pen.group_id, pen.sk_alice.clone());
     let bob_eng = CommsMlsEngine::new(pen.group_id, Ed25519SecretKey::from_bytes([0xA3; 32]));
@@ -1046,7 +1326,8 @@ fn s2_remove_authorization_enforced_for_non_admin_and_admin() {
     let mut bob_grp2 = bob_eng
         .join_from_welcome(
             &bob_welcome.tls_serialize_detached().unwrap(),
-            room_id_2,
+            pen.group_id.as_bytes(),
+            &salt_2,
             scope.clone(),
             &auth,
         )
@@ -1180,9 +1461,28 @@ fn s3_dm_participant_binding_and_storage_isolation() {
         },
     );
 
+    let signed_dir = SignedDirectorySnapshot::sign(
+        &pen.sk_owner,
+        pen.group_id,
+        pen.state.owner_epoch(),
+        pen.state.gmk_epoch(),
+        1,
+        &pen.gmk,
+        &dir,
+    )
+    .unwrap();
+    let verified_dir =
+        VerifiedDirectory::verify_and_decrypt(&signed_dir, &pen.state, &pen.gmk, 1).unwrap();
+
+    // SF-3: self-DM must fail with InvalidTarget.
+    assert!(matches!(
+        RoomScope::direct_message("alice", "alice"),
+        Err(CommsError::InvalidTarget(_))
+    ));
+
     let dm_ab = RoomScope::direct_message("bob", "alice").unwrap();
     let dm_ac = RoomScope::direct_message("alice", "carol").unwrap();
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0xB6; 32]);
+    let salt = [0xB6; 32];
 
     let alice1 = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let alice2 = CommsMlsEngine::new(pen.group_id, sk_alice2);
@@ -1192,13 +1492,15 @@ fn s3_dm_participant_binding_and_storage_isolation() {
     // Missing directory fails closed with Unauthorized.
     let no_dir_auth = PenAuthorityVerifier::new(&pen.state);
     assert!(matches!(
-        alice1.create_room(room_id, dm_ab.clone(), &no_dir_auth),
+        alice1.create_room(pen.group_id.as_bytes(), &salt, dm_ab.clone(), &no_dir_auth),
         Err(CommsError::Unauthorized(_))
     ));
 
     // With directory: 2 devices of alice + 1 device of bob allowed; carol rejected.
-    let auth = PenAuthorityVerifier::with_directory(&pen.state, &dir);
-    let mut grp = alice1.create_room(room_id, dm_ab.clone(), &auth).unwrap();
+    let auth = PenAuthorityVerifier::with_directory(&pen.state, &verified_dir);
+    let mut grp = alice1
+        .create_room(pen.group_id.as_bytes(), &salt, dm_ab, &auth)
+        .unwrap();
     alice1
         .add_member(&mut grp, &alice2.generate_key_package().unwrap(), &auth)
         .unwrap();
@@ -1212,13 +1514,14 @@ fn s3_dm_participant_binding_and_storage_isolation() {
         Err(CommsError::Unauthorized(_))
     ));
 
-    // DM scope encoding binds handles into encrypted storage AAD.
-    let blob = alice1.export_encrypted_storage(room_id, &dm_ab, 1).unwrap();
+    // DM scope encoding binds handles into encrypted storage AAD and room_id derivation.
+    let (blob, _gen) = alice1.export_encrypted_storage(&mut grp).unwrap();
     assert!(matches!(
         CommsMlsEngine::import_encrypted_storage(
             &pen.sk_alice,
             pen.group_id,
-            room_id,
+            pen.group_id.as_bytes(),
+            &salt,
             dm_ac,
             0,
             &auth,
@@ -1235,42 +1538,61 @@ fn s4_one_room_per_engine_enforced() {
     add_device(&mut pen, &sk_bob);
     let auth = PenAuthorityVerifier::new(&pen.state);
 
-    let room_a = derive_mls_room_id(pen.group_id.as_bytes(), &[0xC4; 32]);
-    let room_b = derive_mls_room_id(pen.group_id.as_bytes(), &[0xC5; 32]);
+    let salt_a = [0xC4; 32];
+    let salt_b = [0xC5; 32];
 
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let bob = CommsMlsEngine::new(pen.group_id, sk_bob);
     let mut grp_a = alice
-        .create_room(room_a, RoomScope::PenWide, &auth)
+        .create_room(pen.group_id.as_bytes(), &salt_a, RoomScope::PenWide, &auth)
         .unwrap();
 
     // Second create_room on same engine fails closed.
     assert!(matches!(
-        alice.create_room(room_b, RoomScope::PenWide, &auth),
+        alice.create_room(pen.group_id.as_bytes(), &salt_b, RoomScope::PenWide, &auth),
         Err(CommsError::Storage(_))
     ));
 
-    let add_bob = alice
-        .add_member(&mut grp_a, &bob.generate_key_package().unwrap(), &auth)
-        .unwrap();
+    // Pre-generate a second KeyPackage before Bob joins room_a so we can test
+    // that joining room_b fails closed even with a pre-existing Welcome.
+    let bob_kp_a = bob.generate_key_package().unwrap();
+    let bob_kp_b = bob.generate_key_package().unwrap();
+
+    let add_bob = alice.add_member(&mut grp_a, &bob_kp_a, &auth).unwrap();
     let _bob_grp = bob
-        .join_from_welcome(&add_bob.welcome_tls, room_a, RoomScope::PenWide, &auth)
+        .join_from_welcome(
+            &add_bob.welcome_tls,
+            pen.group_id.as_bytes(),
+            &salt_a,
+            RoomScope::PenWide,
+            &auth,
+        )
         .unwrap();
 
-    // Second create_room or join_from_welcome on joined engine fails closed.
+    // Second create_room, generate_key_package, or join_from_welcome on joined engine fails closed.
     assert!(matches!(
-        bob.create_room(room_b, RoomScope::PenWide, &auth),
+        bob.create_room(pen.group_id.as_bytes(), &salt_b, RoomScope::PenWide, &auth),
+        Err(CommsError::Storage(_))
+    ));
+    assert!(matches!(
+        bob.generate_key_package(),
         Err(CommsError::Storage(_))
     ));
     let other_alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice);
     let mut other_grp = other_alice
-        .create_room(room_b, RoomScope::PenWide, &auth)
+        .create_room(pen.group_id.as_bytes(), &salt_b, RoomScope::PenWide, &auth)
         .unwrap();
     let add_bob_b = other_alice
-        .add_member(&mut other_grp, &bob.generate_key_package().unwrap(), &auth)
+        .add_member(&mut other_grp, &bob_kp_b, &auth)
         .unwrap();
     assert!(matches!(
-        bob.join_from_welcome(&add_bob_b.welcome_tls, room_b, RoomScope::PenWide, &auth),
+        bob.join_from_welcome(
+            &add_bob_b.welcome_tls,
+            pen.group_id.as_bytes(),
+            &salt_b,
+            RoomScope::PenWide,
+            &auth,
+        ),
         Err(CommsError::Storage(_))
     ));
 }
@@ -1284,7 +1606,7 @@ fn s9_remote_commit_adding_non_member_or_revoked_device_rejected() {
     add_device(&mut pen, &sk_bob);
     add_device(&mut pen, &sk_revoked);
 
-    let room_id = derive_mls_room_id(pen.group_id.as_bytes(), &[0xD6; 32]);
+    let salt = [0xD6; 32];
     let alice = CommsMlsEngine::new(pen.group_id, pen.sk_alice.clone());
     let bob_provider = raw_provider();
     let bob_signer = Layer0DeviceSigner::new(pen.group_id, sk_bob);
@@ -1295,7 +1617,12 @@ fn s9_remote_commit_adding_non_member_or_revoked_device_rejected() {
 
     let auth_before = PenAuthorityVerifier::new(&pen.state);
     let mut alice_grp = alice
-        .create_room(room_id, RoomScope::PenWide, &auth_before)
+        .create_room(
+            pen.group_id.as_bytes(),
+            &salt,
+            RoomScope::PenWide,
+            &auth_before,
+        )
         .unwrap();
     let bob_kp = raw_key_package(&bob_provider, &bob_signer);
     let add_bob = alice
@@ -1369,8 +1696,12 @@ fn s9_welcome_with_group_context_extension_or_psk_rejected() {
     add_device(&mut pen, &sk_bob);
     let auth = PenAuthorityVerifier::new(&pen.state);
 
-    let room_ext = derive_mls_room_id(pen.group_id.as_bytes(), &[0xE4; 32]);
-    let room_psk = derive_mls_room_id(pen.group_id.as_bytes(), &[0xE5; 32]);
+    let salt_ext = [0xE4; 32];
+    let salt_psk = [0xE5; 32];
+    let room_ext =
+        derive_mls_room_id(pen.group_id.as_bytes(), &salt_ext, &RoomScope::PenWide).unwrap();
+    let room_psk =
+        derive_mls_room_id(pen.group_id.as_bytes(), &salt_psk, &RoomScope::PenWide).unwrap();
 
     let alice_provider = raw_provider();
     let alice_signer = Layer0DeviceSigner::new(pen.group_id, pen.sk_alice.clone());
@@ -1406,14 +1737,15 @@ fn s9_welcome_with_group_context_extension_or_psk_rejected() {
     assert!(matches!(
         bob.join_from_welcome(
             &welcome_ext.tls_serialize_detached().unwrap(),
-            room_ext,
+            pen.group_id.as_bytes(),
+            &salt_ext,
             RoomScope::PenWide,
             &auth,
         ),
-        Err(CommsError::Mls(_))
+        Err(CommsError::Mls(ref msg)) if msg == "MLS GroupContext extensions are forbidden"
     ));
 
-    // 2. Welcome carrying a pre-shared key (PSK) is rejected.
+    // 2. Welcome carrying an unseeded pre-shared key (PSK) is rejected.
     let bob_psk_eng = CommsMlsEngine::new(pen.group_id, sk_bob);
     let psk_provider = raw_provider();
     let psk_cfg = MlsGroupCreateConfig::builder()
@@ -1458,11 +1790,12 @@ fn s9_welcome_with_group_context_extension_or_psk_rejected() {
     assert!(matches!(
         bob_psk_eng.join_from_welcome(
             &welcome_psk.tls_serialize_detached().unwrap(),
-            room_psk,
+            pen.group_id.as_bytes(),
+            &salt_psk,
             RoomScope::PenWide,
             &auth,
         ),
-        Err(CommsError::Mls(_))
+        Err(CommsError::Mls(ref msg)) if msg == "process MLS Welcome failed"
     ));
 }
 

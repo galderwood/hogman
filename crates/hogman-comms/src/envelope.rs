@@ -113,40 +113,6 @@ mod fixed_bytes_serde {
     }
 }
 
-mod fixed_bytes_24 {
-    use serde::{Deserializer, Serializer};
-
-    pub(crate) fn serialize<S: Serializer>(
-        bytes: &[u8; 24],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        super::fixed_bytes_serde::serialize(bytes, serializer)
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<[u8; 24], D::Error> {
-        super::fixed_bytes_serde::deserialize::<24, D>(deserializer)
-    }
-}
-
-mod fixed_bytes_32 {
-    use serde::{Deserializer, Serializer};
-
-    pub(crate) fn serialize<S: Serializer>(
-        bytes: &[u8; 32],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        super::fixed_bytes_serde::serialize(bytes, serializer)
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<[u8; 32], D::Error> {
-        super::fixed_bytes_serde::deserialize::<32, D>(deserializer)
-    }
-}
-
 mod fixed_bytes_16 {
     use serde::{Deserializer, Serializer};
 
@@ -237,7 +203,7 @@ macro_rules! define_id_32 {
 }
 
 define_id_32!(
-    /// Immutable 32-byte MLS room identifier derived from `(context_id, room_salt)`.
+    /// Immutable 32-byte MLS room identifier derived from `(context_id, room_salt, scope)`.
     MlsRoomId
 );
 
@@ -251,12 +217,25 @@ define_id_32!(
     WelcomeTag
 );
 
-/// Derives the immutable 32-byte [`MlsRoomId`] for `(context_id, room_salt)`.
-pub fn derive_mls_room_id(context_id: &[u8; 32], room_salt: &[u8; 32]) -> MlsRoomId {
-    let mut input = [0u8; 64];
-    input[..32].copy_from_slice(context_id);
-    input[32..].copy_from_slice(room_salt);
-    MlsRoomId(blake3::derive_key(COMMS_GROUP_ID_CONTEXT, &input))
+/// Derives the immutable 32-byte [`MlsRoomId`] binding `(context_id, room_salt, scope)`
+/// with injective length-prefixed encoding.
+pub fn derive_mls_room_id(
+    context_id: &[u8],
+    room_salt: &[u8; 32],
+    scope: &crate::identity::RoomScope,
+) -> Result<MlsRoomId> {
+    let scope_bytes = crate::identity::encode_room_scope(scope)?;
+    let ctx_len = u32::try_from(context_id.len())
+        .map_err(|_| CommsError::InvalidTarget("context_id length exceeds u32".to_owned()))?;
+    let scope_len = u32::try_from(scope_bytes.len())
+        .map_err(|_| CommsError::InvalidTarget("scope encoding length exceeds u32".to_owned()))?;
+    let mut hasher = blake3::Hasher::new_derive_key(COMMS_GROUP_ID_CONTEXT);
+    hasher.update(&ctx_len.to_be_bytes());
+    hasher.update(context_id);
+    hasher.update(room_salt);
+    hasher.update(&scope_len.to_be_bytes());
+    hasher.update(&scope_bytes);
+    Ok(MlsRoomId(*hasher.finalize().as_bytes()))
 }
 
 /// Derives the opaque 32-byte [`MailboxId`] for `(context_id, room_salt)`.
@@ -319,14 +298,12 @@ fn random_fixed<const N: usize>() -> Result<[u8; N]> {
 ///
 /// Uses a single canonical integer-keyed RFC 8949 CBOR encoding (`0..=4`) across both
 /// [`CanonicalCbor`] and [`CommsWireFrame`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedEnvelope {
     pub version: u16,
     pub mailbox_id: MailboxId,
     pub key_epoch: u64,
-    #[serde(with = "fixed_bytes_24")]
     pub nonce: [u8; ENVELOPE_NONCE_LEN],
-    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
@@ -612,12 +589,48 @@ fn validate_message_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` for Unicode format characters (`Cf`), Mongolian free variation
+/// selectors (`U+180B..=U+180D`), Hangul fillers, and Braille Pattern Blank (`U+2800`).
+fn is_unicode_format_or_blank_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 /// Sanitizes untrusted `COMMS` text for terminal/UI display with zero truncation
 /// and zero swallowed characters.
 ///
-/// Normalizes `\r\n` to `\n`, preserves `\n`, expands `\t` to four spaces, and
-/// renders every other control character (including ESC `\x1b`, lone `\r`, NUL,
-/// BEL, DEL, and C1 controls), Hangul invisible filler, and
+/// Normalizes `\r\n` to `\n`, preserves `\n`, expands `\t` to four spaces,
+/// escapes literal `\` as `\\`, and renders every other control character
+/// (including ESC `\x1b`, lone `\r`, NUL, BEL, DEL, and C1 controls), every
+/// Unicode `Cf` format character, Mongolian FVS (`U+180B..=U+180D`), Hangul
+/// invisible fillers, Braille Pattern Blank (`U+2800`), and
 /// [`is_forbidden_display_char`] code point visibly as `\u{x}` (lowercase hex).
 pub fn sanitize_comms_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -631,9 +644,10 @@ pub fn sanitize_comms_text(raw: &str) -> String {
             }
             '\n' => out.push('\n'),
             '\t' => out.push_str("    "),
+            '\\' => out.push_str("\\\\"),
             c if c.is_control()
                 || is_forbidden_display_char(c)
-                || matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}') =>
+                || is_unicode_format_or_blank_char(c) =>
             {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
@@ -645,14 +659,14 @@ pub fn sanitize_comms_text(raw: &str) -> String {
 }
 
 /// Binary peer presence state (no console/activity leakage).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerPresence {
     Online,
     Offline,
 }
 
 /// Presence notification frame exchanged over direct `ALPN_COMMS` streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresenceFrame {
     pub status: PeerPresence,
     pub updated_at_unix: i64,
@@ -691,23 +705,20 @@ impl CanonicalCbor for PresenceFrame {
 }
 
 /// Top-level wire frame carried on direct `ALPN_COMMS` connections.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommsWireFrame {
     Envelope(SealedEnvelope),
     Welcome {
         mls_room_id: MlsRoomId,
-        #[serde(with = "fixed_bytes_32")]
         room_salt: [u8; 32],
         sealed_welcome: SealedEnvelope,
     },
     KeyPackageRequest,
     KeyPackageResponse {
-        #[serde(with = "serde_bytes")]
         key_package_tls: Vec<u8>,
     },
     Presence(PresenceFrame),
     Ack {
-        #[serde(with = "fixed_bytes_16")]
         msg_id: [u8; MSG_ID_LEN],
     },
 }
@@ -848,7 +859,18 @@ mod tests {
     #[test]
     fn id_hex_and_cbor_round_trip() {
         let ctx = test_ctx(0x10, 1);
-        let room = derive_mls_room_id(&[0x01; 32], &[0x02; 32]);
+        let pen_scope = crate::identity::RoomScope::PenWide;
+        let sub_scope =
+            crate::identity::RoomScope::SubPen(hogman_dag::SubPenId::from_bytes([0x5A; 16]));
+        let dm_scope = crate::identity::RoomScope::direct_message("alice", "bob").unwrap();
+        let room = derive_mls_room_id(&[0x01; 32], &[0x02; 32], &pen_scope).unwrap();
+        let room_sub = derive_mls_room_id(&[0x01; 32], &[0x02; 32], &sub_scope).unwrap();
+        let room_dm = derive_mls_room_id(&[0x01; 32], &[0x02; 32], &dm_scope).unwrap();
+        let room_short_ctx = derive_mls_room_id(&[0x01; 31], &[0x02; 32], &pen_scope).unwrap();
+        assert_ne!(room, room_sub);
+        assert_ne!(room, room_dm);
+        assert_ne!(room_sub, room_dm);
+        assert_ne!(room, room_short_ctx);
         let mailbox = derive_mailbox_id(&[0x01; 32], &[0x02; 32]);
         let pk_a = Ed25519PublicKey::from_bytes([0x03; 32]);
         let pk_b = Ed25519PublicKey::from_bytes([0x04; 32]);
@@ -1069,6 +1091,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_comms_text_escapes_backslashes_cf_and_blanks() {
+        assert_eq!(sanitize_comms_text(r"\u{202e}"), r"\\u{202e}");
+        assert_eq!(sanitize_comms_text("\u{202E}"), r"\u{202e}");
+        assert_eq!(sanitize_comms_text(r"a\b"), r"a\\b");
+
+        let raw = concat!(
+            "\u{FFF9}\u{FFFA}\u{FFFB}",
+            "\u{1D173}\u{1D17A}",
+            "\u{180B}\u{180C}\u{180D}\u{180E}",
+            "\u{2800}",
+            "\u{00AD}\u{061C}\u{0890}\u{110BD}\u{13430}\u{1BCA0}\u{E0001}"
+        );
+        assert_eq!(
+            sanitize_comms_text(raw),
+            concat!(
+                "\\u{fff9}\\u{fffa}\\u{fffb}",
+                "\\u{1d173}\\u{1d17a}",
+                "\\u{180b}\\u{180c}\\u{180d}\\u{180e}",
+                "\\u{2800}",
+                "\\u{ad}\\u{61c}\\u{890}\\u{110bd}\\u{13430}\\u{1bca0}\\u{e0001}"
+            )
+        );
+    }
+
+    #[test]
     fn wire_frame_round_trip_and_strict_framing() {
         let ctx = test_ctx(0x71, 2);
         let salt = [0x82; 32];
@@ -1078,7 +1125,12 @@ mod tests {
         let frames = [
             CommsWireFrame::Envelope(env.clone()),
             CommsWireFrame::Welcome {
-                mls_room_id: derive_mls_room_id(&ctx.context_id, &salt),
+                mls_room_id: derive_mls_room_id(
+                    &ctx.context_id,
+                    &salt,
+                    &crate::identity::RoomScope::PenWide,
+                )
+                .unwrap(),
                 room_salt: salt,
                 sealed_welcome: env,
             },

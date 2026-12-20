@@ -12,10 +12,13 @@ use zeroize::Zeroizing;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, EntryHash, Gmk, GroupId, SignedLogEntry,
+    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, EntryHash, Gmk, GroupId,
+    SignedLogEntry,
 };
 
 use crate::{CliError, Result};
+
+use super::authority::{serialize_authority_log_entries, write_pen_authority_log_prebuilt_locked};
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
@@ -188,6 +191,16 @@ fn validate_and_merge_pen_transition(
             return Err(CliError::Config(format!(
                 "refusing to clear Quarantined/Frozen pen status without advancing owner_epoch (pinned={}, incoming={})",
                 existing.owner_epoch, candidate.owner_epoch
+            )));
+        }
+        if matches!(existing.status, PenLifecycleStatus::PendingDelete { .. })
+            && matches!(candidate.status, PenLifecycleStatus::Active)
+            && candidate.owner_epoch <= existing.owner_epoch
+            && candidate.head_seq <= existing.head_seq
+        {
+            return Err(CliError::Config(format!(
+                "refusing to clear PendingDelete pen status without advancing head_seq (pinned={}, incoming={}) or owner_epoch (pinned={}, incoming={})",
+                existing.head_seq, candidate.head_seq, existing.owner_epoch, candidate.owner_epoch
             )));
         }
         candidate.min_owner_epoch = candidate.min_owner_epoch.max(existing.min_owner_epoch);
@@ -415,7 +428,7 @@ fn restore_live_gmks(
         };
         if let Some(next_rec) = merged.get_mut(gid)
             && next_rec.gmk.is_none()
-            && !next_rec.is_quarantined()
+            && matches!(next_rec.status, PenLifecycleStatus::Active)
             && next_rec.owner_epoch == prev_rec.owner_epoch
             && next_rec.gmk_epoch == prev_rec.gmk_epoch
         {
@@ -692,21 +705,130 @@ impl ClientStore {
         Ok(())
     }
 
-    /// Explicitly removes a pen (including its identity and recovery pin) upon user request.
-    pub fn remove_pen(&mut self, group_id: &GroupId) -> Result<bool> {
+    /// Atomically reloads `client_state.json` under an exclusive advisory lock, validates
+    /// `existing` exists and passes `authority_log` pin verification (if provided), applies
+    /// `mutate`, validates monotonic pins, runs `post_commit` while STILL holding the exclusive
+    /// lock (so no concurrent wipe can race with keychain/hostd writes), re-validates monotonic
+    /// pins, writes any prebuilt `authority_log` to `logs/<group_id>.json`, writes
+    /// `client_state.json`, and releases the lock.
+    ///
+    /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor perform
+    /// async network I/O or OS service-manager subprocesses) inside `mutate` or `post_commit`.
+    pub(crate) fn mutate_pen_with_locked_post_commit<T, FMut, FPost>(
+        &mut self,
+        group_id: &GroupId,
+        authority_log: Option<&AuthorityState>,
+        mutate: FMut,
+        post_commit: FPost,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FMut: FnOnce(&mut PenClientRecord) -> Result<()>,
+        FPost: FnOnce(&mut PenClientRecord, &Path) -> Result<T>,
+    {
+        let prebuilt_log = match authority_log {
+            Some(state) => {
+                if state.group_id() != *group_id {
+                    return Err(CliError::Config(
+                        "authority state group_id does not match target pen".to_string(),
+                    ));
+                }
+                let (entries, checkpoints) = serialize_authority_log_entries(state)?;
+                Some((state, entries, checkpoints))
+            }
+            None => None,
+        };
+
         let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
         let mut merged = read_persisted_pens(&self.root_dir)?;
         self.apply_pending_dirty_mutations_to(&mut merged)?;
 
-        let removed = merged.remove(group_id).is_some();
-        if removed {
+        let existing = merged.get(group_id).cloned().ok_or_else(|| {
+            CliError::Config(format!(
+                "pen {} not found in client store",
+                group_id.to_hex()
+            ))
+        })?;
+        if let Some((state, _, _)) = &prebuilt_log {
+            existing.verify_authority_state(state)?;
+        }
+        let mut candidate = existing.clone();
+        mutate(&mut candidate)?;
+        if candidate.group_id != *group_id {
+            return Err(CliError::Config(
+                "mutate_pen_with_locked_post_commit closure must not alter pen group_id"
+                    .to_string(),
+            ));
+        }
+        let mut validated = validate_and_merge_pen_transition(Some(&existing), candidate)?;
+        let out = post_commit(&mut validated, &self.root_dir)?;
+        if validated.group_id != *group_id {
+            return Err(CliError::Config(
+                "mutate_pen_with_locked_post_commit post_commit must not alter pen group_id"
+                    .to_string(),
+            ));
+        }
+        let mut validated = validate_and_merge_pen_transition(Some(&existing), validated)?;
+        if let Some((state, entries, checkpoints)) = prebuilt_log {
+            write_pen_authority_log_prebuilt_locked(
+                &self.root_dir,
+                &mut validated,
+                state,
+                entries,
+                checkpoints,
+            )?;
+        }
+        merged.insert(*group_id, validated.clone());
+        write_persisted_pens(&self.root_dir, &merged)?;
+
+        restore_live_gmks(&mut self.pens, &mut merged);
+        let returned = merged.get(group_id).cloned().unwrap_or(validated);
+        self.pens = merged;
+        self.dirty_pens.clear();
+        self.removed_pens.clear();
+        Ok((returned, out))
+    }
+
+    /// Explicitly removes a pen (including its identity and recovery pin) upon user request.
+    pub fn remove_pen(&mut self, group_id: &GroupId) -> Result<bool> {
+        let (removed, _, ()) = self.remove_pen_and_run_locked(group_id, |_, _, _| Ok(()))?;
+        Ok(removed)
+    }
+
+    /// Removes `group_id` from `client_state.json` FIRST under an exclusive advisory lock, then
+    /// runs `f(&remaining_pens, removed_rec.as_ref(), &root_dir)` while STILL holding the
+    /// exclusive lock so no concurrent writer can observe the pen and re-create wiped files or
+    /// keychain slots.
+    ///
+    /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor spawn
+    /// OS service-manager subprocesses) inside `f`.
+    pub(crate) fn remove_pen_and_run_locked<T, F>(
+        &mut self,
+        group_id: &GroupId,
+        f: F,
+    ) -> Result<(bool, usize, T)>
+    where
+        F: FnOnce(
+            &BTreeMap<GroupId, PenClientRecord>,
+            Option<&PenClientRecord>,
+            &Path,
+        ) -> Result<T>,
+    {
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+
+        let removed_rec = merged.remove(group_id);
+        let had_dirty = !self.dirty_pens.is_empty() || !self.removed_pens.is_empty();
+        if removed_rec.is_some() || had_dirty {
             write_persisted_pens(&self.root_dir, &merged)?;
         }
         restore_live_gmks(&mut self.pens, &mut merged);
         self.pens = merged;
         self.dirty_pens.clear();
         self.removed_pens.clear();
-        Ok(removed)
+
+        let out = f(&self.pens, removed_rec.as_ref(), &self.root_dir)?;
+        Ok((removed_rec.is_some(), self.pens.len(), out))
     }
 
     /// Removes an expired pending-join pen **only** if, after acquiring the exclusive state
@@ -765,6 +887,49 @@ impl ClientStore {
         Ok(record)
     }
 
+    /// Verifies signatures and serializes a signed Layer-0 op, then acquires an exclusive
+    /// advisory lock on `<state_dir>/.state.lock`, reloads `client_state.json`, confirms the
+    /// target pen still exists and is `Active`, and writes `pending/<gid>-seq<seq>.json` while
+    /// holding the lock so a concurrent pen wipe cannot have a stale pending op written back.
+    pub fn persist_pending_op_if_pen_active(
+        &mut self,
+        entry: &SignedLogEntry,
+    ) -> Result<PendingSignedOp> {
+        let entry_hash = entry.verify_signatures_strict()?;
+        let canonical_cbor = entry.to_canonical_cbor()?;
+        let created_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let record = PendingSignedOp {
+            group_id: entry.body.group_id,
+            seq: entry.body.seq,
+            entry_hash,
+            canonical_cbor,
+            created_at_unix,
+        };
+        let path = self.pending_op_path(&record.group_id, record.seq);
+        let encoded = serde_json::to_vec(&record)
+            .map_err(|err| CliError::Config(format!("failed serializing pending op: {err}")))?;
+
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let merged = read_persisted_pens(&self.root_dir)?;
+        let Some(rec) = merged.get(&record.group_id) else {
+            return Err(CliError::Config(format!(
+                "pen {} not found in client store; refusing to persist pending op",
+                record.group_id.to_hex()
+            )));
+        };
+        if !matches!(rec.status, PenLifecycleStatus::Active) {
+            return Err(CliError::Config(format!(
+                "pen {} is not active; refusing to persist pending op",
+                record.group_id.to_hex()
+            )));
+        }
+        atomic_write_private(&path, &encoded)?;
+        Ok(record)
+    }
+
     /// Loads a persisted pending signed op and verifies its canonical CBOR & `EntryHash`.
     pub fn load_pending_op(&self, group_id: &GroupId, seq: u64) -> Result<Option<PendingSignedOp>> {
         let path = self.pending_op_path(group_id, seq);
@@ -785,14 +950,10 @@ impl ClientStore {
         Ok(Some(record))
     }
 
-    /// Deletes a persisted pending signed op once committed by `hogman-registry`.
+    /// Zero-wipes and deletes a persisted pending signed op once committed by `hogman-registry`.
     pub fn clear_pending_op(&self, group_id: &GroupId, seq: u64) -> Result<()> {
         let path = self.pending_op_path(group_id, seq);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(CliError::Io(err)),
-        }
+        wipe_and_remove_private_file(&path)
     }
 
     fn pending_op_path(&self, group_id: &GroupId, seq: u64) -> PathBuf {

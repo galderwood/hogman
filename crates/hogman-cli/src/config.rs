@@ -1006,6 +1006,7 @@ pub fn resolve_effective_pen_arg(
                 let state_desc = match &rec.status {
                     PenLifecycleStatus::Quarantined { .. } => "quarantined",
                     PenLifecycleStatus::Frozen { .. } => "frozen",
+                    PenLifecycleStatus::PendingDelete { .. } => "pending delete",
                     PenLifecycleStatus::Active => unreachable!(),
                 };
                 bail!(

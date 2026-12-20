@@ -83,7 +83,7 @@ pub fn active_cert_grant_expiry_for_scope(
     subpen_id: Option<SubPenId>,
     now_unix: i64,
 ) -> Option<i64> {
-    if state.is_frozen() || !state.is_host_active(host_pk) {
+    if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pk) {
         return None;
     }
     let mut best_expiry: Option<i64> = None;
@@ -130,7 +130,11 @@ pub fn resolve_effective_pen_shares(
     rec: &PenClientRecord,
     now_unix: i64,
 ) -> Vec<ResolvedShareRoute> {
-    if state.is_frozen() || rec.is_quarantined() {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
         return Vec::new();
     }
     let dir = rec.directory.as_ref();

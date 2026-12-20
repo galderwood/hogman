@@ -6,7 +6,7 @@ use crate::log::{CertGrantScope, LogOp, SignedLogEntry};
 use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
-    /// Verifies ALL 5 Gate 5 Quint invariants on the current live state.
+    /// Verifies ALL 8 Gate 5 Quint invariants on the current live state.
     pub fn check_invariants(&self) -> Result<()> {
         // Invariant 1: Linear chain & equivocation
         if self.head_seq < 1 {
@@ -168,6 +168,42 @@ impl AuthorityState {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: invalid frozen metadata".to_owned(),
             ));
+        }
+
+        // Pending delete invariants (D-100)
+        if self.pending_delete != self.pending_delete_seq.is_some()
+            || self.pending_delete != self.pending_delete_requested_at_unix.is_some()
+        {
+            return Err(DagError::InvalidLog(
+                "InvPenDelete failed: pending_delete metadata consistency broken".to_owned(),
+            ));
+        }
+        if self.pending_delete {
+            if self.pending_delete_seq != Some(self.head_seq) {
+                return Err(DagError::InvalidLog(
+                    "InvPenDelete failed: pending_delete_seq != head_seq".to_owned(),
+                ));
+            }
+            if !self
+                .entries
+                .get(&self.head_seq)
+                .is_some_and(|e| matches!(e.body.op, LogOp::DeletePen(_)))
+            {
+                return Err(DagError::InvalidLog(
+                    "InvPenDelete failed: head entry is not DeletePen".to_owned(),
+                ));
+            }
+            if self.pending_delete_requested_at_unix == Some(0) {
+                return Err(DagError::InvalidLog(
+                    "InvPenDelete failed: pending_delete_requested_at_unix must be > 0".to_owned(),
+                ));
+            }
+            if self.effective_active_grants().next().is_some() {
+                return Err(DagError::InvalidLog(
+                    "InvPenDelete failed: effective_active_grants must be empty while pending deletion"
+                        .to_owned(),
+                ));
+            }
         }
 
         // Invariant 2: Recovery completeness

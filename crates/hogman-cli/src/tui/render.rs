@@ -131,6 +131,11 @@ fn render_top_bar(
         .unwrap_or_else(|| "(no pen)".to_owned());
     let pen_status = pen_view
         .map(|p| sanitize_single_line(&p.status))
+        .or_else(|| {
+            state
+                .active_pen_status()
+                .map(|s| sanitize_single_line(&s.status))
+        })
         .unwrap_or_else(|| "none".to_owned());
 
     let (server_count, share_count) = match pen_view {
@@ -164,6 +169,15 @@ fn render_top_bar(
     if is_owner && pending_count > 0 {
         line1_spans.push(Span::styled(
             format!(" · {pending_count} pending"),
+            theme.warn(),
+        ));
+    }
+    let self_revoke_count = state
+        .active_pen_status()
+        .map_or(0, |s| s.self_revokes_since_gmk_rotation);
+    if is_owner && self_revoke_count > 0 {
+        line1_spans.push(Span::styled(
+            format!(" · {self_revoke_count} left (GMK unrotated)"),
             theme.warn(),
         ));
     }
@@ -275,10 +289,14 @@ fn status_style(status: &str, theme: &Theme) -> Style {
     let lower = status.to_ascii_lowercase();
     if lower.starts_with("active") {
         theme.ok()
+    } else if lower.starts_with("pending delete")
+        || lower.starts_with("pending_delete")
+        || lower.starts_with("frozen")
+        || lower.starts_with("quarantined")
+    {
+        theme.err()
     } else if lower.starts_with("pending") {
         theme.warn()
-    } else if lower.starts_with("frozen") || lower.starts_with("quarantined") {
-        theme.err()
     } else {
         theme.dim()
     }

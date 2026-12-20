@@ -54,8 +54,9 @@ pub use registry_watch::{
     spawn_registry_watch_loop, spawn_registry_watch_loop_with_freshness,
 };
 pub use session::{
-    AclScope, ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_REVOKED,
-    PeerConnectionGuard, SessionCancellationGuard,
+    AclScope, ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN,
+    HOSTD_CLOSE_CODE_PENDING_DELETE, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard,
+    SessionCancellationGuard,
 };
 pub use sse::{
     REGISTRY_REQUEST_AUTH_DOMAIN, SseMessage, SseStreamParser, canonical_request_auth_message,

@@ -108,6 +108,9 @@ pub struct StateSnapshot {
     pub last_spine_hash: EntryHash,
     pub prefix_chain_hash: EntryHash,
     pub owner_ek_hash: Option<[u8; 32]>,
+    pub pending_delete: bool,
+    pub pending_delete_seq: Option<u64>,
+    pub pending_delete_requested_at_unix: Option<u64>,
 }
 
 impl StateSnapshot {

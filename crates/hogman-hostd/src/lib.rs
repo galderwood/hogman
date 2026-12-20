@@ -53,6 +53,7 @@ use crate::acl::{
 };
 use crate::acme_worker::{
     AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
+    spawn_cached_cert_watcher,
 };
 use crate::config::{
     HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, write_pid_file,
@@ -545,7 +546,15 @@ impl HostdServer {
                 worker_cancel.clone(),
             )?)
         } else {
-            None
+            self.config.acme_storage_dir.as_ref().map(|storage_dir| {
+                spawn_cached_cert_watcher(
+                    Arc::clone(&self.acl),
+                    Arc::clone(self.http_proxy.cert_resolver()),
+                    storage_dir.clone(),
+                    self.shares_tx.subscribe(),
+                    worker_cancel.clone(),
+                )
+            })
         };
 
         #[cfg(unix)]

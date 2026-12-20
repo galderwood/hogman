@@ -34,7 +34,10 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
+use crate::acl::{
+    AclController, AclScope, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    HOSTD_CLOSE_CODE_REVOKED,
+};
 use crate::config::{
     GAME_PORT_MIN, GameProtocol, ShareConfig, UpstreamTarget, is_denied_game_port,
 };
@@ -380,7 +383,16 @@ impl GameHostServer {
             biased;
             _ = session_cancel.cancelled() => {
                 bridge_cancel.cancel();
-                conn.close(HOSTD_CLOSE_CODE_REVOKED, b"game session revoked");
+                let (close_code, reason): (u32, &[u8]) = if self.acl.is_self_revoked() {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"game session revoked")
+                } else if self.acl.is_frozen().await {
+                    (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
+                } else if self.acl.is_pending_delete().await {
+                    (HOSTD_CLOSE_CODE_PENDING_DELETE, b"pen pending deletion")
+                } else {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"game session revoked")
+                };
+                conn.close(close_code, reason);
                 Ok(())
             }
             loss = &mut direct_loss_rx => {

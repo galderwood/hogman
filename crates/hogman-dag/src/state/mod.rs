@@ -1,5 +1,5 @@
 //! Linear Layer-0 authority log state machine reducer matching `formal/hogman_v2.qnt`
-//! 1:1 across all 14 operations, all 5 Gate 5 safety invariants, and all 5 Quint-verified
+//! 1:1 across all 19 operations, all 8 Gate 5 safety invariants, and all 5 Quint-verified
 //! edge cases:
 //!
 //! 1. Reconstructibility guard on `RotateOwner` (cannot roll back across >30d GC'd Checkpoint)
@@ -92,6 +92,10 @@ pub struct AuthorityState {
     active_equiv_seen: bool,
     retired_equiv_ignored_count: u64,
 
+    pending_delete: bool,
+    pending_delete_seq: Option<u64>,
+    pending_delete_requested_at_unix: Option<u64>,
+
     min_sig_alg: SigAlg,
     min_wrap_alg: WrapAlg,
 
@@ -139,11 +143,12 @@ impl AuthorityState {
     }
 
     /// Returns `true` iff `grant` is currently operationally valid:
-    /// the pen is not frozen, `grant` is present in `self.grants` and not in `self.revoked_grants`,
-    /// matches the active `owner_epoch`, its `host_pubkey` is an active compliant host, and
-    /// (for Sub-Pen grants) `host_pubkey` is currently a member of that Sub-Pen.
+    /// the pen is not frozen or pending deletion, `grant` is present in `self.grants` and not in
+    /// `self.revoked_grants`, matches the active `owner_epoch`, its `host_pubkey` is an active
+    /// compliant host, and (for Sub-Pen grants) `host_pubkey` is currently a member of that Sub-Pen.
     pub fn is_grant_valid(&self, grant: &CertGrant) -> bool {
         if self.frozen
+            || self.pending_delete
             || self.revoked_grants.contains(&grant.grant_id)
             || self.grants.get(&grant.grant_id) != Some(grant)
             || grant.owner_epoch != self.owner_epoch
@@ -340,6 +345,21 @@ impl AuthorityState {
     }
 
     #[inline]
+    pub const fn is_pending_delete(&self) -> bool {
+        self.pending_delete
+    }
+
+    #[inline]
+    pub const fn pending_delete_seq(&self) -> Option<u64> {
+        self.pending_delete_seq
+    }
+
+    #[inline]
+    pub const fn pending_delete_requested_at_unix(&self) -> Option<u64> {
+        self.pending_delete_requested_at_unix
+    }
+
+    #[inline]
     pub const fn equiv_seq(&self) -> Option<u64> {
         self.equiv_seq
     }
@@ -500,6 +520,16 @@ impl AuthorityState {
             )));
         }
         Ok(wa)
+    }
+
+    fn require_no_wrap_alg(&self, entry: &SignedLogEntry) -> Result<()> {
+        if entry.body.wrap_alg.is_some() {
+            return Err(DagError::InvalidLog(format!(
+                "{} must not set wrap_alg (no GMK rotation)",
+                entry.body.op.op_name()
+            )));
+        }
+        Ok(())
     }
 
     fn ensure_unique_device_ek(

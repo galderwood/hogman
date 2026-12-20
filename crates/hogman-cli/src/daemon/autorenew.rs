@@ -71,7 +71,11 @@ pub fn collect_expiring_cert_grants(
     rec: &PenClientRecord,
     now_unix: i64,
 ) -> Vec<ExpiringCertGrantInfo> {
-    if state.is_frozen() || rec.is_quarantined() {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
         return Vec::new();
     }
 
@@ -164,11 +168,13 @@ pub(super) fn evaluate_candidate_under_lock(
     now_unix: i64,
 ) -> anyhow::Result<CandidateDecision> {
     if state.is_frozen()
+        || state.is_pending_delete()
         || rec.is_quarantined()
+        || rec.is_pending_delete()
         || !matches!(rec.status, PenLifecycleStatus::Active)
     {
         return Ok(CandidateDecision::Prune {
-            reason: "pen is frozen or not active",
+            reason: "pen is frozen, pending deletion, or not active",
         });
     }
     if !state.is_host_active(&cand.host_pubkey) {
@@ -195,7 +201,7 @@ pub(super) fn evaluate_candidate_under_lock(
     let owner_sk_opt = ops::load_owner_secret_key(keychain, rec.group_id)
         .ok()
         .filter(|sk| sk.public_key() == state.pk_owner());
-    let master_seed = ops::load_or_init_master_seed(keychain)?;
+    let master_seed = ops::load_master_seed_readonly(keychain)?;
     let device_sk = derive_pen_transport_key(&master_seed, &rec.group_id);
 
     let (expected_scope, scope_label, signer_sk) = match &cand.scope {
@@ -350,18 +356,19 @@ pub(super) fn apply_committed_renewal_locally(
     audit_entry: &AutoRenewAuditEntry,
     now_unix: i64,
 ) -> anyhow::Result<bool> {
-    store.clear_pending_op(&group_id, decision.entry.body.seq)?;
+    let decision_seq = decision.entry.body.seq;
     let Some(mut state) = store.load_pen_authority_log(&group_id)? else {
+        let _ = store.clear_pending_op(&group_id, decision_seq);
         return Ok(false);
     };
 
-    let (should_save_log, grant_committed) = if state.head_seq() + 1 == decision.entry.body.seq {
+    let (should_save_log, grant_committed) = if state.head_seq() + 1 == decision_seq {
         if state.apply_entry(decision.entry.clone(), None).is_ok() {
             (true, true)
         } else {
             (false, false)
         }
-    } else if state.head_seq() >= decision.entry.body.seq
+    } else if state.head_seq() >= decision_seq
         && state.owner_epoch() == decision.entry.body.owner_epoch
         && state.active_grants().contains_key(&decision.new_grant_id)
     {
@@ -371,6 +378,7 @@ pub(super) fn apply_committed_renewal_locally(
     };
 
     if !grant_committed {
+        let _ = store.clear_pending_op(&group_id, decision_seq);
         return Ok(false);
     }
 
@@ -384,35 +392,43 @@ pub(super) fn apply_committed_renewal_locally(
     let state_head_seq = state.head_seq();
     let state_owner_epoch = state.owner_epoch();
 
-    store.mutate_pen_atomic(&group_id, |rec| {
-        if should_save_log
-            && (state_owner_epoch > rec.owner_epoch
-                || (state_owner_epoch == rec.owner_epoch && state_head_seq >= rec.head_seq))
-        {
-            rec.record_verified_authority_head(&state);
-            rec.owner_epoch = state_owner_epoch;
-        }
-        rec.remove_auto_renew_for_grant(&old_grant_id);
-        if !state.is_frozen()
-            && state.is_host_active(&host_pubkey)
-            && !state.revoked_grants().contains(&new_grant_id)
-            && state.active_grants().contains_key(&new_grant_id)
-        {
-            rec.record_auto_renew_grant(AutoRenewGrantRecord {
-                grant_id: new_grant_id,
-                host_pubkey,
-                scope,
-                ttl_days,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            });
-        }
-        rec.push_auto_renew_audit(audit_clone);
-        Ok(())
-    })?;
-    if should_save_log {
-        store.save_pen_authority_log(&state)?;
-    }
+    store.mutate_pen_with_locked_post_commit(
+        &group_id,
+        should_save_log.then_some(&state),
+        |rec| {
+            if should_save_log
+                && (state_owner_epoch > rec.owner_epoch
+                    || (state_owner_epoch == rec.owner_epoch && state_head_seq >= rec.head_seq))
+            {
+                rec.record_verified_authority_head(&state);
+                rec.owner_epoch = state_owner_epoch;
+            }
+            rec.remove_auto_renew_for_grant(&old_grant_id);
+            if !state.is_frozen()
+                && !state.is_pending_delete()
+                && state.is_host_active(&host_pubkey)
+                && !state.revoked_grants().contains(&new_grant_id)
+                && state.active_grants().contains_key(&new_grant_id)
+            {
+                rec.record_auto_renew_grant(AutoRenewGrantRecord {
+                    grant_id: new_grant_id,
+                    host_pubkey,
+                    scope,
+                    ttl_days,
+                    last_renewed_at_unix: now_unix,
+                    expires_at_unix,
+                });
+            }
+            rec.push_auto_renew_audit(audit_clone);
+            Ok(())
+        },
+        |_, root_dir| {
+            let pending_path = root_dir
+                .join("pending")
+                .join(format!("{}-seq{decision_seq}.json", group_id.to_hex()));
+            crate::state::wipe_and_remove_private_file(&pending_path)
+        },
+    )?;
     Ok(true)
 }
 
@@ -473,7 +489,11 @@ pub async fn run_autorenew_pass_for_pen(
             false,
         )?;
         ops::log_sync_pending_notices_warn(&sync_out);
-        if sync_out.revoked || sync_out.frozen || sync_out.registry_access_denied {
+        if sync_out.revoked
+            || sync_out.frozen
+            || sync_out.pending_delete
+            || sync_out.registry_access_denied
+        {
             return Ok(report);
         }
     }
@@ -523,7 +543,7 @@ pub async fn run_autorenew_pass_for_pen(
                     continue;
                 }
                 CandidateDecision::Ready(prep) => {
-                    store.persist_pending_op(&prep.entry)?;
+                    store.persist_pending_op_if_pen_active(&prep.entry)?;
                     prep
                 }
             }

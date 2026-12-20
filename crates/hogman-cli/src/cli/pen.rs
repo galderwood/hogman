@@ -26,11 +26,12 @@ use crate::config::{
     HogmanConfig, config_path, load_config, resolve_effective_pen_arg, save_config,
 };
 use crate::ops::{
-    InitHostdConfigRequest, apply_pinned_relay_hint, canonical_relay_url_str,
-    collect_directory_relay_urls, default_acme_ns1_for_auto_init, ensure_owner_ek_on_directory,
-    init_hostd_config, load_owner_secret_key, load_verified_pen_gmk,
-    mint_freshness_attestation_for_state, recover_rotate_owner, rename_member, resolve_pen,
-    set_pen_relays, store_owner_kem_keypair, unix_now_secs,
+    InitHostdConfigRequest, PenDeleteSummary, apply_pinned_relay_hint, canonical_relay_url_str,
+    collect_directory_relay_urls, default_acme_ns1_for_auto_init, ensure_not_pen_owner_for_leave,
+    ensure_owner_ek_on_directory, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,
+    init_hostd_config, inspect_pen_for_delete, load_owner_secret_key, load_owner_secret_key_opt,
+    load_verified_pen_gmk, mint_freshness_attestation_for_state, recover_rotate_owner,
+    rename_member, resolve_pen, set_pen_relays, store_owner_kem_keypair, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
@@ -42,7 +43,8 @@ use crate::state::{
 use super::admission::{
     DEFAULT_SIGNUP_URL, PenRequiredForPaidTier, admit_pen_via_signup_with_proxy,
     read_admission_voucher_file, read_claim_code_file, read_claim_code_stdin_or_prompt,
-    validate_pig_claim_code, validate_signup_email, validate_signup_url,
+    read_regular_file_bounded, read_stdin_bounded, validate_pig_claim_code, validate_signup_email,
+    validate_signup_url,
 };
 use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::cli_handoff::{
@@ -1400,9 +1402,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 let rec = resolve_pen(&store, &target_slug)?;
                 if !matches!(rec.status, PenLifecycleStatus::Active) {
                     bail!(
-                        "cannot set default pen to '{}': pen is not active ({:?})",
+                        "cannot set default pen to '{}': pen is {}",
                         sanitize_cli_display(&rec.pen_slug),
-                        rec.status
+                        format_lifecycle_status_label(&rec.status)
                     );
                 }
                 let mut cfg = load_config(&ctx.state_dir, ctx.allow_insecure_http)?;
@@ -1569,8 +1571,520 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             }
             Ok(())
         }
+        PenCommand::Delete {
+            pen,
+            confirm,
+            offline,
+        } => {
+            let interactive = std::io::stdin().is_terminal() && !ctx.json;
+            let mut std_io = StdApproveIo;
+            run_pen_delete_with_io(ctx, pen, confirm, offline, interactive, &mut std_io).await
+        }
+        PenCommand::CancelDelete {
+            pen,
+            recovery,
+            phrase_file,
+            offline,
+        } => {
+            let interactive = std::io::stdin().is_terminal() && !ctx.json;
+            let mut std_io = StdApproveIo;
+            run_pen_cancel_delete_with_io(
+                ctx,
+                pen,
+                recovery,
+                phrase_file,
+                offline,
+                interactive,
+                true,
+                &mut std_io,
+            )
+            .await
+        }
         PenCommand::Register(args) => run_pen_register(ctx, *args).await,
     }
+}
+
+/// Mandatory Backblaze B2 Object Lock backup retention disclosure shown on pen deletion (`D-100`).
+pub const B2_BACKUP_RETENTION_DISCLOSURE: &str = "Backups: Backblaze B2 Object Lock retains encrypted pen backup data for up to 28 days after deletion.";
+
+const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
+
+fn format_lifecycle_status_label(status: &PenLifecycleStatus) -> &'static str {
+    match status {
+        PenLifecycleStatus::Active => "active",
+        PenLifecycleStatus::Quarantined { .. } => "quarantined",
+        PenLifecycleStatus::Frozen { .. } => "frozen",
+        PenLifecycleStatus::PendingDelete { .. } => "pending delete",
+    }
+}
+
+fn format_pen_delete_summary(summary: &PenDeleteSummary) -> String {
+    let slug = sanitize_cli_display(&summary.pen_slug);
+    let members_word = if summary.member_count == 1 {
+        "member"
+    } else {
+        "members"
+    };
+    let devices_word = if summary.device_count == 1 {
+        "device"
+    } else {
+        "devices"
+    };
+    let shares_word = if summary.share_count == 1 {
+        "share"
+    } else {
+        "shares"
+    };
+    let mut out = format!(
+        "Pen '{}' (GroupID: {})\n  Scope: {} {members_word}, {} {devices_word}, {} {shares_word} (head_seq={})\n",
+        slug,
+        summary.group_id.to_hex(),
+        summary.member_count,
+        summary.device_count,
+        summary.share_count,
+        summary.head_seq,
+    );
+    match summary.plan_tier.as_deref() {
+        Some(tier @ ("paid" | "work")) => {
+            out.push_str(&format!(
+                "  Plan: {tier} — active Stripe subscriptions must be cancelled before deleting a paid pen.\n"
+            ));
+        }
+        Some(tier) => {
+            out.push_str(&format!("  Plan: {}\n", sanitize_cli_display(tier)));
+        }
+        None => {}
+    }
+    if summary.already_pending_delete {
+        out.push_str("  Status: already pending deletion\n");
+    }
+    out.push_str(&format!(
+        "  Freeze window: 72-hour freeze before permanent purge (cancel with `hogman pen cancel-delete {slug}`).\n"
+    ));
+    out.push_str(&format!(
+        "  Slug retirement: '{slug}' will be permanently retired and cannot be re-registered.\n"
+    ));
+    out.push_str(&format!("  {B2_BACKUP_RETENTION_DISCLOSURE}\n"));
+    out
+}
+
+/// Executes `hogman pen delete <pen>` against an explicit [`ApprovePromptIo`] for deterministic
+/// TTY / non-TTY / typed-slug tests (`D-100`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_pen_delete_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: String,
+    confirm: Option<String>,
+    offline: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let ctx = CliContext {
+        state_dir: state_dir.to_path_buf(),
+        using_default_state_dir: false,
+        json,
+        verbose: false,
+        allow_insecure_http,
+        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+    };
+    run_pen_delete_with_io(&ctx, pen, confirm, offline, interactive, io).await
+}
+
+async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    pen: String,
+    confirm: Option<String>,
+    offline: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let summary =
+        inspect_pen_for_delete(&store, &keychain, &pen, offline, ctx.allow_insecure_http).await?;
+    let slug = sanitize_cli_display(&summary.pen_slug);
+
+    // Validate explicit --confirm (and require it in non-TTY mode) before printing the summary.
+    if let Some(ref confirm_val) = confirm {
+        if confirm_val != &summary.pen_slug {
+            bail!(
+                "confirmation slug mismatch: expected '{}', got '{}'",
+                slug,
+                sanitize_cli_display(confirm_val)
+            );
+        }
+    } else if !interactive {
+        bail!("non-interactive delete requires --confirm <pen-slug>");
+    }
+
+    if !ctx.json {
+        let summary_text = format_pen_delete_summary(&summary);
+        if interactive && confirm.is_none() {
+            io.write_prompt(&summary_text)?;
+        } else {
+            io.write_output(&summary_text)?;
+        }
+    }
+
+    if confirm.is_none() && interactive {
+        io.write_prompt(&format!(
+            "Type '{slug}' to confirm deletion of pen '{slug}': "
+        ))?;
+        let Some(raw) = io.read_line()? else {
+            io.write_output("Cancelled.\n")?;
+            return Ok(());
+        };
+        let typed = raw.trim_end_matches(['\r', '\n']);
+        if typed != summary.pen_slug {
+            io.write_output("Cancelled.\n")?;
+            return Ok(());
+        }
+    }
+
+    let out = execute_pen_delete(
+        &mut store,
+        &keychain,
+        &pen,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+    let out_slug = sanitize_cli_display(&out.pen_slug);
+    let cancel_cmd = format!("hogman pen cancel-delete {}", out.pen_slug);
+
+    if ctx.json {
+        io.write_output(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "group_id": out.group_id.to_hex(),
+                "pen_slug": out.pen_slug,
+                "delete_seq": out.delete_seq,
+                "requested_at_unix": out.requested_at_unix,
+                "delete_at_unix": out.delete_at_unix,
+                "registry_synced": out.registry_synced,
+                "freeze_window_hours": 72,
+                "cancel_command": cancel_cmd,
+                "backup_retention_disclosure": B2_BACKUP_RETENTION_DISCLOSURE,
+            }))?
+        ))?;
+    } else {
+        let sync_label = if out.registry_synced {
+            "synced to registry"
+        } else {
+            "offline"
+        };
+        let mut msg = format!(
+            "Pen '{out_slug}' entered pending delete (delete_seq={}, {sync_label}).\n",
+            out.delete_seq
+        );
+        match out.delete_at_unix {
+            Some(ts) => {
+                msg.push_str(&format!(
+                    "Scheduled purge: unix {ts} (72-hour freeze window).\n"
+                ));
+            }
+            None => {
+                msg.push_str("Freeze window: 72 hours before permanent purge.\n");
+            }
+        }
+        msg.push_str(&format!(
+            "To cancel deletion during the freeze window: hogman pen cancel-delete {out_slug}\n"
+        ));
+        msg.push_str(&format!(
+            "Slug '{out_slug}' will be permanently retired after purge and cannot be re-registered.\n"
+        ));
+        msg.push_str(&format!("{B2_BACKUP_RETENTION_DISCLOSURE}\n"));
+        io.write_output(&msg)?;
+    }
+    Ok(())
+}
+
+fn read_recovery_phrase_from_file(path: &Path) -> anyhow::Result<RecoveryPhrase> {
+    let raw = if path == Path::new("-") {
+        read_stdin_bounded(MAX_RECOVERY_PHRASE_FILE_BYTES, "recovery phrase")?
+    } else {
+        read_regular_file_bounded(path, MAX_RECOVERY_PHRASE_FILE_BYTES, "recovery phrase file")?
+    };
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow::anyhow!("recovery phrase is not valid UTF-8"))?;
+    let phrase = RecoveryPhrase::parse(text.trim())?;
+    Ok(phrase)
+}
+
+/// Executes `hogman pen cancel-delete <pen>` against an explicit [`ApprovePromptIo`] for
+/// deterministic owner-key and recovery-phrase tests (`D-100`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: String,
+    recovery: bool,
+    phrase_file: Option<PathBuf>,
+    offline: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let ctx = CliContext {
+        state_dir: state_dir.to_path_buf(),
+        using_default_state_dir: false,
+        json,
+        verbose: false,
+        allow_insecure_http,
+        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+    };
+    run_pen_cancel_delete_with_io(
+        &ctx,
+        pen,
+        recovery,
+        phrase_file,
+        offline,
+        interactive,
+        false,
+        io,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    pen: String,
+    recovery: bool,
+    phrase_file: Option<PathBuf>,
+    offline: bool,
+    interactive: bool,
+    use_no_echo_stdin: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    if recovery && phrase_file.is_some() {
+        bail!("pass either --recovery or --phrase-file, not both");
+    }
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let rec = resolve_pen(&store, &pen)?.clone();
+    let effective_pk_owner = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten()
+        .map_or(rec.pk_owner, |st| st.pk_owner());
+    let has_local_owner_key = load_owner_secret_key_opt(&keychain, rec.group_id)?
+        .is_some_and(|sk| sk.public_key() == effective_pk_owner);
+
+    let recovery_phrase = if let Some(ref path) = phrase_file {
+        Some(read_recovery_phrase_from_file(path)?)
+    } else if recovery || !has_local_owner_key {
+        if !interactive {
+            bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
+        }
+        let parsed = if use_no_echo_stdin {
+            let line = super::terminal::read_secret_line_no_echo_with_fallback(
+                "Enter 24-word BIP-39 recovery phrase: ",
+                "pass the recovery phrase via --phrase-file instead",
+            )
+            .await?;
+            RecoveryPhrase::parse(line.trim())
+        } else {
+            io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+            let Some(mut line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let res = RecoveryPhrase::parse(line.trim());
+            line.zeroize();
+            res
+        };
+        Some(parsed?)
+    } else {
+        None
+    };
+
+    let out = execute_pen_cancel_delete(
+        &mut store,
+        &keychain,
+        &pen,
+        recovery_phrase.as_ref(),
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+
+    if ctx.json {
+        io.write_output(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "group_id": out.group_id.to_hex(),
+                "pen_slug": out.pen_slug,
+                "cancel_seq": out.cancel_seq,
+                "cancelled_by_recovery": out.cancelled_by_recovery,
+                "registry_synced": out.registry_synced,
+                "gmk_restored": out.gmk_restored,
+            }))?
+        ))?;
+    } else {
+        let slug = sanitize_cli_display(&out.pen_slug);
+        let auth_mode = if out.cancelled_by_recovery {
+            "recovery phrase"
+        } else {
+            "owner key"
+        };
+        let sync_label = if out.registry_synced {
+            "synced to registry"
+        } else {
+            "offline"
+        };
+        let gmk_label = if out.gmk_restored {
+            "GMK restored"
+        } else {
+            "run `hogman sync` to restore GMK"
+        };
+        io.write_output(&format!(
+            "Cancelled pending deletion for pen '{slug}' (cancel_seq={}, via {auth_mode}, {sync_label}; {gmk_label}).\n",
+            out.cancel_seq
+        ))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn run_leave(
+    ctx: &CliContext,
+    pen: String,
+    yes: bool,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let interactive = std::io::stdin().is_terminal() && !ctx.json;
+    let mut std_io = StdApproveIo;
+    run_leave_pen_with_io(ctx, pen, yes, offline, interactive, &mut std_io).await
+}
+
+/// Executes `hogman leave <pen>` against an explicit [`ApprovePromptIo`] for deterministic
+/// owner-guard, TTY / non-TTY confirmation, and offline-wipe tests (`D-100`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_leave_pen_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    using_default_state_dir: bool,
+    json: bool,
+    pen: String,
+    yes: bool,
+    offline: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let ctx = CliContext {
+        state_dir: state_dir.to_path_buf(),
+        using_default_state_dir,
+        json,
+        verbose: false,
+        allow_insecure_http,
+        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+    };
+    run_leave_pen_with_io(&ctx, pen, yes, offline, interactive, io).await
+}
+
+async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    pen: String,
+    yes: bool,
+    offline: bool,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let rec = resolve_pen(&store, &pen)?.clone();
+    let slug = sanitize_cli_display(&rec.pen_slug);
+
+    // Owner guard runs BEFORE prompting so owners never waste a confirmation step.
+    ensure_not_pen_owner_for_leave(&store, &keychain, &rec, None)?;
+
+    if !yes {
+        if !interactive {
+            bail!("non-interactive leave requires --yes");
+        }
+        io.write_prompt(&format!(
+            "Leave pen '{slug}' and securely wipe local keys, shares, and state on this device? [y/N]: "
+        ))?;
+        let Some(raw) = io.read_line()? else {
+            io.write_output("Cancelled.\n")?;
+            return Ok(());
+        };
+        let answer = raw.trim();
+        if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+            io.write_output("Cancelled.\n")?;
+            return Ok(());
+        }
+    }
+
+    let out = execute_leave_pen(
+        &mut store,
+        &keychain,
+        &pen,
+        offline,
+        ctx.using_default_state_dir,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+
+    if ctx.json {
+        io.write_output(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "group_id": out.group_id.to_hex(),
+                "pen_slug": out.pen_slug,
+                "revoked_on_registry": out.revoked_on_registry,
+                "already_revoked_or_pending_delete": out.already_revoked_or_pending_delete,
+                "self_revoke_seq": out.self_revoke_seq,
+                "offline_kick_hint": out.offline_kick_hint,
+                "wipe": {
+                    "hostd_wiped": out.wipe.hostd_wiped,
+                    "hostd_service_uninstalled": out.wipe.hostd_service_uninstalled,
+                    "daemon_service_uninstalled": out.wipe.daemon_service_uninstalled,
+                    "master_seed_wiped": out.wipe.master_seed_wiped,
+                    "remaining_pens": out.wipe.remaining_pens,
+                },
+            }))?
+        ))?;
+    } else {
+        let out_slug = sanitize_cli_display(&out.pen_slug);
+        let mut msg = if out.revoked_on_registry {
+            match out.self_revoke_seq {
+                Some(seq) => {
+                    format!("Left pen '{out_slug}' (self-revoked on registry at seq={seq}).\n")
+                }
+                None => format!("Left pen '{out_slug}' (self-revoked on registry).\n"),
+            }
+        } else if out.already_revoked_or_pending_delete {
+            format!(
+                "Left pen '{out_slug}' (device was already revoked or pen is pending deletion).\n"
+            )
+        } else {
+            format!("Left pen '{out_slug}' (registry unreachable or offline; local state wiped).\n")
+        };
+        if let Some(hint) = out.offline_kick_hint.as_deref() {
+            msg.push_str(&format!("Warning: {}\n", sanitize_cli_display(hint)));
+        }
+        msg.push_str(&format!(
+            "Wiped local keys, shares, authority log, and state for '{out_slug}' (remaining pens: {}).\n",
+            out.wipe.remaining_pens
+        ));
+        if out.wipe.hostd_wiped {
+            msg.push_str("  - Cleared matching hostd config, key, and ACME state.\n");
+        }
+        if out.wipe.hostd_service_uninstalled {
+            msg.push_str("  - Uninstalled hogman-hostd background service.\n");
+        }
+        if out.wipe.daemon_service_uninstalled {
+            msg.push_str("  - Uninstalled hogman-daemon background service.\n");
+        }
+        if out.wipe.master_seed_wiped {
+            msg.push_str("  - Wiped transport master seed (no pens remaining).\n");
+        }
+        io.write_output(&msg)?;
+    }
+    Ok(())
 }
 
 async fn run_pen_register(
@@ -1591,9 +2105,9 @@ async fn run_pen_register(
     let rec = resolve_pen(&store, &pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
-            "cannot register pen '{}' while in {:?} state",
-            rec.pen_slug,
-            rec.status
+            "cannot register pen '{}' while in {} state",
+            sanitize_cli_display(&rec.pen_slug),
+            format_lifecycle_status_label(&rec.status)
         );
     }
 

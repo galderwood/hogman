@@ -53,8 +53,9 @@ pub use invite::{
 };
 pub use kick::execute_kick_with_io;
 pub use pen::{
-    CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING, resolve_init_prompts_with_io,
-    resolve_init_prompts_with_proposal_io,
+    B2_BACKUP_RETENTION_DISCLOSURE, CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING,
+    execute_leave_pen_with_io, execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
+    resolve_init_prompts_with_io, resolve_init_prompts_with_proposal_io,
 };
 pub use runtime::run_native_host_multicall;
 #[cfg(test)]
@@ -332,6 +333,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => Box::pin(kick::run_kick(&ctx, pen, target, device, all, yes)).await,
         Commands::Member { action } => Box::pin(pen::run_member(&ctx, action)).await,
         Commands::Pen { action } => Box::pin(pen::run_pen(&ctx, action)).await,
+        Commands::Leave { pen, yes, offline } => {
+            Box::pin(pen::run_leave(&ctx, pen, yes, offline)).await
+        }
         Commands::Subpen { action } => Box::pin(subpen::run_subpen(&ctx, action)).await,
         Commands::Share(args) => Box::pin(share::run_share(&ctx, args)).await,
         Commands::Unshare {

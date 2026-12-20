@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use hogman_dag::{ALPN_WEB, GroupId, ShareLabel};
 use hogman_net::NetError;
-use hogman_net::endpoint::{
-    CaRootMode, PenEndpointConfig, PenEndpointManager, RevocationVerifier,
-};
+use hogman_net::endpoint::{CaRootMode, PenEndpointConfig, PenEndpointManager, RevocationVerifier};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{
     BoxFuture, IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection, PeerEndpointAddr,
@@ -30,9 +28,7 @@ use super::types::{
     ForegroundResumeReport, MobileEvent, PenSwitchResult, PreservedPenIdentity,
     ScopeForegroundStatus, ScopeStartConfig,
 };
-use crate::proxy::{
-    BlindConnectProxy, BoxedUpstreamStream, ScopeProxyPolicy, ScopeUpstreamDialer,
-};
+use crate::proxy::{BlindConnectProxy, BoxedUpstreamStream, ScopeProxyPolicy, ScopeUpstreamDialer};
 use crate::{MobileError, Result};
 
 /// Timeout applied to individual `iroh::Endpoint::connect` handshakes in [`IrohScopeDialer`].
@@ -77,18 +73,23 @@ impl RuntimeInner {
         let pen_id = decoded.pen_id;
         let subpen_id = decoded.subpen_id;
 
-        // Fail closed if this pen or scope is currently quarantined, or if scope_id is already active.
+        // Fail closed if this pen or scope is currently quarantined or pending deletion, or if scope_id is already active.
         {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(pen) = guard.pens.get(&pen_id)
-                && pen.quarantined
-            {
-                return Err(MobileError::Quarantined(format!(
-                    "pen {pen_id} is quarantined"
-                )));
+            if let Some(pen) = guard.pens.get(&pen_id) {
+                if pen.quarantined {
+                    return Err(MobileError::Quarantined(format!(
+                        "pen {pen_id} is quarantined"
+                    )));
+                }
+                if pen.pending_delete {
+                    return Err(MobileError::Quarantined(format!(
+                        "pen {pen_id} is pending deletion"
+                    )));
+                }
             }
             if let Some(existing) = guard.scopes.get(&scope_id) {
                 if existing.quarantined {
@@ -119,7 +120,8 @@ impl RuntimeInner {
         ep_cfg.enable_portmapper = false;
         ep_cfg.revocation_verifier = Some(verifier);
 
-        let _managed_ep = self.endpoints.activate_pen(ep_cfg).await?;
+        let _managed_ep = self.endpoints.activate_pen(ep_cfg.clone()).await?;
+        let mut pending_ep_cfg = Some(ep_cfg);
 
         let dialer: Arc<dyn ScopeUpstreamDialer> = match custom_dialer {
             Some(d) => d,
@@ -137,6 +139,9 @@ impl RuntimeInner {
         ) {
             Ok(p) => p,
             Err(err) => {
+                if let Some(mut cfg) = pending_ep_cfg.take() {
+                    cfg.secret_key_bytes.zeroize();
+                }
                 // If no other scopes use this pen or it was quarantined, deactivate the endpoint.
                 let should_deactivate = {
                     let guard = self
@@ -146,7 +151,7 @@ impl RuntimeInner {
                     guard
                         .pens
                         .get(&pen_id)
-                        .map(|p| p.active_scopes.is_empty() || p.quarantined)
+                        .map(|p| p.active_scopes.is_empty() || p.quarantined || p.pending_delete)
                         .unwrap_or(true)
                 };
                 if should_deactivate {
@@ -170,6 +175,12 @@ impl RuntimeInner {
                 Err(MobileError::Quarantined(format!(
                     "pen {pen_id} was quarantined concurrently"
                 )))
+            } else if let Some(pen) = guard.pens.get(&pen_id)
+                && pen.pending_delete
+            {
+                Err(MobileError::Quarantined(format!(
+                    "pen {pen_id} entered pending deletion concurrently"
+                )))
             } else if guard.scopes.contains_key(&scope_id) {
                 Err(MobileError::ScopeAlreadyExists(scope_id.clone()))
             } else {
@@ -188,6 +199,10 @@ impl RuntimeInner {
                     pen_entry.gmk = Some(gmk.clone());
                 }
                 pen_entry.active_scopes.insert(scope_id.clone());
+                if let Some(cfg) = pending_ep_cfg.take() {
+                    pen_entry.clear_endpoint_config();
+                    pen_entry.endpoint_config = Some(cfg);
+                }
 
                 guard.scopes.insert(
                     scope_id.clone(),
@@ -212,6 +227,9 @@ impl RuntimeInner {
         };
 
         if let Err(err) = insert_res {
+            if let Some(mut cfg) = pending_ep_cfg.take() {
+                cfg.secret_key_bytes.zeroize();
+            }
             if let Some(p) = pending_proxy.take() {
                 p.shutdown().await;
             }
@@ -223,7 +241,7 @@ impl RuntimeInner {
                 guard
                     .pens
                     .get(&pen_id)
-                    .map(|p| p.active_scopes.is_empty() || p.quarantined)
+                    .map(|p| p.active_scopes.is_empty() || p.quarantined || p.pending_delete)
                     .unwrap_or(true)
             };
             if should_deactivate {
@@ -271,6 +289,7 @@ impl RuntimeInner {
                     if let Some(mut gmk) = pen.gmk.take() {
                         gmk.zeroize();
                     }
+                    pen.clear_endpoint_config();
                     deactivate_pen = true;
                 }
             }
@@ -340,10 +359,16 @@ impl RuntimeInner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.backgrounded = false;
+            let pending_delete_pens: std::collections::HashSet<GroupId> = guard
+                .pens
+                .iter()
+                .filter(|(_, p)| p.pending_delete)
+                .map(|(id, _)| *id)
+                .collect();
             guard
                 .scopes
                 .values_mut()
-                .filter(|s| !s.quarantined)
+                .filter(|s| !s.quarantined && !pending_delete_pens.contains(&s.pen_id))
                 .map(|s| PendingRebind {
                     scope_id: s.scope_id.clone(),
                     previous_port: s.bound_port,
@@ -392,8 +417,13 @@ impl RuntimeInner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let is_bg = guard.backgrounded;
+                let pen_pending_delete = guard
+                    .scopes
+                    .get(&item.scope_id)
+                    .and_then(|s| guard.pens.get(&s.pen_id))
+                    .is_some_and(|p| p.pending_delete);
                 match guard.scopes.get_mut(&item.scope_id) {
-                    Some(scope) if !is_bg && !scope.quarantined => {
+                    Some(scope) if !is_bg && !scope.quarantined && !pen_pending_delete => {
                         scope.bound_port = current_port;
                         scope.proxy = Some(new_proxy);
                     }
@@ -425,12 +455,36 @@ impl RuntimeInner {
             statuses.push(status);
         }
 
+        // Reactivate any non-quarantined, non-pending-delete pens whose endpoint was
+        // suspended (e.g. during a DeletePen grace window that was cancelled or rolled back).
+        let endpoints_to_reactivate: Vec<PenEndpointConfig> = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .pens
+                .iter()
+                .filter(|(pen_id, pen)| {
+                    !pen.pending_delete
+                        && !pen.quarantined
+                        && !pen.active_scopes.is_empty()
+                        && self.endpoints.get_active(pen_id.as_bytes()).is_none()
+                })
+                .filter_map(|(_, pen)| pen.endpoint_config.clone())
+                .collect()
+        };
+        for mut ep_cfg in endpoints_to_reactivate {
+            let res = self.endpoints.activate_pen(ep_cfg.clone()).await;
+            ep_cfg.secret_key_bytes.zeroize();
+            res?;
+        }
+
         // Trigger iroh `network_change()` across all active pen endpoints.
         let active_pens = self.endpoints.active_pen_ids().len();
         self.endpoints.notify_network_change_all().await;
 
-        let any_webview_recreate_required =
-            statuses.iter().any(|s| s.requires_webview_recreate);
+        let any_webview_recreate_required = statuses.iter().any(|s| s.requires_webview_recreate);
 
         let report = ForegroundResumeReport {
             scopes: statuses.clone(),

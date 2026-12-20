@@ -65,6 +65,18 @@ impl ShareCertResolver {
         });
     }
 
+    /// Retains only certificates whose normalized FQDN satisfies `keep`.
+    pub fn retain_certs<F>(&self, mut keep: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.certs.rcu(|current| {
+            let mut next = (**current).clone();
+            next.retain(|fqdn, _| keep(fqdn));
+            next
+        });
+    }
+
     /// Atomically drops all loaded single-SAN certificates (e.g. on host revocation or demotion).
     pub fn clear(&self) {
         self.certs.store(Arc::new(HashMap::new()));
@@ -188,8 +200,9 @@ impl ServerCertVerifier for SpkiPinServerVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let spki = extract_x509_spki_der(end_entity.as_ref())
-            .ok_or_else(|| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let spki = extract_x509_spki_der(end_entity.as_ref()).ok_or_else(|| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         let got = digest::digest(&digest::SHA256, spki);
         if got.as_ref() == self.expected_spki_sha256 {
             Ok(ServerCertVerified::assertion())

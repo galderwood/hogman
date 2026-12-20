@@ -150,11 +150,26 @@ pub fn validate_signup_email(raw: &str) -> anyhow::Result<String> {
     Ok(norm)
 }
 
-fn read_regular_file_bounded(
+pub(super) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
     label: &str,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let sym = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed stating {label} '{}'", path.display()))?;
+        if sym.file_type().is_symlink()
+            || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            bail!(
+                "{label} '{}' must not be a symlink or reparse point",
+                path.display()
+            );
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -173,6 +188,14 @@ fn read_regular_file_bounded(
         .with_context(|| format!("failed stating {label} '{}'", path.display()))?;
     if !meta.file_type().is_file() {
         bail!("{label} '{}' must be a regular file", path.display());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!("{label} '{}' must not be a reparse point", path.display());
+        }
     }
     if meta.len() == 0 || meta.len() > max_bytes {
         bail!(
@@ -194,7 +217,10 @@ fn read_regular_file_bounded(
     Ok(raw)
 }
 
-fn read_stdin_bounded(max_bytes: u64, label: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+pub(super) fn read_stdin_bounded(
+    max_bytes: u64,
+    label: &str,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut raw = Zeroizing::new(Vec::new());
     std::io::stdin()
         .lock()

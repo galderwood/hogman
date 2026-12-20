@@ -11,7 +11,8 @@ use tracing::{info, warn};
 use super::controller::AclController;
 use super::push::MAX_LOG_PUSH_FRAME_BYTES;
 use super::session::{
-    AclScope, ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_REVOKED,
+    AclScope, ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::{HostdError, Result};
 
@@ -43,11 +44,15 @@ impl AclController {
             subpen_kicked_peers,
             became_frozen,
             is_frozen_now,
+            became_pending_delete,
+            left_pending_delete,
+            is_pending_delete_now,
             self_revoked_now,
         ) = {
             let mut runtime = self.state.write().await;
             let state = &mut runtime.state;
             let prev_frozen = state.is_frozen();
+            let prev_pending_delete = state.is_pending_delete();
 
             // When called from `ingest_log_batch` (SSE watch, direct push, or peer gossip),
             // fold the `seq <= head_seq` check inside the SINGLE `state.write()` critical
@@ -70,15 +75,21 @@ impl AclController {
                             return Ok(None);
                         }
                         Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
+                            self.frozen.store(state.is_frozen(), Ordering::Release);
+                            self.pending_delete
+                                .store(state.is_pending_delete(), Ordering::Release);
                             drop(runtime);
                             warn!(
                                 owner_epoch,
                                 seq, "equivocation proven via gossip/push; freezing pen"
                             );
+                            self.clear_attached_cert_resolver();
                             self.cancel_all_sessions_and_connections(
                                 HOSTD_CLOSE_CODE_FROZEN,
                                 b"pen frozen due to equivocation",
                             );
+                            self.state_rev_tx
+                                .send_modify(|rev| *rev = rev.wrapping_add(1));
                             return Err(HostdError::Dag(DagError::Equivocation {
                                 owner_epoch,
                                 seq,
@@ -87,16 +98,22 @@ impl AclController {
                         Err(err) => {
                             let should_cancel =
                                 matches!(err, DagError::Equivocation { .. }) || froze_now;
+                            self.frozen.store(state.is_frozen(), Ordering::Release);
+                            self.pending_delete
+                                .store(state.is_pending_delete(), Ordering::Release);
                             drop(runtime);
                             if should_cancel {
                                 warn!(
                                     %err,
                                     "equivocation detected while inspecting entry; terminating all active peer sessions"
                                 );
+                                self.clear_attached_cert_resolver();
                                 self.cancel_all_sessions_and_connections(
                                     HOSTD_CLOSE_CODE_FROZEN,
                                     b"pen frozen due to equivocation",
                                 );
+                                self.state_rev_tx
+                                    .send_modify(|rev| *rev = rev.wrapping_add(1));
                             }
                             return Err(HostdError::Dag(err));
                         }
@@ -128,16 +145,22 @@ impl AclController {
                 Err(err) => {
                     let should_cancel = matches!(err, DagError::Equivocation { .. })
                         || (!prev_frozen && state.is_frozen());
+                    self.frozen.store(state.is_frozen(), Ordering::Release);
+                    self.pending_delete
+                        .store(state.is_pending_delete(), Ordering::Release);
                     drop(runtime);
                     if should_cancel {
                         warn!(
                             %err,
                             "active-epoch equivocation detected in apply_log_entry; terminating all active peer sessions"
                         );
+                        self.clear_attached_cert_resolver();
                         self.cancel_all_sessions_and_connections(
                             HOSTD_CLOSE_CODE_FROZEN,
                             b"pen frozen due to equivocation",
                         );
+                        self.state_rev_tx
+                            .send_modify(|rev| *rev = rev.wrapping_add(1));
                     }
                     return Err(HostdError::Dag(err));
                 }
@@ -204,7 +227,13 @@ impl AclController {
             )?;
             let is_frozen_now = state.is_frozen();
             let became_frozen = !prev_frozen && is_frozen_now;
+            let is_pending_delete_now = state.is_pending_delete();
+            let became_pending_delete = !prev_pending_delete && is_pending_delete_now;
+            let left_pending_delete = prev_pending_delete && !is_pending_delete_now;
             let self_revoked_now = !state.is_host_active(&self.host_pubkey);
+            self.frozen.store(is_frozen_now, Ordering::Release);
+            self.pending_delete
+                .store(is_pending_delete_now, Ordering::Release);
 
             let valid_cp_seqs: BTreeSet<u64> = (1..=head_seq)
                 .filter(|&s| {
@@ -235,6 +264,9 @@ impl AclController {
                 subpen_kicked,
                 became_frozen,
                 is_frozen_now,
+                became_pending_delete,
+                left_pending_delete,
+                is_pending_delete_now,
                 self_revoked_now,
             )
         };
@@ -252,16 +284,40 @@ impl AclController {
         }
 
         if became_frozen {
-            warn!(seq, "pen frozen by equivocation; terminating all active peer sessions");
+            warn!(
+                seq,
+                "pen frozen by equivocation; terminating all active peer sessions"
+            );
+            self.clear_attached_cert_resolver();
             self.cancel_all_sessions_and_connections(
                 HOSTD_CLOSE_CODE_FROZEN,
                 b"pen frozen due to equivocation",
             );
         }
 
-        if self_revoked_now {
+        if is_pending_delete_now && !self_revoked_now {
+            if became_pending_delete {
+                warn!(
+                    seq,
+                    "pen entered pending deletion; terminating active peer sessions and clearing cached TLS certificates while keeping watch loop alive"
+                );
+            }
             self.clear_attached_cert_resolver();
-            if !self.self_revoked.swap(true, Ordering::AcqRel) {
+            self.cancel_all_sessions_and_connections(
+                HOSTD_CLOSE_CODE_PENDING_DELETE,
+                b"pen pending deletion",
+            );
+        } else if left_pending_delete && !self_revoked_now {
+            info!(
+                seq,
+                "pen left pending deletion; waking ACME worker to restore certificates and resume serving"
+            );
+        }
+
+        if self_revoked_now {
+            let newly_revoked = !self.self_revoked.swap(true, Ordering::AcqRel);
+            self.clear_attached_cert_resolver();
+            if newly_revoked {
                 warn!(
                     seq,
                     "hostd is no longer an active server in Layer-0 state; entering quarantined state and clearing cached TLS certificates"
@@ -288,6 +344,7 @@ impl AclController {
             root_kicked_peers,
             subpen_kicked_peers,
             pen_frozen: is_frozen_now,
+            pen_pending_delete: is_pending_delete_now,
             self_revoked: self_revoked_now,
             ack,
         }))

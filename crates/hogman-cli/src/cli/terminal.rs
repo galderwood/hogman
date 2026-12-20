@@ -280,6 +280,23 @@ pub struct NoEchoGuard {
 }
 
 impl NoEchoGuard {
+    /// Disables terminal echo on the inherited TTY stdin, failing closed with `fallback_hint` if
+    /// disabling echo is unsupported or fails on this platform/terminal.
+    pub fn disable_echo_with_fallback(fallback_hint: &str) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            let msg = format!("failed to disable terminal echo; {fallback_hint}");
+            let Some(stty_bin) = resolve_stty_path() else {
+                anyhow::bail!("{msg}");
+            };
+            Self::disable_echo_with_bin_and_msg(stty_bin, &msg)
+        }
+        #[cfg(not(unix))]
+        {
+            anyhow::bail!("cannot disable terminal echo on this platform; {fallback_hint}");
+        }
+    }
+
     /// Disables terminal echo on the inherited TTY stdin, failing closed if disabling echo
     /// is unsupported or fails on this platform/terminal.
     pub fn disable_echo() -> anyhow::Result<Self> {
@@ -298,9 +315,14 @@ impl NoEchoGuard {
 
     #[cfg(unix)]
     pub(crate) fn disable_echo_with_bin(stty_bin: &str) -> anyhow::Result<Self> {
+        Self::disable_echo_with_bin_and_msg(stty_bin, UNIX_NO_ECHO_FAIL_MSG)
+    }
+
+    #[cfg(unix)]
+    fn disable_echo_with_bin_and_msg(stty_bin: &str, fail_msg: &str) -> anyhow::Result<Self> {
         let bin_path = Path::new(stty_bin);
         if !bin_path.is_absolute() || !bin_path.is_file() {
-            anyhow::bail!("{UNIX_NO_ECHO_FAIL_MSG}");
+            anyhow::bail!("{fail_msg}");
         }
         let ok = Command::new(stty_bin)
             .arg("-echo")
@@ -310,7 +332,7 @@ impl NoEchoGuard {
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            anyhow::bail!("{UNIX_NO_ECHO_FAIL_MSG}");
+            anyhow::bail!("{fail_msg}");
         }
         Ok(Self {
             stty_bin: stty_bin.to_owned(),
@@ -408,7 +430,23 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
 pub async fn read_secret_line_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
     // Fail closed BEFORE printing the interactive prompt if terminal echo cannot be disabled.
     let guard = NoEchoGuard::disable_echo()?;
+    read_secret_line_with_guard(guard, prompt).await
+}
 
+/// Same as [`read_secret_line_no_echo`], using a caller-specific `fallback_hint` if disabling
+/// terminal echo fails.
+pub async fn read_secret_line_no_echo_with_fallback(
+    prompt: &str,
+    fallback_hint: &str,
+) -> anyhow::Result<Zeroizing<String>> {
+    let guard = NoEchoGuard::disable_echo_with_fallback(fallback_hint)?;
+    read_secret_line_with_guard(guard, prompt).await
+}
+
+async fn read_secret_line_with_guard(
+    guard: NoEchoGuard,
+    prompt: &str,
+) -> anyhow::Result<Zeroizing<String>> {
     let mut stderr = io::stderr().lock();
     write!(stderr, "{prompt}")?;
     stderr.flush()?;

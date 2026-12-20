@@ -20,7 +20,8 @@ use hogman_net::endpoint::PenEndpointConfig;
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus, validate_control_plane_url,
 };
 
 use super::autorenew::run_autorenew_pass_for_pen;
@@ -34,7 +35,7 @@ struct PenSnapshotFromDisk {
     has_gmk: bool,
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
-    master_seed: [u8; 32],
+    master_seed: Option<[u8; 32]>,
 }
 
 pub(super) type LockFreeSyncResult = (
@@ -44,6 +45,11 @@ pub(super) type LockFreeSyncResult = (
     Vec<ResolvedShareRoute>,
     bool,
 );
+
+pub(super) enum LockFreeSyncOutcome {
+    Applied(Box<LockFreeSyncResult>),
+    PenRemovedLocally,
+}
 
 impl DaemonInner {
     pub(super) async fn refresh_from_store(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -55,31 +61,46 @@ impl DaemonInner {
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;
             let mut store = ClientStore::open(self.config.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
-            let master_seed = ops::load_or_init_master_seed(&keychain)?;
             let records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
-            let mut out = Vec::with_capacity(records.len());
-            let now_unix = ops::unix_now_secs();
-            for rec in records {
-                let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
-                let authority_routes = authority_opt
-                    .as_ref()
-                    .map(VerifiedAuthorityRoutes::from_authority_state)
-                    .unwrap_or_default();
-                let resolved_shares = authority_opt
-                    .as_ref()
-                    .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
-                    .unwrap_or_default();
-                out.push(PenSnapshotFromDisk {
-                    rec,
-                    has_gmk,
-                    authority_routes,
-                    resolved_shares,
-                    master_seed,
-                });
+            if records.is_empty() {
+                Vec::new()
+            } else {
+                let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+                // Never initialize a new master seed here so a running daemon cannot
+                // regenerate a seed wiped by `hogman leave` (#4928 B3).
+                let master_seed =
+                    match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
+                        Some(existing) => {
+                            let arr: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
+                                anyhow::anyhow!("corrupt device transport master seed length")
+                            })?;
+                            Some(arr)
+                        }
+                        None => None,
+                    };
+                let mut out = Vec::with_capacity(records.len());
+                let now_unix = ops::unix_now_secs();
+                for rec in records {
+                    let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
+                    let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
+                    let authority_routes = authority_opt
+                        .as_ref()
+                        .map(VerifiedAuthorityRoutes::from_authority_state)
+                        .unwrap_or_default();
+                    let resolved_shares = authority_opt
+                        .as_ref()
+                        .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
+                        .unwrap_or_default();
+                    out.push(PenSnapshotFromDisk {
+                        rec,
+                        has_gmk,
+                        authority_routes,
+                        resolved_shares,
+                        master_seed,
+                    });
+                }
+                out
             }
-            out
         };
 
         let known_ids: HashSet<GroupId> = disk_pens.iter().map(|p| p.rec.group_id).collect();
@@ -125,7 +146,14 @@ impl DaemonInner {
             // Pen is now active with GMK: stop any pending-join poller cleanly.
             self.stop_pending_join_task(&gid);
 
-            let sk_transport = derive_pen_transport_key(&item.master_seed, &gid);
+            let Some(master_seed) = item.master_seed else {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    "skipping pen startup: device transport master seed absent"
+                );
+                continue;
+            };
+            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
             if sk_transport.public_key() != item.rec.device_pubkey {
                 warn!(
                     group_id = %gid.to_hex(),
@@ -343,11 +371,17 @@ impl DaemonInner {
                 if pen_cancel.is_cancelled() {
                     break;
                 }
-                match inner.sync_and_apply_pen(group_id, true).await {
-                    Ok(out) if (out.revoked || out.frozen) && out.layer0_revocation_confirmed => {
+                match inner.sync_and_apply_pen_outcome(group_id, true).await {
+                    Ok(None) => {
                         break;
                     }
-                    Ok(out) => {
+                    Ok(Some(out))
+                        if (out.revoked || out.frozen || out.pending_delete)
+                            && out.layer0_revocation_confirmed =>
+                    {
+                        break;
+                    }
+                    Ok(Some(out)) => {
                         if !out.registry_access_denied && !pen_cancel.is_cancelled() {
                             match run_autorenew_pass_for_pen(
                                 &inner.config.state_dir,
@@ -389,11 +423,14 @@ impl DaemonInner {
         self: &Arc<Self>,
         group_id: GroupId,
         treat_pending_403_as_pending: bool,
-    ) -> anyhow::Result<LockFreeSyncResult> {
+    ) -> anyhow::Result<LockFreeSyncOutcome> {
         // Stage 1 (brief lock): load local record + keys, release lock before network I/O.
         let prepared = {
             let _guard = self.store_lock.lock().await;
             let store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
             let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
             ops::prepare_pen_sync(
                 &store,
@@ -405,27 +442,53 @@ impl DaemonInner {
         };
 
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let fetched = ops::fetch_pen_sync_network(&prepared).await?;
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+            Ok(res) => res,
+            Err(err) => {
+                let removed_locally = {
+                    let _guard = self.store_lock.lock().await;
+                    ClientStore::open(self.config.state_dir.clone())
+                        .ok()
+                        .is_some_and(|s| s.get_pen(&group_id).is_none())
+                };
+                if removed_locally {
+                    return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                }
+                return Err(err);
+            }
+        };
 
         // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
         let result = {
             let _guard = self.store_lock.lock().await;
             let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
             let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
             let device_pubkey = prepared.rec.device_pubkey;
-            let (outcome, state_opt) = ops::apply_pen_sync_result(
+            let (outcome, state_opt) = match ops::apply_pen_sync_result(
                 &mut store,
                 &keychain,
                 &prepared,
                 fetched,
                 false,
                 treat_pending_403_as_pending,
-            )?;
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if store.reload().is_ok() && store.get_pen(&group_id).is_none() {
+                        return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                    }
+                    return Err(err);
+                }
+            };
             ops::log_sync_pending_notices_warn(&outcome);
 
-            let verified_revoked_or_frozen = (outcome.revoked || outcome.frozen)
-                && outcome.layer0_revocation_confirmed
-                && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
+            let verified_revoked_or_frozen =
+                (outcome.revoked || outcome.frozen || outcome.pending_delete)
+                    && outcome.layer0_revocation_confirmed
+                    && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
 
             let updated_rec = store.get_pen(&group_id).cloned();
             let authority_routes = state_opt
@@ -446,32 +509,48 @@ impl DaemonInner {
             )
         };
 
-        Ok(result)
+        Ok(LockFreeSyncOutcome::Applied(Box::new(result)))
     }
 
-    pub(super) async fn sync_and_apply_pen(
+    pub(super) async fn sync_and_apply_pen_outcome(
         self: &Arc<Self>,
         group_id: GroupId,
         from_sync_task: bool,
-    ) -> anyhow::Result<SyncPenOutcome> {
+    ) -> anyhow::Result<Option<SyncPenOutcome>> {
         let (outcome, updated_rec, authority_routes, resolved_shares, verified_revoked_or_frozen) =
-            self.sync_pen_lock_free(group_id, false).await?;
+            match self.sync_pen_lock_free(group_id, false).await? {
+                LockFreeSyncOutcome::PenRemovedLocally => {
+                    info!(
+                        group_id = %group_id.to_hex(),
+                        "pen was removed from local store during sync; tearing down pen proxy and endpoint"
+                    );
+                    self.teardown_pen(&group_id, true, from_sync_task).await;
+                    self.publish_snapshots().await;
+                    return Ok(None);
+                }
+                LockFreeSyncOutcome::Applied(res) => *res,
+            };
 
         if verified_revoked_or_frozen {
             warn!(
                 group_id = %group_id.to_hex(),
                 revoked = outcome.revoked,
                 frozen = outcome.frozen,
-                "verified Layer-0 revocation/freeze detected; tearing down pen proxy and endpoint"
+                pending_delete = outcome.pending_delete,
+                "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
             );
             self.teardown_pen(&group_id, true, from_sync_task).await;
             self.publish_snapshots().await;
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
 
         // Zero unsigned-403 cloud kill-switch: keep proxy, endpoint, and route table intact.
-        if outcome.registry_access_denied && !outcome.revoked && !outcome.frozen {
-            return Ok(outcome);
+        if outcome.registry_access_denied
+            && !outcome.revoked
+            && !outcome.frozen
+            && !outcome.pending_delete
+        {
+            return Ok(Some(outcome));
         }
 
         if let Some(rec) = updated_rec {
@@ -508,7 +587,25 @@ impl DaemonInner {
             self.publish_snapshots().await;
         }
 
-        Ok(outcome)
+        Ok(Some(outcome))
+    }
+
+    pub(super) async fn sync_and_apply_pen(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        from_sync_task: bool,
+    ) -> anyhow::Result<SyncPenOutcome> {
+        match self
+            .sync_and_apply_pen_outcome(group_id, from_sync_task)
+            .await
+        {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(anyhow::anyhow!(
+                "pen {} was removed from local store",
+                group_id.to_hex()
+            )),
+            Err(err) => Err(err),
+        }
     }
 
     pub(super) async fn teardown_pen(

@@ -544,6 +544,12 @@ impl DoorSession {
         if state.is_frozen() {
             bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
         }
+        if state.is_pending_delete() {
+            bail!(
+                "pen '{}' is pending deletion; cancel deletion before opening a door",
+                rec.pen_slug
+            );
+        }
 
         let opener_kind = match owner_sk_opt {
             Some(ref sk_o) if sk_o.public_key() == state.pk_owner() => DoorOpenerKind::Owner,

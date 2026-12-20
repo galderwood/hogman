@@ -23,8 +23,10 @@ use crate::{MobileError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layer0RevocationVerdict {
-    /// Device remains an active, eligible member (or active owner) and pen is not frozen.
+    /// Device remains an active, eligible member (or active owner) and pen is not frozen or pending delete.
     StillActive,
+    /// Pen is in a reversible `DeletePen` grace window (not frozen and device not revoked).
+    PendingDelete(String),
     /// Device is absent from `active_devices` without an explicit Layer-0 `RevokeDevice`
     /// record or pen freeze (e.g., stale pre-enrollment log snapshot); MUST NOT wipe GMK (`M2`).
     NotInActiveLog,
@@ -74,14 +76,21 @@ pub(super) fn evaluate_layer0_revocation(
     state: &AuthorityState,
     device_pubkey: &Ed25519PublicKey,
 ) -> Layer0RevocationVerdict {
-    evaluate_layer0_revocation_parts(
+    let verdict = evaluate_layer0_revocation_parts(
         state.is_frozen(),
         state.revoked_pubkeys().contains(device_pubkey),
         state.active_devices().get(device_pubkey).map(|r| r.key_alg),
         *device_pubkey == state.pk_owner(),
         state.owner_key_alg(),
         state.min_sig_alg(),
-    )
+    );
+    if state.is_pending_delete() && !matches!(verdict, Layer0RevocationVerdict::ConfirmedRevoked(_))
+    {
+        return Layer0RevocationVerdict::PendingDelete(
+            "pen is pending deletion in Layer-0 authority log".to_owned(),
+        );
+    }
+    verdict
 }
 
 fn verify_monotonic_replacement(
@@ -133,13 +142,19 @@ fn verify_monotonic_replacement(
         ))));
     }
     if candidate.owner_epoch() == existing.owner_epoch() {
-        if !existing.revoked_pubkeys().is_subset(candidate.revoked_pubkeys()) {
+        if !existing
+            .revoked_pubkeys()
+            .is_subset(candidate.revoked_pubkeys())
+        {
             return Err(MobileError::Dag(DagError::RollbackRejected(
                 "candidate authority state dropped previously revoked device(s) within the same owner_epoch"
                     .to_owned(),
             )));
         }
-        if !existing.revoked_grants().is_subset(candidate.revoked_grants()) {
+        if !existing
+            .revoked_grants()
+            .is_subset(candidate.revoked_grants())
+        {
             return Err(MobileError::Dag(DagError::RollbackRejected(
                 "candidate authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
                     .to_owned(),
@@ -472,6 +487,7 @@ impl RuntimeInner {
                 } else {
                     verify_monotonic_replacement(live, &staged.state)?;
                     (staged.state.is_frozen() && !live.is_frozen())
+                        || (staged.state.is_pending_delete() && !live.is_pending_delete())
                         || staged.state.head_seq() > live.head_seq()
                 }
             }
@@ -492,14 +508,31 @@ impl RuntimeInner {
             let new_pk_recovery = staged.state.pk_recovery();
             let updated_pin =
                 updated_pin_after_verified_state(pen.genesis_pin.as_ref(), &staged.state);
+            let now_pending_delete = staged.state.is_pending_delete();
+            let now_frozen = staged.state.is_frozen();
             pen.authority_state = Some(staged.state);
             pen.genesis_pin = Some(updated_pin);
+            pen.pending_delete = now_pending_delete;
+            if now_pending_delete && !now_frozen {
+                pen.pending_delete_reason =
+                    Some("pen is pending deletion in Layer-0 authority log".to_owned());
+            } else if !now_pending_delete {
+                pen.pending_delete_reason = None;
+            }
 
             if let Some(prev_rec) = prev_recovery_epoch
                 && new_recovery_epoch > prev_rec
                 && let Some(identity) = rt_state.identities.get_mut(&pen_id)
             {
                 identity.pk_recovery = new_pk_recovery;
+            }
+
+            if now_pending_delete && !now_frozen {
+                // Immediately cancel & drop active loopback proxies without zeroizing GMK
+                // or setting `quarantined = true` (reversible `DeletePen` grace window).
+                for scope in rt_state.scopes.values_mut().filter(|s| s.pen_id == pen_id) {
+                    let _ = scope.proxy.take();
+                }
             }
         } else if pen.genesis_pin.is_none() {
             pen.genesis_pin = Some(staged.pin);
@@ -509,18 +542,21 @@ impl RuntimeInner {
             .authority_state
             .as_ref()
             .expect("pen authority state present after commit");
+        let is_frozen = active_state.is_frozen();
+        let is_pending_delete = active_state.is_pending_delete();
         let self_revoked = match device_pubkey {
             Some(pk) => matches!(
                 evaluate_layer0_revocation(active_state, &pk),
                 Layer0RevocationVerdict::ConfirmedRevoked(_)
             ),
-            None => active_state.is_frozen(),
+            None => is_frozen,
         };
         let outcome = AuthorityUpdateOutcome {
             pen_id,
             head_seq: active_state.head_seq(),
             owner_epoch: active_state.owner_epoch(),
-            is_frozen: active_state.is_frozen(),
+            is_frozen,
+            is_pending_delete,
             self_revoked,
         };
 
@@ -702,6 +738,7 @@ impl RuntimeInner {
         enum LocalCheck {
             AlreadyQuarantined,
             ConfirmedRevoked(String),
+            PendingDelete(String),
             StillActive,
             NotInActiveLog,
             NoVerifiedState,
@@ -730,6 +767,9 @@ impl RuntimeInner {
                         Layer0RevocationVerdict::ConfirmedRevoked(dag_reason) => {
                             LocalCheck::ConfirmedRevoked(dag_reason)
                         }
+                        Layer0RevocationVerdict::PendingDelete(dag_reason) => {
+                            LocalCheck::PendingDelete(dag_reason)
+                        }
                         Layer0RevocationVerdict::StillActive => LocalCheck::StillActive,
                         Layer0RevocationVerdict::NotInActiveLog => LocalCheck::NotInActiveLog,
                     }
@@ -752,6 +792,15 @@ impl RuntimeInner {
                     // may safely call blocking FFI APIs re-entrantly without panicking.
                     self.dispatch_background_events(events);
                 }
+                RevocationAction::ShutdownEndpoint
+            }
+            LocalCheck::PendingDelete(dag_reason) => {
+                let full_reason = if reason.is_empty() {
+                    dag_reason
+                } else {
+                    format!("{dag_reason} (relay hint: {reason})")
+                };
+                self.suspend_pen_pending_delete(pen_id, full_reason).await;
                 RevocationAction::ShutdownEndpoint
             }
             LocalCheck::StillActive => {
@@ -789,11 +838,14 @@ impl RuntimeInner {
 /// `ManagedPenEndpoint` monitor (`#4324` Blocker #1).
 ///
 /// Treats home relay `Access::Deny` strictly as an untrusted hint rather than a
-/// cloud kill-switch: verifies revocation/freeze against the pen's Layer-0
+/// cloud kill-switch: verifies revocation/freeze/deletion against the pen's Layer-0
 /// [`AuthorityState`] (optionally syncing verified entries via an
-/// [`AuthorityLogSyncer`] first) and ONLY wipes `GMK`, quarantines the pen, and
-/// returns [`RevocationAction::ShutdownEndpoint`] when Layer-0 confirms this
-/// device is revoked or the pen is frozen. Otherwise returns
+/// [`AuthorityLogSyncer`] first). Permanently wipes `GMK`, quarantines the pen,
+/// and returns [`RevocationAction::ShutdownEndpoint`] ONLY when Layer-0 confirms
+/// this device is revoked or the pen is frozen. When Layer-0 reports
+/// `PendingDelete`, reversibly suspends the pen (tearing down loopback listeners
+/// and shutting down the endpoint without quarantining or wiping `GMK`) and
+/// returns [`RevocationAction::ShutdownEndpoint`]. Otherwise returns
 /// [`RevocationAction::KeepRunning`].
 pub(super) struct MobileRevocationVerifier {
     pub(super) runtime: std::sync::Weak<RuntimeInner>,

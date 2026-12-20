@@ -12,6 +12,8 @@ mod hostd_config;
 mod invite;
 mod local_shares_io;
 mod membership;
+mod pen_lifecycle;
+mod pen_wipe;
 mod recovery;
 mod resolve;
 mod server;
@@ -87,6 +89,12 @@ pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
     prepare_kick_targets_with_owner_info,
 };
+pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
+pub use pen_lifecycle::{
+    CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome, PenDeleteSummary, execute_leave_pen,
+    execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
+};
+pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
     RecoverRotateOwnerOutcome, mint_and_store_freshness_attestation,
     mint_freshness_attestation_for_state, recover_rotate_owner,
@@ -561,20 +569,56 @@ pub fn parse_and_validate_relays(
     Ok(out)
 }
 
+/// Loads the device's 32-byte transport master seed from `keychain` without creating one.
+pub fn load_master_seed_opt(keychain: &dyn KeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
+    let slot = KeychainSlot::device_transport_master_seed();
+    let Some(existing) = keychain.load_secret(&slot)? else {
+        return Ok(None);
+    };
+    let arr: [u8; 32] = existing
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
+    Ok(Some(arr))
+}
+
+/// Loads the device's 32-byte transport master seed from `keychain`, failing closed if absent
+/// (never generates or persists a new seed).
+pub fn load_master_seed_readonly(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
+    load_master_seed_opt(keychain)?.ok_or_else(|| {
+        anyhow::anyhow!("device transport master seed not found in local keychain")
+    })
+}
+
 /// Loads the device's 32-byte transport master seed from `keychain`, generating and persisting
 /// one if absent.
 pub fn load_or_init_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
-    let slot = KeychainSlot::device_transport_master_seed();
-    if let Some(existing) = keychain.load_secret(&slot)? {
-        let arr: [u8; 32] = existing
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
-        return Ok(arr);
+    if let Some(seed) = load_master_seed_opt(keychain)? {
+        return Ok(seed);
     }
+    let slot = KeychainSlot::device_transport_master_seed();
     let mut seed = [0u8; 32];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
         .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating master seed"))?;
     keychain.store_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, &seed)?;
     Ok(seed)
+}
+
+/// Counts `SelfRevokeDevice` entries appended after the most recent `GMK`-rotating
+/// Layer-0 operation (`Genesis`, `RevokeDevice`, `Relink`, `RotateOwner`,
+/// `RotateRecoveryKey`). Automatically returns `0` once any `GMK` rotation lands.
+pub fn count_self_revokes_since_last_gmk_rotation(state: &hogman_dag::AuthorityState) -> usize {
+    let mut count = 0usize;
+    for seq in (1..=state.head_seq()).rev() {
+        let Some(entry) = state.entry(seq) else {
+            continue;
+        };
+        if entry.body.op.is_gmk_rotate_op() {
+            break;
+        }
+        if matches!(entry.body.op, hogman_dag::LogOp::SelfRevokeDevice(_)) {
+            count += 1;
+        }
+    }
+    count
 }

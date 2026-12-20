@@ -2848,3 +2848,670 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
     .expect("HostdServer::start with current epoch-2 binding succeeds");
     assert_eq!(srv2.active_pen_slug_binding(), Some(binding_ep2));
 }
+
+#[tokio::test]
+async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cancel_delete() {
+    use hogman_dag::{CancelDeleteOp, DeletePenOp};
+    use hogman_hostd::HostdServer;
+    use hogman_hostd::config::HostdConfig;
+    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::ssrf::UpstreamPolicy;
+
+    let pki = Arc::new(TestPki::new("delete-pen-preserve"));
+    let storage_dir = pki.temp_dir.join("acme-storage");
+    let now_unix = Arc::new(AtomicI64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
+    ));
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
+
+    let fqdn = "web--mypen.pens.example";
+    let gid = GrantId([0xE1; 16]);
+    let exp = now_unix.load(Ordering::SeqCst) + 86_400;
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &gid,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let cfg = HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(owner_sk.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(storage_dir.clone()),
+        acme: Some(AcmeHostdConfig {
+            ns1_url: ns1.base_url.clone(),
+            directory_url: Some(acme.directory_url.clone()),
+            fallback_directory_url: None,
+            disable_gts_fallback: true,
+            contact_email: Some("mailto:ops@example.com".to_owned()),
+            custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+            renewal_check_interval_secs: 3_600,
+            propagation_delay_ms: 0,
+        }),
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }],
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        config_path: None,
+    };
+
+    let server = HostdServer::start(cfg, state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&server);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !server.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ACME worker must issue initial cert");
+
+    let storage = hogman_acme::AcmeStorage::open(&storage_dir).unwrap();
+    assert!(storage.load_cert(fqdn).unwrap().is_some());
+    let orders_before = acme.state.lock().unwrap().order_count;
+
+    // Apply DeletePen: in-memory resolver MUST clear, disk cert MUST be preserved.
+    let delete_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let delete_seq = delete_entry.body.seq;
+    state.apply_entry(delete_entry.clone(), None).unwrap();
+    server
+        .acl()
+        .apply_log_entry(delete_entry, None)
+        .await
+        .unwrap();
+
+    // Give the worker time to wake and sweep during pending_delete.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !server.http_proxy().cert_resolver().has_cert(fqdn),
+        "in-memory cert resolver must be cleared during DeletePen"
+    );
+    assert!(
+        storage.load_cert(fqdn).unwrap().is_some(),
+        "disk cert cache MUST be preserved during reversible DeletePen grace window"
+    );
+
+    // Apply CancelDelete: cert MUST reload from disk without issuing a new ACME order.
+    let cancel_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(cancel_entry.clone(), None).unwrap();
+    server
+        .acl()
+        .apply_log_entry(cancel_entry, None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !server.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ACME worker must reload preserved cert on CancelDelete");
+    assert_eq!(
+        acme.state.lock().unwrap().order_count,
+        orders_before,
+        "CancelDelete must reload preserved disk cert without issuing a new ACME order"
+    );
+
+    cancel.cancel();
+    let _ = run_task.await;
+}
+
+#[tokio::test]
+async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
+    use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+    use hogman_dag::{CancelDeleteOp, DeletePenOp};
+    use hogman_hostd::HostdServer;
+    use hogman_hostd::config::HostdConfig;
+    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::ssrf::UpstreamPolicy;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "hogman-cached-watcher-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let acme_dir = temp_dir.join("acme-storage");
+    std::fs::create_dir_all(&acme_dir).unwrap();
+
+    let fqdn = "web--mypen.pens.example";
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let storage = AcmeStorage::open(&acme_dir).unwrap();
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            meta: CertMetadata {
+                fqdn: fqdn.to_owned(),
+                provider: AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".to_owned(),
+                account_id: "acct-1".to_owned(),
+                ari_cert_id: None,
+                issued_at_unix: now_unix - 60,
+                not_before_unix: now_unix - 60,
+                not_after_unix: now_unix + 86_400 * 60,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        })
+        .unwrap();
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+    let genesis_hash = state.genesis_hash();
+
+    let make_cfg = || HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_sk.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(acme_dir.clone()),
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }],
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        config_path: None,
+    };
+
+    // Case 1: Live DeletePen -> CancelDelete with acme: None and acme_storage_dir: Some(...).
+    let resolver1 = ShareCertResolver::new();
+    resolver1.insert_cert(
+        fqdn,
+        hogman_acme::build_certified_key(&cert_pem, &key_pem).unwrap(),
+    );
+    let server1 = HostdServer::start(make_cfg(), state.clone(), resolver1)
+        .await
+        .unwrap();
+    let cancel1 = CancellationToken::new();
+    let run1 = {
+        let srv = Arc::clone(&server1);
+        let c = cancel1.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(server1.http_proxy().cert_resolver().has_cert(fqdn));
+
+    let delete1 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let delete1_seq = delete1.body.seq;
+    state.apply_entry(delete1.clone(), None).unwrap();
+    server1.acl().apply_log_entry(delete1, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server1.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("live DeletePen must clear pre-cached cert resolver");
+    assert!(storage.load_cert(fqdn).unwrap().is_some());
+
+    let cancel1_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(CancelDeleteOp {
+            delete_seq: delete1_seq,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(cancel1_entry.clone(), None).unwrap();
+    server1
+        .acl()
+        .apply_log_entry(cancel1_entry, None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server1.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("live CancelDelete must reload pre-cached cert from AcmeStorage");
+    cancel1.cancel();
+    let _ = run1.await;
+
+    // Case 2: Simulated restart DURING pending_delete, followed by CancelDelete.
+    let delete2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_100,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let delete2_seq = delete2.body.seq;
+    state.apply_entry(delete2, None).unwrap();
+
+    let server2 = HostdServer::start(make_cfg(), state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let cancel2 = CancellationToken::new();
+    let run2 = {
+        let srv = Arc::clone(&server2);
+        let c = cancel2.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!server2.http_proxy().cert_resolver().has_cert(fqdn));
+
+    let cancel2_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(CancelDeleteOp {
+            delete_seq: delete2_seq,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(cancel2_entry.clone(), None).unwrap();
+    server2
+        .acl()
+        .apply_log_entry(cancel2_entry, None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server2.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restart during pending_delete followed by CancelDelete must reload pre-cached cert");
+    cancel2.cancel();
+    let _ = run2.await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserves_disk_certs() {
+    use hogman_acme::{AcmeProvider, CertMetadata, StoredCertificate};
+    use hogman_dag::{CommitOwnerEkOp, DagError};
+    use hogman_hostd::config::HostdConfig;
+    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::ssrf::UpstreamPolicy;
+    use hogman_hostd::{HostdError, HostdServer};
+
+    hogman_net::ensure_crypto_provider();
+    let mut rand_buf = [0u8; 6];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut rand_buf)
+        .unwrap();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-live-freeze-{}",
+        hex::encode(rand_buf)
+    ));
+    let acme_dir = temp_dir.join("acme");
+    fs::create_dir_all(&acme_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&acme_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let fqdn = "app--alpha.pens.example";
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert_params = CertificateParams::new(vec![fqdn.to_owned()]).unwrap();
+    let cert = cert_params.self_signed(&key).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = key.serialize_pem();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let storage = AcmeStorage::open(&acme_dir).unwrap();
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            meta: CertMetadata {
+                fqdn: fqdn.to_owned(),
+                provider: AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".to_owned(),
+                account_id: "acct-1".to_owned(),
+                ari_cert_id: None,
+                issued_at_unix: now_unix - 60,
+                not_before_unix: now_unix - 60,
+                not_after_unix: now_unix + 86_400 * 60,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        })
+        .unwrap();
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, state) = make_test_pen(&owner_sk, &host_sk);
+    let genesis_hash = state.genesis_hash();
+
+    let cfg = HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(owner_sk.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(acme_dir),
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }],
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        config_path: None,
+    };
+
+    let server = HostdServer::start(cfg, state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&server);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+
+    // Cached cert watcher startup must reload pre-cached cert when active.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cached cert watcher must load pre-cached cert on startup when active");
+
+    let next_seq = state.head_seq() + 1;
+    let prev_hash = state.head_hash();
+    let entry_a = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: next_seq,
+        prev_hash,
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CommitOwnerEk(CommitOwnerEkOp {
+            owner_ek_hash: [0x11; 32],
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let entry_b = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: next_seq,
+        prev_hash,
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CommitOwnerEk(CommitOwnerEkOp {
+            owner_ek_hash: [0x22; 32],
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+
+    server.acl().apply_log_entry(entry_a, None).await.unwrap();
+    assert!(server.http_proxy().cert_resolver().has_cert(fqdn));
+
+    let mut rev_rx = server.acl().subscribe_state_rev();
+    let _ = rev_rx.borrow_and_update();
+
+    let err = server
+        .acl()
+        .apply_log_entry(entry_b, None)
+        .await
+        .expect_err("conflicting active-epoch owner entry must freeze pen");
+    assert!(matches!(
+        err,
+        HostdError::Dag(DagError::Equivocation { .. })
+    ));
+    assert!(server.acl().is_frozen().await);
+    assert!(
+        !server.http_proxy().cert_resolver().has_cert(fqdn),
+        "live equivocation freeze must clear attached ShareCertResolver"
+    );
+    tokio::time::timeout(Duration::from_secs(2), rev_rx.changed())
+        .await
+        .expect("live equivocation freeze must wake state_rev_rx")
+        .expect("state_rev channel open");
+    assert!(
+        storage.load_cert(fqdn).unwrap().is_some(),
+        "live equivocation freeze must preserve disk certs while frozen"
+    );
+
+    // Re-attaching a resolver while frozen must also clear it immediately via atomic flag.
+    let late_resolver = ShareCertResolver::new();
+    late_resolver.insert_cert(
+        fqdn,
+        hogman_acme::build_certified_key(&cert_pem, &key_pem).unwrap(),
+    );
+    server
+        .acl()
+        .attach_cert_resolver(Arc::clone(&late_resolver));
+    assert!(
+        late_resolver.is_empty(),
+        "attach_cert_resolver must clear certs while pen is frozen"
+    );
+
+    cancel.cancel();
+    let _ = run_task.await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

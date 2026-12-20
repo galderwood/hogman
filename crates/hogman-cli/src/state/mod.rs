@@ -28,6 +28,8 @@ pub use authority::{
 pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly,
+    read_regular_file_nofollow_bounded_optional,
+    read_regular_file_owner_nofollow_bounded_optional, wipe_and_remove_private_file,
 };
 #[cfg(unix)]
 pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};

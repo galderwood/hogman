@@ -155,7 +155,11 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
 /// `pending_notices` is safe (`N3`: NEVER clear notices on `registry_access_denied`, `revoked`,
 /// or `frozen` outcomes).
 fn can_clear_pending_notices_after_sync(out: &SyncPenOutcome) -> bool {
-    !out.pending_notices.is_empty() && !out.revoked && !out.frozen && !out.registry_access_denied
+    !out.pending_notices.is_empty()
+        && !out.revoked
+        && !out.frozen
+        && !out.pending_delete
+        && !out.registry_access_denied
 }
 
 /// Clears ONLY the exact [`PendingNotice`] items that were just rendered by `hogman sync`
@@ -204,6 +208,7 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "wrapped_gmk_bytes": out.wrapped_gmk_bytes,
         "gmk_unwrap_ok": out.gmk_unwrap_ok,
         "revoked": out.revoked,
+        "pending_delete": out.pending_delete,
         "layer0_revocation_confirmed": out.layer0_revocation_confirmed,
         "registry_access_denied": out.registry_access_denied,
         "allowed_relay_urls": out.allowed_relay_urls,
@@ -212,6 +217,14 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "pending_notices": out.pending_notices,
         "committed_owner_ek": out.committed_owner_ek,
     });
+    if out.self_revokes_since_gmk_rotation > 0
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "self_revokes_since_gmk_rotation".to_owned(),
+            serde_json::json!(out.self_revokes_since_gmk_rotation),
+        );
+    }
     if let Some(cfg_path) = auto_init_path
         && let Some(map) = obj.as_object_mut()
     {
@@ -270,6 +283,14 @@ fn format_sync_outcome_plain(
             out.group_id.to_hex(),
             out.head_seq
         ));
+    } else if out.pending_delete {
+        rendered.push_str(&format!(
+            "Pen '{}' ({}) is pending deletion at seq={} (GMK wiped; cancel within 72 hours with `hogman pen cancel-delete {}`).\n",
+            sanitize_cli_display(&out.pen_slug),
+            out.group_id.to_hex(),
+            out.head_seq,
+            sanitize_cli_display(&out.pen_slug),
+        ));
     } else if out.registry_access_denied {
         rendered.push_str(&format!(
             "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.\n",
@@ -325,6 +346,15 @@ fn format_sync_outcome_plain(
             }
         }
         notices_rendered = !out.pending_notices.is_empty();
+        if out.self_revokes_since_gmk_rotation > 0 {
+            rendered.push_str(&format!(
+                "Notice: {} device(s) left pen '{}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).\n",
+                out.self_revokes_since_gmk_rotation,
+                sanitize_cli_display(&out.pen_slug),
+                out.gmk_epoch,
+                sanitize_cli_display(&out.pen_slug),
+            ));
+        }
         if let Some(cfg_path) = auto_init_path {
             rendered.push_str(&format!(
                 "Initialized hostd config {} — hogman-hostd will start automatically.\n",

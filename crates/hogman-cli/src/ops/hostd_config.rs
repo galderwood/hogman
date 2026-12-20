@@ -11,14 +11,18 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::{
-    Ed25519PublicKey, EntryHash, GroupId, PenSlugBinding, SignupAdmissionVoucher,
+    AuthorityState, Ed25519PublicKey, EntryHash, GroupId, PenSlugBinding, SignupAdmissionVoucher,
     derive_pen_transport_key, sign_pen_slug_binding,
 };
 
-use crate::state::{ClientStore, KeychainStore, validate_control_plane_url};
+use crate::CliError;
+use crate::state::{
+    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus,
+    load_authority_state_from_file_with_pin, validate_control_plane_url,
+};
 
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
-use super::{load_or_init_master_seed, load_owner_secret_key, resolve_pen};
+use super::{load_master_seed_readonly, load_owner_secret_key, resolve_pen};
 
 /// Default production ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint.
 pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
@@ -140,21 +144,34 @@ struct HostdConfigJson {
     pid_file: Option<PathBuf>,
 }
 
-/// Writes an enrolled host device's `0600` `hostd.key` (64-hex Ed25519 transport seed —
-/// never returned or printed to stdout) and `0600` `hostd.json` ready for `hogman-hostd serve`.
-pub fn init_hostd_config(
-    store: &mut ClientStore,
+/// Writes an enrolled host device's `0600` `hostd.key` and `hostd.json` while the caller ALREADY
+/// holds an exclusive lock on `<root_dir>/.state.lock`, updating `rec.hostd_config_path` and
+/// `rec.pen_slug_binding` directly in place.
+///
+/// NEVER calls any `ClientStore` method that acquires `.state.lock` and NEVER generates a new
+/// device transport master seed.
+pub(crate) fn init_hostd_config_locked(
+    root_dir: &Path,
+    rec: &mut PenClientRecord,
+    local_state_override: Option<&AuthorityState>,
     keychain: &dyn KeychainStore,
     req: InitHostdConfigRequest,
 ) -> anyhow::Result<InitHostdConfigOutcome> {
-    reject_identical_output_paths(&req.out_path, &req.key_out_path)?;
-    validate_private_output_target(&req.key_out_path)?;
-    validate_private_output_target(&req.out_path)?;
-
-    let rec = resolve_pen(store, &req.pen)?.clone();
     if rec.is_quarantined() {
         bail!(
             "pen '{}' is Quarantined; recover ownership before generating hostd config",
+            rec.pen_slug
+        );
+    }
+    if rec.is_pending_delete() {
+        bail!(
+            "pen '{}' is pending deletion; cancel deletion before generating hostd config",
+            rec.pen_slug
+        );
+    }
+    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+        bail!(
+            "pen '{}' is frozen pending RotateOwner; recover ownership before generating hostd config",
             rec.pen_slug
         );
     }
@@ -187,7 +204,7 @@ pub fn init_hostd_config(
         }
     };
 
-    let master_seed = load_or_init_master_seed(keychain)?;
+    let master_seed = load_master_seed_readonly(keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {
         bail!(
@@ -197,10 +214,28 @@ pub fn init_hostd_config(
         );
     }
 
-    let local_state = store.load_pen_authority_log(&rec.group_id)?;
-    let host_active_verified = local_state
-        .as_ref()
-        .is_some_and(|st| st.is_host_active(&rec.device_pubkey));
+    let loaded_state: Option<AuthorityState> = match local_state_override {
+        Some(_) => None,
+        None => {
+            let log_path = root_dir
+                .join("logs")
+                .join(format!("{}.json", rec.group_id.to_hex()));
+            if log_path.exists() {
+                let st = load_authority_state_from_file_with_pin(
+                    &log_path,
+                    &rec.genesis_hash,
+                    &rec.genesis_pk_owner,
+                    rec.min_owner_epoch.max(1),
+                )?;
+                rec.verify_authority_state(&st)?;
+                Some(st)
+            } else {
+                None
+            }
+        }
+    };
+    let local_state: Option<&AuthorityState> = local_state_override.or(loaded_state.as_ref());
+    let host_active_verified = local_state.is_some_and(|st| st.is_host_active(&rec.device_pubkey));
 
     if !host_active_verified {
         if !req.force {
@@ -223,7 +258,11 @@ pub fn init_hostd_config(
     atomic_write_0600(&req.key_out_path, key_hex.as_bytes())?;
     let resolved_key_path = std::fs::canonicalize(&req.key_out_path).unwrap_or(req.key_out_path);
 
-    let authority_log_raw = store.authority_log_path(&rec.group_id);
+    let canonical_state_dir =
+        std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let authority_log_raw = canonical_state_dir
+        .join("logs")
+        .join(format!("{}.json", rec.group_id.to_hex()));
     let authority_log_path = std::fs::canonicalize(&authority_log_raw).unwrap_or(authority_log_raw);
 
     let acme_storage_dir = match (req.acme_storage_dir, acme_block.is_some()) {
@@ -250,8 +289,6 @@ pub fn init_hostd_config(
     let effective_allow_insecure_http = req.allow_insecure_http && any_http;
     let min_owner_epoch = rec.min_owner_epoch.max(rec.owner_epoch).max(1);
 
-    let canonical_state_dir =
-        std::fs::canonicalize(store.root_dir()).unwrap_or_else(|_| store.root_dir().to_path_buf());
     let shares_file_path = default_shares_file_path(&canonical_state_dir, &rec.group_id);
     let pid_file_path = default_hostd_pid_path(&shares_file_path);
 
@@ -260,7 +297,7 @@ pub fn init_hostd_config(
             .as_ref()
             .and_then(|d| d.pen_slug_binding.clone())
     });
-    if let Some(ref st) = local_state {
+    if let Some(st) = local_state {
         let valid_for_state = pen_slug_binding
             .as_ref()
             .is_some_and(|b| st.verify_pen_slug_binding(b).is_ok());
@@ -315,7 +352,7 @@ pub fn init_hostd_config(
         pen_slug_binding: pen_slug_binding.clone(),
         admission_voucher,
         registry_watch: HostdRegistryWatchJson {
-            registry_url: rec.registry_url,
+            registry_url: rec.registry_url.clone(),
             initial_backoff_ms: 1_000,
             max_backoff_ms: 30_000,
             allow_insecure_http: effective_allow_insecure_http,
@@ -329,23 +366,18 @@ pub fn init_hostd_config(
     atomic_write_0600(&req.out_path, &cfg_bytes)?;
     let resolved_cfg_path = std::fs::canonicalize(&req.out_path).unwrap_or(req.out_path);
 
-    let cfg_path_for_store = resolved_cfg_path.clone();
-    let binding_for_store = pen_slug_binding;
     let verified_against_state = local_state.is_some();
-    let _ = store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.hostd_config_path = Some(cfg_path_for_store);
-        if let Some(binding) = binding_for_store {
-            updated_rec.pen_slug_binding = Some(binding);
-        } else if verified_against_state {
-            updated_rec.pen_slug_binding = None;
-        }
-        Ok(())
-    });
+    rec.hostd_config_path = Some(resolved_cfg_path.clone());
+    if let Some(binding) = pen_slug_binding {
+        rec.pen_slug_binding = Some(binding);
+    } else if verified_against_state {
+        rec.pen_slug_binding = None;
+    }
 
     Ok(InitHostdConfigOutcome {
         group_id: rec.group_id,
-        pen_slug: rec.pen_slug,
-        pen_apex: rec.pen_apex,
+        pen_slug: rec.pen_slug.clone(),
+        pen_apex: rec.pen_apex.clone(),
         host_pubkey: rec.device_pubkey,
         pinned_genesis_hash: rec.genesis_hash,
         pinned_pk_owner: rec.genesis_pk_owner,
@@ -356,6 +388,31 @@ pub fn init_hostd_config(
         host_active_verified,
         acme_enabled: cfg.acme.is_some(),
     })
+}
+
+/// Writes an enrolled host device's `0600` `hostd.key` (64-hex Ed25519 transport seed —
+/// never returned or printed to stdout) and `0600` `hostd.json` ready for `hogman-hostd serve`.
+pub fn init_hostd_config(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    req: InitHostdConfigRequest,
+) -> anyhow::Result<InitHostdConfigOutcome> {
+    reject_identical_output_paths(&req.out_path, &req.key_out_path)?;
+    validate_private_output_target(&req.key_out_path)?;
+    validate_private_output_target(&req.out_path)?;
+
+    store.reload()?;
+    let group_id = resolve_pen(store, &req.pen)?.group_id;
+    let (_, outcome) = store.mutate_pen_with_locked_post_commit(
+        &group_id,
+        None,
+        |_| Ok(()),
+        |disk_rec, root_dir| {
+            init_hostd_config_locked(root_dir, disk_rec, None, keychain, req)
+                .map_err(|e| CliError::Config(e.to_string()))
+        },
+    )?;
+    Ok(outcome)
 }
 
 /// Maximum size of an existing `hostd.json` file updated in place (`1 MiB`).

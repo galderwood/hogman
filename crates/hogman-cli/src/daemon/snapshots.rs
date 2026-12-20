@@ -328,6 +328,7 @@ fn build_admin_pen_view(
             PenLifecycleStatus::Active => "active".to_owned(),
             PenLifecycleStatus::Frozen { equiv_seq } => format!("frozen(seq={equiv_seq})"),
             PenLifecycleStatus::Quarantined { reason, .. } => format!("quarantined({reason})"),
+            PenLifecycleStatus::PendingDelete { .. } => "pending_delete".to_owned(),
         },
         owner_epoch: rec.owner_epoch,
         gmk_epoch: rec.gmk_epoch,
@@ -475,7 +476,9 @@ pub fn build_native_host_snapshot(
     for rec in records {
         let is_quarantined_or_frozen = matches!(
             rec.status,
-            PenLifecycleStatus::Quarantined { .. } | PenLifecycleStatus::Frozen { .. }
+            PenLifecycleStatus::Quarantined { .. }
+                | PenLifecycleStatus::Frozen { .. }
+                | PenLifecycleStatus::PendingDelete { .. }
         );
         let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq == 0;
         let (port, up, quarantined) = if is_quarantined_or_frozen {

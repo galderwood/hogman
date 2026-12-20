@@ -25,6 +25,7 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
+use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
 use super::snapshots::{
@@ -196,7 +197,14 @@ impl DaemonRuntime {
                 continue;
             }
             match inner.sync_pen_lock_free(group_id, is_pending).await {
-                Ok((out, _, _, _, _)) => {
+                Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
+                    debug!(
+                        group_id = %group_id.to_hex(),
+                        "daemon initial sync: pen removed locally"
+                    );
+                }
+                Ok(LockFreeSyncOutcome::Applied(res)) => {
+                    let (out, _, _, _, _) = *res;
                     if is_pending && out.registry_access_denied && !out.revoked {
                         debug!(
                             group_id = %group_id.to_hex(),
@@ -309,7 +317,7 @@ impl DaemonRuntime {
             ops::resolve_pen(&store, pen_or_group_id)?.group_id
         };
         let outcome = self.inner.sync_and_apply_pen(group_id, false).await?;
-        if !outcome.revoked && !outcome.frozen {
+        if !outcome.revoked && !outcome.frozen && !outcome.pending_delete {
             self.inner.refresh_from_store().await?;
         }
         Ok(outcome)
@@ -342,7 +350,9 @@ impl DaemonRuntime {
             )?
         };
 
-        if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {
+        if (outcome.revoked || outcome.frozen || outcome.pending_delete)
+            && outcome.layer0_revocation_confirmed
+        {
             self.inner.teardown_pen(group_id, true, false).await;
             self.inner.publish_snapshots().await;
         } else {

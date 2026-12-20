@@ -85,6 +85,13 @@ impl AuthorityState {
             });
         }
 
+        // Only CancelDelete (and RotateOwner, handled above) are allowed while pending deletion.
+        if self.pending_delete && !matches!(entry.body.op, LogOp::CancelDelete(_)) {
+            return Err(DagError::PenPendingDelete {
+                delete_seq: self.pending_delete_seq.unwrap_or(self.head_seq),
+            });
+        }
+
         // Strict linear chain seq == head_seq + 1 and prev_hash == head_hash.
         let expected_seq = checked_next(self.head_seq, "head_seq")?;
         if entry.body.seq != expected_seq {
@@ -151,6 +158,11 @@ impl AuthorityState {
             }
             LogOp::SetDeviceHost(_) => self.apply_set_device_host(entry, hash, floor_at_write)?,
             LogOp::CommitOwnerEk(_) => self.apply_commit_owner_ek(entry, hash, floor_at_write)?,
+            LogOp::DeletePen(_) => self.apply_delete_pen(entry, hash, floor_at_write)?,
+            LogOp::CancelDelete(_) => self.apply_cancel_delete(entry, hash, floor_at_write)?,
+            LogOp::SelfRevokeDevice(_) => {
+                self.apply_self_revoke_device(entry, hash, floor_at_write)?
+            }
             LogOp::RotateOwner(_) => unreachable!("handled above"),
         }
 
@@ -711,6 +723,154 @@ impl AuthorityState {
         }
 
         self.owner_ek_hash = Some(op.owner_ek_hash);
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_delete_pen(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::DeletePen(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if self.owner_key_alg < self.min_sig_alg {
+            return Err(DagError::AlgFloorViolation(
+                "DeletePen active pk_owner key_alg below min_sig_alg".to_owned(),
+            ));
+        }
+        self.require_no_wrap_alg(&entry)?;
+        if entry.body.co_signer.is_some() || entry.co_signature.is_some() {
+            return Err(DagError::InvalidLog(
+                "DeletePen must not carry co_signer".to_owned(),
+            ));
+        }
+        if op.requested_at_unix == 0
+            || op
+                .requested_at_unix
+                .checked_add(crate::PEN_DELETE_GRACE_SECS)
+                .is_none_or(|t| i64::try_from(t).is_err())
+        {
+            return Err(DagError::InvalidLog(
+                "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
+                    .to_owned(),
+            ));
+        }
+        if self.pending_delete {
+            return Err(DagError::PenPendingDelete {
+                delete_seq: self.pending_delete_seq.unwrap_or(self.head_seq),
+            });
+        }
+
+        self.pending_delete = true;
+        self.pending_delete_seq = Some(entry.body.seq);
+        self.pending_delete_requested_at_unix = Some(op.requested_at_unix);
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_cancel_delete(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::CancelDelete(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_no_wrap_alg(&entry)?;
+        if entry.body.co_signer.is_some() || entry.co_signature.is_some() {
+            return Err(DagError::InvalidLog(
+                "CancelDelete must not carry co_signer".to_owned(),
+            ));
+        }
+        if entry.body.author == self.pk_owner {
+            if self.owner_key_alg < self.min_sig_alg {
+                return Err(DagError::AlgFloorViolation(
+                    "CancelDelete active pk_owner key_alg below min_sig_alg".to_owned(),
+                ));
+            }
+        } else if entry.body.author == self.pk_recovery {
+            if self.recovery_key_alg < self.min_sig_alg {
+                return Err(DagError::AlgFloorViolation(
+                    "CancelDelete active pk_recovery key_alg below min_sig_alg".to_owned(),
+                ));
+            }
+        } else {
+            return Err(DagError::Unauthorized(
+                "CancelDelete must be signed by active pk_owner or pk_recovery".to_owned(),
+            ));
+        }
+        if !self.pending_delete || self.pending_delete_seq != Some(op.delete_seq) {
+            return Err(DagError::InvalidLog(format!(
+                "CancelDelete delete_seq {} does not match active pending_delete_seq {:?}",
+                op.delete_seq, self.pending_delete_seq
+            )));
+        }
+
+        self.pending_delete = false;
+        self.pending_delete_seq = None;
+        self.pending_delete_requested_at_unix = None;
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_self_revoke_device(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::SelfRevokeDevice(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_no_wrap_alg(&entry)?;
+        if entry.body.co_signer.is_some() || entry.co_signature.is_some() {
+            return Err(DagError::InvalidLog(
+                "SelfRevokeDevice must not carry co_signer".to_owned(),
+            ));
+        }
+        if entry.body.author != op.device_pubkey {
+            return Err(DagError::Unauthorized(
+                "SelfRevokeDevice must be signed by device_pubkey".to_owned(),
+            ));
+        }
+        if entry.body.author == self.pk_owner || entry.body.author == self.pk_recovery {
+            return Err(DagError::Unauthorized(
+                "SelfRevokeDevice cannot be signed by pk_owner or pk_recovery".to_owned(),
+            ));
+        }
+        if self.revoked_pubkeys.contains(&op.device_pubkey) {
+            return Err(DagError::InvalidLog(
+                "SelfRevokeDevice target device is already revoked".to_owned(),
+            ));
+        }
+        let Some(rec) = self.active_devices.get(&op.device_pubkey) else {
+            return Err(DagError::InvalidLog(
+                "SelfRevokeDevice target device is not active".to_owned(),
+            ));
+        };
+        if rec.key_alg < self.min_sig_alg {
+            return Err(DagError::AlgFloorViolation(
+                "SelfRevokeDevice device key_alg below min_sig_alg".to_owned(),
+            ));
+        }
+
+        let dev = op.device_pubkey;
+        // Intentionally bypasses the last-device guard and does not rotate GMK.
+        self.active_devices.remove(&dev);
+        self.revoked_pubkeys.insert(dev);
+        self.quarantined_pins.insert(dev, self.pk_recovery);
+        remove_from_all_subpens(&mut self.subpen_members, &dev);
+        remove_from_all_subpens(&mut self.subpen_admins, &dev);
+        self.subpen_admin_delegations
+            .retain(|&(_, pk), _| pk != dev);
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }

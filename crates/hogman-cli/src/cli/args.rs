@@ -374,10 +374,24 @@ pub enum Commands {
         action: MemberCommand,
     },
 
-    /// Manage pen-level settings (default pen and owner-signed relay URL allowlists).
+    /// Manage pen-level settings (default pen, relays, deletion, and delete cancellation).
     Pen {
         #[command(subcommand)]
         action: PenCommand,
+    },
+
+    /// Leave a pen and securely wipe local keys, shares, and state on this device.
+    Leave {
+        /// Pen slug (or 64-hex `GroupID`) to leave (explicitly required).
+        pen: String,
+
+        /// Confirm leaving non-interactively without prompting.
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Wipe local state without contacting `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
     },
 
     /// Manage Sub-Pens and Sub-Pen membership (`<pen>/<subpen>`).
@@ -733,6 +747,38 @@ pub enum PenCommand {
         clear: bool,
 
         /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+
+    /// Request owner-signed deletion of a pen (72-hour freeze window; permanently retires the slug).
+    Delete {
+        /// Pen slug (or 64-hex `GroupID`) to delete (explicitly required).
+        pen: String,
+
+        /// Exact pen slug confirmation required for non-interactive deletion.
+        #[arg(long)]
+        confirm: Option<String>,
+
+        /// Record `DeletePen` locally without POSTing to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+
+    /// Cancel a pending pen deletion within the 72-hour freeze window (owner key or recovery phrase).
+    CancelDelete {
+        /// Pen slug (or 64-hex `GroupID`) whose pending deletion should be cancelled (explicitly required).
+        pen: String,
+
+        /// Prompt for the 24-word BIP-39 offline recovery phrase instead of using the local owner key.
+        #[arg(long)]
+        recovery: bool,
+
+        /// Read the 24-word BIP-39 offline recovery phrase from a file (`-` for stdin; never passed on argv).
+        #[arg(long)]
+        phrase_file: Option<PathBuf>,
+
+        /// Record `CancelDelete` locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
     },

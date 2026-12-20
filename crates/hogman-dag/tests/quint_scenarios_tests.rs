@@ -28,17 +28,18 @@ use hogman_dag::crypto::{
     encrypt_directory, sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_dag::log::{
-    AddDeviceOp, CertGrantScope, CommitOwnerEkOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp,
-    IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp, RevokeGrantOp,
-    RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp, SetDeviceHostOp, SignedLogEntry,
-    SubPenAddMemberOp, SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
+    AddDeviceOp, CancelDeleteOp, CertGrantScope, CommitOwnerEkOp, DeletePenOp, EmitCheckpointOp,
+    GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp,
+    RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp,
+    SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp, SubPenRemoveMemberOp,
+    UnsignedLogEntry, WrapBlobKey,
 };
 use hogman_dag::names::compute_dns_scope_commit;
 use hogman_dag::recovery::{GeneratedRecoveryBundle, RecoveryPhrase, recover_gmk_from_entries};
 use hogman_dag::state::{
     AcmeGrantCheck, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
 };
-use hogman_dag::{DagError, PROTOCOL_VERSION, Result};
+use hogman_dag::{DagError, PEN_DELETE_GRACE_SECS, PROTOCOL_VERSION, Result};
 
 /// Test harness actor representing a device or host with real Ed25519 + hybrid KEM keys.
 struct TestDevice {
@@ -2841,5 +2842,782 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
         Err(DagError::InvalidLog(_))
     ));
     assert!(fx.state.active_devices().contains_key(&fx.d1.pk));
+    fx.state.check_invariants().unwrap();
+}
+
+/// Quint D-100 (`testDeletePenCancelByOwnerTest`):
+/// Full `DeletePen` -> blocks normal ops / `EmitCheckpoint` / ACME / `SignedHostShares` /
+/// `is_grant_valid` while keeping `is_host_active` true -> `CancelDelete` by owner restores
+/// normal operation.
+#[test]
+fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
+    assert_eq!(PEN_DELETE_GRACE_SECS, 72 * 3_600);
+
+    let mut fx = PenFixture::new_v2();
+    let h1 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+
+    // seq 2: AddDevice(h1, is_host=true)
+    let e2 = fx.make_add_device(&fx.owner_sk, &h1, true, SigAlg::Ed25519);
+    fx.state.apply_entry(e2, None).unwrap();
+
+    // seq 3: RootPen IssueCertGrant for h1
+    let g_root = GrantId([0xD1; 16]);
+    let e3 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_root,
+            host_pubkey: h1.pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &g_root,
+                &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
+            ),
+        }),
+    );
+    fx.state.apply_entry(e3, None).unwrap();
+    let grant = fx.state.active_grants().get(&g_root).unwrap().clone();
+    assert!(fx.state.is_grant_valid(&grant));
+
+    let shares_payload = HostSharesPayload {
+        group_id: fx.group_id,
+        host_pubkey: h1.pk,
+        gmk_epoch: fx.state.gmk_epoch(),
+        shares_seq: 1,
+        shares: vec![HostShareEntry {
+            slug: "app1".to_owned(),
+            subpen_slug: None,
+            kind: HostShareKind::Web,
+            display_name: Some("App 1".to_owned()),
+            game_proto: None,
+            default_port: None,
+        }],
+    };
+    let signed_shares = encrypt_and_sign_host_shares(&fx.gmk, &h1.sk, &shares_payload).unwrap();
+    assert!(fx.state.verify_host_shares(&fx.gmk, &signed_shares).is_ok());
+
+    // Reject DeletePen with requested_at_unix == 0 or grace-deadline i64 overflow in
+    // canonical CBOR encode, canonical CBOR decode, and apply_entry.
+    let overflow_cases = [
+        0u64,
+        (i64::MAX as u64) - PEN_DELETE_GRACE_SECS + 1,
+        i64::MAX as u64,
+        u64::MAX,
+    ];
+    for bad_ts in overflow_cases {
+        let bad_op = LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: bad_ts,
+        });
+        assert!(
+            matches!(bad_op.to_canonical_cbor(), Err(DagError::CanonicalCbor(_))),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected at canonical CBOR encode"
+        );
+        let bad_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: fx.state.owner_epoch(),
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: bad_op,
+        };
+        assert!(
+            matches!(
+                bad_entry.clone().sign(&fx.owner_sk),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected when signing"
+        );
+        let forged_signed = SignedLogEntry {
+            body: bad_entry,
+            signature: hogman_dag::Ed25519Signature([0u8; 64]),
+            co_signature: None,
+        };
+        assert!(
+            fx.state.apply_entry(forged_signed, None).is_err(),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected by apply_entry"
+        );
+        let raw_cbor_val = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Integer(0u64.into()),
+                ciborium::Value::Integer(17u64.into()),
+            ),
+            (
+                ciborium::Value::Integer(1u64.into()),
+                ciborium::Value::Integer(bad_ts.into()),
+            ),
+        ]);
+        let mut raw_cbor = Vec::new();
+        ciborium::into_writer(&raw_cbor_val, &mut raw_cbor).unwrap();
+        assert!(
+            matches!(
+                LogOp::from_canonical_cbor(&raw_cbor),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected at canonical CBOR decode"
+        );
+    }
+
+    // Reject CancelDelete with delete_seq < 2 at canonical CBOR decode time.
+    for bad_seq in [0u64, 1u64] {
+        let bad_cancel = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: fx.state.owner_epoch(),
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::CancelDelete(CancelDeleteOp {
+                delete_seq: bad_seq,
+            }),
+        }
+        .sign(&fx.owner_sk)
+        .unwrap();
+        let bad_cbor = bad_cancel.to_canonical_cbor().unwrap();
+        assert!(
+            matches!(
+                SignedLogEntry::from_canonical_cbor(&bad_cbor),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "CancelDelete with delete_seq={bad_seq} must be rejected at canonical CBOR decode"
+        );
+    }
+
+    // Reject DeletePen signed by non-owner or with wrap_alg set.
+    let bad_author = fx.sign_next(
+        &h1.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_author, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let bad_wrap = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        Some(WrapAlg::X25519MlKem768),
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_wrap, None),
+        Err(DagError::InvalidLog(_))
+    ));
+
+    // CancelDelete when not pending deletion must fail.
+    let cancel_not_pending = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp { delete_seq: 3 }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(cancel_not_pending, None),
+        Err(DagError::InvalidLog(_))
+    ));
+
+    // seq 4: valid DeletePen (CBOR round-tripped via sign_next).
+    let delete_seq = fx.state.head_seq() + 1;
+    let e_del = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_123,
+        }),
+    );
+    fx.state.apply_entry(e_del, None).unwrap();
+    assert!(fx.state.is_pending_delete());
+    assert_eq!(fx.state.pending_delete_seq(), Some(delete_seq));
+    assert_eq!(
+        fx.state.pending_delete_requested_at_unix(),
+        Some(1_700_000_123)
+    );
+    // Grants are invalidated, but is_host_active remains true (SSE stays alive).
+    assert!(!fx.state.is_grant_valid(&grant));
+    assert!(fx.state.effective_active_grants().next().is_none());
+    assert!(fx.state.is_host_active(&h1.pk));
+
+    let acme_req = AcmeGrantCheck {
+        group_id: fx.group_id,
+        bound_pen_slug: "pen1",
+        share_label: "app1-pen1",
+        grant_id: g_root,
+        host_pubkey: h1.pk,
+        scope_salt: None,
+    };
+    assert!(matches!(
+        fx.state.verify_acme_grant_at(&acme_req, test_now_unix()),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+    assert!(matches!(
+        fx.state.acme_grant_proof_bundle(&g_root),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+    assert!(matches!(
+        fx.state.verify_host_shares(&fx.gmk, &signed_shares),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+
+    // Normal ops, EmitCheckpoint, second DeletePen, and SelfRevokeDevice are ALL blocked.
+    let blocked_add = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
+    assert!(matches!(
+        fx.state.apply_entry(blocked_add, None),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+    let cp_blob = fx.state.build_checkpoint_blob().unwrap();
+    let blocked_cp = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob.blob_hash().unwrap(),
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(blocked_cp, Some(cp_blob)),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+    let blocked_del2 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_200,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(blocked_del2, None),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+    let blocked_self = fx.sign_next(
+        &h1.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: h1.pk,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(blocked_self, None),
+        Err(DagError::PenPendingDelete { delete_seq: ds }) if ds == delete_seq
+    ));
+
+    // CancelDelete rejects wrong delete_seq, unauthorized signer, and wrap_alg.
+    let bad_seq = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp {
+            delete_seq: delete_seq - 1,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_seq, None),
+        Err(DagError::InvalidLog(_))
+    ));
+    let bad_cancel_signer = fx.sign_next(
+        &h1.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_cancel_signer, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let bad_cancel_wrap = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        Some(WrapAlg::X25519MlKem768),
+        LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_cancel_wrap, None),
+        Err(DagError::InvalidLog(_))
+    ));
+
+    fx.state.check_invariants().unwrap();
+
+    // seq 5: CancelDelete by active pk_owner clears pending delete and restores everything.
+    let e_cancel = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    );
+    fx.state.apply_entry(e_cancel, None).unwrap();
+    assert!(!fx.state.is_pending_delete());
+    assert_eq!(fx.state.pending_delete_seq(), None);
+    assert_eq!(fx.state.pending_delete_requested_at_unix(), None);
+    assert!(fx.state.is_grant_valid(&grant));
+    assert!(fx.state.verify_host_shares(&fx.gmk, &signed_shares).is_ok());
+
+    // EmitCheckpoint works again after CancelDelete.
+    let cp_blob2 = fx.state.build_checkpoint_blob().unwrap();
+    let e_cp = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob2.blob_hash().unwrap(),
+        }),
+    );
+    fx.state.apply_entry(e_cp, Some(cp_blob2)).unwrap();
+    fx.state.check_invariants().unwrap();
+}
+
+/// Quint D-100 (`testDeletePenCancelByRecoveryTest`):
+/// `pk_recovery` can cancel a pending `DeletePen`.
+#[test]
+fn quint_d100_delete_pen_cancel_by_recovery() {
+    let mut fx = PenFixture::new_v2();
+    let delete_seq = fx.state.head_seq() + 1;
+    let e_del = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_500,
+        }),
+    );
+    fx.state.apply_entry(e_del, None).unwrap();
+    assert!(fx.state.is_pending_delete());
+
+    let e_cancel = fx.sign_next(
+        &fx.rec_bundle.sk_recovery,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    );
+    fx.state.apply_entry(e_cancel, None).unwrap();
+    assert!(!fx.state.is_pending_delete());
+    assert_eq!(fx.state.pending_delete_seq(), None);
+    assert_eq!(fx.state.pending_delete_requested_at_unix(), None);
+    fx.state.check_invariants().unwrap();
+}
+
+/// Quint D-100 (`testDeletePenRollbackByRotateOwnerTest`):
+/// `RotateOwner` rejects rolling back onto a `pending_delete` snapshot and succeeds on an
+/// earlier snapshot, clearing `pending_delete`.
+#[test]
+fn quint_d100_delete_pen_rollback_by_rotate_owner() {
+    let mut fx = PenFixture::new_v2();
+    let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
+    fx.state.apply_entry(e2, None).unwrap();
+
+    // seq 3: DeletePen
+    let e3 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_001_000,
+        }),
+    );
+    fx.state.apply_entry(e3, None).unwrap();
+    assert!(fx.state.is_pending_delete());
+
+    let make_rotate = |fx: &PenFixture, rb_seq: u64| {
+        let own2_sk = Ed25519SecretKey::generate().unwrap();
+        let own2_pk = own2_sk.public_key();
+        let gmk2 = Gmk::generate().unwrap();
+        let new_owner_epoch = fx.state.owner_epoch() + 1;
+        let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+        let kc2 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk2);
+        let rec_wrap2 = wrap_gmk(
+            &gmk2,
+            fx.state.ek_recovery(),
+            &fx.group_id,
+            new_owner_epoch,
+            new_gmk_epoch,
+            &fx.rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let dir2 = encrypt_directory(
+            &gmk2,
+            &fx.group_id,
+            new_owner_epoch,
+            new_gmk_epoch,
+            rb_seq + 1,
+            &fx.rec_bundle.pk_recovery,
+            &DirectorySnapshot::default(),
+        )
+        .unwrap();
+        let mut rev = BTreeSet::new();
+        rev.insert(fx.d1.pk);
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: rb_seq + 1,
+            prev_hash: fx.state.entry_hash(rb_seq).unwrap(),
+            owner_epoch: new_owner_epoch,
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch,
+                pk_owner_new: own2_pk,
+                pk_owner_new_alg: SigAlg::Ed25519,
+                rollback_to_seq: rb_seq,
+                revoked_device_pubkeys: rev,
+                gmk_epoch: new_gmk_epoch,
+                key_commit: kc2,
+                recovery_wrap: rec_wrap2,
+                directory: dir2,
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    &fx.rec_bundle.sk_recovery,
+                    &fx.group_id,
+                    new_owner_epoch,
+                    &own2_pk,
+                ),
+                freshness_attestation: sign_epoch_freshness_attestation(
+                    &fx.rec_bundle.sk_recovery,
+                    fx.group_id,
+                    new_owner_epoch,
+                    fx.state.recovery_epoch(),
+                    rb_seq,
+                    *fx.state.entry_hash(rb_seq).unwrap().as_bytes(),
+                    test_now_unix(),
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&fx.rec_bundle.sk_recovery)
+        .unwrap()
+    };
+
+    // Rolling back to seq 3 (pending-delete snapshot) MUST be rejected.
+    let bad_rb = make_rotate(&fx, 3);
+    assert!(matches!(
+        fx.state.apply_entry(bad_rb, None),
+        Err(DagError::RollbackRejected(_))
+    ));
+    assert!(fx.state.is_pending_delete());
+
+    // Rolling back to seq 2 (pre-delete snapshot) succeeds and clears pending_delete.
+    let ok_rb = make_rotate(&fx, 2);
+    fx.state.apply_entry(ok_rb, None).unwrap();
+    assert!(!fx.state.is_pending_delete());
+    assert_eq!(fx.state.pending_delete_seq(), None);
+    assert_eq!(fx.state.pending_delete_requested_at_unix(), None);
+    assert_eq!(fx.state.owner_epoch(), 2);
+    assert!(fx.state.active_devices().contains_key(&d2.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&fx.d1.pk));
+    fx.state.check_invariants().unwrap();
+}
+
+/// Quint D-100 (`testSelfRevokeDeviceLastDeviceTest`):
+/// `SelfRevokeDevice` rejects owner/recovery/other-device/wrap_alg, cleans Sub-Pen state,
+/// bypasses the last-device guard leaving `active_devices` empty, does not rotate `GMK`,
+/// and satisfies `check_invariants()`.
+#[test]
+fn quint_d100_self_revoke_device_last_device_and_auth() {
+    let mut fx = PenFixture::new_v2();
+    let other = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let sp_id = SubPenId([0x77; 16]);
+    let salt = ScopeSalt([0x88; 32]);
+    let commit = compute_dns_scope_commit(&fx.group_id, "team1", &salt).unwrap();
+
+    // Grant d1 SubPenAdmin so we verify full Sub-Pen cleanup on SelfRevokeDevice.
+    let e_sp = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id: sp_id,
+            device_pubkey: fx.d1.pk,
+            dns_scope_commit: commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &fx.owner_sk,
+                &fx.group_id,
+                fx.state.owner_epoch(),
+                &sp_id,
+                &fx.d1.pk,
+                &commit,
+            ),
+        }),
+    );
+    fx.state.apply_entry(e_sp, None).unwrap();
+    let gmk_before = fx.state.gmk_epoch();
+
+    // Reject owner, recovery, other device, and wrap_alg.
+    let by_owner = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.d1.pk,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(by_owner, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let by_owner_self = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.owner_sk.public_key(),
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(by_owner_self, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let by_rec = fx.sign_next(
+        &fx.rec_bundle.sk_recovery,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.rec_bundle.pk_recovery,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(by_rec, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let by_other = fx.sign_next(
+        &other.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.d1.pk,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(by_other, None),
+        Err(DagError::Unauthorized(_))
+    ));
+    let with_wrap = fx.sign_next(
+        &fx.d1.sk,
+        SigAlg::Ed25519,
+        Some(WrapAlg::X25519MlKem768),
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.d1.pk,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(with_wrap, None),
+        Err(DagError::InvalidLog(_))
+    ));
+
+    // SelfRevokeDevice on the LAST active device succeeds!
+    let e_self = fx.sign_next(
+        &fx.d1.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.d1.pk,
+        }),
+    );
+    fx.state.apply_entry(e_self, None).unwrap();
+    assert!(fx.state.active_devices().is_empty());
+    assert!(fx.state.revoked_pubkeys().contains(&fx.d1.pk));
+    assert_eq!(
+        fx.state.quarantined_pins().get(&fx.d1.pk),
+        Some(&fx.rec_bundle.pk_recovery)
+    );
+    assert!(
+        !fx.state
+            .subpen_members()
+            .get(&sp_id)
+            .is_some_and(|s| s.contains(&fx.d1.pk))
+    );
+    assert!(
+        !fx.state
+            .subpen_admins()
+            .get(&sp_id)
+            .is_some_and(|s| s.contains(&fx.d1.pk))
+    );
+    assert!(
+        !fx.state
+            .subpen_admin_delegations()
+            .contains_key(&(sp_id, fx.d1.pk))
+    );
+    assert_eq!(fx.state.gmk_epoch(), gmk_before);
+    fx.state.check_invariants().unwrap();
+
+    // Second self-revoke by the already-revoked device must fail.
+    let e_self2 = fx.sign_next(
+        &fx.d1.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: fx.d1.pk,
+        }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(e_self2, None),
+        Err(DagError::InvalidLog(_))
+    ));
+}
+
+/// Verifies `reconstruct_snapshot_at` replays `DeletePen`, `CancelDelete`, and
+/// `SelfRevokeDevice` accurately after hot-cache snapshot eviction.
+#[test]
+fn quint_d100_snapshot_reconstruction_across_delete_and_self_revoke() {
+    let mut fx = PenFixture::new_v2();
+    let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
+    fx.state.apply_entry(e2, None).unwrap();
+
+    // seq 3: DeletePen
+    let del_seq = fx.state.head_seq() + 1;
+    let e3 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_002_000,
+        }),
+    );
+    fx.state.apply_entry(e3, None).unwrap();
+
+    // seq 4: CancelDelete
+    let e4 = fx.sign_next(
+        &fx.owner_sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::CancelDelete(CancelDeleteOp {
+            delete_seq: del_seq,
+        }),
+    );
+    fx.state.apply_entry(e4, None).unwrap();
+
+    // seq 5: SelfRevokeDevice(d2)
+    let e5 = fx.sign_next(
+        &d2.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: d2.pk,
+        }),
+    );
+    fx.state.apply_entry(e5, None).unwrap();
+
+    // Push > MAX_IN_MEMORY_SNAPSHOTS checkpoints so seqs 3, 4, 5 are evicted from hot cache.
+    for _ in 0..70 {
+        let blob = fx.state.build_checkpoint_blob().unwrap();
+        let entry = fx.sign_next(
+            &fx.owner_sk,
+            SigAlg::Ed25519,
+            None,
+            LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        );
+        fx.state.apply_entry(entry, Some(blob)).unwrap();
+    }
+    assert!(!fx.state.has_snapshot(3));
+    assert!(!fx.state.has_snapshot(4));
+    assert!(!fx.state.has_snapshot(5));
+
+    let make_rotate = |fx: &PenFixture, rb_seq: u64| {
+        let own2_sk = Ed25519SecretKey::generate().unwrap();
+        let own2_pk = own2_sk.public_key();
+        let gmk2 = Gmk::generate().unwrap();
+        let new_owner_epoch = fx.state.owner_epoch() + 1;
+        let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+        let kc2 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk2);
+        let rec_wrap2 = wrap_gmk(
+            &gmk2,
+            fx.state.ek_recovery(),
+            &fx.group_id,
+            new_owner_epoch,
+            new_gmk_epoch,
+            &fx.rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let dir2 = encrypt_directory(
+            &gmk2,
+            &fx.group_id,
+            new_owner_epoch,
+            new_gmk_epoch,
+            rb_seq + 1,
+            &fx.rec_bundle.pk_recovery,
+            &DirectorySnapshot::default(),
+        )
+        .unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: rb_seq + 1,
+            prev_hash: fx.state.entry_hash(rb_seq).unwrap(),
+            owner_epoch: new_owner_epoch,
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch,
+                pk_owner_new: own2_pk,
+                pk_owner_new_alg: SigAlg::Ed25519,
+                rollback_to_seq: rb_seq,
+                revoked_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: new_gmk_epoch,
+                key_commit: kc2,
+                recovery_wrap: rec_wrap2,
+                directory: dir2,
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    &fx.rec_bundle.sk_recovery,
+                    &fx.group_id,
+                    new_owner_epoch,
+                    &own2_pk,
+                ),
+                freshness_attestation: sign_epoch_freshness_attestation(
+                    &fx.rec_bundle.sk_recovery,
+                    fx.group_id,
+                    new_owner_epoch,
+                    fx.state.recovery_epoch(),
+                    rb_seq,
+                    *fx.state.entry_hash(rb_seq).unwrap().as_bytes(),
+                    test_now_unix(),
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&fx.rec_bundle.sk_recovery)
+        .unwrap()
+    };
+
+    // Reconstructed seq 3 MUST be recognized as pending_delete and rejected.
+    assert!(matches!(
+        fx.state.apply_entry(make_rotate(&fx, 3), None),
+        Err(DagError::RollbackRejected(_))
+    ));
+    // Reconstructed seq 5 replays DeletePen -> CancelDelete -> SelfRevokeDevice(d2),
+    // so d2 MUST be revoked and pending_delete MUST be false.
+    fx.state.apply_entry(make_rotate(&fx, 5), None).unwrap();
+    assert!(!fx.state.is_pending_delete());
+    assert!(!fx.state.active_devices().contains_key(&d2.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d2.pk));
     fx.state.check_invariants().unwrap();
 }

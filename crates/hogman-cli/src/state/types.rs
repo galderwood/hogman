@@ -293,6 +293,14 @@ pub enum PenLifecycleStatus {
         revoked_at_seq: Option<u64>,
         webview_cache_purged: bool,
     },
+    /// Owner requested deletion (`DeletePen`): disconnected, `GMK` zeroed, caches purged,
+    /// retaining keys until either `CancelDelete` within the 72-hour grace window or expiry.
+    PendingDelete {
+        delete_seq: u64,
+        requested_at_unix: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delete_at_unix: Option<i64>,
+    },
 }
 
 /// Maximum number of local `auto_renew_audit` entries retained per pen (`#4416`).
@@ -779,11 +787,16 @@ impl PenClientRecord {
         }
     }
 
-    /// Sets the live in-memory `GMK` (rejected while quarantined).
+    /// Sets the live in-memory `GMK` (rejected while quarantined or pending deletion).
     pub fn set_gmk(&mut self, gmk: Gmk) -> Result<()> {
         if matches!(self.status, PenLifecycleStatus::Quarantined { .. }) {
             return Err(CliError::Config(
                 "cannot load GMK into a Quarantined pen before RotateOwner recovery".to_string(),
+            ));
+        }
+        if matches!(self.status, PenLifecycleStatus::PendingDelete { .. }) {
+            return Err(CliError::Config(
+                "cannot load GMK into a PendingDelete pen before CancelDelete".to_string(),
             ));
         }
         self.gmk = Some(gmk);
@@ -798,6 +811,11 @@ impl PenClientRecord {
     /// Returns `true` iff this pen is currently in the Quarantined state.
     pub fn is_quarantined(&self) -> bool {
         matches!(self.status, PenLifecycleStatus::Quarantined { .. })
+    }
+
+    /// Returns `true` iff this pen is currently in the PendingDelete grace window.
+    pub fn is_pending_delete(&self) -> bool {
+        matches!(self.status, PenLifecycleStatus::PendingDelete { .. })
     }
 
     /// Zeroes and drops any in-memory `GMK`, cached directory/host shares, and local auto-renew grants.
@@ -987,7 +1005,8 @@ impl PenClientRecord {
     /// clears ALL grants if the pen is frozen or `owner_epoch` rotated, and removes any grant
     /// that was revoked, whose host is no longer active, or whose Sub-Pen no longer exists.
     pub fn prune_auto_renew_against_state(&mut self, state: &AuthorityState) {
-        if state.is_frozen() || state.owner_epoch() != self.owner_epoch {
+        if state.is_frozen() || state.is_pending_delete() || state.owner_epoch() != self.owner_epoch
+        {
             self.auto_renew_grants.clear();
             return;
         }

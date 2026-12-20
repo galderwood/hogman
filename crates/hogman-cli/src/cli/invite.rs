@@ -1160,6 +1160,9 @@ fn ensure_joinable_pen_state(
                 PenLifecycleStatus::Frozen { .. } => bail!(
                     "pen '{slug}' already exists locally in Frozen state; refuse to overwrite existing device key/state"
                 ),
+                PenLifecycleStatus::PendingDelete { .. } => bail!(
+                    "pen '{slug}' is pending deletion; refuse to join or overwrite existing device key/state (cancel with `hogman pen cancel-delete {slug}`)"
+                ),
             }
         }
     }

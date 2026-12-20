@@ -173,6 +173,11 @@ pub fn verify_game_host_active(
             "refusing ALPN_GAME dial: pen is frozen due to active-epoch equivocation".to_owned(),
         ));
     }
+    if state.is_pending_delete() {
+        return Err(NetError::Connection(
+            "refusing ALPN_GAME dial: pen is pending deletion".to_owned(),
+        ));
+    }
     if !state.is_host_active(peer_pubkey) {
         return Err(NetError::Connection(format!(
             "refusing ALPN_GAME dial: peer {} is not an active server (is_host=true) in verified Layer-0 authority state",

@@ -749,9 +749,15 @@ impl AuthorityState {
                 "DeletePen must not carry co_signer".to_owned(),
             ));
         }
-        if op.requested_at_unix == 0 {
+        if op.requested_at_unix == 0
+            || op
+                .requested_at_unix
+                .checked_add(crate::PEN_DELETE_GRACE_SECS)
+                .is_none_or(|t| i64::try_from(t).is_err())
+        {
             return Err(DagError::InvalidLog(
-                "DeletePen requested_at_unix must be > 0".to_owned(),
+                "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
+                    .to_owned(),
             ));
         }
         if self.pending_delete {

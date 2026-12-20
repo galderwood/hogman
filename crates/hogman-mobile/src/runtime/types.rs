@@ -139,9 +139,7 @@ impl PenGenesisPin {
         } else {
             None
         };
-        let head_is_checkpoint = state
-            .checkpoint()
-            .is_some_and(|cp| cp.blob.seq == head_seq)
+        let head_is_checkpoint = state.checkpoint().is_some_and(|cp| cp.blob.seq == head_seq)
             || state
                 .entry(head_seq)
                 .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)));
@@ -173,41 +171,47 @@ impl PenGenesisPin {
     pub fn advance_from_state(&self, state: &AuthorityState) -> Self {
         let from_state = Self::from_authority_state(state);
         let new_min_owner_epoch = self.min_owner_epoch.max(state.owner_epoch());
-        let (head_seq, head_hash, head_is_checkpoint, prefix_chain_hash, revoked_pubkeys, revoked_grants) =
-            if state.owner_epoch() > self.min_owner_epoch {
-                (
-                    from_state.head_seq,
-                    from_state.head_hash,
-                    from_state.head_is_checkpoint,
-                    from_state.prefix_chain_hash,
-                    from_state.revoked_pubkeys,
-                    from_state.revoked_grants,
-                )
-            } else if state.owner_epoch() == self.min_owner_epoch
-                && (self.head_seq == 0 || state.head_seq() >= self.head_seq)
-            {
-                let mut merged_revoked_pubkeys = self.revoked_pubkeys.clone();
-                merged_revoked_pubkeys.extend(from_state.revoked_pubkeys);
-                let mut merged_revoked_grants = self.revoked_grants.clone();
-                merged_revoked_grants.extend(from_state.revoked_grants);
-                (
-                    from_state.head_seq,
-                    from_state.head_hash,
-                    from_state.head_is_checkpoint,
-                    from_state.prefix_chain_hash.or(self.prefix_chain_hash),
-                    merged_revoked_pubkeys,
-                    merged_revoked_grants,
-                )
-            } else {
-                (
-                    self.head_seq,
-                    self.head_hash,
-                    self.head_is_checkpoint,
-                    self.prefix_chain_hash,
-                    self.revoked_pubkeys.clone(),
-                    self.revoked_grants.clone(),
-                )
-            };
+        let (
+            head_seq,
+            head_hash,
+            head_is_checkpoint,
+            prefix_chain_hash,
+            revoked_pubkeys,
+            revoked_grants,
+        ) = if state.owner_epoch() > self.min_owner_epoch {
+            (
+                from_state.head_seq,
+                from_state.head_hash,
+                from_state.head_is_checkpoint,
+                from_state.prefix_chain_hash,
+                from_state.revoked_pubkeys,
+                from_state.revoked_grants,
+            )
+        } else if state.owner_epoch() == self.min_owner_epoch
+            && (self.head_seq == 0 || state.head_seq() >= self.head_seq)
+        {
+            let mut merged_revoked_pubkeys = self.revoked_pubkeys.clone();
+            merged_revoked_pubkeys.extend(from_state.revoked_pubkeys);
+            let mut merged_revoked_grants = self.revoked_grants.clone();
+            merged_revoked_grants.extend(from_state.revoked_grants);
+            (
+                from_state.head_seq,
+                from_state.head_hash,
+                from_state.head_is_checkpoint,
+                from_state.prefix_chain_hash.or(self.prefix_chain_hash),
+                merged_revoked_pubkeys,
+                merged_revoked_grants,
+            )
+        } else {
+            (
+                self.head_seq,
+                self.head_hash,
+                self.head_is_checkpoint,
+                self.prefix_chain_hash,
+                self.revoked_pubkeys.clone(),
+                self.revoked_grants.clone(),
+            )
+        };
         Self {
             genesis_hash: self.genesis_hash,
             pk_owner: self.pk_owner,
@@ -530,6 +534,7 @@ pub struct AuthorityUpdateOutcome {
     pub head_seq: u64,
     pub owner_epoch: u64,
     pub is_frozen: bool,
+    pub is_pending_delete: bool,
     pub self_revoked: bool,
 }
 

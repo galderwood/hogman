@@ -20,7 +20,8 @@ use hogman_net::endpoint::PenEndpointConfig;
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus, validate_control_plane_url,
 };
 
 use super::autorenew::run_autorenew_pass_for_pen;
@@ -34,7 +35,7 @@ struct PenSnapshotFromDisk {
     has_gmk: bool,
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
-    master_seed: [u8; 32],
+    master_seed: Option<[u8; 32]>,
 }
 
 pub(super) type LockFreeSyncResult = (
@@ -55,31 +56,46 @@ impl DaemonInner {
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;
             let mut store = ClientStore::open(self.config.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
-            let master_seed = ops::load_or_init_master_seed(&keychain)?;
             let records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
-            let mut out = Vec::with_capacity(records.len());
-            let now_unix = ops::unix_now_secs();
-            for rec in records {
-                let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
-                let authority_routes = authority_opt
-                    .as_ref()
-                    .map(VerifiedAuthorityRoutes::from_authority_state)
-                    .unwrap_or_default();
-                let resolved_shares = authority_opt
-                    .as_ref()
-                    .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
-                    .unwrap_or_default();
-                out.push(PenSnapshotFromDisk {
-                    rec,
-                    has_gmk,
-                    authority_routes,
-                    resolved_shares,
-                    master_seed,
-                });
+            if records.is_empty() {
+                Vec::new()
+            } else {
+                let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
+                // Never initialize a new master seed here so a running daemon cannot
+                // regenerate a seed wiped by `hogman leave` (#4928 B3).
+                let master_seed =
+                    match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
+                        Some(existing) => {
+                            let arr: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
+                                anyhow::anyhow!("corrupt device transport master seed length")
+                            })?;
+                            Some(arr)
+                        }
+                        None => None,
+                    };
+                let mut out = Vec::with_capacity(records.len());
+                let now_unix = ops::unix_now_secs();
+                for rec in records {
+                    let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
+                    let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
+                    let authority_routes = authority_opt
+                        .as_ref()
+                        .map(VerifiedAuthorityRoutes::from_authority_state)
+                        .unwrap_or_default();
+                    let resolved_shares = authority_opt
+                        .as_ref()
+                        .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
+                        .unwrap_or_default();
+                    out.push(PenSnapshotFromDisk {
+                        rec,
+                        has_gmk,
+                        authority_routes,
+                        resolved_shares,
+                        master_seed,
+                    });
+                }
+                out
             }
-            out
         };
 
         let known_ids: HashSet<GroupId> = disk_pens.iter().map(|p| p.rec.group_id).collect();
@@ -125,7 +141,14 @@ impl DaemonInner {
             // Pen is now active with GMK: stop any pending-join poller cleanly.
             self.stop_pending_join_task(&gid);
 
-            let sk_transport = derive_pen_transport_key(&item.master_seed, &gid);
+            let Some(master_seed) = item.master_seed else {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    "skipping pen startup: device transport master seed absent"
+                );
+                continue;
+            };
+            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
             if sk_transport.public_key() != item.rec.device_pubkey {
                 warn!(
                     group_id = %gid.to_hex(),

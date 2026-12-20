@@ -15,9 +15,10 @@ use serde::Serialize;
 use tracing::warn;
 
 use hogman_dag::{
-    AuthorityState, CancelDeleteOp, DeletePenOp, Ed25519SecretKey, LogOp, PEN_DELETE_GRACE_SECS,
-    PROTOCOL_VERSION, RecoveryPhrase, SelfRevokeDeviceOp, SigAlg, UnsignedLogEntry,
-    derive_pen_transport_key, normalize_member_handle,
+    AuthorityState, CancelDeleteOp, DeletePenOp, Ed25519PublicKey, Ed25519SecretKey, LogOp,
+    PEN_DELETE_GRACE_SECS, PROTOCOL_VERSION, RecoveryPhrase, SelfRevokeDeviceOp, SigAlg,
+    UnsignedLogEntry, derive_pen_transport_key, normalize_and_validate_device_name,
+    normalize_member_handle,
 };
 
 use crate::registry_client::{RegistryClient, RegistryClientError};
@@ -29,16 +30,13 @@ use crate::state::{
 use super::host_shares::default_shares_file_path;
 use super::local_shares_io::load_local_shares_file_optional;
 use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
-use super::sync::{
-    apply_pen_sync_result, fetch_pen_sync_network, prepare_pen_sync,
-    sync_authority_state_from_registry,
-};
+use super::sync::{apply_pen_sync_result, fetch_pen_sync_network, prepare_pen_sync};
 use super::sync_reconstruct::{
     fetch_entry_checkpoint_pairs, map_canonical_cbor_upgrade_error,
     reconstruct_verified_state_for_record,
 };
 use super::{
-    load_device_hybrid_kem, load_or_init_master_seed, load_owner_secret_key, resolve_pen,
+    load_device_hybrid_kem, load_owner_secret_key, load_owner_secret_key_opt, resolve_pen,
     unix_now_secs,
 };
 
@@ -179,7 +177,7 @@ async fn fetch_state_readonly(
 }
 
 async fn load_latest_state_for_mutation(
-    store: &mut ClientStore,
+    store: &ClientStore,
     rec: &PenClientRecord,
     signer_sk: &Ed25519SecretKey,
     offline: bool,
@@ -203,9 +201,80 @@ async fn load_latest_state_for_mutation(
         rec.registry_url.clone(),
         allow_insecure_http,
     )?;
-    let (state, _meta) =
-        sync_authority_state_from_registry(store, &client, signer_sk, &rec.group_id).await?;
+    let (stored, _meta) = client
+        .fetch_entries_paginated(signer_sk, &rec.group_id, 0)
+        .await
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+    let pairs = fetch_entry_checkpoint_pairs(&client, signer_sk, &rec.group_id, stored)
+        .await
+        .map_err(map_canonical_cbor_upgrade_error)?;
+    let state = reconstruct_verified_state_for_record(rec, pairs)
+        .map_err(map_canonical_cbor_upgrade_error)?;
     Ok((state, Some(client)))
+}
+
+/// Ensures the local device is not the active owner (and does not hold a staged
+/// `pending_owner_key`) before allowing `hogman leave`.
+///
+/// Propagates non-`NotFound` keychain read errors fail-closed. When `fetched_pk_owner` is
+/// supplied, compares against it; otherwise uses the verified local authority log (falling back
+/// to `rec.pk_owner`) so a retired `sk_owner` post-`RotateOwner` is handled consistently before
+/// and after confirmation prompts.
+pub(crate) fn ensure_not_pen_owner_for_leave(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    rec: &PenClientRecord,
+    fetched_pk_owner: Option<Ed25519PublicKey>,
+) -> anyhow::Result<()> {
+    let slug = crate::cli::sanitize_cli_display(&rec.pen_slug);
+    let has_pending_owner_key = keychain
+        .load_secret(&KeychainSlot::pending_owner_key(rec.group_id))?
+        .is_some();
+    if has_pending_owner_key {
+        bail!(
+            "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
+        );
+    }
+    let Some(sk_owner) = load_owner_secret_key_opt(keychain, rec.group_id)? else {
+        return Ok(());
+    };
+    let effective_pk_owner = match fetched_pk_owner {
+        Some(pk) => pk,
+        None => store
+            .load_pen_authority_log_readonly(&rec.group_id)
+            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?
+            .map_or(rec.pk_owner, |st| st.pk_owner()),
+    };
+    if sk_owner.public_key() == effective_pk_owner {
+        bail!(
+            "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
+        );
+    }
+    Ok(())
+}
+
+fn load_existing_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
+    let slot = KeychainSlot::device_transport_master_seed();
+    let Some(existing) = keychain.load_secret(&slot)? else {
+        return Ok(None);
+    };
+    let arr: [u8; 32] = existing
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
+    Ok(Some(arr))
+}
+
+fn local_log_confirms_revoked_or_halted(store: &ClientStore, rec: &PenClientRecord) -> bool {
+    store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten()
+        .is_some_and(|st| {
+            st.revoked_pubkeys().contains(&rec.device_pubkey)
+                || st.is_pending_delete()
+                || st.is_frozen()
+        })
 }
 
 /// Inspects a pen for deletion without mutating local or remote state.
@@ -227,6 +296,20 @@ pub async fn inspect_pen_for_delete(
             rec.pen_slug
         );
     }
+    if state.is_frozen() {
+        bail!(
+            "pen '{}' is frozen due to equivocation; run `hogman recover` first",
+            rec.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen '{}' is already pending deletion since seq {}; use `hogman pen cancel-delete {}` to restore it",
+            rec.pen_slug,
+            state.pending_delete_seq().unwrap_or(state.head_seq()),
+            rec.pen_slug
+        );
+    }
     let (member_count, device_count, share_count) = count_members_and_shares(store, &rec, &state);
     Ok(PenDeleteSummary {
         group_id: rec.group_id,
@@ -236,7 +319,7 @@ pub async fn inspect_pen_for_delete(
         share_count,
         plan_tier,
         head_seq: state.head_seq(),
-        already_pending_delete: state.is_pending_delete(),
+        already_pending_delete: false,
     })
 }
 
@@ -330,8 +413,11 @@ pub async fn execute_pen_delete(
 
     state = staged_state;
     let delete_seq = entry.body.seq;
-    let delete_at_unix = server_delete_at_unix
-        .or_else(|| Some(requested_at_unix.saturating_add(PEN_DELETE_GRACE_SECS) as i64));
+    let delete_at_unix = server_delete_at_unix.or_else(|| {
+        requested_at_unix
+            .checked_add(PEN_DELETE_GRACE_SECS)
+            .and_then(|t| i64::try_from(t).ok())
+    });
 
     keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
@@ -397,7 +483,11 @@ pub async fn execute_pen_cancel_delete(
             .await?;
 
     if !state.is_pending_delete() {
-        bail!("pen '{}' is not currently pending deletion", rec.pen_slug);
+        bail!(
+            "pen '{}' is not currently pending deletion; run `hogman sync --pen {}` to update local status",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     let delete_seq = state
         .pending_delete_seq()
@@ -530,37 +620,20 @@ pub async fn execute_leave_pen(
     let rec = resolve_pen(store, pen_arg)?.clone();
 
     // Owner guard FIRST before any network call or local wipe.
-    let has_pending_owner_key = keychain
-        .load_secret(&KeychainSlot::pending_owner_key(rec.group_id))
-        .ok()
-        .flatten()
-        .is_some();
-    if load_owner_secret_key(keychain, rec.group_id).is_ok() || has_pending_owner_key {
-        bail!(
-            "cannot leave pen '{}' because you are the pen owner; use `hogman pen delete {}` (or rotate ownership first)",
-            rec.pen_slug,
-            rec.pen_slug
-        );
-    }
+    ensure_not_pen_owner_for_leave(store, keychain, &rec, None)?;
 
+    let fallback_device = rec.device_pubkey.to_hex();
     let (handle_hint, device_hint) = rec
         .directory
         .as_ref()
         .and_then(|d| d.members.get(&rec.device_pubkey))
         .map(|p| {
-            let h = if p.handle.trim().is_empty() {
-                "<handle>".to_owned()
-            } else {
-                p.handle.clone()
-            };
-            let dev = if p.device_name.trim().is_empty() {
-                "<device>".to_owned()
-            } else {
-                p.device_name.clone()
-            };
+            let h = normalize_member_handle(&p.handle).unwrap_or_else(|_| "<handle>".to_owned());
+            let dev = normalize_and_validate_device_name(&p.device_name)
+                .unwrap_or_else(|_| fallback_device.clone());
             (h, dev)
         })
-        .unwrap_or_else(|| ("<handle>".to_owned(), "<device>".to_owned()));
+        .unwrap_or_else(|| ("<handle>".to_owned(), fallback_device));
     let kick_hint =
         format!("ask the owner to run `hogman kick {handle_hint} --device {device_hint}`");
 
@@ -572,8 +645,8 @@ pub async fn execute_leave_pen(
     if offline {
         offline_kick_hint = Some(kick_hint);
     } else {
-        match load_or_init_master_seed(keychain) {
-            Ok(master_seed) => {
+        match load_existing_master_seed(keychain) {
+            Ok(Some(master_seed)) => {
                 let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
                 if sk_transport.public_key() != rec.device_pubkey {
                     warn!(
@@ -605,6 +678,13 @@ pub async fn execute_leave_pen(
                                             match reconstruct_verified_state_for_record(&rec, pairs)
                                             {
                                                 Ok(state) => {
+                                                    // Re-check owner guard against freshly verified registry pk_owner.
+                                                    ensure_not_pen_owner_for_leave(
+                                                        store,
+                                                        keychain,
+                                                        &rec,
+                                                        Some(state.pk_owner()),
+                                                    )?;
                                                     if state
                                                         .revoked_pubkeys()
                                                         .contains(&rec.device_pubkey)
@@ -662,8 +742,19 @@ pub async fn execute_leave_pen(
                                                                     entry.body.seq,
                                                                 );
                                                                 if err.http_status() == Some(403) {
-                                                                    already_revoked_or_pending_delete =
-                                                                        true;
+                                                                    if local_log_confirms_revoked_or_halted(store, &rec) {
+                                                                        already_revoked_or_pending_delete =
+                                                                            true;
+                                                                    } else {
+                                                                        warn!(
+                                                                            pen = %rec.pen_slug,
+                                                                            %err,
+                                                                            "SelfRevokeDevice returned unverified HTTP 403; proceeding with local wipe"
+                                                                        );
+                                                                        offline_kick_hint = Some(format!(
+                                                                            "registry returned HTTP 403 (unverified); {kick_hint}"
+                                                                        ));
+                                                                    }
                                                                 } else {
                                                                     warn!(
                                                                         pen = %rec.pen_slug,
@@ -699,8 +790,19 @@ pub async fn execute_leave_pen(
                                         }
                                     }
                                 }
-                                Err(RegistryClientError::HttpStatus { status: 403, .. }) => {
-                                    already_revoked_or_pending_delete = true;
+                                Err(err @ RegistryClientError::HttpStatus { status: 403, .. }) => {
+                                    if local_log_confirms_revoked_or_halted(store, &rec) {
+                                        already_revoked_or_pending_delete = true;
+                                    } else {
+                                        warn!(
+                                            pen = %rec.pen_slug,
+                                            %err,
+                                            "registry returned unverified HTTP 403 during leave; proceeding with local wipe"
+                                        );
+                                        offline_kick_hint = Some(format!(
+                                            "registry returned HTTP 403 (unverified); {kick_hint}"
+                                        ));
+                                    }
                                 }
                                 Err(err) => {
                                     warn!(
@@ -722,6 +824,13 @@ pub async fn execute_leave_pen(
                         }
                     }
                 }
+            }
+            Ok(None) => {
+                warn!(
+                    pen = %rec.pen_slug,
+                    "master seed absent during leave; skipping registry self-revoke without creating a new seed"
+                );
+                offline_kick_hint = Some(kick_hint);
             }
             Err(err) => {
                 warn!(

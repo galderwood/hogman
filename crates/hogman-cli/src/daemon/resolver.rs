@@ -41,9 +41,9 @@ impl VerifiedAuthorityRoutes {
     /// Extracts active servers (`is_host_active`), Sub-Pen membership/admin tables, and
     /// recent Layer-0 gossip frames strictly from a verified [`AuthorityState`].
     ///
-    /// Returns empty sets when the pen is frozen due to active-epoch equivocation.
+    /// Returns empty sets when the pen is frozen due to active-epoch equivocation or pending deletion.
     pub fn from_authority_state(state: &AuthorityState) -> Self {
-        if state.is_frozen() {
+        if state.is_frozen() || state.is_pending_delete() {
             return Self::default();
         }
         let active_hosts = state

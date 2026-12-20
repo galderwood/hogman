@@ -129,12 +129,31 @@ pub(crate) fn read_private_file_bounded_readonly(
     Ok(Some(buf))
 }
 
+/// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK`, owner UID check on Unix,
+/// and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection, bounded to `max_bytes`.
+/// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
+/// non-matching owner UID, or oversized inputs.
+pub(crate) fn read_regular_file_owner_nofollow_bounded_optional(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    read_regular_file_nofollow_bounded_optional_inner(path, max_bytes, true)
+}
+
 /// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK` (and Windows
 /// `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, returning `Ok(None)` when the
 /// file does not exist and failing closed on symlinks, FIFOs/non-regular files, and oversized inputs.
 pub(crate) fn read_regular_file_nofollow_bounded_optional(
     path: &Path,
     max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    read_regular_file_nofollow_bounded_optional_inner(path, max_bytes, false)
+}
+
+fn read_regular_file_nofollow_bounded_optional_inner(
+    path: &Path,
+    max_bytes: usize,
+    require_owner_uid: bool,
 ) -> Result<Option<Vec<u8>>> {
     #[cfg(windows)]
     {
@@ -196,6 +215,20 @@ pub(crate) fn read_regular_file_nofollow_bounded_optional(
             )));
         }
     }
+    #[cfg(unix)]
+    if require_owner_uid {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+        if meta.uid() != expected_uid {
+            return Err(CliError::Config(format!(
+                "refusing file '{}' owned by UID {} (expected UID {expected_uid})",
+                path.display(),
+                meta.uid()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_owner_uid;
     if meta.len() > max_bytes as u64 {
         return Err(CliError::Config(format!(
             "file '{}' exceeds maximum {max_bytes}-byte limit",
@@ -248,6 +281,25 @@ const MAX_WIPE_ZERO_BYTES: u64 = 64 * 1024 * 1024;
 const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(CliError::Config(format!(
+                        "refusing to wipe/remove symlink or reparse point {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
@@ -263,6 +315,17 @@ pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
                     "refusing to wipe/remove non-regular private file {}",
                     path.display()
                 )));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(CliError::Config(format!(
+                        "refusing to wipe/remove reparse point private file {}",
+                        path.display()
+                    )));
+                }
             }
             let mut remaining = meta.len().min(MAX_WIPE_ZERO_BYTES);
             if remaining > 0 {

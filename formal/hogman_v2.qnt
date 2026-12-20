@@ -1066,12 +1066,17 @@ module hogman_v2 {
     and 1.to(log.headSeq).forall(s => {
       val e = log.entries.get(s)
       (e.op != "DeletePen" or (e.wrapAlg == 0 and e.coSigner == ""
-        and (e.ownerEpoch != auth.ownerEpoch or e.author == auth.pkOwner)))
+        and ((e.ownerEpoch == auth.ownerEpoch and e.author == auth.pkOwner)
+          or (e.ownerEpoch != auth.ownerEpoch and e.author.in(auth.retiredOwnerPks)))))
       and (e.op != "CancelDelete" or (e.wrapAlg == 0 and e.coSigner == ""
-        and (e.ownerEpoch != auth.ownerEpoch or e.author == auth.pkOwner or e.author == auth.pkRecovery)))
+        and ((e.ownerEpoch == auth.ownerEpoch and e.author == auth.pkOwner)
+          or (e.ownerEpoch != auth.ownerEpoch and e.author.in(auth.retiredOwnerPks))
+          or (e.recoveryEpoch == auth.recoveryEpoch and e.author == auth.pkRecovery)
+          or (e.recoveryEpoch != auth.recoveryEpoch and e.author.in(auth.retiredRecPks)))))
       and (e.op != "SelfRevokeDevice" or (e.wrapAlg == 0 and e.coSigner == ""
         and e.author == e.targetDev
-        and (e.ownerEpoch != auth.ownerEpoch or (e.author != auth.pkOwner and e.author != auth.pkRecovery))))
+        and (e.ownerEpoch != auth.ownerEpoch or e.author != auth.pkOwner)
+        and (e.recoveryEpoch != auth.recoveryEpoch or e.author != auth.pkRecovery)))
     })
 
   val AllInvariants: bool =
@@ -1318,6 +1323,15 @@ module hogman_v2 {
       .then(advanceDay(4))
       .then(cancelDeleteByRecovery("rec1", 4, 1))
       .expect(ghost.lastResult == "rejected" and auth.pendingDelete and AllInvariants)
+
+  run testDeletePenCancelByRecoveryThenRotateRecoveryKeyTest =
+    initWithGenesis(true, "")
+      .then(deletePen("own1", 1))
+      .expect(ghost.lastResult == "ok" and auth.pendingDelete and auth.pendingDeleteSeq == 2)
+      .then(cancelDeleteByRecovery("rec1", 2, 1))
+      .expect(ghost.lastResult == "ok" and not(auth.pendingDelete) and auth.recoveryEpoch == 1)
+      .then(rotateRecoveryKey("own1", "rec1", "rec2", "ek_rec2", 1, 1))
+      .expect(ghost.lastResult == "ok" and auth.recoveryEpoch == 2 and auth.pkRecovery == "rec2" and "rec1".in(auth.retiredRecPks) and AllInvariants)
 
   run testDeletePenRollbackByRotateOwnerTest =
     initWithGenesis(true, "")

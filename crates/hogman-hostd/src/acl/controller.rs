@@ -20,8 +20,8 @@ use super::persistence::{
 use super::pin::{load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin};
 use super::registry_watch::RegistryWatchFreshness;
 use super::session::{
-    AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession,
-    SessionCancellationGuard,
+    AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession, SessionCancellationGuard,
 };
 use crate::config::ShareScope;
 use crate::http_proxy::ShareCertResolver;
@@ -50,6 +50,8 @@ pub struct AclController {
     pub(super) connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
     next_id: AtomicU64,
     pub(super) self_revoked: AtomicBool,
+    pub(super) frozen: AtomicBool,
+    pub(super) pending_delete: AtomicBool,
     pub(super) self_revoked_cancel: CancellationToken,
     cert_resolver: std::sync::RwLock<Option<Arc<ShareCertResolver>>>,
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
@@ -203,6 +205,8 @@ impl AclController {
             .max(state.latest_freshness_attestation().recovery_epoch)
             .max(state.recovery_epoch());
         let initial_self_revoked = !state.is_host_active(&host_pubkey);
+        let initial_frozen = state.is_frozen();
+        let initial_pending_delete = state.is_pending_delete();
         let self_revoked_cancel = CancellationToken::new();
         if initial_self_revoked {
             self_revoked_cancel.cancel();
@@ -229,6 +233,8 @@ impl AclController {
             connections: DashMap::new(),
             next_id: AtomicU64::new(1),
             self_revoked: AtomicBool::new(initial_self_revoked),
+            frozen: AtomicBool::new(initial_frozen),
+            pending_delete: AtomicBool::new(initial_pending_delete),
             self_revoked_cancel,
             cert_resolver: std::sync::RwLock::new(None),
             latest_ack: std::sync::RwLock::new(None),
@@ -239,17 +245,17 @@ impl AclController {
     }
 
     /// Attaches a [`ShareCertResolver`] so any live Layer-0 update that leaves this host
-    /// inactive (`!is_host_active`) or puts the pen into pending deletion immediately clears
-    /// all cached TLS certificates atomically.
+    /// inactive (`!is_host_active`), freezes the pen (equivocation), or puts the pen into
+    /// pending deletion immediately clears all cached TLS certificates atomically.
     pub fn attach_cert_resolver(&self, resolver: Arc<ShareCertResolver>) {
-        let pending_delete = self
-            .state
-            .try_read()
-            .is_ok_and(|runtime| runtime.state.is_pending_delete());
-        if self.is_self_revoked() || pending_delete {
+        let mut slot = self.cert_resolver.write().expect("poisoned");
+        if self.is_self_revoked()
+            || self.frozen.load(Ordering::Acquire)
+            || self.pending_delete.load(Ordering::Acquire)
+        {
             resolver.clear();
         }
-        *self.cert_resolver.write().expect("poisoned") = Some(resolver);
+        *slot = Some(resolver);
     }
 
     pub(super) fn clear_attached_cert_resolver(&self) {
@@ -568,14 +574,25 @@ impl AclController {
         drop(bucket);
 
         // Step 2: Check Root-Pen authorization.
-        let auth_result = {
+        let (auth_result, close_code, close_reason) = {
             let runtime = self.state.read().await;
-            self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen)
+            let res = self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen);
+            let (code, reason): (u32, &[u8]) =
+                if self.is_self_revoked() || !runtime.state.is_host_active(&self.host_pubkey) {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
+                } else if runtime.state.is_frozen() {
+                    (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
+                } else if runtime.state.is_pending_delete() {
+                    (HOSTD_CLOSE_CODE_PENDING_DELETE, b"pen pending deletion")
+                } else {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
+                };
+            (res, code, reason)
         };
 
         if let Err(err) = auth_result {
             self.unregister_connection(peer, conn_id);
-            closer.close_connection(HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer");
+            closer.close_connection(close_code, close_reason);
             return Err(err);
         }
 

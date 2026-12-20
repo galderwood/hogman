@@ -89,6 +89,7 @@ pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
     prepare_kick_targets_with_owner_info,
 };
+pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
 pub use pen_lifecycle::{
     CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome, PenDeleteSummary, execute_leave_pen,
     execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,

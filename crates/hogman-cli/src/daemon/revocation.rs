@@ -322,7 +322,9 @@ pub(super) fn evaluate_local_state_transition(
         let delete_seq = state.pending_delete_seq().unwrap_or(state.head_seq());
         let requested_at_unix = state.pending_delete_requested_at_unix().unwrap_or(0);
         let delete_at_unix = (requested_at_unix > 0)
-            .then(|| requested_at_unix.saturating_add(hogman_dag::PEN_DELETE_GRACE_SECS) as i64);
+            .then_some(requested_at_unix)
+            .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
+            .and_then(|t| i64::try_from(t).ok());
         keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
         store.mutate_pen_atomic(&rec.group_id, |pd_rec| {
             pd_rec.zeroize_gmk_and_caches();

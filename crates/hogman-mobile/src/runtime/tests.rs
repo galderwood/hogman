@@ -1920,3 +1920,461 @@ fn lower_owner_and_device_below_min_sig_alg_return_confirmed_revoked() {
         Layer0RevocationVerdict::StillActive
     );
 }
+
+fn sign_delete_pen_entry(pen: &TestLayer0Pen, state: &AuthorityState) -> SignedLogEntry {
+    UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.pen_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: pen.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(hogman_dag::DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .expect("sign DeletePen")
+}
+
+fn sign_cancel_delete_entry(
+    pen: &TestLayer0Pen,
+    state: &AuthorityState,
+    delete_seq: u64,
+) -> SignedLogEntry {
+    UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.pen_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: pen.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(hogman_dag::CancelDeleteOp { delete_seq }),
+    }
+    .sign(&pen.sk_owner)
+    .expect("sign CancelDelete")
+}
+
+#[derive(Debug)]
+struct StaticEntriesSyncer {
+    entries: StdMutex<Vec<(SignedLogEntry, Option<CheckpointBlob>)>>,
+}
+
+impl AuthorityLogSyncer for StaticEntriesSyncer {
+    fn fetch_authority_updates(
+        &self,
+        _pen_id: GroupId,
+        _known_head_seq: u64,
+        _relay_url: Url,
+    ) -> hogman_net::transport::BoxFuture<'_, crate::Result<AuthoritySyncBatch>> {
+        let entries = self.entries.lock().expect("syncer lock").clone();
+        Box::pin(async move { Ok(AuthoritySyncBatch::Entries(entries)) })
+    }
+}
+
+#[derive(Debug)]
+struct RecordingEventListener {
+    events: Arc<StdMutex<Vec<MobileEvent>>>,
+}
+
+impl MobileEventListener for RecordingEventListener {
+    fn on_event(&self, event: &MobileEvent) {
+        self.events.lock().expect("events lock").push(event.clone());
+    }
+}
+
+fn invoke_verifier(rt: &MobileRuntime, pen_id: GroupId, reason: &str) -> RevocationAction {
+    let verifier = MobileRevocationVerifier {
+        runtime: Arc::downgrade(&rt.inner),
+    };
+    let handle = rt.runtime_handle().expect("handle").clone();
+    let relay = Url::parse("https://relay.example.invalid").expect("url");
+    let reason = reason.to_owned();
+    rt.rt.as_ref().expect("rt").block_on(async move {
+        handle
+            .spawn(async move {
+                verifier
+                    .verify_revocation(*pen_id.as_bytes(), relay, reason)
+                    .await
+            })
+            .await
+            .expect("verifier task")
+    })
+}
+
+#[test]
+fn delete_pen_is_reversible_and_cancel_delete_resumes_without_quarantine_or_gmk_wipe() {
+    use super::sync::{Layer0RevocationVerdict, evaluate_layer0_revocation};
+
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    runtime.register_event_listener(Some(Arc::new(RecordingEventListener {
+        events: Arc::clone(&events),
+    })));
+
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    let (_scope, initial_port) = runtime
+        .start_scope(pen.scope_config("alpha"))
+        .expect("start alpha");
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("set initial authority state");
+
+    // Apply DeletePen.
+    let mut after_delete = pen.state.clone();
+    let delete_entry = sign_delete_pen_entry(&pen, &after_delete);
+    let delete_seq = delete_entry.body.seq;
+    after_delete
+        .apply_entry(delete_entry.clone(), None)
+        .expect("apply DeletePen locally");
+
+    assert!(matches!(
+        evaluate_layer0_revocation(&after_delete, &pen.mobile_sk.public_key()),
+        Layer0RevocationVerdict::PendingDelete(_)
+    ));
+
+    let outcome = runtime
+        .apply_pen_authority_entry(pen_id, delete_entry, None)
+        .expect("apply DeletePen on runtime");
+    assert!(outcome.is_pending_delete);
+    assert!(!outcome.is_frozen);
+    assert!(!outcome.self_revoked);
+
+    // GMK preserved, NOT quarantined, scope port & new start_scope refused.
+    let snap = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap.pen_quarantined);
+    assert!(snap.has_gmk_in_memory);
+    assert!(matches!(
+        runtime.get_scope_port("alpha"),
+        Err(MobileError::Quarantined(_))
+    ));
+    let mut beta_cfg = pen.scope_config("alpha");
+    beta_cfg.scope_id = Some("alpha-2".to_owned());
+    assert!(matches!(
+        runtime.start_scope(beta_cfg.clone()),
+        Err(MobileError::Quarantined(_))
+    ));
+
+    // verify_relay_revocation during pending_delete shuts down endpoint WITHOUT quarantining or zeroizing GMK.
+    assert_eq!(
+        invoke_verifier(&runtime, pen_id, "pending-delete"),
+        RevocationAction::ShutdownEndpoint
+    );
+    let snap_suspended = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap_suspended.pen_quarantined);
+    assert!(snap_suspended.has_gmk_in_memory);
+    assert!(!snap_suspended.endpoint_active);
+    assert!(
+        !events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|e| matches!(e, MobileEvent::ScopeQuarantined { .. })),
+        "DeletePen must NOT emit permanent ScopeQuarantined / WebView purge event"
+    );
+
+    // on_foreground during pending_delete must NOT rebind the suspended scope.
+    let fg_while_deleted = runtime.on_foreground().expect("on_foreground");
+    assert!(fg_while_deleted.scopes.is_empty());
+
+    // Wire authority_syncer returning CancelDelete; verify_relay_revocation must still consult it!
+    let cancel_entry = sign_cancel_delete_entry(&pen, &after_delete, delete_seq);
+    runtime.set_authority_syncer(Some(Arc::new(StaticEntriesSyncer {
+        entries: StdMutex::new(vec![(cancel_entry, None)]),
+    })));
+    assert_eq!(
+        invoke_verifier(&runtime, pen_id, "check-cancel"),
+        RevocationAction::KeepRunning
+    );
+
+    let state_after_cancel = runtime.pen_authority_state(&pen_id).expect("state");
+    assert!(!state_after_cancel.is_pending_delete());
+    assert!(!state_after_cancel.is_frozen());
+    let snap_resumed = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap_resumed.pen_quarantined);
+    assert!(snap_resumed.has_gmk_in_memory);
+
+    // Scope port and new start_scope both succeed cleanly after CancelDelete!
+    assert_eq!(runtime.get_scope_port("alpha").expect("port"), initial_port);
+    let fg_resumed = runtime.on_foreground().expect("on_foreground after cancel");
+    assert_eq!(fg_resumed.scopes.len(), 1);
+    assert!(
+        fg_resumed.network_change_notified_pens >= 1,
+        "on_foreground after CancelDelete must reactivate and notify the pen endpoint"
+    );
+    let snap_resumed = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap_resumed.pen_quarantined);
+    assert!(snap_resumed.has_gmk_in_memory);
+    assert!(
+        snap_resumed.endpoint_active,
+        "on_foreground after CancelDelete must reactivate endpoint before starting new scopes"
+    );
+    runtime
+        .start_scope(beta_cfg)
+        .expect("start alpha-2 after cancel");
+}
+
+#[test]
+fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    runtime
+        .start_scope(pen.scope_config("alpha"))
+        .expect("start alpha");
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("set initial state");
+
+    let mut after_delete = pen.state.clone();
+    let delete_entry = sign_delete_pen_entry(&pen, &after_delete);
+    after_delete
+        .apply_entry(delete_entry.clone(), None)
+        .expect("apply DeletePen");
+    let del_outcome = runtime
+        .apply_pen_authority_entry(pen_id, delete_entry, None)
+        .expect("runtime DeletePen");
+    assert!(del_outcome.is_pending_delete);
+    assert!(!del_outcome.self_revoked);
+
+    // RotateOwner -> epoch 2 clears pending_delete.
+    let owner2_sk = Ed25519SecretKey::generate().expect("owner2");
+    let gmk2 = Gmk::generate().expect("gmk2");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: pen.rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(hogman_dag::RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: pen.state.head_seq(),
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&pen_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &pen.rec_bundle.ek_recovery,
+                &pen_id,
+                2,
+                2,
+                &pen.rec_bundle.pk_recovery,
+            )
+            .expect("rec wrap"),
+            directory: encrypt_directory(
+                &gmk2,
+                &pen_id,
+                2,
+                2,
+                2,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .expect("dir"),
+            ns1_rotate_sig: hogman_dag::sign_acme_owner_rotate(
+                &pen.rec_bundle.sk_recovery,
+                &pen_id,
+                2,
+                &owner2_sk.public_key(),
+            ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &pen.rec_bundle.sk_recovery,
+                pen_id,
+                2,
+                1,
+                pen.state.head_seq(),
+                *pen.state.head_hash().as_bytes(),
+                now_unix,
+            )
+            .expect("freshness"),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&pen.rec_bundle.sk_recovery)
+    .expect("sign RotateOwner");
+
+    let rot_outcome = runtime
+        .apply_pen_authority_entry(pen_id, rot_entry, None)
+        .expect("apply RotateOwner");
+    assert!(!rot_outcome.is_pending_delete);
+    assert!(!rot_outcome.is_frozen);
+    assert!(!rot_outcome.self_revoked);
+    assert_eq!(rot_outcome.owner_epoch, 2);
+
+    let snap = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(!snap.pen_quarantined);
+    assert!(snap.has_gmk_in_memory);
+
+    let mut scope2 = pen.scope_config("alpha");
+    scope2.scope_id = Some("alpha-rotated".to_owned());
+    runtime
+        .start_scope(scope2)
+        .expect("start scope after RotateOwner");
+}
+
+#[test]
+fn same_head_seq_equivocation_freeze_during_pending_delete_installs_and_quarantines() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    runtime
+        .start_scope(pen.scope_config("alpha"))
+        .expect("start alpha");
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("set initial state");
+
+    let mut pending_state = pen.state.clone();
+    let delete_entry = sign_delete_pen_entry(&pen, &pending_state);
+    pending_state
+        .apply_entry(delete_entry.clone(), None)
+        .expect("apply DeletePen");
+    let del_outcome = runtime
+        .apply_pen_authority_entry(pen_id, delete_entry, None)
+        .expect("runtime DeletePen");
+    assert!(del_outcome.is_pending_delete);
+    assert!(!del_outcome.is_frozen);
+
+    // Construct a conflicting owner-signed entry at the exact same seq as DeletePen.
+    let mut frozen_state = pending_state.clone();
+    let conflicting_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pending_state.head_seq(),
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: pending_state.owner_epoch(),
+        recovery_epoch: pending_state.recovery_epoch(),
+        author: pen.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(hogman_dag::DeletePenOp {
+            requested_at_unix: 1_700_000_999,
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .expect("sign conflicting entry");
+    let eq_res = frozen_state
+        .observe_conflicting_entry(&conflicting_entry)
+        .expect("observe equivocation");
+    assert!(matches!(
+        eq_res,
+        hogman_dag::EquivocationOutcome::Frozen { .. }
+    ));
+    assert!(frozen_state.is_frozen());
+    assert_eq!(frozen_state.head_seq(), pending_state.head_seq());
+
+    // Same-head_seq freeze MUST NOT be dropped while pending_delete!
+    let freeze_outcome = runtime
+        .set_pen_authority_state(pen_id, frozen_state)
+        .expect("install frozen state at same head_seq");
+    assert!(freeze_outcome.is_frozen);
+    assert!(freeze_outcome.self_revoked);
+    assert!(
+        runtime
+            .pen_authority_state(&pen_id)
+            .expect("state")
+            .is_frozen()
+    );
+
+    // Now verify_relay_revocation MUST permanently quarantine & zeroize GMK.
+    assert_eq!(
+        invoke_verifier(&runtime, pen_id, "equivocation"),
+        RevocationAction::ShutdownEndpoint
+    );
+    let snap = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(snap.pen_quarantined);
+    assert!(!snap.has_gmk_in_memory);
+}
+
+#[test]
+fn self_revoke_device_permanently_quarantines_and_zeroizes_gmk() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    runtime.register_event_listener(Some(Arc::new(RecordingEventListener {
+        events: Arc::clone(&events),
+    })));
+
+    let pen = TestLayer0Pen::create();
+    let pen_id = pen.pen_id;
+    runtime
+        .start_scope(pen.scope_config("alpha"))
+        .expect("start alpha");
+    runtime
+        .set_pen_authority_state(pen_id, pen.state.clone())
+        .expect("set initial state");
+
+    let self_revoke = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: pen.state.owner_epoch(),
+        recovery_epoch: pen.state.recovery_epoch(),
+        author: pen.mobile_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(hogman_dag::SelfRevokeDeviceOp {
+            device_pubkey: pen.mobile_sk.public_key(),
+        }),
+    }
+    .sign(&pen.mobile_sk)
+    .expect("sign SelfRevokeDevice");
+
+    let outcome = runtime
+        .apply_pen_authority_entry(pen_id, self_revoke, None)
+        .expect("apply SelfRevokeDevice");
+    assert!(outcome.self_revoked);
+    assert!(!outcome.is_pending_delete);
+    assert!(!outcome.is_frozen);
+
+    assert_eq!(
+        invoke_verifier(&runtime, pen_id, "self-revoke"),
+        RevocationAction::ShutdownEndpoint
+    );
+    let snap = runtime.preserved_identity(&pen_id).expect("identity");
+    assert!(snap.pen_quarantined);
+    assert!(!snap.has_gmk_in_memory);
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if events.lock().expect("events").iter().any(|e| {
+            matches!(
+                e,
+                MobileEvent::ScopeQuarantined {
+                    purge_webview_data: true,
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SelfRevokeDevice must emit ScopeQuarantined with purge_webview_data=true"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = &mut deadline;
+    }
+}

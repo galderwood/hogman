@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hogman_dag::{AuthorityState, DagError, Gmk, GroupId, SubPenId};
+use hogman_net::endpoint::PenEndpointConfig;
 use tracing::info;
 use zeroize::Zeroize;
 
@@ -20,9 +21,12 @@ pub(super) struct PenState {
     pub(super) gmk: Option<Gmk>,
     pub(super) quarantined: bool,
     pub(super) quarantine_reason: Option<String>,
+    pub(super) pending_delete: bool,
+    pub(super) pending_delete_reason: Option<String>,
     pub(super) active_scopes: HashSet<String>,
     pub(super) authority_state: Option<AuthorityState>,
     pub(super) genesis_pin: Option<PenGenesisPin>,
+    pub(super) endpoint_config: Option<PenEndpointConfig>,
 }
 
 impl PenState {
@@ -31,9 +35,18 @@ impl PenState {
             gmk: None,
             quarantined: false,
             quarantine_reason: None,
+            pending_delete: false,
+            pending_delete_reason: None,
             active_scopes: HashSet::new(),
             authority_state: None,
             genesis_pin: None,
+            endpoint_config: None,
+        }
+    }
+
+    pub(super) fn clear_endpoint_config(&mut self) {
+        if let Some(mut cfg) = self.endpoint_config.take() {
+            cfg.secret_key_bytes.zeroize();
         }
     }
 }
@@ -141,7 +154,8 @@ impl RuntimeInner {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            if existing_pin.head_seq > 0 && final_pin.min_owner_epoch == existing_pin.min_owner_epoch
+            if existing_pin.head_seq > 0
+                && final_pin.min_owner_epoch == existing_pin.min_owner_epoch
             {
                 if final_pin.head_seq == 0 {
                     final_pin.head_seq = existing_pin.head_seq;
@@ -164,8 +178,9 @@ impl RuntimeInner {
                     }
                     final_pin.head_is_checkpoint =
                         final_pin.head_is_checkpoint || existing_pin.head_is_checkpoint;
-                    final_pin.prefix_chain_hash =
-                        final_pin.prefix_chain_hash.or(existing_pin.prefix_chain_hash);
+                    final_pin.prefix_chain_hash = final_pin
+                        .prefix_chain_hash
+                        .or(existing_pin.prefix_chain_hash);
                     final_pin
                         .revoked_pubkeys
                         .extend(existing_pin.revoked_pubkeys.iter().copied());
@@ -301,6 +316,7 @@ impl RuntimeInner {
             pen.quarantined = true;
             pen.quarantine_reason = Some(reason.clone());
             pen.active_scopes.clear();
+            pen.clear_endpoint_config();
 
             let mut affected = Vec::new();
             for scope in guard.scopes.values_mut().filter(|s| s.pen_id == pen_id) {
@@ -417,6 +433,7 @@ impl RuntimeInner {
                         gmk.zeroize();
                         gmk_zeroized = true;
                     }
+                    pen.clear_endpoint_config();
                     deactivate_pen = true;
                 }
             }
@@ -473,6 +490,43 @@ impl RuntimeInner {
         ))
     }
 
+    /// Reversibly suspends a pen during a Layer-0 `DeletePen` grace window:
+    /// tears down active loopback proxies and deactivates the pen's `iroh`
+    /// endpoint WITHOUT zeroizing `GMK`, purging WebViews, or setting
+    /// `quarantined = true`, so `CancelDelete` / `RotateOwner` can resume cleanly.
+    pub(super) async fn suspend_pen_pending_delete(&self, pen_id: GroupId, reason: String) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let proxies: Vec<BlindConnectProxy> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pen = guard.pens.entry(pen_id).or_insert_with(PenState::new);
+            if pen.quarantined {
+                return;
+            }
+            if let Some(state) = pen.authority_state.as_ref()
+                && !state.is_pending_delete()
+            {
+                pen.pending_delete = false;
+                pen.pending_delete_reason = None;
+                return;
+            }
+            pen.pending_delete = true;
+            pen.pending_delete_reason = Some(reason);
+            guard
+                .scopes
+                .values_mut()
+                .filter(|s| s.pen_id == pen_id)
+                .filter_map(|s| s.proxy.take())
+                .collect()
+        };
+        for proxy in proxies {
+            proxy.shutdown().await;
+        }
+        let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
+    }
+
     /// Explicitly deletes a pen's preserved identity keypair and `pk_recovery` pin
     /// (called ONLY upon explicit user deletion, never automatically on remote kick).
     pub(super) async fn delete_pen_identity(&self, pen_id: GroupId) -> bool {
@@ -499,10 +553,11 @@ impl RuntimeInner {
                     }
                 }
             }
-            if let Some(mut pen) = guard.pens.remove(&pen_id)
-                && let Some(mut gmk) = pen.gmk.take()
-            {
-                gmk.zeroize();
+            if let Some(mut pen) = guard.pens.remove(&pen_id) {
+                if let Some(mut gmk) = pen.gmk.take() {
+                    gmk.zeroize();
+                }
+                pen.clear_endpoint_config();
             }
             let removed_identity = guard.identities.remove(&pen_id).is_some();
             (proxies, removed_identity)
@@ -526,6 +581,13 @@ impl RuntimeInner {
         if scope.quarantined {
             return Err(MobileError::Quarantined(format!(
                 "scope {scope_id:?} is quarantined"
+            )));
+        }
+        if let Some(pen) = guard.pens.get(&scope.pen_id)
+            && pen.pending_delete
+        {
+            return Err(MobileError::Quarantined(format!(
+                "scope {scope_id:?} is suspended (pen is pending deletion)"
             )));
         }
         Ok(scope.bound_port)

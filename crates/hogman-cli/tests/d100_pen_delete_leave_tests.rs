@@ -897,3 +897,698 @@ async fn d100_leave_unreachable_registry_still_wipes_and_prints_kick_hint() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn d100_wipe_hostd_rejects_traversal_root_curdir_protected_and_symlinks() {
+    let tmp = make_temp_dir("wipe-traversal");
+    let owner_dir = tmp.join("owner");
+    let outside_dir = tmp.join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let victim_key = outside_dir.join("victim.key");
+    std::fs::write(&victim_key, b"DO-NOT-DELETE").unwrap();
+    let victim_acme_dir = outside_dir.join("victim-acme");
+    std::fs::create_dir_all(&victim_acme_dir).unwrap();
+    let victim_acme_file = victim_acme_dir.join("keep.pem");
+    std::fs::write(&victim_acme_file, b"DO-NOT-DELETE").unwrap();
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let pen = init_pen(&owner_dir, &reg_url, "traversal", "alice").await;
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let rec = store.get_pen(&pen.group_id).unwrap().clone();
+
+    // Case 1: parent traversal (`..`), protected dirs (`keys`), curdir (`.`), root (`/`).
+    let cases = [
+        ("../outside/victim.key", "../outside/victim-acme"),
+        ("keys", "logs"),
+        (".", "/"),
+        ("client_state.json", "pens"),
+        (
+            victim_key.to_str().unwrap(),
+            victim_acme_dir.to_str().unwrap(),
+        ),
+    ];
+
+    for (key_path, acme_path) in cases {
+        let hostd_json = owner_dir.join("hostd.json");
+        std::fs::write(
+            &hostd_json,
+            serde_json::json!({
+                "group_id": pen.group_id_hex,
+                "pen_slug": "traversal",
+                "host_secret_key_file": key_path,
+                "acme_storage_dir": acme_path,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
+            .expect("wipe must skip unsafe hostd paths without panicking");
+
+        assert!(victim_key.exists(), "victim key deleted for {key_path}");
+        assert!(
+            victim_acme_file.exists(),
+            "victim acme deleted for {acme_path}"
+        );
+        assert!(
+            owner_dir.join("keys").exists(),
+            "keys dir deleted for {key_path}"
+        );
+        assert!(
+            owner_dir.join("logs").exists(),
+            "logs dir deleted for {acme_path}"
+        );
+
+        // Re-seed pen record for next iteration.
+        store.upsert_pen(rec.clone()).unwrap();
+    }
+
+    // Case 2: symlink intermediate directory escaping state_dir.
+    #[cfg(unix)]
+    {
+        let link_dir = owner_dir.join("symlink-acme");
+        let _ = std::fs::remove_file(&link_dir);
+        std::os::unix::fs::symlink(&victim_acme_dir, &link_dir).unwrap();
+        let hostd_json = owner_dir.join("hostd.json");
+        std::fs::write(
+            &hostd_json,
+            serde_json::json!({
+                "group_id": pen.group_id_hex,
+                "pen_slug": "traversal",
+                "host_secret_key_file": "symlink-acme/keep.pem",
+                "acme_storage_dir": "symlink-acme",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
+            .expect("wipe must refuse symlinked hostd paths");
+        assert!(
+            victim_acme_file.exists(),
+            "symlinked acme target must survive"
+        );
+        let _ = std::fs::remove_file(&link_dir);
+    }
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_oob_cancel_delete_does_not_wedge_local_sync() {
+    let tmp = make_temp_dir("oob-cancel");
+    let owner_a = tmp.join("owner-a");
+    let owner_b = tmp.join("owner-b");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_a, &reg_url, "delta", "alice").await;
+
+    // Delete on owner-a -> PendingDelete.
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_a,
+        true,
+        false,
+        "delta".to_owned(),
+        Some("delta".to_owned()),
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .unwrap();
+
+    let head_seq_before = {
+        let store = ClientStore::open_readonly(owner_a.clone()).unwrap();
+        let rec = store.get_pen(&pen.group_id).unwrap();
+        assert!(matches!(
+            rec.status,
+            PenLifecycleStatus::PendingDelete { .. }
+        ));
+        rec.head_seq
+    };
+
+    // Clone minimal pinned state to owner-b (without sk_owner) and cancel out-of-band via recovery phrase.
+    std::fs::create_dir_all(owner_b.join("logs")).unwrap();
+    std::fs::copy(
+        owner_a.join("client_state.json"),
+        owner_b.join("client_state.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        owner_a
+            .join("logs")
+            .join(format!("{}.json", pen.group_id_hex)),
+        owner_b
+            .join("logs")
+            .join(format!("{}.json", pen.group_id_hex)),
+    )
+    .unwrap();
+    let phrase_file = tmp.join("delta-phrase.txt");
+    std::fs::write(&phrase_file, format!("{}\n", pen.recovery_phrase)).unwrap();
+
+    let mut io = MockIo::new([]);
+    execute_pen_cancel_delete_with_io(
+        &owner_b,
+        true,
+        true,
+        "delta".to_owned(),
+        false,
+        Some(phrase_file),
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("out-of-band recovery cancel-delete should succeed");
+
+    // Calling cancel-delete on owner-a must fail cleanly WITHOUT advancing head_seq ahead of PendingDelete.
+    let mut io = MockIo::new([]);
+    let err = execute_pen_cancel_delete_with_io(
+        &owner_a,
+        true,
+        false,
+        "delta".to_owned(),
+        false,
+        None,
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("stale cancel-delete after OOB cancel must bail");
+    assert!(
+        err.to_string().contains("hogman sync"),
+        "expected sync guidance in error: {err}"
+    );
+    {
+        let store = ClientStore::open_readonly(owner_a.clone()).unwrap();
+        let rec = store.get_pen(&pen.group_id).unwrap();
+        assert!(matches!(
+            rec.status,
+            PenLifecycleStatus::PendingDelete { .. }
+        ));
+        assert_eq!(
+            rec.head_seq, head_seq_before,
+            "failed cancel-delete precheck must NOT advance client_state.json head_seq"
+        );
+    }
+
+    // `hogman sync` on owner-a must transition cleanly back to Active and restore GMK.
+    let sync_json = run_hogman_json(
+        &owner_a,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "delta"],
+        None,
+    )
+    .await;
+    assert_eq!(sync_json["pending_delete"], false);
+    assert_eq!(sync_json["gmk_unwrap_ok"], true);
+    {
+        let store = ClientStore::open_readonly(owner_a.clone()).unwrap();
+        let rec = store.get_pen(&pen.group_id).unwrap();
+        assert!(matches!(rec.status, PenLifecycleStatus::Active));
+    }
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
+    let tmp = make_temp_dir("delete-json-eof");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "echo", "alice").await;
+    registry.set_pen_plan_tier(pen.group_id, "work");
+    registry.set_pen_active_subscription(pen.group_id, true);
+
+    // Work tier displays Stripe cancellation note.
+    let mut io = MockIo::new([None]); // EOF
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        "echo".to_owned(),
+        None,
+        false,
+        true,
+        &mut io,
+    )
+    .await
+    .expect("EOF on TTY delete prompt should cancel cleanly");
+    assert!(io.output.contains("Cancelled."));
+    assert!(
+        io.prompts.to_ascii_lowercase().contains("stripe"),
+        "work plan must show Stripe cancellation note:\n{}",
+        io.prompts
+    );
+
+    // Trailing space must NOT confirm deletion.
+    let mut io = MockIo::new([Some("echo \n".to_owned())]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        "echo".to_owned(),
+        None,
+        false,
+        true,
+        &mut io,
+    )
+    .await
+    .expect("trailing space on TTY delete prompt should cancel cleanly");
+    assert!(io.output.contains("Cancelled."));
+
+    // `--json` with 409 active_subscription fails cleanly with empty stdout.
+    let mut io = MockIo::new([]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        "echo".to_owned(),
+        Some("echo".to_owned()),
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("409 active_subscription must fail in --json mode");
+    assert!(err.to_string().contains("subscription"));
+    assert!(io.output.is_empty());
+
+    // `--json` success emits valid structured JSON payload.
+    registry.set_pen_active_subscription(pen.group_id, false);
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        "echo".to_owned(),
+        Some("echo".to_owned()),
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("pen delete --json should succeed");
+    let del_json: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(del_json["pen_slug"], "echo");
+    assert_eq!(del_json["registry_synced"], true);
+    assert_eq!(del_json["freeze_window_hours"], 72);
+    assert_eq!(del_json["cancel_command"], "hogman pen cancel-delete echo");
+
+    // Re-running delete on already PendingDelete pen bails BEFORE prompting.
+    let mut io = MockIo::new([]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        "echo".to_owned(),
+        None,
+        false,
+        true,
+        &mut io,
+    )
+    .await
+    .expect_err("deleting already pending-delete pen must bail early");
+    assert!(err.to_string().contains("already pending deletion"));
+    assert!(io.prompts.is_empty(), "must bail before prompting");
+
+    // `--recovery` + `--phrase-file` together must be rejected.
+    let phrase_file = tmp.join("echo-phrase.txt");
+    std::fs::write(&phrase_file, format!("{}\n", pen.recovery_phrase)).unwrap();
+    let mut io = MockIo::new([]);
+    let err = execute_pen_cancel_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        "echo".to_owned(),
+        true,
+        Some(phrase_file),
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("--recovery + --phrase-file must be rejected");
+    assert!(
+        err.to_string()
+            .contains("pass either --recovery or --phrase-file, not both")
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_leave_allows_retired_owner_key_and_warns_on_unsigned_403() {
+    let tmp = make_temp_dir("leave-retired-403");
+    let owner_dir = tmp.join("owner");
+    let member_dir = tmp.join("member");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "foxtrot", "alice").await;
+    enroll_member(
+        &owner_dir,
+        &member_dir,
+        &reg_url,
+        "foxtrot",
+        "bob",
+        "bob-laptop",
+    )
+    .await;
+
+    // Seed a retired (non-matching) sk_owner in member's keychain to simulate post-RotateOwner.
+    {
+        let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        let retired_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        kc.store_secret(
+            &KeychainSlot::owner_key(pen.group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            retired_sk.as_bytes(),
+        )
+        .unwrap();
+    }
+
+    // Leave interactively must prompt and succeed cleanly (not rejected post-prompt).
+    let mut io = MockIo::new([Some("y\n".to_owned())]);
+    execute_leave_pen_with_io(
+        &member_dir,
+        true,
+        false,
+        true,
+        "foxtrot".to_owned(),
+        false,
+        false,
+        true,
+        &mut io,
+    )
+    .await
+    .expect("retired sk_owner must be allowed to leave");
+    assert!(io.prompts.contains("Leave pen 'foxtrot'"));
+    let out_json: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(out_json["revoked_on_registry"], true);
+    assert_all_six_pen_slots_wiped(&member_dir, pen.group_id);
+
+    // Unsigned HTTP 403 server: leave must still print offline_kick_hint and not claim confirmed revoke.
+    let member2_dir = tmp.join("member2");
+    enroll_member(
+        &owner_dir,
+        &member2_dir,
+        &reg_url,
+        "foxtrot",
+        "carol",
+        "carol-laptop",
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    {
+        let mut store = ClientStore::open(member2_dir.clone()).unwrap();
+        let fake_url = url::Url::parse(&format!("http://{addr}")).unwrap();
+        store
+            .mutate_pen_atomic(&pen.group_id, |r| {
+                r.registry_url = fake_url;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let mut io = MockIo::new([]);
+    execute_leave_pen_with_io(
+        &member2_dir,
+        true,
+        false,
+        true,
+        "foxtrot".to_owned(),
+        true,
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("leave on unsigned HTTP 403 must still wipe locally");
+    let leave_403: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(leave_403["already_revoked_or_pending_delete"], false);
+    let hint = leave_403["offline_kick_hint"]
+        .as_str()
+        .expect("unsigned HTTP 403 MUST include offline_kick_hint");
+    assert!(
+        hint.contains("403") && hint.contains("hogman kick carol --device carol-laptop"),
+        "unexpected 403 kick hint: {hint}"
+    );
+    assert_all_six_pen_slots_wiped(&member2_dir, pen.group_id);
+
+    server.abort();
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_wipe_hostd_rejects_case_insensitive_protected_store_entries() {
+    let tmp = make_temp_dir("wipe-ci-protected");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let pen = init_pen(&owner_dir, &reg_url, "ciprot", "alice").await;
+    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let rec = store.get_pen(&pen.group_id).unwrap().clone();
+
+    let sentinel = owner_dir.join("keys").join("keep-sentinel.bin");
+    std::fs::write(&sentinel, b"DO-NOT-WIPE").unwrap();
+    let client_state_path = owner_dir.join("client_state.json");
+    assert!(client_state_path.exists());
+
+    // Mixed/upper case aliases for protected store entries must be refused unconditionally.
+    let hostd_json = owner_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({
+            "group_id": pen.group_id_hex,
+            "pen_slug": "ciprot",
+            "host_secret_key_file": "Client_State.json",
+            "acme_storage_dir": "KEYS",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
+        .expect("wipe must refuse case-insensitive protected entries without failing");
+    assert!(report.hostd_wiped);
+    assert!(!hostd_json.exists(), "matching hostd.json should be wiped");
+    assert!(
+        owner_dir.join("keys").exists() && sentinel.exists(),
+        "keys/ and its contents must survive KEYS alias"
+    );
+    assert!(
+        client_state_path.exists(),
+        "client_state.json must survive Client_State.json alias"
+    );
+    let _: Value =
+        serde_json::from_slice(&std::fs::read(&client_state_path).unwrap()).expect("valid json");
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d100_leave_under_symlinked_parent_wipes_canonicalized_hostd_key() {
+    let tmp = make_temp_dir("wipe-symlink-parent");
+    let real_parent = tmp.join("real-parent");
+    let link_parent = tmp.join("link-parent");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+
+    let owner_dir = tmp.join("owner");
+    let member_dir = link_parent.join("member");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let _pen = init_pen(&owner_dir, &reg_url, "sympar", "alice").await;
+    enroll_member(
+        &owner_dir,
+        &member_dir,
+        &reg_url,
+        "sympar",
+        "bob",
+        "bob-host",
+    )
+    .await;
+
+    let hostd_json = member_dir.join("hostd.json");
+    let hostd_key = member_dir.join("hostd.key");
+    {
+        let mut store = ClientStore::open(member_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        let out = hogman_cli::ops::init_hostd_config(
+            &mut store,
+            &kc,
+            hogman_cli::ops::InitHostdConfigRequest {
+                pen: "sympar".to_owned(),
+                out_path: hostd_json.clone(),
+                key_out_path: hostd_key.clone(),
+                acme_ns1: None,
+                acme_dir: None,
+                acme_storage_dir: None,
+                acme_contact: None,
+                bind_addrs: Vec::new(),
+                allow_insecure_http: true,
+                force: true,
+            },
+        )
+        .expect("init_hostd_config under symlinked parent should succeed");
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&hostd_json).unwrap()).unwrap();
+        let recorded_key = parsed["host_secret_key_file"].as_str().unwrap();
+        let real_key = std::fs::canonicalize(&hostd_key).unwrap();
+        assert_eq!(PathBuf::from(recorded_key), real_key);
+        assert!(out.key_path.exists());
+    }
+
+    let mut io = MockIo::new([]);
+    execute_leave_pen_with_io(
+        &member_dir,
+        true,
+        false,
+        true,
+        "sympar".to_owned(),
+        true,
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("leave under symlinked parent should wipe hostd.json and canonicalized hostd.key");
+
+    let leave_json: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(leave_json["wipe"]["hostd_wiped"], true);
+    assert!(!hostd_json.exists(), "hostd.json must be wiped");
+    assert!(
+        !hostd_key.exists() && !real_parent.join("member").join("hostd.key").exists(),
+        "canonicalized hostd.key must be wiped when leaving through symlinked parent"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_wipe_skips_acme_subdir_inside_other_pens_protected_acme_dir() {
+    let tmp = make_temp_dir("wipe-child-protected");
+    let owner_a = tmp.join("owner-a");
+    let owner_b = tmp.join("owner-b");
+    let member_dir = tmp.join("member");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen_a = init_pen(&owner_a, &reg_url, "child-a", "alice").await;
+    let pen_b = init_pen(&owner_b, &reg_url, "child-b", "carol").await;
+    enroll_member(
+        &owner_a,
+        &member_dir,
+        &reg_url,
+        "child-a",
+        "bob",
+        "bob-laptop",
+    )
+    .await;
+    enroll_member(
+        &owner_b,
+        &member_dir,
+        &reg_url,
+        "child-b",
+        "bob",
+        "bob-laptop",
+    )
+    .await;
+
+    let acme_root = member_dir.join("acme");
+    let acme_sub = acme_root.join("sub");
+    std::fs::create_dir_all(&acme_sub).unwrap();
+    let keep_cert = acme_sub.join("keep.pem");
+    std::fs::write(&keep_cert, b"PROTECTED-BY-PEN-B").unwrap();
+
+    let hostd_b = member_dir.join("hostd-b.json");
+    std::fs::write(
+        &hostd_b,
+        serde_json::json!({
+            "group_id": pen_b.group_id_hex,
+            "pen_slug": "child-b",
+            "host_secret_key_file": "hostd-b.key",
+            "acme_storage_dir": "acme",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let mut store = ClientStore::open(member_dir.clone()).unwrap();
+        store
+            .mutate_pen_atomic(&pen_b.group_id, |r| {
+                r.hostd_config_path = Some(hostd_b.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let hostd_a = member_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_a,
+        serde_json::json!({
+            "group_id": pen_a.group_id_hex,
+            "pen_slug": "child-a",
+            "host_secret_key_file": "hostd-a.key",
+            "acme_storage_dir": "acme/sub",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(member_dir.join("hostd-a.key"), b"key-a").unwrap();
+
+    let mut io = MockIo::new([]);
+    execute_leave_pen_with_io(
+        &member_dir,
+        true,
+        false,
+        true,
+        "child-a".to_owned(),
+        true,
+        false,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("leave child-a must succeed while skipping protected acme/sub");
+
+    assert!(!hostd_a.exists(), "leaving pen hostd.json should be wiped");
+    assert!(
+        !member_dir.join("hostd-a.key").exists(),
+        "leaving pen key should be wiped"
+    );
+    assert!(
+        keep_cert.exists(),
+        "acme/sub/keep.pem inside remaining pen's protected acme/ dir must survive"
+    );
+    assert!(hostd_b.exists(), "remaining pen hostd-b.json must survive");
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

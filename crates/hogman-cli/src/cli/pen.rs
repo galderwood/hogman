@@ -27,9 +27,9 @@ use crate::config::{
 };
 use crate::ops::{
     InitHostdConfigRequest, PenDeleteSummary, apply_pinned_relay_hint, canonical_relay_url_str,
-    collect_directory_relay_urls, default_acme_ns1_for_auto_init, ensure_owner_ek_on_directory,
-    execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete, init_hostd_config,
-    inspect_pen_for_delete, load_owner_secret_key, load_owner_secret_key_opt,
+    collect_directory_relay_urls, default_acme_ns1_for_auto_init, ensure_not_pen_owner_for_leave,
+    ensure_owner_ek_on_directory, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,
+    init_hostd_config, inspect_pen_for_delete, load_owner_secret_key, load_owner_secret_key_opt,
     load_verified_pen_gmk, mint_freshness_attestation_for_state, recover_rotate_owner,
     rename_member, resolve_pen, set_pen_relays, store_owner_kem_keypair, unix_now_secs,
 };
@@ -1595,6 +1595,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 phrase_file,
                 offline,
                 interactive,
+                true,
                 &mut std_io,
             )
             .await
@@ -1644,10 +1645,10 @@ fn format_pen_delete_summary(summary: &PenDeleteSummary) -> String {
         summary.head_seq,
     );
     match summary.plan_tier.as_deref() {
-        Some("paid") => {
-            out.push_str(
-                "  Plan: paid — active Stripe subscriptions must be cancelled before deleting a paid pen.\n",
-            );
+        Some(tier @ ("paid" | "work")) => {
+            out.push_str(&format!(
+                "  Plan: {tier} — active Stripe subscriptions must be cancelled before deleting a paid pen.\n"
+            ));
         }
         Some(tier) => {
             out.push_str(&format!("  Plan: {}\n", sanitize_cli_display(tier)));
@@ -1705,6 +1706,19 @@ async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         inspect_pen_for_delete(&store, &keychain, &pen, offline, ctx.allow_insecure_http).await?;
     let slug = sanitize_cli_display(&summary.pen_slug);
 
+    // Validate explicit --confirm (and require it in non-TTY mode) before printing the summary.
+    if let Some(ref confirm_val) = confirm {
+        if confirm_val != &summary.pen_slug {
+            bail!(
+                "confirmation slug mismatch: expected '{}', got '{}'",
+                slug,
+                sanitize_cli_display(confirm_val)
+            );
+        }
+    } else if !interactive {
+        bail!("non-interactive delete requires --confirm <pen-slug>");
+    }
+
     if !ctx.json {
         let summary_text = format_pen_delete_summary(&summary);
         if interactive && confirm.is_none() {
@@ -1714,15 +1728,7 @@ async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         }
     }
 
-    if let Some(confirm_val) = confirm {
-        if confirm_val != summary.pen_slug {
-            bail!(
-                "confirmation slug mismatch: expected '{}', got '{}'",
-                slug,
-                sanitize_cli_display(&confirm_val)
-            );
-        }
-    } else if interactive {
+    if confirm.is_none() && interactive {
         io.write_prompt(&format!(
             "Type '{slug}' to confirm deletion of pen '{slug}': "
         ))?;
@@ -1735,8 +1741,6 @@ async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
             io.write_output("Cancelled.\n")?;
             return Ok(());
         }
-    } else {
-        bail!("non-interactive delete requires --confirm <pen-slug>");
     }
 
     let out = execute_pen_delete(
@@ -1831,7 +1835,17 @@ pub async fn execute_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         allow_insecure_http,
         config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
     };
-    run_pen_cancel_delete_with_io(&ctx, pen, recovery, phrase_file, offline, interactive, io).await
+    run_pen_cancel_delete_with_io(
+        &ctx,
+        pen,
+        recovery,
+        phrase_file,
+        offline,
+        interactive,
+        false,
+        io,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,6 +1856,7 @@ async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
     phrase_file: Option<PathBuf>,
     offline: bool,
     interactive: bool,
+    use_no_echo_stdin: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
     if recovery && phrase_file.is_some() {
@@ -1865,12 +1880,20 @@ async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         if !interactive {
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
-        io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
-        let Some(mut line) = io.read_line()? else {
-            bail!("canceled (EOF)");
+        let parsed = if use_no_echo_stdin {
+            let line =
+                super::terminal::read_secret_line_no_echo("Enter 24-word BIP-39 recovery phrase: ")
+                    .await?;
+            RecoveryPhrase::parse(line.trim())
+        } else {
+            io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+            let Some(mut line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let res = RecoveryPhrase::parse(line.trim());
+            line.zeroize();
+            res
         };
-        let parsed = RecoveryPhrase::parse(line.trim());
-        line.zeroize();
         Some(parsed?)
     } else {
         None
@@ -1973,24 +1996,7 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
     let slug = sanitize_cli_display(&rec.pen_slug);
 
     // Owner guard runs BEFORE prompting so owners never waste a confirmation step.
-    let effective_pk_owner = store
-        .load_pen_authority_log_readonly(&rec.group_id)
-        .ok()
-        .flatten()
-        .map_or(rec.pk_owner, |st| st.pk_owner());
-    let has_pending_owner_key = keychain
-        .load_secret(&KeychainSlot::pending_owner_key(rec.group_id))
-        .ok()
-        .flatten()
-        .is_some();
-    let is_owner = has_pending_owner_key
-        || load_owner_secret_key_opt(&keychain, rec.group_id)?
-            .is_some_and(|sk| sk.public_key() == effective_pk_owner);
-    if is_owner {
-        bail!(
-            "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
-        );
-    }
+    ensure_not_pen_owner_for_leave(&store, &keychain, &rec, None)?;
 
     if !yes {
         if !interactive {

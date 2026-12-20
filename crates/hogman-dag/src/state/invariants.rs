@@ -6,7 +6,7 @@ use crate::log::{CertGrantScope, LogOp, SignedLogEntry};
 use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
-    /// Verifies ALL 5 Gate 5 Quint invariants on the current live state.
+    /// Verifies ALL 8 Gate 5 Quint invariants on the current live state.
     pub fn check_invariants(&self) -> Result<()> {
         // Invariant 1: Linear chain & equivocation
         if self.head_seq < 1 {

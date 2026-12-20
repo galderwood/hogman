@@ -238,10 +238,10 @@ async fn run_hostd(
             if matches!(share.target, UpstreamTarget::Game { .. }) {
                 continue;
             }
-            if authority_state.is_pending_delete() {
+            if authority_state.is_pending_delete() || authority_state.is_frozen() {
                 info!(
                     fqdn = %share.fqdn,
-                    "skipping cached single-SAN certificate on startup because pen is pending deletion"
+                    "skipping cached single-SAN certificate on startup because pen is pending deletion or frozen"
                 );
                 continue;
             }

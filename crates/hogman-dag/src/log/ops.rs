@@ -549,6 +549,16 @@ impl CanonicalCbor for LogOp {
                     .insert(1, cbor_bytes(c.owner_ek_hash.as_slice()));
             }
             Self::DeletePen(d) => {
+                if d.requested_at_unix == 0
+                    || d.requested_at_unix
+                        .checked_add(crate::PEN_DELETE_GRACE_SECS)
+                        .is_none_or(|t| i64::try_from(t).is_err())
+                {
+                    return Err(DagError::CanonicalCbor(
+                        "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
+                            .to_owned(),
+                    ));
+                }
                 map.insert(0, cbor_u64(17))
                     .insert(1, cbor_u64(d.requested_at_unix));
             }
@@ -837,16 +847,27 @@ impl CanonicalCbor for LogOp {
             }),
             17 => {
                 let requested_at_unix = expect_u64(r.take_required(1)?)?;
-                if requested_at_unix == 0 {
+                if requested_at_unix == 0
+                    || requested_at_unix
+                        .checked_add(crate::PEN_DELETE_GRACE_SECS)
+                        .is_none_or(|t| i64::try_from(t).is_err())
+                {
                     return Err(DagError::CanonicalCbor(
-                        "DeletePen requested_at_unix must be > 0".to_owned(),
+                        "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
+                            .to_owned(),
                     ));
                 }
                 Self::DeletePen(DeletePenOp { requested_at_unix })
             }
-            18 => Self::CancelDelete(CancelDeleteOp {
-                delete_seq: expect_u64(r.take_required(1)?)?,
-            }),
+            18 => {
+                let delete_seq = expect_u64(r.take_required(1)?)?;
+                if delete_seq < 2 {
+                    return Err(DagError::CanonicalCbor(
+                        "CancelDelete delete_seq must be >= 2".to_owned(),
+                    ));
+                }
+                Self::CancelDelete(CancelDeleteOp { delete_seq })
+            }
             19 => Self::SelfRevokeDevice(SelfRevokeDeviceOp {
                 device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
                     r.take_required(1)?,

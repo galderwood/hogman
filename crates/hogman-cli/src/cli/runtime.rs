@@ -52,6 +52,11 @@ pub(crate) fn verify_pen_game_host(
     if rec.is_quarantined() {
         bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
     }
+    if rec.is_pending_delete() {
+        bail!(
+            "pen '{pen}' is pending deletion; run `hogman pen cancel-delete {pen}` before connecting"
+        );
+    }
     let state = store
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
@@ -96,6 +101,13 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 if rec.is_quarantined() {
                     bail!(
                         "pen '{}' is Quarantined; run `hogman recover` before connecting",
+                        rec.pen_slug
+                    );
+                }
+                if rec.is_pending_delete() {
+                    bail!(
+                        "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` before connecting",
+                        rec.pen_slug,
                         rec.pen_slug
                     );
                 }

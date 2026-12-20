@@ -2903,33 +2903,100 @@ fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
     let signed_shares = encrypt_and_sign_host_shares(&fx.gmk, &h1.sk, &shares_payload).unwrap();
     assert!(fx.state.verify_host_shares(&fx.gmk, &signed_shares).is_ok());
 
-    // Reject DeletePen with requested_at_unix == 0 in BOTH canonical CBOR decode and apply_entry.
-    let zero_ts = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: fx.group_id,
-        seq: fx.state.head_seq() + 1,
-        prev_hash: fx.state.head_hash(),
-        owner_epoch: fx.state.owner_epoch(),
-        recovery_epoch: fx.state.recovery_epoch(),
-        author: fx.owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::DeletePen(DeletePenOp {
-            requested_at_unix: 0,
-        }),
+    // Reject DeletePen with requested_at_unix == 0 or grace-deadline i64 overflow in
+    // canonical CBOR encode, canonical CBOR decode, and apply_entry.
+    let overflow_cases = [
+        0u64,
+        (i64::MAX as u64) - PEN_DELETE_GRACE_SECS + 1,
+        i64::MAX as u64,
+        u64::MAX,
+    ];
+    for bad_ts in overflow_cases {
+        let bad_op = LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: bad_ts,
+        });
+        assert!(
+            matches!(bad_op.to_canonical_cbor(), Err(DagError::CanonicalCbor(_))),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected at canonical CBOR encode"
+        );
+        let bad_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: fx.state.owner_epoch(),
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: bad_op,
+        };
+        assert!(
+            matches!(
+                bad_entry.clone().sign(&fx.owner_sk),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected when signing"
+        );
+        let forged_signed = SignedLogEntry {
+            body: bad_entry,
+            signature: hogman_dag::Ed25519Signature([0u8; 64]),
+            co_signature: None,
+        };
+        assert!(
+            fx.state.apply_entry(forged_signed, None).is_err(),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected by apply_entry"
+        );
+        let raw_cbor_val = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Integer(0u64.into()),
+                ciborium::Value::Integer(17u64.into()),
+            ),
+            (
+                ciborium::Value::Integer(1u64.into()),
+                ciborium::Value::Integer(bad_ts.into()),
+            ),
+        ]);
+        let mut raw_cbor = Vec::new();
+        ciborium::into_writer(&raw_cbor_val, &mut raw_cbor).unwrap();
+        assert!(
+            matches!(
+                LogOp::from_canonical_cbor(&raw_cbor),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "DeletePen with requested_at_unix={bad_ts} must be rejected at canonical CBOR decode"
+        );
     }
-    .sign(&fx.owner_sk)
-    .unwrap();
-    let zero_cbor = zero_ts.to_canonical_cbor().unwrap();
-    assert!(matches!(
-        SignedLogEntry::from_canonical_cbor(&zero_cbor),
-        Err(DagError::CanonicalCbor(_))
-    ));
-    assert!(matches!(
-        fx.state.apply_entry(zero_ts, None),
-        Err(DagError::InvalidLog(_))
-    ));
+
+    // Reject CancelDelete with delete_seq < 2 at canonical CBOR decode time.
+    for bad_seq in [0u64, 1u64] {
+        let bad_cancel = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: fx.state.owner_epoch(),
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::CancelDelete(CancelDeleteOp {
+                delete_seq: bad_seq,
+            }),
+        }
+        .sign(&fx.owner_sk)
+        .unwrap();
+        let bad_cbor = bad_cancel.to_canonical_cbor().unwrap();
+        assert!(
+            matches!(
+                SignedLogEntry::from_canonical_cbor(&bad_cbor),
+                Err(DagError::CanonicalCbor(_))
+            ),
+            "CancelDelete with delete_seq={bad_seq} must be rejected at canonical CBOR decode"
+        );
+    }
 
     // Reject DeletePen signed by non-owner or with wrap_alg set.
     let bad_author = fx.sign_next(

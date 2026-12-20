@@ -430,6 +430,11 @@ fn apply_verified_state_progress_to_record(
     rec: &mut PenClientRecord,
     state: &AuthorityState,
 ) -> bool {
+    // Never advance `rec.head_seq` onto a non-pending-delete state while leaving `rec.status`
+    // in `PendingDelete`; callers must transition `rec.status` atomically (e.g., `hogman sync`).
+    if rec.is_pending_delete() && !state.is_pending_delete() {
+        return false;
+    }
     let mut dirty = false;
     let observed_epoch = state.owner_epoch();
     let observed_seq = state.head_seq();

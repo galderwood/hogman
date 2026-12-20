@@ -1,5 +1,5 @@
 //! Linear Layer-0 authority log state machine reducer matching `formal/hogman_v2.qnt`
-//! 1:1 across all 14 operations, all 5 Gate 5 safety invariants, and all 5 Quint-verified
+//! 1:1 across all 19 operations, all 8 Gate 5 safety invariants, and all 5 Quint-verified
 //! edge cases:
 //!
 //! 1. Reconstructibility guard on `RotateOwner` (cannot roll back across >30d GC'd Checkpoint)

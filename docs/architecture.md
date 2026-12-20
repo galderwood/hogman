@@ -9,8 +9,8 @@ Hogman lets a private group ("pen") share HTTPS web apps, static folders, and di
 ```mermaid
 flowchart LR
     subgraph Client["Client Device (hogman)"]
-        Browser["Browser + MV3 Extension (Read-Only Native Host / PAC)\nPen Home Tab + Local 127.0.0.1 Admin UI\nMobile: VPN-Free Per-(Pen,SubPen) WebView"]
-        Cli["hogman\nLazy Per-Active-Pen iroh::Endpoint\nBlind CONNECT PQ SNI Proxy\nLinear Authority Log + ALPN_GAME Client"]
+        Browser["Browser + MV3 Extension (Read-Only Native Host / PAC)\nPen Home Tab\nMobile: VPN-Free Per-(Pen,SubPen) WebView"]
+        Cli["hogman\nLazy Per-Active-Pen iroh::Endpoint\nBlind CONNECT PQ SNI Proxy\nhogman vt100 Terminal Console\nLinear Authority Log + ALPN_GAME Client"]
         Browser -->|"Per-pen 127.0.0.1 port\n16 KiB PQ CONNECT SNI"| Cli
     end
 
@@ -44,7 +44,7 @@ All software that runs on users' machines, servers, browsers, and mobile devices
 | `crates/hogman-dag` | Library | Canonical RFC 8949 CBOR codec, linear Layer-0 signed authority log, 24-word BIP-39 offline recovery + `RotateOwner` rollback + co-signed `RotateRecoveryKey`, hybrid `X25519 + ML-KEM-768` (`aws-lc-rs`) `GMK` wraps, 1-key `hoginv_` invites, `SignedDirectorySnapshot` & `SignedHostShares`, zero-CBOR UTF-8 `ns1` attestations, and strict single-label URL grammar. |
 | `crates/hogman-net` | Library | Internal transport traits over `iroh` and `noq`, lazy per-active-pen `iroh::Endpoint` manager (`tls-aws-lc-rs`, `platform-verifier`), authenticated `CONNECT`-only loopback corporate proxy forwarder, authoritative relay-URL sync, and dedicated `ALPN_GAME` direct-only barrier + 6-byte UDP framer. |
 | `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs` + `rcgen`): single-SAN certs only, Let's Encrypt primary with lazy Google Trust Services (GTS) EAB failover, directory-checked ARI (RFC 9773) `replaces`, immediate TXT cleanup, atomic storage with NFS/SMB lockfile fallback, and deleted-share cert GC. |
-| `crates/hogman-cli` | Lib + `hogman` | Desktop client CLI and background daemon (`hogman daemon`), per-pen blind `CONNECT` PQ SNI-pinning proxy, per-user service manager (`launchd` / `systemd --user` / Windows Scheduled Task), on-demand `127.0.0.1` Local Admin UI, read-only Native Messaging host, Direct-Only game client, `hogman doctor`, and dual-signed (`Ed25519` + `ML-DSA-87`) self-updater. |
+| `crates/hogman-cli` | Lib + `hogman` | Desktop client CLI and background daemon (`hogman daemon`), per-pen blind `CONNECT` PQ SNI-pinning proxy, per-user service manager (`launchd` / `systemd --user` / Windows Scheduled Task), live `hogman vt100` terminal console, read-only Native Messaging host, Direct-Only game client, `hogman doctor`, and dual-signed (`Ed25519` + `ML-DSA-87`) self-updater. |
 | `crates/hogman-hostd` | Lib + `hogman-hostd` | Host daemon (`serve`), zero-internet `FROM scratch` sealed sidecar (`sidecar` + `bridge`), single-SAN TLS 1.3 reverse proxy with RFC 9113 triple-lock + `Set-Cookie` guard + SSRF dial checks, `cap-std` confined static folder server, Direct-Only `ALPN_GAME` host barrier, and local-first revocation enforcement. |
 | `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library (`libhogman.a` for iOS 17.0+, 16 KiB-aligned `libhogman.so` for Android) powering VPN-free per-`(pen_id, subpen_id)` `WKWebView` and Android `WebView` isolation over scoped loopback blind `CONNECT` proxies. |
 
@@ -177,7 +177,7 @@ Because `len(share) >= 3` and `share` contains no `--`, 1-based positions 3–4 
 
 ---
 
-## 6. Client Proxy, Browser Extension & Local Admin UI (`hogman-cli`, `browser-ext`)
+## 6. Client Proxy, Browser Extension & Live Pen Console (`hogman-cli`, `browser-ext`)
 
 ### 6.1 Blind Per-Pen `CONNECT` Proxy
 
@@ -192,12 +192,12 @@ For each active pen, `hogman daemon` binds an ephemeral loopback listener (`127.
 - **Minimal MV3 extension (`browser-ext/`):** Receives read-only pen snapshots (`pen`, `apex`, ephemeral loopback port, liveness, and verified HTTP(S) shares), validates every slug, port, and share URL locally, and generates fail-closed routing rules in memory (routing disabled, paused, or unknown `*.p.hogpen.network` names to `127.0.0.1:1`, never `DIRECT`). On first sync, a fresh browser profile auto-enables a sole active pen while multi-pen profiles remain opt-in (`enabledZones: {}`, blocked by default) and any pens joined later stay blocked until explicitly enabled; proxy conflicts are detected without overwriting corporate or VPN proxies, and the UI surfaces clickable inline share links in the popup plus a bundled searchable **Pen Home** tab (`home.html`) grouped by pen and Sub-Pen — all with zero additional permissions.
 - **PAC fallback and services:** `hogman share pac` generates a static 1-line PAC script for Safari or sandboxed browsers (`hogman doctor` also checks Safari iCloud Private Relay). `hogman service` manages per-user background services (`hogman-daemon` and `hogman-hostd`) without `sudo` or UAC via macOS `launchd` LaunchAgents, Linux `systemd --user`, or Windows Scheduled Tasks.
 
-### 6.3 Local Admin UI (`hogman admin`)
+### 6.3 Live Pen Console (`hogman vt100`)
 
-`hogman admin` runs an on-demand management dashboard bound strictly to `http://127.0.0.1:<ephemeral>/` (with Windows `SO_EXCLUSIVEADDRUSE` and loopback TCP peer-UID verification before reading HTTP bytes):
-- **One-shot desktop auto-launch:** On an interactive desktop TTY (not over SSH and without `--no-open`), `hogman admin` writes a `0600` `O_NOFOLLOW` temporary HTML auto-POST launcher file that pairs the browser tab via `POST /pair` and deletes the file immediately upon pairing, after `10 s`, or on shutdown. Passing `--no-open` (or running over SSH) skips auto-launch and prints the URL and single-use pairing code directly on TTY (non-TTY stdout suppresses the pairing code so it never lands in service logs).
-- **Loopback cookie-bomb and header defenses:** Every socket passes through an O(1)-RAM pre-`hyper` streaming `Cookie:` discard filter (`2 MiB` discard cap, `16 KiB` non-Cookie cap, `<= 32` concurrent connections, `5 s` header read timeout). Every response pins `Host == 127.0.0.1:<port>`, sets `X-Frame-Options: DENY`, strict CSP (`frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and sets no cookies.
-- **Authentication and confirmation:** Single-use 80-bit Base32 pairing code (`120 s` default TTL, max 5 global failed attempts across all connections before immediate invalidation and regeneration, constant-time compare). `POST /api/login` requires `Sec-Fetch-Site: same-origin` and exact `Origin`, returning a 256-bit Bearer token stored only in browser `sessionStorage` (`2 h` sliding idle TTL, `12 h` hard absolute cap, max 4 concurrent sessions, cross-process invalidation via `hogman admin --logout-all`). WebSocket `/api/ws` enforces exact `Origin`, `Sec-Fetch-Site: same-origin`, no query parameters, and first-frame Bearer auth (`5 s` timeout). High-privilege owner mutations require explicit terminal confirmation (`OwnerConfirmGate`), including out-of-band 6-digit SAS entry for device approvals and explicit `SERVER` confirmation when granting host rights.
+`hogman vt100` provides the terminal-first interactive console for monitoring and administering joined pens (replacing the retired local `127.0.0.1` web Admin UI):
+- **Layout and navigation:** Displays a two-line header with pen tabs (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, bare `1`..`9` when idle, or `/pen <slug>`), a slim `Messages`/`Running` rail, and clickable post-draw OSC 8 HTTPS links for validated share URLs.
+- **Administration overlay and confirmations:** `Ctrl-A` or `/admin` opens the administration overlay with safe selection; mouse capture is disabled during confirmation prompts so text selection and copy/paste work normally. High-privilege owner mutations require explicit terminal confirmation (`y`/`KICK` for revocations, `SERVER` for server approvals, and out-of-band 6-digit SAS verification for Timed Door knocks).
+- **Display hardening:** All untrusted labels and messages pass through ANSI/BiDi control sanitization (`sanitize_single_line` / `sanitize_multiline`), with `NO_COLOR` monochrome fallback.
 
 ---
 

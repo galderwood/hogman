@@ -43,7 +43,7 @@ hogman join r8t3v6n2               # on the joining device; compare the 6-digit 
 
 Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt (if `hostd.json` initialization fails, it warns and skips `hogman-hostd` service installation). Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and `hogman-hostd` share one machine and user (so compromising `hostd` compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server, and `hogman invite` / `hogman approve` or `hogman device add`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 
-Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman admin` whenever you want the local web dashboard.
+Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman vt100` whenever you want the live pen console.
 
 ## Configuration
 
@@ -56,7 +56,7 @@ Optional local defaults live in `~/.hogman/config.json` (`0600` permissions), su
 | `crates/hogman-dag` | Library | Canonical RFC 8949 CBOR codec, linear Layer-0 signed authority log, 24-word recovery + `RotateOwner` rollback, hybrid `X25519 + ML-KEM-768` (`aws-lc-rs`) `GMK` wraps |
 | `crates/hogman-net` | Library | Internal transport traits over `iroh` / `noq`, lazy per-active-pen `Endpoint` manager (`tls-aws-lc-rs`), authenticated loopback proxy forwarder, `ALPN_GAME` direct-only barrier & 6-byte UDP framer |
 | `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs`), Let's Encrypt -> lazy GTS EAB failover, directory-checked ARI, atomic cert store |
-| `crates/hogman-cli` | Lib + `hogman` | Desktop client daemon, blind `CONNECT` PQ SNI-pinning proxy, local `127.0.0.1` Admin UI, read-only Native Messaging host, `hogman doctor`, game client, dual-signed updater |
+| `crates/hogman-cli` | Lib + `hogman` | Desktop client daemon, blind `CONNECT` PQ SNI-pinning proxy, live `hogman vt100` terminal console, read-only Native Messaging host, `hogman doctor`, game client, dual-signed updater |
 | `crates/hogman-hostd` | Lib + `hogman-hostd` | Host daemon, RFC 9113 triple-lock + `Set-Cookie` guard, `cap-std` confined static folders, Direct-Only game barrier, sealed `FROM scratch` sidecar |
 | `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library for iOS 17.0+ (`libhogman.a`) and Android (`libhogman.so`) VPN-free WebView isolation |
 

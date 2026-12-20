@@ -26,6 +26,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Show detailed protocol and service plumbing output
+    #[arg(long, global = true)]
+    pub verbose: bool,
+
     /// Explicitly allow plaintext `http://` control-plane URLs (registry/relay/ns1) for local tests.
     #[arg(long, global = true, hide = true)]
     pub allow_insecure_http: bool,
@@ -444,21 +448,6 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI (or invalidate all sessions).
-    Admin {
-        /// Pairing code validity window in seconds (default 120 s).
-        #[arg(long, default_value_t = 120, hide = true)]
-        pairing_ttl_secs: u64,
-
-        /// Immediately invalidate all active Local Admin UI Bearer sessions across running processes and exit.
-        #[arg(long)]
-        logout_all: bool,
-
-        /// Do not automatically open the Local Admin UI in the desktop browser (print URL and pairing code instead).
-        #[arg(long)]
-        no_open: bool,
-    },
-
     /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
     Doctor {
         /// Relay URL(s) to probe with `/ping`.
@@ -558,16 +547,12 @@ pub enum Commands {
         releases_base_url: Option<Url>,
     },
 
-    /// Run the desktop client daemon (local `0600` snapshot socket + optional Local Admin UI).
+    /// Run the desktop client daemon (local `0600` snapshot socket).
     #[command(hide = true)]
     Daemon {
         /// Local daemon Unix socket path (`0600`).
         #[arg(long)]
         socket: Option<PathBuf>,
-
-        /// Also start the direct `http://127.0.0.1:<ephemeral>/` Local Admin UI.
-        #[arg(long)]
-        admin: bool,
     },
 
     /// Open the live pen console (VT100 terminal)

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use url::Url;
@@ -50,9 +50,9 @@ use super::cli_handoff::{
 };
 use super::style;
 use super::terminal::{
-    prompt_device_name_proposal_with_io, prompt_handle_with_io, prompt_pen_name_with_io,
-    propose_default_device_name_with_config, resolve_default_device_name_non_interactive,
-    sanitize_cli_display,
+    prompt_device_name_proposal_with_io, prompt_handle_with_default_io, prompt_pen_name_with_io,
+    propose_default_device_name_with_config, propose_default_handle_from_os_user,
+    resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 use super::{
     CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, MemberCommand, PenCommand,
@@ -123,7 +123,7 @@ pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     };
     let resolved_handle = match handle {
         Some(raw) => normalize_member_handle(raw)?,
-        None if interactive => prompt_handle_with_io(io)?,
+        None if interactive => prompt_handle_with_default_io(None, io)?,
         None => bail!("--handle <handle> is required in non-interactive mode"),
     };
     let resolved_device_name = match device_name {
@@ -228,11 +228,115 @@ fn attach_unused_code_notice(
     }
 }
 
-/// Runs `hogman init`, persisting the pen locally and optionally syncing Genesis + default
-/// hosting setup to the registry.
+fn read_os_user_env() -> Option<String> {
+    for key in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Returns sorted existing pen slugs in `state_dir` and a suggested default handle for
+/// interactive `hogman init` (`#4889`).
+///
+/// Prefers this device's handle in `default_pen` (if present and valid), else the first existing
+/// pen (by sorted slug) with a valid local device handle, else
+/// [`propose_default_handle_from_os_user`]. Gracefully returns `(vec![], fallback)` when state
+/// is missing or unreadable.
+pub(crate) fn existing_pens_summary_and_default_handle(
+    state_dir: &Path,
+    default_pen: Option<&str>,
+    os_user_raw: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let store = match ClientStore::open_readonly(state_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(_) => return (Vec::new(), propose_default_handle_from_os_user(os_user_raw)),
+    };
+    let mut pens = store.list_pens();
+    if pens.is_empty() {
+        return (Vec::new(), propose_default_handle_from_os_user(os_user_raw));
+    }
+    pens.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
+
+    let slugs: Vec<String> = pens.iter().map(|r| r.pen_slug.clone()).collect();
+    let local_handle = |rec: &PenClientRecord| -> Option<String> {
+        let raw = rec
+            .directory
+            .as_ref()?
+            .members
+            .get(&rec.device_pubkey)?
+            .handle
+            .as_str();
+        let norm = normalize_member_handle(raw).ok()?;
+        (norm != "owner").then_some(norm)
+    };
+    let preferred = default_pen
+        .and_then(|slug| pens.iter().copied().find(|rec| rec.pen_slug == slug))
+        .and_then(local_handle)
+        .or_else(|| pens.iter().copied().find_map(local_handle))
+        .or_else(|| propose_default_handle_from_os_user(os_user_raw));
+
+    (slugs, preferred)
+}
+
+fn format_existing_pens_headsup(existing_pens: &[String]) -> String {
+    let sanitized: Vec<String> = existing_pens
+        .iter()
+        .map(|s| sanitize_cli_display(s))
+        .collect();
+    let count = existing_pens.len();
+    let noun = if count == 1 { "pen" } else { "pens" };
+    format!(
+        "\nThis device is already in {count} {noun} ({}). Creating a new pen — press Ctrl-C to cancel.\n\n",
+        sanitized.join(", ")
+    )
+}
+
+/// Formats the concise `✓ Created pen` summary line for default (`verbose == false`) `hogman init`.
+pub(crate) fn format_init_created_line(
+    pen_slug: &str,
+    apex: &str,
+    offline: bool,
+    use_color: bool,
+) -> String {
+    let safe_slug = sanitize_cli_display(pen_slug);
+    let safe_apex = sanitize_cli_display(apex);
+    if offline {
+        format!(
+            "✓ Created pen '{}' (offline)",
+            style::pen_name(&safe_slug, use_color)
+        )
+    } else {
+        format!(
+            "✓ Created pen '{}' ({safe_slug}.{safe_apex})",
+            style::pen_name(&safe_slug, use_color)
+        )
+    }
+}
+
+/// Formats the crisp `"Ready!"` next-steps footer shown on successful human `hogman init`.
+pub(crate) fn format_init_ready_footer(enable_hosting: bool) -> String {
+    let mut out = String::from("\nReady! Next steps:\n");
+    out.push_str("  hogman vt100                     Open the live pen console\n");
+    if enable_hosting {
+        out.push_str("  hogman share <name> <target>     Share a web app, folder, or game\n");
+    }
+    out.push_str("  hogman open                      Invite someone to join");
+    out
+}
+
+/// Runs `hogman init` with explicit verbosity control (`--verbose` prints plumbing details such
+/// as `GroupID`, `seq=1`/`seq=2` commit notes, and full service install paths).
 ///
 /// Note: `init --json` emits `recovery_phrase` on stdout — avoid piping it to logs.
-pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow::Result<()> {
+pub(super) async fn run_init_with_verbosity(
+    ctx: &CliContext,
+    args: InitCommandArgs,
+    verbose: bool,
+) -> anyhow::Result<()> {
     let InitCommandArgs {
         code,
         pen,
@@ -345,6 +449,20 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         // signup assigns an 8-char CSPRNG slug automatically (D-98, #4785).
         let needs_pen_now = offline || ctx.allow_insecure_http || admission_voucher_file.is_some();
         let mut std_io = StdApproveIo;
+        let default_handle = if interactive {
+            let os_user = read_os_user_env();
+            let (existing_pens, suggested_handle) = existing_pens_summary_and_default_handle(
+                &ctx.state_dir,
+                ctx.config.default_pen.as_deref(),
+                os_user.as_deref(),
+            );
+            if !existing_pens.is_empty() {
+                std_io.write_prompt(&format_existing_pens_headsup(&existing_pens))?;
+            }
+            suggested_handle
+        } else {
+            None
+        };
         let mut resolved_pen = match pen.as_deref() {
             Some(raw) => {
                 validate_pen_slug(raw)?;
@@ -356,7 +474,9 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         };
         let handle = match handle.as_deref() {
             Some(raw) => normalize_member_handle(raw)?,
-            None if interactive => prompt_handle_with_io(&mut std_io)?,
+            None if interactive => {
+                prompt_handle_with_default_io(default_handle.as_deref(), &mut std_io)?
+            }
             None => bail!("--handle <handle> is required in non-interactive mode"),
         };
         let proposal = propose_default_device_name_with_config(&ctx.config);
@@ -368,6 +488,7 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
 
         let admission_input = if prompt_interactive_code {
             validate_signup_url(&signup_url)?;
+            let _ = std_io.write_prompt("\n");
             let code = match run_cli_loopback_handoff(
                 &signup_url,
                 !no_browser_open,
@@ -694,17 +815,24 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     )?;
 
     if !ctx.json {
-        println!(
-            "Initialized pen '{}' (GroupID: {})",
-            style::pen_name(&effective_pen, use_color),
-            style::code(&group_id.to_hex(), use_color)
-        );
-        if offline {
-            println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
-        } else {
-            println!("Genesis op persisted locally for exact-byte POST (seq=1).");
+        if verbose {
             println!(
-                "If registration fails, keep this phrase and retry with `hogman pen register {effective_pen}`."
+                "\nInitialized pen '{}' (GroupID: {})",
+                style::pen_name(&effective_pen, use_color),
+                style::code(&group_id.to_hex(), use_color)
+            );
+            if offline {
+                println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
+            } else {
+                println!("Genesis op persisted locally for exact-byte POST (seq=1).");
+                println!(
+                    "If registration fails, keep this phrase and retry with `hogman pen register {effective_pen}`."
+                );
+            }
+        } else if offline {
+            println!(
+                "\n{}",
+                format_init_created_line(&effective_pen, &apex, true, use_color)
             );
         }
     }
@@ -740,7 +868,14 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
             };
         registry_synced = true;
         if !ctx.json {
-            println!("Genesis committed to registry {registry} (seq=1).");
+            if verbose {
+                println!("Genesis committed to registry {registry} (seq=1).");
+            } else {
+                println!(
+                    "\n{}",
+                    format_init_created_line(&effective_pen, &apex, false, use_color)
+                );
+            }
         }
 
         if let Err(err) = store.clear_pending_op(&group_id, genesis.body.seq) {
@@ -835,7 +970,11 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
                 Ok(gs) => {
                     host_grant_seq = Some(gs);
                     if !ctx.json {
-                        println!("Host ACME certificate grant committed (seq={gs}).");
+                        if verbose {
+                            println!("Host ACME certificate grant committed (seq={gs}).");
+                        } else {
+                            println!("✓ Hosting enabled (HTTPS certificates ready)");
+                        }
                     }
                 }
                 Err(err) => {
@@ -961,14 +1100,18 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         }
     };
 
-    super::service::maybe_auto_setup_after_enrollment(
+    super::service::maybe_auto_setup_after_enrollment_with_verbosity(
         ctx,
         offline,
         no_service,
         no_browser_setup,
         true,
         install_hostd,
+        verbose,
     );
+    if !ctx.json {
+        println!("{}", format_init_ready_footer(enable_hosting));
+    }
     Ok(())
 }
 
@@ -1004,7 +1147,7 @@ where
     F: FnOnce() -> anyhow::Result<T>,
 {
     if !json_mode && !*phrase_printed {
-        if let Err(stdout_err) = emit_recovery_phrase_callout(stdout, words, use_color, use_color) {
+        if let Err(stdout_err) = emit_recovery_phrase_callout(stdout, words, use_color, true) {
             emit_recovery_phrase_callout(stderr, words, false, false).map_err(|stderr_err| {
                 anyhow::anyhow!(
                     "failed writing recovery phrase to stdout ({stdout_err}) and stderr ({stderr_err}); aborting before persisting pen state"
@@ -2189,5 +2332,109 @@ mod tests {
         assert!(!printed_both_fail);
         assert!(!op_ran_both_fail);
         assert!(err.to_string().contains("broken pipe"));
+    }
+
+    fn seed_pen_with_handle(store: &mut ClientStore, slug: &str, handle: &str) {
+        let (rec_bundle, group_id, genesis, state, sk_owner, sk_transport, gmk, mut dir_snap) =
+            build_genesis_fixture();
+        dir_snap.pen_name = slug.to_owned();
+        dir_snap.pen_slug = slug.to_owned();
+        dir_snap.members.insert(
+            sk_transport.public_key(),
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: "hostbox".to_owned(),
+            },
+        );
+        let registry = Url::parse("https://registry.hogman.network").unwrap();
+        let mut rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            slug.to_owned(),
+            DEFAULT_PEN_APEX.to_owned(),
+            sk_transport.public_key(),
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            registry,
+            Vec::new(),
+            Some(dir_snap),
+        );
+        rec.record_verified_authority_head(&state);
+        rec.set_gmk(gmk).expect("set gmk");
+        store.persist_pending_op(&genesis).expect("persist genesis");
+        store.upsert_pen(rec).expect("upsert pen");
+    }
+
+    #[test]
+    fn existing_pens_summary_and_default_handle_prefers_default_pen_and_os_fallback() {
+        // Missing state dir gracefully falls back to OS user (or None if invalid).
+        let missing = std::env::temp_dir().join("hm-pen-does-not-exist-4889");
+        assert_eq!(
+            existing_pens_summary_and_default_handle(&missing, None, Some("Alice")),
+            (Vec::new(), Some("alice".to_owned()))
+        );
+        assert_eq!(
+            existing_pens_summary_and_default_handle(&missing, None, Some("bad user!")),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            existing_pens_summary_and_default_handle(&missing, None, Some("owner")),
+            (Vec::new(), None)
+        );
+
+        // Populated store sorts slugs and prefers `default_pen`'s local device handle.
+        let tmp = TestDir::new("existing-pens");
+        let mut store = ClientStore::open(tmp.path().to_path_buf()).expect("open store");
+        seed_pen_with_handle(&mut store, "zebra", "zoe");
+        seed_pen_with_handle(&mut store, "alpha", "alice");
+        drop(store);
+
+        let (slugs, def) =
+            existing_pens_summary_and_default_handle(tmp.path(), Some("zebra"), Some("osuser"));
+        assert_eq!(slugs, vec!["alpha".to_owned(), "zebra".to_owned()]);
+        assert_eq!(def, Some("zoe".to_owned()));
+
+        // Without matching `default_pen`, picks the first sorted pen's handle.
+        let (slugs2, def2) =
+            existing_pens_summary_and_default_handle(tmp.path(), Some("missing"), Some("osuser"));
+        assert_eq!(slugs2, vec!["alpha".to_owned(), "zebra".to_owned()]);
+        assert_eq!(def2, Some("alice".to_owned()));
+
+        let headsup = format_existing_pens_headsup(&slugs);
+        assert!(headsup.contains("already in 2 pens (alpha, zebra)"));
+        assert!(headsup.contains("press Ctrl-C to cancel"));
+    }
+
+    #[test]
+    fn init_summary_and_ready_footer_format_cleanly() {
+        let online_plain = format_init_created_line("myfarm", DEFAULT_PEN_APEX, false, false);
+        assert_eq!(
+            online_plain,
+            "✓ Created pen 'myfarm' (myfarm.p.hogpen.network)"
+        );
+        assert!(!online_plain.contains('\x1b'));
+
+        let online_color = format_init_created_line("myfarm", DEFAULT_PEN_APEX, false, true);
+        assert!(online_color.contains("✓ Created pen"));
+        assert!(online_color.contains("(myfarm.p.hogpen.network)"));
+
+        let offline_plain = format_init_created_line("myfarm", DEFAULT_PEN_APEX, true, false);
+        assert_eq!(offline_plain, "✓ Created pen 'myfarm' (offline)");
+
+        let footer_host = format_init_ready_footer(true);
+        assert!(footer_host.starts_with("\nReady! Next steps:\n"));
+        assert!(footer_host.contains("hogman vt100"));
+        assert!(footer_host.contains("hogman share <name> <target>"));
+        assert!(footer_host.contains("hogman open"));
+
+        let footer_client = format_init_ready_footer(false);
+        assert!(footer_client.contains("hogman vt100"));
+        assert!(!footer_client.contains("hogman share"));
+        assert!(footer_client.contains("hogman open"));
     }
 }

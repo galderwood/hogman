@@ -16,7 +16,6 @@ use url::Url;
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
 use hogman_net::endpoint::PenEndpointManager;
 
-use crate::admin_ui::{AdminDashboardSnapshot, AdminUiServer};
 use crate::blind_proxy::BlindConnectProxy;
 use crate::native_host::NativeHostSnapshot;
 #[cfg(unix)]
@@ -27,7 +26,9 @@ use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 use super::DaemonConfig;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
-use super::snapshots::{build_admin_dashboard_snapshot, build_native_host_snapshot};
+use super::snapshots::{
+    AdminDashboardSnapshot, build_admin_dashboard_snapshot, build_native_host_snapshot,
+};
 
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
@@ -52,7 +53,6 @@ pub(crate) struct DaemonInner {
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
     #[cfg(unix)]
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
-    admin_ui: RwLock<Option<Arc<AdminUiServer>>>,
     pub(super) cancel: CancellationToken,
 }
 
@@ -66,8 +66,8 @@ impl fmt::Debug for DaemonInner {
 }
 
 /// Live Hogman V2 desktop client daemon coordinating per-pen `iroh` endpoints,
-/// blind `CONNECT` proxies, signed registry SSE watch + periodic sync, `0600` Unix
-/// snapshot IPC, and live Local Admin UI snapshots.
+/// blind `CONNECT` proxies, signed registry SSE watch + periodic sync, and `0600` Unix
+/// snapshot IPC.
 #[derive(Debug)]
 pub struct DaemonRuntime {
     pub(crate) inner: Arc<DaemonInner>,
@@ -104,7 +104,6 @@ impl DaemonRuntime {
             direct_hints: RwLock::new(direct_hints),
             #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
-            admin_ui: RwLock::new(None),
             cancel: CancellationToken::new(),
         });
 
@@ -175,18 +174,6 @@ impl DaemonRuntime {
         let watcher = runtime.inner.spawn_store_watcher();
         *runtime.inner.store_watcher_task.lock().await = Some(watcher);
         Ok(runtime)
-    }
-
-    /// Attaches an [`AdminUiServer`] so every pen start, stop, sync, or Admin UI
-    /// mutation pushes live [`AdminDashboardSnapshot`] updates over WebSocket.
-    pub async fn attach_admin_ui(&self, server: Arc<AdminUiServer>) {
-        *self.inner.admin_ui.write().expect("admin_ui lock poisoned") = Some(server);
-        self.inner.publish_snapshots().await;
-    }
-
-    /// Returns the shared disk-store lock used by [`crate::daemon::LiveAdminActionExecutor`].
-    pub(crate) fn store_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.inner.store_lock)
     }
 
     /// Configures optional direct socket hints for `host_pubkey` inside `group_id`
@@ -303,8 +290,14 @@ impl DaemonRuntime {
         Ok(outcome)
     }
 
-    /// Gracefully shuts down all sync/SSE loops, proxies, `PenEndpointManager`, attached
-    /// Admin UI, and Unix snapshot server when held via `Arc<DaemonRuntime>`.
+    /// Returns the internal store mutex (test-only synchronization helper).
+    #[cfg(test)]
+    pub(crate) fn store_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.inner.store_lock)
+    }
+
+    /// Gracefully shuts down all sync/SSE loops, proxies, `PenEndpointManager`, and Unix
+    /// snapshot server when held via `Arc<DaemonRuntime>`.
     pub async fn shutdown_shared(&self) {
         self.inner.shutdown_all().await;
     }
@@ -345,17 +338,13 @@ impl DaemonInner {
 
     pub(super) async fn publish_snapshots(&self) {
         let ports = self.active_ports_map().await;
-        let (native_snap, admin_snap) = {
+        let native_snap = {
             let _guard = self.store_lock.lock().await;
             match ClientStore::open(self.config.state_dir.clone()) {
-                Ok(mut store) => {
-                    let native = build_native_host_snapshot(&store, &ports);
-                    let admin = build_admin_dashboard_snapshot(&mut store, &ports);
-                    (Some(native), Some(admin))
-                }
+                Ok(store) => Some(build_native_host_snapshot(&store, &ports)),
                 Err(err) => {
                     warn!(%err, "failed opening ClientStore while publishing daemon snapshots");
-                    (None, None)
+                    None
                 }
             }
         };
@@ -371,17 +360,6 @@ impl DaemonInner {
         }
         #[cfg(not(unix))]
         let _ = native_snap;
-
-        if let Some(admin) = admin_snap {
-            let srv_opt = self
-                .admin_ui
-                .read()
-                .expect("admin_ui lock poisoned")
-                .clone();
-            if let Some(srv) = srv_opt {
-                srv.update_snapshot(admin).await;
-            }
-        }
     }
 
     async fn shutdown_all(&self) {
@@ -419,15 +397,6 @@ impl DaemonInner {
         }
 
         self.endpoint_mgr.shutdown_all().await;
-
-        let admin_opt = self
-            .admin_ui
-            .write()
-            .expect("admin_ui lock poisoned")
-            .take();
-        if let Some(admin) = admin_opt {
-            admin.shutdown_ref().await;
-        }
 
         #[cfg(unix)]
         {

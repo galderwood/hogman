@@ -11,8 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added interactive `hogman vt100 [--pen <slug>] [--refresh-secs <n>]` TUI with a top multi-pen switcher bar (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, bare `1`..`9` when the prompt is empty and no confirmation is pending, or `/pen <slug>`) displaying active pen highlight and per-pen pending approval badges.
   - Added ANSI/BiDi control sanitization (`sanitize_single_line` / `sanitize_multiline`), `NO_COLOR` monochrome fallback, slash commands (`/help`, `/status`, `/sync`, `/doctor`, `/pen`, `/approve`, `/share`, `/unshare`, `/kick`, `/open`, `/close`, `/quit`), and explicit confirmation gates (`SERVER` for server approvals, `y`/`KICK` for revocations, `y` for SAS-verified door knocks).
   - Wired `LiveDoorController` on top of the reusable `ops::door::DoorSession` engine for live heartbeats, knock polling, FIFO SAS verification prompts, and guaranteed door close on `/close`, `Ctrl-C`, and `/quit`.
+- **Terminal-first `hogman vt100` console refresh (`hogman-cli`):**
+  - Updated `hogman vt100` to the `HÖGMAN VT100` terminal-first layout with a 2-line header and pen tabs, a slim `Messages`/`Running` rail, a `Ctrl-A` / `/admin` overlay with safe selection and dynamic mouse capture disabled during confirmation prompts, post-draw validated OSC 8 HTTPS links (`tui/osc8.rs`), and `N1`–`N4` display/interaction fixes.
+- **Global `--verbose` flag (`hogman-cli`):**
+  - Added `--verbose` to display detailed protocol and service plumbing output where commands emit concise summaries by default.
+- **Re-exported `hogman_dag::DOOR_DEVICE_ADD_PADDED_LEN` (`hogman-dag`).**
 
 ### Changed
+- **`hogman init` UX polish (`hogman-cli`):**
+  - Added an existing-pen heads-up with a default handle suggestion, cleaner vertical spacing, a concise `✓` summary (moving `GroupID`, `seq` commit notes, and full service paths behind `--verbose`), and clear `"Ready!"` next steps.
 - **`hogman update` automatic background service restart (`hogman-cli`):**
   - After installing an updated binary, `hogman update` now restarts running `hogman-daemon` / `hogman-hostd` services (non-fatal warnings on failure; skipped under `HOGMAN_NO_SERVICE` or non-default state directories).
 - **Zero-`unsafe` CLI handoff listener (`hogman-cli`):**
@@ -25,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added a cancelable 3-second post-approval close delay (`DOOR_POST_APPROVE_CLOSE_DELAY`) before `close_door` when approving a knock hits the 10-knock lifetime cap in both `hogman open` and `hogman vt100`, so joiners polling every 1.2s reliably read their terminal result (`I-135` R2-1).
 - **`hogman init` pre-persist recovery phrase guard (`hogman-cli`):**
   - Guarded emission of the 24-word recovery phrase so it is never printed before local state persistence completes.
+
+### Removed
+- **Retired Local Admin UI (`hogman-cli`):**
+  - Removed `hogman admin` (including `--no-open` and `--logout-all`), `hogman daemon --admin`, `admin_ui/`, `cookie_filter`, `admin_logout_epoch`, `daemon/{executor,prompt_prep}.rs`, and the `tokio-websockets` dependency from `hogman-cli` (moved `futures-util` to `[dev-dependencies]`). Removed CLI invocations and flags are now rejected by `clap`. Use `hogman vt100` for interactive pen management.
 
 ## [0.2.3]
 

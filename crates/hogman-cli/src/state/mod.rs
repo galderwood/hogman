@@ -29,7 +29,6 @@ pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly,
 };
-pub use fs_security::{bump_admin_logout_epoch, read_admin_logout_epoch};
 #[cfg(unix)]
 pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 pub use invites::{PendingInviteRecord, list_pending_invites};

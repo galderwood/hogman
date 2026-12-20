@@ -254,7 +254,6 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "sync"],
         vec!["hogman", "hostd", "init-config"],
         vec!["hogman", "hostd", "init-config", "--no-acme"],
-        vec!["hogman", "admin", "--no-open"],
         vec![
             "hogman",
             "share",
@@ -285,7 +284,6 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec!["hogman", "share", "list", "--pen", "homelab"],
         vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
-        vec!["hogman", "admin", "--logout-all"],
         vec![
             "hogman",
             "approve",
@@ -370,7 +368,6 @@ fn clap_parses_all_v2_subcommands() {
             "--rollback-to-seq",
             "3",
         ],
-        vec!["hogman", "admin"],
         vec!["hogman", "doctor"],
         vec!["hogman", "native-host"],
         vec![
@@ -420,7 +417,7 @@ fn clap_parses_all_v2_subcommands() {
             "--releases-base-url",
             "https://github.com/galderwood/hogman/releases",
         ],
-        vec!["hogman", "daemon", "--admin"],
+        vec!["hogman", "daemon"],
     ] {
         assert!(
             Cli::try_parse_from(argv.clone()).is_ok(),
@@ -463,6 +460,11 @@ fn clap_parses_all_v2_subcommands() {
             "nas",
             "--no-auto-renew",
         ],
+        // Retired local Admin UI command and daemon flag must be rejected (#4904).
+        vec!["hogman", "admin"],
+        vec!["hogman", "admin", "--no-open"],
+        vec!["hogman", "admin", "--logout-all"],
+        vec!["hogman", "daemon", "--admin"],
     ] {
         assert!(
             Cli::try_parse_from(argv.clone()).is_err(),
@@ -877,27 +879,6 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pairing_code_suppressed_on_non_tty_stdout_and_shown_on_tty() {
-    use super::runtime::render_pairing_code_notice;
-
-    let code = "ABCD-EFGH-IJKL-MNOP";
-    let non_tty_admin = render_pairing_code_notice(code, Some(120), false);
-    assert!(!non_tty_admin.contains(code));
-    assert!(non_tty_admin.contains("Pairing code suppressed on non-TTY stdout"));
-
-    let non_tty_daemon = render_pairing_code_notice(code, None, false);
-    assert!(!non_tty_daemon.contains(code));
-    assert!(non_tty_daemon.contains("Pairing code suppressed on non-TTY stdout"));
-
-    let tty_admin = render_pairing_code_notice(code, Some(120), true);
-    assert!(tty_admin.contains(code));
-    assert!(tty_admin.contains("120s"));
-
-    let tty_daemon = render_pairing_code_notice(code, None, true);
-    assert!(tty_daemon.contains(code));
 }
 
 #[test]
@@ -3214,9 +3195,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
 }
 
 #[tokio::test]
-async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_open_policy() {
-    use std::ffi::OsStr;
-
+async fn dashboard_snapshot_reflects_live_daemon_proxy_ports() {
     use crate::native_host::{
         DaemonSnapshotSource, NativeHostSnapshot, NativePenEntry, SnapshotFuture,
     };
@@ -3258,46 +3237,23 @@ async fn standalone_admin_snapshot_reflects_live_daemon_proxy_ports_and_auto_ope
     .await
     .expect("offline init succeeds");
 
+    let mut store = ClientStore::open(state_dir.clone()).expect("open store");
+
     // 1. Live daemon serving `livepen` on port 50913 -> AdminDashboardSnapshot shows `Some(50913)`!
     let live_src = MockDaemonSource(Ok(NativeHostSnapshot::v2(vec![
         NativePenEntry::new("livepen", DEFAULT_PEN_APEX, 50913, true).unwrap(),
     ])));
-    let snap = super::runtime::build_standalone_admin_snapshot(&state_dir, &live_src)
-        .await
-        .expect("build standalone admin snapshot");
+    let live_ports = super::runtime::fetch_live_daemon_proxy_ports(&store, &live_src).await;
+    let snap = crate::daemon::build_admin_dashboard_snapshot(&mut store, &live_ports);
     assert_eq!(snap.pens.len(), 1);
     assert_eq!(snap.pens[0].pen_slug, "livepen");
     assert_eq!(snap.pens[0].proxy_port, Some(50913));
 
     // 2. Unreachable daemon -> falls back gracefully to `None` without erroring!
     let down_src = MockDaemonSource(Err("daemon not running".to_owned()));
-    let down_snap = super::runtime::build_standalone_admin_snapshot(&state_dir, &down_src)
-        .await
-        .expect("graceful fallback when daemon is stopped");
+    let down_ports = super::runtime::fetch_live_daemon_proxy_ports(&store, &down_src).await;
+    let down_snap = crate::daemon::build_admin_dashboard_snapshot(&mut store, &down_ports);
     assert_eq!(down_snap.pens[0].proxy_port, None);
-
-    // 3. Auto-open browser gating: respects `--no-open`, non-TTY, and SSH sessions.
-    assert!(super::runtime::should_auto_open_admin_browser(
-        false, true, None, None
-    ));
-    assert!(!super::runtime::should_auto_open_admin_browser(
-        true, true, None, None
-    ));
-    assert!(!super::runtime::should_auto_open_admin_browser(
-        false, false, None, None
-    ));
-    assert!(!super::runtime::should_auto_open_admin_browser(
-        false,
-        true,
-        Some(OsStr::new("10.0.0.1 12345 10.0.0.2 22")),
-        None
-    ));
-    assert!(!super::runtime::should_auto_open_admin_browser(
-        false,
-        true,
-        None,
-        Some(OsStr::new("/dev/pts/0"))
-    ));
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }

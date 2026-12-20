@@ -1510,7 +1510,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "tokio-websockets",
  "tracing",
  "tracing-subscriber",
  "url",

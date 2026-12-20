@@ -1905,40 +1905,6 @@ fn host_shares_pins_and_local_seq_enforce_monotonicity_and_reset_on_gmk_rotation
 }
 
 #[test]
-fn admin_logout_epoch_increments_atomically_and_rejects_symlinks() {
-    let dir = temp_dir("admin-logout-epoch");
-    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 0);
-    assert_eq!(bump_admin_logout_epoch(&dir).unwrap(), 1);
-    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 1);
-    assert_eq!(bump_admin_logout_epoch(&dir).unwrap(), 2);
-    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 2);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let path = dir.join("admin_logout_epoch");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        // Overly permissive mode (0644) fails closed on read!
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_admin_logout_epoch(&dir).is_err());
-
-        // Symlink fails closed on both read and bump!
-        std::fs::remove_file(&path).unwrap();
-        let target = dir.join("decoy");
-        std::fs::write(&target, "99\n").unwrap();
-        symlink(&target, &path).unwrap();
-        assert!(read_admin_logout_epoch(&dir).is_err());
-        assert!(bump_admin_logout_epoch(&dir).is_err());
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reject_rollback() {
     use hogman_dag::{GrantId, HostShareEntry, HostShareKind};
 

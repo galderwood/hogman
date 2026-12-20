@@ -5,13 +5,10 @@
 //!   `iroh` (`ALPN_WEB`) with live [`DynamicShareHostResolver`] and peer Layer-0 gossip
 //! - Zero-cloud-kill-switch [`Layer0RevocationVerifier`] and signed SSE `/watch` +
 //!   periodic reconciliation loop
-//! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot`
-//!   publishing + [`LiveAdminActionExecutor`] for the Local Admin UI.
+//! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
 mod autorenew;
-mod executor;
 mod pending;
-mod prompt_prep;
 mod reconcile;
 mod resolver;
 mod revocation;
@@ -36,14 +33,17 @@ pub use autorenew::{
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
 };
-pub use executor::LiveAdminActionExecutor;
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
     VerifiedAuthorityRoutes, extract_recent_gossip_cbor,
 };
 pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
-pub use snapshots::{build_admin_dashboard_snapshot, build_native_host_snapshot};
+pub use snapshots::{
+    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
+    AdminPenView, AdminShareView, AdminSubPenView, build_admin_dashboard_snapshot,
+    build_native_host_snapshot,
+};
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
 
 /// Default background reconciliation interval for each active pen (30 seconds).

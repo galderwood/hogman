@@ -2,8 +2,7 @@
 //! - Anti-hijack share pinning (`#4395`): Host B with valid CertGrant NEVER hijacks Host A's share
 //! - SSE `event: host_shares` waking daemon sync
 //! - Owner & `SubPenAdmin` local-only `0600` automatic `CertGrant` renewal (`#4416`, `#4433` #4)
-//! - `ApproveDevice` `--server` prompt text (`*.<pen_apex>` 90 days) & Admin UI zero auto-renew
-//! - `<= 14d` expiring `CertGrant` warnings and `auto_renew_audit` in Admin UI snapshots.
+//! - `<= 14d` expiring `CertGrant` warnings and `auto_renew_audit` in snapshots.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,10 +22,6 @@ use hogman_dag::{
 
 use crate::mock_registry::MockRegistry;
 
-use crate::admin_ui::{
-    AdminActionExecutor, AdminActionPromptInput, ApproveInviteActionRequest,
-    IssueCertGrantActionRequest,
-};
 use crate::ops::{
     self, ApproveCommitOptions, PenTarget, SubpenTargetSelector,
     commit_approve_invite_with_options, create_invite, create_subpen, grant_subpen_admin,
@@ -44,7 +39,6 @@ use super::autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, CandidateDecision, apply_committed_renewal_locally,
     collect_expiring_cert_grants, evaluate_candidate_under_lock, run_autorenew_pass_for_pen,
 };
-use super::executor::LiveAdminActionExecutor;
 use super::resolver::LivePenRouteTable;
 use super::snapshots::build_admin_dashboard_snapshot;
 use super::sync_loop::{SseEvent, SseLineParser, should_wake_sync};
@@ -671,12 +665,12 @@ async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unau
 }
 
 #[tokio::test]
-async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_autorenew() {
+async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     let fx = DaemonFixture::setup().await;
-    let srv_dir = fx.root.join("srv-ui");
+    let srv_dir = fx.root.join("srv-snap");
     std::fs::create_dir_all(&srv_dir).unwrap();
 
-    // Prepare a pending --server invite submission.
+    // Enroll a --server host via standard ops (gets auto 90-day RootPen CertGrant).
     let (inv_id, srv_pk) = {
         let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
@@ -690,7 +684,7 @@ async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_
         let srv_kem = HybridKemKeyPair::generate().unwrap();
         store_device_hybrid_kem(&srv_kc, fx.group_id, &srv_kem).unwrap();
         let srv_ek = srv_kem.public_key().unwrap();
-        let meta = InviteSubmissionMeta::new("srv1", "nas-ui", true).unwrap();
+        let meta = InviteSubmissionMeta::new("srv1", "nas-snap", true).unwrap();
         let sub = InviteSubmission::create(
             &secret,
             fx.group_id,
@@ -712,50 +706,34 @@ async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_
         (inv.invite_id, srv_sk.public_key())
     };
 
-    let exec = LiveAdminActionExecutor::standalone(fx.owner_dir.clone(), true);
-    let approve_req = ApproveInviteActionRequest {
-        pen: "myfarm".to_owned(),
-        invite_id: inv_id.to_hex(),
-        override_handle: None,
-        downgrade_to_personal: false,
-        pinned_device_pubkey_hex: Some(srv_pk.to_hex()),
-    };
-    let prepared = exec
-        .prepare_action_prompt(AdminActionPromptInput::ApproveInvite(&approve_req))
-        .await
-        .unwrap();
-    assert!(prepared.prompt.requires_server_confirm);
-    assert!(
-        prepared
-            .prompt
-            .summary
-            .contains("and grant certificates for *.pens.example for 90 days"),
-        "expected 90-day wildcard cert warning in prompt summary, got: {}",
-        prepared.prompt.summary
-    );
-
-    // Execute approve_invite + issue_cert_grant via Admin UI executor -> MUST NEVER set auto_renew_grants (#4416)!
-    let _ = exec.approve_invite(approve_req).await.unwrap();
-    let _ = exec
-        .issue_cert_grant(IssueCertGrantActionRequest {
-            pen: "myfarm".to_owned(),
-            host_pubkey: srv_pk.to_hex(),
-            subpen: None,
-            scope_salt: None,
-            ttl_days: Some(10),
-            offline: Some(false),
-        })
-        .await
-        .unwrap();
-
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let rec = store.get_pen(&fx.group_id).unwrap().clone();
-    assert!(
-        rec.auto_renew_grants.is_empty(),
-        "#4416: Admin UI MUST NEVER populate local auto_renew_grants"
-    );
+    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let prepared = prepare_approve_invite(
+        &mut store,
+        &kc,
+        "myfarm",
+        &inv_id.to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = commit_approve_invite_with_options(
+        &mut store,
+        &kc,
+        &prepared,
+        &ApproveCommitOptions {
+            add_to_subpens: Vec::new(),
+            no_auto_renew: true,
+        },
+        true,
+    )
+    .await
+    .unwrap();
 
-    // Verify collect_expiring_cert_grants & snapshot warn when only <= 14d remains.
+    // Verify collect_expiring_cert_grants warns when only <= 14d remains.
+    let rec = store.get_pen(&fx.group_id).unwrap().clone();
     let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
     let near_exp = unix_now_secs() + 80 * 86_400; // 10 days before the 90-day auto grant expires
     let expiring = collect_expiring_cert_grants(&st, &rec, near_exp);
@@ -763,7 +741,6 @@ async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_
     assert_eq!(expiring[0].host_pubkey, srv_pk);
 
     // Issue a fresh 90-day grant via CLI ops (default auto_renew=false) and verify at `now` it is NOT expiring.
-    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
     let _ = issue_cert_grant(
         &mut store,
         &kc,

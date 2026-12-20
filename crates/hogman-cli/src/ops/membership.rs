@@ -1,5 +1,5 @@
 //! Reusable Layer-0 membership revocation (`kick_devices` / `kick_device`) and device
-//! fingerprint formatting shared between `hogman` CLI commands and `AdminUiServer`
+//! fingerprint formatting shared between `hogman` CLI commands and `hogman vt100`
 //! (`#4664`, `#4665` §5, `#4680` §4).
 
 use std::collections::BTreeSet;

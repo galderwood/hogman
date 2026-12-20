@@ -14,10 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::Ed25519PublicKey;
 
-use crate::admin_ui::{AdminDashboardSnapshot, AdminPenView};
 use crate::cli::{PenStatusView, StatusReport, build_status_report};
 use crate::config::HogmanConfig;
-use crate::daemon::build_admin_dashboard_snapshot;
+use crate::daemon::{AdminDashboardSnapshot, AdminPenView, build_admin_dashboard_snapshot};
 use crate::native_host::DaemonSnapshotSource;
 use crate::ops::{PreparedApproveInvite, list_verified_pending_approvals};
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
@@ -30,6 +29,9 @@ pub const MAX_LOG_LINES: usize = 500;
 
 /// Maximum number of submitted commands retained in input history.
 pub const MAX_HISTORY_LEN: usize = 100;
+
+/// Maximum UTF-8 byte length permitted in the prompt input buffer (`N3`).
+pub const MAX_INPUT_BYTES: usize = 4096;
 
 /// Minimum delay after installing a confirmation prompt before Enter is accepted, preventing
 /// accidental approval by a held or queued Enter keypress.
@@ -123,6 +125,27 @@ pub struct TuiSnapshot {
     pub last_refresh_unix: i64,
 }
 
+/// Section grouping inside the on-demand `Ctrl-A` / `/admin` overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminOverlaySection {
+    Members,
+    Shares,
+    PendingApprovals,
+}
+
+/// One selectable row in the `Ctrl-A` / `/admin` overlay.
+///
+/// Selecting a row with `Enter` or a mouse click strictly fills `state.input` with
+/// `command_template`; it NEVER executes or confirms any action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOverlayEntry {
+    pub section: AdminOverlaySection,
+    pub tag: &'static str,
+    pub primary: String,
+    pub secondary: Option<String>,
+    pub command_template: String,
+}
+
 /// Mutable in-memory state owned by the `hogman vt100` event loop.
 #[derive(Debug, Clone)]
 pub struct TuiState {
@@ -132,11 +155,15 @@ pub struct TuiState {
     pub log_lines: Vec<LogLine>,
     pub input: String,
     pub cursor: usize,
+    input_cap_warned: bool,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
     pub history_draft: Option<String>,
     pub pending_confirm: Option<PendingConfirmation>,
     pub confirm_installed_at: Option<Instant>,
+    pub in_flight_commit: Option<&'static str>,
+    pub admin_overlay_open: bool,
+    pub admin_selected: usize,
     pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
     pub scroll_offset: usize,
     pub should_quit: bool,
@@ -153,11 +180,15 @@ impl TuiState {
             log_lines: Vec::new(),
             input: String::new(),
             cursor: 0,
+            input_cap_warned: false,
             history: Vec::new(),
             history_index: None,
             history_draft: None,
             pending_confirm: None,
             confirm_installed_at: None,
+            in_flight_commit: None,
+            admin_overlay_open: false,
+            admin_selected: 0,
             queued_door_knocks: VecDeque::new(),
             scroll_offset: 0,
             should_quit: false,
@@ -194,8 +225,10 @@ impl TuiState {
     /// Deterministic clock variant of [`Self::install_confirmation`] for unit tests.
     pub fn install_confirmation_at(&mut self, confirm: PendingConfirmation, now: Instant) {
         self.pending_confirm = Some(confirm);
+        self.admin_overlay_open = false;
         self.input.clear();
         self.cursor = 0;
+        self.input_cap_warned = false;
         self.history_index = None;
         self.history_draft = None;
         self.confirm_installed_at = Some(now);
@@ -338,6 +371,72 @@ impl TuiState {
             .find(|p| p.pen_slug == slug)
     }
 
+    /// Returns `true` if the local device is an owner of the currently active pen.
+    pub fn is_active_pen_owner(&self) -> bool {
+        self.active_pen_status().is_some_and(|s| s.is_owner)
+    }
+
+    /// Returns `true` if the local device is an owner of `pen_slug`.
+    pub fn is_pen_owner(&self, pen_slug: &str) -> bool {
+        self.snapshot
+            .status
+            .as_ref()
+            .and_then(|st| st.pens.iter().find(|p| p.pen_slug == pen_slug))
+            .is_some_and(|p| p.is_owner)
+    }
+
+    /// Opens the on-demand admin overlay (ignored while a confirmation prompt is active).
+    pub fn open_admin_overlay(&mut self) -> bool {
+        if self.pending_confirm.is_some() {
+            return false;
+        }
+        self.admin_overlay_open = true;
+        let len = build_admin_overlay_entries(self).len();
+        if len == 0 {
+            self.admin_selected = 0;
+        } else {
+            self.admin_selected = self.admin_selected.min(len - 1);
+        }
+        true
+    }
+
+    /// Closes the on-demand admin overlay.
+    pub fn close_admin_overlay(&mut self) {
+        self.admin_overlay_open = false;
+    }
+
+    /// Moves admin overlay selection up by one row.
+    pub fn admin_select_prev(&mut self) {
+        self.admin_selected = self.admin_selected.saturating_sub(1);
+    }
+
+    /// Moves admin overlay selection down by one row, clamped to available entries.
+    pub fn admin_select_next(&mut self) {
+        let len = build_admin_overlay_entries(self).len();
+        if len == 0 {
+            self.admin_selected = 0;
+        } else {
+            self.admin_selected = (self.admin_selected + 1).min(len - 1);
+        }
+    }
+
+    /// Fills `self.input` with `text` (capped to [`MAX_INPUT_BYTES`] on a UTF-8 boundary) and
+    /// moves the cursor to the end without submitting.
+    pub fn set_input_text(&mut self, mut text: String) {
+        if text.len() > MAX_INPUT_BYTES {
+            let mut end = MAX_INPUT_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        self.input = text;
+        self.cursor = self.input.len();
+        self.input_cap_warned = false;
+        self.history_index = None;
+        self.history_draft = None;
+    }
+
     /// Returns all known pen slugs in sorted order from the dashboard snapshot.
     pub fn pen_slugs(&self) -> Vec<&str> {
         self.snapshot
@@ -358,6 +457,7 @@ impl TuiState {
             .any(|p| p.pen_slug == slug)
         {
             self.active_pen = Some(slug.to_owned());
+            self.admin_selected = 0;
             true
         } else {
             false
@@ -368,6 +468,7 @@ impl TuiState {
     pub fn select_pen_index(&mut self, index: usize) -> Option<String> {
         let slug = self.snapshot.dashboard.pens.get(index)?.pen_slug.clone();
         self.active_pen = Some(slug.clone());
+        self.admin_selected = 0;
         Some(slug)
     }
 
@@ -386,6 +487,7 @@ impl TuiState {
         };
         let slug = pens[next_idx].pen_slug.clone();
         self.active_pen = Some(slug.clone());
+        self.admin_selected = 0;
         Some(slug)
     }
 
@@ -404,6 +506,7 @@ impl TuiState {
         };
         let slug = pens[prev_idx].pen_slug.clone();
         self.active_pen = Some(slug.clone());
+        self.admin_selected = 0;
         Some(slug)
     }
 
@@ -418,11 +521,24 @@ impl TuiState {
         }
     }
 
-    /// Inserts one character at `self.cursor` (UTF-8 boundary safe).
-    pub fn insert_char(&mut self, ch: char) {
+    /// Inserts one character at `self.cursor` (UTF-8 boundary safe), enforcing
+    /// [`MAX_INPUT_BYTES`]. Emits at most one warning until space is freed or input is reset.
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        if self.input.len().saturating_add(ch.len_utf8()) > MAX_INPUT_BYTES {
+            if !self.input_cap_warned {
+                self.input_cap_warned = true;
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("Input limit reached ({MAX_INPUT_BYTES} bytes)."),
+                );
+            }
+            return false;
+        }
         let idx = self.cursor.min(self.input.len());
         self.input.insert(idx, ch);
         self.cursor = idx + ch.len_utf8();
+        self.input_cap_warned = false;
+        true
     }
 
     /// Deletes the character immediately before `self.cursor`.
@@ -436,6 +552,7 @@ impl TuiState {
             .map_or(0, |(i, _)| i);
         self.input.replace_range(prev..self.cursor, "");
         self.cursor = prev;
+        self.input_cap_warned = false;
     }
 
     /// Deletes the character at `self.cursor`.
@@ -448,6 +565,7 @@ impl TuiState {
             .next()
             .map_or(self.input.len(), |c| self.cursor + c.len_utf8());
         self.input.replace_range(self.cursor..next, "");
+        self.input_cap_warned = false;
     }
 
     /// Moves the input cursor one UTF-8 character left.
@@ -484,6 +602,7 @@ impl TuiState {
     /// Takes the current input line, resets the buffer/cursor/history navigation, and returns it.
     pub fn take_input(&mut self) -> String {
         self.cursor = 0;
+        self.input_cap_warned = false;
         self.history_index = None;
         self.history_draft = None;
         std::mem::take(&mut self.input)
@@ -555,6 +674,132 @@ impl TuiState {
     /// Pins the output log back to the bottom.
     pub fn scroll_bottom(&mut self) {
         self.scroll_offset = 0;
+    }
+}
+
+fn format_command_arg(sanitized: &str) -> String {
+    let needs_quotes = sanitized.is_empty()
+        || sanitized
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if !needs_quotes {
+        return sanitized.to_owned();
+    }
+    let mut out = String::with_capacity(sanitized.len() + 2);
+    out.push('"');
+    for ch in sanitized.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Builds the ordered selectable rows shown in the on-demand `Ctrl-A` / `/admin` overlay.
+///
+/// Security invariants:
+/// - Never includes 6-digit verify codes for pending approvals (`B1`).
+/// - Pending approvals are shown only when the local device is an owner of the active pen.
+/// - Every display string is sanitized via [`sanitize_single_line`].
+pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
+    let mut entries = Vec::new();
+    if let Some(pen) = state.active_pen_view() {
+        for m in &pen.members {
+            let handle = sanitize_single_line(&m.handle);
+            let device = sanitize_single_line(&m.device_name);
+            let tag = if m.is_host { "[SRV]" } else { "[DEV]" };
+            let command_template = if device.is_empty() {
+                format!("/kick {}", format_command_arg(&handle))
+            } else {
+                format!(
+                    "/kick {} --device {}",
+                    format_command_arg(&handle),
+                    format_command_arg(&device)
+                )
+            };
+            entries.push(AdminOverlayEntry {
+                section: AdminOverlaySection::Members,
+                tag,
+                primary: handle,
+                secondary: (!device.is_empty()).then_some(device),
+                command_template,
+            });
+        }
+        for s in &pen.shares {
+            let slug = sanitize_single_line(&s.share_slug);
+            let name = sanitize_single_line(&s.display_name);
+            let tag = share_tag(s.cert_status.as_deref());
+            let command_template = match s.subpen_slug.as_deref() {
+                Some(sub) => {
+                    let clean_sub = sanitize_single_line(sub);
+                    format!(
+                        "/unshare {} --subpen {}",
+                        format_command_arg(&slug),
+                        format_command_arg(&clean_sub)
+                    )
+                }
+                None => format!("/unshare {}", format_command_arg(&slug)),
+            };
+            let secondary = (!name.is_empty() && name != slug).then_some(name);
+            entries.push(AdminOverlayEntry {
+                section: AdminOverlaySection::Shares,
+                tag,
+                primary: slug,
+                secondary,
+                command_template,
+            });
+        }
+    }
+    if state.is_active_pen_owner() {
+        for item in &state.snapshot.pending_approvals {
+            let handle = sanitize_single_line(&item.handle);
+            let device = sanitize_single_line(&item.device_name);
+            let role = if item.approved_is_host {
+                "SERVER"
+            } else {
+                "personal"
+            };
+            let prefix =
+                sanitize_single_line(&item.invite_id_hex[..12.min(item.invite_id_hex.len())]);
+            entries.push(AdminOverlayEntry {
+                section: AdminOverlaySection::PendingApprovals,
+                tag: if item.approved_is_host {
+                    "[REQ!]"
+                } else {
+                    "[REQ]"
+                },
+                primary: format!("{handle} ({role})"),
+                secondary: Some(format!("{device} · invite={prefix}")),
+                command_template: "/approve ".to_owned(),
+            });
+        }
+    }
+    entries
+}
+
+fn share_tag(cert_status: Option<&str>) -> &'static str {
+    match cert_status {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("tcp") {
+                "[TCP]"
+            } else if lower.contains("udp") {
+                "[UDP]"
+            } else if lower.contains("ready") || lower.contains("valid") || lower.contains("active")
+            {
+                "[TLS]"
+            } else if lower.contains("mint") || lower.contains("pending") || lower.contains("wait")
+            {
+                "[MNT]"
+            } else if lower.contains("err") || lower.contains("fail") || lower.contains("limit") {
+                "[ERR]"
+            } else {
+                "[WEB]"
+            }
+        }
+        None => "[---]",
     }
 }
 

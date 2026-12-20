@@ -2,13 +2,6 @@
 //! - Blind `CONNECT` proxy: real PQ TLS + fragmented multi-record 2.4 KiB PQ `ClientHello`
 //!   SNI pinning, trailing / TLS 1.3 0-RTT raw byte preservation, SNI mismatch reject,
 //!   >16 KiB / >16 records / non-443 / multi-label / wrong pen / plain `GET` reject
-//! - Pre-`hyper` streaming `Cookie:` discard filter: real 800 KiB `Cookie:` bomb over
-//!   loopback TCP returns `200 OK` (NOT `431`), while 20 KiB non-Cookie header & >2 MiB
-//!   Cookie bomb are cleanly rejected
-//! - Direct `http://127.0.0.1:<ephemeral>/` Admin UI: exact `Host` pinning, security headers
-//!   (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`, no `Set-Cookie`), `Sec-Fetch-Site`
-//!   enforcement, 5-attempt global lockout invalidating pairing code, valid pairing -> Bearer ->
-//!   `/api/status` + `/api/ws` first-frame auth, `OwnerConfirmGate` gating high-privilege ops
 //! - Read-only Native Messaging host (`u32 LE` framing + `0600` Unix socket ownership +
 //!   mutation rejection + insecure-mode/symlink rejection)
 //! - Static 1-line PAC exact-suffix routing
@@ -19,20 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use data_encoding::BASE64;
-use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
-use tokio_websockets::{ClientBuilder, Message};
 
-use hogman_cli::admin_ui::{
-    AdminDashboardSnapshot, AdminPenView, AdminUiConfig, AdminUiServer, DenyAllOwnerConfirmGate,
-    OwnerConfirmDecision, OwnerConfirmGate, OwnerMutationKind, OwnerMutationRequest,
-};
 use hogman_cli::blind_proxy::{
     BlindConnectProxy, BlindProxyConfig, BlindProxyError, BoxedPenTunnelStream, DialFuture,
     PenTunnelDialer,
@@ -44,7 +30,9 @@ use hogman_cli::native_host::{
     NativeErrorResponse, NativeHostSnapshot, NativePenEntry, read_native_frame,
     run_native_host_loop, write_native_frame,
 };
-use hogman_cli::pac::{FAIL_CLOSED_PAC_PROXY, PacPenEntry, evaluate_pac_route, generate_static_pac};
+use hogman_cli::pac::{
+    FAIL_CLOSED_PAC_PROXY, PacPenEntry, evaluate_pac_route, generate_static_pac,
+};
 use hogman_dag::names::ShareLabel;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::game::{UdpFragmenter, UdpReassembler, enforce_server_direct_only};
@@ -278,7 +266,10 @@ async fn gate3_blind_proxy_fragmented_2400b_pq_client_hello_and_0rtt_verbatim_fl
         .expect("connect proxy");
     let connect_req = "CONNECT PHOTOS--MYFARM.PENS.EXAMPLE:443 HTTP/1.1\r\nHost: PHOTOS--MYFARM.PENS.EXAMPLE:443\r\n\r\n";
     let head = send_raw_http_and_read_head(&mut client, connect_req.as_bytes()).await;
-    assert!(head.starts_with("HTTP/1.1 200"), "unexpected response: {head}");
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "unexpected response: {head}"
+    );
 
     // Drip-feed the fragmented PQ ClientHello + trailing 0-RTT bytes in irregular 173-byte TCP chunks.
     for chunk in fragmented_records.chunks(173) {
@@ -287,7 +278,10 @@ async fn gate3_blind_proxy_fragmented_2400b_pq_client_hello_and_0rtt_verbatim_fl
     }
 
     let mut ack = [0u8; 15];
-    client.read_exact(&mut ack).await.expect("read upstream ack");
+    client
+        .read_exact(&mut ack)
+        .await
+        .expect("read upstream ack");
     assert_eq!(&ack, b"UPSTREAM_ACK_OK");
 
     upstream_task.await.expect("upstream task");
@@ -482,315 +476,6 @@ async fn gate3_blind_proxy_rejects_sni_mismatch_oversized_records_bad_targets_an
         "upstream dialer must NEVER be called for any rejected request"
     );
     proxy.shutdown().await;
-}
-
-#[tokio::test]
-async fn gate3_admin_ui_800_kib_cookie_bomb_returns_200_and_20_kib_non_cookie_rejected() {
-    let server = AdminUiServer::start(AdminUiConfig::default())
-        .await
-        .expect("start admin ui");
-    let port = server.local_addr().port();
-
-    // 1. Real 800 KiB Cookie: bomb sent over loopback TCP MUST succeed with 200 OK (NOT 431!).
-    let huge_cookie = "c".repeat(800 * 1024);
-    let bomb_req = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: localdev={huge_cookie}\r\nConnection: close\r\n\r\n"
-    );
-    let resp = raw_http_exchange(server.local_addr(), bomb_req.as_bytes())
-        .await
-        .expect("800 KiB cookie bomb exchange");
-    assert!(
-        resp.starts_with("HTTP/1.1 200 OK"),
-        "800 KiB Cookie bomb must return 200 OK (not 431), got head: {}",
-        resp.lines().next().unwrap_or("")
-    );
-    assert!(resp.contains("Hogman V2 Local Admin"));
-
-    // 2. Real 20 KiB non-Cookie header MUST be rejected cleanly (never 200 OK).
-    let huge_non_cookie = "x".repeat(20 * 1024);
-    let bad_req = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Huge: {huge_non_cookie}\r\nConnection: close\r\n\r\n"
-    );
-    let bad_resp = raw_http_exchange(server.local_addr(), bad_req.as_bytes()).await;
-    if let Ok(body) = bad_resp {
-        assert!(
-            !body.starts_with("HTTP/1.1 200"),
-            "20 KiB non-Cookie header must never succeed with 200 OK"
-        );
-    }
-
-    // 3. Real 2.1 MiB Cookie bomb (exceeding 2 MiB discard cap) MUST be rejected cleanly.
-    let over_cap_cookie = "d".repeat(2 * 1024 * 1024 + 4096);
-    let over_req = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {over_cap_cookie}\r\nConnection: close\r\n\r\n"
-    );
-    let over_resp = raw_http_exchange(server.local_addr(), over_req.as_bytes()).await;
-    if let Ok(body) = over_resp {
-        assert!(
-            !body.starts_with("HTTP/1.1 200"),
-            ">2 MiB Cookie bomb must be rejected"
-        );
-    }
-
-    server.shutdown().await;
-}
-
-#[derive(Debug)]
-struct StaticApproveGate;
-
-impl OwnerConfirmGate for StaticApproveGate {
-    fn confirm(&self, _request: &OwnerMutationRequest) -> hogman_cli::admin_ui::ConfirmFuture<'_> {
-        Box::pin(async { OwnerConfirmDecision::Approved })
-    }
-}
-
-#[tokio::test]
-async fn gate3_admin_ui_security_headers_host_pin_lockout_ws_first_frame_and_owner_gate() {
-    let initial_snapshot = AdminDashboardSnapshot {
-        pens: vec![AdminPenView {
-            pen_slug: "myfarm".to_string(),
-            pen_apex: "pens.example".to_string(),
-            pen_name: "My Farm".to_string(),
-            status: "active".to_string(),
-            owner_epoch: 1,
-            gmk_epoch: 1,
-            head_seq: 3,
-            proxy_port: Some(54321),
-            members: Vec::new(),
-            subpens: Vec::new(),
-            shares: Vec::new(),
-            expiring_cert_grants: Vec::new(),
-            auto_renew_audit: Vec::new(),
-        }],
-        applied_mutations: Vec::new(),
-    };
-
-    let server = AdminUiServer::start(AdminUiConfig {
-        owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
-        initial_snapshot: initial_snapshot.clone(),
-        ..AdminUiConfig::default()
-    })
-    .await
-    .expect("start admin ui");
-    let addr = server.local_addr();
-    let port = addr.port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let initial_code = server.initial_pairing_code().to_string();
-
-    // 1. Exact Host pinning rejects DNS-rebinding / localhost Host headers.
-    for bad_host in [format!("localhost:{port}"), format!("evil.example:{port}")] {
-        let req = format!("GET / HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
-        let resp = raw_http_exchange(addr, req.as_bytes()).await.unwrap();
-        assert!(
-            resp.starts_with("HTTP/1.1 403"),
-            "expected 403 for Host={bad_host}, got {resp}"
-        );
-    }
-
-    // 2. Security headers present on GET / and zero Set-Cookie headers.
-    let get_home = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    let home_resp = raw_http_exchange(addr, get_home.as_bytes()).await.unwrap();
-    let home_lower = home_resp.to_ascii_lowercase();
-    assert!(home_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(home_lower.contains("x-frame-options: deny"));
-    assert!(home_lower.contains("frame-ancestors 'none'"));
-    assert!(home_lower.contains("default-src 'self'"));
-    assert!(home_lower.contains(&format!("connect-src 'self' ws://127.0.0.1:{port}")));
-    assert!(home_lower.contains("referrer-policy: no-referrer"));
-    assert!(home_lower.contains("cache-control: no-store"));
-    assert!(!home_lower.contains("set-cookie:"));
-
-    // 3. POST /api/login with Sec-Fetch-Site: cross-site rejected with 403.
-    let login_body = format!("{{\"code\":\"{initial_code}\"}}");
-    let cross_site_req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
-        login_body.len()
-    );
-    let cross_resp = raw_http_exchange(addr, cross_site_req.as_bytes())
-        .await
-        .unwrap();
-    assert!(cross_resp.starts_with("HTTP/1.1 403"), "got: {cross_resp}");
-
-    // 4. 5 global failed attempts across 5 distinct connections -> immediate invalidation!
-    let wrong_body = r#"{"code":"AAAA-AAAA-AAAA-AAAA"}"#;
-    for attempt in 1..=5 {
-        let req = format!(
-            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wrong_body}",
-            wrong_body.len()
-        );
-        let resp = raw_http_exchange(addr, req.as_bytes()).await.unwrap();
-        if attempt < 5 {
-            assert!(resp.starts_with("HTTP/1.1 401"), "attempt {attempt}: {resp}");
-        } else {
-            assert!(resp.starts_with("HTTP/1.1 429"), "attempt 5 lockout: {resp}");
-        }
-    }
-    assert!(server.is_pairing_locked_out());
-
-    // Previously valid initial code MUST now be rejected (invalidated)!
-    let old_code_req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
-        login_body.len()
-    );
-    let old_code_resp = raw_http_exchange(addr, old_code_req.as_bytes())
-        .await
-        .unwrap();
-    assert!(
-        old_code_resp.starts_with("HTTP/1.1 429"),
-        "invalidated code must be rejected, got: {old_code_resp}"
-    );
-
-    // 5. Force regeneration -> valid pairing code mints 256-bit Bearer token!
-    let fresh_code = server.regenerate_pairing_code().expect("regenerate");
-    let fresh_body = format!("{{\"code\":\"{}\"}}", &*fresh_code);
-    let ok_login_req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fresh_body}",
-        fresh_body.len()
-    );
-    let ok_login_resp = raw_http_exchange(addr, ok_login_req.as_bytes())
-        .await
-        .unwrap();
-    assert!(ok_login_resp.starts_with("HTTP/1.1 200 OK"));
-    let (_, body_str) = ok_login_resp.split_once("\r\n\r\n").unwrap();
-    let login_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
-    let token = login_json["token"].as_str().unwrap().to_string();
-    assert_eq!(token.len(), 64, "256-bit Bearer token must be 64 hex chars");
-
-    // 6. Authenticated GET /api/status succeeds with Bearer token, fails without it.
-    let unauthed = format!(
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
-    assert!(
-        raw_http_exchange(addr, unauthed.as_bytes())
-            .await
-            .unwrap()
-            .starts_with("HTTP/1.1 401")
-    );
-
-    let authed_status = format!(
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    );
-    let status_resp = raw_http_exchange(addr, authed_status.as_bytes())
-        .await
-        .unwrap();
-    assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(status_resp.contains("\"myfarm\""));
-
-    // 7. WebSocket /api/ws rejects token in URL query & cross-site, passes first-frame Bearer auth!
-    let ws_query_req = format!(
-        "GET /api/ws?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n\r\n",
-        BASE64.encode(b"0123456789abcdef")
-    );
-    assert!(
-        raw_http_exchange(addr, ws_query_req.as_bytes())
-            .await
-            .unwrap()
-            .starts_with("HTTP/1.1 400"),
-        "token in WS URL query MUST be rejected"
-    );
-
-    // Valid WS upgrade + first-frame auth via tokio-websockets ClientBuilder.
-    let ws_uri: http::Uri = format!("ws://127.0.0.1:{port}/api/ws").parse().unwrap();
-    let (mut ws_client, ws_resp) = ClientBuilder::from_uri(ws_uri)
-        .add_header(http::header::ORIGIN, http::HeaderValue::from_str(&origin).unwrap())
-        .unwrap()
-        .add_header(
-            http::HeaderName::from_static("sec-fetch-site"),
-            http::HeaderValue::from_static("same-origin"),
-        )
-        .unwrap()
-        .connect()
-        .await
-        .expect("ws connect");
-    assert_eq!(ws_resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
-
-    ws_client
-        .send(Message::text(format!(
-            "{{\"type\":\"auth\",\"token\":\"{token}\"}}"
-        )))
-        .await
-        .expect("send first-frame auth");
-    let first_reply = ws_client
-        .next()
-        .await
-        .expect("ws reply")
-        .expect("ws ok");
-    let reply_json: serde_json::Value =
-        serde_json::from_str(first_reply.as_text().unwrap()).unwrap();
-    assert_eq!(reply_json["type"], "auth_ok");
-    assert_eq!(reply_json["snapshot"]["pens"][0]["pen_slug"], "myfarm");
-
-    ws_client
-        .send(Message::text(r#"{"type":"ping"}"#))
-        .await
-        .expect("send ping");
-    let pong = ws_client.next().await.unwrap().unwrap();
-    assert!(pong.as_text().unwrap().contains("\"pong\""));
-    drop(ws_client);
-
-    // 8. High-privilege Owner mutation blocked without OwnerConfirmGate approval!
-    let mut_payload = serde_json::to_string(&OwnerMutationRequest {
-        kind: OwnerMutationKind::RevokeDevice,
-        pen_slug: "myfarm".to_string(),
-        target: "deadbeef".to_string(),
-        summary: "revoke stolen laptop".to_string(),
-        reactivated_devices: Vec::new(),
-        requires_server_confirm: false,
-        expected_verify_code: None,
-    })
-    .unwrap();
-    let mutate_req = format!(
-        "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mut_payload}",
-        mut_payload.len()
-    );
-    let deny_resp = raw_http_exchange(addr, mutate_req.as_bytes())
-        .await
-        .unwrap();
-    assert!(
-        deny_resp.starts_with("HTTP/1.1 403"),
-        "Owner mutation MUST be blocked when DenyAllOwnerConfirmGate denies: {deny_resp}"
-    );
-    server.shutdown().await;
-
-    // 9. Verify Owner mutation succeeds when explicit OwnerConfirmGate approves.
-    let approved_srv = AdminUiServer::start(AdminUiConfig {
-        owner_confirm_gate: Arc::new(StaticApproveGate),
-        initial_snapshot,
-        ..AdminUiConfig::default()
-    })
-    .await
-    .expect("start approved srv");
-    let p2 = approved_srv.local_addr().port();
-    let orig2 = format!("http://127.0.0.1:{p2}");
-    let body2 = format!("{{\"code\":\"{}\"}}", approved_srv.initial_pairing_code());
-    let login2 = raw_http_exchange(
-        approved_srv.local_addr(),
-        format!(
-            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{p2}\r\nOrigin: {orig2}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
-            body2.len()
-        )
-        .as_bytes(),
-    )
-    .await
-    .unwrap();
-    let tok2 = serde_json::from_str::<serde_json::Value>(login2.split_once("\r\n\r\n").unwrap().1)
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let ok_mut = raw_http_exchange(
-        approved_srv.local_addr(),
-        format!(
-            "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{p2}\r\nOrigin: {orig2}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {tok2}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mut_payload}",
-            mut_payload.len()
-        )
-        .as_bytes(),
-    )
-    .await
-    .unwrap();
-    assert!(ok_mut.starts_with("HTTP/1.1 200 OK"), "got: {ok_mut}");
-    assert!(ok_mut.contains("\"approved\":true"));
-    approved_srv.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1036,7 +721,9 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
 
     // 1. Verify local TCP game forwarding.
     let tcp_addr = tunnel.local_tcp_addr().expect("tcp addr");
-    let mut local_tcp = TcpStream::connect(tcp_addr).await.expect("connect local tcp");
+    let mut local_tcp = TcpStream::connect(tcp_addr)
+        .await
+        .expect("connect local tcp");
     local_tcp
         .write_all(b"MINECRAFT-TICK01")
         .await
@@ -1059,10 +746,11 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
         .await
         .expect("send 1300B udp");
     let mut rx_buf = vec![0u8; 2048];
-    let (rx_len, _) = tokio::time::timeout(Duration::from_secs(5), local_udp.recv_from(&mut rx_buf))
-        .await
-        .expect("udp echo timeout")
-        .expect("udp recv");
+    let (rx_len, _) =
+        tokio::time::timeout(Duration::from_secs(5), local_udp.recv_from(&mut rx_buf))
+            .await
+            .expect("udp echo timeout")
+            .expect("udp recv");
     assert_eq!(rx_len, 1300);
     assert_eq!(&rx_buf[..rx_len], payload_1300.as_slice());
 

@@ -40,6 +40,7 @@ pub struct CommandContext<'a> {
 pub enum SlashCommand {
     Help,
     Status,
+    Admin,
     Sync,
     Doctor,
     Pen {
@@ -199,6 +200,10 @@ pub fn parse_slash_command(input: &str) -> Result<SlashCommand, String> {
         "/status" => {
             ensure_no_args(&cmd, rest)?;
             Ok(SlashCommand::Status)
+        }
+        "/admin" => {
+            ensure_no_args(&cmd, rest)?;
+            Ok(SlashCommand::Admin)
         }
         "/sync" => {
             ensure_no_args(&cmd, rest)?;
@@ -512,6 +517,15 @@ pub async fn execute_slash_command(
             }
             CommandOutcome::RefreshSnapshot
         }
+        SlashCommand::Admin => {
+            if !state.open_admin_overlay() {
+                state.push_log(
+                    LogLevel::Warn,
+                    "Finish or cancel the active confirmation prompt before opening /admin.",
+                );
+            }
+            CommandOutcome::None
+        }
         SlashCommand::Sync => execute_sync(state, ctx).await,
         SlashCommand::Doctor => execute_doctor(state, ctx).await,
         SlashCommand::Pen { slug } => {
@@ -628,15 +642,17 @@ pub async fn execute_pending_confirmation(
                     return CommandOutcome::None;
                 }
             };
-            match commit_approve_invite_with_options(
+            state.in_flight_commit = Some("approve");
+            let commit_res = commit_approve_invite_with_options(
                 &mut store,
                 &keychain,
                 &prepared,
                 &ApproveCommitOptions::default(),
                 ctx.allow_insecure_http,
             )
-            .await
-            {
+            .await;
+            state.in_flight_commit = None;
+            match commit_res {
                 Ok(out) => {
                     let role = if out.is_host { "SERVER" } else { "personal" };
                     state.push_log(
@@ -695,15 +711,17 @@ pub async fn execute_pending_confirmation(
                     return CommandOutcome::None;
                 }
             };
-            match kick_devices(
+            state.in_flight_commit = Some("kick");
+            let kick_res = kick_devices(
                 &mut store,
                 &keychain,
                 &pen_slug,
                 &device_pubkeys,
                 ctx.allow_insecure_http,
             )
-            .await
-            {
+            .await;
+            state.in_flight_commit = None;
+            match kick_res {
                 Ok(out) => {
                     state.push_log(
                         LogLevel::Ok,
@@ -756,13 +774,20 @@ pub async fn execute_pending_confirmation(
     outcome
 }
 
+/// Formats the stderr reconciliation notice printed when `Ctrl-C` interrupts an in-flight
+/// commit (`N4`).
+pub fn format_in_flight_interrupt_warning(op: &str) -> String {
+    format!("Interrupted during {op}; run `hogman sync` to reconcile local state.")
+}
+
 fn log_help(state: &mut TuiState) {
     state.push_log(
         LogLevel::Info,
         concat!(
             "Commands:\n",
             "  /help                                        Show this command list\n",
-            "  /status                                      Show local pen status\n",
+            "  /status                                      Show local pen status (epochs/seq)\n",
+            "  /admin                                       Open admin overlay (Ctrl-A)\n",
             "  /sync                                        Sync active pen with registry\n",
             "  /doctor                                      Run diagnostics\n",
             "  /pen [slug]                                  List pens or switch active pen\n",
@@ -773,7 +798,7 @@ fn log_help(state: &mut TuiState) {
             "  /open [--for <dur> | --no-timeout]           Open a Timed Door\n",
             "  /close                                       Close the active Timed Door\n",
             "  /quit                                        Exit hogman vt100\n",
-            "Keys: Tab/Alt+1-9 switch pen | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
+            "Keys: Tab/Alt+1-9 switch pen | Ctrl-A admin | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
         ),
     );
 }

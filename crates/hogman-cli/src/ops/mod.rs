@@ -1,5 +1,5 @@
 //! Reusable Hogman V2 pen, membership, directory, sync, and `hostd` configuration
-//! operations shared between the `hogman` CLI, `DaemonRuntime`, and `AdminUiServer`.
+//! operations shared between the `hogman` CLI, `DaemonRuntime`, and `hogman vt100`.
 
 mod approve;
 mod approve_commit;

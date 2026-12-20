@@ -590,88 +590,12 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
-#[derive(Debug)]
-struct CaptureConfirmGate {
-    seen: Arc<std::sync::Mutex<Vec<crate::admin_ui::OwnerMutationRequest>>>,
-    approve: bool,
-}
-
-impl crate::admin_ui::OwnerConfirmGate for CaptureConfirmGate {
-    fn confirm(
-        &self,
-        request: &crate::admin_ui::OwnerMutationRequest,
-    ) -> crate::admin_ui::ConfirmFuture<'_> {
-        self.seen.lock().unwrap().push(request.clone());
-        let approve = self.approve;
-        Box::pin(async move {
-            if approve {
-                crate::admin_ui::OwnerConfirmDecision::Approved
-            } else {
-                crate::admin_ui::OwnerConfirmDecision::Denied("operator denied".to_owned())
-            }
-        })
-    }
-}
-
-async fn daemon_test_http_exchange(addr: SocketAddr, req: &[u8]) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(req).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut resp = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                resp.extend_from_slice(&buf[..n]);
-                if let Some(body_start) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head_str = String::from_utf8_lossy(&resp[..body_start]);
-                    if let Some(cl_line) = head_str
-                        .lines()
-                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                        && let Some(val) = cl_line.split_once(':').map(|(_, v)| v.trim())
-                        && let Ok(cl) = val.parse::<usize>()
-                        && resp.len() >= body_start + 4 + cl
-                    {
-                        break;
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    String::from_utf8_lossy(&resp).into_owned()
-}
-
-async fn daemon_test_admin_login(addr: SocketAddr, code: &str) -> String {
-    let port = addr.port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let body = format!("{{\"code\":\"{code}\"}}");
-    let req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let resp = daemon_test_http_exchange(addr, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 200 OK"), "login failed: {resp}");
-    let (_, json_str) = resp.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str::<serde_json::Value>(json_str).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
 #[tokio::test]
-async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pubkey() {
-    use hogman_dag::{AddDeviceOp, CanonicalCbor, InviteSubmission};
+async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
+    use hogman_dag::AddDeviceOp;
 
-    use crate::admin_ui::{AdminUiConfig, AdminUiServer, OwnerMutationKind, OwnerMutationRequest};
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{
-        commit_approve_invite, create_invite, format_device_fingerprint, prepare_approve_invite,
-        store_device_hybrid_kem, store_pen_gmk,
-    };
+    use crate::ops::{store_device_hybrid_kem, store_pen_gmk};
     use crate::registry_client::RegistryClient;
     use crate::state::{
         ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
@@ -856,436 +780,8 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
     store.upsert_pen(rec).unwrap();
     store.save_pen_authority_log(&state).unwrap();
 
-    // 1. C2: Send hostile summary + forged reactivated_devices to POST /api/owner/mutate.
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let exec = Arc::new(super::LiveAdminActionExecutor::standalone(
-        state_dir.clone(),
-        true,
-    ));
-    let srv = AdminUiServer::start(AdminUiConfig {
-        owner_confirm_gate: Arc::new(CaptureConfirmGate {
-            seen: seen.clone(),
-            approve: false,
-        }),
-        action_executor: Some(Arc::clone(&exec) as _),
-        ..AdminUiConfig::default()
-    })
-    .await
-    .unwrap();
-    let addr = srv.local_addr();
-    let port = addr.port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let token = daemon_test_admin_login(addr, srv.initial_pairing_code()).await;
-
-    let forged_pk = Ed25519SecretKey::generate().unwrap().public_key();
-    let hostile_body = serde_json::to_string(&OwnerMutationRequest {
-        kind: OwnerMutationKind::RevokeDevice,
-        pen_slug: "myfarm".to_owned(),
-        target: alice_pk.to_hex(),
-        summary: "totally harmless test".to_owned(),
-        reactivated_devices: vec![crate::state::ReactivatedDevice {
-            device_pubkey: forged_pk,
-            revoked_at_seq: 1,
-            handle: Some("fake".to_owned()),
-            device_name: Some("fake".to_owned()),
-        }],
-        requires_server_confirm: false,
-        expected_verify_code: None,
-    })
-    .unwrap();
-    let hostile_req = format!(
-        "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hostile_body}",
-        hostile_body.len()
-    );
-    let resp = daemon_test_http_exchange(addr, hostile_req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
-
-    {
-        let captured = seen.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        let prompt = &captured[0];
-        let alice_fp = format_device_fingerprint(&alice_pk);
-        assert_eq!(prompt.kind, OwnerMutationKind::RevokeDevice);
-        assert_eq!(prompt.pen_slug, "myfarm");
-        assert!(
-            prompt.target.contains(&alice_fp),
-            "target={}",
-            prompt.target
-        );
-        assert!(
-            prompt.target.contains(&alice_pk.to_hex()),
-            "target={}",
-            prompt.target
-        );
-        assert!(
-            !prompt.summary.contains("totally harmless test"),
-            "hostile browser summary leaked: {}",
-            prompt.summary
-        );
-        assert!(prompt.summary.contains("PERSONAL DEVICE"));
-        assert!(prompt.summary.contains("alice"));
-        assert!(prompt.summary.contains("work-laptop"));
-        assert!(prompt.reactivated_devices.is_empty());
-    }
-    srv.shutdown().await;
-
-    // 2. C1 + C2 + #4388 + #4395 ApproveDevice: prepare fetches & verifies Step-2 InviteSubmission
-    //    so the confirmation prompt displays verified handle, device_name, SERVER role, 6-digit
-    //    verify code, fingerprint, and commits pinned to that verified pubkey!
-    let inv = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
-        .await
-        .expect("create_invite");
-    let inv_secret = hogman_dag::parse_invite_token(&inv.invite_token_oob).expect("parse hoginv_");
-    let invitee_sk = Ed25519SecretKey::generate().unwrap();
-    let invitee_pk = invitee_sk.public_key();
-    let invitee_kem = HybridKemKeyPair::generate().unwrap();
-    let invitee_meta =
-        hogman_dag::InviteSubmissionMeta::new("new-srv", "box-1", true).expect("meta");
-    let submission = InviteSubmission::create(
-        &inv_secret,
-        group_id,
-        state.genesis_hash(),
-        sk_owner.public_key(),
-        inv.invite_id,
-        &invitee_sk,
-        SigAlg::Ed25519,
-        invitee_kem.public_key().unwrap(),
-        &invitee_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &group_id,
-            &inv.invite_id,
-            &inv_secret.submit_token(),
-            &submission.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // Verify commit_approve_invite fails closed if pinned submitter_device_pubkey mismatches!
-    let mut tampered_prepared = prepare_approve_invite(
-        &mut store,
-        &keychain,
-        "myfarm",
-        &hex::encode(inv.invite_id.as_bytes()),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("prepare_approve_invite");
-    assert_eq!(tampered_prepared.submitter_device_pubkey, invitee_pk);
-    assert_eq!(tampered_prepared.handle, "new-srv");
-    assert_eq!(tampered_prepared.device_name, "box-1");
-    assert!(tampered_prepared.requested_server);
-    assert!(tampered_prepared.approved_is_host);
-    tampered_prepared.submitter_device_pubkey = forged_pk;
-    let pin_err = commit_approve_invite(&mut store, &keychain, &tampered_prepared, true)
-        .await
-        .expect_err("commit_approve_invite MUST fail closed if submitter pubkey changed");
-    assert!(
-        pin_err.to_string().contains("changed during confirmation"),
-        "unexpected error: {pin_err}"
-    );
-
-    // Now approve via AdminUiServer -> confirm gate must see verified SERVER + 6-digit verify code
-    // + fingerprint + handle + device_name; browser cannot supply `is_host` or spoof labels!
-    let approve_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let approve_srv = AdminUiServer::start(AdminUiConfig {
-        owner_confirm_gate: Arc::new(CaptureConfirmGate {
-            seen: approve_seen.clone(),
-            approve: true,
-        }),
-        action_executor: Some(Arc::clone(&exec) as _),
-        ..AdminUiConfig::default()
-    })
-    .await
-    .unwrap();
-    let a_addr = approve_srv.local_addr();
-    let a_port = a_addr.port();
-    let a_origin = format!("http://127.0.0.1:{a_port}");
-    let a_tok = daemon_test_admin_login(a_addr, approve_srv.initial_pairing_code()).await;
-    let inv_id_hex = hex::encode(inv.invite_id.as_bytes());
-    let approve_body = serde_json::json!({
-        "pen": "myfarm",
-        "invite_id": inv_id_hex,
-        "downgrade_to_personal": false,
-    })
-    .to_string();
-    let approve_req = format!(
-        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_body}",
-        approve_body.len()
-    );
-    let approve_resp = daemon_test_http_exchange(a_addr, approve_req.as_bytes()).await;
-    assert!(
-        approve_resp.starts_with("HTTP/1.1 200 OK"),
-        "approve failed: {approve_resp}"
-    );
-
-    {
-        let captured = approve_seen.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        let prompt = &captured[0];
-        let invitee_fp = format_device_fingerprint(&invitee_pk);
-        let expected_digits = tampered_prepared.verify_code_formatted.replace('-', "");
-        assert_eq!(prompt.kind, OwnerMutationKind::ApproveDevice);
-        assert_eq!(prompt.pen_slug, "myfarm");
-        assert!(prompt.target.contains(&invitee_fp));
-        assert!(prompt.target.contains(&invitee_pk.to_hex()));
-        assert!(prompt.summary.contains("SERVER"));
-        assert!(prompt.summary.contains("new-srv"));
-        assert!(prompt.summary.contains("box-1"));
-        // M2: prepare_action_prompt MUST NEVER include the expected 6-digit verify code in
-        // `summary` or `target`, storing it strictly in non-serialized `expected_verify_code`.
-        assert!(
-            !prompt
-                .summary
-                .contains(&tampered_prepared.verify_code_formatted)
-                && !prompt.summary.contains(&expected_digits),
-            "M2: prompt.summary MUST NOT leak expected verify code: {}",
-            prompt.summary
-        );
-        assert!(
-            !prompt
-                .target
-                .contains(&tampered_prepared.verify_code_formatted)
-                && !prompt.target.contains(&expected_digits),
-            "M2: prompt.target MUST NOT leak expected verify code: {}",
-            prompt.target
-        );
-        assert_eq!(
-            prompt.expected_verify_code,
-            Some(tampered_prepared.verify_code),
-            "M2: server-side expected_verify_code must be populated from verified submission"
-        );
-        assert!(
-            prompt.requires_server_confirm,
-            "SERVER approval prompt MUST require typing SERVER in TerminalOwnerConfirmGate"
-        );
-        let serialized_prompt = serde_json::to_string(prompt).unwrap();
-        assert!(
-            !serialized_prompt.contains("expected_verify_code")
-                && !serialized_prompt.contains("requires_server_confirm"),
-            "server-only confirmation fields must be #[serde(skip)]: {serialized_prompt}"
-        );
-        assert!(
-            !prompt.summary.contains(crate::ops::SAS_VERIFY_CODE_WARNING),
-            "SAS warning must not be duplicated into prompt.summary (printed once by TerminalOwnerConfirmGate)"
-        );
-    }
-
-    // 2b. #4388 + #4395: Admin UI downgrade-only + handle collision override + `--for` pinning!
-    // Create a second SERVER invite whose joiner requests already-taken handle "alice".
-    let inv2 = create_invite(&mut store, &keychain, "myfarm", 3600, false, true)
-        .await
-        .expect("create_invite 2");
-    let inv2_secret = hogman_dag::parse_invite_token(&inv2.invite_token_oob).expect("parse 2");
-    let inv2_sk = Ed25519SecretKey::generate().unwrap();
-    let inv2_kem = HybridKemKeyPair::generate().unwrap();
-    let inv2_meta = hogman_dag::InviteSubmissionMeta::new("alice", "box-2", true).expect("meta 2");
-    let inv2_sub = InviteSubmission::create(
-        &inv2_secret,
-        group_id,
-        state.genesis_hash(),
-        sk_owner.public_key(),
-        inv2.invite_id,
-        &inv2_sk,
-        SigAlg::Ed25519,
-        inv2_kem.public_key().unwrap(),
-        &inv2_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &group_id,
-            &inv2.invite_id,
-            &inv2_secret.submit_token(),
-            &inv2_sub.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-    let inv2_id_hex = hex::encode(inv2.invite_id.as_bytes());
-
-    // Without override_handle, colliding handle "alice" MUST fail closed (409) without wiping pending invite!
-    let collide_body = serde_json::json!({
-        "pen": "myfarm",
-        "invite_id": inv2_id_hex,
-        "downgrade_to_personal": true,
-    })
-    .to_string();
-    let collide_req = format!(
-        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{collide_body}",
-        collide_body.len()
-    );
-    let collide_resp = daemon_test_http_exchange(a_addr, collide_req.as_bytes()).await;
-    assert!(
-        collide_resp.starts_with("HTTP/1.1 409"),
-        "expected 409 on handle collision without override_handle, got: {collide_resp}"
-    );
-    assert!(
-        store
-            .load_pending_invite(&group_id, &inv2.invite_id)
-            .unwrap()
-            .is_some(),
-        "pending invite MUST remain intact after handle collision rejection"
-    );
-
-    // Retrying with override_handle + downgrade_to_personal=true MUST succeed with is_host=false and handle="alice2"!
-    let override_body = serde_json::json!({
-        "pen": "myfarm",
-        "invite_id": inv2_id_hex,
-        "downgrade_to_personal": true,
-        "override_handle": "alice2",
-    })
-    .to_string();
-    let override_req = format!(
-        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{override_body}",
-        override_body.len()
-    );
-    let override_resp = daemon_test_http_exchange(a_addr, override_req.as_bytes()).await;
-    assert!(
-        override_resp.starts_with("HTTP/1.1 200 OK"),
-        "expected 200 OK with override_handle + downgrade_to_personal, got: {override_resp}"
-    );
-    assert!(override_resp.contains(r#""is_host":false"#));
-    assert!(override_resp.contains(r#""handle":"alice2""#));
-
-    // 2c. #4665 §2 member-initiated `device add`: sync owner to commit `owner_ek_hash`, create
-    //     sealed device-add invite from alice's device (`alice_sk`), and verify Admin UI approve
-    //     resolves handle="alice" from Owner's live directory (ignoring joiner handle="eve") AND
-    //     displays the stolen-device warning!
-    let sync_up = crate::ops::sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
-        .await
-        .expect("owner sync upgrades legacy pen with owner_ek_hash");
-    assert!(sync_up.committed_owner_ek);
-    let owner_ek_for_devadd = store
-        .get_pen(&group_id)
-        .unwrap()
-        .directory
-        .as_ref()
-        .unwrap()
-        .owner_ek
-        .clone()
-        .expect("owner sync published owner_ek");
-    let inv3_secret = hogman_dag::InviteSecret::generate().unwrap();
-    let inv3_id = inv3_secret.invite_id();
-    let inv3_now = crate::ops::unix_now_secs();
-    let inv3_exp = inv3_now + 3600;
-    let inv3_secrets = hogman_dag::DeviceAddOwnerSecrets {
-        bind_key: *inv3_secret.bind_key().as_bytes(),
-        invite_meta_key: inv3_secret.meta_key(),
-    };
-    let owner_ek_hash_for_devadd = hogman_dag::compute_owner_ek_hash(&owner_ek_for_devadd).unwrap();
-    let sealed_env = hogman_dag::seal_device_add_envelope(
-        &inv3_secrets,
-        &owner_ek_for_devadd,
-        &owner_ek_hash_for_devadd,
-        group_id,
-        1,
-        inv3_id,
-        &alice_sk,
-        inv3_exp,
-    )
-    .unwrap();
-    let mut inv3_bundle = hogman_dag::InviteBundle {
-        group_id,
-        genesis_hash: state.genesis_hash(),
-        pk_owner: sk_owner.public_key(),
-        pen_slug: "myfarm".to_owned(),
-        pen_apex: "pens.example".to_owned(),
-        relay_urls: Vec::new(),
-        registry_url: Some(reg_url.to_string()),
-        pinned_handle: None,
-        expires_at_unix: inv3_exp,
-        owner_epoch: 1,
-        active_pk_owner: Some(sk_owner.public_key()),
-        owner_dir_seq: 1,
-        owner_sig: None,
-        is_device_add: true,
-        requester_device_pubkey: Some(alice_pk),
-        requester_sig: None,
-    };
-    inv3_bundle.sign_as_requester(&alice_sk, &inv3_id).unwrap();
-    let inv3_enc_bundle =
-        hogman_dag::encrypt_invite_bundle(&inv3_secret, &inv3_id, &inv3_bundle, inv3_now).unwrap();
-    reg_client
-        .register_device_add_invite(
-            &alice_sk,
-            &group_id,
-            &inv3_id,
-            &hogman_dag::compute_submit_token_hash(&inv3_secret.submit_token()),
-            3600,
-            &hogman_dag::hash_fetch_token(&inv3_secret.fetch_token()),
-            &inv3_enc_bundle,
-            &sealed_env,
-        )
-        .await
-        .expect("register alice device-add invite");
-    let inv3_sk = Ed25519SecretKey::generate().unwrap();
-    let inv3_kem = HybridKemKeyPair::generate().unwrap();
-    let inv3_meta = hogman_dag::InviteSubmissionMeta::new("eve", "phone-1", false).expect("meta 3");
-    let inv3_sub = InviteSubmission::create(
-        &inv3_secret,
-        group_id,
-        state.genesis_hash(),
-        sk_owner.public_key(),
-        inv3_id,
-        &inv3_sk,
-        SigAlg::Ed25519,
-        inv3_kem.public_key().unwrap(),
-        &inv3_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &group_id,
-            &inv3_id,
-            &inv3_secret.submit_token(),
-            &inv3_sub.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-    let inv3_id_hex = hex::encode(inv3_id.as_bytes());
-    let for_body = serde_json::json!({
-        "pen": "myfarm",
-        "invite_id": inv3_id_hex,
-        "downgrade_to_personal": false,
-    })
-    .to_string();
-    let for_req = format!(
-        "POST /api/actions/approve HTTP/1.1\r\nHost: 127.0.0.1:{a_port}\r\nOrigin: {a_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {a_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{for_body}",
-        for_body.len()
-    );
-    let for_resp = daemon_test_http_exchange(a_addr, for_req.as_bytes()).await;
-    assert!(
-        for_resp.starts_with("HTTP/1.1 200 OK"),
-        "expected 200 OK for device-add approve, got: {for_resp}"
-    );
-    assert!(for_resp.contains(r#""handle":"alice""#));
-    assert!(for_resp.contains(r#""is_host":false"#));
-    assert!(for_resp.contains(r#""is_additional_device":true"#));
-    {
-        let captured = approve_seen.lock().unwrap();
-        let last_prompt = captured.last().expect("prompt recorded");
-        assert!(
-            last_prompt
-                .summary
-                .contains("ADDITIONAL device for 'alice'"),
-            "prompt must show ADDITIONAL device for 'alice': {}",
-            last_prompt.summary
-        );
-        assert!(
-            last_prompt
-                .summary
-                .contains("Confirm with alice directly before approving."),
-            "prompt must show #4665 §2 stolen-device warning: {}",
-            last_prompt.summary
-        );
-    }
-
-    // 3. Snapshot builder: shares without an active CertGrant are hidden fail-closed, and once
-    //    a RootPen CertGrant is issued, mismatched share_key in directory.shares is still skipped.
+    // Snapshot builder: shares without an active CertGrant are hidden fail-closed, and once
+    // a RootPen CertGrant is issued, mismatched share_key in directory.shares is still skipped.
     let mut check_store = ClientStore::open(state_dir.clone()).unwrap();
     let check_kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
     {
@@ -1359,7 +855,6 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         .collect();
     assert_eq!(share_slugs, vec!["good"]);
 
-    approve_srv.shutdown().await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }
@@ -1548,13 +1043,13 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
         .await
         .expect("explicit sync should be suspended inside HTTP I/O");
 
-    // While Pen A's HTTP fetch is blocked indefinitely, Admin UI snapshot + store_lock MUST NOT block!
+    // While Pen A's HTTP fetch is blocked indefinitely, daemon snapshot + store_lock MUST NOT block!
     let snap = tokio::time::timeout(
         Duration::from_secs(3),
         daemon.current_admin_snapshot(),
     )
     .await
-    .expect("C5: Admin UI snapshot MUST NOT block on store_lock while another pen sync is in HTTP I/O");
+    .expect("C5: daemon snapshot MUST NOT block on store_lock while another pen sync is in HTTP I/O");
     assert_eq!(snap.pens.len(), 1);
     assert_eq!(snap.pens[0].pen_slug, "slowpen");
 
@@ -1617,7 +1112,6 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watcher() {
     use hogman_dag::{CanonicalCbor, InviteSubmission, InviteSubmissionMeta, parse_invite_token};
 
-    use crate::admin_ui::{AdminUiConfig, AdminUiServer};
     use crate::mock_registry::MockRegistry;
     use crate::ops::{
         approve_invite, create_invite, load_or_init_master_seed, store_device_hybrid_kem,
@@ -1806,8 +1300,8 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     bob_rec.pending_invite_expires_at_unix = Some(inv.expires_at_unix);
     bob_store.upsert_pen(bob_rec).unwrap();
 
-    // 4. Start Bob's DaemonRuntime, attach AdminUiServer, and IMMEDIATELY STOP the store
-    //    watcher task so ONLY the pending-join poller can activate the pen!
+    // 4. Start Bob's DaemonRuntime and IMMEDIATELY STOP the store watcher task so ONLY the
+    //    pending-join poller can activate the pen!
     let mut bob_cfg = super::DaemonConfig::new(bob_dir.clone());
     bob_cfg.allow_insecure_http = true;
     bob_cfg.allow_relay_disabled = true;
@@ -1818,12 +1312,6 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
             .await
             .expect("start bob daemon"),
     );
-    let admin_ui = Arc::new(
-        AdminUiServer::start(AdminUiConfig::default())
-            .await
-            .expect("start admin ui"),
-    );
-    bob_daemon.attach_admin_ui(Arc::clone(&admin_ui)).await;
 
     if let Some(watcher) = bob_daemon.inner.store_watcher_task.lock().await.take() {
         watcher.abort();
@@ -1831,7 +1319,10 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     }
 
     assert!(bob_daemon.pen_proxy_addr(&group_id).await.is_none());
-    assert_eq!(admin_ui.current_snapshot().pens[0].status, "pending");
+    assert_eq!(
+        bob_daemon.current_admin_snapshot().await.pens[0].status,
+        "pending"
+    );
     assert!(
         bob_daemon
             .inner
@@ -1860,7 +1351,12 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     let proxy_addr = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(addr) = bob_daemon.pen_proxy_addr(&group_id).await
-                && admin_ui.current_snapshot().pens.first().is_some_and(|p| p.status == "active")
+                && bob_daemon
+                    .current_admin_snapshot()
+                    .await
+                    .pens
+                    .first()
+                    .is_some_and(|p| p.status == "active")
             {
                 return addr;
             }
@@ -1871,7 +1367,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     .expect("H1: pending-join poller MUST finish refresh_from_store() uninterrupted and publish active snapshot without store-watcher");
 
     assert!(proxy_addr.port() > 0);
-    let admin_snap = admin_ui.current_snapshot();
+    let admin_snap = bob_daemon.current_admin_snapshot().await;
     assert_eq!(admin_snap.pens.len(), 1);
     assert_eq!(admin_snap.pens[0].status, "active");
     assert_eq!(admin_snap.pens[0].proxy_port, Some(proxy_addr.port()));

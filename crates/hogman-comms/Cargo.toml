@@ -1,0 +1,29 @@
+[package]
+name = "hogman-comms"
+description = "RFC 9420 MLS end-to-end encrypted messaging, Layer-0 credential binding, and blind mailbox envelopes for Hogman COMMS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+hogman-dag.workspace = true
+openmls.workspace = true
+openmls_memory_storage.workspace = true
+openmls_traits.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tls_codec.workspace = true
+zeroize.workspace = true

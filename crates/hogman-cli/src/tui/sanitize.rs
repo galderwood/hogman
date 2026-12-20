@@ -1,9 +1,10 @@
-//! Strict ANSI escape sequence and Unicode display-control sanitizer ("ANSI bomb" protection).
+//! Strict ANSI escape sequence stripper and Unicode display-control escaper ("ANSI bomb" protection).
 //!
-//! Strips all 7-bit and 8-bit terminal escape sequences before removing every character matching
-//! [`hogman_dag::is_forbidden_display_char`] (C0 `< 0x20`, DEL `0x7F`, C1 `U+0080..=U+009F`,
-//! BiDi overrides/isolates, zero-width chars, line/paragraph separators, variation selectors,
-//! Unicode tags, and BOM).
+//! Strips all 7-bit and 8-bit terminal escape sequences before escaping every remaining character
+//! matching [`hogman_dag::is_forbidden_display_char`] (C0 `< 0x20`, DEL `0x7F`, C1
+//! `U+0080..=U+009F`, BiDi overrides/isolates, zero-width chars, line/paragraph separators,
+//! variation selectors, Unicode tags, and BOM) as `\u{xxxx}`, matching
+//! `crate::cli::sanitize_cli_display`.
 
 use hogman_dag::is_forbidden_display_char;
 
@@ -115,8 +116,6 @@ fn strip_all_escape_sequences(raw: &str) -> String {
             '\u{009D}' => consume_osc(&mut chars),
             // 8-bit C1 DCS / SOS / PM / APC
             '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => consume_string_seq(&mut chars),
-            // Drop stray C1 ST terminator as well (also caught by is_forbidden_display_char).
-            '\u{009C}' => {}
             other => out.push(other),
         }
     }
@@ -124,11 +123,21 @@ fn strip_all_escape_sequences(raw: &str) -> String {
     out
 }
 
+/// Formats an error message with the untrusted error value sanitized before interpolation so an
+/// unterminated escape sequence inside `err` cannot swallow trusted surrounding text.
+pub fn format_safe_error(prefix: &str, err: impl std::fmt::Display) -> String {
+    format!("{prefix}: {}", sanitize_single_line(&err.to_string()))
+}
+
+fn push_escaped_char(out: &mut String, ch: char) {
+    out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+}
+
 /// Sanitizes untrusted text for single-line TUI display.
 ///
 /// Strips all 7-bit/8-bit escape sequences, normalizes `\r`, `\n`, and `\t` to single ASCII
-/// spaces (collapsing consecutive whitespace introduced by normalization), and removes every
-/// character matching [`hogman_dag::is_forbidden_display_char`].
+/// spaces (collapsing consecutive whitespace introduced by normalization), and escapes every
+/// remaining character matching [`hogman_dag::is_forbidden_display_char`] as `\u{xxxx}`.
 pub fn sanitize_single_line(raw: &str) -> String {
     let stripped = strip_all_escape_sequences(raw);
     let mut out = String::with_capacity(stripped.len());
@@ -136,13 +145,16 @@ pub fn sanitize_single_line(raw: &str) -> String {
 
     for ch in stripped.chars() {
         match ch {
-            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => {
+            '\r' | '\n' | '\t' => {
                 if !out.is_empty() && !prev_was_space {
                     out.push(' ');
                     prev_was_space = true;
                 }
             }
-            c if is_forbidden_display_char(c) => {}
+            c if is_forbidden_display_char(c) => {
+                push_escaped_char(&mut out, c);
+                prev_was_space = false;
+            }
             ' ' => {
                 if !prev_was_space {
                     out.push(' ');
@@ -166,7 +178,8 @@ pub fn sanitize_single_line(raw: &str) -> String {
 ///
 /// Escape sequences are stripped across the full input *before* splitting on `\n` / `\r\n` so
 /// cross-line OSC/DCS/SOS/PM/APC payloads cannot leak trailing lines. Tabs are expanded to two
-/// spaces, and every character matching [`hogman_dag::is_forbidden_display_char`] is removed.
+/// spaces, interior `\r` becomes a space, and every remaining character matching
+/// [`hogman_dag::is_forbidden_display_char`] is escaped as `\u{xxxx}`.
 pub fn sanitize_multiline(raw: &str) -> Vec<String> {
     let stripped = strip_all_escape_sequences(raw);
     stripped
@@ -178,7 +191,7 @@ pub fn sanitize_multiline(raw: &str) -> Vec<String> {
                 match ch {
                     '\t' => line.push_str("  "),
                     '\r' => line.push(' '),
-                    c if is_forbidden_display_char(c) => {}
+                    c if is_forbidden_display_char(c) => push_escaped_char(&mut line, c),
                     c => line.push(c),
                 }
             }

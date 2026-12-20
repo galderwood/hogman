@@ -406,7 +406,7 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
         let sas = sanitize_single_line(&knock.sas_code);
         lines.push(Line::from(Span::styled(
             format!(
-                "SAS VERIFY [{sas}] — {handle} / {dev} (type y to approve, anything else to reject)"
+                "SAS VERIFY [{sas}] — {handle} / {dev} (type last 3 SAS digits to approve; n/Enter cancels)"
             ),
             theme.warn(),
         )));
@@ -486,8 +486,10 @@ fn render_prompt_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
             require_server_word: false,
             ..
         }) => ("approve [y/N]> ", theme.warn()),
-        Some(PendingConfirmation::Kick { .. }) => ("kick [y/KICK/N]> ", theme.err()),
-        Some(PendingConfirmation::DoorKnock { .. }) => ("door [y/N]> ", theme.warn()),
+        Some(PendingConfirmation::Kick { .. }) => ("kick [KICK/y/N]> ", theme.err()),
+        Some(PendingConfirmation::DoorKnock { .. }) => {
+            ("door [last 3 SAS / n=cancel]> ", theme.warn())
+        }
         None => ("hogman> ", theme.bright()),
     };
 
@@ -513,7 +515,7 @@ fn render_prompt_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
     let mut lines = vec![input_line];
     if area.height >= 2 {
         lines.push(Line::from(Span::styled(
-            "Tab/1-9: pen | PgUp/PgDn: scroll | Ctrl-C: quit | /help",
+            "Tab/Alt+1-9: pen | PgUp/PgDn: scroll | Ctrl-C: quit | /help",
             theme.dim(),
         )));
     }

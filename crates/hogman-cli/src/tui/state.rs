@@ -7,10 +7,10 @@
 //! - [`service_status`] for `Daemon` and `Hostd` (when using the default state dir)
 //! - [`crate::ops::list_verified_pending_approvals`] (owner-only, non-fatal if offline/error)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::Ed25519PublicKey;
 
@@ -23,13 +23,17 @@ use crate::ops::{PreparedApproveInvite, list_verified_pending_approvals};
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
 use crate::state::{ClientStore, LocalFileKeychain};
 
-use super::sanitize::sanitize_multiline;
+use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
 /// Maximum number of log lines retained in the scrollable output ring buffer.
 pub const MAX_LOG_LINES: usize = 500;
 
 /// Maximum number of submitted commands retained in input history.
 pub const MAX_HISTORY_LEN: usize = 100;
+
+/// Minimum delay after installing a confirmation prompt before Enter is accepted, preventing
+/// accidental approval by a held or queued Enter keypress.
+pub const CONFIRM_ENTER_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Severity level for entries in the scrollable output log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +91,8 @@ pub enum PendingConfirmation {
         target_summary: String,
         device_pubkeys: Vec<Ed25519PublicKey>,
     },
-    /// Confirming a live Timed Door knock after 6-digit SAS verification. Requires `y`/`yes`.
+    /// Confirming a live Timed Door knock after 6-digit SAS verification.
+    /// Requires typing the last 3 digits of `sas_code`.
     DoorKnock {
         knock_id: String,
         pen_slug: String,
@@ -131,6 +136,8 @@ pub struct TuiState {
     pub history_index: Option<usize>,
     pub history_draft: Option<String>,
     pub pending_confirm: Option<PendingConfirmation>,
+    pub confirm_installed_at: Option<Instant>,
+    pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
     pub scroll_offset: usize,
     pub should_quit: bool,
 }
@@ -150,13 +157,24 @@ impl TuiState {
             history_index: None,
             history_draft: None,
             pending_confirm: None,
+            confirm_installed_at: None,
+            queued_door_knocks: VecDeque::new(),
             scroll_offset: 0,
             should_quit: false,
         }
     }
 
-    /// Replaces `self.snapshot` and keeps `active_pen` pointing to an existing pen when possible.
-    pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
+    /// Replaces `self.snapshot`, preserving cached pending-approval badge counts for pens not
+    /// polled on this tick, and keeping `active_pen` pointing to an existing pen when possible.
+    pub fn apply_snapshot(&mut self, mut snapshot: TuiSnapshot) {
+        for (slug, count) in &self.snapshot.pending_approvals_by_pen {
+            if snapshot.dashboard.pens.iter().any(|p| p.pen_slug == *slug) {
+                snapshot
+                    .pending_approvals_by_pen
+                    .entry(slug.clone())
+                    .or_insert(*count);
+            }
+        }
         let current_valid = self
             .active_pen
             .as_deref()
@@ -165,6 +183,138 @@ impl TuiState {
             self.active_pen = resolve_initial_active_pen(self.active_pen.take(), &snapshot);
         }
         self.snapshot = snapshot;
+    }
+
+    /// Installs `confirm` as the active confirmation prompt, clearing any in-progress input and
+    /// arming the [`CONFIRM_ENTER_DEBOUNCE`] window.
+    pub fn install_confirmation(&mut self, confirm: PendingConfirmation) {
+        self.install_confirmation_at(confirm, Instant::now());
+    }
+
+    /// Deterministic clock variant of [`Self::install_confirmation`] for unit tests.
+    pub fn install_confirmation_at(&mut self, confirm: PendingConfirmation, now: Instant) {
+        self.pending_confirm = Some(confirm);
+        self.input.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.history_draft = None;
+        self.confirm_installed_at = Some(now);
+    }
+
+    /// Clears the active confirmation prompt and promotes the next queued door knock, if any.
+    pub fn clear_confirmation(&mut self) {
+        self.clear_confirmation_at(Instant::now());
+    }
+
+    /// Deterministic clock variant of [`Self::clear_confirmation`] for unit tests.
+    pub fn clear_confirmation_at(&mut self, now: Instant) {
+        self.pending_confirm = None;
+        self.confirm_installed_at = None;
+        self.promote_queued_door_knock_at(now);
+    }
+
+    /// Promotes the next queued door knock when no confirmation prompt is currently active.
+    pub fn promote_queued_door_knock_at(&mut self, now: Instant) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        if let Some(next_knock) = self.queued_door_knocks.pop_front() {
+            let pen_slug = self
+                .active_door
+                .as_ref()
+                .map(|d| d.pen_slug.clone())
+                .unwrap_or_default();
+            self.install_confirmation_at(
+                PendingConfirmation::DoorKnock {
+                    knock_id: next_knock.knock_id,
+                    pen_slug,
+                    handle: next_knock.handle,
+                    device_name: next_knock.device_name,
+                    sas_code: next_knock.sas_code,
+                    is_owner_own_device: next_knock.is_owner_own_device,
+                },
+                now,
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Next queued door knock is ready — verify the SAS code and type the last 3 digits to approve (n/Enter cancels).",
+            );
+        }
+    }
+
+    /// Returns `true` if a confirmation prompt is active and still inside
+    /// [`CONFIRM_ENTER_DEBOUNCE`].
+    pub fn is_confirm_debounced(&self, now: Instant) -> bool {
+        self.pending_confirm.is_some()
+            && self
+                .confirm_installed_at
+                .is_some_and(|t| now.saturating_duration_since(t) < CONFIRM_ENTER_DEBOUNCE)
+    }
+
+    /// Installs an incoming door knock prompt if no confirmation is active, or queues it without
+    /// overwriting an existing `Approve`, `Kick`, or `DoorKnock` confirmation.
+    pub fn enqueue_or_install_door_knock(
+        &mut self,
+        pen_slug: &str,
+        knock: PendingDoorKnockView,
+        now: Instant,
+    ) {
+        let already_showing = matches!(
+            self.pending_confirm.as_ref(),
+            Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id == &knock.knock_id
+        );
+        let already_queued = self
+            .queued_door_knocks
+            .iter()
+            .any(|q| q.knock_id == knock.knock_id);
+        if already_showing || already_queued {
+            return;
+        }
+        if self.pending_confirm.is_none() {
+            self.install_confirmation_at(
+                PendingConfirmation::DoorKnock {
+                    knock_id: knock.knock_id,
+                    pen_slug: pen_slug.to_owned(),
+                    handle: knock.handle,
+                    device_name: knock.device_name,
+                    sas_code: knock.sas_code,
+                    is_owner_own_device: knock.is_owner_own_device,
+                },
+                now,
+            );
+        } else {
+            self.queued_door_knocks.push_back(knock);
+            self.push_log(
+                LogLevel::Info,
+                "Queued incoming door knock — finish or cancel current prompt first.",
+            );
+        }
+    }
+
+    /// Clears stale `DoorKnock` confirmations and queued knocks that no longer match
+    /// `current_pending_id`, without touching active `Approve` or `Kick` confirmations.
+    pub fn prune_stale_door_knock(&mut self, current_pending_id: Option<&str>, now: Instant) {
+        match current_pending_id {
+            None => {
+                self.queued_door_knocks.clear();
+                if matches!(
+                    self.pending_confirm.as_ref(),
+                    Some(PendingConfirmation::DoorKnock { .. })
+                ) {
+                    self.clear_confirmation_at(now);
+                }
+            }
+            Some(active_id) => {
+                self.queued_door_knocks.retain(|q| q.knock_id == active_id);
+                let is_stale_door = matches!(
+                    self.pending_confirm.as_ref(),
+                    Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id != active_id
+                );
+                if is_stale_door {
+                    self.clear_confirmation_at(now);
+                }
+            }
+        }
     }
 
     /// Returns the currently selected [`AdminPenView`], if any.
@@ -472,6 +622,7 @@ pub async fn load_tui_snapshot(
     config: &HogmanConfig,
     active_pen_hint: Option<&str>,
     include_remote_approvals: bool,
+    include_inactive_pens: bool,
 ) -> TuiSnapshot {
     let sock_path = daemon_socket_path(state_dir, config);
     let status = build_status_report(state_dir, config, &sock_path, None).ok();
@@ -524,7 +675,15 @@ pub async fn load_tui_snapshot(
                 if !owned_slugs.is_empty()
                     && let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys"))
                 {
-                    for slug in owned_slugs {
+                    let slugs_to_poll: Vec<String> = if include_inactive_pens {
+                        owned_slugs
+                    } else {
+                        owned_slugs
+                            .into_iter()
+                            .filter(|slug| target_slug == Some(slug.as_str()))
+                            .collect()
+                    };
+                    for slug in slugs_to_poll {
                         match list_verified_pending_approvals(
                             &mut store,
                             &keychain,
@@ -541,7 +700,8 @@ pub async fn load_tui_snapshot(
                             }
                             Err(err) => {
                                 if target_slug == Some(slug.as_str()) {
-                                    pending_approvals_warning = Some(err.to_string());
+                                    pending_approvals_warning =
+                                        Some(sanitize_single_line(&err.to_string()));
                                 }
                             }
                         }
@@ -552,7 +712,7 @@ pub async fn load_tui_snapshot(
             snap
         }
         Err(err) => {
-            pending_approvals_warning = Some(err.to_string());
+            pending_approvals_warning = Some(sanitize_single_line(&err.to_string()));
             AdminDashboardSnapshot::default()
         }
     };

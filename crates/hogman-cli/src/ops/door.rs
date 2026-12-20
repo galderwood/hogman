@@ -9,8 +9,8 @@
 //! 5. [`DoorSession::close`] on exit, Ctrl-C, or timeout
 //!
 //! Preserves all security invariants:
-//! - `genesis_pk_owner` is `None` at `owner_epoch == 1` (v0.2.3 byte-identical CBOR) and
-//!   `Some(state.genesis_pk_owner())` at `owner_epoch > 1`.
+//! - `genesis_pk_owner` is `Some(state.genesis_pk_owner())` only for member-opened doors at
+//!   `owner_epoch > 1`; otherwise `None` (v0.2.3 byte-identical CBOR).
 //! - Single CSPRNG `n_o` pinned per knock ID before sending challenge; never re-rolled on retry.
 //! - Hard lifetime cap of [`DOOR_MAX_LIFETIME_KNOCKS`] (10) distinct knock IDs per door.
 //! - Knock TTL clamped strictly to `first_seen_unix + DOOR_KNOCK_TTL_SECS`.
@@ -276,8 +276,8 @@ impl DoorLiveness {
 }
 
 /// Builds an [`OpenDoorPayload`] for the given authority state, setting `genesis_pk_owner` to
-/// `None` at `owner_epoch == 1` (v0.2.3 byte-identical CBOR) and `Some(state.genesis_pk_owner())`
-/// at `owner_epoch > 1`.
+/// `Some(state.genesis_pk_owner())` only for member-opened doors at `owner_epoch > 1`, and `None`
+/// otherwise (keeping epoch-1 and owner-door payloads byte-identical to v0.2.3).
 #[allow(clippy::too_many_arguments)]
 pub fn build_open_door_payload(
     state: &AuthorityState,
@@ -304,7 +304,8 @@ pub fn build_open_door_payload(
         genesis_hash: state.genesis_hash(),
         pk_owner: state.pk_owner(),
         owner_ek_hash: state.owner_ek_hash().copied().unwrap_or([0u8; 32]),
-        genesis_pk_owner: (state.owner_epoch() > 1).then_some(state.genesis_pk_owner()),
+        genesis_pk_owner: (opener_kind == DoorOpenerKind::Member && state.owner_epoch() > 1)
+            .then_some(state.genesis_pk_owner()),
     }
 }
 
@@ -1294,6 +1295,7 @@ impl DoorSession {
             &self.window_id,
             &knock_id_arr,
         )?;
+        let norm_device_name = normalize_and_validate_device_name(&meta.device_name)?;
         let meta_hash = compute_door_knock_meta_hash(&meta)?;
         let norm_knock_handle = normalize_member_handle(&meta.handle)?;
 
@@ -1362,11 +1364,10 @@ impl DoorSession {
                             &self.state,
                             &self.hydrated.snapshot,
                             &norm_knock_handle,
-                            &meta.device_name,
+                            &norm_device_name,
                         ) {
                             return Ok(Err(format!(
-                                "member '{norm_knock_handle}' already has an active device named '{}'; re-run with a different --device-name",
-                                meta.device_name
+                                "member '{norm_knock_handle}' already has an active device named '{norm_device_name}'; re-run with a different --device-name"
                             )));
                         }
                         PendingKnockKind::OwnerOwnDevice
@@ -1406,12 +1407,11 @@ impl DoorSession {
                         &self.state,
                         &self.hydrated.snapshot,
                         own_handle,
-                        &meta.device_name,
+                        &norm_device_name,
                     )
                 {
                     return Ok(Err(format!(
-                        "member '{own_handle}' already has an active device named '{}'; re-run with a different --device-name",
-                        meta.device_name
+                        "member '{own_handle}' already has an active device named '{norm_device_name}'; re-run with a different --device-name"
                     )));
                 }
                 PendingKnockKind::MemberOwnDevice
@@ -1423,7 +1423,7 @@ impl DoorSession {
             kind,
             norm_handle: norm_knock_handle,
             raw_handle: meta.handle,
-            device_name: meta.device_name,
+            device_name: norm_device_name,
             sas_code,
             sas_formatted,
             transcript_hash,
@@ -1963,7 +1963,7 @@ mod tests {
         let mut state = AuthorityState::from_genesis(genesis).unwrap();
 
         let door_kp = HybridKemKeyPair::generate().unwrap();
-        let p1 = build_open_door_payload(
+        let p1_owner = build_open_door_payload(
             &state,
             DoorOpenerKind::Owner,
             orig_owner.public_key(),
@@ -1974,10 +1974,28 @@ mod tests {
             unix_now_secs(),
             Some(300),
         );
-        assert_eq!(p1.owner_epoch, 1);
-        assert_eq!(p1.genesis_pk_owner, None);
+        assert_eq!(p1_owner.owner_epoch, 1);
+        assert_eq!(p1_owner.genesis_pk_owner, None);
         assert_eq!(
-            p1.effective_genesis_pk_owner(),
+            p1_owner.effective_genesis_pk_owner(),
+            Some(orig_owner.public_key())
+        );
+
+        let p1_member = build_open_door_payload(
+            &state,
+            DoorOpenerKind::Member,
+            orig_owner.public_key(),
+            orig_owner.public_key(),
+            door_kp.public_key().unwrap(),
+            [0x12; 16],
+            [0x23; 16],
+            unix_now_secs(),
+            Some(300),
+        );
+        assert_eq!(p1_member.owner_epoch, 1);
+        assert_eq!(p1_member.genesis_pk_owner, None);
+        assert_eq!(
+            p1_member.effective_genesis_pk_owner(),
             Some(orig_owner.public_key())
         );
 
@@ -2048,7 +2066,22 @@ mod tests {
         .unwrap();
         state.apply_entry(rot, None).unwrap();
 
-        let p2 = build_open_door_payload(
+        let p2_owner = build_open_door_payload(
+            &state,
+            DoorOpenerKind::Owner,
+            new_owner.public_key(),
+            new_owner.public_key(),
+            door_kp.public_key().unwrap(),
+            [0x32; 16],
+            [0x43; 16],
+            unix_now_secs(),
+            Some(300),
+        );
+        assert_eq!(p2_owner.owner_epoch, 2);
+        assert_eq!(p2_owner.genesis_pk_owner, None);
+        assert_eq!(p2_owner.effective_genesis_pk_owner(), None);
+
+        let p2_member = build_open_door_payload(
             &state,
             DoorOpenerKind::Member,
             orig_owner.public_key(),
@@ -2059,11 +2092,35 @@ mod tests {
             unix_now_secs(),
             Some(300),
         );
-        assert_eq!(p2.owner_epoch, 2);
-        assert_eq!(p2.genesis_pk_owner, Some(orig_owner.public_key()));
+        assert_eq!(p2_member.owner_epoch, 2);
+        assert_eq!(p2_member.genesis_pk_owner, Some(orig_owner.public_key()));
         assert_eq!(
-            p2.effective_genesis_pk_owner(),
+            p2_member.effective_genesis_pk_owner(),
             Some(orig_owner.public_key())
+        );
+    }
+
+    #[test]
+    fn revealed_device_name_rejects_zero_width_and_bidi() {
+        for bad in [
+            "laptop\u{200b}",
+            "lap\u{202e}top",
+            "laptop\n",
+            "my laptop",
+            "a".repeat(33).leak(),
+        ] {
+            assert!(
+                normalize_and_validate_device_name(bad).is_err(),
+                "expected device name {bad:?} to be rejected"
+            );
+            assert!(
+                hogman_dag::DoorKnockMeta::validated("alice", bad).is_err(),
+                "expected DoorKnockMeta with device name {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_and_validate_device_name("Laptop-1").unwrap(),
+            "laptop-1"
         );
     }
 }

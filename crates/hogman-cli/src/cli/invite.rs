@@ -682,6 +682,16 @@ async fn run_join_via_door_code(
     let opener_sig = Ed25519Signature(raw_sig);
     verify_open_door(&open_payload, &opener_sig)?;
 
+    if open_payload.owner_epoch > 1
+        && open_payload.opener_kind == DoorOpenerKind::Member
+        && open_payload.genesis_pk_owner.is_none()
+    {
+        bail!(
+            "this pen has rotated its owner key (owner_epoch={}), but the door payload did not include genesis_pk_owner; ask the member opening the door (and the registry) to upgrade to v0.2.4+, or ask the pen owner to open the door directly",
+            open_payload.owner_epoch
+        );
+    }
+
     let gid = open_payload.group_id;
     let window_id = open_payload.window_id;
     if GroupId::from_hex(&door_info.group_id_hex)? != gid {

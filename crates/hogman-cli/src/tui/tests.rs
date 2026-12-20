@@ -1,5 +1,8 @@
 //! Unit and `TestBackend` rendering tests for `hogman vt100`.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -7,15 +10,21 @@ use ratatui::style::Color;
 use hogman_dag::{Ed25519PublicKey, GroupId, InviteId};
 
 use crate::admin_ui::{AdminDashboardSnapshot, AdminMemberView, AdminPenView, AdminShareView};
-use crate::ops::PreparedApproveInvite;
+use crate::ops::{PreparedApproveInvite, SAS_VERIFY_CODE_WARNING};
 
+use super::app::{
+    DoorController, DoorEvent, DoorFuture, drain_door_events_at, handle_key_event_at,
+    handle_paste_event,
+};
 use super::commands::{
-    ConfirmAction, SlashCommand, evaluate_confirmation, parse_slash_command, tokenize_args,
+    CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
+    log_pending_approval_list, parse_slash_command, tokenize_args,
 };
 use super::render::render;
-use super::sanitize::{sanitize_multiline, sanitize_single_line};
+use super::sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
 use super::state::{
-    ActiveDoorView, LogLevel, PendingConfirmation, PendingDoorKnockView, TuiSnapshot, TuiState,
+    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, LogLevel, PendingConfirmation, PendingDoorKnockView,
+    TuiSnapshot, TuiState,
 };
 use super::theme::Theme;
 
@@ -156,7 +165,12 @@ fn sanitize_strips_all_ansi_bombs_and_bidi_controls() {
         ("\x1b_apc-payload\x1b\\after", "after"),
         ("\x1bcreset", "reset"),
         ("\x1b(0graph\x1b(B", "graph"),
-        ("a\u{202E}b\u{2066}c\u{200B}d\u{2028}e", "abcd e"),
+        (
+            "a\u{202E}b\u{2066}c\u{200B}d\u{2028}e",
+            "a\\u{202e}b\\u{2066}c\\u{200b}d\\u{2028}e",
+        ),
+        ("laptop\u{200B}", "laptop\\u{200b}"),
+        ("bell\x07bs\x08", "bell\\u{7}bs\\u{8}"),
         ("truncated\x1b[31", "truncated"),
         ("stray\x1b", "stray"),
     ];
@@ -338,10 +352,25 @@ fn render_empty_populated_door_and_tiny_sizes_without_panic() {
             is_owner_own_device: false,
         }),
     });
+    populated.install_confirmation_at(
+        PendingConfirmation::DoorKnock {
+            knock_id: "02".repeat(16),
+            pen_slug: "homepen".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "tablet".to_owned(),
+            sas_code: "654-321".to_owned(),
+            is_owner_own_device: false,
+        },
+        Instant::now(),
+    );
     let term_door = render_to_terminal(100, 30, &populated, &theme);
     let door_text = buffer_text(&term_door);
     assert!(door_text.contains("ABCD-EFGH"));
     assert!(door_text.contains("654-321"));
+    assert!(
+        door_text.contains("door [last 3 SAS / n=cancel]>"),
+        "missing last-3 SAS prompt label"
+    );
 
     // Narrow and tiny terminals
     let _ = render_to_terminal(50, 16, &populated, &theme);
@@ -473,18 +502,227 @@ fn render_pen_switcher_bar_highlights_active_and_badge() {
     assert_eq!(active_cell.bg, theme.bar().bg.unwrap());
     assert_eq!(badge_cell.fg, theme.warn().fg.unwrap());
 
-    // Footer hint mentions Tab/1-9.
-    assert!(text.contains("Tab/1-9: pen"), "missing footer hint");
+    // Footer hint mentions Tab/Alt+1-9.
+    assert!(text.contains("Tab/Alt+1-9: pen"), "missing footer hint");
 
     // Non-panicking at 50x16 and 30x10.
     let _ = render_to_terminal(50, 16, &state, &theme);
     let _ = render_to_terminal(30, 10, &state, &theme);
 }
 
+#[test]
+fn render_escapes_zero_width_char_in_device_name() {
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].members[0].device_name = "laptop\u{200b}".to_owned();
+    let term = render_to_terminal(100, 30, &state, &Theme::amber());
+    let rendered = buffer_text(&term);
+    assert!(
+        rendered.contains("laptop\\u{200b}"),
+        "expected escaped U+200B in rendered buffer, got: {rendered}"
+    );
+    assert!(!rendered.contains('\u{200b}'));
+}
+
+#[test]
+fn approve_list_never_prints_verify_code_and_includes_warning() {
+    let mut state = sample_populated_state();
+    let mut pending = sample_prepared_approve(false);
+    pending.verify_code = 957_115;
+    pending.verify_code_formatted = "957-115".to_owned();
+    log_pending_approval_list(&mut state, &[pending]);
+
+    let joined: String = state
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined.contains("957-115"),
+        "formatted verify code leaked in /approve list:\n{joined}"
+    );
+    assert!(
+        !joined.contains("957115"),
+        "compact verify code leaked in /approve list:\n{joined}"
+    );
+    assert!(
+        joined.contains(SAS_VERIFY_CODE_WARNING),
+        "missing SAS_VERIFY_CODE_WARNING in /approve list:\n{joined}"
+    );
+    assert!(joined.contains("carol"));
+    assert!(joined.contains("phone"));
+    assert!(joined.contains("invite="));
+}
+
+#[derive(Debug, Default)]
+struct QueueDoorController {
+    events: VecDeque<DoorEvent>,
+}
+
+impl DoorController for QueueDoorController {
+    fn open<'a>(
+        &'a mut self,
+        _pen_slug: &'a str,
+        _max_duration_secs: Option<u64>,
+    ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
+        Box::pin(async { anyhow::bail!("unused") })
+    }
+
+    fn close<'a>(&'a mut self) -> DoorFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resolve_knock<'a>(
+        &'a mut self,
+        _knock_id: &'a str,
+        _approved: bool,
+    ) -> DoorFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn poll_event(&mut self) -> Option<DoorEvent> {
+        self.events.pop_front()
+    }
+
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn sample_knock(id: &str, sas: &str) -> PendingDoorKnockView {
+    PendingDoorKnockView {
+        knock_id: id.to_owned(),
+        handle: "dave".to_owned(),
+        device_name: "tablet".to_owned(),
+        sas_code: sas.to_owned(),
+        warning: Some("Verify SAS outside Hogman.".to_owned()),
+        is_owner_own_device: false,
+    }
+}
+
+fn sample_door_view(pending_sas: Option<PendingDoorKnockView>) -> ActiveDoorView {
+    ActiveDoorView {
+        window_id_hex: "01".repeat(16),
+        pen_slug: "homepen".to_owned(),
+        door_code: "ABCD-EFGH".to_owned(),
+        role_label: "owner".to_owned(),
+        expires_label: "5m left".to_owned(),
+        knocks_count: 1,
+        max_knocks: 10,
+        pending_sas,
+    }
+}
+
+#[test]
+fn door_knock_queues_behind_approve_and_promotes_on_clear() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    state.insert_char('y');
+    state.install_confirmation_at(
+        PendingConfirmation::Approve {
+            prepared: Box::new(sample_prepared_approve(false)),
+            require_server_word: false,
+        },
+        t0,
+    );
+    // Input cleared on install.
+    assert!(state.input.is_empty());
+
+    // Incoming knock while Approve is active MUST NOT overwrite Approve.
+    state.insert_char('y');
+    let mut door = QueueDoorController::default();
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Some(sample_knock(
+            "aa", "957-115",
+        )))));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(10));
+
+    assert!(matches!(
+        state.pending_confirm,
+        Some(PendingConfirmation::Approve { .. })
+    ));
+    assert_eq!(state.queued_door_knocks.len(), 1);
+    assert_eq!(state.input, "y");
+
+    // Once Approve clears, queued knock installs automatically and clears input.
+    let t1 = t0 + Duration::from_secs(1);
+    state.clear_confirmation_at(t1);
+    assert!(matches!(
+        state.pending_confirm,
+        Some(PendingConfirmation::DoorKnock { ref knock_id, .. }) if knock_id == "aa"
+    ));
+    assert!(state.queued_door_knocks.is_empty());
+    assert!(state.input.is_empty());
+    assert_eq!(state.confirm_installed_at, Some(t1));
+}
+
+#[test]
+fn door_updated_none_clears_stale_knock_without_touching_approve_or_kick() {
+    let t0 = Instant::now();
+
+    // 1. Stale DoorKnock is cleared on Updated(None).
+    let mut state = sample_populated_state();
+    state.install_confirmation_at(
+        PendingConfirmation::DoorKnock {
+            knock_id: "aa".to_owned(),
+            pen_slug: "homepen".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "tablet".to_owned(),
+            sas_code: "957-115".to_owned(),
+            is_owner_own_device: false,
+        },
+        t0,
+    );
+    let mut door = QueueDoorController::default();
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(None)));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(state.pending_confirm.is_none());
+
+    // 2. Active Approve is NOT cleared on Updated(None), but stale queued knock is pruned.
+    let mut state = sample_populated_state();
+    state.install_confirmation_at(
+        PendingConfirmation::Approve {
+            prepared: Box::new(sample_prepared_approve(false)),
+            require_server_word: false,
+        },
+        t0,
+    );
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("aa", "957-115"));
+    let mut door = QueueDoorController::default();
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(None)));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(matches!(
+        state.pending_confirm,
+        Some(PendingConfirmation::Approve { .. })
+    ));
+    assert!(state.queued_door_knocks.is_empty());
+
+    // 3. Active Kick is NOT cleared on Updated(None).
+    let mut state = sample_populated_state();
+    state.install_confirmation_at(
+        PendingConfirmation::Kick {
+            pen_slug: "homepen".to_owned(),
+            target_summary: "alice / laptop".to_owned(),
+            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
+        },
+        t0,
+    );
+    let mut door = QueueDoorController::default();
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(None)));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(matches!(
+        state.pending_confirm,
+        Some(PendingConfirmation::Kick { .. })
+    ));
+}
+
 #[tokio::test]
-async fn digit_key_switches_pen_only_when_input_empty_and_no_confirm() {
-    use super::app::handle_key_event;
-    use super::commands::{CommandContext, CommandOutcome};
+async fn door_knock_enter_debounce_and_last_three_sas_digits() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let cfg = crate::config::HogmanConfig::default();
@@ -496,48 +734,235 @@ async fn digit_key_switches_pen_only_when_input_empty_and_no_confirm() {
         config: &cfg,
     };
 
-    // 1. Pressing '2' on empty prompt with no pending_confirm switches to pen-b.
-    let mut state = sample_multi_pen_state();
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::NONE).await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
-    assert!(state.input.is_empty());
+    let make_state = |t0: Instant| {
+        let mut state = sample_populated_state();
+        state.install_confirmation_at(
+            PendingConfirmation::DoorKnock {
+                knock_id: "bb".to_owned(),
+                pen_slug: "homepen".to_owned(),
+                handle: "dave".to_owned(),
+                device_name: "tablet".to_owned(),
+                sas_code: "957-115".to_owned(),
+                is_owner_own_device: false,
+            },
+            t0,
+        );
+        state
+    };
 
-    // 2. Pressing '2' when prompt already has text inserts '2' and does NOT switch pens.
-    let mut state = sample_multi_pen_state();
-    state.insert_char('/');
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::NONE).await;
+    // 1. Enter within < 500ms is ignored and leaves prompt & input intact.
+    let t0 = Instant::now();
+    let mut state = make_state(t0);
+    for ch in "115".chars() {
+        state.insert_char(ch);
+    }
+    let outcome = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        t0 + Duration::from_millis(200),
+    )
+    .await;
     assert_eq!(outcome, CommandOutcome::None);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
-    assert_eq!(state.input, "/2");
+    assert!(state.pending_confirm.is_some());
+    assert_eq!(state.input, "115");
 
-    // 3. Pressing '2' when pending_confirm is active inserts '2' and does NOT switch pens.
-    let mut state = sample_multi_pen_state();
-    state.pending_confirm = Some(PendingConfirmation::DoorKnock {
-        knock_id: "01".repeat(16),
-        pen_slug: "pen-a".to_owned(),
-        handle: "alice".to_owned(),
-        device_name: "laptop".to_owned(),
+    // 2. After >= 500ms, matching last-3 SAS digits approves.
+    let outcome = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        t0 + CONFIRM_ENTER_DEBOUNCE,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        CommandOutcome::ResolveDoorKnock {
+            knock_id: "bb".to_owned(),
+            approved: true,
+        }
+    );
+
+    // 3. Plain "y", "yes", and wrong digits MUST NOT approve.
+    let pending = PendingConfirmation::DoorKnock {
+        knock_id: "bb".to_owned(),
+        pen_slug: "homepen".to_owned(),
+        handle: "dave".to_owned(),
+        device_name: "tablet".to_owned(),
         sas_code: "957-115".to_owned(),
         is_owner_own_device: false,
-    });
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::NONE).await;
+    };
+    for bad in ["y", "yes", "957", "116", "n", "no", ""] {
+        assert_eq!(
+            evaluate_confirmation(&pending, bad),
+            ConfirmAction::DoorKnock {
+                knock_id: "bb".to_owned(),
+                approved: false,
+            },
+            "expected {bad:?} to NOT approve door knock"
+        );
+    }
+    assert_eq!(
+        evaluate_confirmation(&pending, "115"),
+        ConfirmAction::DoorKnock {
+            knock_id: "bb".to_owned(),
+            approved: true,
+        }
+    );
+}
+
+#[test]
+fn bracketed_paste_blocks_confirm_rejects_multiline_and_sanitizes_single_line() {
+    let t0 = Instant::now();
+
+    // 1. Blocked completely during active confirmation.
+    let mut state = sample_populated_state();
+    state.install_confirmation_at(
+        PendingConfirmation::Approve {
+            prepared: Box::new(sample_prepared_approve(false)),
+            require_server_word: false,
+        },
+        t0,
+    );
+    handle_paste_event(&mut state, "y");
+    assert!(state.input.is_empty());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("Paste disabled during confirmation"))
+    );
+
+    // 2. Multi-line paste ("\ry\r") rejected completely.
+    let mut state = sample_populated_state();
+    handle_paste_event(&mut state, "\ry\r");
+    assert!(state.input.is_empty());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("Multi-line paste rejected"))
+    );
+
+    // 3. Single-line paste sanitized & inserted at cursor without submitting.
+    let mut state = sample_populated_state();
+    handle_paste_event(&mut state, "/pen \x1b[31mhome\u{200b}pen");
+    assert_eq!(state.input, "/pen home\\u{200b}pen");
+    assert_eq!(state.cursor, state.input.len());
+}
+
+#[test]
+fn format_safe_error_preserves_trusted_suffix_after_unterminated_osc() {
+    let err = "\x1b]52;c;unterminated_payload";
+    let formatted = format_safe_error("Sync failed", err);
+    assert_eq!(formatted, "Sync failed: ");
+    let with_suffix = format!("Sync failed ({}) — retry later", sanitize_single_line(err));
+    assert!(
+        with_suffix.ends_with(" — retry later"),
+        "trusted suffix swallowed: {with_suffix:?}"
+    );
+    let mut state = sample_populated_state();
+    state.push_log(LogLevel::Error, &with_suffix);
+    assert_eq!(state.log_lines.last().unwrap().text, with_suffix);
+}
+
+#[test]
+fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
+    use std::io::Write;
+    use tokio::sync::mpsc;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::tracing_sink::{
+        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    activate_tui_tracing_sink(tx);
+    assert!(is_tui_active());
+
+    {
+        let mut w = TuiAwareMakeWriter.make_writer();
+        writeln!(w, "WARN test event").expect("write to buffer");
+    }
+
+    deactivate_tui_tracing_sink();
+    assert!(!is_tui_active());
+
+    let captured = rx.try_recv().expect("expected routed log line");
+    assert_eq!(captured, "WARN test event");
+}
+
+#[tokio::test]
+async fn bare_digit_types_and_alt_digit_switches_pen() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let cfg = crate::config::HogmanConfig::default();
+    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
+    let ctx = CommandContext {
+        state_dir: &dir,
+        using_default_state_dir: false,
+        allow_insecure_http: false,
+        config: &cfg,
+    };
+
+    let now = Instant::now();
+
+    // 1. Pressing bare '2' on an empty prompt with no pending_confirm types '2' (never jumps pens).
+    let mut state = sample_multi_pen_state();
+    let outcome = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+        now,
+    )
+    .await;
     assert_eq!(outcome, CommandOutcome::None);
     assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
     assert_eq!(state.input, "2");
 
-    // 4. Tab / BackTab / Alt+2 switch when no confirmation is pending.
+    // 2. Pressing '2' when pending_confirm is active inserts '2' and does NOT switch pens.
     let mut state = sample_multi_pen_state();
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::Tab, KeyModifiers::NONE).await;
+    state.install_confirmation_at(
+        PendingConfirmation::DoorKnock {
+            knock_id: "01".repeat(16),
+            pen_slug: "pen-a".to_owned(),
+            handle: "alice".to_owned(),
+            device_name: "laptop".to_owned(),
+            sas_code: "957-115".to_owned(),
+            is_owner_own_device: false,
+        },
+        now,
+    );
+    let outcome = handle_key_event_at(
+        &mut state,
+        &ctx,
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+        now,
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::None);
+    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
+    assert_eq!(state.input, "2");
+
+    // 3. Tab / BackTab / Alt+2 switch when no confirmation is pending.
+    let mut state = sample_multi_pen_state();
+    let outcome =
+        handle_key_event_at(&mut state, &ctx, KeyCode::Tab, KeyModifiers::NONE, now).await;
     assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
     assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
 
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::BackTab, KeyModifiers::SHIFT).await;
+    let outcome =
+        handle_key_event_at(&mut state, &ctx, KeyCode::BackTab, KeyModifiers::SHIFT, now).await;
     assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
     assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
 
     state.insert_char('x');
-    let outcome = handle_key_event(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::ALT).await;
+    let outcome =
+        handle_key_event_at(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::ALT, now).await;
     assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
     assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
     assert_eq!(state.input, "x");

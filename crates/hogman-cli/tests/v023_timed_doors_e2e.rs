@@ -2101,7 +2101,8 @@ async fn member_door_after_rotate_owner_pins_genesis_and_syncs_after_owner_appro
         assert_eq!(phone_rec.head_seq, 4);
     }
 
-    // Negative test: legacy v0.2.3 epoch-2 member-opened door without key 13 MUST fail closed.
+    // Negative test: legacy v0.2.3 epoch-2 member-opened door without key 13 MUST fail closed
+    // BEFORE submitting any knock (POST /v2/doors/{code}/knocks count stays 0).
     let legacy_door_code = "uvwx6789";
     let legacy_window_id: [u8; 16] = random_bytes().unwrap();
     let legacy_payload = OpenDoorPayload {
@@ -2110,7 +2111,7 @@ async fn member_door_after_rotate_owner_pins_genesis_and_syncs_after_owner_appro
         ..open_payload
     };
     let legacy_sig = sign_open_door(&legacy_payload, &sk_bob).unwrap();
-    {
+    let knocks_before = {
         let mut guard = reg_state.lock().unwrap();
         guard.doors_by_code.insert(
             legacy_door_code.to_owned(),
@@ -2122,53 +2123,23 @@ async fn member_door_after_rotate_owner_pins_genesis_and_syncs_after_owner_appro
                 hard_expires_at_unix: Some(unix_now_secs() + 300),
             },
         );
-    }
-    let reg_url_legacy = reg_url.clone();
-    let legacy_dir_join = legacy_phone_dir.clone();
-    let legacy_task = tokio::spawn(async move {
-        run_hogman(
-            &legacy_dir_join,
-            &[
-                "--allow-insecure-http",
-                "join",
-                legacy_door_code,
-                "--device-name",
-                "LegacyPhone",
-                "--registry",
-                &reg_url_legacy,
-                "--no-service",
-                "--no-browser-setup",
-            ],
-        )
-        .await
-    });
-    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    let legacy_revealed = loop {
-        let opt = reg_state
-            .lock()
-            .unwrap()
-            .knocks
-            .values()
-            .find(|k| k.knock_id_hex != revealed.knock_id_hex && k.state == "waiting_approval")
-            .cloned();
-        if let Some(k) = opt {
-            break k;
-        }
-        if legacy_task.is_finished() {
-            let res = legacy_task.await.unwrap();
-            panic!("legacy_task finished early: {res:?}");
-        }
-        assert!(tokio::time::Instant::now() < wait_deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        guard.knocks.len()
     };
-    {
-        let mut guard = reg_state.lock().unwrap();
-        let k = guard.knocks.get_mut(&legacy_revealed.knock_id_hex).unwrap();
-        k.state = "pending_owner_approval".to_owned();
-        k.pen_slug = Some("rotmem".to_owned());
-        k.pen_apex = Some("p.hogpen.network".to_owned());
-    }
-    let (legacy_ok, _, legacy_stderr) = legacy_task.await.unwrap();
+    let (legacy_ok, _, legacy_stderr) = run_hogman(
+        &legacy_phone_dir,
+        &[
+            "--allow-insecure-http",
+            "join",
+            legacy_door_code,
+            "--device-name",
+            "LegacyPhone",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
     assert!(
         !legacy_ok,
         "legacy epoch-2 member door without key 13 must fail closed"
@@ -2176,6 +2147,11 @@ async fn member_door_after_rotate_owner_pins_genesis_and_syncs_after_owner_appro
     assert!(
         legacy_stderr.contains("genesis_pk_owner") && legacy_stderr.contains("v0.2.4"),
         "expected clear v0.2.4 genesis_pk_owner error, got: {legacy_stderr}"
+    );
+    assert_eq!(
+        reg_state.lock().unwrap().knocks.len(),
+        knocks_before,
+        "must fail closed BEFORE sending any knock commit"
     );
     let legacy_store = ClientStore::open(legacy_phone_dir.clone()).unwrap();
     assert!(legacy_store.get_pen(&gid).is_none());

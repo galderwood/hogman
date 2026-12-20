@@ -212,47 +212,54 @@ pub(super) async fn run_open(
 
     let mut null_prompt_io = NullPromptIo;
     let mut last_approved_at: Option<tokio::time::Instant> = None;
-    let exit_reason = loop {
-        if !session.liveness().is_still_open() {
-            break session.liveness().closed_reason();
-        }
-
-        let liveness = session.liveness().clone();
-        tokio::select! {
-            reason = liveness.wait_closed() => {
-                break reason;
+    let loop_res: anyhow::Result<&'static str> = async {
+        loop {
+            if !session.liveness().is_still_open() {
+                return Ok(session.liveness().closed_reason());
             }
-            _ = wait_for_deadline(liveness.deadline) => {
-                break "door duration reached";
+
+            let liveness = session.liveness().clone();
+            tokio::select! {
+                reason = liveness.wait_closed() => {
+                    return Ok(reason);
+                }
+                _ = wait_for_deadline(liveness.deadline) => {
+                    return Ok("door duration reached");
+                }
+                _ = tokio::time::sleep(DOOR_POLL_INTERVAL) => {}
             }
-            _ = tokio::time::sleep(DOOR_POLL_INTERVAL) => {}
-        }
 
-        if !session.liveness().is_still_open() {
-            break session.liveness().closed_reason();
-        }
+            if !session.liveness().is_still_open() {
+                return Ok(session.liveness().closed_reason());
+            }
 
-        let batch = session.poll_knocks(&mut store, &keychain).await?;
-        if let Some(ref err) = batch.poll_error {
-            eprintln!("Door poll ended ({err}).");
+            let batch = session.poll_knocks(&mut store, &keychain).await?;
+            if let Some(ref err) = batch.poll_error {
+                eprintln!("Door poll ended ({}).", sanitize_cli_display(err));
+            }
+            let outcome = handle_door_events(
+                &mut session,
+                &mut store,
+                &keychain,
+                batch.events,
+                use_color,
+                true,
+                &mut null_prompt_io,
+                &mut last_approved_at,
+            )
+            .await?;
+            if let PollOutcome::CloseDoor(reason) = outcome {
+                return Ok(reason);
+            }
+            if let Some(reason) = batch.close_reason {
+                return Ok(reason);
+            }
         }
-        let outcome = handle_door_events(
-            &mut session,
-            &mut store,
-            &keychain,
-            batch.events,
-            use_color,
-            true,
-            &mut null_prompt_io,
-            &mut last_approved_at,
-        )
-        .await?;
-        if let PollOutcome::CloseDoor(reason) = outcome {
-            break reason;
-        }
-        if let Some(reason) = batch.close_reason {
-            break reason;
-        }
+    }
+    .await;
+    let exit_reason = match &loop_res {
+        Ok(reason) => *reason,
+        Err(_) => "error",
     };
 
     // I-135 R2-1 belt-and-braces: when hitting the lifetime knock cap right after approving a
@@ -280,7 +287,7 @@ pub(super) async fn run_open(
         "{}",
         style::dim(&format!("Door closed ({exit_reason})."), use_color)
     );
-    Ok(())
+    loop_res.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,13 +441,41 @@ async fn prompt_and_resolve_knock<IO: ApprovePromptIo>(
             }
         };
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        session
+        if let Err(err) = session
             .resolve_reject(&verified.knock_id_hex, declined_msg)
-            .await?;
+            .await
+        {
+            eprintln!(
+                "{}",
+                style::warn(
+                    &format!(
+                        "Failed rejecting knock: {}",
+                        sanitize_cli_display(&err.to_string())
+                    ),
+                    use_color
+                )
+            );
+        }
         return Ok(PollOutcome::Continue);
     }
 
-    match session.resolve_approve(store, keychain, verified).await? {
+    let outcome = match session.resolve_approve(store, keychain, verified).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                style::warn(
+                    &format!(
+                        "Failed approving knock: {}",
+                        sanitize_cli_display(&err.to_string())
+                    ),
+                    use_color
+                )
+            );
+            return Ok(PollOutcome::Continue);
+        }
+    };
+    match outcome {
         ResolveKnockOutcome::Approved {
             post_append_warnings,
             ..
@@ -664,6 +699,7 @@ mod tests {
         challenge_fail_remaining: usize,
         dir_put_fail_remaining: usize,
         resolve_approved_fail_remaining: usize,
+        resolve_reject_fail_remaining: usize,
         challenge_nonces: Vec<(String, String)>,
         resolved: Vec<(String, String, Option<String>)>,
         device_add_invites: Vec<String>,
@@ -817,6 +853,14 @@ mod tests {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 Json(serde_json::json!({ "error": "resolve unavailable" })),
+                            )
+                                .into_response();
+                        }
+                        if status == "rejected" && guard.resolve_reject_fail_remaining > 0 {
+                            guard.resolve_reject_fail_remaining -= 1;
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "reject unavailable" })),
                             )
                                 .into_response();
                         }
@@ -2388,5 +2432,121 @@ mod tests {
             .await
             .expect("wait_closed must return immediately without missed wakeup");
         assert_eq!(reason, "closed by Ctrl-C");
+    }
+
+    #[tokio::test]
+    async fn resolve_reject_and_approve_errors_warn_and_continue_polling() {
+        // Case 1: resolve_reject error warns and continues polling instead of exiting with Err.
+        let mut fx = setup_fixture("resolve-reject-err").await;
+        fx.mock_state.lock().unwrap().resolve_reject_fail_remaining = 10;
+        let k = build_knock(&fx, "bob", "Tablet");
+        let exp = unix_now_secs() + 120;
+        let mut pinned = HashMap::new();
+        let mut handled = BTreeSet::new();
+        let liveness = open_liveness(None);
+        let mut io = ScriptedIo::with_answers(&["n"]);
+
+        process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![committed_view(&k, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        let n_o = pinned[&k.knock_id_hex].n_o;
+        let out = process_door_poll(
+            &mut fx.store,
+            &fx.keychain,
+            &fx.client,
+            &fx.rec,
+            &mut fx.state,
+            &mut fx.hydrated,
+            DoorOpenerKind::Owner,
+            &fx.sk_owner,
+            &fx.sk_owner_transport,
+            &fx.door_kem,
+            &fx.window_id,
+            vec![revealed_view(&k, &n_o, exp)],
+            &mut pinned,
+            &mut handled,
+            &liveness,
+            false,
+            false,
+            &mut io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, PollOutcome::Continue);
+
+        // Case 2: resolve_approve error (missing owner_ek on member door) warns and continues polling.
+        let mut fx2 = setup_fixture("resolve-approve-err").await;
+        fx2.hydrated.snapshot.owner_ek = None;
+        let k2 = build_knock(&fx2, DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, "Laptop");
+        let mut pinned2 = HashMap::new();
+        let mut handled2 = BTreeSet::new();
+        let liveness2 = open_liveness(None);
+        let mut io2 = ScriptedIo::with_answers(&["y"]);
+
+        process_door_poll(
+            &mut fx2.store,
+            &fx2.keychain,
+            &fx2.client,
+            &fx2.rec,
+            &mut fx2.state,
+            &mut fx2.hydrated,
+            DoorOpenerKind::Member,
+            &fx2.sk_owner_transport,
+            &fx2.sk_owner_transport,
+            &fx2.door_kem,
+            &fx2.window_id,
+            vec![committed_view(&k2, exp)],
+            &mut pinned2,
+            &mut handled2,
+            &liveness2,
+            false,
+            false,
+            &mut io2,
+        )
+        .await
+        .unwrap();
+        let n_o2 = pinned2[&k2.knock_id_hex].n_o;
+        let out2 = process_door_poll(
+            &mut fx2.store,
+            &fx2.keychain,
+            &fx2.client,
+            &fx2.rec,
+            &mut fx2.state,
+            &mut fx2.hydrated,
+            DoorOpenerKind::Member,
+            &fx2.sk_owner_transport,
+            &fx2.sk_owner_transport,
+            &fx2.door_kem,
+            &fx2.window_id,
+            vec![revealed_view(&k2, &n_o2, exp)],
+            &mut pinned2,
+            &mut handled2,
+            &liveness2,
+            false,
+            false,
+            &mut io2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2, PollOutcome::Continue);
     }
 }

@@ -6,11 +6,13 @@ use std::io::{self, IsTerminal};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -18,6 +20,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::cli::CliContext;
@@ -27,8 +30,12 @@ use super::commands::{
     parse_slash_command,
 };
 use super::render::render;
-use super::state::{ActiveDoorView, LogLevel, PendingConfirmation, TuiState, load_tui_snapshot};
+use super::sanitize::{format_safe_error, sanitize_single_line};
+use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot};
 use super::theme::Theme;
+use super::tracing_sink::{activate_tui_tracing_sink, deactivate_tui_tracing_sink};
+
+static TUI_PANICKED: AtomicBool = AtomicBool::new(false);
 
 /// Asynchronous event emitted by a live [`DoorController`] implementation (wired in Wave 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,13 +117,20 @@ impl DoorController for NoopDoorController {
     }
 }
 
-/// Idempotently restores raw mode, alternate screen, and cursor visibility.
+/// Idempotently restores raw mode, bracketed paste, alternate screen, cursor visibility, and
+/// routes `tracing` back to `stderr`.
 fn restore_terminal_best_effort(restored: &AtomicBool) {
     if restored.swap(true, Ordering::SeqCst) {
         return;
     }
+    deactivate_tui_tracing_sink();
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
 }
 
 /// RAII guard guaranteeing terminal restoration on normal exit, error return, and panic.
@@ -125,19 +139,29 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, Self)> {
+    fn enter(
+        tracing_tx: mpsc::UnboundedSender<String>,
+    ) -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, Self)> {
+        TUI_PANICKED.store(false, Ordering::SeqCst);
         let restored = Arc::new(AtomicBool::new(false));
         let hook_restored = Arc::clone(&restored);
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal_best_effort(&hook_restored);
+            TUI_PANICKED.store(true, Ordering::SeqCst);
             prev_hook(info);
         }));
 
+        // Route tracing away from stderr before transitioning terminal modes.
+        activate_tui_tracing_sink(tracing_tx);
+
         // Install restoration hook first, then transition terminal modes.
-        enable_raw_mode()?;
+        if let Err(err) = enable_raw_mode() {
+            restore_terminal_best_effort(&restored);
+            return Err(err.into());
+        }
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
             restore_terminal_best_effort(&restored);
             return Err(err.into());
         }
@@ -193,6 +217,7 @@ pub(crate) async fn run_terminal_with_door(
         cmd_ctx.config,
         pen.as_deref(),
         true,
+        true,
     )
     .await;
     let mut state = TuiState::new(pen, initial_snapshot);
@@ -201,7 +226,8 @@ pub(crate) async fn run_terminal_with_door(
         "Welcome to HÖGMAN VT100. Type /help for commands.",
     );
 
-    let (mut terminal, guard) = TerminalGuard::enter()?;
+    let (tracing_tx, mut tracing_rx) = mpsc::unbounded_channel::<String>();
+    let (mut terminal, guard) = TerminalGuard::enter(tracing_tx)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (ev_tx, mut ev_rx) = mpsc::channel::<Event>(64);
@@ -228,11 +254,17 @@ pub(crate) async fn run_terminal_with_door(
     let mut refresh_ticker = tokio::time::interval(refresh_dur);
     refresh_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     refresh_ticker.tick().await;
+    let mut refresh_task: Option<JoinHandle<TuiSnapshot>> = None;
+    let mut refresh_tick_count: u64 = 0;
 
     let mut door_poll_ticker = tokio::time::interval(Duration::from_millis(200));
     door_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let loop_result: anyhow::Result<()> = loop {
+        if TUI_PANICKED.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        drain_tracing_logs(&mut state, &mut tracing_rx);
         drain_door_events(&mut state, door.as_mut());
 
         if let Err(err) = terminal.draw(|frame| render(frame, &state, &theme)) {
@@ -248,26 +280,69 @@ pub(crate) async fn run_terminal_with_door(
                 let Some(ev) = maybe_ev else {
                     break Ok(());
                 };
-                if let Event::Key(key) = ev
-                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                {
-                    let outcome = handle_key_event(&mut state, &cmd_ctx, key.code, key.modifiers).await;
-                    if let Err(err) = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome).await {
-                        state.push_log(LogLevel::Error, err.to_string());
+                match ev {
+                    Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                        let maybe_outcome = tokio::select! {
+                            outcome = handle_key_event(&mut state, &cmd_ctx, key.code, key.modifiers) => Some(outcome),
+                            _ = wait_for_ctrl_c(&mut ev_rx) => {
+                                state.should_quit = true;
+                                None
+                            }
+                        };
+                        if let Some(outcome) = maybe_outcome {
+                            tokio::select! {
+                                res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
+                                    if let Err(err) = res {
+                                        state.push_log(LogLevel::Error, format_safe_error("Error", err));
+                                    }
+                                }
+                                _ = wait_for_ctrl_c(&mut ev_rx) => {
+                                    state.should_quit = true;
+                                }
+                            }
+                        }
                     }
+                    Event::Paste(raw) => {
+                        handle_paste_event(&mut state, &raw);
+                    }
+                    _ => {}
+                }
+            }
+            maybe_line = tracing_rx.recv() => {
+                if let Some(line) = maybe_line {
+                    state.push_log(LogLevel::Warn, sanitize_single_line(&line));
                 }
             }
             _ = refresh_ticker.tick() => {
-                let next = load_tui_snapshot(
-                    cmd_ctx.state_dir,
-                    cmd_ctx.using_default_state_dir,
-                    cmd_ctx.allow_insecure_http,
-                    cmd_ctx.config,
-                    state.active_pen.as_deref(),
-                    true,
-                )
-                .await;
-                state.apply_snapshot(next);
+                if refresh_task.is_none() {
+                    refresh_tick_count = refresh_tick_count.wrapping_add(1);
+                    let include_inactive = refresh_tick_count.is_multiple_of(12);
+                    let state_dir = cmd_ctx.state_dir.to_path_buf();
+                    let using_default_state_dir = cmd_ctx.using_default_state_dir;
+                    let allow_insecure_http = cmd_ctx.allow_insecure_http;
+                    let config = cmd_ctx.config.clone();
+                    let active_pen = state.active_pen.clone();
+                    refresh_task = Some(tokio::spawn(async move {
+                        load_tui_snapshot(
+                            &state_dir,
+                            using_default_state_dir,
+                            allow_insecure_http,
+                            &config,
+                            active_pen.as_deref(),
+                            true,
+                            include_inactive,
+                        )
+                        .await
+                    }));
+                }
+            }
+            res = async {
+                refresh_task.as_mut().expect("guarded by if").await
+            }, if refresh_task.is_some() => {
+                refresh_task = None;
+                if let Ok(next) = res {
+                    state.apply_snapshot(next);
+                }
             }
             _ = door_poll_ticker.tick() => {
                 drain_door_events(&mut state, door.as_mut());
@@ -275,6 +350,9 @@ pub(crate) async fn run_terminal_with_door(
         }
     };
 
+    if let Some(task) = refresh_task {
+        task.abort();
+    }
     door.shutdown().await;
     stop_flag.store(true, Ordering::Relaxed);
     let _ = reader_handle.join();
@@ -283,44 +361,88 @@ pub(crate) async fn run_terminal_with_door(
     loop_result
 }
 
+fn is_ctrl_c(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(key)
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+    )
+}
+
+async fn wait_for_ctrl_c(ev_rx: &mut mpsc::Receiver<Event>) {
+    while let Some(ev) = ev_rx.recv().await {
+        if is_ctrl_c(&ev) {
+            return;
+        }
+    }
+}
+
+fn drain_tracing_logs(state: &mut TuiState, tracing_rx: &mut mpsc::UnboundedReceiver<String>) {
+    while let Ok(line) = tracing_rx.try_recv() {
+        state.push_log(LogLevel::Warn, sanitize_single_line(&line));
+    }
+}
+
+/// Handles a bracketed paste event fail-closed:
+/// - Refused completely during active confirmation prompts.
+/// - Rejected completely if it contains `\r` or `\n` (prevents newline injection / auto-submit).
+/// - Otherwise sanitized as a single line and inserted at the cursor without submitting.
+pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
+    if state.pending_confirm.is_some() {
+        state.push_log(
+            LogLevel::Warn,
+            "Paste disabled during confirmation prompts — type your answer manually.",
+        );
+        return;
+    }
+    if raw.contains('\r') || raw.contains('\n') {
+        state.push_log(
+            LogLevel::Warn,
+            "Multi-line paste rejected — paste one line at a time.",
+        );
+        return;
+    }
+    let clean = sanitize_single_line(raw);
+    for ch in clean.chars() {
+        state.insert_char(ch);
+    }
+}
+
 fn drain_door_events(state: &mut TuiState, door: &mut dyn DoorController) {
+    drain_door_events_at(state, door, Instant::now());
+}
+
+pub(crate) fn drain_door_events_at(
+    state: &mut TuiState,
+    door: &mut dyn DoorController,
+    now: Instant,
+) {
     while let Some(ev) = door.poll_event() {
         match ev {
             DoorEvent::Opened(view) => {
                 state.active_door = Some(view);
             }
             DoorEvent::Updated(view) => {
-                if let Some(ref knock) = view.pending_sas {
-                    let already_prompting = matches!(
-                        state.pending_confirm.as_ref(),
-                        Some(PendingConfirmation::DoorKnock { knock_id, .. })
-                            if knock_id == &knock.knock_id
-                    );
-                    if !already_prompting {
-                        state.pending_confirm = Some(PendingConfirmation::DoorKnock {
-                            knock_id: knock.knock_id.clone(),
-                            pen_slug: view.pen_slug.clone(),
-                            handle: knock.handle.clone(),
-                            device_name: knock.device_name.clone(),
-                            sas_code: knock.sas_code.clone(),
-                            is_owner_own_device: knock.is_owner_own_device,
-                        });
-                    }
+                if let Some(knock) = view.pending_sas.clone() {
+                    state.prune_stale_door_knock(Some(&knock.knock_id), now);
+                    state.enqueue_or_install_door_knock(&view.pen_slug, knock, now);
+                } else {
+                    state.prune_stale_door_knock(None, now);
                 }
                 state.active_door = Some(view);
             }
             DoorEvent::Log(level, msg) => {
-                state.push_log(level, msg);
+                state.push_log(level, sanitize_single_line(&msg));
             }
             DoorEvent::Closed(reason) => {
                 state.active_door = None;
-                if matches!(
-                    state.pending_confirm,
-                    Some(PendingConfirmation::DoorKnock { .. })
-                ) {
-                    state.pending_confirm = None;
-                }
-                state.push_log(LogLevel::Warn, format!("Door closed: {reason}"));
+                state.prune_stale_door_knock(None, now);
+                state.push_log(
+                    LogLevel::Warn,
+                    format!("Door closed: {}", sanitize_single_line(&reason)),
+                );
             }
         }
     }
@@ -332,6 +454,16 @@ pub(crate) async fn handle_key_event(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> CommandOutcome {
+    handle_key_event_at(state, ctx, code, modifiers, Instant::now()).await
+}
+
+pub(crate) async fn handle_key_event_at(
+    state: &mut TuiState,
+    ctx: &CommandContext<'_>,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    now: Instant,
+) -> CommandOutcome {
     if modifiers.contains(KeyModifiers::CONTROL)
         && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
@@ -341,9 +473,19 @@ pub(crate) async fn handle_key_event(
 
     match code {
         KeyCode::Enter => {
+            if state.is_confirm_debounced(now) {
+                state.push_log(
+                    LogLevel::Info,
+                    "Confirmation just appeared — wait a moment and press Enter again.",
+                );
+                return CommandOutcome::None;
+            }
             let line = state.take_input();
             if state.pending_confirm.is_some() {
-                state.push_log(LogLevel::Command, format!("> {line}"));
+                state.push_log(
+                    LogLevel::Command,
+                    format!("> {}", sanitize_single_line(&line)),
+                );
                 return execute_pending_confirmation(state, ctx, &line).await;
             }
             let trimmed = line.trim();
@@ -351,12 +493,15 @@ pub(crate) async fn handle_key_event(
                 return CommandOutcome::None;
             }
             state.push_history(trimmed.to_owned());
-            state.push_log(LogLevel::Command, format!("hogman> {trimmed}"));
+            state.push_log(
+                LogLevel::Command,
+                format!("hogman> {}", sanitize_single_line(trimmed)),
+            );
             state.scroll_bottom();
             match parse_slash_command(trimmed) {
                 Ok(cmd) => execute_slash_command(state, ctx, cmd).await,
                 Err(err) => {
-                    state.push_log(LogLevel::Error, err);
+                    state.push_log(LogLevel::Error, sanitize_single_line(&err));
                     CommandOutcome::None
                 }
             }
@@ -365,7 +510,10 @@ pub(crate) async fn handle_key_event(
             if let Some(next_pen) = state.cycle_pen() {
                 state.push_log(
                     LogLevel::Info,
-                    format!("Switched active pen to '{next_pen}'."),
+                    format!(
+                        "Switched active pen to '{}'.",
+                        sanitize_single_line(&next_pen)
+                    ),
                 );
                 CommandOutcome::RefreshSnapshot
             } else {
@@ -376,7 +524,10 @@ pub(crate) async fn handle_key_event(
             if let Some(prev_pen) = state.cycle_pen_prev() {
                 state.push_log(
                     LogLevel::Info,
-                    format!("Switched active pen to '{prev_pen}'."),
+                    format!(
+                        "Switched active pen to '{}'.",
+                        sanitize_single_line(&prev_pen)
+                    ),
                 );
                 CommandOutcome::RefreshSnapshot
             } else {
@@ -392,24 +543,10 @@ pub(crate) async fn handle_key_event(
             if let Some(target_pen) = state.select_pen_index(idx) {
                 state.push_log(
                     LogLevel::Info,
-                    format!("Switched active pen to '{target_pen}'."),
-                );
-                CommandOutcome::RefreshSnapshot
-            } else {
-                CommandOutcome::None
-            }
-        }
-        KeyCode::Char(ch @ '1'..='9')
-            if !modifiers.contains(KeyModifiers::CONTROL)
-                && !modifiers.contains(KeyModifiers::ALT)
-                && state.input.is_empty()
-                && state.pending_confirm.is_none() =>
-        {
-            let idx = usize::from(ch as u8 - b'1');
-            if let Some(target_pen) = state.select_pen_index(idx) {
-                state.push_log(
-                    LogLevel::Info,
-                    format!("Switched active pen to '{target_pen}'."),
+                    format!(
+                        "Switched active pen to '{}'.",
+                        sanitize_single_line(&target_pen)
+                    ),
                 );
                 CommandOutcome::RefreshSnapshot
             } else {
@@ -483,6 +620,7 @@ async fn apply_outcome(
                 ctx.config,
                 state.active_pen.as_deref(),
                 true,
+                true,
             )
             .await;
             state.apply_snapshot(next);
@@ -498,13 +636,14 @@ async fn apply_outcome(
                         LogLevel::Ok,
                         format!(
                             "Door open for '{}' — join code: {}",
-                            view.pen_slug, view.door_code
+                            sanitize_single_line(&view.pen_slug),
+                            sanitize_single_line(&view.door_code)
                         ),
                     );
                     state.active_door = Some(view);
                 }
                 Err(err) => {
-                    state.push_log(LogLevel::Error, err.to_string());
+                    state.push_log(LogLevel::Error, sanitize_single_line(&err.to_string()));
                 }
             }
         }

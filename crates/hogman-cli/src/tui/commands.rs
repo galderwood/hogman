@@ -14,15 +14,16 @@ use crate::cli::render_status_plain;
 use crate::config::HogmanConfig;
 use crate::doctor::{CheckStatus, DoctorConfig, run_doctor};
 use crate::ops::{
-    ApproveCommitOptions, PenTarget, PublishHostShareRequest, ResolvedDeviceCandidate,
-    ResolvedDeviceMatch, commit_approve_invite_with_options, kick_devices,
-    list_verified_pending_approvals, prepare_approve_invite_with_options,
-    prepare_kick_targets_with_owner_info, publish_host_share, remove_host_share, sync_pen_once,
+    ApproveCommitOptions, PenTarget, PreparedApproveInvite, PublishHostShareRequest,
+    ResolvedDeviceCandidate, ResolvedDeviceMatch, SAS_VERIFY_CODE_WARNING,
+    commit_approve_invite_with_options, kick_devices, list_verified_pending_approvals,
+    prepare_approve_invite_with_options, prepare_kick_targets_with_owner_info, publish_host_share,
+    remove_host_share, sync_pen_once,
 };
 use crate::service::ServiceEnv;
 use crate::state::{ClientStore, LocalFileKeychain};
 
-use super::sanitize::sanitize_single_line;
+use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{LogLevel, PendingConfirmation, TuiState};
 
 /// Non-interactive execution context passed into slash-command handlers.
@@ -441,11 +442,21 @@ fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
     Ok(SlashCommand::Open { max_duration_secs })
 }
 
+fn expected_sas_last_three(sas_code: &str) -> Option<String> {
+    let digits: String = sas_code.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 6 {
+        Some(digits[3..].to_owned())
+    } else {
+        None
+    }
+}
+
 /// Evaluates an operator's confirmation response strictly fail-closed:
 /// - `Approve { require_server_word: true }`: ONLY exact case-sensitive `"SERVER"` approves.
 /// - `Approve { require_server_word: false }`: `"y"` or `"yes"` (case-insensitive) approves.
-/// - `Kick`: `"y"` or `"yes"` (case-insensitive) or exact `"KICK"` approves.
-/// - `DoorKnock`: `"y"` or `"yes"` (case-insensitive) approves.
+/// - `Kick`: exact `"KICK"`, or `"y"`/`"yes"` (case-insensitive), approves.
+/// - `DoorKnock`: ONLY the exact last 3 digits of `sas_code` approve (plain `y`/`yes` or wrong
+///   digits never approve).
 ///
 /// Any other input cancels/rejects.
 pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> ConfirmAction {
@@ -468,8 +479,11 @@ pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> 
                 || trimmed.eq_ignore_ascii_case("yes");
             ConfirmAction::Kick { confirmed }
         }
-        PendingConfirmation::DoorKnock { knock_id, .. } => {
-            let approved = trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes");
+        PendingConfirmation::DoorKnock {
+            knock_id, sas_code, ..
+        } => {
+            let approved = expected_sas_last_three(sas_code)
+                .is_some_and(|last3| trimmed.len() == 3 && trimmed == last3);
             ConfirmAction::DoorKnock {
                 knock_id: knock_id.clone(),
                 approved,
@@ -585,8 +599,9 @@ pub async fn execute_pending_confirmation(
     let Some(pending) = state.pending_confirm.take() else {
         return CommandOutcome::None;
     };
+    state.confirm_installed_at = None;
     let decision = evaluate_confirmation(&pending, raw_input);
-    match (pending, decision) {
+    let outcome = match (pending, decision) {
         (
             PendingConfirmation::Approve { prepared, .. },
             ConfirmAction::Approve { confirmed: true },
@@ -594,14 +609,22 @@ pub async fn execute_pending_confirmation(
             let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
                 Ok(s) => s,
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+                    state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Failed opening store", err),
+                    );
+                    state.promote_queued_door_knock_at(std::time::Instant::now());
                     return CommandOutcome::None;
                 }
             };
             let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
                 Ok(k) => k,
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+                    state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Failed opening keychain", err),
+                    );
+                    state.promote_queued_door_knock_at(std::time::Instant::now());
                     return CommandOutcome::None;
                 }
             };
@@ -633,7 +656,7 @@ pub async fn execute_pending_confirmation(
                     CommandOutcome::RefreshSnapshot
                 }
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Approval failed: {err}"));
+                    state.push_log(LogLevel::Error, format_safe_error("Approval failed", err));
                     CommandOutcome::RefreshSnapshot
                 }
             }
@@ -653,14 +676,22 @@ pub async fn execute_pending_confirmation(
             let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
                 Ok(s) => s,
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+                    state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Failed opening store", err),
+                    );
+                    state.promote_queued_door_knock_at(std::time::Instant::now());
                     return CommandOutcome::None;
                 }
             };
             let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
                 Ok(k) => k,
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+                    state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Failed opening keychain", err),
+                    );
+                    state.promote_queued_door_knock_at(std::time::Instant::now());
                     return CommandOutcome::None;
                 }
             };
@@ -688,7 +719,7 @@ pub async fn execute_pending_confirmation(
                     CommandOutcome::RefreshSnapshot
                 }
                 Err(err) => {
-                    state.push_log(LogLevel::Error, format!("Kick failed: {err}"));
+                    state.push_log(LogLevel::Error, format_safe_error("Kick failed", err));
                     CommandOutcome::RefreshSnapshot
                 }
             }
@@ -704,12 +735,25 @@ pub async fn execute_pending_confirmation(
             if approved {
                 state.push_log(LogLevel::Info, "Approving door knock...");
             } else {
-                state.push_log(LogLevel::Warn, "Rejecting door knock.");
+                let trimmed = raw_input.trim();
+                let explicit_decline = trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("n")
+                    || trimmed.eq_ignore_ascii_case("no");
+                if explicit_decline {
+                    state.push_log(LogLevel::Warn, "Declining door knock.");
+                } else {
+                    state.push_log(
+                        LogLevel::Warn,
+                        "Input did not match the last 3 SAS digits — declining door knock.",
+                    );
+                }
             }
             CommandOutcome::ResolveDoorKnock { knock_id, approved }
         }
         _ => CommandOutcome::None,
-    }
+    };
+    state.promote_queued_door_knock_at(std::time::Instant::now());
+    outcome
 }
 
 fn log_help(state: &mut TuiState) {
@@ -729,7 +773,7 @@ fn log_help(state: &mut TuiState) {
             "  /open [--for <dur> | --no-timeout]           Open a Timed Door\n",
             "  /close                                       Close the active Timed Door\n",
             "  /quit                                        Exit hogman vt100\n",
-            "Keys: Tab/1-9 switch pen | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
+            "Keys: Tab/Alt+1-9 switch pen | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
         ),
     );
 }
@@ -756,14 +800,20 @@ async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> Command
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -792,7 +842,7 @@ async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> Command
             CommandOutcome::RefreshSnapshot
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Sync failed: {err}"));
+            state.push_log(LogLevel::Error, format_safe_error("Sync failed", err));
             CommandOutcome::None
         }
     }
@@ -829,12 +879,84 @@ async fn execute_doctor(state: &mut TuiState, ctx: &CommandContext<'_>) -> Comma
             CheckStatus::Warn => ("[WARN]", LogLevel::Warn),
             CheckStatus::Fail => ("[FAIL]", LogLevel::Error),
         };
-        state.push_log(level, format!("{tag} {}: {}", check.name, check.detail));
+        state.push_log(
+            level,
+            format!(
+                "{tag} {}: {}",
+                sanitize_single_line(&check.name),
+                sanitize_single_line(&check.detail)
+            ),
+        );
         if let Some(ref fix) = check.remediation {
-            state.push_log(LogLevel::Info, format!("       fix: {fix}"));
+            state.push_log(
+                LogLevel::Info,
+                format!("       fix: {}", sanitize_single_line(fix)),
+            );
         }
     }
     CommandOutcome::None
+}
+
+fn invite_id_prefix(invite_id_hex: &str) -> &str {
+    &invite_id_hex[..12.min(invite_id_hex.len())]
+}
+
+/// Formats one pending approval entry for `/approve list` matching the CLI listing format.
+///
+/// Security invariant: NEVER includes the 6-digit verify code in the output.
+pub fn format_pending_approval_list_line(item: &PreparedApproveInvite) -> String {
+    let role = if item.approved_is_host {
+        "SERVER"
+    } else {
+        "personal"
+    };
+    let mut notes = String::new();
+    if item.is_door_vouched {
+        let req = item
+            .requester_device_name
+            .as_deref()
+            .map(sanitize_single_line)
+            .unwrap_or_else(|| "device".to_owned());
+        notes.push_str(&format!(" [DOOR-VOUCHED via {req}]"));
+    } else if item.is_device_add {
+        let req = item
+            .requester_device_name
+            .as_deref()
+            .map(sanitize_single_line)
+            .unwrap_or_else(|| "device".to_owned());
+        notes.push_str(&format!(" [DEVICE-ADD via {req}]"));
+    }
+    if item.handle_collision {
+        notes.push_str(" [HANDLE TAKEN]");
+    }
+    if item.device_name_collision {
+        notes.push_str(" [DEVICE NAME TAKEN]");
+    }
+    if let Some(ref reason) = item.unapprovable_reason {
+        notes.push_str(&format!(
+            " [NOT APPROVABLE: {}]",
+            sanitize_single_line(reason)
+        ));
+    }
+    let handle = sanitize_single_line(&item.handle);
+    let dev = sanitize_single_line(&format_device_name_for_render(
+        &item.device_name,
+        &item.submitter_device_pubkey,
+    ));
+    let invite_prefix = sanitize_single_line(invite_id_prefix(&item.invite_id_hex));
+    format!("  - handle={handle}{notes} | device={dev} | role={role} | invite={invite_prefix}")
+}
+
+/// Logs pending approval entries to `state` without revealing any 6-digit verify codes.
+pub fn log_pending_approval_list(state: &mut TuiState, items: &[PreparedApproveInvite]) {
+    state.push_log(
+        LogLevel::Info,
+        format!("Pending approvals ({}):", items.len()),
+    );
+    for item in items {
+        state.push_log(LogLevel::Warn, format_pending_approval_list_line(item));
+    }
+    state.push_log(LogLevel::Warn, format!("  {SAS_VERIFY_CODE_WARNING}"));
 }
 
 async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
@@ -844,14 +966,20 @@ async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) ->
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -868,37 +996,7 @@ async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) ->
                     ),
                 );
             } else {
-                state.push_log(
-                    LogLevel::Info,
-                    format!("Pending approvals ({}):", items.len()),
-                );
-                for item in &items {
-                    let role = if item.requested_server {
-                        "SERVER"
-                    } else {
-                        "personal"
-                    };
-                    let dev = format_device_name_for_render(
-                        &item.device_name,
-                        &item.submitter_device_pubkey,
-                    );
-                    let suffix = item
-                        .unapprovable_reason
-                        .as_deref()
-                        .map(|r| format!(" [UNAPPROVABLE: {r}]"))
-                        .unwrap_or_default();
-                    state.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "  code={} | handle={} | device={} | role={} | fp={}{suffix}",
-                            item.verify_code_formatted,
-                            item.handle,
-                            dev,
-                            role,
-                            item.submitter_fingerprint
-                        ),
-                    );
-                }
+                log_pending_approval_list(state, &items);
             }
             state.snapshot.pending_approvals = items;
             state.snapshot.pending_approvals_warning = None;
@@ -907,7 +1005,7 @@ async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) ->
         Err(err) => {
             state.push_log(
                 LogLevel::Error,
-                format!("Failed listing pending approvals: {err}"),
+                format_safe_error("Failed listing pending approvals", err),
             );
             CommandOutcome::None
         }
@@ -926,14 +1024,20 @@ async fn execute_approve_prepare(
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -949,7 +1053,7 @@ async fn execute_approve_prepare(
         Err(err) => {
             state.push_log(
                 LogLevel::Error,
-                format!("Failed fetching pending approvals: {err}"),
+                format_safe_error("Failed fetching pending approvals", err),
             );
             return CommandOutcome::None;
         }
@@ -969,7 +1073,10 @@ async fn execute_approve_prepare(
     if matches.is_empty() {
         state.push_log(
             LogLevel::Warn,
-            format!("No pending approval matched verify code {verify_code}."),
+            format!(
+                "No pending approval matched verify code {}.",
+                sanitize_single_line(verify_code)
+            ),
         );
         return CommandOutcome::None;
     }
@@ -977,7 +1084,8 @@ async fn execute_approve_prepare(
         state.push_log(
             LogLevel::Error,
             format!(
-                "Verify code {verify_code} matched {} submissions; use `hogman approve --invite-id <id>`.",
+                "Verify code {} matched {} submissions; use `hogman approve --invite-id <id>`.",
+                sanitize_single_line(verify_code),
                 matches.len()
             ),
         );
@@ -985,14 +1093,15 @@ async fn execute_approve_prepare(
     }
     let matched = &matches[0];
     if let Some(ref reason) = matched.unapprovable_reason {
-        state.push_log(LogLevel::Error, format!("Cannot approve: {reason}"));
+        state.push_log(LogLevel::Error, format_safe_error("Cannot approve", reason));
         return CommandOutcome::None;
     }
     if matched.requested_server && !allow_server {
         state.push_log(
             LogLevel::Warn,
             format!(
-                "This request asks for SERVER privileges. Re-run `/approve {verify_code} --server` and confirm by typing SERVER."
+                "This request asks for SERVER privileges. Re-run `/approve {} --server` and confirm by typing SERVER.",
+                sanitize_single_line(verify_code)
             ),
         );
         return CommandOutcome::None;
@@ -1012,7 +1121,10 @@ async fn execute_approve_prepare(
     {
         Ok(p) => p,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Prepare approve failed: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Prepare approve failed", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -1023,21 +1135,27 @@ async fn execute_approve_prepare(
     } else {
         "personal"
     };
-    let dev =
-        format_device_name_for_render(&prepared.device_name, &prepared.submitter_device_pubkey);
+    let dev = sanitize_single_line(&format_device_name_for_render(
+        &prepared.device_name,
+        &prepared.submitter_device_pubkey,
+    ));
     state.push_log(
         LogLevel::Warn,
         format!(
             "Confirm approve: {} | handle={} | device={} | role={} | fp={}",
-            prepared.membership_label(),
-            prepared.handle,
+            sanitize_single_line(&prepared.membership_label()),
+            sanitize_single_line(&prepared.handle),
             dev,
             role,
-            prepared.submitter_fingerprint
+            sanitize_single_line(&prepared.submitter_fingerprint)
         ),
     );
+    state.push_log(LogLevel::Warn, format!("  {SAS_VERIFY_CODE_WARNING}"));
     if let Some(warning) = prepared.stolen_device_warning() {
-        state.push_log(LogLevel::Warn, format!("WARNING: {warning}"));
+        state.push_log(
+            LogLevel::Warn,
+            format!("WARNING: {}", sanitize_single_line(&warning)),
+        );
     }
     if require_server_word {
         state.push_log(
@@ -1050,7 +1168,7 @@ async fn execute_approve_prepare(
             "Type `y` to confirm approval, or anything else to cancel.",
         );
     }
-    state.pending_confirm = Some(PendingConfirmation::Approve {
+    state.install_confirmation(PendingConfirmation::Approve {
         prepared: Box::new(prepared),
         require_server_word,
     });
@@ -1075,15 +1193,21 @@ fn execute_share_list(state: &mut TuiState) {
         .shares
         .iter()
         .map(|share| {
-            let cert = share.cert_status.as_deref().unwrap_or("—");
+            let cert = share
+                .cert_status
+                .as_deref()
+                .map(sanitize_single_line)
+                .unwrap_or_else(|| "—".to_owned());
             let sub = share
                 .subpen_slug
                 .as_deref()
-                .map(|s| format!(" [subpen:{s}]"))
+                .map(|s| format!(" [subpen:{}]", sanitize_single_line(s)))
                 .unwrap_or_default();
             format!(
                 "  {} ({}) -> {} [cert: {cert}]{sub}",
-                share.share_slug, share.display_name, share.fqdn
+                sanitize_single_line(&share.share_slug),
+                sanitize_single_line(&share.display_name),
+                sanitize_single_line(&share.fqdn)
             )
         })
         .collect();
@@ -1115,21 +1239,30 @@ async fn execute_share_publish(
     ) {
         Ok(t) => t,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Invalid share target: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Invalid share target", err),
+            );
             return CommandOutcome::None;
         }
     };
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -1159,13 +1292,17 @@ async fn execute_share_publish(
                 LogLevel::Ok,
                 format!(
                     "Published '{}' -> {} (seq={}, synced={}, hostd_signaled={}).",
-                    out.slug, out.url, out.shares_seq, out.registry_synced, out.hostd_signaled
+                    sanitize_single_line(&out.slug),
+                    sanitize_single_line(&out.url),
+                    out.shares_seq,
+                    out.registry_synced,
+                    out.hostd_signaled
                 ),
             );
             CommandOutcome::RefreshSnapshot
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Share failed: {err}"));
+            state.push_log(LogLevel::Error, format_safe_error("Share failed", err));
             CommandOutcome::None
         }
     }
@@ -1183,14 +1320,20 @@ async fn execute_unshare(
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -1215,13 +1358,17 @@ async fn execute_unshare(
                 LogLevel::Ok,
                 format!(
                     "Unshared '{}' ({}) (seq={}, synced={}, hostd_signaled={}).",
-                    out.slug, out.fqdn, out.shares_seq, out.registry_synced, out.hostd_signaled
+                    sanitize_single_line(&out.slug),
+                    sanitize_single_line(&out.fqdn),
+                    out.shares_seq,
+                    out.registry_synced,
+                    out.hostd_signaled
                 ),
             );
             CommandOutcome::RefreshSnapshot
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Unshare failed: {err}"));
+            state.push_log(LogLevel::Error, format_safe_error("Unshare failed", err));
             CommandOutcome::None
         }
     }
@@ -1239,14 +1386,20 @@ async fn execute_kick_prepare(
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening store: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening store", err),
+            );
             return CommandOutcome::None;
         }
     };
     let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
         Ok(k) => k,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Failed opening keychain: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed opening keychain", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -1261,7 +1414,10 @@ async fn execute_kick_prepare(
     {
         Ok(triple) => triple,
         Err(err) => {
-            state.push_log(LogLevel::Error, format!("Kick lookup failed: {err}"));
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Kick lookup failed", err),
+            );
             return CommandOutcome::None;
         }
     };
@@ -1313,14 +1469,20 @@ async fn execute_kick_prepare(
             ),
         );
         for c in &candidates {
-            let dn = c.device_name.as_deref().unwrap_or("<unknown>");
+            let dn = c
+                .device_name
+                .as_deref()
+                .map(|raw| {
+                    sanitize_single_line(&format_device_name_for_render(raw, &c.device_pubkey))
+                })
+                .unwrap_or_else(|| "<unknown>".to_owned());
             state.push_log(
                 LogLevel::Info,
                 format!(
                     "  {} | {} | {}",
-                    c.handle.as_deref().unwrap_or("?"),
+                    sanitize_single_line(c.handle.as_deref().unwrap_or("?")),
                     dn,
-                    c.fingerprint
+                    sanitize_single_line(&c.fingerprint)
                 ),
             );
         }
@@ -1337,14 +1499,14 @@ async fn execute_kick_prepare(
     let dev_display = chosen
         .device_name
         .as_deref()
-        .map(|raw| format_device_name_for_render(raw, &chosen.device_pubkey))
+        .map(|raw| sanitize_single_line(&format_device_name_for_render(raw, &chosen.device_pubkey)))
         .unwrap_or_else(|| "<unknown>".to_owned());
     let summary = format!(
         "{} / {} ({}, {})",
-        chosen.handle.as_deref().unwrap_or("<unknown>"),
+        sanitize_single_line(chosen.handle.as_deref().unwrap_or("<unknown>")),
         dev_display,
-        chosen.role_label(),
-        chosen.fingerprint
+        sanitize_single_line(chosen.role_label()),
+        sanitize_single_line(&chosen.fingerprint)
     );
     state.push_log(
         LogLevel::Warn,
@@ -1355,9 +1517,9 @@ async fn execute_kick_prepare(
     );
     state.push_log(
         LogLevel::Warn,
-        "Type `y` or `KICK` to confirm revocation, or anything else to cancel.",
+        "Type KICK (or y) to revoke this device [anything else cancels].",
     );
-    state.pending_confirm = Some(PendingConfirmation::Kick {
+    state.install_confirmation(PendingConfirmation::Kick {
         pen_slug,
         target_summary: summary,
         device_pubkeys: vec![chosen.device_pubkey],

@@ -948,8 +948,14 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
     let install_hostd = match post_persist_res {
         Ok(install_hostd) => install_hostd,
         Err(err) => {
-            if ctx.json && !phrase_printed {
-                emit_recovery_phrase_callout(&mut std::io::stderr(), &words, false, false);
+            if ctx.json
+                && !phrase_printed
+                && let Err(io_err) =
+                    emit_recovery_phrase_callout(&mut std::io::stderr(), &words, false, false)
+            {
+                return Err(err.context(format!(
+                    "failed writing recovery phrase to stderr ({io_err})"
+                )));
             }
             return Err(err);
         }
@@ -971,15 +977,18 @@ fn emit_recovery_phrase_callout(
     words: &Zeroizing<String>,
     use_color: bool,
     leading_blank_line: bool,
-) {
+) -> std::io::Result<()> {
     let mut callout = format_recovery_phrase_callout(words, use_color);
-    if leading_blank_line {
-        let _ = writeln!(out, "\n{}", &*callout);
-    } else {
-        let _ = writeln!(out, "{}", &*callout);
-    }
-    let _ = out.flush();
+    let res = (|| {
+        if leading_blank_line {
+            writeln!(out, "\n{}", &*callout)?;
+        } else {
+            writeln!(out, "{}", &*callout)?;
+        }
+        out.flush()
+    })();
     callout.zeroize();
+    res
 }
 
 fn run_with_recovery_phrase_guard<T, F>(
@@ -995,15 +1004,27 @@ where
     F: FnOnce() -> anyhow::Result<T>,
 {
     if !json_mode && !*phrase_printed {
-        emit_recovery_phrase_callout(stdout, words, use_color, use_color);
+        if let Err(stdout_err) = emit_recovery_phrase_callout(stdout, words, use_color, use_color) {
+            emit_recovery_phrase_callout(stderr, words, false, false).map_err(|stderr_err| {
+                anyhow::anyhow!(
+                    "failed writing recovery phrase to stdout ({stdout_err}) and stderr ({stderr_err}); aborting before persisting pen state"
+                )
+            })?;
+        }
         *phrase_printed = true;
     }
     match op() {
         Ok(val) => Ok(val),
         Err(err) => {
             if json_mode && !*phrase_printed {
-                emit_recovery_phrase_callout(stderr, words, false, false);
-                *phrase_printed = true;
+                match emit_recovery_phrase_callout(stderr, words, false, false) {
+                    Ok(()) => *phrase_printed = true,
+                    Err(stderr_err) => {
+                        return Err(err.context(format!(
+                            "failed writing recovery phrase to stderr ({stderr_err})"
+                        )));
+                    }
+                }
             }
             Err(err)
         }
@@ -2097,5 +2118,76 @@ mod tests {
         assert!(!printed_json);
         assert!(stdout_json.is_empty());
         assert!(stderr_json.is_empty());
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+    }
+
+    #[test]
+    fn recovery_phrase_guard_falls_back_to_stderr_and_aborts_if_both_fail() {
+        let sk_owner = Ed25519SecretKey::generate().expect("sk_owner");
+        let (_, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .expect("recovery bundle");
+        let words = rec_bundle.phrase.to_phrase_string();
+
+        // stdout fails -> falls back to stderr, runs op, marks phrase_printed = true.
+        let mut printed_fallback = false;
+        let mut stderr_buf = Vec::new();
+        let mut op_ran = false;
+        run_with_recovery_phrase_guard(
+            false,
+            true,
+            &words,
+            &mut printed_fallback,
+            &mut FailingWriter,
+            &mut stderr_buf,
+            || {
+                op_ran = true;
+                Ok(())
+            },
+        )
+        .expect("stderr fallback should succeed");
+        assert!(printed_fallback);
+        assert!(op_ran);
+        let stderr = String::from_utf8(stderr_buf).unwrap();
+        assert_eq!(stderr.matches(words.as_str()).count(), 1);
+
+        // Both stdout and stderr fail -> returns Err BEFORE op runs, phrase_printed stays false.
+        let mut printed_both_fail = false;
+        let mut op_ran_both_fail = false;
+        let err = run_with_recovery_phrase_guard(
+            false,
+            false,
+            &words,
+            &mut printed_both_fail,
+            &mut FailingWriter,
+            &mut FailingWriter,
+            || {
+                op_ran_both_fail = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!printed_both_fail);
+        assert!(!op_ran_both_fail);
+        assert!(err.to_string().contains("broken pipe"));
     }
 }

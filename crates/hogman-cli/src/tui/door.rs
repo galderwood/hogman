@@ -14,7 +14,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::bail;
-use hogman_dag::{DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DoorOpenerKind};
+use hogman_dag::{
+    DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DoorOpenerKind,
+    format_device_name_for_render,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -28,7 +31,7 @@ use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::app::{DoorController, DoorEvent, DoorFuture};
-use super::sanitize::sanitize_single_line;
+use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{ActiveDoorView, LogLevel, PendingDoorKnockView};
 
 #[derive(Debug)]
@@ -58,6 +61,7 @@ pub struct LiveDoorController {
     event_tx: mpsc::UnboundedSender<DoorEvent>,
     event_rx: mpsc::UnboundedReceiver<DoorEvent>,
     active: Option<ActiveDoorHandle>,
+    closed_emitted: bool,
 }
 
 impl LiveDoorController {
@@ -70,6 +74,7 @@ impl LiveDoorController {
             event_tx,
             event_rx,
             active: None,
+            closed_emitted: false,
         }
     }
 
@@ -138,6 +143,7 @@ impl DoorController for LiveDoorController {
                 event_tx,
             ));
 
+            self.closed_emitted = false;
             self.active = Some(ActiveDoorHandle {
                 cmd_tx,
                 cancel_tx,
@@ -181,13 +187,41 @@ impl DoorController for LiveDoorController {
     }
 
     fn poll_event(&mut self) -> Option<DoorEvent> {
-        let ev = self.event_rx.try_recv().ok()?;
-        if matches!(ev, DoorEvent::Closed(_))
-            && self.active.as_ref().is_some_and(|a| a.join.is_finished())
-        {
-            self.active = None;
+        match self.event_rx.try_recv() {
+            Ok(ev) => {
+                if matches!(ev, DoorEvent::Closed(_)) {
+                    self.closed_emitted = true;
+                    if self.active.as_ref().is_some_and(|a| a.join.is_finished()) {
+                        self.active = None;
+                    }
+                }
+                Some(ev)
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                if !self.closed_emitted
+                    && self.active.as_ref().is_some_and(|a| a.join.is_finished())
+                {
+                    self.closed_emitted = true;
+                    self.active = None;
+                    Some(DoorEvent::Closed(
+                        "door worker stopped unexpectedly".to_owned(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                if self.active.is_some() && !self.closed_emitted {
+                    self.closed_emitted = true;
+                    self.active = None;
+                    Some(DoorEvent::Closed(
+                        "door worker stopped unexpectedly".to_owned(),
+                    ))
+                } else {
+                    None
+                }
+            }
         }
-        Some(ev)
     }
 
     fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, ()> {
@@ -263,10 +297,14 @@ fn build_pending_sas_view(verified: &VerifiedDoorKnock) -> PendingDoorKnockView 
             false,
         ),
     };
+    let safe_dev = sanitize_single_line(&format_device_name_for_render(
+        &verified.device_name,
+        &verified.pk_joiner,
+    ));
     PendingDoorKnockView {
         knock_id: verified.knock_id_hex.clone(),
         handle: sanitize_single_line(&verified.raw_handle),
-        device_name: sanitize_single_line(&verified.device_name),
+        device_name: safe_dev,
         sas_code: verified.sas_formatted.clone(),
         warning,
         is_owner_own_device,
@@ -323,7 +361,7 @@ impl WorkerState {
             match event {
                 SessionDoorEvent::KnockIgnored { reason, .. } => {
                     if reason.contains("malformed") {
-                        self.emit_log(LogLevel::Warn, reason);
+                        self.emit_log(LogLevel::Warn, sanitize_single_line(&reason));
                     }
                 }
                 SessionDoorEvent::ChallengeFailed {
@@ -334,22 +372,31 @@ impl WorkerState {
                 } => {
                     self.emit_log(
                         LogLevel::Warn,
-                        format!("Door challenge attempt {attempt}/{max_attempts} failed: {error}"),
+                        format!(
+                            "Door challenge attempt {attempt}/{max_attempts} failed: {}",
+                            sanitize_single_line(&error)
+                        ),
                     );
                 }
                 SessionDoorEvent::KnockAutoRejected { reason, .. } => {
-                    self.emit_log(LogLevel::Warn, format!("Knock rejected: {reason}"));
+                    self.emit_log(
+                        LogLevel::Warn,
+                        format!("Knock rejected: {}", sanitize_single_line(&reason)),
+                    );
                 }
                 SessionDoorEvent::KnockReady(verified) => {
                     let safe_handle = sanitize_single_line(&verified.raw_handle);
-                    let safe_dev = sanitize_single_line(&verified.device_name);
+                    let safe_dev = sanitize_single_line(&format_device_name_for_render(
+                        &verified.device_name,
+                        &verified.pk_joiner,
+                    ));
                     match verified.kind {
                         PendingKnockKind::OwnerOwnDevice => {
                             self.emit_log(
                                 LogLevel::Warn,
                                 format!(
-                                    "WARNING: device claiming to be YOURS ('{safe_dev}') knocked | SAS: {} — compare outside Hogman, type y/N.",
-                                    verified.sas_formatted
+                                    "WARNING: device claiming to be YOURS ('{safe_dev}') knocked | SAS: {} — verify outside Hogman and type last 3 SAS digits to approve (n/Enter cancels).",
+                                    sanitize_single_line(&verified.sas_formatted)
                                 ),
                             );
                         }
@@ -357,8 +404,8 @@ impl WorkerState {
                             self.emit_log(
                                 LogLevel::Warn,
                                 format!(
-                                    "NEW member '{safe_handle}' ('{safe_dev}') knocked | SAS: {} — compare outside Hogman, type y/N.",
-                                    verified.sas_formatted
+                                    "NEW member '{safe_handle}' ('{safe_dev}') knocked | SAS: {} — verify outside Hogman and type last 3 SAS digits to approve (n/Enter cancels).",
+                                    sanitize_single_line(&verified.sas_formatted)
                                 ),
                             );
                         }
@@ -366,8 +413,8 @@ impl WorkerState {
                             self.emit_log(
                                 LogLevel::Warn,
                                 format!(
-                                    "Your device '{safe_dev}' knocked | SAS: {} — compare outside Hogman, type y/N to vouch.",
-                                    verified.sas_formatted
+                                    "Your device '{safe_dev}' knocked | SAS: {} — verify outside Hogman and type last 3 SAS digits to vouch (n/Enter cancels).",
+                                    sanitize_single_line(&verified.sas_formatted)
                                 ),
                             );
                         }
@@ -392,7 +439,10 @@ impl WorkerState {
             bail!("Knock is no longer pending (may have expired or closed).");
         };
         let safe_handle = sanitize_single_line(&verified.raw_handle);
-        let safe_dev = sanitize_single_line(&verified.device_name);
+        let safe_dev = sanitize_single_line(&format_device_name_for_render(
+            &verified.device_name,
+            &verified.pk_joiner,
+        ));
 
         let mut close_now = None;
         if !approved {
@@ -448,7 +498,7 @@ impl WorkerState {
                 );
             }
             Ok(ResolveKnockOutcome::Rejected { reason }) => {
-                self.emit_log(LogLevel::Warn, reason);
+                self.emit_log(LogLevel::Warn, sanitize_single_line(&reason));
             }
             Ok(ResolveKnockOutcome::DoorClosed { reason }) => {
                 self.emit_log(
@@ -461,7 +511,8 @@ impl WorkerState {
                 self.emit_log(
                     LogLevel::Warn,
                     format!(
-                        "Device was approved on Layer-0 ({error}); run /sync to finish updating local/directory state."
+                        "Device was approved on Layer-0 ({}); run /sync to finish updating local/directory state.",
+                        sanitize_single_line(&error)
                     ),
                 );
             }
@@ -506,7 +557,10 @@ async fn run_door_worker(
                         Err(err) => {
                             let _ = hb_event_tx.send(DoorEvent::Log(
                                 LogLevel::Warn,
-                                format!("Door heartbeat failed ({err}); closing."),
+                                format!(
+                                    "Door heartbeat failed ({}); closing.",
+                                    sanitize_single_line(&err.to_string())
+                                ),
                             ));
                             break;
                         }
@@ -595,7 +649,10 @@ async fn run_door_worker(
                 {
                     Ok(batch) => {
                         if let Some(ref err) = batch.poll_error {
-                            worker.emit_log(LogLevel::Warn, format!("Door poll ended ({err})."));
+                            worker.emit_log(
+                                LogLevel::Warn,
+                                format!("Door poll ended ({}).", sanitize_single_line(err)),
+                            );
                         }
                         worker.handle_session_events(batch.events);
                         if let Some(reason) = batch.close_reason {
@@ -609,7 +666,10 @@ async fn run_door_worker(
                         }
                     }
                     Err(err) => {
-                        worker.emit_log(LogLevel::Error, format!("Door poll failed: {err}"));
+                        worker.emit_log(
+                            LogLevel::Error,
+                            format_safe_error("Door poll failed", err),
+                        );
                         break "door poll failed";
                     }
                 }
@@ -647,7 +707,7 @@ async fn run_door_worker(
     if let Some(reply) = close_reply {
         let _ = reply.send(close_res);
     } else if let Err(err) = close_res {
-        worker.emit_log(LogLevel::Warn, format!("Door close warning: {err}"));
+        worker.emit_log(LogLevel::Warn, format_safe_error("Door close warning", err));
     }
     let _ = worker
         .event_tx

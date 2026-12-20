@@ -5,8 +5,8 @@ use std::fmt;
 
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
-    AuthorityState, ED25519_PK_LEN, Ed25519PublicKey, Ed25519SecretKey, GROUP_ID_LEN, GroupId,
-    SubPenId, normalize_member_handle,
+    AuthorityState, DirectorySnapshot, ED25519_PK_LEN, Ed25519PublicKey, Ed25519SecretKey,
+    GROUP_ID_LEN, GroupId, SubPenId, normalize_member_handle,
 };
 use openmls::prelude::{
     BasicCredential, Credential, CredentialType, CredentialWithKey, SignaturePublicKey,
@@ -89,6 +89,11 @@ impl CommsCredential {
 
 /// OpenMLS [`Signer`] backed directly by a device's Layer-0 Ed25519 transport
 /// signing key and bound to its [`CommsCredential`].
+///
+/// Reusing the device's transport Ed25519 key as the MLS signing key avoids
+/// cross-protocol signature collisions because RFC 9420 `SignContent` prefixes
+/// every MLS signature with `"MLS 1.0 ..."` domain separation. A future
+/// DAG-certified MLS subkey could replace direct key reuse if desired.
 pub struct Layer0DeviceSigner {
     group_id: GroupId,
     sk_transport: Ed25519SecretKey,
@@ -165,11 +170,22 @@ impl Signer for Layer0DeviceSigner {
 }
 
 /// Authorization scope of a `COMMS` MLS room.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RoomScope {
     PenWide,
     SubPen(SubPenId),
-    DirectMessage,
+    DirectMessage { member_a: String, member_b: String },
+}
+
+impl RoomScope {
+    /// Constructs a canonicalized `DirectMessage` scope binding the two
+    /// strictly validated, normalized member handles in sorted order.
+    pub fn direct_message(handle_a: &str, handle_b: &str) -> Result<Self> {
+        let a = validate_strict_handle(handle_a)?;
+        let b = validate_strict_handle(handle_b)?;
+        let (member_a, member_b) = if a <= b { (a, b) } else { (b, a) };
+        Ok(Self::DirectMessage { member_a, member_b })
+    }
 }
 
 /// Fail-closed authority verifier checked when admitting or validating MLS peers.
@@ -182,11 +198,45 @@ pub trait CommsAuthority {
         signature_key_bytes: &[u8],
         scope: &RoomScope,
     ) -> Result<()>;
+
+    /// Returns whether `actor` holds administrative authority for `scope`.
+    /// Defaults to fail-closed (`false`).
+    fn is_scope_admin(&self, actor: &CommsCredential, scope: &RoomScope) -> bool {
+        let _ = (actor, scope);
+        false
+    }
 }
 
-/// [`CommsAuthority`] implementation backed by a reduced Layer-0 [`AuthorityState`].
+/// [`CommsAuthority`] implementation backed by a reduced Layer-0 [`AuthorityState`]
+/// and an optional decrypted [`DirectorySnapshot`] for direct-message handle binding.
 #[derive(Debug, Clone, Copy)]
-pub struct PenAuthorityVerifier<'a>(pub &'a AuthorityState);
+pub struct PenAuthorityVerifier<'a> {
+    state: &'a AuthorityState,
+    directory: Option<&'a DirectorySnapshot>,
+}
+
+impl<'a> PenAuthorityVerifier<'a> {
+    /// Creates a verifier without a directory snapshot. `DirectMessage` checks
+    /// fail closed with [`CommsError::Unauthorized`].
+    pub const fn new(state: &'a AuthorityState) -> Self {
+        Self {
+            state,
+            directory: None,
+        }
+    }
+
+    /// Creates a verifier with a decrypted directory snapshot for handle-bound
+    /// `DirectMessage` authorization.
+    pub const fn with_directory(
+        state: &'a AuthorityState,
+        directory: &'a DirectorySnapshot,
+    ) -> Self {
+        Self {
+            state,
+            directory: Some(directory),
+        }
+    }
+}
 
 impl CommsAuthority for PenAuthorityVerifier<'_> {
     fn verify_peer_authorized(
@@ -195,10 +245,10 @@ impl CommsAuthority for PenAuthorityVerifier<'_> {
         signature_key_bytes: &[u8],
         scope: &RoomScope,
     ) -> Result<()> {
-        if self.0.is_frozen() || self.0.is_pending_delete() {
+        if self.state.is_frozen() || self.state.is_pending_delete() {
             return Err(CommsError::PenNotActive);
         }
-        if cred.group_id != self.0.group_id() {
+        if cred.group_id != self.state.group_id() {
             return Err(CommsError::Unauthorized(
                 "credential group_id does not match pen authority state".to_owned(),
             ));
@@ -210,35 +260,86 @@ impl CommsAuthority for PenAuthorityVerifier<'_> {
                 "MLS signature_key does not match credential device_pubkey".to_owned(),
             ));
         }
-        let Some(rec) = self.0.active_devices().get(&cred.device_pubkey) else {
+        let Some(rec) = self.state.active_devices().get(&cred.device_pubkey) else {
             return Err(CommsError::Unauthorized(
                 "device_pubkey is not an active non-revoked member of the pen".to_owned(),
             ));
         };
-        if self.0.revoked_pubkeys().contains(&cred.device_pubkey) {
+        if self.state.revoked_pubkeys().contains(&cred.device_pubkey) {
             return Err(CommsError::Unauthorized(
                 "device_pubkey is not an active non-revoked member of the pen".to_owned(),
             ));
         }
-        if rec.key_alg < self.0.min_sig_alg() {
+        if rec.key_alg < self.state.min_sig_alg() {
             return Err(CommsError::Unauthorized(
                 "device key algorithm is below pen min_sig_alg floor".to_owned(),
             ));
         }
-        if let RoomScope::SubPen(sp_id) = scope {
-            let committed = self.0.subpen_commits().contains_key(sp_id);
-            let is_member = self
-                .0
-                .subpen_members()
-                .get(sp_id)
-                .is_some_and(|members| members.contains(&cred.device_pubkey));
-            if !committed || !is_member {
-                return Err(CommsError::Unauthorized(
-                    "device_pubkey is not an active member of the requested Sub-Pen".to_owned(),
-                ));
+        match scope {
+            RoomScope::PenWide => {}
+            RoomScope::SubPen(sp_id) => {
+                let committed = self.state.subpen_commits().contains_key(sp_id);
+                let is_member = self
+                    .state
+                    .subpen_members()
+                    .get(sp_id)
+                    .is_some_and(|members| members.contains(&cred.device_pubkey));
+                if !committed || !is_member {
+                    return Err(CommsError::Unauthorized(
+                        "device_pubkey is not an active member of the requested Sub-Pen".to_owned(),
+                    ));
+                }
+            }
+            RoomScope::DirectMessage { member_a, member_b } => {
+                let Some(dir) = self.directory else {
+                    return Err(CommsError::Unauthorized(
+                        "directory snapshot required for DirectMessage authorization".to_owned(),
+                    ));
+                };
+                let Some(profile) = dir.members.get(&cred.device_pubkey) else {
+                    return Err(CommsError::Unauthorized(
+                        "device_pubkey has no profile in the pen directory".to_owned(),
+                    ));
+                };
+                let norm = validate_strict_handle(&profile.handle).map_err(|e| {
+                    CommsError::Unauthorized(format!("invalid directory member handle: {e}"))
+                })?;
+                if norm != *member_a && norm != *member_b {
+                    return Err(CommsError::Unauthorized(
+                        "device member handle is not a participant in this DirectMessage"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    fn is_scope_admin(&self, actor: &CommsCredential, scope: &RoomScope) -> bool {
+        if self.state.is_frozen()
+            || self.state.is_pending_delete()
+            || actor.group_id != self.state.group_id()
+        {
+            return false;
+        }
+        let Some(rec) = self.state.active_devices().get(&actor.device_pubkey) else {
+            return false;
+        };
+        if self.state.revoked_pubkeys().contains(&actor.device_pubkey) {
+            return false;
+        }
+        if rec.key_alg < self.state.min_sig_alg() {
+            return false;
+        }
+        match scope {
+            RoomScope::SubPen(sp_id) => self
+                .state
+                .is_subpen_admin_active(&actor.device_pubkey, sp_id),
+            // Ordinary member devices return false; the owner revokes via Layer-0.
+            RoomScope::PenWide | RoomScope::DirectMessage { .. } => {
+                actor.device_pubkey == self.state.pk_owner()
+            }
+        }
     }
 }
 
@@ -274,9 +375,7 @@ pub fn parse_comms_target(raw: &str) -> Result<CommsTarget> {
 
     if let Some(rest) = raw.strip_prefix('@') {
         let (handle_raw, remote_pen) = split_optional_remote_pen(rest)?;
-        let handle = normalize_member_handle(handle_raw).map_err(|e| {
-            CommsError::InvalidTarget(format!("invalid user handle {handle_raw:?}: {e}"))
-        })?;
+        let handle = validate_strict_handle(handle_raw)?;
         Ok(CommsTarget::DirectUser { handle, remote_pen })
     } else if let Some(rest) = raw.strip_prefix('#') {
         let (room_raw, remote_pen) = split_optional_remote_pen(rest)?;
@@ -301,10 +400,8 @@ fn split_optional_remote_pen(rest: &str) -> Result<(&str, Option<String>)> {
                     "target must not contain extra '@' separators".to_owned(),
                 ));
             }
-            validate_pen_slug(pen_raw).map_err(|e| {
-                CommsError::InvalidTarget(format!("invalid remote pen slug {pen_raw:?}: {e}"))
-            })?;
-            Ok((local, Some(pen_raw.to_owned())))
+            let pen = validate_strict_pen_slug(pen_raw)?;
+            Ok((local, Some(pen.to_owned())))
         }
     }
 }
@@ -338,126 +435,59 @@ fn validate_room_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Formats a single-line sender display string (`handle` or `handle@pen_slug`),
-/// stripping ANSI escapes, whitespace, `'@'`, control/BiDi characters, and
-/// non-ASCII homoglyphs with zero truncation.
-///
-/// Returns an empty string if the sanitized handle is empty so `"@pen"` is
-/// never emitted.
-pub fn format_sender_display(handle: &str, remote_pen: Option<&str>) -> String {
-    let clean_handle = sanitize_single_line(handle);
-    if clean_handle.is_empty() {
-        return String::new();
+fn validate_strict_handle(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CommsError::InvalidTarget(format!(
+            "invalid user handle {raw:?}: must be non-empty printable ASCII without whitespace or control characters"
+        )));
     }
-    match remote_pen {
-        Some(pen) => {
-            let clean_pen = sanitize_single_line(pen);
-            if clean_pen.is_empty() {
-                clean_handle
-            } else {
-                format!("{clean_handle}@{clean_pen}")
-            }
-        }
-        None => clean_handle,
-    }
+    normalize_member_handle(raw)
+        .map_err(|e| CommsError::InvalidTarget(format!("invalid user handle {raw:?}: {e}")))
 }
 
-/// Strips ANSI CSI, OSC, DCS, APC, PM, SOS, and 2-byte ESC sequences and retains
-/// only safe single-line ASCII identifier characters (`[A-Za-z0-9._-]`) with
-/// zero truncation.
-fn sanitize_single_line(raw: &str) -> String {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Normal,
-        Escape,
-        EscIntermediate,
-        Csi,
-        Osc,
-        OscEsc,
-        StringSeq,
-        StringSeqEsc,
+fn validate_strict_pen_slug(raw: &str) -> Result<&str> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CommsError::InvalidTarget(format!(
+            "invalid remote pen slug {raw:?}: must be non-empty printable ASCII without whitespace or control characters"
+        )));
     }
+    validate_pen_slug(raw)
+        .map_err(|e| CommsError::InvalidTarget(format!("invalid remote pen slug {raw:?}: {e}")))?;
+    Ok(raw)
+}
 
-    let mut out = String::with_capacity(raw.len());
-    let mut state = State::Normal;
-
-    for ch in raw.chars() {
-        let mut reprocess = true;
-        while reprocess {
-            reprocess = false;
-            match state {
-                State::Normal => match ch {
-                    '\x1b' => state = State::Escape,
-                    '\u{009B}' => state = State::Csi,
-                    '\u{009D}' => state = State::Osc,
-                    '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => state = State::StringSeq,
-                    c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => out.push(c),
-                    _ => {}
-                },
-                State::Escape => match ch {
-                    '[' => state = State::Csi,
-                    ']' => state = State::Osc,
-                    'P' | 'X' | '^' | '_' => state = State::StringSeq,
-                    '\x1b' => state = State::Escape,
-                    c if (0x20..=0x2F).contains(&(c as u32)) => state = State::EscIntermediate,
-                    c if (0x30..=0x7E).contains(&(c as u32)) => state = State::Normal,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::EscIntermediate => match ch {
-                    c if (0x20..=0x2F).contains(&(c as u32)) => {}
-                    c if (0x30..=0x7E).contains(&(c as u32)) => state = State::Normal,
-                    '\x1b' => state = State::Escape,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::Csi => match ch as u32 {
-                    0x20..=0x3F => {}
-                    0x40..=0x7E => state = State::Normal,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::Osc => match ch {
-                    '\x07' | '\u{009C}' => state = State::Normal,
-                    '\x1b' => state = State::OscEsc,
-                    _ => {}
-                },
-                State::OscEsc => match ch {
-                    '\\' => state = State::Normal,
-                    '\x1b' => state = State::OscEsc,
-                    _ => state = State::Osc,
-                },
-                State::StringSeq => match ch {
-                    '\u{009C}' => state = State::Normal,
-                    '\x1b' => state = State::StringSeqEsc,
-                    _ => {}
-                },
-                State::StringSeqEsc => match ch {
-                    '\\' => state = State::Normal,
-                    '\x1b' => state = State::StringSeqEsc,
-                    _ => state = State::StringSeq,
-                },
-            }
+/// Strictly validates and formats a single-line sender display string
+/// (`handle` or `handle@pen_slug`).
+///
+/// Rejects empty, non-ASCII, control, whitespace, or otherwise invalid inputs
+/// with [`CommsError::InvalidTarget`] rather than stripping characters.
+pub fn format_sender_display(handle: &str, remote_pen: Option<&str>) -> Result<String> {
+    let clean_handle = validate_strict_handle(handle)?;
+    match remote_pen {
+        Some(pen) => {
+            let clean_pen = validate_strict_pen_slug(pen)?;
+            Ok(format!("{clean_handle}@{clean_pen}"))
         }
+        None => Ok(clean_handle),
     }
-
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hogman_dag::{
-        AddDeviceOp, DeletePenOp, DirectorySnapshot, Ed25519Signature, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp,
-        PROTOCOL_VERSION, ScopeSalt, SelfRevokeDeviceOp, SigAlg, SubPenAddMemberOp,
-        UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit, encrypt_directory,
+        AddDeviceOp, DeletePenOp, Ed25519Signature, EntryHash, GeneratedRecoveryBundle, GenesisOp,
+        Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION,
+        ScopeSalt, SelfRevokeDeviceOp, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, WrapAlg,
+        compute_dns_scope_commit, compute_key_commit, encrypt_directory,
         sign_acme_subpen_delegation, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
     };
 
@@ -751,9 +781,9 @@ mod tests {
             device_pubkey: fx.sk_host.public_key(),
         };
 
-        let verifier = PenAuthorityVerifier(&fx.state);
+        let verifier = PenAuthorityVerifier::new(&fx.state);
 
-        // Active devices authorized for PenWide and DirectMessage
+        // Active devices authorized for PenWide
         verifier
             .verify_peer_authorized(
                 &alice_cred,
@@ -761,13 +791,15 @@ mod tests {
                 &RoomScope::PenWide,
             )
             .unwrap();
-        verifier
-            .verify_peer_authorized(
+        let dm_scope = RoomScope::direct_message("alice", "bob").unwrap();
+        assert!(matches!(
+            verifier.verify_peer_authorized(
                 &bob_cred,
                 bob_cred.device_pubkey.as_bytes(),
-                &RoomScope::DirectMessage,
-            )
-            .unwrap();
+                &dm_scope,
+            ),
+            Err(CommsError::Unauthorized(_))
+        ));
 
         // Sub-Pen member vs non-member vs unknown Sub-Pen
         verifier
@@ -870,7 +902,7 @@ mod tests {
         .unwrap();
         revoked_state.apply_entry(self_revoke, None).unwrap();
         assert!(matches!(
-            PenAuthorityVerifier(&revoked_state).verify_peer_authorized(
+            PenAuthorityVerifier::new(&revoked_state).verify_peer_authorized(
                 &bob_cred,
                 bob_cred.device_pubkey.as_bytes(),
                 &RoomScope::PenWide,
@@ -899,7 +931,7 @@ mod tests {
         .unwrap();
         deleting_state.apply_entry(delete_entry, None).unwrap();
         assert!(matches!(
-            PenAuthorityVerifier(&deleting_state).verify_peer_authorized(
+            PenAuthorityVerifier::new(&deleting_state).verify_peer_authorized(
                 &alice_cred,
                 alice_cred.device_pubkey.as_bytes(),
                 &RoomScope::PenWide,
@@ -958,13 +990,302 @@ mod tests {
         frozen_state.observe_conflicting_entry(&entry_b).unwrap();
         assert!(frozen_state.is_frozen());
         assert!(matches!(
-            PenAuthorityVerifier(&frozen_state).verify_peer_authorized(
+            PenAuthorityVerifier::new(&frozen_state).verify_peer_authorized(
                 &alice_cred,
                 alice_cred.device_pubkey.as_bytes(),
                 &RoomScope::PenWide,
             ),
             Err(CommsError::PenNotActive)
         ));
+    }
+
+    #[test]
+    fn direct_message_scope_binds_handles_via_directory() {
+        let mut fx = build_pen_fixture();
+
+        // Enroll a second device for alice to verify multi-device DM access.
+        let sk_alice_2 = Ed25519SecretKey::generate().unwrap();
+        let kem = HybridKemKeyPair::generate().unwrap();
+        let ek = kem.public_key().unwrap();
+        let pop = sign_device_pop(&sk_alice_2, &fx.group_id, &ek).unwrap();
+        let wrap = wrap_gmk(&fx.gmk, &ek, &fx.group_id, 1, 1, &sk_alice_2.public_key()).unwrap();
+        let add_alice_2 = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: sk_alice_2.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek,
+                device_pop: pop,
+                is_host: false,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(add_alice_2, None).unwrap();
+
+        let dm_ab = RoomScope::direct_message("alice", "bob").unwrap();
+        let dm_ba = RoomScope::direct_message("Bob", "Alice").unwrap();
+        assert_eq!(dm_ab, dm_ba);
+        assert_eq!(
+            dm_ab,
+            RoomScope::DirectMessage {
+                member_a: "alice".to_owned(),
+                member_b: "bob".to_owned(),
+            }
+        );
+        assert!(matches!(
+            RoomScope::direct_message(" alice", "bob"),
+            Err(CommsError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            RoomScope::direct_message("alice", "\x1b[0mbob"),
+            Err(CommsError::InvalidTarget(_))
+        ));
+
+        let alice_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_alice.public_key(),
+        };
+        let alice_2_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: sk_alice_2.public_key(),
+        };
+        let bob_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_bob.public_key(),
+        };
+        let host_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_host.public_key(),
+        };
+
+        // Missing directory fails closed.
+        assert!(matches!(
+            PenAuthorityVerifier::new(&fx.state).verify_peer_authorized(
+                &alice_cred,
+                alice_cred.device_pubkey.as_bytes(),
+                &dm_ab,
+            ),
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Comms Test".to_owned(),
+            pen_slug: "commstest".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            fx.sk_alice.public_key(),
+            MemberProfile {
+                handle: "Alice".to_owned(),
+                device_name: "laptop".to_owned(),
+            },
+        );
+        dir.members.insert(
+            sk_alice_2.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "phone".to_owned(),
+            },
+        );
+        dir.members.insert(
+            fx.sk_bob.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "desktop".to_owned(),
+            },
+        );
+
+        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+
+        // Both alice devices and bob are authorized.
+        verifier
+            .verify_peer_authorized(&alice_cred, alice_cred.device_pubkey.as_bytes(), &dm_ab)
+            .unwrap();
+        verifier
+            .verify_peer_authorized(&alice_2_cred, alice_2_cred.device_pubkey.as_bytes(), &dm_ba)
+            .unwrap();
+        verifier
+            .verify_peer_authorized(&bob_cred, bob_cred.device_pubkey.as_bytes(), &dm_ab)
+            .unwrap();
+
+        // Device absent from directory fails closed.
+        assert!(matches!(
+            verifier
+                .verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab,),
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // Different handle fails closed.
+        dir.members.insert(
+            fx.sk_host.public_key(),
+            MemberProfile {
+                handle: "carol".to_owned(),
+                device_name: "server".to_owned(),
+            },
+        );
+        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+        assert!(matches!(
+            verifier
+                .verify_peer_authorized(&host_cred, host_cred.device_pubkey.as_bytes(), &dm_ab,),
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // Non-strict handle in directory fails closed even if trimming would match.
+        dir.members.insert(
+            fx.sk_alice.public_key(),
+            MemberProfile {
+                handle: " alice".to_owned(),
+                device_name: "laptop".to_owned(),
+            },
+        );
+        let verifier = PenAuthorityVerifier::with_directory(&fx.state, &dir);
+        assert!(matches!(
+            verifier.verify_peer_authorized(
+                &alice_cred,
+                alice_cred.device_pubkey.as_bytes(),
+                &dm_ab,
+            ),
+            Err(CommsError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn pen_authority_verifier_is_scope_admin_checks() {
+        let mut fx = build_pen_fixture();
+        let dm_scope = RoomScope::direct_message("alice", "bob").unwrap();
+        let sp_scope = RoomScope::SubPen(fx.subpen_id);
+        let unknown_sp_scope = RoomScope::SubPen(SubPenId::generate().unwrap());
+
+        let alice_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_alice.public_key(),
+        };
+        let host_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_host.public_key(),
+        };
+        let bob_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_bob.public_key(),
+        };
+        let owner_cred = CommsCredential {
+            group_id: fx.group_id,
+            device_pubkey: fx.sk_owner.public_key(),
+        };
+
+        let verifier = PenAuthorityVerifier::new(&fx.state);
+
+        // Sub-Pen admin is admin only for its granted Sub-Pen.
+        assert!(verifier.is_scope_admin(&alice_cred, &sp_scope));
+        assert!(!verifier.is_scope_admin(&alice_cred, &unknown_sp_scope));
+        assert!(!verifier.is_scope_admin(&alice_cred, &RoomScope::PenWide));
+        assert!(!verifier.is_scope_admin(&alice_cred, &dm_scope));
+
+        // Non-admin member and non-member are never scope admins.
+        assert!(!verifier.is_scope_admin(&host_cred, &sp_scope));
+        assert!(!verifier.is_scope_admin(&host_cred, &RoomScope::PenWide));
+        assert!(!verifier.is_scope_admin(&bob_cred, &sp_scope));
+        assert!(!verifier.is_scope_admin(&bob_cred, &RoomScope::PenWide));
+        assert!(!verifier.is_scope_admin(&bob_cred, &dm_scope));
+
+        // Owner key not enrolled in active_devices is not an active scope admin.
+        assert!(!verifier.is_scope_admin(&owner_cred, &RoomScope::PenWide));
+        assert!(!verifier.is_scope_admin(&owner_cred, &dm_scope));
+
+        // Wrong group_id fails closed.
+        let wrong_group_alice = CommsCredential {
+            group_id: GroupId::generate().unwrap(),
+            device_pubkey: fx.sk_alice.public_key(),
+        };
+        assert!(!verifier.is_scope_admin(&wrong_group_alice, &sp_scope));
+
+        // Revoked Sub-Pen admin returns false.
+        let mut revoked_state = fx.state.clone();
+        let self_revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: revoked_state.head_seq() + 1,
+            prev_hash: revoked_state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_alice.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+                device_pubkey: fx.sk_alice.public_key(),
+            }),
+        }
+        .sign(&fx.sk_alice)
+        .unwrap();
+        revoked_state.apply_entry(self_revoke, None).unwrap();
+        assert!(!PenAuthorityVerifier::new(&revoked_state).is_scope_admin(&alice_cred, &sp_scope));
+
+        // Pending-delete pen returns false for all admins.
+        let mut deleting_state = fx.state.clone();
+        let delete_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: deleting_state.head_seq() + 1,
+            prev_hash: deleting_state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::DeletePen(DeletePenOp {
+                requested_at_unix: 1_700_000_000,
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        deleting_state.apply_entry(delete_entry, None).unwrap();
+        assert!(!PenAuthorityVerifier::new(&deleting_state).is_scope_admin(&alice_cred, &sp_scope));
+
+        // Enrolled owner device is scope admin for PenWide and DirectMessage, not SubPen without grant.
+        let kem = HybridKemKeyPair::generate().unwrap();
+        let ek = kem.public_key().unwrap();
+        let pop = sign_device_pop(&fx.sk_owner, &fx.group_id, &ek).unwrap();
+        let wrap = wrap_gmk(&fx.gmk, &ek, &fx.group_id, 1, 1, &fx.sk_owner.public_key()).unwrap();
+        let add_owner_dev = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: fx.sk_owner.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek,
+                device_pop: pop,
+                is_host: false,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(add_owner_dev, None).unwrap();
+        let verifier = PenAuthorityVerifier::new(&fx.state);
+        assert!(verifier.is_scope_admin(&owner_cred, &RoomScope::PenWide));
+        assert!(verifier.is_scope_admin(&owner_cred, &dm_scope));
+        assert!(!verifier.is_scope_admin(&owner_cred, &sp_scope));
     }
 
     #[test]
@@ -1039,36 +1360,41 @@ mod tests {
     }
 
     #[test]
-    fn format_sender_display_strips_ansi_and_controls_without_truncation() {
-        assert_eq!(format_sender_display("alice", None), "alice");
+    fn format_sender_display_validates_strictly() {
+        assert_eq!(format_sender_display("alice", None).unwrap(), "alice");
         assert_eq!(
-            format_sender_display("alice", Some("remote-pen")),
+            format_sender_display("Alice", Some("remote-pen")).unwrap(),
             "alice@remote-pen"
         );
 
-        let long_handle = "a".repeat(120);
-        let formatted = format_sender_display(
-            &format!("\x1b[31m{long_handle}\n\x1b[0m\u{202E}"),
-            Some("\x1b]0;title\x07pen\r\t-one"),
-        );
-        assert_eq!(formatted, format!("{long_handle}@pen-one"));
-        assert_eq!(format_sender_display("alice", Some("\x1b[31m\n")), "alice");
+        for bad_handle in [
+            "admin@trusted-pen",
+            "ali ce",
+            "ali\tce",
+            "ali\r\nce",
+            " alice",
+            "\x1b[0malice",
+            "\u{0430}lice",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    format_sender_display(bad_handle, None),
+                    Err(CommsError::InvalidTarget(_))
+                ),
+                "expected InvalidTarget for handle {bad_handle:?}"
+            );
+        }
 
-        // '@' spoofing, spaces/tabs, Cyrillic homoglyph, and empty handle
-        assert_eq!(
-            format_sender_display("admin@trusted-pen", Some("evil")),
-            "admintrusted-pen@evil"
-        );
-        assert_eq!(
-            format_sender_display("ali ce\t\r\n", Some("pen \t one")),
-            "alice@penone"
-        );
-        assert_eq!(format_sender_display("\u{0430}lice", None), "lice");
-        assert_eq!(format_sender_display("", Some("pen")), "");
-        assert_eq!(
-            format_sender_display("\x1b[31m\u{202E} @\t", Some("pen")),
-            ""
-        );
+        for bad_pen in ["pen one", "\x1b]0;title\x07pen", ""] {
+            assert!(
+                matches!(
+                    format_sender_display("alice", Some(bad_pen)),
+                    Err(CommsError::InvalidTarget(_))
+                ),
+                "expected InvalidTarget for pen {bad_pen:?}"
+            );
+        }
     }
 
     #[test]
@@ -1179,7 +1505,7 @@ mod tests {
             device_pubkey: sk_host.public_key(),
         };
 
-        PenAuthorityVerifier(&state)
+        PenAuthorityVerifier::new(&state)
             .verify_peer_authorized(
                 &host_cred,
                 host_cred.device_pubkey.as_bytes(),
@@ -1210,7 +1536,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            PenAuthorityVerifier(&state).verify_peer_authorized(
+            PenAuthorityVerifier::new(&state).verify_peer_authorized(
                 &host_cred,
                 host_cred.device_pubkey.as_bytes(),
                 &RoomScope::PenWide,

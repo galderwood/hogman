@@ -1,21 +1,50 @@
 //! Atomic compare-and-swap (CAS) blind mailbox contract and in-memory
 //! reference implementation storing only opaque padded [`SealedEnvelope`]s.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::Mutex;
 
-use hogman_dag::{CanonicalCbor, Ed25519PublicKey};
+#[cfg(any(test, feature = "test-util"))]
+use hogman_dag::CanonicalCbor;
 use serde::{Deserialize, Serialize};
 
-use crate::envelope::{AEAD_TAG_LEN, MailboxId, SealedEnvelope};
-use crate::{
-    COMMS_PROTOCOL_VERSION, CommsError, ENVELOPE_PAD_BLOCK_BYTES, MAX_WIRE_FRAME_BYTES, Result,
-};
+use crate::Result;
+#[cfg(any(test, feature = "test-util"))]
+use crate::envelope::AEAD_TAG_LEN;
+use crate::envelope::{MailboxId, SealedEnvelope, WelcomeTag};
+#[cfg(any(test, feature = "test-util"))]
+use crate::{COMMS_PROTOCOL_VERSION, CommsError, ENVELOPE_PAD_BLOCK_BYTES, MAX_WIRE_FRAME_BYTES};
 
-/// Welcome envelope addressed to a specific recipient device Ed25519 public key.
+/// Maximum number of distinct rooms retained by a blind mailbox.
+pub const MAX_MAILBOX_ROOMS: usize = 512;
+
+/// Maximum number of sequenced envelopes retained per mailbox room.
+pub const MAX_ENVELOPES_PER_ROOM: usize = 1_024;
+
+/// Maximum number of welcome envelopes accepted in a single commit batch.
+pub const MAX_WELCOMES_PER_BATCH: usize = 500;
+
+/// Maximum number of pending welcome envelopes retained per mailbox room.
+pub const MAX_WELCOMES_PER_ROOM: usize = 1_024;
+
+/// Maximum number of per-recipient ack cursors tracked per mailbox room.
+pub const MAX_ACK_CURSORS_PER_ROOM: usize = 512;
+
+/// Maximum number of sequenced envelopes returned by a single [`MailboxTransport::fetch`] call.
+pub const MAX_FETCH_LIMIT: usize = 256;
+
+/// Maximum number of winning envelopes returned inside [`CommitOutcome::Conflict`].
+pub const MAX_CONFLICT_ENVELOPES: usize = 256;
+
+/// Maximum number of empty-room `(current_epoch, next_seq)` tombstones retained across pruning.
+pub const MAX_MAILBOX_TOMBSTONES: usize = 4_096;
+
+/// Welcome envelope addressed to a blinded per-recipient [`WelcomeTag`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientWelcome {
-    pub recipient_pubkey: Ed25519PublicKey,
+    pub recipient_tag: WelcomeTag,
     pub envelope: SealedEnvelope,
 }
 
@@ -47,6 +76,8 @@ pub enum CommitOutcome {
     },
     Conflict {
         current_epoch: u64,
+        /// Earliest contiguous winning envelopes with `epoch >= expected_epoch`,
+        /// capped at [`MAX_CONFLICT_ENVELOPES`] entries.
         winning_envelopes: Vec<SequencedEnvelope>,
     },
 }
@@ -68,11 +99,11 @@ pub struct FetchRequest {
     pub limit: usize,
 }
 
-/// Per-recipient acknowledgement advancing the welcome delivery cursor.
+/// Per-recipient acknowledgement advancing the blinded welcome delivery cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckRequest {
     pub mailbox_id: MailboxId,
-    pub recipient_pubkey: Ed25519PublicKey,
+    pub recipient_tag: WelcomeTag,
     pub up_to_seq: u64,
 }
 
@@ -88,17 +119,18 @@ pub trait MailboxTransport {
     /// Appends an opaque application message envelope and returns its sequenced record.
     fn append_message(&self, req: AppendMessageRequest) -> Result<SequencedEnvelope>;
 
-    /// Returns up to `req.limit` sequenced envelopes with `seq > req.after_seq`.
+    /// Returns up to `req.limit` (capped at [`MAX_FETCH_LIMIT`]) sequenced envelopes
+    /// with `seq > req.after_seq`.
     fn fetch(&self, req: FetchRequest) -> Result<Vec<SequencedEnvelope>>;
 
-    /// Returns unacknowledged welcome envelopes stored for `(mailbox_id, recipient_pubkey)`.
+    /// Returns unacknowledged welcome envelopes stored for `(mailbox_id, recipient_tag)`.
     fn fetch_welcomes(
         &self,
         mailbox_id: MailboxId,
-        recipient_pubkey: Ed25519PublicKey,
+        recipient_tag: WelcomeTag,
     ) -> Result<Vec<SealedEnvelope>>;
 
-    /// Advances the acknowledgement cursor for `(mailbox_id, recipient_pubkey)`.
+    /// Advances the acknowledgement cursor for `(mailbox_id, recipient_tag)`.
     fn ack(&self, req: AckRequest) -> Result<()>;
 
     /// Removes envelopes whose age (`now_unix - received_at_unix`) is at least `ttl_secs`
@@ -106,6 +138,14 @@ pub trait MailboxTransport {
     fn prune_expired(&self, now_unix: i64, ttl_secs: i64) -> Result<usize>;
 }
 
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy)]
+struct RoomCursor {
+    current_epoch: u64,
+    next_seq: u64,
+}
+
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug)]
 struct StoredWelcome {
     seq: u64,
@@ -113,36 +153,91 @@ struct StoredWelcome {
     envelope: SealedEnvelope,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct MailboxRoom {
     current_epoch: u64,
     next_seq: u64,
     envelopes: Vec<SequencedEnvelope>,
-    welcomes: BTreeMap<Ed25519PublicKey, Vec<StoredWelcome>>,
-    acked_up_to: BTreeMap<Ed25519PublicKey, u64>,
+    welcomes: BTreeMap<WelcomeTag, Vec<StoredWelcome>>,
+    acked_up_to: BTreeMap<WelcomeTag, u64>,
 }
 
-/// Maximum number of distinct rooms retained by [`InMemoryBlindMailbox`].
-pub const MAX_MAILBOX_ROOMS: usize = 4_096;
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+struct MailboxState {
+    rooms: HashMap<MailboxId, MailboxRoom>,
+    tombstones: BTreeMap<MailboxId, RoomCursor>,
+    tombstone_order: VecDeque<MailboxId>,
+}
 
-/// Maximum number of sequenced envelopes retained per mailbox room.
-pub const MAX_ENVELOPES_PER_ROOM: usize = 10_000;
+#[cfg(any(test, feature = "test-util"))]
+impl MailboxState {
+    fn cursor_for(&self, mailbox_id: &MailboxId) -> RoomCursor {
+        if let Some(room) = self.rooms.get(mailbox_id) {
+            return RoomCursor {
+                current_epoch: room.current_epoch,
+                next_seq: room.next_seq,
+            };
+        }
+        self.tombstones
+            .get(mailbox_id)
+            .copied()
+            .unwrap_or(RoomCursor {
+                current_epoch: 0,
+                next_seq: 0,
+            })
+    }
 
-/// Maximum number of welcome envelopes accepted in a single commit batch.
-pub const MAX_WELCOMES_PER_BATCH: usize = 500;
+    fn record_tombstone(&mut self, mailbox_id: MailboxId, cursor: RoomCursor) {
+        if cursor.current_epoch == 0 && cursor.next_seq == 0 {
+            return;
+        }
+        if self.tombstones.insert(mailbox_id, cursor).is_none() {
+            self.tombstone_order.push_back(mailbox_id);
+            while self.tombstones.len() > MAX_MAILBOX_TOMBSTONES {
+                if let Some(evicted) = self.tombstone_order.pop_front() {
+                    self.tombstones.remove(&evicted);
+                }
+            }
+        }
+    }
 
-/// Maximum number of pending welcome envelopes retained per mailbox room.
-pub const MAX_WELCOMES_PER_ROOM: usize = 10_000;
+    fn remove_tombstone(&mut self, mailbox_id: &MailboxId) -> Option<RoomCursor> {
+        let cursor = self.tombstones.remove(mailbox_id)?;
+        if let Some(pos) = self.tombstone_order.iter().position(|id| id == mailbox_id) {
+            self.tombstone_order.remove(pos);
+        }
+        Some(cursor)
+    }
 
-/// Maximum number of per-recipient ack cursors tracked per mailbox room.
-pub const MAX_ACK_CURSORS_PER_ROOM: usize = 4_096;
+    fn ensure_room(&mut self, mailbox_id: MailboxId) -> &mut MailboxRoom {
+        if !self.rooms.contains_key(&mailbox_id) {
+            let cursor = self.remove_tombstone(&mailbox_id).unwrap_or(RoomCursor {
+                current_epoch: 0,
+                next_seq: 0,
+            });
+            self.rooms.insert(
+                mailbox_id,
+                MailboxRoom {
+                    current_epoch: cursor.current_epoch,
+                    next_seq: cursor.next_seq,
+                    ..MailboxRoom::default()
+                },
+            );
+        }
+        self.rooms.get_mut(&mailbox_id).expect("room just inserted")
+    }
+}
 
 /// Thread-safe in-memory [`MailboxTransport`] implementation for tests and local harnesses.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 pub struct InMemoryBlindMailbox {
-    rooms: Mutex<HashMap<MailboxId, MailboxRoom>>,
+    state: Mutex<MailboxState>,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl InMemoryBlindMailbox {
     /// Creates an empty in-memory blind mailbox.
     pub fn new() -> Self {
@@ -150,6 +245,7 @@ impl InMemoryBlindMailbox {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn validate_envelope_for_mailbox(mailbox_id: MailboxId, envelope: &SealedEnvelope) -> Result<()> {
     if envelope.mailbox_id != mailbox_id {
         return Err(CommsError::Mailbox(
@@ -193,6 +289,7 @@ fn validate_envelope_for_mailbox(mailbox_id: MailboxId, envelope: &SealedEnvelop
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl MailboxTransport for InMemoryBlindMailbox {
     fn commit(&self, req: CommitRequest) -> Result<CommitOutcome> {
         if req.welcomes.len() > MAX_WELCOMES_PER_BATCH {
@@ -206,59 +303,67 @@ impl MailboxTransport for InMemoryBlindMailbox {
             validate_envelope_for_mailbox(req.mailbox_id, &welcome.envelope)?;
         }
 
-        let mut rooms = self
-            .rooms
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
-        if !rooms.contains_key(&req.mailbox_id) && rooms.len() >= MAX_MAILBOX_ROOMS {
+        if !state.rooms.contains_key(&req.mailbox_id) && state.rooms.len() >= MAX_MAILBOX_ROOMS {
             return Err(CommsError::Mailbox(format!(
                 "mailbox room capacity exceeded (max {MAX_MAILBOX_ROOMS})"
             )));
         }
 
-        let current_epoch = rooms.get(&req.mailbox_id).map_or(0, |r| r.current_epoch);
-        if req.expected_epoch != current_epoch {
-            let winning_envelopes = rooms
+        let cursor = state.cursor_for(&req.mailbox_id);
+        if req.expected_epoch != cursor.current_epoch {
+            let winning_envelopes = state
+                .rooms
                 .get(&req.mailbox_id)
                 .map(|r| {
                     r.envelopes
                         .iter()
                         .filter(|entry| entry.epoch >= req.expected_epoch)
+                        .take(MAX_CONFLICT_ENVELOPES)
                         .cloned()
                         .collect()
                 })
                 .unwrap_or_default();
             return Ok(CommitOutcome::Conflict {
-                current_epoch,
+                current_epoch: cursor.current_epoch,
                 winning_envelopes,
             });
         }
 
-        let room = rooms.entry(req.mailbox_id).or_default();
-        if room.envelopes.len() >= MAX_ENVELOPES_PER_ROOM {
-            return Err(CommsError::Mailbox(format!(
-                "room envelope capacity exceeded (max {MAX_ENVELOPES_PER_ROOM})"
-            )));
-        }
-        let existing_welcomes: usize = room.welcomes.values().map(Vec::len).sum();
-        if existing_welcomes
-            .checked_add(req.welcomes.len())
-            .is_none_or(|n| n > MAX_WELCOMES_PER_ROOM)
-        {
+        if let Some(room) = state.rooms.get(&req.mailbox_id) {
+            if room.envelopes.len() >= MAX_ENVELOPES_PER_ROOM {
+                return Err(CommsError::Mailbox(format!(
+                    "room envelope capacity exceeded (max {MAX_ENVELOPES_PER_ROOM})"
+                )));
+            }
+            let existing_welcomes: usize = room.welcomes.values().map(Vec::len).sum();
+            if existing_welcomes
+                .checked_add(req.welcomes.len())
+                .is_none_or(|n| n > MAX_WELCOMES_PER_ROOM)
+            {
+                return Err(CommsError::Mailbox(format!(
+                    "room welcome capacity exceeded (max {MAX_WELCOMES_PER_ROOM})"
+                )));
+            }
+        } else if req.welcomes.len() > MAX_WELCOMES_PER_ROOM {
             return Err(CommsError::Mailbox(format!(
                 "room welcome capacity exceeded (max {MAX_WELCOMES_PER_ROOM})"
             )));
         }
 
-        let new_epoch = room
+        let new_epoch = cursor
             .current_epoch
             .checked_add(1)
             .ok_or_else(|| CommsError::Mailbox("mailbox epoch overflow".to_owned()))?;
-        let seq = room
+        let seq = cursor
             .next_seq
             .checked_add(1)
             .ok_or_else(|| CommsError::Mailbox("mailbox sequence overflow".to_owned()))?;
 
+        let room = state.ensure_room(req.mailbox_id);
         room.current_epoch = new_epoch;
         room.next_seq = seq;
         room.envelopes.push(SequencedEnvelope {
@@ -270,7 +375,7 @@ impl MailboxTransport for InMemoryBlindMailbox {
 
         for welcome in req.welcomes {
             room.welcomes
-                .entry(welcome.recipient_pubkey)
+                .entry(welcome.recipient_tag)
                 .or_default()
                 .push(StoredWelcome {
                     seq,
@@ -288,16 +393,17 @@ impl MailboxTransport for InMemoryBlindMailbox {
     fn append_message(&self, req: AppendMessageRequest) -> Result<SequencedEnvelope> {
         validate_envelope_for_mailbox(req.mailbox_id, &req.envelope)?;
 
-        let mut rooms = self
-            .rooms
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
-        if !rooms.contains_key(&req.mailbox_id) && rooms.len() >= MAX_MAILBOX_ROOMS {
+        if !state.rooms.contains_key(&req.mailbox_id) && state.rooms.len() >= MAX_MAILBOX_ROOMS {
             return Err(CommsError::Mailbox(format!(
                 "mailbox room capacity exceeded (max {MAX_MAILBOX_ROOMS})"
             )));
         }
-        if rooms
+        if state
+            .rooms
             .get(&req.mailbox_id)
             .is_some_and(|r| r.envelopes.len() >= MAX_ENVELOPES_PER_ROOM)
         {
@@ -306,11 +412,13 @@ impl MailboxTransport for InMemoryBlindMailbox {
             )));
         }
 
-        let room = rooms.entry(req.mailbox_id).or_default();
-        let seq = room
+        let seq = state
+            .cursor_for(&req.mailbox_id)
             .next_seq
             .checked_add(1)
             .ok_or_else(|| CommsError::Mailbox("mailbox sequence overflow".to_owned()))?;
+
+        let room = state.ensure_room(req.mailbox_id);
         room.next_seq = seq;
 
         let entry = SequencedEnvelope {
@@ -324,15 +432,16 @@ impl MailboxTransport for InMemoryBlindMailbox {
     }
 
     fn fetch(&self, req: FetchRequest) -> Result<Vec<SequencedEnvelope>> {
-        if req.limit == 0 {
+        let limit = req.limit.min(MAX_FETCH_LIMIT);
+        if limit == 0 {
             return Ok(Vec::new());
         }
 
-        let rooms = self
-            .rooms
+        let state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
-        let Some(room) = rooms.get(&req.mailbox_id) else {
+        let Some(room) = state.rooms.get(&req.mailbox_id) else {
             return Ok(Vec::new());
         };
 
@@ -340,7 +449,7 @@ impl MailboxTransport for InMemoryBlindMailbox {
             .envelopes
             .iter()
             .filter(|entry| entry.seq > req.after_seq)
-            .take(req.limit)
+            .take(limit)
             .cloned()
             .collect())
     }
@@ -348,22 +457,18 @@ impl MailboxTransport for InMemoryBlindMailbox {
     fn fetch_welcomes(
         &self,
         mailbox_id: MailboxId,
-        recipient_pubkey: Ed25519PublicKey,
+        recipient_tag: WelcomeTag,
     ) -> Result<Vec<SealedEnvelope>> {
-        let rooms = self
-            .rooms
+        let state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
-        let Some(room) = rooms.get(&mailbox_id) else {
+        let Some(room) = state.rooms.get(&mailbox_id) else {
             return Ok(Vec::new());
         };
 
-        let acked = room
-            .acked_up_to
-            .get(&recipient_pubkey)
-            .copied()
-            .unwrap_or(0);
-        let Some(items) = room.welcomes.get(&recipient_pubkey) else {
+        let acked = room.acked_up_to.get(&recipient_tag).copied().unwrap_or(0);
+        let Some(items) = room.welcomes.get(&recipient_tag) else {
             return Ok(Vec::new());
         };
 
@@ -375,15 +480,15 @@ impl MailboxTransport for InMemoryBlindMailbox {
     }
 
     fn ack(&self, req: AckRequest) -> Result<()> {
-        let mut rooms = self
-            .rooms
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
-        let Some(room) = rooms.get_mut(&req.mailbox_id) else {
+        let Some(room) = state.rooms.get_mut(&req.mailbox_id) else {
             return Ok(());
         };
 
-        if !room.acked_up_to.contains_key(&req.recipient_pubkey)
+        if !room.acked_up_to.contains_key(&req.recipient_tag)
             && room.acked_up_to.len() >= MAX_ACK_CURSORS_PER_ROOM
         {
             return Err(CommsError::Mailbox(format!(
@@ -391,16 +496,16 @@ impl MailboxTransport for InMemoryBlindMailbox {
             )));
         }
 
-        let cursor = room.acked_up_to.entry(req.recipient_pubkey).or_insert(0);
+        let cursor = room.acked_up_to.entry(req.recipient_tag).or_insert(0);
         if req.up_to_seq > *cursor {
             *cursor = req.up_to_seq;
         }
         let up_to = *cursor;
 
-        if let Some(items) = room.welcomes.get_mut(&req.recipient_pubkey) {
+        if let Some(items) = room.welcomes.get_mut(&req.recipient_tag) {
             items.retain(|item| item.seq > up_to);
             if items.is_empty() {
-                room.welcomes.remove(&req.recipient_pubkey);
+                room.welcomes.remove(&req.recipient_tag);
             }
         }
         Ok(())
@@ -413,13 +518,14 @@ impl MailboxTransport for InMemoryBlindMailbox {
             )));
         }
 
-        let mut rooms = self
-            .rooms
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| CommsError::Mailbox("mailbox lock poisoned".to_owned()))?;
 
         let mut removed = 0usize;
-        for room in rooms.values_mut() {
+        let mut empty_ids = Vec::new();
+        for (&mailbox_id, room) in &mut state.rooms {
             let before = room.envelopes.len();
             room.envelopes
                 .retain(|entry| now_unix.saturating_sub(entry.received_at_unix) < ttl_secs);
@@ -429,20 +535,40 @@ impl MailboxTransport for InMemoryBlindMailbox {
                 items.retain(|item| now_unix.saturating_sub(item.received_at_unix) < ttl_secs);
             }
             room.welcomes.retain(|_, items| !items.is_empty());
+
+            if room.envelopes.is_empty() && room.welcomes.is_empty() {
+                empty_ids.push(mailbox_id);
+            }
         }
-        rooms.retain(|_, room| !room.envelopes.is_empty() || !room.welcomes.is_empty());
+        for mailbox_id in empty_ids {
+            if let Some(room) = state.rooms.remove(&mailbox_id) {
+                state.record_tombstone(
+                    mailbox_id,
+                    RoomCursor {
+                        current_epoch: room.current_epoch,
+                        next_seq: room.next_seq,
+                    },
+                );
+            }
+        }
         Ok(removed)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use hogman_dag::Ed25519PublicKey;
+
     use super::*;
     use crate::DEFAULT_MAILBOX_TTL_SECS;
-    use crate::envelope::{EnvelopeContext, derive_mailbox_id};
+    use crate::envelope::{EnvelopeContext, derive_mailbox_id, derive_welcome_tag};
 
     fn sealed(ctx: &EnvelopeContext, salt: &[u8; 32], payload: &[u8]) -> SealedEnvelope {
         SealedEnvelope::seal(ctx, salt, payload).unwrap()
+    }
+
+    fn tag(ctx: &EnvelopeContext, mailbox_id: MailboxId, fill: u8) -> WelcomeTag {
+        derive_welcome_tag(ctx, mailbox_id, &Ed25519PublicKey::from_bytes([fill; 32]))
     }
 
     #[test]
@@ -451,7 +577,7 @@ mod tests {
         let ctx = EnvelopeContext::new([0x10; 32], [0x20; 32], 1);
         let salt = [0x30; 32];
         let mailbox_id = derive_mailbox_id(&ctx.context_id, &salt);
-        let peer = Ed25519PublicKey::from_bytes([0x40; 32]);
+        let peer_tag = tag(&ctx, mailbox_id, 0x40);
 
         let first = mailbox
             .commit(CommitRequest {
@@ -459,7 +585,7 @@ mod tests {
                 expected_epoch: 0,
                 envelope: sealed(&ctx, &salt, b"commit-1"),
                 welcomes: vec![RecipientWelcome {
-                    recipient_pubkey: peer,
+                    recipient_tag: peer_tag,
                     envelope: sealed(&ctx, &salt, b"welcome-1"),
                 }],
                 received_at_unix: 1_000,
@@ -534,7 +660,7 @@ mod tests {
             expected_epoch: 0,
             envelope: sealed(&ctx, &salt_b, b"ok-commit"),
             welcomes: vec![RecipientWelcome {
-                recipient_pubkey: Ed25519PublicKey::from_bytes([0x55; 32]),
+                recipient_tag: tag(&ctx, target_id, 0x55),
                 envelope: sealed(&ctx, &salt_a, b"wrong-welcome-mailbox"),
             }],
             received_at_unix: 1_000,
@@ -548,7 +674,7 @@ mod tests {
         let ctx = EnvelopeContext::new([0x12; 32], [0x23; 32], 1);
         let salt = [0x34; 32];
         let mailbox_id = derive_mailbox_id(&ctx.context_id, &salt);
-        let peer = Ed25519PublicKey::from_bytes([0x77; 32]);
+        let peer_tag = tag(&ctx, mailbox_id, 0x77);
 
         let t0 = 1_700_000_000;
         let outcome = mailbox
@@ -557,7 +683,7 @@ mod tests {
                 expected_epoch: 0,
                 envelope: sealed(&ctx, &salt, b"commit-1"),
                 welcomes: vec![RecipientWelcome {
-                    recipient_pubkey: peer,
+                    recipient_tag: peer_tag,
                     envelope: sealed(&ctx, &salt, b"welcome-1"),
                 }],
                 received_at_unix: t0,
@@ -565,15 +691,23 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, CommitOutcome::Committed { epoch: 1, seq: 1 });
 
-        assert_eq!(mailbox.fetch_welcomes(mailbox_id, peer).unwrap().len(), 1);
+        assert_eq!(
+            mailbox.fetch_welcomes(mailbox_id, peer_tag).unwrap().len(),
+            1
+        );
         mailbox
             .ack(AckRequest {
                 mailbox_id,
-                recipient_pubkey: peer,
+                recipient_tag: peer_tag,
                 up_to_seq: 1,
             })
             .unwrap();
-        assert!(mailbox.fetch_welcomes(mailbox_id, peer).unwrap().is_empty());
+        assert!(
+            mailbox
+                .fetch_welcomes(mailbox_id, peer_tag)
+                .unwrap()
+                .is_empty()
+        );
 
         let t_fresh = t0 + DEFAULT_MAILBOX_TTL_SECS - 10;
         mailbox
@@ -672,33 +806,183 @@ mod tests {
     }
 
     #[test]
-    fn prune_expired_deletes_empty_rooms() {
+    fn prune_expired_preserves_epoch_and_seq_tombstone() {
         let mailbox = InMemoryBlindMailbox::new();
         let ctx = EnvelopeContext::new([0x22; 32], [0x32; 32], 1);
         let salt = [0x42; 32];
         let mailbox_id = derive_mailbox_id(&ctx.context_id, &salt);
-        let peer = Ed25519PublicKey::from_bytes([0x88; 32]);
+        let peer_tag = tag(&ctx, mailbox_id, 0x88);
         let t0 = 1_700_000_000;
 
-        mailbox
+        let first = mailbox
             .commit(CommitRequest {
                 mailbox_id,
                 expected_epoch: 0,
-                envelope: sealed(&ctx, &salt, b"commit"),
+                envelope: sealed(&ctx, &salt, b"commit-1"),
                 welcomes: vec![RecipientWelcome {
-                    recipient_pubkey: peer,
-                    envelope: sealed(&ctx, &salt, b"welcome"),
+                    recipient_tag: peer_tag,
+                    envelope: sealed(&ctx, &salt, b"welcome-1"),
                 }],
                 received_at_unix: t0,
             })
             .unwrap();
-        assert_eq!(mailbox.rooms.lock().unwrap().len(), 1);
+        assert_eq!(first, CommitOutcome::Committed { epoch: 1, seq: 1 });
+
+        let msg = mailbox
+            .append_message(AppendMessageRequest {
+                mailbox_id,
+                epoch: 1,
+                envelope: sealed(&ctx, &salt, b"msg-2"),
+                received_at_unix: t0,
+            })
+            .unwrap();
+        assert_eq!(msg.seq, 2);
 
         let pruned = mailbox
             .prune_expired(t0 + DEFAULT_MAILBOX_TTL_SECS, DEFAULT_MAILBOX_TTL_SECS)
             .unwrap();
-        assert_eq!(pruned, 1);
-        assert!(mailbox.rooms.lock().unwrap().is_empty());
+        assert_eq!(pruned, 2);
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.rooms.is_empty());
+            assert_eq!(state.tombstones.len(), 1);
+        }
+
+        // Fetching a pruned/tombstoned room returns empty without panicking.
+        assert!(
+            mailbox
+                .fetch(FetchRequest {
+                    mailbox_id,
+                    after_seq: 0,
+                    limit: 10,
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        // Stale commit with expected_epoch=0 conflicts against preserved current_epoch=1.
+        let conflict = mailbox
+            .commit(CommitRequest {
+                mailbox_id,
+                expected_epoch: 0,
+                envelope: sealed(&ctx, &salt, b"stale"),
+                welcomes: Vec::new(),
+                received_at_unix: t0 + DEFAULT_MAILBOX_TTL_SECS + 1,
+            })
+            .unwrap();
+        assert_eq!(
+            conflict,
+            CommitOutcome::Conflict {
+                current_epoch: 1,
+                winning_envelopes: Vec::new(),
+            }
+        );
+
+        // Commit matching expected_epoch=1 advances to epoch 2 and preserves seq cursor (seq=3).
+        let second = mailbox
+            .commit(CommitRequest {
+                mailbox_id,
+                expected_epoch: 1,
+                envelope: sealed(&ctx, &salt, b"commit-2"),
+                welcomes: Vec::new(),
+                received_at_unix: t0 + DEFAULT_MAILBOX_TTL_SECS + 2,
+            })
+            .unwrap();
+        assert_eq!(second, CommitOutcome::Committed { epoch: 2, seq: 3 });
+
+        let fetched = mailbox
+            .fetch(FetchRequest {
+                mailbox_id,
+                after_seq: 2,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].seq, 3);
+        assert_eq!(fetched[0].epoch, 2);
+    }
+
+    #[test]
+    fn mailbox_tombstones_evict_oldest_deterministically() {
+        let mailbox = InMemoryBlindMailbox::new();
+        {
+            let mut state = mailbox.state.lock().unwrap();
+            for i in 0..=MAX_MAILBOX_TOMBSTONES {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                state.record_tombstone(
+                    MailboxId(id),
+                    RoomCursor {
+                        current_epoch: (i + 1) as u64,
+                        next_seq: (i + 1) as u64,
+                    },
+                );
+            }
+            assert_eq!(state.tombstones.len(), MAX_MAILBOX_TOMBSTONES);
+            assert!(!state.tombstones.contains_key(&MailboxId([0u8; 32])));
+            let mut newest = [0u8; 32];
+            newest[..8].copy_from_slice(&(MAX_MAILBOX_TOMBSTONES as u64).to_be_bytes());
+            assert!(state.tombstones.contains_key(&MailboxId(newest)));
+        }
+    }
+
+    #[test]
+    fn mailbox_caps_fetch_and_conflict_responses() {
+        let mailbox = InMemoryBlindMailbox::new();
+        let ctx = EnvelopeContext::new([0x24; 32], [0x34; 32], 1);
+        let salt = [0x44; 32];
+        let mailbox_id = derive_mailbox_id(&ctx.context_id, &salt);
+        let valid_env = sealed(&ctx, &salt, b"ok");
+
+        let count = MAX_FETCH_LIMIT.max(MAX_CONFLICT_ENVELOPES) + 25;
+        {
+            let mut state = mailbox.state.lock().unwrap();
+            let mut room = MailboxRoom {
+                current_epoch: 5,
+                next_seq: count as u64,
+                ..MailboxRoom::default()
+            };
+            for i in 0..count {
+                room.envelopes.push(SequencedEnvelope {
+                    seq: (i + 1) as u64,
+                    epoch: 5,
+                    received_at_unix: 1_000,
+                    envelope: valid_env.clone(),
+                });
+            }
+            state.rooms.insert(mailbox_id, room);
+        }
+
+        let fetched = mailbox
+            .fetch(FetchRequest {
+                mailbox_id,
+                after_seq: 0,
+                limit: usize::MAX,
+            })
+            .unwrap();
+        assert_eq!(fetched.len(), MAX_FETCH_LIMIT);
+        assert_eq!(fetched[0].seq, 1);
+
+        let conflict = mailbox
+            .commit(CommitRequest {
+                mailbox_id,
+                expected_epoch: 0,
+                envelope: valid_env,
+                welcomes: Vec::new(),
+                received_at_unix: 1_001,
+            })
+            .unwrap();
+        match conflict {
+            CommitOutcome::Conflict {
+                current_epoch,
+                winning_envelopes,
+            } => {
+                assert_eq!(current_epoch, 5);
+                assert_eq!(winning_envelopes.len(), MAX_CONFLICT_ENVELOPES);
+                assert_eq!(winning_envelopes[0].seq, 1);
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
     }
 
     #[test]
@@ -712,10 +996,10 @@ mod tests {
         let mailbox = InMemoryBlindMailbox::new();
         let too_many_welcomes: Vec<RecipientWelcome> = (0..=MAX_WELCOMES_PER_BATCH)
             .map(|i| {
-                let mut pk = [0u8; 32];
-                pk[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                let mut raw = [0u8; 32];
+                raw[..8].copy_from_slice(&(i as u64).to_be_bytes());
                 RecipientWelcome {
-                    recipient_pubkey: Ed25519PublicKey::from_bytes(pk),
+                    recipient_tag: WelcomeTag(raw),
                     envelope: valid_env.clone(),
                 }
             })
@@ -734,11 +1018,11 @@ mod tests {
 
         // Room count limit.
         {
-            let mut rooms = mailbox.rooms.lock().unwrap();
+            let mut state = mailbox.state.lock().unwrap();
             for i in 0..MAX_MAILBOX_ROOMS {
                 let mut id = [0u8; 32];
                 id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                rooms.insert(MailboxId(id), MailboxRoom::default());
+                state.rooms.insert(MailboxId(id), MailboxRoom::default());
             }
         }
         assert!(
@@ -766,7 +1050,7 @@ mod tests {
         // Per-room envelope, welcome, and ack cursor limits.
         let capped = InMemoryBlindMailbox::new();
         {
-            let mut rooms = capped.rooms.lock().unwrap();
+            let mut state = capped.state.lock().unwrap();
             let mut room = MailboxRoom::default();
             for i in 0..MAX_ENVELOPES_PER_ROOM {
                 room.envelopes.push(SequencedEnvelope {
@@ -777,7 +1061,7 @@ mod tests {
                 });
             }
             room.welcomes.insert(
-                Ed25519PublicKey::from_bytes([0x01; 32]),
+                WelcomeTag([0x01; 32]),
                 (0..MAX_WELCOMES_PER_ROOM)
                     .map(|i| StoredWelcome {
                         seq: (i + 1) as u64,
@@ -787,11 +1071,11 @@ mod tests {
                     .collect(),
             );
             for i in 0..MAX_ACK_CURSORS_PER_ROOM {
-                let mut pk = [0u8; 32];
-                pk[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                room.acked_up_to.insert(Ed25519PublicKey::from_bytes(pk), 1);
+                let mut raw = [0u8; 32];
+                raw[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                room.acked_up_to.insert(WelcomeTag(raw), 1);
             }
-            rooms.insert(mailbox_id, room);
+            state.rooms.insert(mailbox_id, room);
         }
         assert!(
             capped
@@ -816,9 +1100,10 @@ mod tests {
         );
         // Drop envelopes to isolate welcome capacity check.
         capped
-            .rooms
+            .state
             .lock()
             .unwrap()
+            .rooms
             .get_mut(&mailbox_id)
             .unwrap()
             .envelopes
@@ -830,7 +1115,7 @@ mod tests {
                     expected_epoch: 0,
                     envelope: valid_env.clone(),
                     welcomes: vec![RecipientWelcome {
-                        recipient_pubkey: Ed25519PublicKey::from_bytes([0x99; 32]),
+                        recipient_tag: WelcomeTag([0x99; 32]),
                         envelope: valid_env,
                     }],
                     received_at_unix: 1_000,
@@ -841,7 +1126,7 @@ mod tests {
             capped
                 .ack(AckRequest {
                     mailbox_id,
-                    recipient_pubkey: Ed25519PublicKey::from_bytes([0xFF; 32]),
+                    recipient_tag: WelcomeTag([0xFF; 32]),
                     up_to_seq: 1,
                 })
                 .is_err()

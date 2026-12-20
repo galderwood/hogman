@@ -9,18 +9,20 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value;
 use hogman_dag::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, decode_canonical,
-    encode_canonical, expect_bytes, expect_fixed_bytes, expect_u16, expect_u64,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
+    decode_canonical, encode_canonical, expect_bytes, expect_fixed_bytes, expect_i64, expect_u16,
+    expect_u64,
 };
-use hogman_dag::{Gmk, GroupId, is_forbidden_display_char};
+use hogman_dag::{Ed25519PublicKey, Gmk, GroupId, is_forbidden_display_char};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
     COMMS_ENVELOPE_AAD_DOMAIN, COMMS_ENVELOPE_KEY_CONTEXT, COMMS_GROUP_ID_CONTEXT,
-    COMMS_MAILBOX_ID_CONTEXT, COMMS_PROTOCOL_VERSION, CommsError, ENVELOPE_PAD_BLOCK_BYTES,
-    MAX_ENVELOPE_PLAINTEXT_BYTES, MAX_MESSAGE_TEXT_BYTES, MAX_WIRE_FRAME_BYTES, Result,
+    COMMS_MAILBOX_ID_CONTEXT, COMMS_PROTOCOL_VERSION, COMMS_WELCOME_TAG_CONTEXT, CommsError,
+    ENVELOPE_PAD_BLOCK_BYTES, MAX_ENVELOPE_PLAINTEXT_BYTES, MAX_MESSAGE_TEXT_BYTES,
+    MAX_WIRE_FRAME_BYTES, Result,
 };
 
 /// Length of an `XChaCha20-Poly1305` nonce in bytes.
@@ -221,6 +223,16 @@ macro_rules! define_id_32 {
                 fixed_bytes_serde::deserialize::<32, D>(deserializer).map(Self)
             }
         }
+
+        impl CanonicalCbor for $name {
+            fn to_cbor_value(&self) -> hogman_dag::Result<Value> {
+                Ok(cbor_bytes(self.0))
+            }
+
+            fn from_cbor_value(value: &Value) -> hogman_dag::Result<Self> {
+                Ok(Self(expect_fixed_bytes::<32>(value)?))
+            }
+        }
     };
 }
 
@@ -232,6 +244,11 @@ define_id_32!(
 define_id_32!(
     /// Opaque 32-byte blind mailbox identifier derived from `(context_id, room_salt)`.
     MailboxId
+);
+
+define_id_32!(
+    /// Opaque 32-byte blinded recipient tag for blind-mailbox Welcome delivery.
+    WelcomeTag
 );
 
 /// Derives the immutable 32-byte [`MlsRoomId`] for `(context_id, room_salt)`.
@@ -248,6 +265,20 @@ pub fn derive_mailbox_id(context_id: &[u8; 32], room_salt: &[u8; 32]) -> Mailbox
     input[..32].copy_from_slice(context_id);
     input[32..].copy_from_slice(room_salt);
     MailboxId(blake3::derive_key(COMMS_MAILBOX_ID_CONTEXT, &input))
+}
+
+/// Derives the blinded 32-byte [`WelcomeTag`] binding `(outer_key, mailbox_id, device_pubkey)`
+/// so a blind mailbox cannot correlate Welcome recipients with raw Ed25519 device public keys.
+pub fn derive_welcome_tag(
+    ctx: &EnvelopeContext,
+    mailbox_id: MailboxId,
+    device_pubkey: &Ed25519PublicKey,
+) -> WelcomeTag {
+    let mut input = Zeroizing::new([0u8; 32 + 32 + 32]);
+    input[..32].copy_from_slice(ctx.outer_key());
+    input[32..64].copy_from_slice(mailbox_id.as_bytes());
+    input[64..96].copy_from_slice(device_pubkey.as_bytes());
+    WelcomeTag(blake3::derive_key(COMMS_WELCOME_TAG_CONTEXT, &*input))
 }
 
 /// Derives the per-room 32-byte outer envelope AEAD key, zeroizing all key-bearing
@@ -286,9 +317,8 @@ fn random_fixed<const N: usize>() -> Result<[u8; N]> {
 
 /// Fixed-block (4 KiB) padded outer `XChaCha20-Poly1305` envelope for blind mailbox transport.
 ///
-/// Note on CBOR wire forms: [`CanonicalCbor`] encodes `SealedEnvelope` with compact
-/// integer map keys (`0..=4`), whereas `serde` (used inside `CommsWireFrame::Envelope`
-/// and `CommsWireFrame::Welcome`) encodes it with string field names.
+/// Uses a single canonical integer-keyed RFC 8949 CBOR encoding (`0..=4`) across both
+/// [`CanonicalCbor`] and [`CommsWireFrame`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedEnvelope {
     pub version: u16,
@@ -559,121 +589,55 @@ impl CommsMessage {
 }
 
 fn validate_message_text(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Err(CommsError::InvalidMessage(
+            "message text must not be empty".to_owned(),
+        ));
+    }
     if text.len() > MAX_MESSAGE_TEXT_BYTES {
         return Err(CommsError::InvalidMessage(format!(
             "message text length {} exceeds maximum {MAX_MESSAGE_TEXT_BYTES} bytes",
             text.len()
         )));
     }
-    if text.contains('\0') {
-        return Err(CommsError::InvalidMessage(
-            "message text must not contain NUL bytes".to_owned(),
-        ));
+    if let Some(bad) = text
+        .chars()
+        .find(|&c| c == '\x1b' || (c.is_control() && !matches!(c, '\n' | '\t')))
+    {
+        return Err(CommsError::InvalidMessage(format!(
+            "message text contains forbidden control character \\u{{{:x}}}",
+            bad as u32
+        )));
     }
     Ok(())
 }
 
-/// Sanitizes untrusted `COMMS` text for terminal/UI display with zero truncation.
+/// Sanitizes untrusted `COMMS` text for terminal/UI display with zero truncation
+/// and zero swallowed characters.
 ///
-/// Strips ANSI CSI, OSC, DCS, APC, PM, SOS, and 2-byte ESC sequences, normalizes
-/// `\r\n` and `\r` to `\n`, preserves `\n`, expands `\t` to four spaces, and drops
-/// every other C0/C1 control character, Hangul invisible filler, and
-/// [`is_forbidden_display_char`] code point.
+/// Normalizes `\r\n` to `\n`, preserves `\n`, expands `\t` to four spaces, and
+/// renders every other control character (including ESC `\x1b`, lone `\r`, NUL,
+/// BEL, DEL, and C1 controls), Hangul invisible filler, and
+/// [`is_forbidden_display_char`] code point visibly as `\u{x}` (lowercase hex).
 pub fn sanitize_comms_text(raw: &str) -> String {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Normal,
-        Escape,
-        EscIntermediate,
-        Csi,
-        Osc,
-        OscEsc,
-        StringSeq,
-        StringSeqEsc,
-    }
-
     let mut out = String::with_capacity(raw.len());
-    let mut state = State::Normal;
-    let mut pending_cr = false;
+    let mut chars = raw.chars().peekable();
 
-    for ch in raw.chars() {
-        if state == State::Normal && pending_cr {
-            pending_cr = false;
-            if ch == '\n' {
-                continue;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next();
+                out.push('\n');
             }
-        }
-
-        let mut reprocess = true;
-        while reprocess {
-            reprocess = false;
-            match state {
-                State::Normal => match ch {
-                    '\x1b' => state = State::Escape,
-                    '\u{009B}' => state = State::Csi,
-                    '\u{009D}' => state = State::Osc,
-                    '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => state = State::StringSeq,
-                    '\r' => {
-                        out.push('\n');
-                        pending_cr = true;
-                    }
-                    '\n' => out.push('\n'),
-                    '\t' => out.push_str("    "),
-                    c if c.is_control()
-                        || is_forbidden_display_char(c)
-                        || matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}') => {}
-                    c => out.push(c),
-                },
-                State::Escape => match ch {
-                    '[' => state = State::Csi,
-                    ']' => state = State::Osc,
-                    'P' | 'X' | '^' | '_' => state = State::StringSeq,
-                    '\x1b' => state = State::Escape,
-                    c if (0x20..=0x2F).contains(&(c as u32)) => state = State::EscIntermediate,
-                    c if (0x30..=0x7E).contains(&(c as u32)) => state = State::Normal,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::EscIntermediate => match ch {
-                    c if (0x20..=0x2F).contains(&(c as u32)) => {}
-                    c if (0x30..=0x7E).contains(&(c as u32)) => state = State::Normal,
-                    '\x1b' => state = State::Escape,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::Csi => match ch as u32 {
-                    0x20..=0x3F => {}
-                    0x40..=0x7E => state = State::Normal,
-                    _ => {
-                        state = State::Normal;
-                        reprocess = true;
-                    }
-                },
-                State::Osc => match ch {
-                    '\x07' | '\u{009C}' => state = State::Normal,
-                    '\x1b' => state = State::OscEsc,
-                    _ => {}
-                },
-                State::OscEsc => match ch {
-                    '\\' => state = State::Normal,
-                    '\x1b' => state = State::OscEsc,
-                    _ => state = State::Osc,
-                },
-                State::StringSeq => match ch {
-                    '\u{009C}' => state = State::Normal,
-                    '\x1b' => state = State::StringSeqEsc,
-                    _ => {}
-                },
-                State::StringSeqEsc => match ch {
-                    '\\' => state = State::Normal,
-                    '\x1b' => state = State::StringSeqEsc,
-                    _ => state = State::StringSeq,
-                },
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control()
+                || is_forbidden_display_char(c)
+                || matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
+            c => out.push(c),
         }
     }
 
@@ -692,6 +656,38 @@ pub enum PeerPresence {
 pub struct PresenceFrame {
     pub status: PeerPresence,
     pub updated_at_unix: i64,
+}
+
+impl CanonicalCbor for PresenceFrame {
+    fn to_cbor_value(&self) -> hogman_dag::Result<Value> {
+        let status: u64 = match self.status {
+            PeerPresence::Online => 0,
+            PeerPresence::Offline => 1,
+        };
+        let mut map = CborMapBuilder::new();
+        map.insert(0, cbor_u64(status))
+            .insert(1, cbor_i64(self.updated_at_unix));
+        Ok(map.build())
+    }
+
+    fn from_cbor_value(value: &Value) -> hogman_dag::Result<Self> {
+        let mut reader = CborMapReader::new(value)?;
+        let status = match expect_u64(reader.take_required(0)?)? {
+            0 => PeerPresence::Online,
+            1 => PeerPresence::Offline,
+            other => {
+                return Err(hogman_dag::DagError::CanonicalCbor(format!(
+                    "unknown PeerPresence discriminant {other}"
+                )));
+            }
+        };
+        let updated_at_unix = expect_i64(reader.take_required(1)?)?;
+        reader.finish()?;
+        Ok(Self {
+            status,
+            updated_at_unix,
+        })
+    }
 }
 
 /// Top-level wire frame carried on direct `ALPN_COMMS` connections.
@@ -716,10 +712,74 @@ pub enum CommsWireFrame {
     },
 }
 
+impl CanonicalCbor for CommsWireFrame {
+    fn to_cbor_value(&self) -> hogman_dag::Result<Value> {
+        let mut map = CborMapBuilder::new();
+        match self {
+            Self::Envelope(env) => {
+                map.insert(0, cbor_u64(0)).insert(1, env.to_cbor_value()?);
+            }
+            Self::Welcome {
+                mls_room_id,
+                room_salt,
+                sealed_welcome,
+            } => {
+                map.insert(0, cbor_u64(1))
+                    .insert(1, mls_room_id.to_cbor_value()?)
+                    .insert(2, cbor_bytes(*room_salt))
+                    .insert(3, sealed_welcome.to_cbor_value()?);
+            }
+            Self::KeyPackageRequest => {
+                map.insert(0, cbor_u64(2));
+            }
+            Self::KeyPackageResponse { key_package_tls } => {
+                map.insert(0, cbor_u64(3))
+                    .insert(1, cbor_bytes(key_package_tls.clone()));
+            }
+            Self::Presence(presence) => {
+                map.insert(0, cbor_u64(4))
+                    .insert(1, presence.to_cbor_value()?);
+            }
+            Self::Ack { msg_id } => {
+                map.insert(0, cbor_u64(5)).insert(1, cbor_bytes(*msg_id));
+            }
+        }
+        Ok(map.build())
+    }
+
+    fn from_cbor_value(value: &Value) -> hogman_dag::Result<Self> {
+        let mut reader = CborMapReader::new(value)?;
+        let tag = expect_u64(reader.take_required(0)?)?;
+        let frame = match tag {
+            0 => Self::Envelope(SealedEnvelope::from_cbor_value(reader.take_required(1)?)?),
+            1 => Self::Welcome {
+                mls_room_id: MlsRoomId::from_cbor_value(reader.take_required(1)?)?,
+                room_salt: expect_fixed_bytes::<32>(reader.take_required(2)?)?,
+                sealed_welcome: SealedEnvelope::from_cbor_value(reader.take_required(3)?)?,
+            },
+            2 => Self::KeyPackageRequest,
+            3 => Self::KeyPackageResponse {
+                key_package_tls: expect_bytes(reader.take_required(1)?)?.to_vec(),
+            },
+            4 => Self::Presence(PresenceFrame::from_cbor_value(reader.take_required(1)?)?),
+            5 => Self::Ack {
+                msg_id: expect_fixed_bytes::<MSG_ID_LEN>(reader.take_required(1)?)?,
+            },
+            other => {
+                return Err(hogman_dag::DagError::CanonicalCbor(format!(
+                    "unknown CommsWireFrame discriminant {other}"
+                )));
+            }
+        };
+        reader.finish()?;
+        Ok(frame)
+    }
+}
+
 /// Encodes a [`CommsWireFrame`] as `[u32_be(cbor_len) || canonical_cbor]`, rejecting
 /// total frames exceeding [`MAX_WIRE_FRAME_BYTES`].
 pub fn encode_wire_frame(frame: &CommsWireFrame) -> Result<Vec<u8>> {
-    let payload = encode_canonical(frame).map_err(CommsError::from)?;
+    let payload = frame.to_canonical_cbor().map_err(CommsError::from)?;
     let total_len = WIRE_FRAME_LEN_PREFIX_BYTES
         .checked_add(payload.len())
         .ok_or_else(|| CommsError::InvalidMessage("wire frame length overflow".to_owned()))?;
@@ -738,7 +798,7 @@ pub fn encode_wire_frame(frame: &CommsWireFrame) -> Result<Vec<u8>> {
 }
 
 /// Decodes a length-prefixed canonical CBOR [`CommsWireFrame`], rejecting truncated,
-/// oversized, or trailing-byte inputs fail-closed.
+/// oversized, non-canonical, or trailing-byte inputs fail-closed.
 pub fn decode_wire_frame(bytes: &[u8]) -> Result<CommsWireFrame> {
     if bytes.len() < WIRE_FRAME_LEN_PREFIX_BYTES {
         return Err(CommsError::InvalidMessage(format!(
@@ -765,7 +825,7 @@ pub fn decode_wire_frame(bytes: &[u8]) -> Result<CommsWireFrame> {
         )));
     }
 
-    decode_canonical(body).map_err(CommsError::from)
+    CommsWireFrame::from_canonical_cbor(body).map_err(CommsError::from)
 }
 
 #[cfg(test)]
@@ -787,17 +847,37 @@ mod tests {
 
     #[test]
     fn id_hex_and_cbor_round_trip() {
+        let ctx = test_ctx(0x10, 1);
         let room = derive_mls_room_id(&[0x01; 32], &[0x02; 32]);
         let mailbox = derive_mailbox_id(&[0x01; 32], &[0x02; 32]);
+        let pk_a = Ed25519PublicKey::from_bytes([0x03; 32]);
+        let pk_b = Ed25519PublicKey::from_bytes([0x04; 32]);
+        let tag_a = derive_welcome_tag(&ctx, mailbox, &pk_a);
+        let tag_b = derive_welcome_tag(&ctx, mailbox, &pk_b);
+        let tag_other_ctx = derive_welcome_tag(&test_ctx(0x11, 1), mailbox, &pk_a);
+
         assert_ne!(room.as_bytes(), mailbox.as_bytes());
+        assert_ne!(tag_a, tag_b);
+        assert_ne!(tag_a, tag_other_ctx);
+        assert_ne!(tag_a.as_bytes(), pk_a.as_bytes());
         assert_eq!(MlsRoomId::from_hex(&room.to_hex()).unwrap(), room);
         assert_eq!(MailboxId::from_hex(&mailbox.to_hex()).unwrap(), mailbox);
+        assert_eq!(WelcomeTag::from_hex(&tag_a.to_hex()).unwrap(), tag_a);
 
-        let encoded = encode_canonical(&mailbox).unwrap();
+        let encoded = mailbox.to_canonical_cbor().unwrap();
         // CBOR byte string header (0x58 0x20) + 32 bytes = 34 bytes
         assert_eq!(encoded.len(), 34);
+        assert_eq!(MailboxId::from_canonical_cbor(&encoded).unwrap(), mailbox);
+        assert!(MailboxId::from_canonical_cbor(&[0x44, 1, 2, 3, 4]).is_err());
+        assert_eq!(encode_canonical(&mailbox).unwrap(), encoded);
         assert_eq!(decode_canonical::<MailboxId>(&encoded).unwrap(), mailbox);
-        assert!(decode_canonical::<MailboxId>(&[0x44, 1, 2, 3, 4]).is_err());
+
+        let tag_encoded = tag_a.to_canonical_cbor().unwrap();
+        assert_eq!(tag_encoded.len(), 34);
+        assert_eq!(
+            WelcomeTag::from_canonical_cbor(&tag_encoded).unwrap(),
+            tag_a
+        );
     }
 
     #[test]
@@ -900,11 +980,17 @@ mod tests {
 
     #[test]
     fn comms_message_canonical_round_trip_and_validation() {
-        let msg = CommsMessage::new_text(1_700_000_000, "hi there".to_owned()).unwrap();
+        let msg = CommsMessage::new_text(1_700_000_000, "hi\tthere\nline2".to_owned()).unwrap();
         let bytes = msg.encode_canonical().unwrap();
         assert_eq!(CommsMessage::decode_canonical(&bytes).unwrap(), msg);
 
+        assert!(CommsMessage::new_text(1, String::new()).is_err());
         assert!(CommsMessage::new_text(1, "bad\0text".to_owned()).is_err());
+        assert!(CommsMessage::new_text(1, "bad\x1b[31mtext".to_owned()).is_err());
+        assert!(CommsMessage::new_text(1, "bad\rtext".to_owned()).is_err());
+        assert!(CommsMessage::new_text(1, "bad\x07text".to_owned()).is_err());
+        assert!(CommsMessage::new_text(1, "bad\u{007F}text".to_owned()).is_err());
+        assert!(CommsMessage::new_text(1, "bad\u{009B}text".to_owned()).is_err());
         assert!(CommsMessage::new_text(1, "a".repeat(MAX_MESSAGE_TEXT_BYTES + 1)).is_err());
 
         let mut bad_version = msg.clone();
@@ -916,23 +1002,35 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_comms_text_strips_escapes_and_bidi_without_truncation() {
+    fn sanitize_comms_text_renders_controls_visibly_without_swallowing() {
+        // Unclosed OSC/DCS/APC/PM/SOS/CSI must never swallow trailing text.
+        assert_eq!(
+            sanitize_comms_text("pay 10 to bob \x1b] (actually 1000, see terms)"),
+            "pay 10 to bob \\u{1b}] (actually 1000, see terms)"
+        );
+        assert_eq!(
+            sanitize_comms_text("a\x1bPkeep\x1b_keep\x1b^keep\x1bXkeep\x1b[31keep"),
+            "a\\u{1b}Pkeep\\u{1b}_keep\\u{1b}^keep\\u{1b}Xkeep\\u{1b}[31keep"
+        );
+
         let raw = concat!(
             "\x1b[31mred\x1b[0m ",
             "\x1b]0;evil title\x07",
-            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
-            "\x1bP1$q\x1b\\",
-            "\x1b_apc\x1b\\",
-            "\x1b^pm\x1b\\",
-            "\x1bXsos\x1b\\",
-            "\x1b7",
             "line1\r\nline2\rline3\tend",
             "\u{202E}bidi\u{200B}zw\u{FE0F}vs\u{E0041}tag",
-            "\x00\x08\x7f\u{0085}",
-            "\x1b[31"
+            "\x00\x08\x7f\u{0085}"
         );
         let cleaned = sanitize_comms_text(raw);
-        assert_eq!(cleaned, "red linkline1\nline2\nline3    endbidizwvstag");
+        assert_eq!(
+            cleaned,
+            concat!(
+                "\\u{1b}[31mred\\u{1b}[0m ",
+                "\\u{1b}]0;evil title\\u{7}",
+                "line1\nline2\\u{d}line3    end",
+                "\\u{202e}bidi\\u{200b}zw\\u{fe0f}vs\\u{e0041}tag",
+                "\\u{0}\\u{8}\\u{7f}\\u{85}"
+            )
+        );
 
         // Zero truncation check on large legitimate UTF-8 text.
         let long = "héllo 🌍 ".repeat(5_000);
@@ -940,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_comms_text_strips_c1_introducers_and_hangul_fillers() {
+    fn sanitize_comms_text_escapes_c1_introducers_and_hangul_fillers() {
         let raw = concat!(
             "a",
             "\u{009B}31mcsi",
@@ -953,17 +1051,74 @@ mod tests {
             "\u{115F}\u{1160}\u{3164}\u{FFA0}",
             "c"
         );
-        assert_eq!(sanitize_comms_text(raw), "acsibc");
+        assert_eq!(
+            sanitize_comms_text(raw),
+            concat!(
+                "a",
+                "\\u{9b}31mcsi",
+                "\\u{9d}0;title\\u{9c}",
+                "\\u{90}dcs\\u{9c}",
+                "\\u{98}sos\\u{9c}",
+                "\\u{9e}pm\\u{9c}",
+                "\\u{9f}apc\\u{9c}",
+                "b",
+                "\\u{115f}\\u{1160}\\u{3164}\\u{ffa0}",
+                "c"
+            )
+        );
     }
 
     #[test]
     fn wire_frame_round_trip_and_strict_framing() {
-        let frame = CommsWireFrame::Presence(PresenceFrame {
-            status: PeerPresence::Online,
-            updated_at_unix: 1_700_000_123,
-        });
-        let encoded = encode_wire_frame(&frame).unwrap();
-        assert_eq!(decode_wire_frame(&encoded).unwrap(), frame);
+        let ctx = test_ctx(0x71, 2);
+        let salt = [0x82; 32];
+        let env = SealedEnvelope::seal(&ctx, &salt, b"wire-envelope").unwrap();
+        let env_cbor = env.to_canonical_cbor().unwrap();
+
+        let frames = [
+            CommsWireFrame::Envelope(env.clone()),
+            CommsWireFrame::Welcome {
+                mls_room_id: derive_mls_room_id(&ctx.context_id, &salt),
+                room_salt: salt,
+                sealed_welcome: env,
+            },
+            CommsWireFrame::KeyPackageRequest,
+            CommsWireFrame::KeyPackageResponse {
+                key_package_tls: vec![1, 2, 3, 4],
+            },
+            CommsWireFrame::Presence(PresenceFrame {
+                status: PeerPresence::Online,
+                updated_at_unix: 1_700_000_123,
+            }),
+            CommsWireFrame::Presence(PresenceFrame {
+                status: PeerPresence::Offline,
+                updated_at_unix: -42,
+            }),
+            CommsWireFrame::Ack { msg_id: [0xAB; 16] },
+        ];
+
+        for frame in &frames {
+            let encoded = encode_wire_frame(frame).unwrap();
+            assert_eq!(decode_wire_frame(&encoded).unwrap(), *frame);
+            if matches!(frame, CommsWireFrame::Envelope(_)) {
+                assert!(
+                    encoded[WIRE_FRAME_LEN_PREFIX_BYTES..]
+                        .windows(env_cbor.len())
+                        .any(|w| w == env_cbor.as_slice()),
+                    "CommsWireFrame::Envelope must embed SealedEnvelope::to_canonical_cbor verbatim"
+                );
+            }
+            if matches!(frame, CommsWireFrame::Welcome { .. }) {
+                assert!(
+                    encoded[WIRE_FRAME_LEN_PREFIX_BYTES..]
+                        .windows(env_cbor.len())
+                        .any(|w| w == env_cbor.as_slice()),
+                    "CommsWireFrame::Welcome must embed SealedEnvelope::to_canonical_cbor verbatim"
+                );
+            }
+        }
+
+        let encoded = encode_wire_frame(&frames[4]).unwrap();
 
         // Trailing garbage must be rejected.
         let mut trailing = encoded.clone();

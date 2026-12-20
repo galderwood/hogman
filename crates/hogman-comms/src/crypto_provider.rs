@@ -12,7 +12,6 @@ use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
 };
 use hogman_dag::{Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature};
-use openmls_memory_storage::MemoryStorage;
 use openmls_traits::{
     OpenMlsProvider,
     crypto::OpenMlsCrypto,
@@ -28,7 +27,7 @@ use thiserror::Error;
 use tls_codec::SecretVLBytes;
 use zeroize::Zeroizing;
 
-use crate::COMMS_CIPHERSUITE;
+use crate::{COMMS_CIPHERSUITE, storage::ZeroizingStorage};
 
 const SHA256_LEN: usize = 32;
 const MAX_HKDF_SHA256_OKM_LEN: usize = 255 * SHA256_LEN;
@@ -49,19 +48,25 @@ pub struct AwsLcRandError;
 
 /// `OpenMlsCrypto` and `OpenMlsRand` implementation backed strictly by
 /// `aws-lc-rs` and `hogman-dag` Ed25519.
+///
+/// Some ephemeral secret copies cannot be avoided at the `openmls_traits`
+/// boundary: [`OpenMlsCrypto::sign`] passes a 32-byte seed by value to
+/// `Ed25519SecretKey::from_bytes`, [`OpenMlsCrypto::signature_key_gen`]
+/// returns `(Vec<u8>, Vec<u8>)`, and [`OpenMlsRand::random_array`] /
+/// [`OpenMlsRand::random_vec`] return plain unzeroized buffers.
 #[derive(Debug, Default)]
 pub struct AwsLcCrypto;
 
-/// `OpenMlsProvider` combining [`AwsLcCrypto`] with [`MemoryStorage`].
+/// `OpenMlsProvider` combining [`AwsLcCrypto`] with [`ZeroizingStorage`].
 #[derive(Debug, Default)]
 pub struct AwsLcOpenMlsProvider {
     crypto: AwsLcCrypto,
-    storage: MemoryStorage,
+    storage: ZeroizingStorage,
 }
 
 impl AwsLcOpenMlsProvider {
-    /// Creates a provider wrapping an existing [`MemoryStorage`] instance.
-    pub fn with_storage(storage: MemoryStorage) -> Self {
+    /// Creates a provider wrapping an existing [`ZeroizingStorage`] instance.
+    pub fn with_storage(storage: ZeroizingStorage) -> Self {
         Self {
             crypto: AwsLcCrypto,
             storage,
@@ -72,7 +77,7 @@ impl AwsLcOpenMlsProvider {
 impl OpenMlsProvider for AwsLcOpenMlsProvider {
     type CryptoProvider = AwsLcCrypto;
     type RandProvider = AwsLcCrypto;
-    type StorageProvider = MemoryStorage;
+    type StorageProvider = ZeroizingStorage;
 
     fn storage(&self) -> &Self::StorageProvider {
         &self.storage
@@ -138,18 +143,17 @@ fn hpke_suite_id(aead_id: u16) -> [u8; 10] {
     ]
 }
 
-fn validate_hpke_config(config: &HpkeConfig, require_aead: bool) -> Result<(), CryptoError> {
+fn validate_hpke_config(config: &HpkeConfig) -> Result<(), CryptoError> {
     if config.0 != HpkeKemType::DhKem25519 {
         return Err(CryptoError::UnsupportedCiphersuite);
     }
     if config.1 != HpkeKdfType::HkdfSha256 {
         return Err(CryptoError::UnsupportedKdf);
     }
-    match config.2 {
-        HpkeAeadType::ChaCha20Poly1305 => Ok(()),
-        HpkeAeadType::Export if !require_aead => Ok(()),
-        _ => Err(CryptoError::UnsupportedAeadAlgorithm),
+    if config.2 != HpkeAeadType::ChaCha20Poly1305 {
+        return Err(CryptoError::UnsupportedAeadAlgorithm);
     }
+    Ok(())
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
@@ -557,7 +561,7 @@ impl OpenMlsCrypto for AwsLcCrypto {
         aad: &[u8],
         ptxt: &[u8],
     ) -> Result<HpkeCiphertext, CryptoError> {
-        validate_hpke_config(&config, true)?;
+        validate_hpke_config(&config)?;
         let mut ikm_e = Zeroizing::new([0u8; X25519_KEY_LEN]);
         SystemRandom::new()
             .fill(&mut *ikm_e)
@@ -582,7 +586,7 @@ impl OpenMlsCrypto for AwsLcCrypto {
         info: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        validate_hpke_config(&config, true)?;
+        validate_hpke_config(&config)?;
         let shared_secret = dhkem_decap(input.kem_output.as_slice(), sk_r)?;
         let ks = key_schedule_base(HpkeAeadType::ChaCha20Poly1305 as u16, &shared_secret, info)?;
         let key = ks.aead_key.ok_or(CryptoError::HpkeDecryptionError)?;
@@ -604,7 +608,7 @@ impl OpenMlsCrypto for AwsLcCrypto {
         exporter_context: &[u8],
         exporter_length: usize,
     ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
-        validate_hpke_config(&config, false)?;
+        validate_hpke_config(&config)?;
         let aead_id = config.2 as u16;
         let mut ikm_e = Zeroizing::new([0u8; X25519_KEY_LEN]);
         SystemRandom::new()
@@ -633,7 +637,7 @@ impl OpenMlsCrypto for AwsLcCrypto {
         exporter_context: &[u8],
         exporter_length: usize,
     ) -> Result<ExporterSecret, CryptoError> {
-        validate_hpke_config(&config, false)?;
+        validate_hpke_config(&config)?;
         let aead_id = config.2 as u16;
         let shared_secret = dhkem_decap(enc, sk_r)?;
         let ks = key_schedule_base(aead_id, &shared_secret, info)?;
@@ -654,7 +658,10 @@ impl OpenMlsCrypto for AwsLcCrypto {
         config: HpkeConfig,
         ikm: &[u8],
     ) -> Result<HpkeKeyPair, CryptoError> {
-        validate_hpke_config(&config, false)?;
+        validate_hpke_config(&config)?;
+        if ikm.len() < X25519_KEY_LEN {
+            return Err(CryptoError::InvalidLength);
+        }
         let (mut sk, _priv_key, public) = derive_x25519_keypair(ikm)?;
         Ok(HpkeKeyPair {
             private: HpkePrivateKey::from(std::mem::take(&mut *sk)),
@@ -780,6 +787,15 @@ mod tests {
         .unwrap();
         assert_eq!(opened, pt);
 
+        let ct_struct = HpkeCiphertext {
+            kem_output: expected_pk_e.clone().into(),
+            ciphertext: expected_ct.clone().into(),
+        };
+        let opened_via_trait = crypto
+            .hpke_open(hpke_chacha_config(), &ct_struct, &kp_r.private, &info, &aad)
+            .unwrap();
+        assert_eq!(opened_via_trait, pt);
+
         // Appendix A.2.1.2 exported values.
         let suite_id = hpke_suite_id(HpkeAeadType::ChaCha20Poly1305 as u16);
         for (ctx_hex, expected_hex) in [
@@ -801,6 +817,18 @@ mod tests {
             let exported =
                 labeled_expand(&suite_id, &ks.exporter_secret, b"sec", &ctx, 32).unwrap();
             assert_eq!(exported.as_slice(), expected.as_slice());
+
+            let exported_via_trait = crypto
+                .hpke_setup_receiver_and_export(
+                    hpke_chacha_config(),
+                    &expected_pk_e,
+                    &kp_r.private,
+                    &info,
+                    &ctx,
+                    32,
+                )
+                .unwrap();
+            assert_eq!(&*exported_via_trait, expected.as_slice());
         }
     }
 
@@ -1000,46 +1028,118 @@ mod tests {
     }
 
     #[test]
-    fn hpke_setup_and_export_both_aead_modes() {
+    fn hpke_setup_and_export_chacha_only_rejects_export_mode() {
         let crypto = AwsLcCrypto;
-        for config in [hpke_chacha_config(), hpke_export_config()] {
-            let ikm_r = crypto.random_array::<32>().unwrap();
-            let kp_r = crypto
-                .derive_hpke_keypair(HpkeConfig(config.0, config.1, config.2), &ikm_r)
-                .unwrap();
+        let ikm_r = crypto.random_array::<32>().unwrap();
+        let kp_r = crypto
+            .derive_hpke_keypair(hpke_chacha_config(), &ikm_r)
+            .unwrap();
 
-            let (enc, sender_exp) = crypto
+        let (enc, sender_exp) = crypto
+            .hpke_setup_sender_and_export(
+                hpke_chacha_config(),
+                &kp_r.public,
+                b"mls-info",
+                b"export-ctx",
+                32,
+            )
+            .unwrap();
+        let receiver_exp = crypto
+            .hpke_setup_receiver_and_export(
+                hpke_chacha_config(),
+                &enc,
+                &kp_r.private,
+                b"mls-info",
+                b"export-ctx",
+                32,
+            )
+            .unwrap();
+        assert_eq!(&*sender_exp, &*receiver_exp);
+
+        let different_ctx = crypto
+            .hpke_setup_receiver_and_export(
+                hpke_chacha_config(),
+                &enc,
+                &kp_r.private,
+                b"mls-info",
+                b"other-ctx",
+                32,
+            )
+            .unwrap();
+        assert_ne!(&*sender_exp, &*different_ctx);
+
+        let ct = crypto
+            .hpke_seal(
+                hpke_chacha_config(),
+                &kp_r.public,
+                b"mls-info",
+                b"aad",
+                b"pt",
+            )
+            .unwrap();
+        assert_eq!(
+            crypto.hpke_seal(
+                hpke_export_config(),
+                &kp_r.public,
+                b"mls-info",
+                b"aad",
+                b"pt"
+            ),
+            Err(CryptoError::UnsupportedAeadAlgorithm)
+        );
+        assert_eq!(
+            crypto.hpke_open(
+                hpke_export_config(),
+                &ct,
+                &kp_r.private,
+                b"mls-info",
+                b"aad"
+            ),
+            Err(CryptoError::UnsupportedAeadAlgorithm)
+        );
+        assert_eq!(
+            crypto
                 .hpke_setup_sender_and_export(
-                    HpkeConfig(config.0, config.1, config.2),
+                    hpke_export_config(),
                     &kp_r.public,
                     b"mls-info",
                     b"export-ctx",
                     32,
                 )
-                .unwrap();
-            let receiver_exp = crypto
+                .err(),
+            Some(CryptoError::UnsupportedAeadAlgorithm)
+        );
+        assert_eq!(
+            crypto
                 .hpke_setup_receiver_and_export(
-                    HpkeConfig(config.0, config.1, config.2),
+                    hpke_export_config(),
                     &enc,
                     &kp_r.private,
                     b"mls-info",
                     b"export-ctx",
                     32,
                 )
-                .unwrap();
-            assert_eq!(&*sender_exp, &*receiver_exp);
+                .err(),
+            Some(CryptoError::UnsupportedAeadAlgorithm)
+        );
+        assert_eq!(
+            crypto
+                .derive_hpke_keypair(hpke_export_config(), &[0u8; 32])
+                .err(),
+            Some(CryptoError::UnsupportedAeadAlgorithm)
+        );
+    }
 
-            let different_ctx = crypto
-                .hpke_setup_receiver_and_export(
-                    HpkeConfig(config.0, config.1, config.2),
-                    &enc,
-                    &kp_r.private,
-                    b"mls-info",
-                    b"other-ctx",
-                    32,
-                )
-                .unwrap();
-            assert_ne!(&*sender_exp, &*different_ctx);
+    #[test]
+    fn derive_hpke_keypair_rejects_short_ikm() {
+        let crypto = AwsLcCrypto;
+        for short_len in [0, 1, 31] {
+            let ikm = vec![0x42u8; short_len];
+            assert_eq!(
+                crypto.derive_hpke_keypair(hpke_chacha_config(), &ikm).err(),
+                Some(CryptoError::InvalidLength),
+                "expected InvalidLength for ikm length {short_len}"
+            );
         }
     }
 
@@ -1293,7 +1393,7 @@ mod tests {
                         HpkeKdfType::HkdfSha256,
                         HpkeAeadType::ChaCha20Poly1305,
                     ),
-                    b"ikm",
+                    &[0u8; 32],
                 )
                 .err(),
             Some(CryptoError::UnsupportedCiphersuite)
@@ -1306,7 +1406,7 @@ mod tests {
                         HpkeKdfType::HkdfSha384,
                         HpkeAeadType::ChaCha20Poly1305,
                     ),
-                    b"ikm",
+                    &[0u8; 32],
                 )
                 .err(),
             Some(CryptoError::UnsupportedKdf)
@@ -1319,7 +1419,7 @@ mod tests {
                         HpkeKdfType::HkdfSha256,
                         HpkeAeadType::AesGcm128,
                     ),
-                    b"ikm",
+                    &[0u8; 32],
                 )
                 .err(),
             Some(CryptoError::UnsupportedAeadAlgorithm)
@@ -1339,9 +1439,9 @@ mod tests {
         let provider = AwsLcOpenMlsProvider::default();
         assert!(provider.crypto().supports(COMMS_CIPHERSUITE).is_ok());
         assert_eq!(provider.rand().random_vec(32).unwrap().len(), 32);
-        let _storage: &MemoryStorage = provider.storage();
+        let _storage: &ZeroizingStorage = provider.storage();
 
-        let with_store = AwsLcOpenMlsProvider::with_storage(MemoryStorage::default());
+        let with_store = AwsLcOpenMlsProvider::with_storage(ZeroizingStorage::default());
         assert_eq!(with_store.rand().random_array::<16>().unwrap().len(), 16);
     }
 }

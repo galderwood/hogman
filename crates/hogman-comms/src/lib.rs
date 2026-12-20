@@ -1,9 +1,11 @@
 //! End-to-end encrypted messaging (`COMMS`) protocol crate for Hogman V2.
 //!
-//! Built on RFC 9420 MLS (`openmls 0.9.2` with `aws-lc-rs`) anchored
-//! directly to Layer-0 device Ed25519 keys, with fixed-block padded outer
-//! envelopes parameterized by `(context_id, outer_key)` and an atomic CAS blind
-//! mailbox contract.
+//! Built on RFC 9420 MLS (`openmls 0.9.2` with a custom `aws-lc-rs` crypto
+//! provider, `hogman-dag` Ed25519 signing/verification, and zeroizing
+//! in-memory storage), anchored directly to Layer-0 device Ed25519 keys, with
+//! fixed-block padded outer envelopes (`chacha20poly1305` XChaCha20-Poly1305
+//! and `blake3` key derivation) parameterized by `(context_id, outer_key)` and
+//! an atomic CAS blind mailbox contract.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +14,7 @@ pub mod envelope;
 pub mod identity;
 pub mod mailbox;
 pub mod mls_session;
+pub mod storage;
 
 use openmls::prelude::Ciphersuite;
 use thiserror::Error;
@@ -62,6 +65,9 @@ pub const COMMS_MAILBOX_ID_CONTEXT: &str = "hogman-comms-mailbox-v1";
 
 /// BLAKE3 `derive_key` context for per-room outer envelope symmetric keys.
 pub const COMMS_ENVELOPE_KEY_CONTEXT: &str = "hogman-comms-envelope-key-v1";
+
+/// BLAKE3 `derive_key` context for blinded per-recipient Welcome mailbox tags.
+pub const COMMS_WELCOME_TAG_CONTEXT: &str = "hogman-comms-welcome-tag-v1";
 
 /// Domain separator prefix for outer `SealedEnvelope` AEAD associated data.
 pub const COMMS_ENVELOPE_AAD_DOMAIN: &[u8] = b"hogman-comms-envelope-aad-v1";

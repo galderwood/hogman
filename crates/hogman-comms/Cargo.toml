@@ -19,11 +19,18 @@ ciborium.workspace = true
 hex.workspace = true
 hogman-dag.workspace = true
 openmls.workspace = true
-openmls_memory_storage.workspace = true
 openmls_traits.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
+serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tls_codec.workspace = true
 zeroize.workspace = true
+
+[features]
+default = []
+test-util = []
+
+[dev-dependencies]
+hogman-comms = { path = ".", features = ["test-util"] }

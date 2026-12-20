@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **`hogman vt100` multi-pen VT100 console (`hogman-cli`):**
+  - Added interactive `hogman vt100 [--pen <slug>] [--refresh-secs <n>]` TUI with a top multi-pen switcher bar (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, bare `1`..`9` when the prompt is empty and no confirmation is pending, or `/pen <slug>`) displaying active pen highlight and per-pen pending approval badges.
+  - Added ANSI/BiDi control sanitization (`sanitize_single_line` / `sanitize_multiline`), `NO_COLOR` monochrome fallback, slash commands (`/help`, `/status`, `/sync`, `/doctor`, `/pen`, `/approve`, `/share`, `/unshare`, `/kick`, `/open`, `/close`, `/quit`), and explicit confirmation gates (`SERVER` for server approvals, `y`/`KICK` for revocations, `y` for SAS-verified door knocks).
+  - Wired `LiveDoorController` on top of the reusable `ops::door::DoorSession` engine for live heartbeats, knock polling, FIFO SAS verification prompts, and guaranteed door close on `/close`, `Ctrl-C`, and `/quit`.
+
+### Changed
+- **`hogman update` automatic background service restart (`hogman-cli`):**
+  - After installing an updated binary, `hogman update` now restarts running `hogman-daemon` / `hogman-hostd` services (non-fatal warnings on failure; skipped under `HOGMAN_NO_SERVICE` or non-default state directories).
+- **Zero-`unsafe` CLI handoff listener (`hogman-cli`):**
+  - Replaced deprecated `AsyncFd::with_interest` usage in the `/cli` loopback handoff stdin watcher with safe `tokio::net::unix::pipe::Receiver`.
+
+### Fixed
+- **Member-opened Timed Doors after `RotateOwner` (`hogman-dag`, `hogman-cli`):**
+  - Added optional CBOR key `13` (`genesis_pk_owner`) to `OpenDoorPayload` (omitted at `owner_epoch == 1` for byte-identical compatibility, populated when `owner_epoch > 1`) so member-opened doors verify properly after owner key rotation.
+- **Timed Door 10-knock cap close grace delay (`hogman-cli`):**
+  - Added a cancelable 3-second post-approval close delay (`DOOR_POST_APPROVE_CLOSE_DELAY`) before `close_door` when approving a knock hits the 10-knock lifetime cap in both `hogman open` and `hogman vt100`, so joiners polling every 1.2s reliably read their terminal result (`I-135` R2-1).
+- **`hogman init` pre-persist recovery phrase guard (`hogman-cli`):**
+  - Guarded emission of the 24-word recovery phrase so it is never printed before local state persistence completes.
+
 ## [0.2.3]
 
 ### Added

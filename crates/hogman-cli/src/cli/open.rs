@@ -1,172 +1,28 @@
 //! Foreground Timed Door command (`hogman open [--for <dur> | --no-timeout]`) (`D-98`, `#4782`, `#4795`).
 //!
-//! Security properties:
-//! - Fresh ephemeral 8-char CSPRNG join code assigned by the registry (routing only, never auth)
-//! - Foreground lease kept alive by monotonic signed heartbeats (`<= 60s` lease, refreshed every `20s`)
-//! - Explicit signed close on Ctrl-C, timeout, or terminal exit
-//! - Commit-then-reveal 6-digit SAS (`n_opener` released strictly after receiving joiner commitment `C`)
-//! - Unified 3-case approval (always `is_host=false`, no auto-Sub-Pen, strict `[y/N]`):
-//!   - Owner + new handle: creates a new member
-//!   - Owner + Owner's own handle: warns "a device claiming to be YOURS", enrolls normal device
-//!     (never copies `sk_owner`/`owner_dk`), fires new-device notice on owner's other devices
-//!   - Owner + another member's handle: auto-rejects with clear guidance
-//!   - Member: seals `DoorDeviceAddPayload` inside `SealedDeviceAddEnvelope` v2 and submits to
-//!     the existing `POST /v2/pens/{group_id}/invites` owner approval queue
+//! Thin interactive CLI wrapper driving [`crate::ops::door::DoorSession`]. All cryptographic
+//! protocol, commit-then-reveal pinning, liveness, TTL margin, and Layer-0 commit invariants live
+//! in `ops::door` so `hogman open` and the `hogman terminal` TUI share the exact same engine.
 
-use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use hogman_dag::crypto::random_bytes;
-use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, CloseDoorPayload, DOOR_DEFAULT_TTL_SECS,
-    DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_KNOCK_TTL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DeviceKeyPop,
-    DirectorySnapshot, DoorDeviceAddPayload, DoorHeartbeatPayload, DoorOpenerKind, DoorSasInput,
-    Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, HybridKemKeyPair, HybridKemPublicKey,
-    InviteId, InviteSecret, LogOp, MemberProfile, OpenDoorPayload, PROTOCOL_VERSION,
-    SealedDoorKnockMeta, SigAlg, UnsignedLogEntry, compute_door_knock_commitment,
-    compute_door_knock_meta_hash, compute_door_sas, compute_owner_ek_hash,
-    derive_pen_transport_key, format_verify_code, is_valid_door_code,
-    normalize_and_validate_device_name, normalize_member_handle, open_door_knock_meta,
-    parse_door_duration, seal_door_device_add_envelope, verify_device_pop, verify_door_knock_pop,
-    wrap_gmk,
-};
-use subtle::ConstantTimeEq;
-use tokio::sync::watch;
+use hogman_dag::{DOOR_HEARTBEAT_INTERVAL_SECS, DOOR_MAX_LIFETIME_KNOCKS, DoorOpenerKind};
 
 use crate::config::resolve_effective_pen_arg;
-use crate::ops::{
-    DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, HydratedDirectory, load_or_hydrate_directory,
-    load_or_init_master_seed, load_owner_secret_key_opt, load_verified_pen_gmk,
-    publish_directory_with_state, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
+use crate::ops::door::{
+    DOOR_POLL_INTERVAL, DOOR_POST_APPROVE_CLOSE_DELAY, DoorEvent, DoorLiveness, DoorSession,
+    PendingKnockKind, ResolveKnockOutcome, VerifiedDoorKnock, resolve_door_duration,
 };
-use crate::registry_client::{DoorKnockView, RegistryClient};
-use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+use crate::ops::resolve_pen;
+use crate::registry_client::RegistryClient;
+use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::approve::ApprovePromptIo;
 use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
-
-const DOOR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-const DOOR_MEMBER_DEVICE_ADD_TTL_SECS: u64 = 24 * 3600;
-const DOOR_COMMIT_TTL_MARGIN_SECS: u64 = 30;
-const MAX_CHALLENGE_ATTEMPTS: u8 = 3;
-const POST_APPEND_MAX_RETRIES: usize = 2;
-const POST_APPEND_RETRY_DELAY: Duration = Duration::from_millis(150);
-
-/// Resolves `--for` / `--no-timeout` into `max_duration_secs` (rejects malformed or over-7d values).
-pub(crate) fn resolve_door_duration(
-    duration: Option<&str>,
-    no_timeout: bool,
-) -> anyhow::Result<Option<u64>> {
-    if no_timeout {
-        return Ok(None);
-    }
-    match duration {
-        Some(raw) => Ok(Some(parse_door_duration(raw)?)),
-        None => Ok(Some(DOOR_DEFAULT_TTL_SECS)),
-    }
-}
-
-/// Returns `true` iff `knock_id_hex` is exact 32 lowercase ASCII hex chars (`[0-9a-f]{32}`).
-pub(crate) fn is_valid_knock_id_hex(knock_id_hex: &str) -> bool {
-    knock_id_hex.len() == 32
-        && knock_id_hex
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn current_unix_secs_u64() -> u64 {
-    u64::try_from(unix_now_secs()).unwrap_or(0)
-}
-
-/// Computes `effective_expires_at` clamped strictly to `first_seen_unix + DOOR_KNOCK_TTL_SECS`.
-/// Missing or negative timestamps fail closed to `0` (immediately expired).
-fn clamp_knock_expires_at(raw_expires_at_unix: i64, first_seen_unix: u64) -> u64 {
-    let raw = u64::try_from(raw_expires_at_unix).unwrap_or(0);
-    raw.min(first_seen_unix.saturating_add(DOOR_KNOCK_TTL_SECS))
-}
-
-/// Locally pinned knock record captured at challenge time (`B1`, `B2`).
-#[derive(Debug, Clone)]
-pub(crate) struct PinnedKnock {
-    pub n_o: [u8; 32],
-    pub commitment: [u8; 32],
-    pub sealed_meta_cbor: Vec<u8>,
-    pub first_seen: tokio::time::Instant,
-    #[allow(dead_code)]
-    pub first_seen_unix: u64,
-    pub expires_at: u64, // clamped <= first_seen_unix + DOOR_KNOCK_TTL_SECS
-    pub challenge_attempts: u8,
-    pub challenged: bool,
-    pub abandoned: bool,
-}
-
-impl PinnedKnock {
-    fn is_expired(&self, now_mono: tokio::time::Instant, now_unix: u64) -> bool {
-        now_mono >= self.first_seen + Duration::from_secs(DOOR_KNOCK_TTL_SECS)
-            || now_unix >= self.expires_at
-    }
-
-    fn has_commit_margin(&self, now_mono: tokio::time::Instant, now_unix: u64) -> bool {
-        let margin = Duration::from_secs(DOOR_COMMIT_TTL_MARGIN_SECS);
-        let mono_remaining = (self.first_seen + Duration::from_secs(DOOR_KNOCK_TTL_SECS))
-            .saturating_duration_since(now_mono);
-        mono_remaining >= margin
-            && self.expires_at.saturating_sub(now_unix) >= DOOR_COMMIT_TTL_MARGIN_SECS
-    }
-}
-
-/// Shared liveness state between the heartbeat task, Ctrl-C watcher, and foreground door loop (`S4`).
-#[derive(Clone)]
-pub(crate) struct DoorLiveness {
-    pub open_rx: watch::Receiver<bool>,
-    pub ctrl_c_flag: Arc<AtomicBool>,
-    pub deadline: Option<tokio::time::Instant>,
-}
-
-impl DoorLiveness {
-    fn is_still_open(&self) -> bool {
-        *self.open_rx.borrow()
-            && !self.ctrl_c_flag.load(Ordering::SeqCst)
-            && self
-                .deadline
-                .is_none_or(|dl| tokio::time::Instant::now() < dl)
-    }
-
-    async fn wait_closed(&self) -> &'static str {
-        let mut rx = self.open_rx.clone();
-        loop {
-            if !*rx.borrow_and_update() || self.ctrl_c_flag.load(Ordering::SeqCst) {
-                return if self.ctrl_c_flag.load(Ordering::SeqCst) {
-                    "closed by Ctrl-C"
-                } else {
-                    "door closed by registry or heartbeat failure"
-                };
-            }
-            if rx.changed().await.is_err() {
-                return "door closed by registry or heartbeat failure";
-            }
-        }
-    }
-
-    fn closed_reason(&self) -> &'static str {
-        if self.ctrl_c_flag.load(Ordering::SeqCst) {
-            "closed by Ctrl-C"
-        } else if self
-            .deadline
-            .is_some_and(|dl| tokio::time::Instant::now() >= dl)
-        {
-            "door duration reached"
-        } else {
-            "heartbeat ended or door closed"
-        }
-    }
-}
 
 async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -221,398 +77,11 @@ async fn read_prompt_line_cancelable<IO: ApprovePromptIo>(
     }
 }
 
-/// Evaluates whether an owner-door knock collides with the owner's own handle, another member's
-/// handle, or is a brand-new member handle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OwnerDoorHandleCase {
-    NewMember,
-    OwnerOwnDevice,
-    OtherMemberCollision,
-}
-
-pub(crate) fn classify_owner_door_handle(
-    knock_handle: &str,
-    owner_handle: Option<&str>,
-    active_handles: &BTreeSet<String>,
-) -> OwnerDoorHandleCase {
-    let norm_knock = normalize_member_handle(knock_handle)
-        .unwrap_or_else(|_| knock_handle.trim().to_ascii_lowercase());
-    if let Some(oh) = owner_handle {
-        let norm_owner =
-            normalize_member_handle(oh).unwrap_or_else(|_| oh.trim().to_ascii_lowercase());
-        if norm_knock == norm_owner {
-            return OwnerDoorHandleCase::OwnerOwnDevice;
-        }
-    }
-    if active_handles.contains(&norm_knock) {
-        OwnerDoorHandleCase::OtherMemberCollision
-    } else {
-        OwnerDoorHandleCase::NewMember
-    }
-}
-
-fn collect_active_member_handles(
-    dir: &DirectorySnapshot,
-    state: &AuthorityState,
-) -> BTreeSet<String> {
-    let mut handles = BTreeSet::new();
-    for (pk, profile) in &dir.members {
-        if !state.active_devices().contains_key(pk) {
-            continue;
-        }
-        if let Ok(norm) = normalize_member_handle(&profile.handle) {
-            handles.insert(norm);
-        }
-    }
-    handles
-}
-
-fn member_has_device_name_collision(
-    state: &AuthorityState,
-    dir: &DirectorySnapshot,
-    norm_handle: &str,
-    candidate_device_name: &str,
-) -> bool {
-    let cand_norm = normalize_and_validate_device_name(candidate_device_name).ok();
-    for (pk, profile) in &dir.members {
-        if !state.active_devices().contains_key(pk) {
-            continue;
-        }
-        if normalize_member_handle(&profile.handle).ok().as_deref() != Some(norm_handle) {
-            continue;
-        }
-        match (
-            cand_norm.as_deref(),
-            normalize_and_validate_device_name(&profile.device_name).ok(),
-        ) {
-            (Some(cn), Some(en)) if cn == en => return true,
-            _ => {
-                if profile
-                    .device_name
-                    .eq_ignore_ascii_case(candidate_device_name)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Validates `OpenDoorResponse` fields returned by the registry before displaying or acting on them (`Low #1`).
-fn validate_open_door_response(
-    door_code: &str,
-    resp_window_id_hex: &str,
-    expected_window_id: &[u8; 16],
-) -> anyhow::Result<()> {
-    if !is_valid_door_code(door_code) {
-        bail!("registry returned invalid door_code format");
-    }
-    let expected_hex = hex::encode(expected_window_id);
-    if resp_window_id_hex != expected_hex {
-        bail!("registry returned mismatched window_id_hex");
-    }
-    Ok(())
-}
-
 /// Outcome of processing a single poll batch in the opener state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PollOutcome {
     Continue,
     CloseDoor(&'static str),
-}
-
-enum KnockStepOutcome {
-    Done,
-    DoorClosed(&'static str),
-}
-
-pub(super) async fn run_open(
-    ctx: &CliContext,
-    pen: Option<String>,
-    duration: Option<String>,
-    no_timeout: bool,
-) -> anyhow::Result<()> {
-    let max_duration_secs = resolve_door_duration(duration.as_deref(), no_timeout)?;
-    if ctx.json {
-        bail!("`hogman open` is an interactive foreground command and does not support --json");
-    }
-    if !std::io::stdin().is_terminal() {
-        bail!(
-            "`hogman open` requires an interactive terminal to verify the 6-digit SAS code and confirm `[y/N]`"
-        );
-    }
-
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-
-    let master_seed = load_or_init_master_seed(&keychain)?;
-    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(&keychain, rec.group_id)?;
-    let client = RegistryClient::for_state_dir(
-        store.root_dir(),
-        rec.registry_url.clone(),
-        ctx.allow_insecure_http,
-    )?;
-
-    let (mut state, _) = sync_authority_state_from_registry(
-        &mut store,
-        &client,
-        owner_sk_opt.as_ref().unwrap_or(&sk_transport),
-        &rec.group_id,
-    )
-    .await?;
-    if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
-    }
-
-    let opener_kind = match owner_sk_opt {
-        Some(ref sk_o) if sk_o.public_key() == state.pk_owner() => DoorOpenerKind::Owner,
-        _ => {
-            if !state
-                .active_devices()
-                .contains_key(&sk_transport.public_key())
-            {
-                bail!(
-                    "this device is not an active member of pen '{}'",
-                    rec.pen_slug
-                );
-            }
-            DoorOpenerKind::Member
-        }
-    };
-    let sk_auth = match opener_kind {
-        DoorOpenerKind::Owner => owner_sk_opt.as_ref().expect("checked above").clone(),
-        DoorOpenerKind::Member => sk_transport.clone(),
-    };
-
-    let mut hydrated =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_auth).await?;
-
-    // Member doors require a valid Layer-0-committed owner_ek so we can emit SealedDeviceAddEnvelope v2.
-    if opener_kind == DoorOpenerKind::Member {
-        let Some(expected_ek_hash) = state.owner_ek_hash() else {
-            bail!(
-                "pen '{}' has not committed an owner encryption key yet; ask the pen owner to run `hogman sync` or `hogman open` directly",
-                rec.pen_slug
-            );
-        };
-        let Some(ref dir_ek) = hydrated.snapshot.owner_ek else {
-            bail!(
-                "pen '{}' directory is missing owner_ek; ask the pen owner to run `hogman sync`",
-                rec.pen_slug
-            );
-        };
-        let actual = compute_owner_ek_hash(dir_ek)?;
-        if !bool::from(actual.ct_eq(expected_ek_hash)) {
-            bail!("directory owner_ek does not match Layer-0 owner_ek_hash commitment");
-        }
-    }
-
-    let door_kem_kp = HybridKemKeyPair::generate()?;
-    let window_id: [u8; 16] = random_bytes()?;
-    let nonce: [u8; 16] = random_bytes()?;
-    let now_unix = unix_now_secs();
-    let open_payload = OpenDoorPayload {
-        group_id: rec.group_id,
-        owner_epoch: state.owner_epoch(),
-        window_id,
-        opener_kind,
-        opener_pubkey: sk_auth.public_key(),
-        opener_device_pubkey: sk_transport.public_key(),
-        door_kem_pk: door_kem_kp.public_key()?,
-        opened_at_unix: now_unix,
-        max_duration_secs,
-        nonce,
-        genesis_hash: state.genesis_hash(),
-        pk_owner: state.pk_owner(),
-        owner_ek_hash: state.owner_ek_hash().copied().unwrap_or([0u8; 32]),
-    };
-
-    let open_resp = client.open_door(&sk_auth, &open_payload).await?;
-    if let Err(err) =
-        validate_open_door_response(&open_resp.door_code, &open_resp.window_id_hex, &window_id)
-    {
-        let close_payload = CloseDoorPayload {
-            group_id: rec.group_id,
-            window_id,
-            timestamp_unix: unix_now_secs(),
-        };
-        let _ = client.close_door(&sk_auth, &close_payload).await;
-        return Err(err);
-    }
-    let use_color = style::stdout_color(false);
-    let role_banner = match opener_kind {
-        DoorOpenerKind::Owner => "owner door (new member or your own device)",
-        DoorOpenerKind::Member => "member door (adds your own device; owner approves after)",
-    };
-    let expiry_text = match open_resp.hard_expires_at_unix {
-        Some(ts) => format!("expires at unix {ts} (or on Ctrl-C)"),
-        None => "open until Ctrl-C (no timeout)".to_owned(),
-    };
-    let effective_max_knocks = open_resp.max_knocks.min(DOOR_MAX_LIFETIME_KNOCKS);
-
-    println!();
-    println!(
-        "{}",
-        style::heading(
-            &format!("Door open for pen '{}' — {role_banner}", rec.pen_slug),
-            use_color
-        )
-    );
-    println!(
-        "  Join code:  {}",
-        style::code(&open_resp.door_code, use_color)
-    );
-    println!(
-        "  Run this:   {}",
-        style::code(&format!("hogman join {}", open_resp.door_code), use_color)
-    );
-    println!("  Lifetime:   {expiry_text} | cap: {effective_max_knocks} knocks total");
-    println!("  Press Ctrl-C at any time to close this door immediately.");
-    println!();
-
-    // Heartbeat task (monotonic seq=1,2,... every 20s) + persistent Ctrl-C watcher backed by a
-    // race-free watch channel (`S4`).
-    let (open_tx, open_rx) = watch::channel(true);
-    let ctrl_c_flag = Arc::new(AtomicBool::new(false));
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-
-    let cc_flag = Arc::clone(&ctrl_c_flag);
-    let cc_open_tx = open_tx.clone();
-    let mut cc_stop_rx = stop_rx.clone();
-    let cc_task = tokio::spawn(async move {
-        tokio::select! {
-            _ = cc_stop_rx.changed() => {}
-            res = tokio::signal::ctrl_c() => {
-                if res.is_ok() {
-                    cc_flag.store(true, Ordering::SeqCst);
-                    let _ = cc_open_tx.send(false);
-                }
-            }
-        }
-    });
-
-    let hb_client = client.clone();
-    let hb_sk = sk_auth.clone();
-    let hb_gid = rec.group_id;
-    let hb_open_tx = open_tx.clone();
-    let hb_task = tokio::spawn(async move {
-        let mut seq: u64 = 0;
-        let mut interval = tokio::time::interval(Duration::from_secs(DOOR_HEARTBEAT_INTERVAL_SECS));
-        interval.tick().await; // skip immediate tick
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                _ = interval.tick() => {
-                    seq += 1;
-                    let hb = DoorHeartbeatPayload {
-                        group_id: hb_gid,
-                        window_id,
-                        seq,
-                        timestamp_unix: unix_now_secs(),
-                    };
-                    match hb_client.door_heartbeat(&hb_sk, &hb).await {
-                        Ok(r) if !r.closed => {}
-                        Ok(_) => {
-                            eprintln!("Door closed by registry.");
-                            break;
-                        }
-                        Err(err) => {
-                            eprintln!("Door heartbeat failed ({err}); closing.");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let _ = hb_open_tx.send(false);
-    });
-
-    let deadline = max_duration_secs.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
-    let liveness = DoorLiveness {
-        open_rx,
-        ctrl_c_flag,
-        deadline,
-    };
-    let mut pinned_knocks: HashMap<String, PinnedKnock> = HashMap::new();
-    let mut handled_knocks: BTreeSet<String> = BTreeSet::new();
-    let mut null_prompt_io = NullPromptIo;
-
-    let exit_reason = loop {
-        if !liveness.is_still_open() {
-            break liveness.closed_reason();
-        }
-
-        tokio::select! {
-            reason = liveness.wait_closed() => {
-                break reason;
-            }
-            _ = wait_for_deadline(liveness.deadline) => {
-                break "door duration reached";
-            }
-            _ = tokio::time::sleep(DOOR_POLL_INTERVAL) => {}
-        }
-
-        if !liveness.is_still_open() {
-            break liveness.closed_reason();
-        }
-
-        let knocks = match client
-            .list_door_knocks(&sk_auth, &rec.group_id, &window_id)
-            .await
-        {
-            Ok(k) => k,
-            Err(err) => {
-                eprintln!("Door poll ended ({err}).");
-                break "door no longer open";
-            }
-        };
-
-        let outcome = process_door_poll(
-            &mut store,
-            &keychain,
-            &client,
-            &rec,
-            &mut state,
-            &mut hydrated,
-            opener_kind,
-            &sk_auth,
-            &sk_transport,
-            &door_kem_kp,
-            &window_id,
-            knocks,
-            &mut pinned_knocks,
-            &mut handled_knocks,
-            &liveness,
-            use_color,
-            true,
-            &mut null_prompt_io,
-        )
-        .await?;
-        if let PollOutcome::CloseDoor(reason) = outcome {
-            break reason;
-        }
-    };
-
-    let _ = stop_tx.send(true);
-    let _ = open_tx.send(false);
-    let _ = hb_task.await;
-    let _ = cc_task.await;
-    let close_payload = CloseDoorPayload {
-        group_id: rec.group_id,
-        window_id,
-        timestamp_unix: unix_now_secs(),
-    };
-    let _ = client.close_door(&sk_auth, &close_payload).await;
-    println!(
-        "{}",
-        style::dim(&format!("Door closed ({exit_reason})."), use_color)
-    );
-    Ok(())
 }
 
 /// Placeholder `ApprovePromptIo` used when `use_stdin_blocking == true` so stdin reads run on a
@@ -639,949 +108,348 @@ impl ApprovePromptIo for NullPromptIo {
     }
 }
 
-fn decode_commitment_and_sealed_meta(knock: &DoorKnockView) -> anyhow::Result<([u8; 32], Vec<u8>)> {
-    let commitment: [u8; 32] = hex::decode(&knock.commitment_hex)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid commitment length"))?;
-    let sealed_meta_cbor = hex::decode(&knock.sealed_meta_cbor_hex)?;
-    if sealed_meta_cbor.is_empty() {
-        bail!("empty sealed_meta_cbor");
+pub(super) async fn run_open(
+    ctx: &CliContext,
+    pen: Option<String>,
+    duration: Option<String>,
+    no_timeout: bool,
+) -> anyhow::Result<()> {
+    let max_duration_secs = resolve_door_duration(duration.as_deref(), no_timeout)?;
+    if ctx.json {
+        bail!("`hogman open` is an interactive foreground command and does not support --json");
     }
-    Ok((commitment, sealed_meta_cbor))
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "`hogman open` requires an interactive terminal to verify the 6-digit SAS code and confirm `[y/N]`"
+        );
+    }
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    )?;
+
+    let mut session =
+        DoorSession::open(&mut store, &keychain, client, rec, max_duration_secs).await?;
+
+    let use_color = style::stdout_color(false);
+    let role_banner = match session.opener_kind() {
+        DoorOpenerKind::Owner => "owner door (new member or your own device)",
+        DoorOpenerKind::Member => "member door (adds your own device; owner approves after)",
+    };
+    let expiry_text = match session.hard_expires_at_unix() {
+        Some(ts) => format!("expires at unix {ts} (or on Ctrl-C)"),
+        None => "open until Ctrl-C (no timeout)".to_owned(),
+    };
+    let effective_max_knocks = session.max_knocks().min(DOOR_MAX_LIFETIME_KNOCKS);
+
+    println!();
+    println!(
+        "{}",
+        style::heading(
+            &format!("Door open for pen '{}' — {role_banner}", session.pen_slug()),
+            use_color
+        )
+    );
+    println!(
+        "  Join code:  {}",
+        style::code(session.door_code(), use_color)
+    );
+    println!(
+        "  Run this:   {}",
+        style::code(&format!("hogman join {}", session.door_code()), use_color)
+    );
+    println!("  Lifetime:   {expiry_text} | cap: {effective_max_knocks} knocks total");
+    println!("  Press Ctrl-C at any time to close this door immediately.");
+    println!();
+
+    // Heartbeat task (monotonic seq=1,2,... every 20s) + persistent Ctrl-C watcher backed by the
+    // session's race-free watch channel (`S4`).
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let cc_shutdown = session.shutdown_handle();
+    let mut cc_stop_rx = stop_rx.clone();
+    let cc_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = cc_stop_rx.changed() => {}
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    cc_shutdown.trigger_ctrl_c();
+                }
+            }
+        }
+    });
+
+    let hb_handle = session.heartbeat_handle();
+    let hb_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(DOOR_HEARTBEAT_INTERVAL_SECS));
+        interval.tick().await; // skip immediate tick
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = interval.tick() => {
+                    match hb_handle.tick().await {
+                        Ok(r) if !r.closed => {}
+                        Ok(_) => {
+                            eprintln!("Door closed by registry.");
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!("Door heartbeat failed ({err}); closing.");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut null_prompt_io = NullPromptIo;
+    let mut last_approved_at: Option<tokio::time::Instant> = None;
+    let exit_reason = loop {
+        if !session.liveness().is_still_open() {
+            break session.liveness().closed_reason();
+        }
+
+        let liveness = session.liveness().clone();
+        tokio::select! {
+            reason = liveness.wait_closed() => {
+                break reason;
+            }
+            _ = wait_for_deadline(liveness.deadline) => {
+                break "door duration reached";
+            }
+            _ = tokio::time::sleep(DOOR_POLL_INTERVAL) => {}
+        }
+
+        if !session.liveness().is_still_open() {
+            break session.liveness().closed_reason();
+        }
+
+        let batch = session.poll_knocks(&mut store, &keychain).await?;
+        if let Some(ref err) = batch.poll_error {
+            eprintln!("Door poll ended ({err}).");
+        }
+        let outcome = handle_door_events(
+            &mut session,
+            &mut store,
+            &keychain,
+            batch.events,
+            use_color,
+            true,
+            &mut null_prompt_io,
+            &mut last_approved_at,
+        )
+        .await?;
+        if let PollOutcome::CloseDoor(reason) = outcome {
+            break reason;
+        }
+        if let Some(reason) = batch.close_reason {
+            break reason;
+        }
+    };
+
+    // I-135 R2-1 belt-and-braces: when hitting the lifetime knock cap right after approving a
+    // knock, wait DOOR_POST_APPROVE_CLOSE_DELAY (cancelable on Ctrl-C / close) so joiners polling
+    // every 1.2s reliably read their terminal result before close_door runs.
+    if exit_reason == "door knock lifetime cap reached"
+        && let Some(approved_at) = last_approved_at
+    {
+        let remaining = DOOR_POST_APPROVE_CLOSE_DELAY.saturating_sub(approved_at.elapsed());
+        if !remaining.is_zero() {
+            let liveness = session.liveness().clone();
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {}
+                _ = liveness.wait_closed() => {}
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    session.mark_closed();
+    let _ = hb_task.await;
+    let _ = cc_task.await;
+    let _ = session.close().await;
+    println!(
+        "{}",
+        style::dim(&format!("Door closed ({exit_reason})."), use_color)
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_door_poll<IO: ApprovePromptIo>(
+async fn handle_door_events<IO: ApprovePromptIo>(
+    session: &mut DoorSession,
     store: &mut ClientStore,
     keychain: &LocalFileKeychain,
-    client: &RegistryClient,
-    rec: &PenClientRecord,
-    state: &mut AuthorityState,
-    hydrated: &mut HydratedDirectory,
-    opener_kind: DoorOpenerKind,
-    sk_auth: &Ed25519SecretKey,
-    sk_transport: &Ed25519SecretKey,
-    door_kem_kp: &HybridKemKeyPair,
-    window_id: &[u8; 16],
-    knocks: Vec<DoorKnockView>,
-    pinned_knocks: &mut HashMap<String, PinnedKnock>,
-    handled_knocks: &mut BTreeSet<String>,
-    liveness: &DoorLiveness,
+    events: Vec<DoorEvent>,
     use_color: bool,
     use_stdin_blocking: bool,
     io: &mut IO,
+    last_approved_at: &mut Option<tokio::time::Instant>,
 ) -> anyhow::Result<PollOutcome> {
-    let max_knocks = DOOR_MAX_LIFETIME_KNOCKS as usize;
-    let over_single_poll_cap = knocks.len() > max_knocks;
-
-    // Cap per-poll processing to <= DOOR_MAX_LIFETIME_KNOCKS (`B2`).
-    for knock in knocks.into_iter().take(max_knocks) {
-        if !is_valid_knock_id_hex(&knock.knock_id_hex) {
-            eprintln!(
-                "{}",
-                style::warn("Ignoring knock with malformed knock_id", use_color)
-            );
-            continue;
-        }
-        if handled_knocks.contains(&knock.knock_id_hex) {
-            continue;
-        }
-
-        let now_mono = tokio::time::Instant::now();
-        let now_unix = current_unix_secs_u64();
-
-        // Enforce lifetime cap on total distinct knock_ids ever seen/recorded (`B2`).
-        if !pinned_knocks.contains_key(&knock.knock_id_hex) && pinned_knocks.len() >= max_knocks {
-            return Ok(PollOutcome::CloseDoor("door knock lifetime cap reached"));
-        }
-
-        match knock.state.as_str() {
-            "committed" => {
-                if !pinned_knocks.contains_key(&knock.knock_id_hex) {
-                    let Ok((commitment, sealed_meta_cbor)) =
-                        decode_commitment_and_sealed_meta(&knock)
-                    else {
-                        let first_seen_unix = now_unix;
-                        let n_o: [u8; 32] = random_bytes()?;
-                        pinned_knocks.insert(
-                            knock.knock_id_hex.clone(),
-                            PinnedKnock {
-                                n_o,
-                                commitment: [0u8; 32],
-                                sealed_meta_cbor: Vec::new(),
-                                first_seen: now_mono,
-                                first_seen_unix,
-                                expires_at: 0,
-                                challenge_attempts: 0,
-                                challenged: false,
-                                abandoned: true,
-                            },
-                        );
-                        handled_knocks.insert(knock.knock_id_hex.clone());
-                        continue;
-                    };
-                    let n_o: [u8; 32] = random_bytes()?;
-                    let expires_at = clamp_knock_expires_at(knock.expires_at_unix, now_unix);
-                    let already_expired = now_unix >= expires_at;
-                    // Store PinnedKnock BEFORE calling challenge_door_knock (`B1`, `B2`).
-                    pinned_knocks.insert(
-                        knock.knock_id_hex.clone(),
-                        PinnedKnock {
-                            n_o,
-                            commitment,
-                            sealed_meta_cbor,
-                            first_seen: now_mono,
-                            first_seen_unix: now_unix,
-                            expires_at,
-                            challenge_attempts: 0,
-                            challenged: false,
-                            abandoned: already_expired,
-                        },
-                    );
-                    if already_expired {
-                        handled_knocks.insert(knock.knock_id_hex.clone());
-                        continue;
-                    }
-                }
-
-                let pinned = pinned_knocks
-                    .get_mut(&knock.knock_id_hex)
-                    .expect("inserted above");
-                if pinned.abandoned || pinned.challenged {
-                    continue;
-                }
-                if pinned.is_expired(now_mono, now_unix) {
-                    pinned.abandoned = true;
-                    handled_knocks.insert(knock.knock_id_hex.clone());
-                    continue;
-                }
-                // Verify the registry has not mutated (C, sealed_meta_cbor) even before reveal.
-                match decode_commitment_and_sealed_meta(&knock) {
-                    Ok((c, sm))
-                        if bool::from(c.ct_eq(&pinned.commitment))
-                            && bool::from(sm.as_slice().ct_eq(&pinned.sealed_meta_cbor)) => {}
-                    _ => {
-                        eprintln!(
-                            "{}",
-                            style::warn(
-                                "Knock rejected: commitment or sealed_meta changed before reveal",
-                                use_color
-                            )
-                        );
-                        pinned.abandoned = true;
-                        handled_knocks.insert(knock.knock_id_hex.clone());
-                        let _ = client
-                            .resolve_door_knock(
-                                sk_auth,
-                                &rec.group_id,
-                                window_id,
-                                &knock.knock_id_hex,
-                                "rejected",
-                                Some("commitment or metadata tampered"),
-                                None,
-                                None,
-                                &[],
-                                None,
-                            )
-                            .await;
-                        continue;
-                    }
-                }
-                if pinned.challenge_attempts >= MAX_CHALLENGE_ATTEMPTS {
-                    pinned.abandoned = true;
-                    handled_knocks.insert(knock.knock_id_hex.clone());
-                    continue;
-                }
-                // Always retry with the exact same pinned n_o — NEVER re-roll (`B2`).
-                pinned.challenge_attempts += 1;
-                let n_o = pinned.n_o;
-                match client
-                    .challenge_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        &n_o,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        pinned.challenged = true;
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "{}",
-                            style::warn(
-                                &format!(
-                                    "Door challenge attempt {}/{MAX_CHALLENGE_ATTEMPTS} failed: {err}",
-                                    pinned.challenge_attempts
-                                ),
-                                use_color
-                            )
-                        );
-                        if pinned.challenge_attempts >= MAX_CHALLENGE_ATTEMPTS {
-                            pinned.abandoned = true;
-                            handled_knocks.insert(knock.knock_id_hex.clone());
-                        }
-                    }
+    for event in events {
+        match event {
+            DoorEvent::KnockIgnored { reason, .. } => {
+                if reason.contains("malformed") {
+                    eprintln!("{}", style::warn(&reason, use_color));
                 }
             }
-            "waiting_approval" => {
-                let Some(pinned) = pinned_knocks.get(&knock.knock_id_hex).cloned() else {
-                    // Never accept a reveal for a knock we did not pin at challenge time (`B1`).
+            DoorEvent::ChallengeFailed {
+                attempt,
+                max_attempts,
+                error,
+                ..
+            } => {
+                eprintln!(
+                    "{}",
+                    style::warn(
+                        &format!("Door challenge attempt {attempt}/{max_attempts} failed: {error}"),
+                        use_color
+                    )
+                );
+            }
+            DoorEvent::KnockAutoRejected { reason, .. } => {
+                if reason.starts_with("handle taken:")
+                    || reason.starts_with("member '")
+                    || reason.starts_with("this device does not hold the pen owner key")
+                {
+                    println!("{}", style::warn(&reason, use_color));
+                } else {
                     eprintln!(
                         "{}",
-                        style::warn(
-                            "Knock rejected: reveal arrived without prior pinned challenge",
-                            use_color
-                        )
+                        style::warn(&format!("Knock rejected: {reason}"), use_color)
                     );
-                    let n_o: [u8; 32] = random_bytes()?;
-                    pinned_knocks.insert(
-                        knock.knock_id_hex.clone(),
-                        PinnedKnock {
-                            n_o,
-                            commitment: [0u8; 32],
-                            sealed_meta_cbor: Vec::new(),
-                            first_seen: now_mono,
-                            first_seen_unix: now_unix,
-                            expires_at: 0,
-                            challenge_attempts: 0,
-                            challenged: false,
-                            abandoned: true,
-                        },
-                    );
-                    handled_knocks.insert(knock.knock_id_hex.clone());
-                    let _ = client
-                        .resolve_door_knock(
-                            sk_auth,
-                            &rec.group_id,
-                            window_id,
-                            &knock.knock_id_hex,
-                            "rejected",
-                            Some("knock was not challenged by opener"),
-                            None,
-                            None,
-                            &[],
-                            None,
-                        )
-                        .await;
-                    continue;
-                };
-                if pinned.abandoned || !pinned.challenged {
-                    continue;
                 }
-                handled_knocks.insert(knock.knock_id_hex.clone());
-                if pinned.is_expired(now_mono, now_unix) {
-                    if let Some(entry) = pinned_knocks.get_mut(&knock.knock_id_hex) {
-                        entry.abandoned = true;
-                    }
-                    let msg = "knock expired before approval; please re-run `hogman join`";
-                    eprintln!("{}", style::warn(msg, use_color));
-                    let _ = client
-                        .resolve_door_knock(
-                            sk_auth,
-                            &rec.group_id,
-                            window_id,
-                            &knock.knock_id_hex,
-                            "rejected",
-                            Some(msg),
-                            None,
-                            None,
-                            &[],
-                            None,
-                        )
-                        .await;
-                    continue;
-                }
-                let mut committed_to_layer0 = false;
-                let res = handle_revealed_knock(
+            }
+            DoorEvent::KnockReady(verified) => {
+                let step = prompt_and_resolve_knock(
+                    session,
                     store,
                     keychain,
-                    client,
-                    rec,
-                    state,
-                    hydrated,
-                    opener_kind,
-                    sk_auth,
-                    sk_transport,
-                    door_kem_kp,
-                    window_id,
-                    &knock,
-                    &pinned,
-                    liveness,
+                    &verified,
                     use_color,
                     use_stdin_blocking,
                     io,
-                    &mut committed_to_layer0,
+                    last_approved_at,
                 )
-                .await;
-                match res {
-                    Ok(KnockStepOutcome::Done) => {}
-                    Ok(KnockStepOutcome::DoorClosed(reason)) => {
-                        return Ok(PollOutcome::CloseDoor(reason));
-                    }
-                    Err(err) => {
-                        if committed_to_layer0 {
-                            eprintln!(
-                                "{}",
-                                style::warn(
-                                    "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
-                                    use_color
-                                )
-                            );
-                        } else {
-                            eprintln!(
-                                "{}",
-                                style::warn(&format!("Knock rejected: {err}"), use_color)
-                            );
-                            let _ = client
-                                .resolve_door_knock(
-                                    sk_auth,
-                                    &rec.group_id,
-                                    window_id,
-                                    &knock.knock_id_hex,
-                                    "rejected",
-                                    Some("verification failed or rejected by opener"),
-                                    None,
-                                    None,
-                                    &[],
-                                    None,
-                                )
-                                .await;
-                        }
-                    }
+                .await?;
+                if let PollOutcome::CloseDoor(reason) = step {
+                    return Ok(PollOutcome::CloseDoor(reason));
                 }
             }
-            "approved" | "rejected" | "pending_owner_approval" | "expired" => {
-                if !pinned_knocks.contains_key(&knock.knock_id_hex) {
-                    let n_o: [u8; 32] = random_bytes()?;
-                    pinned_knocks.insert(
-                        knock.knock_id_hex.clone(),
-                        PinnedKnock {
-                            n_o,
-                            commitment: [0u8; 32],
-                            sealed_meta_cbor: Vec::new(),
-                            first_seen: now_mono,
-                            first_seen_unix: now_unix,
-                            expires_at: 0,
-                            challenge_attempts: 0,
-                            challenged: false,
-                            abandoned: true,
-                        },
-                    );
-                }
-                handled_knocks.insert(knock.knock_id_hex.clone());
-            }
-            _ => {}
         }
     }
-
-    if over_single_poll_cap {
-        return Ok(PollOutcome::CloseDoor("door knock lifetime cap reached"));
-    }
-
-    // Once all 10 distinct knocks are exhausted (handled or abandoned), close cleanly (`B2`).
-    if pinned_knocks.len() >= max_knocks
-        && pinned_knocks
-            .iter()
-            .all(|(id, pk)| pk.abandoned || handled_knocks.contains(id))
-    {
-        return Ok(PollOutcome::CloseDoor("door knock lifetime cap reached"));
-    }
-
     Ok(PollOutcome::Continue)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_revealed_knock<IO: ApprovePromptIo>(
+async fn prompt_and_resolve_knock<IO: ApprovePromptIo>(
+    session: &mut DoorSession,
     store: &mut ClientStore,
     keychain: &LocalFileKeychain,
-    client: &RegistryClient,
-    rec: &PenClientRecord,
-    state: &mut AuthorityState,
-    hydrated: &mut HydratedDirectory,
-    opener_kind: DoorOpenerKind,
-    sk_auth: &Ed25519SecretKey,
-    sk_transport: &Ed25519SecretKey,
-    door_kem_kp: &HybridKemKeyPair,
-    window_id: &[u8; 16],
-    knock: &DoorKnockView,
-    pinned: &PinnedKnock,
-    liveness: &DoorLiveness,
+    verified: &VerifiedDoorKnock,
     use_color: bool,
     use_stdin_blocking: bool,
     io: &mut IO,
-    committed_to_layer0: &mut bool,
-) -> anyhow::Result<KnockStepOutcome> {
-    if !is_valid_knock_id_hex(&knock.knock_id_hex) {
-        bail!("invalid knock_id format");
-    }
-    if pinned.abandoned || !pinned.challenged {
-        bail!("knock was not pinned at challenge time");
-    }
-    let knock_id_arr: [u8; 16] = hex::decode(&knock.knock_id_hex)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid knock_id length"))?;
-    let (listed_commitment, listed_sealed_meta_cbor) = decode_commitment_and_sealed_meta(knock)?;
+    last_approved_at: &mut Option<tokio::time::Instant>,
+) -> anyhow::Result<PollOutcome> {
+    let safe_handle = sanitize_cli_display(&verified.raw_handle);
+    let safe_dev = sanitize_cli_display(&verified.device_name);
+    let sas_fmt = &verified.sas_formatted;
 
-    // B1: Constant-time verify that listing's (C, sealed_meta_cbor) match challenge-time pin.
-    if !bool::from(listed_commitment.ct_eq(&pinned.commitment)) {
-        bail!("knock commitment changed after challenge (possible MITM)");
-    }
-    if !bool::from(
-        listed_sealed_meta_cbor
-            .as_slice()
-            .ct_eq(&pinned.sealed_meta_cbor),
-    ) {
-        bail!("knock sealed metadata changed after challenge (possible MITM)");
-    }
-    if let Some(ref listed_n_o_hex) = knock.n_opener_hex {
-        let listed_n_o: [u8; 32] = hex::decode(listed_n_o_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid n_opener length"))?;
-        if !bool::from(listed_n_o.ct_eq(&pinned.n_o)) {
-            bail!("knock n_opener mismatch against pinned challenge nonce");
+    let (prompt, declined_msg) = match verified.kind {
+        PendingKnockKind::OwnerOwnDevice => {
+            println!(
+                "{}",
+                style::warn(
+                    "WARNING: This join request is for a device claiming to be YOURS (same handle as you).",
+                    use_color
+                )
+            );
+            println!(
+                "  Device: {} | SAS code: {}",
+                style::heading(&safe_dev, use_color),
+                style::code(sas_fmt, use_color)
+            );
+            println!(
+                "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
+            );
+            (
+                format!(
+                    "Approve a device claiming to be YOURS (\"{safe_dev}\", personal non-host device)? [y/N]: "
+                ),
+                "declined by pen owner",
+            )
         }
-    }
-
-    let pk_joiner = Ed25519PublicKey::from_hex(
-        knock
-            .pk_joiner_hex
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing pk_joiner"))?,
-    )?;
-    let kem_cbor = hex::decode(
-        knock
-            .joiner_kem_pub_cbor_hex
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing joiner_kem_pub"))?,
-    )?;
-    let joiner_kem_pub = HybridKemPublicKey::from_canonical_cbor(&kem_cbor)?;
-    let n_j: [u8; 32] = hex::decode(
-        knock
-            .n_j_hex
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing n_j"))?,
-    )?
-    .try_into()
-    .map_err(|_| anyhow::anyhow!("invalid n_j length"))?;
-    let pop_sig = Ed25519Signature(
-        hex::decode(
-            knock
-                .pop_sig_hex
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("missing pop_sig"))?,
-        )?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid pop_sig length"))?,
-    );
-    let device_pop = DeviceKeyPop {
-        signature: Ed25519Signature(
-            hex::decode(
-                knock
-                    .device_pop_sig_hex
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("missing device_pop_sig"))?,
-            )?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid device_pop_sig length"))?,
-        ),
+        PendingKnockKind::OwnerNewMember => {
+            println!(
+                "  NEW member \"{}\" ({}) | SAS code: {}",
+                style::heading(&safe_handle, use_color),
+                safe_dev,
+                style::code(sas_fmt, use_color)
+            );
+            println!(
+                "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
+            );
+            (
+                format!("Approve NEW member \"{safe_handle}\" (\"{safe_dev}\")? [y/N]: "),
+                "declined by pen owner",
+            )
+        }
+        PendingKnockKind::MemberOwnDevice => {
+            println!(
+                "  Add your own device \"{}\" | SAS code: {}",
+                style::heading(&safe_dev, use_color),
+                style::code(sas_fmt, use_color)
+            );
+            println!(
+                "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
+            );
+            (
+                format!(
+                    "Vouch for adding your device \"{safe_dev}\" (pen owner will approve next)? [y/N]: "
+                ),
+                "declined by member",
+            )
+        }
     };
 
-    // B1 + S1: Verify commit-then-reveal binding over pinned.sealed_meta_cbor + PoPs.
-    let expected_c =
-        compute_door_knock_commitment(&pk_joiner, &joiner_kem_pub, &n_j, &pinned.sealed_meta_cbor)?;
-    if !bool::from(expected_c.ct_eq(&pinned.commitment)) {
-        bail!("knock commitment mismatch (possible MITM)");
-    }
-    verify_door_knock_pop(
-        &pk_joiner,
-        window_id,
-        &knock_id_arr,
-        &pinned.commitment,
-        &pop_sig,
-    )?;
-    verify_device_pop(&pk_joiner, &rec.group_id, &joiner_kem_pub, &device_pop)?;
-
-    // B1: Unseal ONLY `&pinned.sealed_meta_cbor`.
-    let sealed_meta = SealedDoorKnockMeta::from_canonical_cbor(&pinned.sealed_meta_cbor)?;
-    let meta = open_door_knock_meta(
-        &sealed_meta,
-        door_kem_kp,
-        &rec.group_id,
-        window_id,
-        &knock_id_arr,
-    )?;
-    let meta_hash = compute_door_knock_meta_hash(&meta)?;
-    let norm_knock_handle = normalize_member_handle(&meta.handle)?;
-
-    // Refresh Layer-0 state and re-hydrate encrypted directory before deciding (`S2`).
-    let (fresh_state, _) =
-        sync_authority_state_from_registry(store, client, sk_auth, &rec.group_id).await?;
-    *state = fresh_state;
-    if state.active_devices().contains_key(&pk_joiner)
-        || state.revoked_pubkeys().contains(&pk_joiner)
-    {
-        bail!("device key is already enrolled or revoked");
-    }
-    *hydrated = load_or_hydrate_directory(store, keychain, state, Some(client), sk_auth).await?;
-
-    let owner_ek_hash = state.owner_ek_hash().copied().unwrap_or([0u8; 32]);
-    let (transcript_hash, sas_code) = compute_door_sas(&DoorSasInput {
-        genesis_hash: state.genesis_hash(),
-        pk_owner: state.pk_owner(),
-        owner_epoch: state.owner_epoch(),
-        owner_ek_hash,
-        window_id: *window_id,
-        pk_opener_device: sk_transport.public_key(),
-        pk_joiner,
-        joiner_kem_pub: joiner_kem_pub.clone(),
-        n_opener: pinned.n_o,
-        n_j,
-        meta_hash,
-    })?;
-    let sas_fmt = format_verify_code(sas_code);
-    let safe_handle = sanitize_cli_display(&meta.handle);
-    let safe_dev = sanitize_cli_display(&meta.device_name);
-
-    match opener_kind {
-        DoorOpenerKind::Owner => {
-            let active_handles = collect_active_member_handles(&hydrated.snapshot, state);
-            let owner_handle = hydrated
-                .snapshot
-                .members
-                .get(&sk_transport.public_key())
-                .or_else(|| hydrated.snapshot.members.get(&state.pk_owner()))
-                .and_then(|m| normalize_member_handle(&m.handle).ok());
-            let case = classify_owner_door_handle(
-                &norm_knock_handle,
-                owner_handle.as_deref(),
-                &active_handles,
-            );
-            let prompt = match case {
-                OwnerDoorHandleCase::OtherMemberCollision => {
-                    let msg = "handle taken: pick another, or have them run hogman open on one of their existing devices";
-                    println!("{}", style::warn(msg, use_color));
-                    client
-                        .resolve_door_knock(
-                            sk_auth,
-                            &rec.group_id,
-                            window_id,
-                            &knock.knock_id_hex,
-                            "rejected",
-                            Some(msg),
-                            None,
-                            None,
-                            &[],
-                            None,
-                        )
-                        .await?;
-                    return Ok(KnockStepOutcome::Done);
-                }
-                OwnerDoorHandleCase::OwnerOwnDevice => {
-                    if member_has_device_name_collision(
-                        state,
-                        &hydrated.snapshot,
-                        &norm_knock_handle,
-                        &meta.device_name,
-                    ) {
-                        let msg = format!(
-                            "member '{norm_knock_handle}' already has an active device named '{}'; re-run with a different --device-name",
-                            safe_dev
-                        );
-                        println!("{}", style::warn(&msg, use_color));
-                        client
-                            .resolve_door_knock(
-                                sk_auth,
-                                &rec.group_id,
-                                window_id,
-                                &knock.knock_id_hex,
-                                "rejected",
-                                Some(&msg),
-                                None,
-                                None,
-                                &[],
-                                None,
-                            )
-                            .await?;
-                        return Ok(KnockStepOutcome::Done);
-                    }
-                    println!(
-                        "{}",
-                        style::warn(
-                            "WARNING: This join request is for a device claiming to be YOURS (same handle as you).",
-                            use_color
-                        )
-                    );
-                    println!(
-                        "  Device: {} | SAS code: {}",
-                        style::heading(&safe_dev, use_color),
-                        style::code(&sas_fmt, use_color)
-                    );
-                    println!(
-                        "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
-                    );
-                    format!(
-                        "Approve a device claiming to be YOURS (\"{safe_dev}\", personal non-host device)? [y/N]: "
-                    )
-                }
-                OwnerDoorHandleCase::NewMember => {
-                    println!(
-                        "  NEW member \"{}\" ({}) | SAS code: {}",
-                        style::heading(&safe_handle, use_color),
-                        safe_dev,
-                        style::code(&sas_fmt, use_color)
-                    );
-                    println!(
-                        "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
-                    );
-                    format!("Approve NEW member \"{safe_handle}\" (\"{safe_dev}\")? [y/N]: ")
-                }
-            };
-
-            let answer = match read_prompt_line_cancelable(
-                io,
-                &prompt,
-                liveness,
-                use_stdin_blocking,
-            )
-            .await?
-            {
-                PromptReadOutcome::Line(line) => line.unwrap_or_default(),
-                PromptReadOutcome::DoorClosed(reason) => {
-                    let msg = "door closed or expired before approval completed; please re-run `hogman join`";
-                    eprintln!("{}", style::warn(msg, use_color));
-                    let _ = client
-                        .resolve_door_knock(
-                            sk_auth,
-                            &rec.group_id,
-                            window_id,
-                            &knock.knock_id_hex,
-                            "rejected",
-                            Some(msg),
-                            None,
-                            None,
-                            &[],
-                            None,
-                        )
-                        .await;
-                    return Ok(KnockStepOutcome::DoorClosed(reason));
-                }
-            };
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some("declined by pen owner"),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-
-            // S2: Re-refresh Layer-0 + encrypted directory before AddDevice + publish
-            // so mid-door added members are never collided with or dropped.
-            let (commit_state, _) =
-                sync_authority_state_from_registry(store, client, sk_auth, &rec.group_id).await?;
-            *state = commit_state;
-            if state.active_devices().contains_key(&pk_joiner)
-                || state.revoked_pubkeys().contains(&pk_joiner)
-            {
-                bail!("device key is already enrolled or revoked");
-            }
-            *hydrated =
-                load_or_hydrate_directory(store, keychain, state, Some(client), sk_auth).await?;
-            let fresh_active_handles = collect_active_member_handles(&hydrated.snapshot, state);
-            let fresh_owner_handle = hydrated
-                .snapshot
-                .members
-                .get(&sk_transport.public_key())
-                .or_else(|| hydrated.snapshot.members.get(&state.pk_owner()))
-                .and_then(|m| normalize_member_handle(&m.handle).ok());
-            let fresh_case = classify_owner_door_handle(
-                &norm_knock_handle,
-                fresh_owner_handle.as_deref(),
-                &fresh_active_handles,
-            );
-            if matches!(fresh_case, OwnerDoorHandleCase::OtherMemberCollision) {
-                let msg = "handle taken: pick another, or have them run hogman open on one of their existing devices";
-                println!("{}", style::warn(msg, use_color));
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-            if member_has_device_name_collision(
-                state,
-                &hydrated.snapshot,
-                &norm_knock_handle,
-                &meta.device_name,
-            ) {
-                let msg = format!(
-                    "member '{norm_knock_handle}' already has an active device named '{}'; re-run with a different --device-name",
-                    safe_dev
-                );
-                println!("{}", style::warn(&msg, use_color));
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(&msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-
-            let gmk = load_verified_pen_gmk(keychain, state)?;
-            let device_wrap = wrap_gmk(
-                &gmk,
-                &joiner_kem_pub,
-                &rec.group_id,
-                state.owner_epoch(),
-                state.gmk_epoch(),
-                &pk_joiner,
-            )?;
-            let add_entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: rec.group_id,
-                seq: state.head_seq() + 1,
-                prev_hash: state.head_hash(),
-                owner_epoch: state.owner_epoch(),
-                recovery_epoch: state.recovery_epoch(),
-                author: sk_auth.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: Some(device_wrap.wrap_alg),
-                op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                    device_pubkey: pk_joiner,
-                    device_key_alg: SigAlg::Ed25519,
-                    device_ek: joiner_kem_pub,
-                    device_pop,
-                    is_host: false,
-                    device_wrap,
-                })),
-            }
-            .sign(sk_auth)?;
-
-            // S4: Re-check door deadline & heartbeat/Ctrl-C liveness immediately before committing AddDevice.
-            if !liveness.is_still_open() {
+    let liveness = session.liveness().clone();
+    let answer =
+        match read_prompt_line_cancelable(io, &prompt, &liveness, use_stdin_blocking).await? {
+            PromptReadOutcome::Line(line) => line.unwrap_or_default(),
+            PromptReadOutcome::DoorClosed(reason) => {
                 let msg =
                     "door closed or expired before approval completed; please re-run `hogman join`";
                 eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::DoorClosed(liveness.closed_reason()));
+                let _ = session.resolve_reject(&verified.knock_id_hex, msg).await;
+                return Ok(PollOutcome::CloseDoor(reason));
             }
+        };
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        session
+            .resolve_reject(&verified.knock_id_hex, declined_msg)
+            .await?;
+        return Ok(PollOutcome::Continue);
+    }
 
-            // S5: Require >= DOOR_COMMIT_TTL_MARGIN_SECS remaining immediately before committing AddDevice.
-            if !pinned.has_commit_margin(tokio::time::Instant::now(), current_unix_secs_u64()) {
-                let msg = format!(
-                    "knock is too close to expiry (<{DOOR_COMMIT_TTL_MARGIN_SECS}s remaining); please re-run `hogman join`"
-                );
-                eprintln!("{}", style::warn(&msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(&msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::Done);
+    match session.resolve_approve(store, keychain, verified).await? {
+        ResolveKnockOutcome::Approved {
+            post_append_warnings,
+            ..
+        } => {
+            *last_approved_at = Some(tokio::time::Instant::now());
+            for w in &post_append_warnings {
+                eprintln!("{}", style::warn(w, use_color));
             }
-
-            state.apply_entry(add_entry.clone(), None)?;
-            store.persist_pending_op(&add_entry)?;
-            client
-                .append_entry(sk_auth, &rec.group_id, &add_entry, None, &[])
-                .await?;
-            // Layer-0 commit succeeded: NEVER send "rejected" on any subsequent error.
-            *committed_to_layer0 = true;
-
-            let mut post_append_incomplete = false;
-            if let Err(err) = store.clear_pending_op(&rec.group_id, add_entry.body.seq) {
-                eprintln!(
-                    "{}",
-                    style::warn(
-                        &format!("Warning: failed clearing pending op: {err}"),
-                        use_color
-                    )
-                );
-                post_append_incomplete = true;
-            }
-
-            hydrated.snapshot.members.insert(
-                pk_joiner,
-                MemberProfile {
-                    handle: norm_knock_handle.clone(),
-                    device_name: meta.device_name.clone(),
-                },
-            );
-            let mut published_dir_seq: Option<u64> = None;
-            let mut last_dir_err = None;
-            for attempt in 0..=POST_APPEND_MAX_RETRIES {
-                if attempt > 0 {
-                    tokio::time::sleep(POST_APPEND_RETRY_DELAY).await;
-                }
-                match publish_directory_with_state(
-                    store,
-                    keychain,
-                    state,
-                    Some(client),
-                    sk_auth,
-                    hydrated.snapshot.clone(),
-                    hydrated.dir_seq,
-                )
-                .await
-                {
-                    Ok(published) => {
-                        hydrated.dir_seq = published.dir_seq;
-                        published_dir_seq = Some(published.dir_seq);
-                        last_dir_err = None;
-                        break;
-                    }
-                    Err(err) => {
-                        last_dir_err = Some(err);
-                    }
-                }
-            }
-            if let Some(err) = last_dir_err {
-                eprintln!(
-                    "{}",
-                    style::warn(
-                        &format!("Warning: failed publishing updated directory snapshot: {err}"),
-                        use_color
-                    )
-                );
-                post_append_incomplete = true;
-            }
-
-            if let Err(err) = store.save_pen_authority_log(state) {
-                eprintln!(
-                    "{}",
-                    style::warn(
-                        &format!("Warning: failed saving local authority log: {err}"),
-                        use_color
-                    )
-                );
-                post_append_incomplete = true;
-            }
-            if let Err(err) = store.mutate_pen_atomic(&rec.group_id, |r| {
-                r.record_verified_authority_head(state);
-                if let Some(dir_seq) = published_dir_seq {
-                    r.directory = Some(hydrated.snapshot.clone());
-                    r.directory_seq = dir_seq;
-                }
-                Ok(())
-            }) {
-                eprintln!(
-                    "{}",
-                    style::warn(
-                        &format!("Warning: failed updating local pen record: {err}"),
-                        use_color
-                    )
-                );
-                post_append_incomplete = true;
-            }
-
-            let relay_urls: Vec<String> = rec
-                .allowed_relay_urls
-                .iter()
-                .map(|u| u.to_string())
-                .collect();
-            let mut last_resolve_err = None;
-            for attempt in 0..=POST_APPEND_MAX_RETRIES {
-                if attempt > 0 {
-                    tokio::time::sleep(POST_APPEND_RETRY_DELAY).await;
-                }
-                match client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "approved",
-                        Some("approved"),
-                        Some(&rec.pen_slug),
-                        Some(&rec.pen_apex),
-                        &relay_urls,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        last_resolve_err = None;
-                        break;
-                    }
-                    Err(err) => {
-                        last_resolve_err = Some(err);
-                    }
-                }
-            }
-            if let Some(err) = last_resolve_err {
-                eprintln!(
-                    "{}",
-                    style::warn(
-                        &format!("Warning: failed resolving approved knock: {err}"),
-                        use_color
-                    )
-                );
-                post_append_incomplete = true;
-            }
-
-            if post_append_incomplete {
-                println!(
-                    "{}",
-                    style::warn(
-                        "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
-                        use_color
-                    )
-                );
-            } else {
+            if post_append_warnings.is_empty() {
                 println!(
                     "{}",
                     style::ok(
@@ -1589,249 +457,18 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                         use_color
                     )
                 );
+            } else {
+                println!(
+                    "{}",
+                    style::warn(
+                        "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
+                        use_color
+                    )
+                );
             }
         }
-        DoorOpenerKind::Member => {
-            // Low #6: Non-owner-key devices (including cold-owner --client-only laptops) cannot
-            // approve owner-handle knocks or arbitrary explicit handles; reject fail-closed with
-            // actionable guidance.
-            let owner_handle_norm = hydrated
-                .snapshot
-                .members
-                .get(&state.pk_owner())
-                .and_then(|m| normalize_member_handle(&m.handle).ok());
-            let opener_handle_norm = hydrated
-                .snapshot
-                .members
-                .get(&sk_transport.public_key())
-                .and_then(|m| normalize_member_handle(&m.handle).ok());
-            if norm_knock_handle != DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER {
-                let target_handle = owner_handle_norm
-                    .as_deref()
-                    .filter(|oh| *oh == norm_knock_handle)
-                    .or_else(|| {
-                        opener_handle_norm
-                            .as_deref()
-                            .filter(|oh| *oh == norm_knock_handle)
-                    })
-                    .unwrap_or(norm_knock_handle.as_str());
-                let msg = format!(
-                    "this device does not hold the pen owner key and cannot enroll '{target_handle}' via a member door; open the door on your owner device or use `hogman invite --for {target_handle}`"
-                );
-                println!("{}", style::warn(&msg, use_color));
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(&msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-            if let Some(ref own_handle) = opener_handle_norm
-                && member_has_device_name_collision(
-                    state,
-                    &hydrated.snapshot,
-                    own_handle,
-                    &meta.device_name,
-                )
-            {
-                let msg = format!(
-                    "member '{own_handle}' already has an active device named '{}'; re-run with a different --device-name",
-                    safe_dev
-                );
-                println!("{}", style::warn(&msg, use_color));
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(&msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-
-            println!(
-                "  Add your own device \"{}\" | SAS code: {}",
-                style::heading(&safe_dev, use_color),
-                style::code(&sas_fmt, use_color)
-            );
-            println!(
-                "  Compare this code over a channel outside Hogman (in person, phone call, or chat)."
-            );
-            let prompt = format!(
-                "Vouch for adding your device \"{safe_dev}\" (pen owner will approve next)? [y/N]: "
-            );
-            let answer = match read_prompt_line_cancelable(
-                io,
-                &prompt,
-                liveness,
-                use_stdin_blocking,
-            )
-            .await?
-            {
-                PromptReadOutcome::Line(line) => line.unwrap_or_default(),
-                PromptReadOutcome::DoorClosed(reason) => {
-                    let msg = "door closed or expired before approval completed; please re-run `hogman join`";
-                    eprintln!("{}", style::warn(msg, use_color));
-                    let _ = client
-                        .resolve_door_knock(
-                            sk_auth,
-                            &rec.group_id,
-                            window_id,
-                            &knock.knock_id_hex,
-                            "rejected",
-                            Some(msg),
-                            None,
-                            None,
-                            &[],
-                            None,
-                        )
-                        .await;
-                    return Ok(KnockStepOutcome::DoorClosed(reason));
-                }
-            };
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some("declined by member"),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await?;
-                return Ok(KnockStepOutcome::Done);
-            }
-
-            let owner_ek = hydrated
-                .snapshot
-                .owner_ek
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("missing owner_ek in directory"))?;
-            let expected_ek_hash = state
-                .owner_ek_hash()
-                .ok_or_else(|| anyhow::anyhow!("missing Layer-0 owner_ek_hash"))?;
-            let actual_ek_hash = compute_owner_ek_hash(&owner_ek)?;
-            if !bool::from(actual_ek_hash.ct_eq(expected_ek_hash)) {
-                bail!("directory owner_ek does not match Layer-0 owner_ek_hash commitment");
-            }
-            let invite_secret = InviteSecret::generate()?;
-            let invite_id = InviteId::from_bytes(*invite_secret.invite_id().as_bytes());
-            let submit_token_hash = invite_secret.submit_token().hash();
-            let expires_at_unix =
-                unix_now_secs().saturating_add(DOOR_MEMBER_DEVICE_ADD_TTL_SECS as i64);
-            let payload = DoorDeviceAddPayload {
-                pk_new_device: pk_joiner,
-                new_kem_pub: joiner_kem_pub,
-                device_name: meta.device_name.clone(),
-                door_transcript_hash: transcript_hash,
-                device_pop,
-            };
-            let sealed_env = seal_door_device_add_envelope(
-                &payload,
-                &owner_ek,
-                expected_ek_hash,
-                rec.group_id,
-                state.owner_epoch(),
-                invite_id,
-                sk_transport,
-                expires_at_unix,
-            )?;
-
-            // S4: Re-check door deadline & heartbeat/Ctrl-C liveness immediately before registering v2 envelope.
-            if !liveness.is_still_open() {
-                let msg =
-                    "door closed or expired before approval completed; please re-run `hogman join`";
-                eprintln!("{}", style::warn(msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::DoorClosed(liveness.closed_reason()));
-            }
-
-            // S5: Require >= DOOR_COMMIT_TTL_MARGIN_SECS remaining immediately before registering v2 envelope.
-            if !pinned.has_commit_margin(tokio::time::Instant::now(), current_unix_secs_u64()) {
-                let msg = format!(
-                    "knock is too close to expiry (<{DOOR_COMMIT_TTL_MARGIN_SECS}s remaining); please re-run `hogman join`"
-                );
-                eprintln!("{}", style::warn(&msg, use_color));
-                let _ = client
-                    .resolve_door_knock(
-                        sk_auth,
-                        &rec.group_id,
-                        window_id,
-                        &knock.knock_id_hex,
-                        "rejected",
-                        Some(&msg),
-                        None,
-                        None,
-                        &[],
-                        None,
-                    )
-                    .await;
-                return Ok(KnockStepOutcome::Done);
-            }
-            let reg_resp = client
-                .register_door_device_add_invite(
-                    sk_transport,
-                    &rec.group_id,
-                    &invite_id,
-                    &submit_token_hash,
-                    DOOR_MEMBER_DEVICE_ADD_TTL_SECS,
-                    &pk_joiner,
-                    &sealed_env,
-                )
-                .await?;
-            let relay_urls: Vec<String> = rec
-                .allowed_relay_urls
-                .iter()
-                .map(|u| u.to_string())
-                .collect();
-            client
-                .resolve_door_knock(
-                    sk_auth,
-                    &rec.group_id,
-                    window_id,
-                    &knock.knock_id_hex,
-                    "pending_owner_approval",
-                    Some("vouched — waiting for pen owner to run `hogman approve`"),
-                    Some(&rec.pen_slug),
-                    Some(&rec.pen_apex),
-                    &relay_urls,
-                    Some(&reg_resp.invite_id),
-                )
-                .await?;
+        ResolveKnockOutcome::PendingOwnerApproval { .. } => {
+            *last_approved_at = Some(tokio::time::Instant::now());
             println!(
                 "{}",
                 style::ok(
@@ -1842,15 +479,132 @@ async fn handle_revealed_knock<IO: ApprovePromptIo>(
                 )
             );
         }
+        ResolveKnockOutcome::Rejected { reason } => {
+            println!("{}", style::warn(&reason, use_color));
+        }
+        ResolveKnockOutcome::DoorClosed { reason } => {
+            eprintln!(
+                "{}",
+                style::warn(
+                    "door closed or expired before approval completed; please re-run `hogman join`",
+                    use_color
+                )
+            );
+            return Ok(PollOutcome::CloseDoor(reason));
+        }
+        ResolveKnockOutcome::CommittedWithError { .. } => {
+            eprintln!(
+                "{}",
+                style::warn(
+                    "Device was approved on Layer-0; run `hogman sync` to finish updating local/directory state.",
+                    use_color
+                )
+            );
+        }
     }
-    Ok(KnockStepOutcome::Done)
+    Ok(PollOutcome::Continue)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_door_poll<IO: ApprovePromptIo>(
+    store: &mut ClientStore,
+    keychain: &LocalFileKeychain,
+    client: &RegistryClient,
+    rec: &crate::state::PenClientRecord,
+    state: &mut hogman_dag::AuthorityState,
+    hydrated: &mut crate::ops::HydratedDirectory,
+    opener_kind: DoorOpenerKind,
+    sk_auth: &hogman_dag::Ed25519SecretKey,
+    sk_transport: &hogman_dag::Ed25519SecretKey,
+    door_kem_kp: &hogman_dag::HybridKemKeyPair,
+    window_id: &[u8; 16],
+    knocks: Vec<crate::registry_client::DoorKnockView>,
+    pinned_knocks: &mut std::collections::HashMap<String, crate::ops::door::PinnedKnock>,
+    handled_knocks: &mut std::collections::BTreeSet<String>,
+    liveness: &DoorLiveness,
+    use_color: bool,
+    use_stdin_blocking: bool,
+    io: &mut IO,
+) -> anyhow::Result<PollOutcome> {
+    let (dummy_tx, _dummy_rx) = tokio::sync::watch::channel(true);
+    let mut session = DoorSession::from_parts_for_test(
+        client.clone(),
+        rec.clone(),
+        state.clone(),
+        crate::ops::HydratedDirectory {
+            snapshot: hydrated.snapshot.clone(),
+            dir_seq: hydrated.dir_seq,
+        },
+        opener_kind,
+        sk_auth.clone(),
+        sk_transport.clone(),
+        door_kem_kp.clone(),
+        *window_id,
+        "abcd2345".to_owned(),
+        liveness.clone(),
+        dummy_tx,
+    );
+    session.restore_tracking_for_test(
+        std::mem::take(pinned_knocks),
+        std::mem::take(handled_knocks),
+    );
+    let batch_res = session.process_knocks(store, keychain, knocks).await;
+    let mut last_approved_at = None;
+    let outcome_res = match batch_res {
+        Ok(batch) => {
+            let ev_res = handle_door_events(
+                &mut session,
+                store,
+                keychain,
+                batch.events,
+                use_color,
+                use_stdin_blocking,
+                io,
+                &mut last_approved_at,
+            )
+            .await;
+            match ev_res {
+                Ok(PollOutcome::CloseDoor(r)) => Ok(PollOutcome::CloseDoor(r)),
+                Ok(PollOutcome::Continue) => Ok(match batch.close_reason {
+                    Some(r) => PollOutcome::CloseDoor(r),
+                    None => PollOutcome::Continue,
+                }),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let (out_state, out_hydrated, out_pinned, out_handled) = session.into_parts_for_test();
+    *state = out_state;
+    *hydrated = out_hydrated;
+    *pinned_knocks = out_pinned;
+    *handled_knocks = out_handled;
+    outcome_res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::collections::{BTreeSet, HashMap, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::ops::door::{
+        DOOR_COMMIT_TTL_MARGIN_SECS, OwnerDoorHandleCase, clamp_knock_expires_at,
+        classify_owner_door_handle, is_valid_knock_id_hex, validate_open_door_response,
+    };
+    use crate::ops::{DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, HydratedDirectory, unix_now_secs};
+    use crate::registry_client::DoorKnockView;
+    use hogman_dag::crypto::random_bytes;
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, CanonicalCbor, DOOR_KNOCK_TTL_SECS, DeviceKeyPop,
+        DirectorySnapshot, DoorSasInput, Ed25519SecretKey, Ed25519Signature, HybridKemKeyPair,
+        LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        compute_door_knock_commitment, compute_door_knock_meta_hash, compute_door_sas,
+        compute_owner_ek_hash, wrap_gmk,
+    };
+    use tokio::sync::watch;
 
     use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::StatusCode;

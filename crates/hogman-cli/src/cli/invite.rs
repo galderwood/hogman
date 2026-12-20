@@ -862,19 +862,43 @@ async fn run_join_via_door_code(
     let relays = parse_and_validate_relays(&final_status.relay_urls, ctx.allow_insecure_http)
         .unwrap_or_default();
 
-    // If the pen has ever run RotateOwner (owner_epoch > 1), open_payload.pk_owner is the active
-    // rotated owner key, NOT the immutable epoch-1 genesis_pk_owner. Fetch and verify the Layer-0
-    // chain before persisting so we pin the true genesis_pk_owner without changing wire formats.
-    let pinned_genesis_pk_owner =
-        if final_status.state == "approved" && open_payload.owner_epoch > 1 {
-            fetch_verified_genesis_pk_owner(&client, &sk_transport, &gid, &open_payload)
-                .await
-                .context(
-                    "failed to verify epoch-1 genesis_pk_owner for rotated pen after door approval",
-                )?
-        } else {
-            open_payload.pk_owner
-        };
+    // Pin the true immutable epoch-1 genesis_pk_owner.
+    // - owner_epoch == 1: pin pk_owner (and fail closed if optional genesis_pk_owner disagrees).
+    // - owner_epoch > 1 && approved: fetch and verify the Layer-0 chain, and if key 13 is present
+    //   assert it matches the verified chain's genesis_pk_owner.
+    // - owner_epoch > 1 && pending_owner_approval: require OpenDoorPayload key 13
+    //   (genesis_pk_owner) because an unapproved joiner cannot fetch the Layer-0 chain yet.
+    let pinned_genesis_pk_owner = if open_payload.owner_epoch == 1 {
+        if let Some(g) = open_payload.genesis_pk_owner
+            && g != open_payload.pk_owner
+        {
+            bail!("door payload genesis_pk_owner does not match pk_owner at owner_epoch 1");
+        }
+        open_payload.pk_owner
+    } else if final_status.state == "approved" {
+        let fetched = fetch_verified_genesis_pk_owner(&client, &sk_transport, &gid, &open_payload)
+            .await
+            .context(
+                "failed to verify epoch-1 genesis_pk_owner for rotated pen after door approval",
+            )?;
+        if let Some(g) = open_payload.genesis_pk_owner
+            && g != fetched
+        {
+            bail!(
+                "door payload genesis_pk_owner does not match verified epoch-1 Genesis owner key"
+            );
+        }
+        fetched
+    } else if final_status.state == "pending_owner_approval" {
+        open_payload.genesis_pk_owner.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this pen has rotated its owner key (owner_epoch={}), but the door payload did not include genesis_pk_owner; ask the member opening the door (and the registry) to upgrade to v0.2.4+, or ask the pen owner to open the door directly",
+                open_payload.owner_epoch
+            )
+        })?
+    } else {
+        bail!("unexpected door knock final state: {}", final_status.state);
+    };
 
     // Door relays are NOT owner-signed for this joiner; store ONLY in unsigned allowed_relay_urls.
     let _ = persist_joined_pen_record(

@@ -10,10 +10,10 @@ mod invite;
 mod kick;
 mod open;
 mod pen;
-mod runtime;
+pub(crate) mod runtime;
 mod server;
 mod service;
-mod share;
+pub(crate) mod share;
 mod status;
 pub(crate) mod style;
 mod subpen;
@@ -80,12 +80,12 @@ pub use hogman_dag::DEFAULT_PEN_APEX;
 /// Default registry URL placeholder used when `--registry` is omitted.
 pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
 
-struct CliContext {
-    state_dir: PathBuf,
-    using_default_state_dir: bool,
-    json: bool,
-    allow_insecure_http: bool,
-    config: HogmanConfig,
+pub(crate) struct CliContext {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) using_default_state_dir: bool,
+    pub(crate) json: bool,
+    pub(crate) allow_insecure_http: bool,
+    pub(crate) config: HogmanConfig,
 }
 
 fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
@@ -459,6 +459,24 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Daemon { socket, admin } => {
             Box::pin(runtime::run_daemon(&ctx, default_sock, socket, admin)).await
+        }
+        Commands::Vt100 { pen, refresh_secs } => {
+            if ctx.json {
+                bail!(
+                    "hogman vt100 is interactive and does not support --json; use hogman status --json"
+                );
+            }
+            let door = Box::new(crate::tui::door::LiveDoorController::new(
+                ctx.state_dir.clone(),
+                ctx.allow_insecure_http,
+            ));
+            Box::pin(crate::tui::app::run_terminal_with_door(
+                &ctx,
+                pen,
+                refresh_secs,
+                door,
+            ))
+            .await
         }
     }
 }

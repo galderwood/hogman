@@ -192,9 +192,25 @@ pub struct OpenDoorPayload {
     pub pk_owner: Ed25519PublicKey,
     /// Layer-0-committed `owner_ek_hash` (or zero bytes if uncommitted) bound into the SAS transcript.
     pub owner_ek_hash: [u8; 32],
+    /// Optional epoch-1 Genesis owner Ed25519 public key (CBOR key `13`).
+    ///
+    /// Omitted on the wire when `None` (epoch-1 doors MUST leave this `None` so CBOR bytes remain
+    /// byte-for-byte identical to v0.2.3). Populated as `Some(genesis_pk_owner)` when
+    /// `owner_epoch > 1` so joiners of member-opened doors after `RotateOwner` can pin the
+    /// immutable epoch-1 `genesis_pk_owner` before owner approval.
+    pub genesis_pk_owner: Option<Ed25519PublicKey>,
 }
 
 impl OpenDoorPayload {
+    /// Returns the effective epoch-1 Genesis owner Ed25519 public key carried by this payload.
+    ///
+    /// Returns `self.genesis_pk_owner` when explicitly present, or `Some(self.pk_owner)` when
+    /// `self.owner_epoch == 1`, or `None` for legacy v0.2.3 payloads with `owner_epoch > 1`.
+    pub fn effective_genesis_pk_owner(&self) -> Option<Ed25519PublicKey> {
+        self.genesis_pk_owner
+            .or_else(|| (self.owner_epoch == 1).then_some(self.pk_owner))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.owner_epoch < 1 {
             return Err(DagError::InvalidInvite(
@@ -209,6 +225,15 @@ impl OpenDoorPayload {
         self.opener_pubkey.validate()?;
         self.opener_device_pubkey.validate()?;
         self.pk_owner.validate()?;
+        if let Some(g) = self.genesis_pk_owner {
+            g.validate()?;
+            if self.owner_epoch == 1 && g != self.pk_owner {
+                return Err(DagError::Unauthorized(
+                    "OpenDoorPayload genesis_pk_owner must equal pk_owner at owner_epoch 1"
+                        .to_owned(),
+                ));
+            }
+        }
         if self.opener_kind == DoorOpenerKind::Owner && self.opener_pubkey != self.pk_owner {
             return Err(DagError::Unauthorized(
                 "owner OpenDoorPayload opener_pubkey must equal pk_owner".to_owned(),
@@ -268,7 +293,12 @@ impl CanonicalCbor for OpenDoorPayload {
             .insert(9, cbor_bytes(self.nonce.as_slice()))
             .insert(10, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
             .insert(11, cbor_bytes(self.pk_owner.as_bytes().as_slice()))
-            .insert(12, cbor_bytes(self.owner_ek_hash.as_slice()));
+            .insert(12, cbor_bytes(self.owner_ek_hash.as_slice()))
+            .insert_opt(
+                13,
+                self.genesis_pk_owner
+                    .map(|g| cbor_bytes(g.as_bytes().as_slice())),
+            );
         Ok(map.build())
     }
 
@@ -294,6 +324,10 @@ impl CanonicalCbor for OpenDoorPayload {
         let pk_owner =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(11)?)?);
         let owner_ek_hash = expect_fixed_bytes::<32>(r.take_required(12)?)?;
+        let genesis_pk_owner = match r.take_optional(13) {
+            Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
+            None => None,
+        };
         r.finish()?;
         let out = Self {
             group_id,
@@ -309,6 +343,7 @@ impl CanonicalCbor for OpenDoorPayload {
             genesis_hash,
             pk_owner,
             owner_ek_hash,
+            genesis_pk_owner,
         };
         out.validate()?;
         Ok(out)
@@ -994,6 +1029,7 @@ mod tests {
             genesis_hash: EntryHash([0x44; 32]),
             pk_owner: sk_owner.public_key(),
             owner_ek_hash: [0x55; 32],
+            genesis_pk_owner: None,
         };
         let sig = sign_open_door(&payload, &sk_owner).unwrap();
         let decoded =
@@ -1197,5 +1233,104 @@ mod tests {
                 .unwrap();
         assert_ne!(x.meta_hash, meta_hash);
         assert_ne!(compute_door_sas(&x).unwrap().0, h0);
+    }
+
+    #[test]
+    fn open_door_payload_genesis_pk_owner_key_13() {
+        let genesis_owner = Ed25519SecretKey::generate().unwrap();
+        let rotated_owner = Ed25519SecretKey::generate().unwrap();
+        let door_kp = HybridKemKeyPair::generate().unwrap();
+        let base_ep1 = OpenDoorPayload {
+            group_id: GroupId([0x11; 32]),
+            owner_epoch: 1,
+            window_id: [0x22; 16],
+            opener_kind: DoorOpenerKind::Owner,
+            opener_pubkey: genesis_owner.public_key(),
+            opener_device_pubkey: genesis_owner.public_key(),
+            door_kem_pk: door_kp.public_key().unwrap(),
+            opened_at_unix: 1_700_000_000,
+            max_duration_secs: Some(300),
+            nonce: [0x33; 16],
+            genesis_hash: EntryHash([0x44; 32]),
+            pk_owner: genesis_owner.public_key(),
+            owner_ek_hash: [0x55; 32],
+            genesis_pk_owner: None,
+        };
+
+        // Epoch 1 with genesis_pk_owner: None omits CBOR key 13 completely.
+        let cbor_ep1 = base_ep1.to_canonical_cbor().unwrap();
+        let val_ep1: Value = ciborium::de::from_reader(cbor_ep1.as_slice()).unwrap();
+        let map_ep1 = val_ep1.as_map().expect("OpenDoorPayload encodes as map");
+        assert!(
+            !map_ep1.iter().any(|(k, _)| k
+                .as_integer()
+                .and_then(|i| i128::from(i).try_into().ok())
+                == Some(13u64)),
+            "epoch-1 OpenDoorPayload with None must omit CBOR key 13"
+        );
+        assert_eq!(
+            base_ep1.effective_genesis_pk_owner(),
+            Some(genesis_owner.public_key())
+        );
+
+        // Epoch 1 with matching Some(pk_owner) is accepted.
+        let mut ep1_matching = base_ep1.clone();
+        ep1_matching.genesis_pk_owner = Some(genesis_owner.public_key());
+        ep1_matching.validate().unwrap();
+        assert_eq!(
+            ep1_matching.effective_genesis_pk_owner(),
+            Some(genesis_owner.public_key())
+        );
+
+        // Epoch 1 with mismatched Some(other_pk) is rejected on validate and decode.
+        let mut ep1_mismatch = base_ep1.clone();
+        ep1_mismatch.genesis_pk_owner = Some(rotated_owner.public_key());
+        assert!(ep1_mismatch.validate().is_err());
+
+        // Epoch 2 with Some(genesis_pk_owner) round-trips cleanly.
+        let ep2_with_genesis = OpenDoorPayload {
+            owner_epoch: 2,
+            opener_pubkey: rotated_owner.public_key(),
+            opener_device_pubkey: rotated_owner.public_key(),
+            pk_owner: rotated_owner.public_key(),
+            genesis_pk_owner: Some(genesis_owner.public_key()),
+            ..base_ep1.clone()
+        };
+        let sig_ep2 = sign_open_door(&ep2_with_genesis, &rotated_owner).unwrap();
+        let cbor_ep2 = ep2_with_genesis.to_canonical_cbor().unwrap();
+        let val_ep2: Value = ciborium::de::from_reader(cbor_ep2.as_slice()).unwrap();
+        let map_ep2 = val_ep2.as_map().unwrap();
+        assert!(
+            map_ep2.iter().any(
+                |(k, _)| k.as_integer().and_then(|i| i128::from(i).try_into().ok()) == Some(13u64)
+            ),
+            "epoch-2 OpenDoorPayload with Some(genesis_pk_owner) must include CBOR key 13"
+        );
+        let decoded_ep2 = OpenDoorPayload::from_canonical_cbor(&cbor_ep2).unwrap();
+        assert_eq!(decoded_ep2, ep2_with_genesis);
+        assert_eq!(
+            decoded_ep2.effective_genesis_pk_owner(),
+            Some(genesis_owner.public_key())
+        );
+        verify_open_door(&decoded_ep2, &sig_ep2).unwrap();
+
+        // Tampering with genesis_pk_owner invalidates signature.
+        let mut tampered = decoded_ep2.clone();
+        tampered.genesis_pk_owner = Some(rotated_owner.public_key());
+        assert!(verify_open_door(&tampered, &sig_ep2).is_err());
+
+        // Epoch 2 with None decodes cleanly (backward compat with v0.2.3) and returns None.
+        let ep2_legacy = OpenDoorPayload {
+            owner_epoch: 2,
+            opener_pubkey: rotated_owner.public_key(),
+            opener_device_pubkey: rotated_owner.public_key(),
+            pk_owner: rotated_owner.public_key(),
+            genesis_pk_owner: None,
+            ..base_ep1
+        };
+        let decoded_legacy =
+            OpenDoorPayload::from_canonical_cbor(&ep2_legacy.to_canonical_cbor().unwrap()).unwrap();
+        assert_eq!(decoded_legacy.genesis_pk_owner, None);
+        assert_eq!(decoded_legacy.effective_genesis_pk_owner(), None);
     }
 }

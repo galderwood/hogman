@@ -631,143 +631,113 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         unix_now_secs(),
     )?;
 
-    // Persist keys, pending Genesis (seq=1), authority log, adopted pen slug, and
-    // admission_voucher BEFORE calling `POST /v2/pens` so a transient registry failure
-    // never burns a redeemed single-use claim code (`V2`).
-    let pending = store.persist_pending_op(&genesis)?;
-    keychain.store_secret(
-        &KeychainSlot::owner_key(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        sk_owner.as_bytes(),
-    )?;
-    store_owner_kem_keypair(&keychain, group_id, &owner_kem)?;
-    store_device_hybrid_kem(&keychain, group_id, &dev_kem)?;
-    store_pen_gmk(&keychain, group_id, &gmk)?;
-
-    let mut effective_relays = relays;
-    let has_admission_voucher = admission_voucher.is_some();
-    let mut rec = PenClientRecord::new_active(
-        group_id,
-        genesis_hash,
-        effective_pen.clone(),
-        apex.clone(),
-        sk_transport.public_key(),
-        sk_owner.public_key(),
-        rec_bundle.pk_recovery,
-        state_check.owner_epoch(),
-        state_check.recovery_epoch(),
-        state_check.gmk_epoch(),
-        state_check.head_seq(),
-        pending.entry_hash,
-        registry.clone(),
-        effective_relays.clone(),
-        Some(dir_snap),
-    );
-    rec.record_verified_authority_head(&state_check);
-    rec.owner_signed_relay_urls = owner_signed_relays;
-    rec.pen_slug_binding = Some(pen_slug_binding);
-    rec.admission_voucher = admission_voucher.clone();
-    rec.freshness_attestation = Some(freshness_att);
-    rec.is_host = enable_hosting;
-    rec.set_gmk(gmk)?;
-    store.upsert_pen(rec)?;
-    store.save_pen_authority_log(&state_check)?;
-
     let words = rec_bundle.phrase.to_phrase_string();
     let mut phrase_printed = false;
-    let print_recovery_phrase_once =
-        |printed: &mut bool,
-         offline_mode: bool,
-         effective_pen: &str,
-         group_id: &hogman_dag::GroupId,
-         words: &Zeroizing<String>| {
-            if ctx.json || *printed {
-                return;
-            }
-            let use_color = style::stdout_color(ctx.json);
-            println!(
-                "Initialized pen '{}' (GroupID: {})",
-                style::pen_name(effective_pen, use_color),
-                style::code(&group_id.to_hex(), use_color)
-            );
-            if offline_mode {
-                println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
-            } else {
-                println!("Genesis op persisted locally for exact-byte POST (seq=1).");
-            }
-            let mut callout = format_recovery_phrase_callout(words, use_color);
-            if use_color {
-                println!("\n{}", &*callout);
-            } else {
-                println!("{}", &*callout);
-            }
-            callout.zeroize();
-            if !offline_mode {
-                println!(
-                    "If registration fails, keep this phrase and retry with `hogman pen register {effective_pen}`."
-                );
-            }
-            *printed = true;
-        };
-    let print_recovery_phrase_stderr_on_error = |printed: &mut bool, words: &Zeroizing<String>| {
-        if !ctx.json || *printed {
-            return;
-        }
-        let mut callout = format_recovery_phrase_callout(words, false);
-        eprintln!("{}", &*callout);
-        callout.zeroize();
-        *printed = true;
-    };
+    let use_color = style::stdout_color(ctx.json);
 
-    // B3: print the 24-word recovery phrase IMMEDIATELY after local persistence (before any
-    // relay validation, `POST /v2/pens`, seq=2 `IssueCertGrant`, `init_hostd_config`, service
-    // install, or browser setup) so a registry or client failure never loses it.
-    print_recovery_phrase_once(
-        &mut phrase_printed,
-        offline,
-        &effective_pen,
-        &group_id,
+    // Close the pre-persist recovery phrase window (`#4816` / `#100`): in human mode, emit the
+    // 24-word recovery phrase strictly BEFORE `persist_pending_op` so no disk failure between
+    // `persist_pending_op`, keychain writes, `upsert_pen`, and `save_pen_authority_log` can exit
+    // without showing it. In `--json` mode, keep stdout clean on success and emit the phrase
+    // strictly once on stderr if any persistence, registry, or JSON output step fails.
+    let (mut effective_relays, has_admission_voucher) = run_with_recovery_phrase_guard(
+        ctx.json,
+        use_color,
         &words,
-    );
+        &mut phrase_printed,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        || {
+            // Persist keys, pending Genesis (seq=1), authority log, adopted pen slug, and
+            // admission_voucher BEFORE calling `POST /v2/pens` so a transient registry failure
+            // never burns a redeemed single-use claim code (`V2`).
+            let pending = store.persist_pending_op(&genesis)?;
+            keychain.store_secret(
+                &KeychainSlot::owner_key(group_id),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                sk_owner.as_bytes(),
+            )?;
+            store_owner_kem_keypair(&keychain, group_id, &owner_kem)?;
+            store_device_hybrid_kem(&keychain, group_id, &dev_kem)?;
+            store_pen_gmk(&keychain, group_id, &gmk)?;
 
-    let mut registry_synced = false;
-    let mut host_grant_seq: Option<u64> = None;
-    if !offline {
-        // B3: validate any local relays strictly before calling `create_pen`.
-        let pre_relay_strs: Vec<String> = effective_relays.iter().map(Url::to_string).collect();
-        if let Err(err) = parse_and_validate_relays(&pre_relay_strs, ctx.allow_insecure_http) {
-            print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
-            return Err(err);
+            let effective_relays = relays;
+            let has_admission_voucher = admission_voucher.is_some();
+            let mut rec = PenClientRecord::new_active(
+                group_id,
+                genesis_hash,
+                effective_pen.clone(),
+                apex.clone(),
+                sk_transport.public_key(),
+                sk_owner.public_key(),
+                rec_bundle.pk_recovery,
+                state_check.owner_epoch(),
+                state_check.recovery_epoch(),
+                state_check.gmk_epoch(),
+                state_check.head_seq(),
+                pending.entry_hash,
+                registry.clone(),
+                effective_relays.clone(),
+                Some(dir_snap),
+            );
+            rec.record_verified_authority_head(&state_check);
+            rec.owner_signed_relay_urls = owner_signed_relays;
+            rec.pen_slug_binding = Some(pen_slug_binding);
+            rec.admission_voucher = admission_voucher.clone();
+            rec.freshness_attestation = Some(freshness_att);
+            rec.is_host = enable_hosting;
+            rec.set_gmk(gmk)?;
+            store.upsert_pen(rec)?;
+            store.save_pen_authority_log(&state_check)?;
+            Ok((effective_relays, has_admission_voucher))
+        },
+    )?;
+
+    if !ctx.json {
+        println!(
+            "Initialized pen '{}' (GroupID: {})",
+            style::pen_name(&effective_pen, use_color),
+            style::code(&group_id.to_hex(), use_color)
+        );
+        if offline {
+            println!("Genesis op persisted locally for exact-byte POST (seq=1, offline).");
+        } else {
+            println!("Genesis op persisted locally for exact-byte POST (seq=1).");
+            println!(
+                "If registration fails, keep this phrase and retry with `hogman pen register {effective_pen}`."
+            );
         }
+    }
 
-        let client = match RegistryClient::new_with_proxy(
-            registry.clone(),
-            ctx.allow_insecure_http,
-            proxy.as_ref(),
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
-                return Err(err.into());
-            }
-        };
-        let create_resp = match client
-            .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                print_recovery_phrase_stderr_on_error(&mut phrase_printed, &words);
-                if has_admission_voucher {
+    let post_persist_res: anyhow::Result<bool> = async {
+        let mut registry_synced = false;
+        let mut host_grant_seq: Option<u64> = None;
+        if !offline {
+            // B3: validate any local relays strictly before calling `create_pen`.
+            let pre_relay_strs: Vec<String> = effective_relays.iter().map(Url::to_string).collect();
+            parse_and_validate_relays(&pre_relay_strs, ctx.allow_insecure_http)?;
+
+            let client = RegistryClient::new_with_proxy(
+                registry.clone(),
+                ctx.allow_insecure_http,
+                proxy.as_ref(),
+            )?;
+            let create_resp = match client
+                .create_pen(&sk_owner, &genesis, &[], admission_voucher.as_ref())
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if has_admission_voucher {
+                        bail!(
+                            "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
+                        );
+                    }
                     bail!(
-                        "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
+                        "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`"
                     );
                 }
-                bail!(
-                    "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`"
-                );
-            }
-        };
+            };
         registry_synced = true;
         if !ctx.json {
             println!("Genesis committed to registry {registry} (seq=1).");
@@ -972,6 +942,19 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         json_buf.zeroize();
     }
 
+        Ok(install_hostd)
+    }
+    .await;
+    let install_hostd = match post_persist_res {
+        Ok(install_hostd) => install_hostd,
+        Err(err) => {
+            if ctx.json && !phrase_printed {
+                emit_recovery_phrase_callout(&mut std::io::stderr(), &words, false, false);
+            }
+            return Err(err);
+        }
+    };
+
     super::service::maybe_auto_setup_after_enrollment(
         ctx,
         offline,
@@ -981,6 +964,50 @@ pub(super) async fn run_init(ctx: &CliContext, args: InitCommandArgs) -> anyhow:
         install_hostd,
     );
     Ok(())
+}
+
+fn emit_recovery_phrase_callout(
+    out: &mut dyn Write,
+    words: &Zeroizing<String>,
+    use_color: bool,
+    leading_blank_line: bool,
+) {
+    let mut callout = format_recovery_phrase_callout(words, use_color);
+    if leading_blank_line {
+        let _ = writeln!(out, "\n{}", &*callout);
+    } else {
+        let _ = writeln!(out, "{}", &*callout);
+    }
+    let _ = out.flush();
+    callout.zeroize();
+}
+
+fn run_with_recovery_phrase_guard<T, F>(
+    json_mode: bool,
+    use_color: bool,
+    words: &Zeroizing<String>,
+    phrase_printed: &mut bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    op: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T>,
+{
+    if !json_mode && !*phrase_printed {
+        emit_recovery_phrase_callout(stdout, words, use_color, use_color);
+        *phrase_printed = true;
+    }
+    match op() {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            if json_mode && !*phrase_printed {
+                emit_recovery_phrase_callout(stderr, words, false, false);
+                *phrase_printed = true;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Returns `true` only when stdout is an interactive terminal and `NO_COLOR` is unset or empty.
@@ -1784,4 +1811,291 @@ async fn run_pen_register(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+            let dir =
+                std::env::temp_dir().join(format!("hm-pen-test-{label}-{}", hex::encode(rnd)));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_genesis_fixture() -> (
+        GeneratedRecoveryBundle,
+        hogman_dag::GroupId,
+        SignedLogEntry,
+        AuthorityState,
+        Ed25519SecretKey,
+        Ed25519SecretKey,
+        Gmk,
+        DirectorySnapshot,
+    ) {
+        let sk_owner = Ed25519SecretKey::generate().expect("sk_owner");
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .expect("recovery bundle");
+        let sk_transport = Ed25519SecretKey::generate().expect("sk_transport");
+        let owner_kem = HybridKemKeyPair::generate().expect("owner_kem");
+        let dev_kem = HybridKemKeyPair::generate().expect("dev_kem");
+        let gmk = Gmk::generate().expect("gmk");
+        let now = unix_now_secs();
+        let dev_ek = dev_kem.public_key().expect("dev_ek");
+        let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek).expect("dev_pop");
+        let owner_ek_hash =
+            compute_owner_ek_hash(&owner_kem.public_key().expect("owner_ek")).expect("ek_hash");
+        let dev_wrap =
+            wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_transport.public_key()).expect("dev wrap");
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .expect("rec wrap");
+        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+        let mut dir_snap = DirectorySnapshot {
+            pen_name: "testpen".to_owned(),
+            pen_slug: "testpen".to_owned(),
+            ..DirectorySnapshot::default()
+        };
+        dir_snap.members.insert(
+            sk_transport.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "hostbox".to_owned(),
+            },
+        );
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)
+                .expect("encrypt dir");
+        let freshness = sign_genesis_freshness_attestation(&rec_bundle.sk_recovery, group_id, now)
+            .expect("freshness");
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: sk_transport.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek,
+                initial_device_pop: dev_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: dev_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: freshness,
+                owner_ek_hash: Some(owner_ek_hash),
+            })),
+        }
+        .sign(&sk_owner)
+        .expect("sign genesis");
+        let state = AuthorityState::from_genesis(genesis.clone()).expect("authority state");
+        (
+            rec_bundle,
+            group_id,
+            genesis,
+            state,
+            sk_owner,
+            sk_transport,
+            gmk,
+            dir_snap,
+        )
+    }
+
+    #[test]
+    fn recovery_phrase_guard_emits_phrase_on_save_authority_log_failure() {
+        for json_mode in [false, true] {
+            let tmp = TestDir::new(if json_mode { "json" } else { "human" });
+            let mut store = ClientStore::open(tmp.path().to_path_buf()).expect("open store");
+            // Replace `<state_dir>/logs` with a regular file so `persist_pending_op` and
+            // `upsert_pen` succeed while `save_pen_authority_log` deterministically fails.
+            let logs_dir = tmp.path().join("logs");
+            if logs_dir.is_dir() {
+                std::fs::remove_dir_all(&logs_dir).expect("remove logs dir");
+            }
+            std::fs::write(&logs_dir, b"not-a-directory").expect("block logs dir");
+
+            let (rec_bundle, group_id, genesis, state, sk_owner, sk_transport, gmk, dir_snap) =
+                build_genesis_fixture();
+            let words = rec_bundle.phrase.to_phrase_string();
+            let mut phrase_printed = false;
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let registry = Url::parse("https://registry.hogman.network").unwrap();
+
+            let res = run_with_recovery_phrase_guard(
+                json_mode,
+                false,
+                &words,
+                &mut phrase_printed,
+                &mut stdout_buf,
+                &mut stderr_buf,
+                || {
+                    let pending = store.persist_pending_op(&genesis)?;
+                    let mut rec = PenClientRecord::new_active(
+                        group_id,
+                        state.genesis_hash(),
+                        "testpen".to_owned(),
+                        DEFAULT_PEN_APEX.to_owned(),
+                        sk_transport.public_key(),
+                        sk_owner.public_key(),
+                        rec_bundle.pk_recovery,
+                        state.owner_epoch(),
+                        state.recovery_epoch(),
+                        state.gmk_epoch(),
+                        state.head_seq(),
+                        pending.entry_hash,
+                        registry,
+                        Vec::new(),
+                        Some(dir_snap),
+                    );
+                    rec.record_verified_authority_head(&state);
+                    rec.set_gmk(gmk)?;
+                    store.upsert_pen(rec)?;
+                    store.save_pen_authority_log(&state)?;
+                    Ok(())
+                },
+            );
+
+            assert!(
+                res.is_err(),
+                "expected save_pen_authority_log failure (json_mode={json_mode})"
+            );
+            assert!(
+                store
+                    .load_pending_op(&group_id, 1)
+                    .expect("load pending op")
+                    .is_some(),
+                "pending genesis op should have been persisted before failure"
+            );
+            assert!(phrase_printed);
+
+            let stdout = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            let stderr = String::from_utf8(stderr_buf).expect("utf8 stderr");
+            let phrase_str = words.as_str();
+            if json_mode {
+                assert_eq!(stdout, "", "json mode must not write phrase to stdout");
+                assert_eq!(
+                    stderr.matches(phrase_str).count(),
+                    1,
+                    "json mode failure must emit recovery phrase once on stderr:\n{stderr}"
+                );
+            } else {
+                assert_eq!(stderr, "", "human mode must not duplicate phrase on stderr");
+                assert_eq!(
+                    stdout.matches(phrase_str).count(),
+                    1,
+                    "human mode failure must emit recovery phrase once on stdout:\n{stdout}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_phrase_guard_emits_once_in_human_mode_and_defers_in_json_success() {
+        let sk_owner = Ed25519SecretKey::generate().expect("sk_owner");
+        let (_, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .expect("recovery bundle");
+        let words = rec_bundle.phrase.to_phrase_string();
+
+        // Human mode success: prints once before op runs.
+        let mut printed = false;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_with_recovery_phrase_guard(
+            false,
+            false,
+            &words,
+            &mut printed,
+            &mut stdout,
+            &mut stderr,
+            || Ok(()),
+        )
+        .expect("ok");
+        assert!(printed);
+        assert_eq!(
+            String::from_utf8(stdout)
+                .unwrap()
+                .matches(words.as_str())
+                .count(),
+            1
+        );
+        assert!(stderr.is_empty());
+
+        // Calling again with the same `phrase_printed` flag must not print a second time.
+        let mut stdout_second = Vec::new();
+        let mut stderr_second = Vec::new();
+        run_with_recovery_phrase_guard(
+            false,
+            false,
+            &words,
+            &mut printed,
+            &mut stdout_second,
+            &mut stderr_second,
+            || Ok(()),
+        )
+        .expect("ok");
+        assert!(stdout_second.is_empty());
+        assert!(stderr_second.is_empty());
+
+        // JSON mode success: neither stdout nor stderr receives the plain-text callout.
+        let mut printed_json = false;
+        let mut stdout_json = Vec::new();
+        let mut stderr_json = Vec::new();
+        run_with_recovery_phrase_guard(
+            true,
+            false,
+            &words,
+            &mut printed_json,
+            &mut stdout_json,
+            &mut stderr_json,
+            || Ok(()),
+        )
+        .expect("ok");
+        assert!(!printed_json);
+        assert!(stdout_json.is_empty());
+        assert!(stderr_json.is_empty());
+    }
 }

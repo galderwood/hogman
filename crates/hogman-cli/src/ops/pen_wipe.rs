@@ -705,6 +705,7 @@ fn try_uninstall_service_best_effort(state_dir: &Path, kind: ServiceKind) -> boo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wipe_matching_hostd_config(
     cfg_path: &Path,
     default_hostd_cfg: &Path,
@@ -713,6 +714,8 @@ fn wipe_matching_hostd_config(
     other_pen_paths: &BTreeSet<PathBuf>,
     allow_service_uninstall: bool,
     should_uninstall_hostd_service: &mut bool,
+    post_uninstall_key_paths: &mut Vec<PathBuf>,
+    post_uninstall_acme_paths: &mut Vec<PathBuf>,
 ) -> bool {
     if is_protected_store_path(state_dir, cfg_path) {
         warn!(
@@ -785,6 +788,7 @@ fn wipe_matching_hostd_config(
             );
         } else {
             wipe_file_best_effort(&key_path);
+            post_uninstall_key_paths.push(key_path);
         }
     }
 
@@ -810,6 +814,7 @@ fn wipe_matching_hostd_config(
                     "ACME directory wipe stopped at entry budget; inspect and remove remaining files manually"
                 );
             }
+            post_uninstall_acme_paths.push(acme_path);
         }
     }
 
@@ -903,10 +908,19 @@ pub fn wipe_pen_local_state(
     let (
         _,
         remaining_pens,
-        (hostd_wiped, should_uninstall_hostd_service, master_seed_wiped, first_keychain_err),
+        (
+            hostd_wiped,
+            should_uninstall_hostd_service,
+            post_uninstall_key_paths,
+            post_uninstall_acme_paths,
+            master_seed_wiped,
+            first_keychain_err,
+        ),
     ) = store.remove_pen_and_run_locked(&gid, |remaining_pens, removed_rec, root_dir| {
         let mut hostd_wiped = false;
         let mut should_uninstall_hostd_service = false;
+        let mut post_uninstall_key_paths = Vec::new();
+        let mut post_uninstall_acme_paths = Vec::new();
         let default_hostd_cfg = root_dir.join("hostd.json");
         let other_pen_paths = collect_other_pens_hostd_paths(remaining_pens, root_dir);
         let mut candidate_configs = vec![default_hostd_cfg.clone()];
@@ -930,6 +944,8 @@ pub fn wipe_pen_local_state(
                 &other_pen_paths,
                 allow_service_uninstall,
                 &mut should_uninstall_hostd_service,
+                &mut post_uninstall_key_paths,
+                &mut post_uninstall_acme_paths,
             ) {
                 hostd_wiped = true;
             }
@@ -1007,17 +1023,33 @@ pub fn wipe_pen_local_state(
         Ok((
             hostd_wiped,
             should_uninstall_hostd_service,
+            post_uninstall_key_paths,
+            post_uninstall_acme_paths,
             master_seed_wiped,
             first_keychain_err,
         ))
     })?;
 
     // 2. Run OS service-manager subprocesses (`launchctl`/`systemctl`/`schtasks`) AFTER
-    //    releasing `.state.lock`.
+    //    releasing `.state.lock`, then re-wipe the already-validated hostd key and ACME paths
+    //    so an in-flight ACME save cannot leave an orphaned TLS private key behind (`SF-1`).
     let mut hostd_service_uninstalled = false;
     if allow_service_uninstall && should_uninstall_hostd_service {
         hostd_service_uninstalled =
             try_uninstall_service_best_effort(&state_dir, ServiceKind::Hostd);
+        for key_path in &post_uninstall_key_paths {
+            wipe_file_best_effort(key_path);
+        }
+        for acme_path in &post_uninstall_acme_paths {
+            let mut budget = MAX_WIPE_ENTRIES;
+            if wipe_dir_regular_files_and_remove(acme_path, &mut budget) {
+                warn!(
+                    path = %acme_path.display(),
+                    max_entries = MAX_WIPE_ENTRIES,
+                    "post-uninstall ACME directory wipe stopped at entry budget; inspect and remove remaining files manually"
+                );
+            }
+        }
     }
     let mut daemon_service_uninstalled = false;
     if remaining_pens == 0 && allow_service_uninstall {

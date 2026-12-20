@@ -283,6 +283,7 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             committed_owner_ek: false,
+            self_revokes_since_gmk_rotation: 0,
             directory: None,
         });
     }
@@ -315,6 +316,7 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             committed_owner_ek: false,
+            self_revokes_since_gmk_rotation: 0,
             directory: None,
         });
     }
@@ -361,6 +363,7 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             committed_owner_ek: false,
+            self_revokes_since_gmk_rotation: 0,
             directory: None,
         });
     }
@@ -384,6 +387,7 @@ pub(super) fn evaluate_local_state_transition(
         hosting_enabled_notice: false,
         pending_notices: rec.pending_notices.clone(),
         committed_owner_ek: false,
+        self_revokes_since_gmk_rotation: 0,
         directory: rec.directory.clone(),
     })
 }

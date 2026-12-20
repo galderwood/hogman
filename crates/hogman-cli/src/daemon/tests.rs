@@ -2487,3 +2487,117 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
     trap_task.abort();
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live() {
+    use hogman_dag::derive_pen_transport_key;
+
+    use crate::ops::{load_or_init_master_seed, store_pen_gmk, wipe_pen_local_state};
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+    hogman_net::ensure_crypto_provider();
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-multi-wipe-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&keychain).unwrap();
+
+    let make_active_pen =
+        |slug: &str, store: &mut ClientStore| -> (hogman_dag::GroupId, PenClientRecord) {
+            let state = sample_genesis_state();
+            let gid = state.group_id();
+            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+            let gmk = Gmk::generate().unwrap();
+            store_pen_gmk(&keychain, gid, &gmk).unwrap();
+            let rec = PenClientRecord::new_active(
+                gid,
+                state.genesis_hash(),
+                slug.to_owned(),
+                "pens.example".to_owned(),
+                sk_transport.public_key(),
+                state.pk_owner(),
+                state.pk_recovery(),
+                state.owner_epoch(),
+                state.recovery_epoch(),
+                state.gmk_epoch(),
+                state.head_seq(),
+                state.head_hash(),
+                Url::parse("http://127.0.0.1:9").unwrap(),
+                Vec::new(),
+                Some(DirectorySnapshot {
+                    pen_name: format!("Pen {slug}"),
+                    pen_slug: slug.to_owned(),
+                    ..Default::default()
+                }),
+            );
+            store.upsert_pen(rec.clone()).unwrap();
+            (gid, rec)
+        };
+
+    let (pen_a_gid, pen_a_rec) = make_active_pen("pena", &mut store);
+    let (pen_b_gid, _pen_b_rec) = make_active_pen("penb", &mut store);
+
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.sync_interval = Duration::from_secs(60);
+    cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    let daemon = Arc::new(
+        super::DaemonRuntime::start(cfg)
+            .await
+            .expect("start daemon with two active pens"),
+    );
+
+    // Stop store_watcher so teardown can only come from pen_a's reconcile path.
+    if let Some(watcher) = daemon.inner.store_watcher_task.lock().await.take() {
+        watcher.abort();
+    }
+
+    assert!(daemon.pen_proxy_addr(&pen_a_gid).await.is_some());
+    assert!(daemon.pen_proxy_addr(&pen_b_gid).await.is_some());
+    let before_snap = daemon.current_native_snapshot().await;
+    assert!(before_snap.pens.iter().any(|p| p.pen == "pena"));
+    assert!(before_snap.pens.iter().any(|p| p.pen == "penb"));
+
+    // Wipe pen_a locally while pen_b remains in ClientStore.
+    let report = {
+        let store_lock = daemon.store_lock();
+        let _guard = store_lock.lock().await;
+        let mut s = ClientStore::open(state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        wipe_pen_local_state(&mut s, &kc, &pen_a_rec, false, true).expect("wipe pen_a")
+    };
+    assert_eq!(report.remaining_pens, 1);
+
+    // Calling pen_a's reconcile path must treat local removal as Ok(None) and tear down immediately.
+    let outcome = daemon
+        .inner
+        .sync_and_apply_pen_outcome(pen_a_gid, false)
+        .await
+        .expect("removed pen reconcile returns Ok(None)");
+    assert!(outcome.is_none());
+
+    assert!(
+        daemon.pen_proxy_addr(&pen_a_gid).await.is_none(),
+        "wiped pen_a proxy must be torn down immediately"
+    );
+    assert!(
+        daemon.pen_proxy_addr(&pen_b_gid).await.is_some(),
+        "sibling pen_b proxy must remain live"
+    );
+    let after_snap = daemon.current_native_snapshot().await;
+    assert!(
+        !after_snap.pens.iter().any(|p| p.pen == "pena"),
+        "wiped pen_a must be absent from native snapshot"
+    );
+    assert!(
+        after_snap.pens.iter().any(|p| p.pen == "penb"),
+        "sibling pen_b must remain present in native snapshot"
+    );
+
+    daemon.shutdown_shared().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

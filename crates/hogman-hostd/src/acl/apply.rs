@@ -315,8 +315,9 @@ impl AclController {
         }
 
         if self_revoked_now {
+            let newly_revoked = !self.self_revoked.swap(true, Ordering::AcqRel);
             self.clear_attached_cert_resolver();
-            if !self.self_revoked.swap(true, Ordering::AcqRel) {
+            if newly_revoked {
                 warn!(
                     seq,
                     "hostd is no longer an active server in Layer-0 state; entering quarantined state and clearing cached TLS certificates"

@@ -172,6 +172,15 @@ fn render_top_bar(
             theme.warn(),
         ));
     }
+    let self_revoke_count = state
+        .active_pen_status()
+        .map_or(0, |s| s.self_revokes_since_gmk_rotation);
+    if is_owner && self_revoke_count > 0 {
+        line1_spans.push(Span::styled(
+            format!(" · {self_revoke_count} left (GMK unrotated)"),
+            theme.warn(),
+        ));
+    }
 
     let mut lines = vec![Line::from(line1_spans)];
     if area.height >= 2 {

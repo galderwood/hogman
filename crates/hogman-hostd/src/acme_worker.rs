@@ -1056,7 +1056,12 @@ async fn reload_cached_certs_from_storage(
     shares: &[ShareConfig],
     self_revoked: &CancellationToken,
 ) {
-    let ManagedSharesSnapshot { managed_shares, .. } = extract_managed_shares(shares);
+    let ManagedSharesSnapshot {
+        managed_shares,
+        active_fqdns,
+        ..
+    } = extract_managed_shares(shares);
+    cert_resolver.retain_certs(|fqdn| active_fqdns.contains(fqdn));
     if managed_shares
         .iter()
         .all(|(fqdn, _)| cert_resolver.has_cert(fqdn))
@@ -1346,5 +1351,187 @@ mod tests {
         let after_clear = slot.load();
         assert!(after_clear.pen_slug_binding.is_none());
         assert_eq!(after_clear.admission_voucher.as_ref(), Some(&v2));
+    }
+
+    fn make_unit_acl() -> Arc<AclController> {
+        use hogman_dag::{
+            AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+            HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
+            compute_key_commit, encrypt_directory, sign_device_pop,
+            sign_genesis_freshness_attestation, wrap_gmk,
+        };
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let dir = DirectorySnapshot {
+            pen_name: "Test Pen".to_owned(),
+            pen_slug: "mypen".to_owned(),
+            ..Default::default()
+        };
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &owner_sk.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    system_unix_secs() - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let state = AuthorityState::from_genesis(genesis).unwrap();
+        AclController::new(state, host_pk, Some(host_sk)).unwrap()
+    }
+
+    fn save_self_signed_cert(storage: &AcmeStorage, fqdn: &str, now_unix: i64) {
+        use hogman_acme::{AcmeProvider, CertMetadata, StoredCertificate};
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: cert.pem(),
+                key_pem: signing_key.serialize_pem(),
+                meta: CertMetadata {
+                    fqdn: fqdn.to_owned(),
+                    provider: AcmeProvider::LetsEncrypt,
+                    ca_directory_url: "https://acme.example/directory".to_owned(),
+                    account_id: "acct-1".to_owned(),
+                    ari_cert_id: None,
+                    issued_at_unix: now_unix - 60,
+                    not_before_unix: now_unix - 60,
+                    not_after_unix: now_unix + 86_400 * 60,
+                    ari_next_check_unix: None,
+                    ari_window_start_unix: None,
+                    ari_window_end_unix: None,
+                    ari_selected_renew_unix: None,
+                    ari_explanation_url: None,
+                },
+            })
+            .unwrap();
+    }
+
+    fn web_share(fqdn: &str) -> ShareConfig {
+        ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: Default::default(),
+            set_cookie_guard: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_cert_watcher_evicts_removed_share_cert_and_retains_active_share() {
+        hogman_net::ensure_crypto_provider();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hm-cached-evict-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let fqdn_keep = "keep--mypen.pens.example";
+        let fqdn_drop = "drop--mypen.pens.example";
+        let storage = AcmeStorage::open(&temp_dir).unwrap();
+        let now_unix = system_unix_secs();
+        save_self_signed_cert(&storage, fqdn_keep, now_unix);
+        save_self_signed_cert(&storage, fqdn_drop, now_unix);
+
+        let acl = make_unit_acl();
+        let cert_resolver = ShareCertResolver::new();
+        let (shares_tx, shares_rx) =
+            tokio::sync::watch::channel(vec![web_share(fqdn_keep), web_share(fqdn_drop)]);
+        let cancel = CancellationToken::new();
+        let handle = spawn_cached_cert_watcher(
+            acl,
+            Arc::clone(&cert_resolver),
+            temp_dir.clone(),
+            shares_rx,
+            cancel.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(cert_resolver.has_cert(fqdn_keep) && cert_resolver.has_cert(fqdn_drop)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both cached certs should load initially");
+
+        // Simulate a SIGHUP/shares reload removing `fqdn_drop` while retaining `fqdn_keep`.
+        shares_tx.send(vec![web_share(fqdn_keep)]).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cert_resolver.has_cert(fqdn_drop) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("removed share cert must be evicted from ShareCertResolver");
+
+        assert!(
+            cert_resolver.has_cert(fqdn_keep),
+            "remaining share cert must stay loaded in ShareCertResolver"
+        );
+        assert_eq!(cert_resolver.len(), 1);
+
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -25,6 +25,7 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
+use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
 use super::snapshots::{
@@ -196,7 +197,14 @@ impl DaemonRuntime {
                 continue;
             }
             match inner.sync_pen_lock_free(group_id, is_pending).await {
-                Ok((out, _, _, _, _)) => {
+                Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
+                    debug!(
+                        group_id = %group_id.to_hex(),
+                        "daemon initial sync: pen removed locally"
+                    );
+                }
+                Ok(LockFreeSyncOutcome::Applied(res)) => {
+                    let (out, _, _, _, _) = *res;
                     if is_pending && out.registry_access_denied && !out.revoked {
                         debug!(
                             group_id = %group_id.to_hex(),

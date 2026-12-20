@@ -7,7 +7,7 @@
 //!   and per-user daemon service.
 //! - Never logs or prints key material or secrets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -455,24 +455,18 @@ fn insert_path_variants(set: &mut BTreeSet<PathBuf>, path: &Path) {
 /// Collects hostd config, key, and ACME paths referenced by any other remaining pen so leaving
 /// one pen can never wipe shared or primary-pen hostd material.
 fn collect_other_pens_hostd_paths(
-    store: &ClientStore,
-    leaving_gid: &GroupId,
+    remaining_pens: &BTreeMap<GroupId, PenClientRecord>,
     state_dir: &Path,
 ) -> BTreeSet<PathBuf> {
     let mut protected = BTreeSet::new();
     let default_hostd_cfg = state_dir.join("hostd.json");
-    let other_pens: Vec<&PenClientRecord> = store
-        .list_pens()
-        .into_iter()
-        .filter(|p| p.group_id != *leaving_gid)
-        .collect();
-    if other_pens.is_empty() {
+    if remaining_pens.is_empty() {
         return protected;
     }
 
     let mut other_cfgs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut seen_cfgs: BTreeSet<PathBuf> = BTreeSet::new();
-    for pen in &other_pens {
+    for pen in remaining_pens.values() {
         if let Some(ref custom) = pen.hostd_config_path {
             insert_path_variants(&mut protected, custom);
             let key = canonical_or_normalized(custom);
@@ -487,8 +481,8 @@ fn collect_other_pens_hostd_paths(
         MAX_HOSTD_CONFIG_BYTES,
     ) && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(cfg_gid) = parsed.get("group_id").and_then(|v| v.as_str())
-        && other_pens
-            .iter()
+        && remaining_pens
+            .values()
             .any(|p| cfg_gid.eq_ignore_ascii_case(&p.group_id.to_hex()))
     {
         insert_path_variants(&mut protected, &default_hostd_cfg);
@@ -718,7 +712,7 @@ fn wipe_matching_hostd_config(
     state_dir: &Path,
     other_pen_paths: &BTreeSet<PathBuf>,
     allow_service_uninstall: bool,
-    hostd_service_uninstalled: &mut bool,
+    should_uninstall_hostd_service: &mut bool,
 ) -> bool {
     if is_protected_store_path(state_dir, cfg_path) {
         warn!(
@@ -767,12 +761,13 @@ fn wipe_matching_hostd_config(
         return false;
     }
 
+    // Check installed service file BEFORE deleting cfg_path; actual launchctl/systemctl/schtasks
+    // uninstall runs AFTER releasing `.state.lock`.
     if allow_service_uninstall
-        && !*hostd_service_uninstalled
+        && !*should_uninstall_hostd_service
         && installed_hostd_service_references_config(state_dir, cfg_path, default_hostd_cfg)
     {
-        *hostd_service_uninstalled =
-            try_uninstall_service_best_effort(state_dir, ServiceKind::Hostd);
+        *should_uninstall_hostd_service = true;
     }
 
     let key_rel = parsed
@@ -844,11 +839,14 @@ fn wipe_pending_ops_for_pen(state_dir: &Path, gid_hex: &str) {
     }
 }
 
-fn wipe_pending_invites_for_pen(store: &ClientStore, gid: &GroupId, gid_hex: &str) {
-    match store.list_pending_invites(gid) {
+fn wipe_pending_invites_for_pen(state_dir: &Path, gid: &GroupId, gid_hex: &str) {
+    let invites_dir = state_dir.join("invites");
+    match crate::state::list_pending_invites(state_dir, gid) {
         Ok(invites) => {
             for (invite_id, _) in invites {
-                if let Err(err) = store.delete_pending_invite(gid, &invite_id) {
+                let path =
+                    invites_dir.join(format!("{gid_hex}-{}.invite.json", invite_id.to_hex()));
+                if let Err(err) = wipe_and_remove_private_file(&path) {
                     warn!(
                         group_id = gid_hex,
                         %err,
@@ -863,7 +861,6 @@ fn wipe_pending_invites_for_pen(store: &ClientStore, gid: &GroupId, gid_hex: &st
                 %err,
                 "failed listing pending invites strictly; falling back to prefix scan"
             );
-            let invites_dir = store.root_dir().join("invites");
             let prefix = format!("{gid_hex}-");
             if let Ok(entries) = std::fs::read_dir(&invites_dir) {
                 for entry in entries.flatten() {
@@ -900,99 +897,132 @@ pub fn wipe_pen_local_state(
     let state_dir = store.root_dir().to_path_buf();
     let allow_service_uninstall = using_default_state_dir && !env_var_truthy("HOGMAN_NO_SERVICE");
 
-    // 1. Inspect default hostd.json and rec.hostd_config_path; wipe strictly if group_id matches
-    //    and no other remaining pen references the same files/directories.
-    let mut hostd_wiped = false;
-    let mut hostd_service_uninstalled = false;
-    let default_hostd_cfg = state_dir.join("hostd.json");
-    let other_pen_paths = collect_other_pens_hostd_paths(store, &gid, &state_dir);
-    let mut candidate_configs = vec![default_hostd_cfg.clone()];
-    let mut seen_configs = BTreeSet::from([canonical_or_normalized(&default_hostd_cfg)]);
-    if let Some(ref custom_cfg) = rec.hostd_config_path
-        && seen_configs.insert(canonical_or_normalized(custom_cfg))
-    {
-        candidate_configs.push(custom_cfg.clone());
-    }
-    for cfg_path in candidate_configs {
-        if wipe_matching_hostd_config(
-            &cfg_path,
-            &default_hostd_cfg,
-            &gid_hex,
-            &state_dir,
-            &other_pen_paths,
-            allow_service_uninstall,
-            &mut hostd_service_uninstalled,
-        ) {
-            hostd_wiped = true;
-        }
-    }
-
-    // 2. Securely wipe <state_dir>/pens/<gid_hex>/ and remove the directory.
-    let pen_dir = state_dir.join("pens").join(&gid_hex);
-    let mut budget = MAX_WIPE_ENTRIES;
-    if wipe_dir_regular_files_and_remove(&pen_dir, &mut budget) {
-        warn!(
-            path = %pen_dir.display(),
-            group_id = %gid_hex,
-            max_entries = MAX_WIPE_ENTRIES,
-            "pen directory wipe stopped at entry budget; inspect and remove remaining files manually"
-        );
-    }
-
-    // 3. Securely wipe <state_dir>/logs/<gid_hex>.json and its optional .pin.json sidecar.
-    let log_path = state_dir.join("logs").join(format!("{gid_hex}.json"));
-    wipe_file_best_effort(&log_path);
-    let pin_path = state_dir
-        .join("logs")
-        .join(format!("{gid_hex}.json.pin.json"));
-    wipe_file_best_effort(&pin_path);
-
-    // 4. Securely wipe <state_dir>/pending/<gid_hex>-seq*.json.
-    wipe_pending_ops_for_pen(&state_dir, &gid_hex);
-
-    // 5. Delete all pending invites for gid.
-    wipe_pending_invites_for_pen(store, &gid, &gid_hex);
-
-    // 6. Delete ALL 6 per-pen keychain slots (attempt every slot even if one fails).
-    let per_pen_slots = [
-        KeychainSlot::owner_key(gid),
-        KeychainSlot::pending_owner_key(gid),
-        KeychainSlot::owner_kem_key(gid),
-        KeychainSlot::pending_owner_kem_key(gid),
-        KeychainSlot::device_hybrid_kem(gid),
-        KeychainSlot::pen_gmk(gid),
-    ];
-    let mut first_keychain_err: Option<anyhow::Error> = None;
-    for slot in &per_pen_slots {
-        if let Err(err) = keychain.delete_secret(slot)
-            && first_keychain_err.is_none()
+    // 1. Remove `gid` from `client_state.json` FIRST and wipe all hostd/log/pending/invite/
+    //    keychain artifacts (and master seed if 0 pens remain) while holding exclusive
+    //    `.state.lock` so no concurrent writer can observe the pen and re-create wiped state.
+    let (
+        _,
+        remaining_pens,
+        (hostd_wiped, should_uninstall_hostd_service, master_seed_wiped, first_keychain_err),
+    ) = store.remove_pen_and_run_locked(&gid, |remaining_pens, removed_rec, root_dir| {
+        let mut hostd_wiped = false;
+        let mut should_uninstall_hostd_service = false;
+        let default_hostd_cfg = root_dir.join("hostd.json");
+        let other_pen_paths = collect_other_pens_hostd_paths(remaining_pens, root_dir);
+        let mut candidate_configs = vec![default_hostd_cfg.clone()];
+        let mut seen_configs = BTreeSet::from([canonical_or_normalized(&default_hostd_cfg)]);
+        if let Some(ref custom_cfg) = rec.hostd_config_path
+            && seen_configs.insert(canonical_or_normalized(custom_cfg))
         {
-            first_keychain_err = Some(err.into());
+            candidate_configs.push(custom_cfg.clone());
         }
-    }
+        if let Some(custom_cfg) = removed_rec.and_then(|r| r.hostd_config_path.as_ref())
+            && seen_configs.insert(canonical_or_normalized(custom_cfg))
+        {
+            candidate_configs.push(custom_cfg.clone());
+        }
+        for cfg_path in candidate_configs {
+            if wipe_matching_hostd_config(
+                &cfg_path,
+                &default_hostd_cfg,
+                &gid_hex,
+                root_dir,
+                &other_pen_paths,
+                allow_service_uninstall,
+                &mut should_uninstall_hostd_service,
+            ) {
+                hostd_wiped = true;
+            }
+        }
 
-    // 7. Remove pen record from client_state.json.
-    store.remove_pen(&gid)?;
+        // Securely wipe <state_dir>/pens/<gid_hex>/ and remove the directory.
+        let pen_dir = root_dir.join("pens").join(&gid_hex);
+        let mut budget = MAX_WIPE_ENTRIES;
+        if wipe_dir_regular_files_and_remove(&pen_dir, &mut budget) {
+            warn!(
+                path = %pen_dir.display(),
+                group_id = %gid_hex,
+                max_entries = MAX_WIPE_ENTRIES,
+                "pen directory wipe stopped at entry budget; inspect and remove remaining files manually"
+            );
+        }
 
-    // 8. Clear default_pen in config.json if it matched this pen.
-    crate::config::clear_default_pen_if_matches(&state_dir, &rec.pen_slug, allow_insecure_http);
+        // Securely wipe <state_dir>/logs/<gid_hex>.json and its optional .pin.json sidecar.
+        let log_path = root_dir.join("logs").join(format!("{gid_hex}.json"));
+        wipe_file_best_effort(&log_path);
+        let pin_path = root_dir
+            .join("logs")
+            .join(format!("{gid_hex}.json.pin.json"));
+        wipe_file_best_effort(&pin_path);
 
-    // 9. If 0 pens remain, wipe device transport master seed and uninstall daemon service.
-    let remaining_pens = store.list_pens().len();
-    let mut master_seed_wiped = false;
-    let mut daemon_service_uninstalled = false;
-    if remaining_pens == 0 {
-        match keychain.delete_secret(&KeychainSlot::device_transport_master_seed()) {
-            Ok(()) => master_seed_wiped = true,
-            Err(err) if first_keychain_err.is_none() => {
+        // Securely wipe <state_dir>/pending/<gid_hex>-seq*.json.
+        wipe_pending_ops_for_pen(root_dir, &gid_hex);
+
+        // Delete all pending invites for gid (without re-acquiring `.state.lock`).
+        wipe_pending_invites_for_pen(root_dir, &gid, &gid_hex);
+
+        // Delete ALL 6 per-pen keychain slots (attempt every slot even if one fails).
+        let per_pen_slots = [
+            KeychainSlot::owner_key(gid),
+            KeychainSlot::pending_owner_key(gid),
+            KeychainSlot::owner_kem_key(gid),
+            KeychainSlot::pending_owner_kem_key(gid),
+            KeychainSlot::device_hybrid_kem(gid),
+            KeychainSlot::pen_gmk(gid),
+        ];
+        let mut first_keychain_err: Option<anyhow::Error> = None;
+        for slot in &per_pen_slots {
+            if let Err(err) = keychain.delete_secret(slot)
+                && first_keychain_err.is_none()
+            {
                 first_keychain_err = Some(err.into());
             }
-            Err(_) => {}
         }
-        if allow_service_uninstall {
-            daemon_service_uninstalled =
-                try_uninstall_service_best_effort(&state_dir, ServiceKind::Daemon);
+
+        // Clear default_pen in config.json if it matched this pen.
+        crate::config::clear_default_pen_if_matches(root_dir, &rec.pen_slug, allow_insecure_http);
+        if let Some(removed_slug) = removed_rec
+            .map(|r| r.pen_slug.as_str())
+            .filter(|s| *s != rec.pen_slug)
+        {
+            crate::config::clear_default_pen_if_matches(
+                root_dir,
+                removed_slug,
+                allow_insecure_http,
+            );
         }
+
+        // If 0 pens remain, wipe device transport master seed while still holding exclusive lock.
+        let mut master_seed_wiped = false;
+        if remaining_pens.is_empty() {
+            match keychain.delete_secret(&KeychainSlot::device_transport_master_seed()) {
+                Ok(()) => master_seed_wiped = true,
+                Err(err) if first_keychain_err.is_none() => {
+                    first_keychain_err = Some(err.into());
+                }
+                Err(_) => {}
+            }
+        }
+
+        Ok((
+            hostd_wiped,
+            should_uninstall_hostd_service,
+            master_seed_wiped,
+            first_keychain_err,
+        ))
+    })?;
+
+    // 2. Run OS service-manager subprocesses (`launchctl`/`systemctl`/`schtasks`) AFTER
+    //    releasing `.state.lock`.
+    let mut hostd_service_uninstalled = false;
+    if allow_service_uninstall && should_uninstall_hostd_service {
+        hostd_service_uninstalled =
+            try_uninstall_service_best_effort(&state_dir, ServiceKind::Hostd);
+    }
+    let mut daemon_service_uninstalled = false;
+    if remaining_pens == 0 && allow_service_uninstall {
+        daemon_service_uninstalled =
+            try_uninstall_service_best_effort(&state_dir, ServiceKind::Daemon);
     }
 
     if let Some(err) = first_keychain_err {

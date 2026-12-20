@@ -70,6 +70,7 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
                 members: Vec::new(),
                 subpens: Vec::new(),
                 pending_notices: Vec::new(),
+                self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
             })
             .collect(),
@@ -1608,4 +1609,37 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
         l.text
             .contains("Selection changed after refresh — try again.")
     }));
+}
+
+#[test]
+fn top_bar_shows_self_revoke_gmk_warning_for_owner_only() {
+    let theme = Theme::amber();
+
+    // Owner with 1 self-revoke since last GMK rotation sees the badge.
+    let mut owner_state = sample_multi_pen_state();
+    owner_state.snapshot.status.as_mut().unwrap().pens[0].self_revokes_since_gmk_rotation = 1;
+    let owner_text = buffer_text(&render_to_terminal(120, 24, &owner_state, &theme));
+    assert!(
+        owner_text.contains("1 left (GMK unrotated)"),
+        "expected GMK unrotated warning for owner, got:\n{owner_text}"
+    );
+
+    // Owner with 0 self-revokes does not see the badge.
+    owner_state.snapshot.status.as_mut().unwrap().pens[0].self_revokes_since_gmk_rotation = 0;
+    let zero_text = buffer_text(&render_to_terminal(120, 24, &owner_state, &theme));
+    assert!(
+        !zero_text.contains("GMK unrotated"),
+        "unexpected GMK unrotated warning when count is 0:\n{zero_text}"
+    );
+
+    // Non-owner does not see the badge even if the status field were populated.
+    let mut member_state = sample_multi_pen_state();
+    member_state.active_pen = Some("pen-b".to_owned());
+    member_state.snapshot.status.as_mut().unwrap().pens[1].is_owner = false;
+    member_state.snapshot.status.as_mut().unwrap().pens[1].self_revokes_since_gmk_rotation = 2;
+    let member_text = buffer_text(&render_to_terminal(120, 24, &member_state, &theme));
+    assert!(
+        !member_text.contains("GMK unrotated"),
+        "unexpected GMK unrotated warning for non-owner:\n{member_text}"
+    );
 }

@@ -903,17 +903,23 @@ async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> Command
                     ),
                 );
             } else {
+                let slug = sanitize_single_line(&out.pen_slug);
                 state.push_log(
                     LogLevel::Ok,
                     format!(
-                        "Synced '{}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
-                        sanitize_single_line(&out.pen_slug),
-                        out.head_seq,
-                        out.owner_epoch,
-                        out.gmk_epoch,
-                        out.directory_seq
+                        "Synced '{slug}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
+                        out.head_seq, out.owner_epoch, out.gmk_epoch, out.directory_seq
                     ),
                 );
+                if out.self_revokes_since_gmk_rotation > 0 {
+                    state.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "{} device(s) left '{slug}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key rotates on next kick, relink, or `hogman recover --pen {slug}`.",
+                            out.self_revokes_since_gmk_rotation, out.gmk_epoch
+                        ),
+                    );
+                }
             }
             CommandOutcome::RefreshSnapshot
         }

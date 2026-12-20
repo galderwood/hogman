@@ -53,8 +53,14 @@ pub struct PenStatusView {
     pub members: Vec<MemberStatusView>,
     pub subpens: Vec<SubpenStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub staged_recovery_keys: Vec<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Safe read-only projection of a persisted [`PendingNotice`] for `hogman status` (`#4665` §2):
@@ -380,6 +386,14 @@ fn build_pen_status_view(
         staged_recovery_keys.push(note);
     }
 
+    let self_revokes_since_gmk_rotation = if is_owner {
+        auth_state
+            .as_ref()
+            .map_or(0, crate::ops::count_self_revokes_since_last_gmk_rotation)
+    } else {
+        0
+    };
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -393,6 +407,7 @@ fn build_pen_status_view(
         members,
         subpens,
         pending_notices,
+        self_revokes_since_gmk_rotation,
         staged_recovery_keys,
     }
 }
@@ -581,6 +596,13 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                     }
                 }
             }
+        }
+
+        if pen.self_revokes_since_gmk_rotation > 0 {
+            out.push_str(&format!(
+                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; rotate metadata key via next kick, relink, or `hogman recover --pen {}`.\n",
+                pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
+            ));
         }
     }
     out

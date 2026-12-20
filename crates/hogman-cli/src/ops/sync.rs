@@ -25,7 +25,7 @@ use crate::state::{
 
 use super::directory::{load_or_hydrate_directory, publish_directory_with_state};
 use super::hostd_config::{
-    InitHostdConfigRequest, default_acme_ns1_for_auto_init, init_hostd_config,
+    InitHostdConfigRequest, default_acme_ns1_for_auto_init, init_hostd_config_locked,
     refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
 };
 use super::membership::format_device_fingerprint;
@@ -40,7 +40,7 @@ use super::sync_reconstruct::{
 };
 use super::{
     apply_pinned_relay_hint, canonical_relay_url_str, delete_pending_owner_kem_keypair,
-    delete_pending_owner_secret_key, load_device_hybrid_kem, load_or_init_master_seed,
+    delete_pending_owner_secret_key, load_device_hybrid_kem, load_master_seed_readonly,
     load_owner_kem_keypair_opt, load_owner_secret_key, load_pen_gmk,
     load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt,
     parse_and_validate_relays, resolve_pen, store_owner_kem_keypair, store_owner_secret_key,
@@ -91,6 +91,10 @@ pub struct SyncPenOutcome {
     /// `CommitOwnerEk` and publishing `DirectorySnapshot.owner_ek`.
     #[serde(default)]
     pub committed_owner_ek: bool,
+    /// Number of `SelfRevokeDevice` entries since the last `GMK`-rotating Layer-0 op
+    /// (populated for the active pen owner only).
+    #[serde(default)]
+    pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
 }
@@ -230,7 +234,7 @@ pub fn prepare_pen_sync(
         None => rec.registry_url.clone(),
     };
 
-    let master_seed = load_or_init_master_seed(keychain)?;
+    let master_seed = load_master_seed_readonly(keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {
         bail!(
@@ -511,27 +515,39 @@ fn apply_pen_sync_result_with_hostd_init(
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
-            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
-            keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-            store.save_pen_authority_log(&state)?;
-            store.quarantine_pen(
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
                 &group_id,
-                "RevokeDevice(self) confirmed in Layer-0 authority log",
-                Some(state.head_seq()),
+                Some(&state),
+                |q_rec| {
+                    q_rec.verify_authority_state(&state)?;
+                    q_rec.zeroize_gmk_and_caches();
+                    q_rec.status = PenLifecycleStatus::Quarantined {
+                        reason: "RevokeDevice(self) confirmed in Layer-0 authority log".to_owned(),
+                        revoked_at_seq: Some(state.head_seq()),
+                        webview_cache_purged: true,
+                    };
+                    Ok(())
+                },
+                |q_rec, root_dir| {
+                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    crate::config::clear_default_pen_if_matches(
+                        root_dir,
+                        &q_rec.pen_slug,
+                        prepared.allow_insecure_http,
+                    );
+                    Ok(())
+                },
             )?;
-            crate::config::clear_default_pen_if_matches(
-                store.root_dir(),
-                &latest_rec.pen_slug,
-                prepared.allow_insecure_http,
-            );
             let outcome = SyncPenOutcome {
                 group_id,
-                pen_slug: latest_rec.pen_slug,
+                pen_slug: persisted.pen_slug,
                 head_seq: state.head_seq(),
                 owner_epoch: state.owner_epoch(),
                 gmk_epoch: state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: latest_rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: true,
@@ -544,31 +560,39 @@ fn apply_pen_sync_result_with_hostd_init(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
             Ok((outcome, Some(*state), None))
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
-            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
-            keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-            store.mutate_pen_atomic(&group_id, |frozen_rec| {
-                frozen_rec.verify_authority_state(&state)?;
-                frozen_rec.zeroize_gmk_and_caches();
-                frozen_rec.status = PenLifecycleStatus::Frozen {
-                    equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
-                };
-                Ok(())
-            })?;
-            store.save_pen_authority_log(&state)?;
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+                &group_id,
+                Some(&state),
+                |frozen_rec| {
+                    frozen_rec.verify_authority_state(&state)?;
+                    frozen_rec.zeroize_gmk_and_caches();
+                    frozen_rec.status = PenLifecycleStatus::Frozen {
+                        equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+                    };
+                    Ok(())
+                },
+                |_, _| {
+                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    Ok(())
+                },
+            )?;
             let outcome = SyncPenOutcome {
                 group_id,
-                pen_slug: latest_rec.pen_slug,
+                pen_slug: persisted.pen_slug,
                 head_seq: state.head_seq(),
                 owner_epoch: state.owner_epoch(),
                 gmk_epoch: state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: latest_rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: false,
@@ -581,6 +605,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
             Ok((outcome, Some(*state), None))
@@ -590,8 +615,6 @@ fn apply_pen_sync_result_with_hostd_init(
             delete_at_unix,
         } => {
             latest_rec.verify_authority_state(&state)?;
-            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
-            keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
             let delete_seq = state.pending_delete_seq().unwrap_or(state.head_seq());
             let requested_at_unix = state.pending_delete_requested_at_unix().unwrap_or(0);
             let effective_delete_at_unix = delete_at_unix.or_else(|| {
@@ -600,31 +623,52 @@ fn apply_pen_sync_result_with_hostd_init(
                     .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
                     .and_then(|t| i64::try_from(t).ok())
             });
-            store.mutate_pen_atomic(&group_id, |pd_rec| {
-                pd_rec.verify_authority_state(&state)?;
-                pd_rec.zeroize_gmk_and_caches();
-                pd_rec.record_verified_authority_head(&state);
-                pd_rec.status = PenLifecycleStatus::PendingDelete {
-                    delete_seq,
-                    requested_at_unix,
-                    delete_at_unix: effective_delete_at_unix,
-                };
-                Ok(())
-            })?;
-            store.save_pen_authority_log(&state)?;
-            crate::config::clear_default_pen_if_matches(
-                store.root_dir(),
-                &latest_rec.pen_slug,
-                prepared.allow_insecure_http,
-            );
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+                &group_id,
+                Some(&state),
+                |pd_rec| {
+                    pd_rec.verify_authority_state(&state)?;
+                    pd_rec.zeroize_gmk_and_caches();
+                    if state.owner_epoch() > pd_rec.min_owner_epoch {
+                        pd_rec.min_owner_epoch = state.owner_epoch();
+                        pd_rec.owner_epoch = state.owner_epoch();
+                        pd_rec.pk_owner = state.pk_owner();
+                        pd_rec.recovery_epoch = state.recovery_epoch();
+                        pd_rec.pk_recovery = state.pk_recovery();
+                        pd_rec.gmk_epoch = state.gmk_epoch();
+                        pd_rec.directory_seq = 0;
+                        pd_rec.pen_slug_binding = None;
+                        pd_rec.reset_host_shares_for_new_epoch();
+                        pd_rec.auto_renew_grants.clear();
+                    }
+                    pd_rec.record_verified_authority_head(&state);
+                    pd_rec.status = PenLifecycleStatus::PendingDelete {
+                        delete_seq,
+                        requested_at_unix,
+                        delete_at_unix: effective_delete_at_unix,
+                    };
+                    Ok(())
+                },
+                |pd_rec, root_dir| {
+                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    crate::config::clear_default_pen_if_matches(
+                        root_dir,
+                        &pd_rec.pen_slug,
+                        prepared.allow_insecure_http,
+                    );
+                    Ok(())
+                },
+            )?;
             let outcome = SyncPenOutcome {
                 group_id,
-                pen_slug: latest_rec.pen_slug,
+                pen_slug: persisted.pen_slug,
                 head_seq: state.head_seq(),
                 owner_epoch: state.owner_epoch(),
                 gmk_epoch: state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: latest_rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: false,
@@ -637,6 +681,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
             Ok((outcome, Some(*state), None))
@@ -655,245 +700,372 @@ fn apply_pen_sync_result_with_hostd_init(
             } = *active;
             // Re-verify against latest on-disk record (guards against concurrent updates / rollback).
             latest_rec.verify_authority_state(&state)?;
-            // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key` against the
-            // verified Layer-0 state BEFORE `maybe_upgrade_legacy_owner_ek` runs!
-            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
-            store_pen_gmk(keychain, group_id, &gmk)?;
-
-            let prev_is_host = latest_rec.is_host;
-            let prev_head_seq = latest_rec.head_seq;
-            let now_is_host = state.is_host_active(&latest_rec.device_pubkey);
 
             let now_unix = unix_now_secs();
             let target_registry = prepared.target_registry.clone();
             let mut outcome_dir = None;
             let mut outcome_dir_seq = 0u64;
-            let mut refreshed_binding: Option<hogman_dag::PenSlugBinding> = None;
+            let refreshed_binding: std::cell::RefCell<Option<hogman_dag::PenSlugBinding>> =
+                std::cell::RefCell::new(None);
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
-            let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
-                updated_rec.verify_authority_state(&state)?;
-                let prev_owner_epoch = updated_rec.owner_epoch;
-                let prev_gmk_epoch = updated_rec.gmk_epoch;
-                let prev_is_host_in_lock = updated_rec.is_host;
-                let prev_dir_in_lock = updated_rec.directory.clone();
-                let pending_invite_pin = updated_rec.pending_invite_owner_pin.clone();
-                if save_registry {
-                    updated_rec.registry_url = target_registry;
-                }
-                let same_owner_epoch = prev_owner_epoch == state.owner_epoch();
-                let same_gmk_or_first_sync =
-                    prev_gmk_epoch == 0 || prev_gmk_epoch == state.gmk_epoch();
-                let prev_pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
-                    updated_rec.directory_seq.max(
-                        pending_invite_pin
-                            .as_ref()
-                            .filter(|pin| state.owner_epoch() == pin.owner_epoch)
-                            .map_or(0, |pin| pin.owner_dir_seq),
-                    )
-                } else {
-                    0
-                };
-                let came_from_owner_invite_with_dir_seq = pending_invite_pin
-                    .as_ref()
-                    .is_some_and(|pin| pin.owner_dir_seq > 0);
-                // R2-1: If a joiner's InviteBundle was signed by a now-retired owner epoch
-                // (`state.owner_epoch() > pin.owner_epoch`), do not accept those retired-epoch
-                // invite relays as active owner-signed relays in the new epoch.
-                if pending_invite_pin
-                    .as_ref()
-                    .is_some_and(|pin| state.owner_epoch() > pin.owner_epoch)
-                {
-                    updated_rec.owner_signed_relay_urls.clear();
-                    updated_rec.allowed_relay_urls.clear();
-                }
-
-                let (effective_dir, effective_dir_seq, effective_from_signed_dir) =
-                    if same_owner_epoch
-                        && same_gmk_or_first_sync
-                        && new_dir_seq < prev_pinned_dir_seq
-                    {
-                        (updated_rec.directory.clone(), prev_pinned_dir_seq, false)
-                    } else {
-                        (resolved_dir, new_dir_seq, from_signed_directory)
-                    };
-                // R2-1 + #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
-                // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
-                // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
-                // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
-                // missing/unsigned directory (404). Within the same epoch, only a signed directory
-                // strictly advancing `dir_seq` (or establishing `dir_seq > 0` when not from an
-                // owner-signed invite with `owner_dir_seq > 0`) may explicitly clear relays.
-                let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
-                let can_clear_owner_relays = effective_from_signed_dir
-                    && effective_dir.is_some()
-                    && effective_dir_seq > 0
-                    && (owner_epoch_advanced
-                        || (same_owner_epoch
-                            && same_gmk_or_first_sync
-                            && ((prev_pinned_dir_seq > 0 && effective_dir_seq > prev_pinned_dir_seq)
-                                || (prev_pinned_dir_seq == 0
-                                    && !came_from_owner_invite_with_dir_seq))));
-
-                updated_rec.record_verified_authority_head(&state);
-                updated_rec.owner_epoch = state.owner_epoch();
-                updated_rec.min_owner_epoch =
-                    updated_rec.min_owner_epoch.max(state.owner_epoch());
-                updated_rec.recovery_epoch = state.recovery_epoch();
-                updated_rec.gmk_epoch = state.gmk_epoch();
-                updated_rec.pk_owner = state.pk_owner();
-                updated_rec.pk_recovery = state.pk_recovery();
-                updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-                updated_rec.directory_seq = effective_dir_seq;
-                updated_rec.pending_invite_expires_at_unix = None;
-                updated_rec.pending_invite_owner_pin = None;
-                updated_rec.status = PenLifecycleStatus::Active;
-
-                if state.owner_epoch() > prev_owner_epoch {
-                    updated_rec.pen_slug_binding = None;
-                }
-
-                // L4: Owner-signed DirectorySnapshot.allowed_relay_urls (or owner-authenticated
-                // InviteBundle / init --relay pins) take strict precedence; unsigned registry
-                // `meta.allowed_relay_urls` MUST NEVER overwrite owner-signed relay URLs.
-                let dir_signed_relays = effective_dir
-                    .as_ref()
-                    .filter(|d| !d.allowed_relay_urls.is_empty())
-                    .map(|d| {
-                        parse_and_validate_relays(
-                            &d.allowed_relay_urls,
-                            prepared.allow_insecure_http,
-                        )
-                    })
-                    .transpose()
-                    .map_err(|err| crate::CliError::Config(err.to_string()))?;
-
-                if let Some(mut dir_relays) = dir_signed_relays {
-                    if !meta.allowed_relay_urls.is_empty() {
-                        let owner_set: std::collections::BTreeSet<String> = dir_relays
-                            .iter()
-                            .map(|u| canonical_relay_url_str(u).trim_end_matches('/').to_owned())
-                            .collect();
-                        if meta
-                            .allowed_relay_urls
-                            .iter()
-                            .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
-                        {
-                            warn!(
-                                group_id = %group_id.to_hex(),
-                                "ignoring unsigned registry allowed_relay_urls in favor of owner-signed DirectorySnapshot.allowed_relay_urls"
-                            );
+            let prev_is_host_in_lock = std::cell::Cell::new(false);
+            let prev_head_seq_in_lock = std::cell::Cell::new(0u64);
+            let now_is_host_in_lock = std::cell::Cell::new(false);
+            let (persisted, auto_initialized_hostd_config) =
+                store.mutate_pen_with_locked_post_commit(
+                    &group_id,
+                    Some(&state),
+                    |updated_rec| {
+                        updated_rec.verify_authority_state(&state)?;
+                        let prev_owner_epoch = updated_rec.owner_epoch;
+                        let prev_gmk_epoch = updated_rec.gmk_epoch;
+                        prev_is_host_in_lock.set(updated_rec.is_host);
+                        prev_head_seq_in_lock.set(updated_rec.head_seq);
+                        let prev_dir_in_lock = updated_rec.directory.clone();
+                        let pending_invite_pin = updated_rec.pending_invite_owner_pin.clone();
+                        if save_registry {
+                            updated_rec.registry_url = target_registry;
                         }
-                    }
-                    updated_rec.owner_signed_relay_urls = dir_relays.clone();
-                    apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
-                    updated_rec.allowed_relay_urls = dir_relays;
-                } else if can_clear_owner_relays {
-                    // Owner explicitly published a newer SignedDirectorySnapshot (or the first
-                    // verified SignedDirectorySnapshot of a new owner_epoch) with an empty
-                    // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
-                    updated_rec.owner_signed_relay_urls.clear();
-                    if !allowed_relays.is_empty() {
-                        let mut fallback = allowed_relays;
-                        apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
-                        updated_rec.allowed_relay_urls = fallback;
-                    } else if owner_epoch_advanced {
-                        updated_rec.allowed_relay_urls.clear();
-                    }
-                } else if !updated_rec.owner_signed_relay_urls.is_empty() {
-                    if !meta.allowed_relay_urls.is_empty() {
-                        let owner_set: std::collections::BTreeSet<String> = updated_rec
-                            .owner_signed_relay_urls
-                            .iter()
-                            .map(|u| canonical_relay_url_str(u).trim_end_matches('/').to_owned())
-                            .collect();
-                        if meta
-                            .allowed_relay_urls
-                            .iter()
-                            .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
-                        {
-                            warn!(
-                                group_id = %group_id.to_hex(),
-                                "ignoring unsigned registry allowed_relay_urls; keeping owner-authenticated relay URL pin"
-                            );
-                        }
-                    }
-                    let mut pinned = updated_rec.owner_signed_relay_urls.clone();
-                    apply_pinned_relay_hint(&mut pinned, &meta.pinned_relay_url);
-                    updated_rec.allowed_relay_urls = pinned;
-                } else if !allowed_relays.is_empty() {
-                    let mut fallback = allowed_relays;
-                    apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
-                    updated_rec.allowed_relay_urls = fallback;
-                }
-
-                if let Some(ref dir) = effective_dir {
-                    let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
-                    if updated_rec.pen_slug == placeholder_slug
-                        && validate_pen_slug(&dir.pen_slug).is_ok()
-                    {
-                        updated_rec.pen_slug = dir.pen_slug.clone();
-                    }
-                    // R3-ops-2: Verify and adopt owner-signed PenSlugBinding from DirectorySnapshot.
-                    if let Some(ref binding) = dir.pen_slug_binding {
-                        match state.verify_pen_slug_binding(binding) {
-                            Ok(()) if binding.pen_slug == updated_rec.pen_slug => {
-                                let should_refresh = updated_rec
-                                    .pen_slug_binding
+                        let same_owner_epoch = prev_owner_epoch == state.owner_epoch();
+                        let same_gmk_or_first_sync =
+                            prev_gmk_epoch == 0 || prev_gmk_epoch == state.gmk_epoch();
+                        let prev_pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
+                            updated_rec.directory_seq.max(
+                                pending_invite_pin
                                     .as_ref()
-                                    .is_none_or(|prev| {
-                                        binding.owner_epoch > prev.owner_epoch || prev != binding
-                                    });
-                                updated_rec.pen_slug_binding = Some(binding.clone());
-                                if should_refresh {
-                                    refreshed_binding = Some(binding.clone());
+                                    .filter(|pin| state.owner_epoch() == pin.owner_epoch)
+                                    .map_or(0, |pin| pin.owner_dir_seq),
+                            )
+                        } else {
+                            0
+                        };
+                        let came_from_owner_invite_with_dir_seq = pending_invite_pin
+                            .as_ref()
+                            .is_some_and(|pin| pin.owner_dir_seq > 0);
+                        // R2-1: If a joiner's InviteBundle was signed by a now-retired owner epoch
+                        // (`state.owner_epoch() > pin.owner_epoch`), do not accept those retired-epoch
+                        // invite relays as active owner-signed relays in the new epoch.
+                        if pending_invite_pin
+                            .as_ref()
+                            .is_some_and(|pin| state.owner_epoch() > pin.owner_epoch)
+                        {
+                            updated_rec.owner_signed_relay_urls.clear();
+                            updated_rec.allowed_relay_urls.clear();
+                        }
+
+                        let (effective_dir, effective_dir_seq, effective_from_signed_dir) =
+                            if same_owner_epoch
+                                && same_gmk_or_first_sync
+                                && new_dir_seq < prev_pinned_dir_seq
+                            {
+                                (updated_rec.directory.clone(), prev_pinned_dir_seq, false)
+                            } else {
+                                (resolved_dir, new_dir_seq, from_signed_directory)
+                            };
+                        // R2-1 + #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
+                        // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
+                        // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
+                        // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
+                        // missing/unsigned directory (404). Within the same epoch, only a signed directory
+                        // strictly advancing `dir_seq` (or establishing `dir_seq > 0` when not from an
+                        // owner-signed invite with `owner_dir_seq > 0`) may explicitly clear relays.
+                        let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
+                        let can_clear_owner_relays = effective_from_signed_dir
+                            && effective_dir.is_some()
+                            && effective_dir_seq > 0
+                            && (owner_epoch_advanced
+                                || (same_owner_epoch
+                                    && same_gmk_or_first_sync
+                                    && ((prev_pinned_dir_seq > 0
+                                        && effective_dir_seq > prev_pinned_dir_seq)
+                                        || (prev_pinned_dir_seq == 0
+                                            && !came_from_owner_invite_with_dir_seq))));
+
+                        updated_rec.record_verified_authority_head(&state);
+                        updated_rec.owner_epoch = state.owner_epoch();
+                        updated_rec.min_owner_epoch =
+                            updated_rec.min_owner_epoch.max(state.owner_epoch());
+                        updated_rec.recovery_epoch = state.recovery_epoch();
+                        updated_rec.gmk_epoch = state.gmk_epoch();
+                        updated_rec.pk_owner = state.pk_owner();
+                        updated_rec.pk_recovery = state.pk_recovery();
+                        updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+                        updated_rec.directory_seq = effective_dir_seq;
+                        updated_rec.pending_invite_expires_at_unix = None;
+                        updated_rec.pending_invite_owner_pin = None;
+                        updated_rec.status = PenLifecycleStatus::Active;
+
+                        if state.owner_epoch() > prev_owner_epoch {
+                            updated_rec.pen_slug_binding = None;
+                        }
+
+                        // L4: Owner-signed DirectorySnapshot.allowed_relay_urls (or owner-authenticated
+                        // InviteBundle / init --relay pins) take strict precedence; unsigned registry
+                        // `meta.allowed_relay_urls` MUST NEVER overwrite owner-signed relay URLs.
+                        let dir_signed_relays = effective_dir
+                            .as_ref()
+                            .filter(|d| !d.allowed_relay_urls.is_empty())
+                            .map(|d| {
+                                parse_and_validate_relays(
+                                    &d.allowed_relay_urls,
+                                    prepared.allow_insecure_http,
+                                )
+                            })
+                            .transpose()
+                            .map_err(|err| crate::CliError::Config(err.to_string()))?;
+
+                        if let Some(mut dir_relays) = dir_signed_relays {
+                            if !meta.allowed_relay_urls.is_empty() {
+                                let owner_set: std::collections::BTreeSet<String> = dir_relays
+                                    .iter()
+                                    .map(|u| {
+                                        canonical_relay_url_str(u).trim_end_matches('/').to_owned()
+                                    })
+                                    .collect();
+                                if meta
+                                    .allowed_relay_urls
+                                    .iter()
+                                    .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "ignoring unsigned registry allowed_relay_urls in favor of owner-signed DirectorySnapshot.allowed_relay_urls"
+                                    );
                                 }
                             }
-                            Ok(()) => {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "ignoring PenSlugBinding whose pen_slug does not match local pen_slug"
-                                );
+                            updated_rec.owner_signed_relay_urls = dir_relays.clone();
+                            apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
+                            updated_rec.allowed_relay_urls = dir_relays;
+                        } else if can_clear_owner_relays {
+                            // Owner explicitly published a newer SignedDirectorySnapshot (or the first
+                            // verified SignedDirectorySnapshot of a new owner_epoch) with an empty
+                            // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
+                            updated_rec.owner_signed_relay_urls.clear();
+                            if !allowed_relays.is_empty() {
+                                let mut fallback = allowed_relays;
+                                apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
+                                updated_rec.allowed_relay_urls = fallback;
+                            } else if owner_epoch_advanced {
+                                updated_rec.allowed_relay_urls.clear();
                             }
-                            Err(err) => {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "ignoring invalid/stale PenSlugBinding from DirectorySnapshot: {err}"
-                                );
+                        } else if !updated_rec.owner_signed_relay_urls.is_empty() {
+                            if !meta.allowed_relay_urls.is_empty() {
+                                let owner_set: std::collections::BTreeSet<String> = updated_rec
+                                    .owner_signed_relay_urls
+                                    .iter()
+                                    .map(|u| {
+                                        canonical_relay_url_str(u).trim_end_matches('/').to_owned()
+                                    })
+                                    .collect();
+                                if meta
+                                    .allowed_relay_urls
+                                    .iter()
+                                    .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "ignoring unsigned registry allowed_relay_urls; keeping owner-authenticated relay URL pin"
+                                    );
+                                }
+                            }
+                            let mut pinned = updated_rec.owner_signed_relay_urls.clone();
+                            apply_pinned_relay_hint(&mut pinned, &meta.pinned_relay_url);
+                            updated_rec.allowed_relay_urls = pinned;
+                        } else if !allowed_relays.is_empty() {
+                            let mut fallback = allowed_relays;
+                            apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
+                            updated_rec.allowed_relay_urls = fallback;
+                        }
+
+                        if let Some(ref dir) = effective_dir {
+                            let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
+                            if updated_rec.pen_slug == placeholder_slug
+                                && validate_pen_slug(&dir.pen_slug).is_ok()
+                            {
+                                updated_rec.pen_slug = dir.pen_slug.clone();
+                            }
+                            // R3-ops-2: Verify and adopt owner-signed PenSlugBinding from DirectorySnapshot.
+                            if let Some(ref binding) = dir.pen_slug_binding {
+                                match state.verify_pen_slug_binding(binding) {
+                                    Ok(()) if binding.pen_slug == updated_rec.pen_slug => {
+                                        let should_refresh = updated_rec
+                                            .pen_slug_binding
+                                            .as_ref()
+                                            .is_none_or(|prev| {
+                                                binding.owner_epoch > prev.owner_epoch
+                                                    || prev != binding
+                                            });
+                                        updated_rec.pen_slug_binding = Some(binding.clone());
+                                        if should_refresh {
+                                            *refreshed_binding.borrow_mut() = Some(binding.clone());
+                                        }
+                                    }
+                                    Ok(()) => {
+                                        warn!(
+                                            group_id = %group_id.to_hex(),
+                                            "ignoring PenSlugBinding whose pen_slug does not match local pen_slug"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            group_id = %group_id.to_hex(),
+                                            "ignoring invalid/stale PenSlugBinding from DirectorySnapshot: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                            updated_rec.directory = Some(dir.clone());
+                        }
+                        apply_fetched_host_shares_and_pins(
+                            &state,
+                            prev_owner_epoch,
+                            prev_gmk_epoch,
+                            updated_rec,
+                            &gmk,
+                            fetched_host_shares,
+                            now_unix,
+                        )
+                        .map_err(|err| crate::CliError::Config(err.to_string()))?;
+                        // B2 + N4 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
+                        // atomically using persisted `notified_member_devices` so daemon syncs, lag
+                        // between directory and authority log, and post-Frozen recoveries never drop them.
+                        let now_is_host = state.is_host_active(&updated_rec.device_pubkey);
+                        now_is_host_in_lock.set(now_is_host);
+                        hosting_enabled_notice = !prev_is_host_in_lock.get() && now_is_host;
+                        new_member_devices = detect_new_member_devices(
+                            &state,
+                            updated_rec,
+                            prev_dir_in_lock.as_ref(),
+                            effective_dir.as_ref(),
+                        );
+                        if hosting_enabled_notice {
+                            updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
+                        }
+
+                        outcome_dir = effective_dir;
+                        outcome_dir_seq = effective_dir_seq;
+                        Ok(())
+                    },
+                    |validated_rec, root_dir| {
+                        // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
+                        // against verified Layer-0 state ONLY after pen presence + monotonic pins
+                        // pass under exclusive `.state.lock` (so a concurrent wipe cannot have
+                        // owner keys or GMK re-created).
+                        reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                        store_pen_gmk(keychain, group_id, &gmk)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+
+                        let default_hostd_cfg = root_dir.join("hostd.json");
+                        let mut auto_init = None;
+                        // #4665 §3 [MUST]: NEVER auto-init or start `hogman-hostd` when `is_host`
+                        // flips `false -> true` remotely via `SetDeviceHost`. Only complete
+                        // first-sync `hostd.json` initialization when the local user explicitly
+                        // enrolled this machine with `--server` (`prev_is_host && prev_head_seq == 0`).
+                        if prev_is_host_in_lock.get()
+                            && prev_head_seq_in_lock.get() == 0
+                            && now_is_host_in_lock.get()
+                            && validated_rec.hostd_config_path.is_none()
+                            && matches!(
+                                std::fs::symlink_metadata(&default_hostd_cfg),
+                                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                            )
+                        {
+                            let default_hostd_key = root_dir.join("hostd.key");
+                            let acme_ns1 = default_acme_ns1_for_auto_init(
+                                &validated_rec.registry_url,
+                                prepared.allow_insecure_http,
+                            );
+                            match init_hostd_config_locked(
+                                root_dir,
+                                validated_rec,
+                                Some(&state),
+                                keychain,
+                                InitHostdConfigRequest {
+                                    pen: group_id.to_hex(),
+                                    out_path: default_hostd_cfg.clone(),
+                                    key_out_path: default_hostd_key,
+                                    acme_ns1,
+                                    acme_dir: None,
+                                    acme_storage_dir: None,
+                                    acme_contact: None,
+                                    bind_addrs: Vec::new(),
+                                    allow_insecure_http: prepared.allow_insecure_http,
+                                    force: false,
+                                },
+                            ) {
+                                Ok(init_out) => {
+                                    auto_init = Some(init_out.config_path);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "failed auto-initializing hostd.json after host approval sync: {err}"
+                                    );
+                                }
                             }
                         }
-                    }
-                    updated_rec.directory = Some(dir.clone());
-                }
-                apply_fetched_host_shares_and_pins(
-                    &state,
-                    prev_owner_epoch,
-                    prev_gmk_epoch,
-                    updated_rec,
-                    &gmk,
-                    fetched_host_shares,
-                    now_unix,
-                )
-                .map_err(|err| crate::CliError::Config(err.to_string()))?;
-                // B2 + N4 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
-                // atomically using persisted `notified_member_devices` so daemon syncs, lag
-                // between directory and authority log, and post-Frozen recoveries never drop them.
-                let now_is_host_in_lock = state.is_host_active(&updated_rec.device_pubkey);
-                hosting_enabled_notice = !prev_is_host_in_lock && now_is_host_in_lock;
-                new_member_devices = detect_new_member_devices(
-                    &state,
-                    updated_rec,
-                    prev_dir_in_lock.as_ref(),
-                    effective_dir.as_ref(),
-                );
-                if hosting_enabled_notice {
-                    updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
-                }
 
-                outcome_dir = effective_dir;
-                outcome_dir_seq = effective_dir_seq;
-                Ok(())
-            })?;
+                        if auto_init.is_none() {
+                            if let Some(ref binding) = *refreshed_binding.borrow() {
+                                if let Some(ref cfg_path) = validated_rec.hostd_config_path
+                                    && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                        cfg_path, &group_id, binding,
+                                    )
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "failed refreshing pen_slug_binding in hostd config '{}': {err}",
+                                        cfg_path.display()
+                                    );
+                                }
+                                if validated_rec.hostd_config_path.as_ref()
+                                    != Some(&default_hostd_cfg)
+                                    && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                        &default_hostd_cfg,
+                                        &group_id,
+                                        binding,
+                                    )
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "failed refreshing pen_slug_binding in default hostd.json: {err}"
+                                    );
+                                }
+                            } else if validated_rec.pen_slug_binding.is_none() {
+                                if let Some(ref cfg_path) = validated_rec.hostd_config_path
+                                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                        cfg_path,
+                                        &group_id,
+                                        state.owner_epoch(),
+                                    )
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
+                                        cfg_path.display()
+                                    );
+                                }
+                                if validated_rec.hostd_config_path.as_ref()
+                                    != Some(&default_hostd_cfg)
+                                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                        &default_hostd_cfg,
+                                        &group_id,
+                                        state.owner_epoch(),
+                                    )
+                                {
+                                    warn!(
+                                        group_id = %group_id.to_hex(),
+                                        "failed stripping stale pen_slug_binding from default hostd.json: {err}"
+                                    );
+                                }
+                            }
+                        }
+
+                        Ok(auto_init)
+                    },
+                )?;
             let final_slug = persisted.pen_slug;
             let persisted_pending_notices = persisted.pending_notices;
             let effective_relay_strings: Vec<String> = persisted
@@ -901,108 +1073,16 @@ fn apply_pen_sync_result_with_hostd_init(
                 .iter()
                 .map(canonical_relay_url_str)
                 .collect();
-            store.save_pen_authority_log(&state)?;
 
-            let default_hostd_cfg = store.root_dir().join("hostd.json");
-            let mut auto_initialized_hostd_config = None;
-            // #4665 §3 [MUST]: NEVER auto-init or start `hogman-hostd` when `is_host` flips
-            // `false -> true` remotely via `SetDeviceHost`. Only complete first-sync `hostd.json`
-            // initialization when the local user explicitly enrolled this machine with `--server`
-            // (`prev_is_host && prev_head_seq == 0`).
-            if prev_is_host
-                && prev_head_seq == 0
-                && now_is_host
-                && persisted.hostd_config_path.is_none()
-                && matches!(
-                    std::fs::symlink_metadata(&default_hostd_cfg),
-                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-                )
-            {
-                let default_hostd_key = store.root_dir().join("hostd.key");
-                let acme_ns1 = default_acme_ns1_for_auto_init(
-                    &persisted.registry_url,
-                    prepared.allow_insecure_http,
-                );
-                match init_hostd_config(
-                    store,
-                    keychain,
-                    InitHostdConfigRequest {
-                        pen: group_id.to_hex(),
-                        out_path: default_hostd_cfg.clone(),
-                        key_out_path: default_hostd_key,
-                        acme_ns1,
-                        acme_dir: None,
-                        acme_storage_dir: None,
-                        acme_contact: None,
-                        bind_addrs: Vec::new(),
-                        allow_insecure_http: prepared.allow_insecure_http,
-                        force: false,
-                    },
-                ) {
-                    Ok(init_out) => {
-                        auto_initialized_hostd_config = Some(init_out.config_path);
-                    }
-                    Err(err) => {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            "failed auto-initializing hostd.json after host approval sync: {err}"
-                        );
-                    }
-                }
-            }
-
-            if auto_initialized_hostd_config.is_none() {
-                if let Some(ref binding) = refreshed_binding {
-                    if let Some(ref cfg_path) = persisted.hostd_config_path
-                        && let Err(err) =
-                            refresh_hostd_config_pen_slug_binding(cfg_path, &group_id, binding)
-                    {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            "failed refreshing pen_slug_binding in hostd config '{}': {err}",
-                            cfg_path.display()
-                        );
-                    }
-                    if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                        && let Err(err) = refresh_hostd_config_pen_slug_binding(
-                            &default_hostd_cfg,
-                            &group_id,
-                            binding,
-                        )
-                    {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            "failed refreshing pen_slug_binding in default hostd.json: {err}"
-                        );
-                    }
-                } else if persisted.pen_slug_binding.is_none() {
-                    if let Some(ref cfg_path) = persisted.hostd_config_path
-                        && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                            cfg_path,
-                            &group_id,
-                            state.owner_epoch(),
-                        )
-                    {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
-                            cfg_path.display()
-                        );
-                    }
-                    if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                        && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                            &default_hostd_cfg,
-                            &group_id,
-                            state.owner_epoch(),
-                        )
-                    {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            "failed stripping stale pen_slug_binding from default hostd.json: {err}"
-                        );
-                    }
-                }
-            }
+            let is_active_owner = load_owner_secret_key(keychain, group_id)
+                .ok()
+                .or_else(|| prepared.owner_sk_opt.clone())
+                .is_some_and(|sk| sk.public_key() == state.pk_owner());
+            let self_revokes_since_gmk_rotation = if is_active_owner {
+                super::count_self_revokes_since_last_gmk_rotation(&state)
+            } else {
+                0
+            };
 
             let outcome = SyncPenOutcome {
                 group_id,
@@ -1011,7 +1091,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 owner_epoch: state.owner_epoch(),
                 gmk_epoch: state.gmk_epoch(),
                 directory_seq: outcome_dir_seq,
-                device_pubkey: latest_rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes,
                 gmk_unwrap_ok: true,
                 revoked: false,
@@ -1024,6 +1104,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 hosting_enabled_notice,
                 pending_notices: persisted_pending_notices,
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation,
                 directory: outcome_dir,
             };
             Ok((outcome, Some(state), auto_initialized_hostd_config))
@@ -1568,6 +1649,7 @@ fn handle_registry_403_local(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             });
         }
@@ -1576,25 +1658,37 @@ fn handle_registry_403_local(
 
     if let Some(local_state) = store.load_pen_authority_log(&rec.group_id)? {
         if local_state.revoked_pubkeys().contains(&rec.device_pubkey) {
-            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-            store.quarantine_pen(
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
                 &rec.group_id,
-                "RevokeDevice(self) confirmed in verified Layer-0 authority log",
-                Some(local_state.head_seq()),
+                None,
+                |q_rec| {
+                    q_rec.zeroize_gmk_and_caches();
+                    q_rec.status = PenLifecycleStatus::Quarantined {
+                        reason: "RevokeDevice(self) confirmed in verified Layer-0 authority log"
+                            .to_owned(),
+                        revoked_at_seq: Some(local_state.head_seq()),
+                        webview_cache_purged: true,
+                    };
+                    Ok(())
+                },
+                |q_rec, root_dir| {
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    crate::config::clear_default_pen_if_matches(
+                        root_dir,
+                        &q_rec.pen_slug,
+                        allow_insecure_http,
+                    );
+                    Ok(())
+                },
             )?;
-            crate::config::clear_default_pen_if_matches(
-                store.root_dir(),
-                &rec.pen_slug,
-                allow_insecure_http,
-            );
             return Ok(SyncPenOutcome {
                 group_id: rec.group_id,
-                pen_slug: rec.pen_slug.clone(),
+                pen_slug: persisted.pen_slug,
                 head_seq: local_state.head_seq(),
                 owner_epoch: local_state.owner_epoch(),
                 gmk_epoch: local_state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: true,
@@ -1607,26 +1701,34 @@ fn handle_registry_403_local(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             });
         }
         if local_state.is_frozen() {
-            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-            store.mutate_pen_atomic(&rec.group_id, |frozen_rec| {
-                frozen_rec.zeroize_gmk_and_caches();
-                frozen_rec.status = PenLifecycleStatus::Frozen {
-                    equiv_seq: local_state.equiv_seq().unwrap_or(local_state.head_seq()),
-                };
-                Ok(())
-            })?;
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+                &rec.group_id,
+                None,
+                |frozen_rec| {
+                    frozen_rec.zeroize_gmk_and_caches();
+                    frozen_rec.status = PenLifecycleStatus::Frozen {
+                        equiv_seq: local_state.equiv_seq().unwrap_or(local_state.head_seq()),
+                    };
+                    Ok(())
+                },
+                |_, _| {
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    Ok(())
+                },
+            )?;
             return Ok(SyncPenOutcome {
                 group_id: rec.group_id,
-                pen_slug: rec.pen_slug.clone(),
+                pen_slug: persisted.pen_slug,
                 head_seq: local_state.head_seq(),
                 owner_epoch: local_state.owner_epoch(),
                 gmk_epoch: local_state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: false,
@@ -1639,6 +1741,7 @@ fn handle_registry_403_local(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             });
         }
@@ -1651,30 +1754,49 @@ fn handle_registry_403_local(
                 .then_some(requested_at_unix)
                 .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
                 .and_then(|t| i64::try_from(t).ok());
-            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-            store.mutate_pen_atomic(&rec.group_id, |pd_rec| {
-                pd_rec.zeroize_gmk_and_caches();
-                pd_rec.record_verified_authority_head(&local_state);
-                pd_rec.status = PenLifecycleStatus::PendingDelete {
-                    delete_seq,
-                    requested_at_unix,
-                    delete_at_unix,
-                };
-                Ok(())
-            })?;
-            crate::config::clear_default_pen_if_matches(
-                store.root_dir(),
-                &rec.pen_slug,
-                allow_insecure_http,
-            );
+            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+                &rec.group_id,
+                None,
+                |pd_rec| {
+                    pd_rec.zeroize_gmk_and_caches();
+                    if local_state.owner_epoch() > pd_rec.min_owner_epoch {
+                        pd_rec.min_owner_epoch = local_state.owner_epoch();
+                        pd_rec.owner_epoch = local_state.owner_epoch();
+                        pd_rec.pk_owner = local_state.pk_owner();
+                        pd_rec.recovery_epoch = local_state.recovery_epoch();
+                        pd_rec.pk_recovery = local_state.pk_recovery();
+                        pd_rec.gmk_epoch = local_state.gmk_epoch();
+                        pd_rec.directory_seq = 0;
+                        pd_rec.pen_slug_binding = None;
+                        pd_rec.reset_host_shares_for_new_epoch();
+                        pd_rec.auto_renew_grants.clear();
+                    }
+                    pd_rec.record_verified_authority_head(&local_state);
+                    pd_rec.status = PenLifecycleStatus::PendingDelete {
+                        delete_seq,
+                        requested_at_unix,
+                        delete_at_unix,
+                    };
+                    Ok(())
+                },
+                |pd_rec, root_dir| {
+                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    crate::config::clear_default_pen_if_matches(
+                        root_dir,
+                        &pd_rec.pen_slug,
+                        allow_insecure_http,
+                    );
+                    Ok(())
+                },
+            )?;
             return Ok(SyncPenOutcome {
                 group_id: rec.group_id,
-                pen_slug: rec.pen_slug.clone(),
+                pen_slug: persisted.pen_slug,
                 head_seq: local_state.head_seq(),
                 owner_epoch: local_state.owner_epoch(),
                 gmk_epoch: local_state.gmk_epoch(),
                 directory_seq: 0,
-                device_pubkey: rec.device_pubkey,
+                device_pubkey: persisted.device_pubkey,
                 wrapped_gmk_bytes: 0,
                 gmk_unwrap_ok: false,
                 revoked: false,
@@ -1687,6 +1809,7 @@ fn handle_registry_403_local(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
+                self_revokes_since_gmk_rotation: 0,
                 directory: None,
             });
         }
@@ -1718,6 +1841,7 @@ fn handle_registry_403_local(
         hosting_enabled_notice: false,
         pending_notices: rec.pending_notices.clone(),
         committed_owner_ek: false,
+        self_revokes_since_gmk_rotation: 0,
         directory: rec.directory.clone(),
     })
 }

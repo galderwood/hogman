@@ -16,6 +16,7 @@ use crate::state::{
     ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
 };
 
+use super::reconcile::LockFreeSyncOutcome;
 use super::runtime::DaemonInner;
 
 impl DaemonInner {
@@ -141,13 +142,27 @@ impl DaemonInner {
                 }
 
                 match inner.sync_pen_lock_free(group_id, true).await {
-                    Ok((out, _, _, _, _))
-                        if out.head_seq > 0
-                            && out.gmk_unwrap_ok
-                            && !out.revoked
-                            && !out.frozen
-                            && !out.pending_delete =>
+                    Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
+                        debug!(
+                            group_id = %group_id.to_hex(),
+                            "pending join removed locally; stopping poller"
+                        );
+                        let _ = inner
+                            .pending_join_tasks
+                            .lock()
+                            .expect("pending_join_tasks lock poisoned")
+                            .remove(&group_id);
+                        let _ = inner.refresh_from_store().await;
+                        break;
+                    }
+                    Ok(LockFreeSyncOutcome::Applied(res))
+                        if res.0.head_seq > 0
+                            && res.0.gmk_unwrap_ok
+                            && !res.0.revoked
+                            && !res.0.frozen
+                            && !res.0.pending_delete =>
                     {
+                        let out = res.0;
                         info!(
                             pen = %out.pen_slug,
                             group_id = %group_id.to_hex(),
@@ -165,15 +180,17 @@ impl DaemonInner {
                         let _ = inner.refresh_from_store().await;
                         break;
                     }
-                    Ok((out, _, _, _, _))
-                        if out.registry_access_denied && !out.revoked && !out.pending_delete =>
+                    Ok(LockFreeSyncOutcome::Applied(res))
+                        if res.0.registry_access_denied
+                            && !res.0.revoked
+                            && !res.0.pending_delete =>
                     {
                         debug!(
                             group_id = %group_id.to_hex(),
                             "pending join still awaiting owner approval (HTTP 403)"
                         );
                     }
-                    Ok(_) => {}
+                    Ok(LockFreeSyncOutcome::Applied(_)) => {}
                     Err(err) => {
                         debug!(
                             group_id = %group_id.to_hex(),

@@ -1881,9 +1881,11 @@ async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
         let parsed = if use_no_echo_stdin {
-            let line =
-                super::terminal::read_secret_line_no_echo("Enter 24-word BIP-39 recovery phrase: ")
-                    .await?;
+            let line = super::terminal::read_secret_line_no_echo_with_fallback(
+                "Enter 24-word BIP-39 recovery phrase: ",
+                "pass the recovery phrase via --phrase-file instead",
+            )
+            .await?;
             RecoveryPhrase::parse(line.trim())
         } else {
             io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;

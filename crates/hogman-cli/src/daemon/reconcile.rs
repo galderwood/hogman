@@ -46,6 +46,11 @@ pub(super) type LockFreeSyncResult = (
     bool,
 );
 
+pub(super) enum LockFreeSyncOutcome {
+    Applied(Box<LockFreeSyncResult>),
+    PenRemovedLocally,
+}
+
 impl DaemonInner {
     pub(super) async fn refresh_from_store(self: &Arc<Self>) -> anyhow::Result<()> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
@@ -366,14 +371,17 @@ impl DaemonInner {
                 if pen_cancel.is_cancelled() {
                     break;
                 }
-                match inner.sync_and_apply_pen(group_id, true).await {
-                    Ok(out)
+                match inner.sync_and_apply_pen_outcome(group_id, true).await {
+                    Ok(None) => {
+                        break;
+                    }
+                    Ok(Some(out))
                         if (out.revoked || out.frozen || out.pending_delete)
                             && out.layer0_revocation_confirmed =>
                     {
                         break;
                     }
-                    Ok(out) => {
+                    Ok(Some(out)) => {
                         if !out.registry_access_denied && !pen_cancel.is_cancelled() {
                             match run_autorenew_pass_for_pen(
                                 &inner.config.state_dir,
@@ -415,11 +423,14 @@ impl DaemonInner {
         self: &Arc<Self>,
         group_id: GroupId,
         treat_pending_403_as_pending: bool,
-    ) -> anyhow::Result<LockFreeSyncResult> {
+    ) -> anyhow::Result<LockFreeSyncOutcome> {
         // Stage 1 (brief lock): load local record + keys, release lock before network I/O.
         let prepared = {
             let _guard = self.store_lock.lock().await;
             let store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
             let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
             ops::prepare_pen_sync(
                 &store,
@@ -431,22 +442,47 @@ impl DaemonInner {
         };
 
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let fetched = ops::fetch_pen_sync_network(&prepared).await?;
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+            Ok(res) => res,
+            Err(err) => {
+                let removed_locally = {
+                    let _guard = self.store_lock.lock().await;
+                    ClientStore::open(self.config.state_dir.clone())
+                        .ok()
+                        .is_some_and(|s| s.get_pen(&group_id).is_none())
+                };
+                if removed_locally {
+                    return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                }
+                return Err(err);
+            }
+        };
 
         // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
         let result = {
             let _guard = self.store_lock.lock().await;
             let mut store = ClientStore::open(self.config.state_dir.clone())?;
+            if store.get_pen(&group_id).is_none() {
+                return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+            }
             let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
             let device_pubkey = prepared.rec.device_pubkey;
-            let (outcome, state_opt) = ops::apply_pen_sync_result(
+            let (outcome, state_opt) = match ops::apply_pen_sync_result(
                 &mut store,
                 &keychain,
                 &prepared,
                 fetched,
                 false,
                 treat_pending_403_as_pending,
-            )?;
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if store.reload().is_ok() && store.get_pen(&group_id).is_none() {
+                        return Ok(LockFreeSyncOutcome::PenRemovedLocally);
+                    }
+                    return Err(err);
+                }
+            };
             ops::log_sync_pending_notices_warn(&outcome);
 
             let verified_revoked_or_frozen =
@@ -473,16 +509,27 @@ impl DaemonInner {
             )
         };
 
-        Ok(result)
+        Ok(LockFreeSyncOutcome::Applied(Box::new(result)))
     }
 
-    pub(super) async fn sync_and_apply_pen(
+    pub(super) async fn sync_and_apply_pen_outcome(
         self: &Arc<Self>,
         group_id: GroupId,
         from_sync_task: bool,
-    ) -> anyhow::Result<SyncPenOutcome> {
+    ) -> anyhow::Result<Option<SyncPenOutcome>> {
         let (outcome, updated_rec, authority_routes, resolved_shares, verified_revoked_or_frozen) =
-            self.sync_pen_lock_free(group_id, false).await?;
+            match self.sync_pen_lock_free(group_id, false).await? {
+                LockFreeSyncOutcome::PenRemovedLocally => {
+                    info!(
+                        group_id = %group_id.to_hex(),
+                        "pen was removed from local store during sync; tearing down pen proxy and endpoint"
+                    );
+                    self.teardown_pen(&group_id, true, from_sync_task).await;
+                    self.publish_snapshots().await;
+                    return Ok(None);
+                }
+                LockFreeSyncOutcome::Applied(res) => *res,
+            };
 
         if verified_revoked_or_frozen {
             warn!(
@@ -494,7 +541,7 @@ impl DaemonInner {
             );
             self.teardown_pen(&group_id, true, from_sync_task).await;
             self.publish_snapshots().await;
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
 
         // Zero unsigned-403 cloud kill-switch: keep proxy, endpoint, and route table intact.
@@ -503,7 +550,7 @@ impl DaemonInner {
             && !outcome.frozen
             && !outcome.pending_delete
         {
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
 
         if let Some(rec) = updated_rec {
@@ -540,7 +587,25 @@ impl DaemonInner {
             self.publish_snapshots().await;
         }
 
-        Ok(outcome)
+        Ok(Some(outcome))
+    }
+
+    pub(super) async fn sync_and_apply_pen(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        from_sync_task: bool,
+    ) -> anyhow::Result<SyncPenOutcome> {
+        match self
+            .sync_and_apply_pen_outcome(group_id, from_sync_task)
+            .await
+        {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(anyhow::anyhow!(
+                "pen {} was removed from local store",
+                group_id.to_hex()
+            )),
+            Err(err) => Err(err),
+        }
     }
 
     pub(super) async fn teardown_pen(

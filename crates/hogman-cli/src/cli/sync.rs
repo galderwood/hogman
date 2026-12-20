@@ -217,6 +217,14 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "pending_notices": out.pending_notices,
         "committed_owner_ek": out.committed_owner_ek,
     });
+    if out.self_revokes_since_gmk_rotation > 0
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "self_revokes_since_gmk_rotation".to_owned(),
+            serde_json::json!(out.self_revokes_since_gmk_rotation),
+        );
+    }
     if let Some(cfg_path) = auto_init_path
         && let Some(map) = obj.as_object_mut()
     {
@@ -338,6 +346,15 @@ fn format_sync_outcome_plain(
             }
         }
         notices_rendered = !out.pending_notices.is_empty();
+        if out.self_revokes_since_gmk_rotation > 0 {
+            rendered.push_str(&format!(
+                "Notice: {} device(s) left pen '{}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; directory metadata key rotates on the next kick, relink, or `hogman recover --pen {}`.\n",
+                out.self_revokes_since_gmk_rotation,
+                sanitize_cli_display(&out.pen_slug),
+                out.gmk_epoch,
+                sanitize_cli_display(&out.pen_slug),
+            ));
+        }
         if let Some(cfg_path) = auto_init_path {
             rendered.push_str(&format!(
                 "Initialized hostd config {} — hogman-hostd will start automatically.\n",

@@ -521,6 +521,53 @@ fn apply_verified_state_progress_to_record(
     dirty
 }
 
+pub(super) fn serialize_authority_log_entries(
+    state: &AuthorityState,
+) -> Result<(Vec<String>, BTreeMap<u64, String>)> {
+    let mut entries_cbor_hex = Vec::new();
+    let mut checkpoints_cbor_hex = BTreeMap::new();
+    let latest_cp = state.checkpoint();
+    for seq in 1..=state.head_seq() {
+        let Some(entry) = state.entry(seq) else {
+            continue;
+        };
+        entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
+        if matches!(entry.body.op, LogOp::EmitCheckpoint(_))
+            && let Some(cp) = latest_cp.filter(|c| c.blob.seq == seq)
+        {
+            checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
+        }
+    }
+    Ok((entries_cbor_hex, checkpoints_cbor_hex))
+}
+
+pub(super) fn write_pen_authority_log_prebuilt_locked(
+    root_dir: &Path,
+    disk_rec: &mut PenClientRecord,
+    state: &AuthorityState,
+    entries_cbor_hex: Vec<String>,
+    checkpoints_cbor_hex: BTreeMap<u64, String>,
+) -> Result<bool> {
+    // Re-verify against the latest on-disk pin under the exclusive state lock so a
+    // concurrent writer's advanced head_seq/owner_epoch can never be rolled back.
+    disk_rec.verify_authority_state(state)?;
+    let effective_min_owner_epoch = disk_rec.min_owner_epoch.max(state.owner_epoch()).max(1);
+    let payload = PersistedClientAuthorityLog {
+        entries_cbor_hex,
+        checkpoints_cbor_hex,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: effective_min_owner_epoch,
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
+    let log_path = root_dir
+        .join("logs")
+        .join(format!("{}.json", state.group_id().to_hex()));
+    atomic_write_private(&log_path, &bytes)?;
+    Ok(apply_verified_state_progress_to_record(disk_rec, state))
+}
+
 impl ClientStore {
     /// Monotonically advances a pinned pen record's `min_owner_epoch` and intra-epoch
     /// `(head_seq, head_hash)` prefix pin whenever verified authority state progresses
@@ -646,22 +693,8 @@ impl ClientStore {
         };
         rec.verify_authority_state(state)?;
 
-        let mut entries_cbor_hex = Vec::new();
-        let mut checkpoints_cbor_hex = BTreeMap::new();
-        let latest_cp = state.checkpoint();
-        for seq in 1..=state.head_seq() {
-            let Some(entry) = state.entry(seq) else {
-                continue;
-            };
-            entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
-            if matches!(entry.body.op, LogOp::EmitCheckpoint(_))
-                && let Some(cp) = latest_cp.filter(|c| c.blob.seq == seq)
-            {
-                checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
-            }
-        }
-
-        let log_path = self.authority_log_path(&gid);
+        let (entries_cbor_hex, checkpoints_cbor_hex) = serialize_authority_log_entries(state)?;
+        let root_dir = self.root_dir.clone();
         self.with_exclusive_pen_tx(move |merged| {
             let Some(disk_rec) = merged.get_mut(&gid) else {
                 return Err(CliError::Config(
@@ -669,23 +702,13 @@ impl ClientStore {
                         .to_string(),
                 ));
             };
-            // Re-verify against the latest on-disk pin under the exclusive state lock so a
-            // concurrent writer's advanced head_seq/owner_epoch can never be rolled back.
-            disk_rec.verify_authority_state(state)?;
-            let effective_min_owner_epoch =
-                disk_rec.min_owner_epoch.max(state.owner_epoch()).max(1);
-            let payload = PersistedClientAuthorityLog {
+            write_pen_authority_log_prebuilt_locked(
+                &root_dir,
+                disk_rec,
+                state,
                 entries_cbor_hex,
                 checkpoints_cbor_hex,
-                pinned_genesis_hash: Some(state.genesis_hash()),
-                pinned_pk_owner: Some(state.genesis_pk_owner()),
-                min_owner_epoch: effective_min_owner_epoch,
-            };
-            let bytes = serde_json::to_vec_pretty(&payload).map_err(|err| {
-                CliError::Config(format!("failed serializing authority log: {err}"))
-            })?;
-            atomic_write_private(&log_path, &bytes)?;
-            Ok(apply_verified_state_progress_to_record(disk_rec, state))
+            )
         })
     }
 

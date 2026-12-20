@@ -1592,3 +1592,480 @@ async fn d100_wipe_skips_acme_subdir_inside_other_pens_protected_acme_dir() {
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn assert_no_pending_ops_for_pen(state_dir: &Path, gid: GroupId) {
+    let pending_dir = state_dir.join("pending");
+    let prefix = format!("{}-seq", gid.to_hex());
+    if let Ok(entries) = std::fs::read_dir(&pending_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                !name_str.starts_with(&prefix),
+                "unexpected pending op left on disk after wipe: {name_str}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state() {
+    let tmp = make_temp_dir("wipe-race-sync");
+    let owner_dir = tmp.join("owner");
+    let member_dir = tmp.join("member");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "race-sync", "alice").await;
+    enroll_member(
+        &owner_dir,
+        &member_dir,
+        &reg_url,
+        "race-sync",
+        "bob",
+        "bob-laptop",
+    )
+    .await;
+
+    let mut store_sync = ClientStore::open(member_dir.clone()).unwrap();
+    let mut store_wipe = ClientStore::open(member_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
+
+    let prepared =
+        hogman_cli::ops::prepare_pen_sync(&store_sync, &kc, "race-sync", None, true).unwrap();
+    let fetched = hogman_cli::ops::fetch_pen_sync_network(&prepared)
+        .await
+        .unwrap();
+
+    // Concurrent wipe runs after fetch returns and before apply acquires `.state.lock`.
+    let report = hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
+        .expect("wipe should succeed");
+    assert_eq!(report.remaining_pens, 0);
+    assert!(report.master_seed_wiped);
+
+    let err = hogman_cli::ops::apply_pen_sync_result(
+        &mut store_sync,
+        &kc,
+        &prepared,
+        fetched,
+        false,
+        false,
+    )
+    .expect_err("apply_pen_sync_result must fail closed after wipe");
+    assert!(
+        err.to_string().contains("not found"),
+        "unexpected error: {err}"
+    );
+
+    assert_all_six_pen_slots_wiped(&member_dir, pen.group_id);
+    assert!(
+        kc.load_secret(&KeychainSlot::device_transport_master_seed())
+            .unwrap()
+            .is_none(),
+        "device transport master seed must NOT be regenerated after wipe"
+    );
+    assert!(
+        !member_dir
+            .join("logs")
+            .join(format!("{}.json", pen.group_id_hex))
+            .exists(),
+        "logs/<gid>.json must NOT be written back after wipe"
+    );
+    assert!(
+        !member_dir.join("hostd.json").exists(),
+        "hostd.json must NOT be written back after wipe"
+    );
+    assert!(
+        !member_dir.join("hostd.key").exists(),
+        "hostd.key must NOT be written back after wipe"
+    );
+    assert!(
+        ClientStore::open_readonly(member_dir.clone())
+            .unwrap()
+            .get_pen(&pen.group_id)
+            .is_none(),
+        "pen must remain absent from client_state.json"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promote_owner_keys() {
+    let tmp = make_temp_dir("wipe-race-server-sync");
+    let owner_dir = tmp.join("owner");
+    let server_dir = tmp.join("server");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "race-srv", "alice").await;
+    let inv = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "race-srv",
+            "--ttl-secs",
+            "3600",
+        ],
+        None,
+    )
+    .await;
+    let token = inv["invite_token_oob"].as_str().unwrap().to_owned();
+    let join = run_hogman_json(
+        &server_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--registry",
+            &reg_url,
+            "--handle",
+            "bob",
+            "--device-name",
+            "bob-server",
+            "--server",
+            "--no-service",
+            "--no-browser-setup",
+            "--stdin",
+        ],
+        Some(&format!("{token}\n")),
+    )
+    .await;
+    let verify_code = join["verify_code"].as_str().unwrap().to_owned();
+    run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "race-srv",
+            &verify_code,
+            "--yes",
+            "--confirm-server",
+        ],
+        None,
+    )
+    .await;
+
+    // Stage real owner_key + owner_kem_key in server_dir's pending slots so a buggy
+    // reconcile_staged_pending_owner_keys call would promote them.
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let server_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
+    let owner_sk = hogman_cli::ops::load_owner_secret_key_opt(&owner_kc, pen.group_id)
+        .unwrap()
+        .expect("owner_sk present");
+    hogman_cli::ops::store_pending_owner_secret_key(&server_kc, pen.group_id, 1, &owner_sk)
+        .unwrap();
+    if let Some(owner_kem) =
+        hogman_cli::ops::load_owner_kem_keypair_opt(&owner_kc, pen.group_id).unwrap()
+    {
+        hogman_cli::ops::store_pending_owner_kem_keypair(&server_kc, pen.group_id, 1, &owner_kem)
+            .unwrap();
+    }
+
+    let mut store_sync = ClientStore::open(server_dir.clone()).unwrap();
+    let mut store_wipe = ClientStore::open(server_dir.clone()).unwrap();
+    let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
+    assert!(rec.is_host, "server joiner should have is_host=true");
+    assert_eq!(rec.head_seq, 0, "server joiner should not have synced yet");
+
+    let prepared =
+        hogman_cli::ops::prepare_pen_sync(&store_sync, &server_kc, "race-srv", None, true).unwrap();
+    let fetched = hogman_cli::ops::fetch_pen_sync_network(&prepared)
+        .await
+        .unwrap();
+
+    let report =
+        hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &server_kc, &rec, false, true)
+            .expect("wipe should succeed");
+    assert_eq!(report.remaining_pens, 0);
+
+    let err = hogman_cli::ops::apply_pen_sync_result(
+        &mut store_sync,
+        &server_kc,
+        &prepared,
+        fetched,
+        false,
+        false,
+    )
+    .expect_err("server first sync must fail closed after wipe");
+    assert!(
+        err.to_string().contains("not found"),
+        "unexpected error: {err}"
+    );
+
+    assert_all_six_pen_slots_wiped(&server_dir, pen.group_id);
+    assert!(
+        server_kc
+            .load_secret(&KeychainSlot::device_transport_master_seed())
+            .unwrap()
+            .is_none(),
+        "master seed must NOT be regenerated after wipe"
+    );
+    assert!(
+        !server_dir.join("hostd.json").exists(),
+        "hostd.json must NOT exist"
+    );
+    assert!(
+        !server_dir.join("hostd.key").exists(),
+        "hostd.key must NOT exist"
+    );
+    assert!(
+        !server_dir
+            .join("logs")
+            .join(format!("{}.json", pen.group_id_hex))
+            .exists(),
+        "logs/<gid>.json must NOT exist"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_init_hostd_config_on_stale_store_after_wipe_fails_closed() {
+    let tmp = make_temp_dir("wipe-race-hostd-init");
+    let owner_dir = tmp.join("owner");
+    let member_dir = tmp.join("member");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "race-hostd", "alice").await;
+    enroll_member(
+        &owner_dir,
+        &member_dir,
+        &reg_url,
+        "race-hostd",
+        "bob",
+        "bob-host",
+    )
+    .await;
+
+    let mut store_stale = ClientStore::open(member_dir.clone()).unwrap();
+    let mut store_wipe = ClientStore::open(member_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
+
+    let report = hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
+        .expect("wipe should succeed");
+    assert_eq!(report.remaining_pens, 0);
+    assert!(report.master_seed_wiped);
+
+    let hostd_json = member_dir.join("hostd.json");
+    let hostd_key = member_dir.join("hostd.key");
+    let err = hogman_cli::ops::init_hostd_config(
+        &mut store_stale,
+        &kc,
+        hogman_cli::ops::InitHostdConfigRequest {
+            pen: "race-hostd".to_owned(),
+            out_path: hostd_json.clone(),
+            key_out_path: hostd_key.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: true,
+        },
+    )
+    .expect_err("init_hostd_config must fail closed after wipe");
+    assert!(
+        err.to_string().contains("not found"),
+        "unexpected error: {err}"
+    );
+    assert!(!hostd_json.exists(), "hostd.json must NOT be written");
+    assert!(!hostd_key.exists(), "hostd.key must NOT be written");
+    assert!(
+        kc.load_secret(&KeychainSlot::device_transport_master_seed())
+            .unwrap()
+            .is_none(),
+        "device transport master seed must NOT be regenerated by init_hostd_config"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_persist_pending_op_if_pen_active_after_wipe_fails_closed() {
+    let tmp = make_temp_dir("wipe-race-pending-op");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "race-pending", "alice").await;
+    let mut store_stale = ClientStore::open(owner_dir.clone()).unwrap();
+    let mut store_wipe = ClientStore::open(owner_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
+
+    let state = store_stale
+        .load_pen_authority_log(&pen.group_id)
+        .unwrap()
+        .expect("authority log present");
+    let entry = state.entry(1).expect("genesis entry present").clone();
+
+    hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
+        .expect("wipe should succeed");
+
+    let err = store_stale
+        .persist_pending_op_if_pen_active(&entry)
+        .expect_err("persist_pending_op_if_pen_active must fail closed after wipe");
+    assert!(
+        err.to_string().contains("not found"),
+        "unexpected error: {err}"
+    );
+    assert_no_pending_ops_for_pen(&owner_dir, pen.group_id);
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_after_kick() {
+    let tmp = make_temp_dir("s-gmk-notice");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let carol_dir = tmp.join("carol");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let pen = init_pen(&owner_dir, &reg_url, "sgmk-pen", "alice").await;
+    enroll_member(&owner_dir, &bob_dir, &reg_url, "sgmk-pen", "bob", "bob-dev").await;
+    enroll_member(
+        &owner_dir,
+        &carol_dir,
+        &reg_url,
+        "sgmk-pen",
+        "carol",
+        "carol-dev",
+    )
+    .await;
+
+    // Bob leaves via `hogman leave` (SelfRevokeDevice does not rotate GMK).
+    let bob_leave = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "leave", "sgmk-pen", "-y"],
+        None,
+    )
+    .await;
+    assert_eq!(bob_leave["revoked_on_registry"], true);
+
+    // Owner sync (JSON + plain) and status (JSON + plain) MUST surface the GMK notice.
+    let owner_sync_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "sgmk-pen",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(owner_sync_json["self_revokes_since_gmk_rotation"], 1);
+
+    let (ok_sync, sync_stdout, sync_stderr) = run_hogman(
+        &owner_dir,
+        &["--allow-insecure-http", "sync", "--pen", "sgmk-pen"],
+        None,
+    )
+    .await;
+    assert!(ok_sync, "owner sync failed: {sync_stderr}");
+    assert!(
+        sync_stdout.contains("self-revocation since the last GMK rotation"),
+        "expected GMK rotation notice in owner sync output, got:\n{sync_stdout}"
+    );
+
+    let owner_status_json =
+        run_hogman_json(&owner_dir, &["--json", "status", "--pen", "sgmk-pen"], None).await;
+    assert_eq!(
+        owner_status_json["pens"][0]["self_revokes_since_gmk_rotation"],
+        1
+    );
+
+    let (ok_status, status_stdout, status_stderr) =
+        run_hogman(&owner_dir, &["status", "--pen", "sgmk-pen"], None).await;
+    assert!(ok_status, "owner status failed: {status_stderr}");
+    assert!(
+        status_stdout.contains("self-revocation since the last GMK rotation"),
+        "expected GMK rotation notice in owner status output, got:\n{status_stdout}"
+    );
+
+    // Non-owner member (Carol) MUST NOT see the owner-only GMK notice.
+    let carol_sync_json = run_hogman_json(
+        &carol_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "sgmk-pen",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        carol_sync_json
+            .get("self_revokes_since_gmk_rotation")
+            .is_none(),
+        "non-owner sync must not emit owner-only self_revokes_since_gmk_rotation: {carol_sync_json}"
+    );
+    let carol_status_json =
+        run_hogman_json(&carol_dir, &["--json", "status", "--pen", "sgmk-pen"], None).await;
+    assert!(
+        carol_status_json["pens"][0]
+            .get("self_revokes_since_gmk_rotation")
+            .is_none(),
+        "non-owner status must not emit owner-only self_revokes_since_gmk_rotation: {carol_status_json}"
+    );
+
+    // Owner kicks Carol (RevokeDevice rotates GMK) -> counter drops back to 0.
+    let carol_store = ClientStore::open_readonly(carol_dir.clone()).unwrap();
+    let carol_pk = carol_store.get_pen(&pen.group_id).unwrap().device_pubkey;
+    run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "sgmk-pen",
+            "--device",
+            &carol_pk.to_hex(),
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    let mut owner_store_mut = ClientStore::open(owner_dir.clone()).unwrap();
+    let post_kick_state = owner_store_mut
+        .load_pen_authority_log(&pen.group_id)
+        .unwrap()
+        .expect("authority log present");
+    assert_eq!(
+        hogman_cli::ops::count_self_revokes_since_last_gmk_rotation(&post_kick_state),
+        0,
+        "GMK-rotating kick must reset self-revoke counter to 0"
+    );
+
+    let owner_status_after =
+        run_hogman_json(&owner_dir, &["--json", "status", "--pen", "sgmk-pen"], None).await;
+    assert!(
+        owner_status_after["pens"][0]
+            .get("self_revokes_since_gmk_rotation")
+            .is_none(),
+        "owner status must omit self_revokes_since_gmk_rotation after GMK rotation: {owner_status_after}"
+    );
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

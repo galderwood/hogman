@@ -13,6 +13,7 @@
 pub mod app;
 pub mod commands;
 pub mod door;
+pub mod osc8;
 pub mod render;
 pub mod sanitize;
 pub mod state;

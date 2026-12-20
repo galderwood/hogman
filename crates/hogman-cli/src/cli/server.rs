@@ -37,6 +37,7 @@ pub async fn execute_server_with_io<IO: ApprovePromptIo>(
         state_dir: state_dir.to_path_buf(),
         using_default_state_dir: false,
         json,
+        verbose: false,
         allow_insecure_http,
         config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
     };

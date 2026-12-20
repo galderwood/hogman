@@ -2,7 +2,7 @@
 //! `cert_status.json` (`#4441`, `#4442`, `#4447`, `#4450`).
 //!
 //! Schema mirrors `hogman_hostd::config::CertStatusFile` byte-for-byte in JSON so
-//! `hogman share`, `hogman share list`, `hogman doctor`, and the Local Admin UI can
+//! `hogman share`, `hogman share list`, `hogman doctor`, and `hogman vt100` can
 //! inspect live HTTPS certificate state without a control socket.
 
 use std::collections::BTreeMap;
@@ -51,10 +51,19 @@ pub struct CertStatusFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ShareCertStatus {
-    Ready { issued_at_unix: i64 },
-    Minting { started_at_unix: i64 },
-    RateLimited { retry_after_unix: i64, scope: String },
-    Error { message: String },
+    Ready {
+        issued_at_unix: i64,
+    },
+    Minting {
+        started_at_unix: i64,
+    },
+    RateLimited {
+        retry_after_unix: i64,
+        scope: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 impl ShareCertStatus {
@@ -81,7 +90,7 @@ impl ShareCertStatus {
     }
 
     /// Formats a concise human-readable status label for `hogman share list`, `hogman doctor`,
-    /// and the Local Admin UI (`AdminShareView`).
+    /// and daemon status snapshots (`AdminShareView`).
     pub fn display_summary(&self, now_unix: i64) -> String {
         match self {
             Self::Ready { .. } => "ready".to_owned(),

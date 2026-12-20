@@ -4,13 +4,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{AuthorityState, GroupId, SubPenId};
 
-use crate::admin_ui::{
-    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
-    AdminPenView, AdminShareView, AdminSubPenView,
-};
 use crate::native_host::{
     MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
     NativeHostSnapshot, NativePenEntry, NativeShareEntry,
@@ -19,6 +17,85 @@ use crate::ops;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 use super::autorenew::collect_expiring_cert_grants;
+
+/// Read-only dashboard snapshot of live pen state and membership.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDashboardSnapshot {
+    pub pens: Vec<AdminPenView>,
+    pub applied_mutations: Vec<String>,
+}
+
+/// Pen summary included in [`AdminDashboardSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPenView {
+    pub pen_slug: String,
+    pub pen_apex: String,
+    pub pen_name: String,
+    pub status: String,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub head_seq: u64,
+    pub proxy_port: Option<u16>,
+    pub members: Vec<AdminMemberView>,
+    pub subpens: Vec<AdminSubPenView>,
+    pub shares: Vec<AdminShareView>,
+    /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
+    #[serde(default)]
+    pub expiring_cert_grants: Vec<AdminExpiringGrantView>,
+    /// Recent local automatic `CertGrant` renewal audit entries (`#4416`).
+    #[serde(default)]
+    pub auto_renew_audit: Vec<AdminAutoRenewAuditView>,
+}
+
+/// Soon-expiring (`<= 14d`) active host `CertGrant` entry (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminExpiringGrantView {
+    pub grant_id_hex: String,
+    pub host_pubkey_hex: String,
+    pub scope: String,
+    pub expires_at_unix: i64,
+    pub remaining_secs: i64,
+}
+
+/// Recent automatic `CertGrant` renewal audit entry (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAutoRenewAuditView {
+    pub timestamp_unix: i64,
+    pub old_grant_id_hex: String,
+    pub new_grant_id_hex: String,
+    pub host_pubkey_hex: String,
+    pub scope: String,
+    pub expires_at_unix: i64,
+}
+
+/// Member summary included in [`AdminPenView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminMemberView {
+    pub handle: String,
+    pub device_name: String,
+    pub device_pubkey_hex: String,
+    pub is_host: bool,
+}
+
+/// Sub-Pen summary included in [`AdminPenView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSubPenView {
+    pub slug: String,
+    pub name: String,
+    pub member_count: usize,
+}
+
+/// Share summary included in [`AdminPenView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminShareView {
+    pub share_slug: String,
+    pub subpen_slug: Option<String>,
+    pub fqdn: String,
+    pub display_name: String,
+    /// Optional validated HTTPS certificate status read from `0600` `cert_status.json` (`#4441`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_status: Option<String>,
+}
 
 /// Builds a populated [`AdminDashboardSnapshot`] from `store`, merging persisted verified
 /// Layer-0 `AuthorityState` membership/Sub-Pen data with each pen's decrypted

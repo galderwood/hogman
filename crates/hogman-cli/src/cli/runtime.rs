@@ -1,11 +1,10 @@
 //! Long-running client runtime and diagnostics command handlers:
-//! `daemon`, `admin`, `native-host`, `game`, and `doctor`.
+//! `daemon`, `native-host`, `game`, and `doctor`.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
@@ -19,19 +18,9 @@ use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, derive_pen_transport
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
-use crate::admin_ui::{
-    ActionFuture, AddShareActionRequest, AdminActionExecutor, AdminActionPromptInput,
-    AdminDashboardSnapshot, AdminUiConfig, AdminUiServer, ApproveInviteActionRequest,
-    CreateInviteActionRequest, CreateInviteActionResponse, CreateSubpenActionRequest,
-    DEFAULT_AUTO_LAUNCH_TTL, DEFAULT_PAIRING_TTL, IssueCertGrantActionRequest,
-    OwnerMutationRequest, PreparedAdminPrompt, RemoveShareActionRequest, SyncPenActionRequest,
-    TerminalOwnerConfirmGate,
-};
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
-use crate::daemon::{
-    DaemonConfig, DaemonRuntime, LiveAdminActionExecutor, build_admin_dashboard_snapshot,
-};
+use crate::daemon::{DaemonConfig, DaemonRuntime};
 use crate::doctor::{DoctorConfig, run_doctor};
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
@@ -43,10 +32,7 @@ use crate::native_host::{
 };
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::ServiceEnv;
-use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, bump_admin_logout_epoch,
-    validate_control_plane_url,
-};
+use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
 
 use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
 
@@ -231,25 +217,6 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
     }
 }
 
-/// Formats the Admin UI pairing code notice, suppressing the pairing code whenever stdout is
-/// not an interactive terminal so pairing secrets never land in launchd/systemd service logs.
-pub(crate) fn render_pairing_code_notice(
-    code: &str,
-    ttl_secs: Option<u64>,
-    stdout_is_tty: bool,
-) -> String {
-    if !stdout_is_tty {
-        return "Pairing code suppressed on non-TTY stdout".to_owned();
-    }
-    match ttl_secs {
-        Some(ttl) => format!("Single-use pairing code (TTL {ttl}s): {code}"),
-        None => format!("Pairing code:   {code}"),
-    }
-}
-
-/// Polling interval used by standalone `hogman admin` to refresh live daemon proxy ports.
-const ADMIN_DAEMON_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
 /// Constructs the platform-appropriate read-only daemon IPC snapshot client for `sock_path`.
 fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
     #[cfg(unix)]
@@ -265,7 +232,7 @@ fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
 }
 
 /// Maps active (`up && port >= 1024`) entries from a live [`NativeHostSnapshot`] onto
-/// `ClientStore` pen [`GroupId`]s so standalone `hogman admin` reflects live running daemon proxies.
+/// `ClientStore` pen [`GroupId`]s so callers reflect live running daemon proxies.
 pub(crate) fn proxy_ports_from_native_snapshot(
     store: &ClientStore,
     snap: &NativeHostSnapshot,
@@ -293,326 +260,6 @@ pub(crate) async fn fetch_live_daemon_proxy_ports(
         Ok(Ok(snap)) => proxy_ports_from_native_snapshot(store, &snap),
         _ => HashMap::new(),
     }
-}
-
-/// Builds a standalone [`AdminDashboardSnapshot`] combining `ClientStore` state with live
-/// daemon proxy ports queried over `source` (falling back to empty ports if daemon is stopped).
-pub(crate) async fn build_standalone_admin_snapshot(
-    state_dir: &Path,
-    source: &dyn DaemonSnapshotSource,
-) -> anyhow::Result<AdminDashboardSnapshot> {
-    let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let proxy_ports = fetch_live_daemon_proxy_ports(&store, source).await;
-    Ok(build_admin_dashboard_snapshot(&mut store, &proxy_ports))
-}
-
-/// Returns `true` when `hogman admin` should write the one-shot `0600` launcher HTML and
-/// open the desktop browser automatically.
-pub(crate) fn should_auto_open_admin_browser(
-    no_open: bool,
-    stdout_is_tty: bool,
-    ssh_connection: Option<&OsStr>,
-    ssh_tty: Option<&OsStr>,
-) -> bool {
-    if no_open || !stdout_is_tty {
-        return false;
-    }
-    let in_ssh =
-        ssh_connection.is_some_and(|v| !v.is_empty()) || ssh_tty.is_some_and(|v| !v.is_empty());
-    !in_ssh
-}
-
-fn open_launch_file_in_browser(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
-    #[cfg(windows)]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "OS browser launcher exited with status {status}"
-        )))
-    }
-}
-
-/// Wraps [`LiveAdminActionExecutor`] in standalone `hogman admin` mode so every completed
-/// action refreshes `AdminUiServer` with live proxy ports queried from `daemon.sock`.
-struct StandaloneProxyAwareExecutor {
-    inner: LiveAdminActionExecutor,
-    state_dir: PathBuf,
-    source: Arc<dyn DaemonSnapshotSource>,
-    admin_ui: RwLock<Option<Arc<AdminUiServer>>>,
-}
-
-impl std::fmt::Debug for StandaloneProxyAwareExecutor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StandaloneProxyAwareExecutor")
-            .field("state_dir", &self.state_dir)
-            .finish()
-    }
-}
-
-impl StandaloneProxyAwareExecutor {
-    fn new(
-        state_dir: PathBuf,
-        allow_insecure_http: bool,
-        source: Arc<dyn DaemonSnapshotSource>,
-    ) -> Self {
-        Self {
-            inner: LiveAdminActionExecutor::standalone(state_dir.clone(), allow_insecure_http),
-            state_dir,
-            source,
-            admin_ui: RwLock::new(None),
-        }
-    }
-
-    fn attach_admin_ui(&self, server: Arc<AdminUiServer>) {
-        *self.admin_ui.write().expect("admin_ui lock poisoned") = Some(server);
-    }
-
-    async fn refresh_live(&self) {
-        let srv_opt = self
-            .admin_ui
-            .read()
-            .expect("admin_ui lock poisoned")
-            .clone();
-        if let Some(srv) = srv_opt
-            && let Ok(snap) =
-                build_standalone_admin_snapshot(&self.state_dir, self.source.as_ref()).await
-        {
-            srv.update_snapshot(snap).await;
-        }
-    }
-}
-
-impl AdminActionExecutor for StandaloneProxyAwareExecutor {
-    fn prepare_action_prompt<'a>(
-        &'a self,
-        input: AdminActionPromptInput<'a>,
-    ) -> ActionFuture<'a, PreparedAdminPrompt> {
-        self.inner.prepare_action_prompt(input)
-    }
-
-    fn create_invite(
-        &self,
-        req: CreateInviteActionRequest,
-    ) -> ActionFuture<'_, CreateInviteActionResponse> {
-        Box::pin(async move {
-            let res = self.inner.create_invite(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn approve_invite(
-        &self,
-        req: ApproveInviteActionRequest,
-    ) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.approve_invite(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn create_subpen(&self, req: CreateSubpenActionRequest) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.create_subpen(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn add_share(&self, req: AddShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.add_share(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn remove_share(&self, req: RemoveShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.remove_share(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn issue_cert_grant(
-        &self,
-        req: IssueCertGrantActionRequest,
-    ) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.issue_cert_grant(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn sync_pen(&self, req: SyncPenActionRequest) -> ActionFuture<'_, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.sync_pen(req).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-
-    fn execute_owner_mutation<'a>(
-        &'a self,
-        mutation: &'a OwnerMutationRequest,
-    ) -> ActionFuture<'a, serde_json::Value> {
-        Box::pin(async move {
-            let res = self.inner.execute_owner_mutation(mutation).await?;
-            self.refresh_live().await;
-            Ok(res)
-        })
-    }
-}
-
-pub(super) async fn run_admin(
-    ctx: &CliContext,
-    default_sock: PathBuf,
-    pairing_ttl_secs: u64,
-    logout_all: bool,
-    no_open: bool,
-) -> anyhow::Result<()> {
-    if logout_all {
-        let logout_epoch = bump_admin_logout_epoch(&ctx.state_dir)?;
-        if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "logout_epoch": logout_epoch,
-                }))?
-            );
-        } else {
-            println!(
-                "Invalidated all active Local Admin UI sessions (logout_epoch={logout_epoch})."
-            );
-        }
-        return Ok(());
-    }
-
-    let source = daemon_snapshot_source(default_sock);
-    let snapshot = build_standalone_admin_snapshot(&ctx.state_dir, source.as_ref()).await?;
-    let executor = Arc::new(StandaloneProxyAwareExecutor::new(
-        ctx.state_dir.clone(),
-        ctx.allow_insecure_http,
-        Arc::clone(&source),
-    ));
-    let server = Arc::new(
-        AdminUiServer::start(AdminUiConfig {
-            pairing_ttl: Duration::from_secs(pairing_ttl_secs.max(10)),
-            state_dir: Some(ctx.state_dir.clone()),
-            owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
-            initial_snapshot: snapshot,
-            action_executor: Some(Arc::clone(&executor) as _),
-            ..AdminUiConfig::default()
-        })
-        .await?,
-    );
-    executor.attach_admin_ui(Arc::clone(&server));
-
-    // Periodically refresh live daemon proxy ports so the dashboard badge stays accurate.
-    let watcher_cancel = CancellationToken::new();
-    let watcher_task = {
-        let watch_state_dir = ctx.state_dir.clone();
-        let watch_source = Arc::clone(&source);
-        let watch_server = Arc::clone(&server);
-        let cancel = watcher_cancel.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(ADMIN_DAEMON_POLL_INTERVAL);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Ok(next_snap) =
-                            build_standalone_admin_snapshot(&watch_state_dir, watch_source.as_ref())
-                                .await
-                            && next_snap.pens != watch_server.current_snapshot().pens
-                        {
-                            watch_server.update_snapshot(next_snap).await;
-                        }
-                    }
-                }
-            }
-        })
-    };
-
-    let stdout_is_tty = std::io::stdout().is_terminal();
-    let try_open = should_auto_open_admin_browser(
-        no_open,
-        stdout_is_tty,
-        std::env::var_os("SSH_CONNECTION").as_deref(),
-        std::env::var_os("SSH_TTY").as_deref(),
-    );
-    let mut opened_in_browser = false;
-    if try_open {
-        match server.create_auto_launch_file(&ctx.state_dir, DEFAULT_AUTO_LAUNCH_TTL) {
-            Ok(launch_path) => match open_launch_file_in_browser(&launch_path) {
-                Ok(()) => {
-                    opened_in_browser = true;
-                }
-                Err(err) => {
-                    server.cleanup_launch_file();
-                    tracing::debug!(%err, "failed to launch desktop browser for Local Admin UI");
-                }
-            },
-            Err(err) => {
-                tracing::debug!(%err, "failed creating auto-launch HTML for Local Admin UI");
-            }
-        }
-    }
-
-    if opened_in_browser {
-        println!(
-            "Hogman V2 Local Admin UI: {} (opened in browser)",
-            server.url()
-        );
-    } else {
-        println!("Hogman V2 Local Admin UI: {}", server.url());
-        println!(
-            "{}",
-            render_pairing_code_notice(
-                server.initial_pairing_code(),
-                Some(pairing_ttl_secs),
-                stdout_is_tty,
-            )
-        );
-    }
-    println!("Press Ctrl-C to stop.");
-    wait_for_shutdown_signal().await;
-    watcher_cancel.cancel();
-    let _ = watcher_task.await;
-    server.shutdown_ref().await;
-    Ok(())
 }
 
 pub(super) async fn run_doctor_cmd(
@@ -815,7 +462,6 @@ pub(super) async fn run_daemon(
     ctx: &CliContext,
     default_sock: PathBuf,
     socket: Option<PathBuf>,
-    admin: bool,
 ) -> anyhow::Result<()> {
     let sock_path = socket.unwrap_or(default_sock);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
@@ -824,8 +470,8 @@ pub(super) async fn run_daemon(
 
     let daemon = Arc::new(DaemonRuntime::start(cfg).await?);
 
-    let initial_admin_snap = daemon.current_admin_snapshot().await;
-    for pen in &initial_admin_snap.pens {
+    let initial_snap = daemon.current_admin_snapshot().await;
+    for pen in &initial_snap.pens {
         match pen.proxy_port {
             Some(port) => println!(
                 "Pen '{}' ({}.{}) proxy listening on 127.0.0.1:{port}",
@@ -836,35 +482,6 @@ pub(super) async fn run_daemon(
                 pen.pen_slug, pen.pen_slug, pen.pen_apex, pen.status
             ),
         }
-    }
-
-    if admin {
-        let executor = Arc::new(LiveAdminActionExecutor::for_daemon(
-            ctx.state_dir.clone(),
-            ctx.allow_insecure_http,
-            Arc::clone(&daemon),
-        ));
-        let admin_srv = Arc::new(
-            AdminUiServer::start(AdminUiConfig {
-                pairing_ttl: DEFAULT_PAIRING_TTL,
-                state_dir: Some(ctx.state_dir.clone()),
-                owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
-                initial_snapshot: initial_admin_snap,
-                action_executor: Some(executor),
-                ..AdminUiConfig::default()
-            })
-            .await?,
-        );
-        println!("Local Admin UI: {}", admin_srv.url());
-        println!(
-            "{}",
-            render_pairing_code_notice(
-                admin_srv.initial_pairing_code(),
-                None,
-                std::io::stdout().is_terminal(),
-            )
-        );
-        daemon.attach_admin_ui(admin_srv).await;
     }
 
     println!(

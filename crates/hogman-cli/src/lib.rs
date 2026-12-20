@@ -1,17 +1,13 @@
 //! Hogman V2 desktop client library: hardened blind `CONNECT` PQ SNI-pinning proxy,
-//! direct `http://127.0.0.1:<ephemeral>/` pairing-code Admin UI with pre-`hyper`
-//! streaming `Cookie:` discard filter, read-only Native Messaging host, static 1-line
-//! PAC generator, client state/keychain/quarantine store, direct-only game tunnel
-//! client, and `hogman doctor` diagnostics.
+//! read-only Native Messaging host, static 1-line PAC generator, client state/keychain/
+//! quarantine store, direct-only game tunnel client, and `hogman doctor` diagnostics.
 
 #![forbid(unsafe_code)]
 
-pub mod admin_ui;
 pub mod blind_proxy;
 pub mod browser_setup;
 pub mod cli;
 pub mod config;
-pub mod cookie_filter;
 pub mod daemon;
 pub mod doctor;
 pub mod game_client;

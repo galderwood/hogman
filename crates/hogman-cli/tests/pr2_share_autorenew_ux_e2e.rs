@@ -1,6 +1,6 @@
 //! End-to-end integration test suite for PR 2 (Client + Host UX, 1-command `hogman share`,
 //! `cert_status.json`, automatic 90-day `CertGrant` issuance & renewal, Sub-Pen `<pen>/<subpen>`,
-//! handle-based `kick` / `issue-grant`, `game connect <share>`, and `admin --logout-all`).
+//! handle-based `kick` / `issue-grant`, and `game connect <share>`).
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,6 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use hogman_cli::admin_ui::{AdminUiConfig, AdminUiServer};
 use hogman_cli::cli::{
     ApprovePromptIo, SubpenCommand, execute_approve_with_options_io, execute_kick_with_io,
     execute_subpen_with_io,
@@ -1718,71 +1717,5 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     drop(occupied_advisory);
     drop(backend_tcp);
     registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-// ============================================================================
-// 7. `hogman admin --logout-all` immediately invalidates active Admin UI session
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_admin_logout_all_cli_invalidates_active_admin_ui_session() {
-    let tmp = make_temp_dir("admin-logout-all");
-    let server = AdminUiServer::start(AdminUiConfig {
-        state_dir: Some(tmp.clone()),
-        ..AdminUiConfig::default()
-    })
-    .await
-    .expect("start AdminUiServer");
-
-    let base_url = server.url();
-    let origin = base_url.trim_end_matches('/').to_owned();
-    let pairing_code = server.initial_pairing_code().to_owned();
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
-    // 1. Pair via POST /api/login and obtain Bearer token.
-    let pair_resp = http
-        .post(format!("{origin}/api/login"))
-        .header("Origin", &origin)
-        .header("Sec-Fetch-Site", "same-origin")
-        .json(&serde_json::json!({ "code": pairing_code }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(pair_resp.status(), 200);
-    let pair_json: Value = pair_resp.json().await.unwrap();
-    let token = pair_json["token"].as_str().unwrap().to_owned();
-
-    // Verify Bearer token works before `--logout-all`.
-    let status_before = http
-        .get(format!("{origin}/api/status"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status_before.status(), 200);
-
-    // 2. Run `hogman admin --logout-all` CLI!
-    let logout_out = run_hogman_json(&tmp, &["--json", "admin", "--logout-all"]).await;
-    assert_eq!(logout_out["ok"], true);
-    assert_eq!(logout_out["logout_epoch"], 1);
-
-    // 3. Previously active Bearer session MUST immediately be rejected with 401!
-    let status_after = http
-        .get(format!("{origin}/api/status"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        status_after.status(),
-        401,
-        "hogman admin --logout-all must immediately invalidate active Admin UI Bearer sessions"
-    );
-
-    server.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

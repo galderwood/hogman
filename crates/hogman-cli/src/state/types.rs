@@ -357,7 +357,7 @@ const fn default_auto_renew_ttl_days() -> u64 {
 
 /// Strictly local `0600` owner/SubPenAdmin auto-renew grant entry (`#4402`, `#4416`, `#4433`).
 ///
-/// NEVER populated from `hogman-registry` or the Local Admin UI — written strictly by local
+/// NEVER populated from `hogman-registry` — written strictly by local
 /// owner/SubPenAdmin CLI flows (`approve --server` / `subpen add` for servers unless
 /// `--no-auto-renew` is passed, or explicit `issue-grant --auto-renew` opt-in). Preserves
 /// the original grant's `ttl_days` (`1..=90`) so renewals never widen short-TTL grants.

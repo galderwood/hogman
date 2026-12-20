@@ -96,15 +96,56 @@ pub fn prompt_pen_name_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Resu
     Ok(entered.to_owned())
 }
 
+/// Interactive `Your handle:` / `Your handle [<default>]:` prompt for `hogman init` /
+/// `hogman join` (normalizes & validates via [`normalize_member_handle`]).
+///
+/// When `default_handle` is `Some(d)`, displays `sanitize_cli_display(d)` in brackets and accepts
+/// `normalize_member_handle(d)?` on empty Enter (failing closed if invalid). When `None`, prompts
+/// `"Your handle: "` with no default.
+pub fn prompt_handle_with_default_io<IO: ApprovePromptIo>(
+    default_handle: Option<&str>,
+    io: &mut IO,
+) -> anyhow::Result<String> {
+    match default_handle {
+        Some(default) => {
+            io.write_prompt(&format!(
+                "Your handle [{}]: ",
+                sanitize_cli_display(default)
+            ))?;
+            let Some(line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let entered = strip_line_endings(&line);
+            if entered.is_empty() {
+                return Ok(normalize_member_handle(default)?);
+            }
+            Ok(normalize_member_handle(entered)?)
+        }
+        None => {
+            io.write_prompt("Your handle: ")?;
+            let Some(line) = io.read_line()? else {
+                bail!("canceled (EOF)");
+            };
+            let entered = strip_line_endings(&line);
+            Ok(normalize_member_handle(entered)?)
+        }
+    }
+}
+
 /// Interactive `Your handle:` prompt for `hogman init` / `hogman join`
 /// (normalizes & validates via [`normalize_member_handle`]).
 pub fn prompt_handle_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
-    io.write_prompt("Your handle: ")?;
-    let Some(line) = io.read_line()? else {
-        bail!("canceled (EOF)");
-    };
-    let entered = strip_line_endings(&line);
-    Ok(normalize_member_handle(entered)?)
+    prompt_handle_with_default_io(None, io)
+}
+
+/// Normalizes an OS username (`USER` / `LOGNAME` / `USERNAME`) into a suggested default handle
+/// for interactive `hogman init`. Returns `None` if absent, empty, invalid, or `"owner"`.
+pub fn propose_default_handle_from_os_user(raw: Option<&str>) -> Option<String> {
+    let norm = normalize_member_handle(raw?).ok()?;
+    if norm == "owner" {
+        return None;
+    }
+    Some(norm)
 }
 
 /// Interactive `Device name` prompt handling all [`DefaultDeviceNameProposal`] variants without
@@ -436,5 +477,106 @@ mod tests {
             read_bounded_secret_line(Cursor::new(huge_no_nl.as_bytes()), MAX_SECRET_LINE_BYTES)
                 .expect_err("unterminated line exceeding cap must fail without truncating");
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
+
+    struct ScriptedIo {
+        prompts: String,
+        replies: std::collections::VecDeque<Option<String>>,
+    }
+
+    impl ScriptedIo {
+        fn new(replies: impl IntoIterator<Item = Option<&'static str>>) -> Self {
+            Self {
+                prompts: String::new(),
+                replies: replies.into_iter().map(|r| r.map(str::to_owned)).collect(),
+            }
+        }
+    }
+
+    impl ApprovePromptIo for ScriptedIo {
+        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(self.replies.pop_front().flatten())
+        }
+
+        fn write_output(&mut self, _text: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prompt_handle_with_default_io_handles_default_override_invalid_and_none() {
+        // Enter accepts valid default.
+        let mut io_accept = ScriptedIo::new([Some("\n")]);
+        let got = prompt_handle_with_default_io(Some("Alice"), &mut io_accept)
+            .expect("empty enter accepts default");
+        assert_eq!(got, "alice");
+        assert_eq!(io_accept.prompts, "Your handle [Alice]: ");
+
+        // Explicit input overrides default.
+        let mut io_override = ScriptedIo::new([Some("  Bob_1 \r\n")]);
+        let got = prompt_handle_with_default_io(Some("alice"), &mut io_override)
+            .expect("explicit input overrides default");
+        assert_eq!(got, "bob_1");
+        assert_eq!(io_override.prompts, "Your handle [alice]: ");
+
+        // Control chars in default are escaped in prompt.
+        let mut io_escape = ScriptedIo::new([Some("carol\n")]);
+        let got = prompt_handle_with_default_io(Some("a\x1b[31m"), &mut io_escape)
+            .expect("valid override succeeds");
+        assert_eq!(got, "carol");
+        assert!(!io_escape.prompts.contains('\x1b'));
+        assert!(io_escape.prompts.contains("\\u{1b}"));
+
+        // Invalid default fails closed on empty Enter.
+        let mut io_invalid = ScriptedIo::new([Some("\n")]);
+        let err = prompt_handle_with_default_io(Some("bad handle!"), &mut io_invalid)
+            .expect_err("invalid default must fail closed on empty enter");
+        assert!(err.to_string().contains("member handle"));
+
+        // `None` preserves exact existing `"Your handle: "` prompt.
+        let mut io_none = ScriptedIo::new([Some("dana\n")]);
+        let got = prompt_handle_with_default_io(None, &mut io_none).expect("none prompt succeeds");
+        assert_eq!(got, "dana");
+        assert_eq!(io_none.prompts, "Your handle: ");
+
+        // Empty Enter with `None` fails closed.
+        let mut io_none_empty = ScriptedIo::new([Some("\n")]);
+        assert!(prompt_handle_with_default_io(None, &mut io_none_empty).is_err());
+
+        // `prompt_handle_with_io` keeps exact existing behavior.
+        let mut io_delegate = ScriptedIo::new([Some("eve\n")]);
+        let got = prompt_handle_with_io(&mut io_delegate).expect("delegate succeeds");
+        assert_eq!(got, "eve");
+        assert_eq!(io_delegate.prompts, "Your handle: ");
+    }
+
+    #[test]
+    fn propose_default_handle_from_os_user_normalizes_and_rejects_invalid_or_owner() {
+        assert_eq!(
+            propose_default_handle_from_os_user(Some("  Alice_42 \n")),
+            Some("alice_42".to_owned())
+        );
+        assert_eq!(propose_default_handle_from_os_user(None), None);
+        assert_eq!(propose_default_handle_from_os_user(Some("")), None);
+        assert_eq!(propose_default_handle_from_os_user(Some("   \t  ")), None);
+        assert_eq!(propose_default_handle_from_os_user(Some("owner")), None);
+        assert_eq!(propose_default_handle_from_os_user(Some("OWNER")), None);
+        assert_eq!(
+            propose_default_handle_from_os_user(Some("invalid user!")),
+            None
+        );
+        assert_eq!(
+            propose_default_handle_from_os_user(Some("alice\nbob")),
+            None
+        );
+        assert_eq!(
+            propose_default_handle_from_os_user(Some("-leading-dash")),
+            None
+        );
     }
 }

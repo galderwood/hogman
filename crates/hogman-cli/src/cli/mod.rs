@@ -84,6 +84,7 @@ pub(crate) struct CliContext {
     pub(crate) state_dir: PathBuf,
     pub(crate) using_default_state_dir: bool,
     pub(crate) json: bool,
+    pub(crate) verbose: bool,
     pub(crate) allow_insecure_http: bool,
     pub(crate) config: HogmanConfig,
 }
@@ -169,6 +170,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         state_dir,
         using_default_state_dir,
         json: cli.json,
+        verbose: cli.verbose,
         allow_insecure_http: cli.allow_insecure_http,
         config,
     };
@@ -196,7 +198,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             email,
             signup_url,
         } => {
-            Box::pin(pen::run_init(
+            Box::pin(pen::run_init_with_verbosity(
                 &ctx,
                 pen::InitCommandArgs {
                     code: code.or(code_flag),
@@ -219,6 +221,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     email,
                     signup_url,
                 },
+                ctx.verbose,
             ))
             .await
         }
@@ -367,20 +370,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             ))
             .await
         }
-        Commands::Admin {
-            pairing_ttl_secs,
-            logout_all,
-            no_open,
-        } => {
-            Box::pin(runtime::run_admin(
-                &ctx,
-                default_sock,
-                pairing_ttl_secs,
-                logout_all,
-                no_open,
-            ))
-            .await
-        }
         Commands::Doctor {
             relays,
             proxy,
@@ -457,8 +446,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             ))
             .await
         }
-        Commands::Daemon { socket, admin } => {
-            Box::pin(runtime::run_daemon(&ctx, default_sock, socket, admin)).await
+        Commands::Daemon { socket } => {
+            Box::pin(runtime::run_daemon(&ctx, default_sock, socket)).await
         }
         Commands::Vt100 { pen, refresh_secs } => {
             if ctx.json {

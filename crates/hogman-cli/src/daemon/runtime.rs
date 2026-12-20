@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
@@ -16,7 +17,6 @@ use url::Url;
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
 use hogman_net::endpoint::PenEndpointManager;
 
-use crate::admin_ui::{AdminDashboardSnapshot, AdminUiServer};
 use crate::blind_proxy::BlindConnectProxy;
 use crate::native_host::NativeHostSnapshot;
 #[cfg(unix)]
@@ -27,7 +27,9 @@ use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 use super::DaemonConfig;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
-use super::snapshots::{build_admin_dashboard_snapshot, build_native_host_snapshot};
+use super::snapshots::{
+    AdminDashboardSnapshot, build_admin_dashboard_snapshot, build_native_host_snapshot,
+};
 
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
@@ -52,7 +54,6 @@ pub(crate) struct DaemonInner {
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
     #[cfg(unix)]
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
-    admin_ui: RwLock<Option<Arc<AdminUiServer>>>,
     pub(super) cancel: CancellationToken,
 }
 
@@ -66,11 +67,70 @@ impl fmt::Debug for DaemonInner {
 }
 
 /// Live Hogman V2 desktop client daemon coordinating per-pen `iroh` endpoints,
-/// blind `CONNECT` proxies, signed registry SSE watch + periodic sync, `0600` Unix
-/// snapshot IPC, and live Local Admin UI snapshots.
+/// blind `CONNECT` proxies, signed registry SSE watch + periodic sync, and `0600` Unix
+/// snapshot IPC.
 #[derive(Debug)]
 pub struct DaemonRuntime {
     pub(crate) inner: Arc<DaemonInner>,
+}
+
+const MAX_RETIRED_ADMIN_SCAN_ENTRIES: usize = 4096;
+
+/// Best-effort, symlink-safe cleanup of files left behind by the retired Local Admin UI.
+///
+/// Uses `symlink_metadata` and removes only regular files (`file_type().is_file()`), never
+/// following symlinks or removing directories. Never fails daemon startup.
+pub(crate) fn cleanup_retired_admin_files(state_dir: &Path) {
+    let remove_regular_file = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(path = %path.display(), %err, "failed removing retired admin file");
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(path = %path.display(), %err, "failed inspecting retired admin file");
+        }
+    };
+
+    remove_regular_file(&state_dir.join("admin_logout_epoch"));
+
+    let entries = match std::fs::read_dir(state_dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(
+                path = %state_dir.display(),
+                %err,
+                "failed scanning state_dir for retired admin launch files"
+            );
+            return;
+        }
+    };
+
+    for entry in entries.take(MAX_RETIRED_ADMIN_SCAN_ENTRIES) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                warn!(
+                    path = %state_dir.display(),
+                    %err,
+                    "failed reading state_dir entry during retired admin cleanup"
+                );
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with("admin-launch-") && name.ends_with(".html") {
+            remove_regular_file(&entry.path());
+        }
+    }
 }
 
 impl DaemonRuntime {
@@ -79,6 +139,7 @@ impl DaemonRuntime {
     /// unreachable) and launching per-pen `ManagedPenEndpoint` + `BlindConnectProxy`.
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
+        cleanup_retired_admin_files(&config.state_dir);
         let initial_snap = {
             let store = ClientStore::open(config.state_dir.clone())?;
             build_native_host_snapshot(&store, &HashMap::new())
@@ -104,7 +165,6 @@ impl DaemonRuntime {
             direct_hints: RwLock::new(direct_hints),
             #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
-            admin_ui: RwLock::new(None),
             cancel: CancellationToken::new(),
         });
 
@@ -175,18 +235,6 @@ impl DaemonRuntime {
         let watcher = runtime.inner.spawn_store_watcher();
         *runtime.inner.store_watcher_task.lock().await = Some(watcher);
         Ok(runtime)
-    }
-
-    /// Attaches an [`AdminUiServer`] so every pen start, stop, sync, or Admin UI
-    /// mutation pushes live [`AdminDashboardSnapshot`] updates over WebSocket.
-    pub async fn attach_admin_ui(&self, server: Arc<AdminUiServer>) {
-        *self.inner.admin_ui.write().expect("admin_ui lock poisoned") = Some(server);
-        self.inner.publish_snapshots().await;
-    }
-
-    /// Returns the shared disk-store lock used by [`crate::daemon::LiveAdminActionExecutor`].
-    pub(crate) fn store_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.inner.store_lock)
     }
 
     /// Configures optional direct socket hints for `host_pubkey` inside `group_id`
@@ -303,8 +351,14 @@ impl DaemonRuntime {
         Ok(outcome)
     }
 
-    /// Gracefully shuts down all sync/SSE loops, proxies, `PenEndpointManager`, attached
-    /// Admin UI, and Unix snapshot server when held via `Arc<DaemonRuntime>`.
+    /// Returns the internal store mutex (test-only synchronization helper).
+    #[cfg(test)]
+    pub(crate) fn store_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.inner.store_lock)
+    }
+
+    /// Gracefully shuts down all sync/SSE loops, proxies, `PenEndpointManager`, and Unix
+    /// snapshot server when held via `Arc<DaemonRuntime>`.
     pub async fn shutdown_shared(&self) {
         self.inner.shutdown_all().await;
     }
@@ -345,17 +399,13 @@ impl DaemonInner {
 
     pub(super) async fn publish_snapshots(&self) {
         let ports = self.active_ports_map().await;
-        let (native_snap, admin_snap) = {
+        let native_snap = {
             let _guard = self.store_lock.lock().await;
             match ClientStore::open(self.config.state_dir.clone()) {
-                Ok(mut store) => {
-                    let native = build_native_host_snapshot(&store, &ports);
-                    let admin = build_admin_dashboard_snapshot(&mut store, &ports);
-                    (Some(native), Some(admin))
-                }
+                Ok(store) => Some(build_native_host_snapshot(&store, &ports)),
                 Err(err) => {
                     warn!(%err, "failed opening ClientStore while publishing daemon snapshots");
-                    (None, None)
+                    None
                 }
             }
         };
@@ -371,17 +421,6 @@ impl DaemonInner {
         }
         #[cfg(not(unix))]
         let _ = native_snap;
-
-        if let Some(admin) = admin_snap {
-            let srv_opt = self
-                .admin_ui
-                .read()
-                .expect("admin_ui lock poisoned")
-                .clone();
-            if let Some(srv) = srv_opt {
-                srv.update_snapshot(admin).await;
-            }
-        }
     }
 
     async fn shutdown_all(&self) {
@@ -420,15 +459,6 @@ impl DaemonInner {
 
         self.endpoint_mgr.shutdown_all().await;
 
-        let admin_opt = self
-            .admin_ui
-            .write()
-            .expect("admin_ui lock poisoned")
-            .take();
-        if let Some(admin) = admin_opt {
-            admin.shutdown_ref().await;
-        }
-
         #[cfg(unix)]
         {
             let ipc = self.snapshot_server.lock().await.take();
@@ -436,5 +466,61 @@ impl DaemonInner {
                 srv.shutdown().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_retired_admin_files;
+
+    #[test]
+    fn cleanup_retired_admin_files_removes_regular_files_and_skips_symlinks() {
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random bytes");
+        let root = std::env::temp_dir().join(format!("hm-cleanup-retired-{}", hex::encode(rnd)));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+        let epoch_file = state_dir.join("admin_logout_epoch");
+        let launch_file = state_dir.join("admin-launch-abc.html");
+        let keep_file = state_dir.join("other.html");
+        let target_file = root.join("external-target.html");
+        let symlink_path = state_dir.join("admin-launch-link.html");
+
+        std::fs::write(&epoch_file, b"42").expect("write epoch");
+        std::fs::write(&launch_file, b"<html></html>").expect("write launch");
+        std::fs::write(&keep_file, b"keep").expect("write keep");
+        std::fs::write(&target_file, b"precious").expect("write target");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target_file, &symlink_path).expect("create symlink");
+
+        cleanup_retired_admin_files(&state_dir);
+
+        assert!(!epoch_file.exists(), "admin_logout_epoch should be removed");
+        assert!(
+            !launch_file.exists(),
+            "admin-launch-abc.html should be removed"
+        );
+        assert!(keep_file.exists(), "unrelated files must remain");
+        assert!(
+            target_file.exists(),
+            "symlink target file must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).expect("read target"),
+            "precious"
+        );
+        assert!(
+            std::fs::symlink_metadata(&symlink_path)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink entry itself should not be followed or removed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

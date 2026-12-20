@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -19,6 +20,8 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::CellDiffOption;
+use ratatui::layout::Position;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -27,17 +30,21 @@ use crate::cli::CliContext;
 
 use super::commands::{
     CommandContext, CommandOutcome, execute_pending_confirmation, execute_slash_command,
-    parse_slash_command,
+    format_in_flight_interrupt_warning, parse_slash_command,
 };
-use super::render::render;
+use super::osc8::{Osc8Link, emit_osc8_links};
+use super::render::{HitTarget, RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
-use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot};
+use super::state::{
+    ActiveDoorView, LogLevel, MAX_INPUT_BYTES, TuiSnapshot, TuiState, build_admin_overlay_entries,
+    load_tui_snapshot,
+};
 use super::theme::Theme;
 use super::tracing_sink::{activate_tui_tracing_sink, deactivate_tui_tracing_sink};
 
 static TUI_PANICKED: AtomicBool = AtomicBool::new(false);
 
-/// Asynchronous event emitted by a live [`DoorController`] implementation (wired in Wave 2).
+/// Asynchronous event emitted by a live [`DoorController`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorEvent {
     Opened(ActiveDoorView),
@@ -50,9 +57,6 @@ pub enum DoorEvent {
 pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Clean hook interface decoupling the TUI event loop from `ops::door::DoorSession`.
-///
-/// Wave 2 plugs in a real `DoorController` backed by `ops::door::DoorSession` with zero refactor
-/// to `render.rs`, `commands.rs`, or the event loop.
 pub trait DoorController: fmt::Debug + Send {
     /// Opens a Timed Door for `pen_slug` with optional maximum lifetime in seconds.
     fn open<'a>(
@@ -74,8 +78,11 @@ pub trait DoorController: fmt::Debug + Send {
     /// Non-blockingly drains the next queued [`DoorEvent`], if available.
     fn poll_event(&mut self) -> Option<DoorEvent>;
 
-    /// Gracefully closes any active door session before the terminal exits.
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, ()>;
+    /// Gracefully closes any active door session after the terminal has been restored (`N2`).
+    ///
+    /// Returns `None` if no door was open, `Some(Ok(()))` if closed cleanly, or `Some(Err(err))`
+    /// if closing failed.
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<()>>>;
 }
 
 /// Default placeholder [`DoorController`] used when no live `DoorSession` is attached.
@@ -112,13 +119,21 @@ impl DoorController for NoopDoorController {
         None
     }
 
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, ()> {
-        Box::pin(async {})
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<()>>> {
+        Box::pin(async { None })
     }
 }
 
-/// Idempotently restores raw mode, bracketed paste, alternate screen, cursor visibility, and
-/// routes `tracing` back to `stderr`.
+/// Returns an error if the panic hook recorded an internal TUI panic (`N1`).
+pub(crate) fn check_tui_panicked(panicked: bool) -> anyhow::Result<()> {
+    if panicked {
+        bail!("hogman vt100 terminated after internal panic");
+    }
+    Ok(())
+}
+
+/// Idempotently restores mouse capture, bracketed paste, raw mode, alternate screen, cursor
+/// visibility, and routes `tracing` back to `stderr` (`N2`).
 fn restore_terminal_best_effort(restored: &AtomicBool) {
     if restored.swap(true, Ordering::SeqCst) {
         return;
@@ -127,6 +142,7 @@ fn restore_terminal_best_effort(restored: &AtomicBool) {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         Show
@@ -188,6 +204,68 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn sync_mouse_capture(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    mouse_enabled: &mut bool,
+    want_enabled: bool,
+) -> io::Result<()> {
+    if *mouse_enabled == want_enabled {
+        return Ok(());
+    }
+    if want_enabled {
+        execute!(terminal.backend_mut(), EnableMouseCapture)?;
+    } else {
+        execute!(terminal.backend_mut(), DisableMouseCapture)?;
+    }
+    *mouse_enabled = want_enabled;
+    Ok(())
+}
+
+/// Performs a single-flush draw cycle with safe post-draw OSC 8 hyperlink emission (`#4904`).
+///
+/// Any cells that previously hosted an OSC 8 link which disappeared or changed are marked with
+/// `CellDiffOption::AlwaysUpdate` so `terminal.flush()` redraws them cleanly and no stale
+/// hyperlink lingers.
+fn draw_frame_with_osc8(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &TuiState,
+    theme: &Theme,
+    prev_links: &mut Vec<Osc8Link>,
+) -> io::Result<RenderOutput> {
+    terminal.autoresize()?;
+    let out = {
+        let mut frame = terminal.get_frame();
+        let out = render_with_output(&mut frame, state, theme);
+        let buf = frame.buffer_mut();
+        for old in prev_links.iter() {
+            if !out.links.iter().any(|cur| cur == old) {
+                for dx in 0..old.label.chars().count() {
+                    let x = old.x.saturating_add(u16::try_from(dx).unwrap_or(u16::MAX));
+                    if let Some(cell) = buf.cell_mut((x, old.y)) {
+                        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                    }
+                }
+            }
+        }
+        out
+    };
+    terminal.flush()?;
+    emit_osc8_links(terminal.backend_mut(), &out.links)?;
+    match out.cursor_pos {
+        Some(pos) => {
+            terminal.set_cursor_position(pos)?;
+            terminal.show_cursor()?;
+        }
+        None => {
+            terminal.hide_cursor()?;
+        }
+    }
+    terminal.swap_buffers();
+    terminal.backend_mut().flush()?;
+    *prev_links = out.links.clone();
+    Ok(out)
+}
+
 /// Starts `hogman vt100` with an injected [`DoorController`].
 pub(crate) async fn run_terminal_with_door(
     ctx: &CliContext,
@@ -223,7 +301,7 @@ pub(crate) async fn run_terminal_with_door(
     let mut state = TuiState::new(pen, initial_snapshot);
     state.push_log(
         LogLevel::Info,
-        "Welcome to HÖGMAN VT100. Type /help for commands.",
+        "Welcome to HÖGMAN VT100. Type /help for commands or press Ctrl-A for admin.",
     );
 
     let (tracing_tx, mut tracing_rx) = mpsc::unbounded_channel::<String>();
@@ -260,15 +338,28 @@ pub(crate) async fn run_terminal_with_door(
     let mut door_poll_ticker = tokio::time::interval(Duration::from_millis(200));
     door_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut mouse_enabled = false;
+    let mut prev_links: Vec<Osc8Link> = Vec::new();
+    let mut last_render_output: RenderOutput;
+
     let loop_result: anyhow::Result<()> = loop {
-        if TUI_PANICKED.load(Ordering::SeqCst) {
-            break Ok(());
+        if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+            break Err(err);
         }
         drain_tracing_logs(&mut state, &mut tracing_rx);
         drain_door_events(&mut state, door.as_mut());
 
-        if let Err(err) = terminal.draw(|frame| render(frame, &state, &theme)) {
+        if let Err(err) = sync_mouse_capture(
+            &mut terminal,
+            &mut mouse_enabled,
+            state.pending_confirm.is_none(),
+        ) {
             break Err(err.into());
+        }
+
+        match draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
+            Ok(out) => last_render_output = out,
+            Err(err) => break Err(err.into()),
         }
 
         if state.should_quit {
@@ -277,11 +368,17 @@ pub(crate) async fn run_terminal_with_door(
 
         tokio::select! {
             maybe_ev = ev_rx.recv() => {
+                if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+                    break Err(err);
+                }
                 let Some(ev) = maybe_ev else {
                     break Ok(());
                 };
                 match ev {
-                    Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                    Event::Key(key)
+                        if key.kind == KeyEventKind::Press
+                            || (key.kind == KeyEventKind::Repeat && key.code != KeyCode::Enter) =>
+                    {
                         let maybe_outcome = tokio::select! {
                             outcome = handle_key_event(&mut state, &cmd_ctx, key.code, key.modifiers) => Some(outcome),
                             _ = wait_for_ctrl_c(&mut ev_rx) => {
@@ -290,6 +387,21 @@ pub(crate) async fn run_terminal_with_door(
                             }
                         };
                         if let Some(outcome) = maybe_outcome {
+                            tokio::select! {
+                                res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
+                                    if let Err(err) = res {
+                                        state.push_log(LogLevel::Error, format_safe_error("Error", err));
+                                    }
+                                }
+                                _ = wait_for_ctrl_c(&mut ev_rx) => {
+                                    state.should_quit = true;
+                                }
+                            }
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        let outcome = handle_mouse_event(&mut state, mouse, &last_render_output);
+                        if outcome != CommandOutcome::None {
                             tokio::select! {
                                 res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
                                     if let Err(err) = res {
@@ -348,15 +460,38 @@ pub(crate) async fn run_terminal_with_door(
                 drain_door_events(&mut state, door.as_mut());
             }
         }
+
+        if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+            break Err(err);
+        }
     };
 
+    // N2: Abort background work, stop/join input reader, and restore terminal FIRST before
+    // running potentially slow network shutdown for an open Timed Door.
     if let Some(task) = refresh_task {
         task.abort();
     }
-    door.shutdown().await;
     stop_flag.store(true, Ordering::Relaxed);
     let _ = reader_handle.join();
     guard.restore();
+
+    // N4: Warn the operator if Ctrl-C interrupted an in-flight mutation commit.
+    if let Some(op) = state.in_flight_commit {
+        eprintln!("{}", format_in_flight_interrupt_warning(op));
+    }
+
+    match door.shutdown().await {
+        None => {}
+        Some(Ok(())) => {
+            println!("Timed Door closed cleanly.");
+        }
+        Some(Err(err)) => {
+            eprintln!(
+                "Warning: failed to close Timed Door cleanly: {}",
+                sanitize_single_line(&err.to_string())
+            );
+        }
+    }
 
     loop_result
 }
@@ -385,9 +520,11 @@ fn drain_tracing_logs(state: &mut TuiState, tracing_rx: &mut mpsc::UnboundedRece
     }
 }
 
-/// Handles a bracketed paste event fail-closed:
+/// Handles a bracketed paste event fail-closed (`N3`):
 /// - Refused completely during active confirmation prompts.
 /// - Rejected completely if it contains `\r` or `\n` (prevents newline injection / auto-submit).
+/// - Rejected completely if `raw.len()` or resulting byte length exceeds [`MAX_INPUT_BYTES`]
+///   before running unbounded `sanitize_single_line` allocation.
 /// - Otherwise sanitized as a single line and inserted at the cursor without submitting.
 pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
     if state.pending_confirm.is_some() {
@@ -397,6 +534,9 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
         );
         return;
     }
+    if state.admin_overlay_open {
+        return;
+    }
     if raw.contains('\r') || raw.contains('\n') {
         state.push_log(
             LogLevel::Warn,
@@ -404,10 +544,101 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
         );
         return;
     }
+    if raw.len() > MAX_INPUT_BYTES || state.input.len().saturating_add(raw.len()) > MAX_INPUT_BYTES
+    {
+        state.push_log(
+            LogLevel::Warn,
+            format!("Paste rejected — exceeds {MAX_INPUT_BYTES}-byte input limit."),
+        );
+        return;
+    }
     let clean = sanitize_single_line(raw);
+    if state.input.len().saturating_add(clean.len()) > MAX_INPUT_BYTES {
+        state.push_log(
+            LogLevel::Warn,
+            format!("Paste rejected — exceeds {MAX_INPUT_BYTES}-byte input limit."),
+        );
+        return;
+    }
     for ch in clean.chars() {
         state.insert_char(ch);
     }
+}
+
+/// Handles a mouse event strictly fail-closed (`#4904`):
+/// - Ignored completely whenever `state.pending_confirm.is_some()`.
+/// - Inside the `Ctrl-A` / `/admin` overlay, clicking a row **strictly fills `state.input`**
+///   with that row's command template and closes the overlay — never executing or confirming.
+/// - Outside the overlay, clicking a pen tab switches the active pen.
+pub(crate) fn handle_mouse_event(
+    state: &mut TuiState,
+    mouse: MouseEvent,
+    render_output: &RenderOutput,
+) -> CommandOutcome {
+    handle_mouse_event_at(state, mouse, render_output, Instant::now())
+}
+
+pub(crate) fn handle_mouse_event_at(
+    state: &mut TuiState,
+    mouse: MouseEvent,
+    render_output: &RenderOutput,
+    now: Instant,
+) -> CommandOutcome {
+    if state.pending_confirm.is_some() {
+        return CommandOutcome::None;
+    }
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return CommandOutcome::None;
+    }
+    let pos = Position::new(mouse.column, mouse.row);
+    for target in &render_output.hit_targets {
+        match target {
+            HitTarget::AdminOverlayRow { rect, key } if state.admin_overlay_open => {
+                if rect.contains(pos) {
+                    fill_input_from_admin_overlay_by_key(state, key, now);
+                    return CommandOutcome::None;
+                }
+            }
+            HitTarget::PenTab { rect, pen_slug }
+                if !state.admin_overlay_open && rect.contains(pos) =>
+            {
+                if state.select_pen(pen_slug) {
+                    state.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Switched active pen to '{}'.",
+                            sanitize_single_line(pen_slug)
+                        ),
+                    );
+                    return CommandOutcome::RefreshSnapshot;
+                }
+                state.push_log(
+                    LogLevel::Warn,
+                    "Selection changed after refresh — try again.",
+                );
+                return CommandOutcome::None;
+            }
+            _ => {}
+        }
+    }
+    CommandOutcome::None
+}
+
+fn fill_input_from_admin_overlay_by_key(state: &mut TuiState, key: &str, now: Instant) {
+    let entries = build_admin_overlay_entries(state);
+    if let Some((index, entry)) = entries.iter().enumerate().find(|(_, e)| e.key == key) {
+        state.admin_selected = index;
+        state.admin_selected_key = Some(entry.key.clone());
+        state.set_input_text(entry.command_template.clone(), now);
+    } else {
+        state.admin_selected = 0;
+        state.admin_selected_key = entries.first().map(|e| e.key.clone());
+        state.push_log(
+            LogLevel::Warn,
+            "Selection changed after refresh — try again.",
+        );
+    }
+    state.close_admin_overlay();
 }
 
 fn drain_door_events(state: &mut TuiState, door: &mut dyn DoorController) {
@@ -471,12 +702,121 @@ pub(crate) async fn handle_key_event_at(
         return CommandOutcome::Quit;
     }
 
+    // Ctrl-A toggles the on-demand admin overlay (disabled during confirmation prompts).
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && !modifiers.contains(KeyModifiers::ALT)
+        && matches!(code, KeyCode::Char('a') | KeyCode::Char('A'))
+    {
+        if state.admin_overlay_open {
+            state.close_admin_overlay();
+        } else if !state.open_admin_overlay() {
+            state.push_log(
+                LogLevel::Warn,
+                "Finish or cancel the active confirmation prompt before opening /admin.",
+            );
+        }
+        return CommandOutcome::None;
+    }
+
+    // Modal navigation for the on-demand admin overlay: Enter strictly fills state.input.
+    if state.admin_overlay_open {
+        return match code {
+            KeyCode::Esc => {
+                state.close_admin_overlay();
+                CommandOutcome::None
+            }
+            KeyCode::Up => {
+                state.admin_select_prev();
+                CommandOutcome::None
+            }
+            KeyCode::Down => {
+                state.admin_select_next();
+                CommandOutcome::None
+            }
+            KeyCode::Home => {
+                state.admin_select_home();
+                CommandOutcome::None
+            }
+            KeyCode::End => {
+                state.admin_select_end();
+                CommandOutcome::None
+            }
+            KeyCode::Enter => {
+                let target_key = state.admin_selected_key.clone().or_else(|| {
+                    build_admin_overlay_entries(state)
+                        .get(state.admin_selected)
+                        .map(|e| e.key.clone())
+                });
+                if let Some(key) = target_key {
+                    fill_input_from_admin_overlay_by_key(state, &key, now);
+                } else {
+                    state.close_admin_overlay();
+                }
+                CommandOutcome::None
+            }
+            KeyCode::Tab => {
+                if let Some(next_pen) = state.cycle_pen() {
+                    state.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Switched active pen to '{}'.",
+                            sanitize_single_line(&next_pen)
+                        ),
+                    );
+                    CommandOutcome::RefreshSnapshot
+                } else {
+                    CommandOutcome::None
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(prev_pen) = state.cycle_pen_prev() {
+                    state.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Switched active pen to '{}'.",
+                            sanitize_single_line(&prev_pen)
+                        ),
+                    );
+                    CommandOutcome::RefreshSnapshot
+                } else {
+                    CommandOutcome::None
+                }
+            }
+            KeyCode::Char(ch @ '1'..='9')
+                if modifiers.contains(KeyModifiers::ALT)
+                    && !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let idx = usize::from(ch as u8 - b'1');
+                if let Some(target_pen) = state.select_pen_index(idx) {
+                    state.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Switched active pen to '{}'.",
+                            sanitize_single_line(&target_pen)
+                        ),
+                    );
+                    CommandOutcome::RefreshSnapshot
+                } else {
+                    CommandOutcome::None
+                }
+            }
+            _ => CommandOutcome::None,
+        };
+    }
+
     match code {
         KeyCode::Enter => {
             if state.is_confirm_debounced(now) {
                 state.push_log(
                     LogLevel::Info,
                     "Confirmation just appeared — wait a moment and press Enter again.",
+                );
+                return CommandOutcome::None;
+            }
+            if state.pending_confirm.is_none() && state.is_input_fill_debounced(now) {
+                state.push_log(
+                    LogLevel::Info,
+                    "Command filled from overlay — wait a moment and press Enter again.",
                 );
                 return CommandOutcome::None;
             }
@@ -656,7 +996,14 @@ async fn apply_outcome(
             }
         }
         CommandOutcome::ResolveDoorKnock { knock_id, approved } => {
-            door.resolve_knock(&knock_id, approved).await?;
+            if approved {
+                state.in_flight_commit = Some("door approve");
+            }
+            let res = door.resolve_knock(&knock_id, approved).await;
+            if approved {
+                state.in_flight_commit = None;
+            }
+            res?;
             if let Some(ref mut view) = state.active_door
                 && view
                     .pending_sas

@@ -147,6 +147,27 @@ async fn default_hosting_init_creates_seq2_grant_hostd_files_and_prints_phrase_o
     );
 
     let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
+    assert!(
+        stdout.contains("✓ Created pen 'myfarm' (myfarm.p.hogpen.network)"),
+        "expected concise created checkmark on stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("✓ Hosting enabled (HTTPS certificates ready)"),
+        "expected concise hosting checkmark on stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Ready! Next steps:")
+            && stdout.contains("hogman vt100")
+            && stdout.contains("hogman share <name> <target>")
+            && stdout.contains("hogman open"),
+        "expected Ready! next-steps footer on stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("exact-byte POST")
+            && !stdout.contains("seq=1")
+            && !stdout.contains("seq=2"),
+        "default human output must omit plumbing details:\n{stdout}"
+    );
 
     let store = ClientStore::open_readonly(state_dir.clone()).expect("open store");
     let rec = store.find_by_slug("myfarm").expect("pen myfarm stored");
@@ -315,6 +336,14 @@ async fn b3_init_still_prints_recovery_phrase_when_seq2_append_returns_500() {
 
     let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
     assert!(
+        stdout.contains("✓ Created pen 'b3farm' (b3farm.p.hogpen.network)"),
+        "expected concise created checkmark on stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("✓ Hosting enabled"),
+        "must not claim hosting enabled when seq=2 grant failed:\n{stdout}"
+    );
+    assert!(
         stderr.contains("hogman server enable"),
         "expected stderr warning instructing user to run `hogman server enable`:\n{stderr}"
     );
@@ -386,6 +415,10 @@ async fn b3_init_prints_recovery_phrase_once_when_create_pen_returns_500() {
         "hogman init must exit non-zero when POST /v2/pens returns 500:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
+    assert!(
+        !stdout.contains("✓ Created pen") && !stdout.contains("Ready! Next steps:"),
+        "failed create_pen must not claim creation or Ready!:\n{stdout}"
+    );
     assert!(
         stderr.contains("hogman pen register failpen"),
         "expected stderr error instructing retry via `hogman pen register failpen`:\n{stderr}"

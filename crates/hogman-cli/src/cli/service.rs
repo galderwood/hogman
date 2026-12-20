@@ -162,6 +162,29 @@ pub fn run_post_enrollment_setup(
     report
 }
 
+/// Formats `AutoSetupReport.info_lines` into concise checkmarks for default (`verbose == false`)
+/// human output while preserving actionable non-fatal skip hints.
+pub(crate) fn format_concise_auto_setup_lines(info_lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut services_ready_emitted = false;
+    for line in info_lines {
+        if line.starts_with("Background service installed:") {
+            if !services_ready_emitted {
+                out.push("✓ Background services running".to_owned());
+                services_ready_emitted = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("Browser Native Messaging registered for: ") {
+            let names = rest.split(" (manage with ").next().unwrap_or(rest).trim();
+            out.push(format!("✓ Browser extension bridge ready ({names})"));
+        } else if line.starts_with("Hint: sibling `hogman-hostd`") {
+            continue;
+        } else {
+            out.push(line.clone());
+        }
+    }
+    out
+}
+
 /// Guarded production entry point called after `hogman init` or `hogman join`.
 ///
 /// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
@@ -173,6 +196,30 @@ pub(super) fn maybe_auto_setup_after_enrollment(
     no_browser_setup: bool,
     install_daemon: bool,
     install_hostd: bool,
+) {
+    maybe_auto_setup_after_enrollment_with_verbosity(
+        ctx,
+        offline,
+        no_service,
+        no_browser_setup,
+        install_daemon,
+        install_hostd,
+        false,
+    );
+}
+
+/// Verbosity-aware variant of [`maybe_auto_setup_after_enrollment`]:
+/// when `verbose == false`, prints concise `✓` lines; when `verbose == true`, prints the full
+/// `report.info_lines` verbatim (including unit labels, plist paths, and manage commands).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
+    ctx: &CliContext,
+    offline: bool,
+    no_service: bool,
+    no_browser_setup: bool,
+    install_daemon: bool,
+    install_hostd: bool,
+    verbose: bool,
 ) {
     if !ctx.using_default_state_dir || offline || no_service || env_var_truthy("HOGMAN_NO_SERVICE")
     {
@@ -219,8 +266,14 @@ pub(super) fn maybe_auto_setup_after_enrollment(
             eprintln!("{warn_line}");
         }
     } else {
-        for line in &report.info_lines {
-            println!("{line}");
+        if verbose {
+            for line in &report.info_lines {
+                println!("{line}");
+            }
+        } else {
+            for line in format_concise_auto_setup_lines(&report.info_lines) {
+                println!("{line}");
+            }
         }
         for warn_line in &report.warning_lines {
             eprintln!("{warn_line}");
@@ -481,5 +534,29 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_concise_auto_setup_lines;
+
+    #[test]
+    fn format_concise_auto_setup_lines_summarizes_and_dedupes() {
+        let info = vec![
+            "Background service installed: network.hogman.daemon (/tmp/daemon.plist) — manage with `hogman service status|stop|uninstall`.".to_owned(),
+            "Background service installed: network.hogman.hostd (/tmp/hostd.plist) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`.".to_owned(),
+            "Hint: sibling `hogman-hostd` binary not found next to `hogman`; install `hogman-hostd` and run `hogman service install --hostd` once approved.".to_owned(),
+            "Browser Native Messaging registered for: Chrome, Firefox (manage with `hogman browser-setup --status|--uninstall`).".to_owned(),
+            "systemd --user is not available here; run 'hogman daemon' in the foreground when needed.".to_owned(),
+        ];
+        assert_eq!(
+            format_concise_auto_setup_lines(&info),
+            vec![
+                "✓ Background services running".to_owned(),
+                "✓ Browser extension bridge ready (Chrome, Firefox)".to_owned(),
+                "systemd --user is not available here; run 'hogman daemon' in the foreground when needed.".to_owned(),
+            ]
+        );
     }
 }

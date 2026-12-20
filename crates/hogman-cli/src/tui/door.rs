@@ -224,9 +224,14 @@ impl DoorController for LiveDoorController {
         }
     }
 
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, ()> {
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<()>>> {
         Box::pin(async move {
-            let _ = self.stop_active(false).await;
+            self.active.as_ref()?;
+            if self.closed_emitted && self.active.as_ref().is_some_and(|a| a.join.is_finished()) {
+                let _ = self.stop_active(false).await;
+                return None;
+            }
+            Some(self.stop_active(true).await)
         })
     }
 }

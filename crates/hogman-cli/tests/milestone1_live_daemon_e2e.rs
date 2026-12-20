@@ -1,6 +1,6 @@
 //! Milestone 1 Live Runtime End-to-End Integration Tests:
 //!
-//! 1. `milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_revocation`:
+//! 1. `milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation`:
 //!    - Boots the loopback in-memory mock HTTP registry (`MockRegistry`), direct loopback
 //!      `iroh` transport (`allow_relay_disabled = true`), local mock HTTPS ACME v2 CA +
 //!      mock `ns1`, and a real loopback HTTP app server (`GET /hello -> 200 "hello-from-hostd-v2"`).
@@ -10,27 +10,22 @@
 //!    - Starts real `hogman-hostd` (`bootstrap_authority_log_from_registry` + `HostdServer::start` +
 //!      live registry SSE watch + background ACME worker), verifying `hogman-hostd` auto-mints a
 //!      real single-SAN TLS cert and hot-loads it into `ShareCertResolver`.
-//!    - Member joins -> approved -> starts `DaemonRuntime` (with `0600` `UnixDaemonSnapshotServer`
-//!      and live `AdminUiServer` WS subscriber) and Owner starts `AdminUiServer` (with mock-approved
-//!      `OwnerConfirmGate` and `LiveAdminActionExecutor`).
+//!    - Member joins -> approved -> starts `DaemonRuntime` (with `0600` `UnixDaemonSnapshotServer`).
 //!    - Verifies `UnixSocketSnapshotSource::fetch_snapshot()` returns `version == "2"`, `port > 0`,
 //!      `up == true`.
 //!    - Opens a real TLS connection through `127.0.0.1:<proxy.port>` via HTTP `CONNECT`, verifies
 //!      the leaf cert against the mock ACME root CA + exact single SAN, sends `GET /hello HTTP/1.1`,
 //!      and asserts `200 OK` + `"hello-from-hostd-v2"`.
-//!    - Owner kicks Member via `AdminUiServer` `POST /api/owner/mutate` (`RevokeDevice`):
+//!    - Owner kicks Member via `hogman kick --yes`:
 //!      - Verifies `hogman-hostd` receives live revocation via registry SSE watch without restarting.
 //!      - Verifies Member `DaemonRuntime` detects verified Layer-0 revocation, wipes 0600 GMK,
 //!        tears down `BlindConnectProxy`, republishes `NativeHostSnapshot`
-//!        (`port: 0, up: false, quarantined: true`) + live WS `AdminDashboardSnapshot`, and a
-//!        subsequent `CONNECT` fails closed.
+//!        (`port: 0, up: false, quarantined: true`), and a subsequent `CONNECT` fails closed.
 //!
-//! 2. `milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails_closed`:
+//! 2. `milestone1_unsigned_403_preserves_proxy_and_gmk`:
 //!    - Verifies a rogue registry returning bare unsigned HTTP 403 does NOT kill Member's
 //!      `BlindConnectProxy`, does NOT deactivate `ManagedPenEndpoint` (`Layer0RevocationVerifier`
 //!      returns `KeepRunning`), and does NOT wipe 0600 GMK.
-//!    - Verifies `TerminalOwnerConfirmGate` fails closed when non-TTY / denied and `AdminUiServer`
-//!      returns `403 Forbidden` (and `400 Bad Request` on browser `RotateOwner`).
 
 #![forbid(unsafe_code)]
 
@@ -45,8 +40,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt};
-use http::{HeaderName, HeaderValue, header};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, Issuer,
     KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SerialNumber,
@@ -59,19 +52,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
-use tokio_websockets::{ClientBuilder, Message};
 use url::Url;
 
 use common::mock_registry::MockRegistry;
 use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
 use hogman_acme::{HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
-use hogman_cli::admin_ui::{
-    AdminUiConfig, AdminUiServer, ConfirmFuture, OwnerConfirmDecision, OwnerConfirmGate,
-    OwnerMutationKind, OwnerMutationRequest, TerminalOwnerConfirmGate,
-};
-use hogman_cli::daemon::{
-    DaemonConfig, DaemonRuntime, Layer0RevocationVerifier, LiveAdminActionExecutor,
-};
+use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, Layer0RevocationVerifier};
 use hogman_cli::ops::{self, InitHostdConfigRequest};
 use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain};
 use hogman_dag::{Ed25519PublicKey, GroupId};
@@ -439,8 +425,8 @@ async fn start_mock_ns1(
         let now = unix_now_secs();
         let mut verify =
             |auth: &HostPoP, action: Ns1Action, fqdn: &str, value: &str| -> Result<(), String> {
-                let pk = verify_host_pop(auth, action, fqdn, value, now)
-                    .map_err(|e| e.to_string())?;
+                let pk =
+                    verify_host_pop(auth, action, fqdn, value, now).map_err(|e| e.to_string())?;
                 if pk != st.expected_host_pubkey || auth.group_id != st.expected_group_id {
                     return Err("host or group mismatch".into());
                 }
@@ -470,9 +456,12 @@ async fn start_mock_ns1(
                 let body: IssuedCertRequest = serde_json::from_slice(&req.body).unwrap();
                 let challenge_fqdn = format!("_acme-challenge.{}", body.fqdn);
                 let digest = compute_chain_pem_digest(body.chain_pem.as_bytes());
-                if let Err(e) =
-                    verify(&body.auth, Ns1Action::RecordIssued, &challenge_fqdn, &digest)
-                {
+                if let Err(e) = verify(
+                    &body.auth,
+                    Ns1Action::RecordIssued,
+                    &challenge_fqdn,
+                    &digest,
+                ) {
                     return MockHttpResp::json(403, "Forbidden", &json!({"error": e}));
                 }
                 st.issued_fqdns.push(body.fqdn);
@@ -539,9 +528,11 @@ async fn start_mock_acme(
                 headers: vec![("Replay-Nonce".into(), nonce)],
                 body: Vec::new(),
             },
-            ("POST", "/new-account") => MockHttpResp::json(201, "Created", &json!({"status": "valid"}))
-                .with_header("Location", format!("{base}/acct/1"))
-                .with_header("Replay-Nonce", nonce),
+            ("POST", "/new-account") => {
+                MockHttpResp::json(201, "Created", &json!({"status": "valid"}))
+                    .with_header("Location", format!("{base}/acct/1"))
+                    .with_header("Replay-Nonce", nonce)
+            }
             ("POST", "/new-order") => {
                 let payload = decode_jws_payload(&req.body);
                 let fqdn = payload["identifiers"][0]["value"]
@@ -662,7 +653,10 @@ async fn start_mock_acme(
                     status: 200,
                     reason: "OK",
                     headers: vec![
-                        ("Content-Type".into(), "application/pem-certificate-chain".into()),
+                        (
+                            "Content-Type".into(),
+                            "application/pem-certificate-chain".into(),
+                        ),
                         ("Replay-Nonce".into(), nonce),
                     ],
                     body: pem.into_bytes(),
@@ -755,64 +749,8 @@ async fn spawn_rogue_403_registry(
 }
 
 // ---------------------------------------------------------------------------
-// Admin UI + Blind CONNECT Proxy Client Helpers
+// Blind CONNECT Proxy Client Helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct StaticApproveGate;
-
-impl OwnerConfirmGate for StaticApproveGate {
-    fn confirm(&self, _request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
-        Box::pin(async { OwnerConfirmDecision::Approved })
-    }
-}
-
-async fn admin_http_exchange(addr: SocketAddr, req: &[u8]) -> String {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(req).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut resp = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                resp.extend_from_slice(&buf[..n]);
-                if let Some(body_start) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&resp[..body_start]);
-                    if let Some(cl_line) = head
-                        .lines()
-                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                        && let Some(val) = cl_line.split_once(':').map(|(_, v)| v.trim())
-                        && let Ok(cl) = val.parse::<usize>()
-                        && resp.len() >= body_start + 4 + cl
-                    {
-                        break;
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    String::from_utf8_lossy(&resp).into_owned()
-}
-
-async fn admin_login(addr: SocketAddr, code: &str) -> String {
-    let port = addr.port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let body = json!({"code": code}).to_string();
-    let req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let resp = admin_http_exchange(addr, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 200 OK"), "login failed: {resp}");
-    let (_, body_str) = resp.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str::<Value>(body_str).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
 
 async fn connect_and_https_get_through_proxy(
     proxy_addr: SocketAddr,
@@ -845,11 +783,9 @@ async fn connect_and_https_get_through_proxy(
 
     let connector = TlsConnector::from(tls_cfg);
     let server_name = ServerName::try_from(share_fqdn.to_owned())?;
-    let mut tls = tokio::time::timeout(
-        Duration::from_secs(10),
-        connector.connect(server_name, tcp),
-    )
-    .await??;
+    let mut tls =
+        tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+            .await??;
 
     let peer_certs: Vec<CertificateDer<'static>> = tls
         .get_ref()
@@ -858,13 +794,17 @@ async fn connect_and_https_get_through_proxy(
         .map(|slice| slice.iter().map(|c| c.clone().into_owned()).collect())
         .unwrap_or_default();
 
-    let http_req = format!("GET {path} HTTP/1.1\r\nHost: {share_fqdn}\r\nConnection: close\r\n\r\n");
+    let http_req =
+        format!("GET {path} HTTP/1.1\r\nHost: {share_fqdn}\r\nConnection: close\r\n\r\n");
     tls.write_all(http_req.as_bytes()).await?;
     tls.flush().await?;
 
     let mut resp_bytes = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut resp_bytes)).await??;
-    Ok((String::from_utf8_lossy(&resp_bytes).into_owned(), peer_certs))
+    Ok((
+        String::from_utf8_lossy(&resp_bytes).into_owned(),
+        peer_certs,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +812,7 @@ async fn connect_and_https_get_through_proxy(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_revocation() {
+async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation() {
     let work = TempWorkDir::new("m1");
     let owner_dir = work.path().join("owner");
     let host_dir = work.path().join("host");
@@ -918,7 +858,13 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     // Invite & join Host (`--server`) via 1-key `hoginv_` invite + 6-digit verify code.
     let host_inv = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", TEST_PEN_SLUG],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            TEST_PEN_SLUG,
+        ],
         None,
     )
     .await;
@@ -1009,13 +955,23 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     // Boot mock HTTPS ns1 + mock HTTPS ACME v2 CA bound to (group_id, host_pk).
     let (ns1_url, ns1_state, ns1_task) =
         start_mock_ns1(&pki, &group_id, *host_pk.as_bytes(), infra_cancel.clone()).await;
-    let (acme_dir_url, acme_state, acme_task) =
-        start_mock_acme(Arc::clone(&pki), Arc::clone(&ns1_state), infra_cancel.clone()).await;
+    let (acme_dir_url, acme_state, acme_task) = start_mock_acme(
+        Arc::clone(&pki),
+        Arc::clone(&ns1_state),
+        infra_cancel.clone(),
+    )
+    .await;
 
     // Host syncs and runs `ops::init_hostd_config`.
     let host_sync = run_hogman_json(
         &host_dir,
-        &["--allow-insecure-http", "--json", "sync", "--group-id", &group_id_hex],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
         None,
     )
     .await;
@@ -1108,13 +1064,21 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     })
     .await
     .expect("hostd ACME worker must auto-mint and hot-load single-SAN TLS cert");
-    assert_eq!(acme_state.lock().unwrap().issued_sans, vec![share_fqdn.clone()]);
+    assert_eq!(
+        acme_state.lock().unwrap().issued_sans,
+        vec![share_fqdn.clone()]
+    );
 
-    // 4. Member joins -> approved -> starts `DaemonRuntime` (Unix socket + AdminUiServer)
-    //    and Owner starts `AdminUiServer` (mock-approved OwnerConfirmGate + LiveAdminActionExecutor).
+    // 4. Member joins -> approved -> starts `DaemonRuntime` (Unix socket).
     let mem_inv = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", TEST_PEN_SLUG],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            TEST_PEN_SLUG,
+        ],
         None,
     )
     .await;
@@ -1183,50 +1147,11 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         .direct_addrs
         .insert(group_id, HashMap::from([(host_pk, hostd_direct_addrs)]));
 
-    let member_daemon = Arc::new(DaemonRuntime::start(member_cfg).await.expect("start member daemon"));
-    let member_admin = Arc::new(
-        AdminUiServer::start(AdminUiConfig {
-            initial_snapshot: member_daemon.current_admin_snapshot().await,
-            action_executor: Some(Arc::new(LiveAdminActionExecutor::for_daemon(
-                member_dir.clone(),
-                true,
-                Arc::clone(&member_daemon),
-            ))),
-            ..AdminUiConfig::default()
-        })
-        .await
-        .expect("start member admin ui"),
+    let member_daemon = Arc::new(
+        DaemonRuntime::start(member_cfg)
+            .await
+            .expect("start member daemon"),
     );
-    member_daemon.attach_admin_ui(Arc::clone(&member_admin)).await;
-
-    // Connect an authenticated WebSocket tab to Member's Admin UI to verify live WS push later.
-    let mem_admin_addr = member_admin.local_addr();
-    let mem_admin_tok = admin_login(mem_admin_addr, member_admin.initial_pairing_code()).await;
-    let mem_origin = format!("http://127.0.0.1:{}", mem_admin_addr.port());
-    let mem_ws_uri: http::Uri = format!("ws://127.0.0.1:{}/api/ws", mem_admin_addr.port())
-        .parse()
-        .unwrap();
-    let (mut mem_ws, _) = ClientBuilder::from_uri(mem_ws_uri)
-        .add_header(header::ORIGIN, HeaderValue::from_str(&mem_origin).unwrap())
-        .unwrap()
-        .add_header(
-            HeaderName::from_static("sec-fetch-site"),
-            HeaderValue::from_static("same-origin"),
-        )
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect member ws");
-    mem_ws
-        .send(Message::text(
-            json!({"type": "auth", "token": mem_admin_tok}).to_string(),
-        ))
-        .await
-        .unwrap();
-    let auth_frame = mem_ws.next().await.unwrap().unwrap();
-    let auth_json: Value = serde_json::from_str(auth_frame.as_text().unwrap()).unwrap();
-    assert_eq!(auth_json["type"], "auth_ok");
-    assert_eq!(auth_json["snapshot"]["pens"][0]["shares"][0]["fqdn"], share_fqdn);
 
     // Verify UnixSocketSnapshotSource returns version "2", port > 0, up == true!
     #[cfg(unix)]
@@ -1249,7 +1174,11 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         pen_entry.port
     };
     #[cfg(not(unix))]
-    let proxy_port = member_daemon.pen_proxy_addr(&group_id).await.unwrap().port();
+    let proxy_port = member_daemon
+        .pen_proxy_addr(&group_id)
+        .await
+        .unwrap()
+        .port();
 
     let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port));
 
@@ -1282,50 +1211,23 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         "leaf TLS certificate DER must carry exact SAN {share_fqdn}"
     );
 
-    // 5. Owner starts AdminUiServer (mock-approved OwnerConfirmGate + LiveAdminActionExecutor)
-    //    and kicks Member via `POST /api/owner/mutate` (`RevokeDevice`)!
-    let owner_exec = Arc::new(LiveAdminActionExecutor::standalone(owner_dir.clone(), true));
-    let owner_init_snap = {
-        let mut s = ClientStore::open(owner_dir.clone()).unwrap();
-        hogman_cli::daemon::build_admin_dashboard_snapshot(&mut s, &HashMap::new())
-    };
-    let owner_admin = Arc::new(
-        AdminUiServer::start(AdminUiConfig {
-            owner_confirm_gate: Arc::new(StaticApproveGate),
-            initial_snapshot: owner_init_snap,
-            action_executor: Some(Arc::clone(&owner_exec) as _),
-            ..AdminUiConfig::default()
-        })
-        .await
-        .expect("start owner admin ui"),
-    );
-    owner_exec.attach_admin_ui(Arc::clone(&owner_admin));
-
-    let owner_addr = owner_admin.local_addr();
-    let owner_tok = admin_login(owner_addr, owner_admin.initial_pairing_code()).await;
-    let owner_origin = format!("http://127.0.0.1:{}", owner_addr.port());
-    let kick_payload = serde_json::to_string(&OwnerMutationRequest {
-        kind: OwnerMutationKind::RevokeDevice,
-        pen_slug: TEST_PEN_SLUG.to_owned(),
-        target: member_pk_hex.clone(),
-        summary: "kick member bob".to_owned(),
-        reactivated_devices: Vec::new(),
-        requires_server_confirm: false,
-        expected_verify_code: None,
-    })
-    .unwrap();
-    let kick_req = format!(
-        "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {owner_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {owner_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{kick_payload}",
-        owner_addr.port(),
-        kick_payload.len()
-    );
-    let kick_resp = admin_http_exchange(owner_addr, kick_req.as_bytes()).await;
-    assert!(
-        kick_resp.starts_with("HTTP/1.1 200 OK"),
-        "Owner Admin UI RevokeDevice failed: {kick_resp}"
-    );
-    assert!(kick_resp.contains("\"approved\":true"));
-    assert!(kick_resp.contains("\"gmk_rotated\":true"));
+    // 5. Owner kicks Member via `hogman kick --yes`!
+    let kick_out = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            TEST_PEN_SLUG,
+            &member_pk_hex,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(kick_out["revoked_device"], member_pk_hex);
+    assert_eq!(kick_out["gmk_rotated"], true);
 
     // Verify hogman-hostd receives live revocation via registry SSE watch WITHOUT restarting!
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1389,28 +1291,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         assert!(pen_entry.quarantined);
     }
 
-    // Verify Member's live WS Admin UI tab received pushed status frame with proxy_port: null!
-    let pushed_quarantined = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let frame = mem_ws.next().await.expect("ws open").expect("ws frame");
-            if let Some(txt) = frame.as_text() {
-                let v: Value = serde_json::from_str(txt).unwrap();
-                if v["type"] == "status"
-                    && v["snapshot"]["pens"][0]["proxy_port"].is_null()
-                    && v["snapshot"]["pens"][0]["status"]
-                        .as_str()
-                        .unwrap_or("")
-                        .starts_with("quarantined")
-                {
-                    break v;
-                }
-            }
-        }
-    })
-    .await
-    .expect("Member Admin UI WS must receive live pushed quarantined status");
-    assert!(pushed_quarantined["snapshot"]["pens"][0]["proxy_port"].is_null());
-
     // Verify subsequent CONNECT to old proxy port fails closed!
     let post_connect = connect_and_https_get_through_proxy(
         proxy_addr,
@@ -1425,8 +1305,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
     );
 
     // Clean shutdown of everything.
-    owner_admin.shutdown_ref().await;
-    drop(mem_ws);
     member_daemon.shutdown_shared().await;
     hostd_cancel.cancel();
     let _ = hostd_task.await;
@@ -1438,11 +1316,11 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
 }
 
 // ---------------------------------------------------------------------------
-// TEST 2: Unsigned HTTP 403 Zero Cloud Kill-Switch + TerminalOwnerConfirmGate
+// TEST 2: Unsigned HTTP 403 Zero Cloud Kill-Switch
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails_closed() {
+async fn milestone1_unsigned_403_preserves_proxy_and_gmk() {
     let work = TempWorkDir::new("r403");
     let owner_dir = work.path().join("owner");
     let cancel = CancellationToken::new();
@@ -1544,62 +1422,6 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails
         assert!(!pen.quarantined);
     }
 
-    // Verify TerminalOwnerConfirmGate fails closed on non-TTY stdin AND on timeout via AdminUiServer!
-    let owner_pk_hex = init_out["device_pubkey"].as_str().unwrap().to_owned();
-    let non_tty_gate = Arc::new(TerminalOwnerConfirmGate::new().with_interactive_override(false));
-    let revoke_req = OwnerMutationRequest {
-        kind: OwnerMutationKind::RevokeDevice,
-        pen_slug: TEST_PEN_SLUG.to_owned(),
-        target: owner_pk_hex,
-        summary: "test revoke".to_owned(),
-        reactivated_devices: Vec::new(),
-        requires_server_confirm: false,
-        expected_verify_code: None,
-    };
-    let decision = non_tty_gate.confirm(&revoke_req).await;
-    match decision {
-        OwnerConfirmDecision::Denied(reason) => {
-            assert!(
-                reason.contains("non-interactive stdin"),
-                "expected non-interactive stdin denial, got: {reason}"
-            );
-        }
-        OwnerConfirmDecision::Approved => {
-            panic!("TerminalOwnerConfirmGate MUST fail closed on non-TTY stdin");
-        }
-    }
-
-    let timeout_gate = Arc::new(TerminalOwnerConfirmGate::with_timeout(Duration::from_millis(
-        150,
-    )));
-    let admin_srv = AdminUiServer::start(AdminUiConfig {
-        owner_confirm_gate: timeout_gate,
-        action_executor: Some(Arc::new(LiveAdminActionExecutor::for_daemon(
-            owner_dir.clone(),
-            true,
-            Arc::clone(&daemon),
-        ))),
-        initial_snapshot: daemon.current_admin_snapshot().await,
-        ..AdminUiConfig::default()
-    })
-    .await
-    .unwrap();
-    let addr = admin_srv.local_addr();
-    let tok = admin_login(addr, admin_srv.initial_pairing_code()).await;
-    let origin = format!("http://127.0.0.1:{}", addr.port());
-    let payload = serde_json::to_string(&revoke_req).unwrap();
-    let mutate_http = format!(
-        "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        addr.port(),
-        payload.len()
-    );
-    let resp = admin_http_exchange(addr, mutate_http.as_bytes()).await;
-    assert!(
-        resp.starts_with("HTTP/1.1 403"),
-        "AdminUiServer with TerminalOwnerConfirmGate must fail closed with 403: {resp}"
-    );
-
-    admin_srv.shutdown().await;
     daemon.shutdown_shared().await;
     cancel.cancel();
     let _ = rogue_task.await;

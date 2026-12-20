@@ -3,7 +3,7 @@
 //!
 //! Security contract (V1 parity):
 //! - Prevents other local OS users on a multi-user host from connecting to the
-//!   blind `CONNECT` proxy, local Admin UI, or Direct-Only game TCP/UDP tunnels
+//!   blind `CONNECT` proxy or Direct-Only game TCP/UDP tunnels
 //!   bound on `127.0.0.1` / `::1`.
 //! - Linux: parses `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, and
 //!   `/proc/net/udp6` directly; reads current effective UID from `/proc/self/status`

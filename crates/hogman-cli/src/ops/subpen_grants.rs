@@ -1,5 +1,5 @@
 //! Reusable Layer-0 Sub-Pen delegation and ACME `CertGrant` operations shared between
-//! `hogman` CLI commands and `AdminUiServer`.
+//! `hogman` CLI commands and `hogman vt100`.
 
 use anyhow::bail;
 use serde::Serialize;
@@ -653,7 +653,12 @@ pub async fn revoke_cert_grant(
             }
         }
         CertGrantScope::SubPen { subpen_id, .. } => {
-            verify_subpen_authority(&state, &signer_sk.public_key(), subpen_id, &subpen_id.to_hex())?;
+            verify_subpen_authority(
+                &state,
+                &signer_sk.public_key(),
+                subpen_id,
+                &subpen_id.to_hex(),
+            )?;
         }
     }
 

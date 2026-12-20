@@ -74,6 +74,11 @@ pub(super) fn evaluate_layer0_revocation(
     state: &AuthorityState,
     device_pubkey: &Ed25519PublicKey,
 ) -> Layer0RevocationVerdict {
+    if !state.is_frozen() && state.is_pending_delete() {
+        return Layer0RevocationVerdict::ConfirmedRevoked(
+            "pen is pending deletion in Layer-0 authority log".to_owned(),
+        );
+    }
     evaluate_layer0_revocation_parts(
         state.is_frozen(),
         state.revoked_pubkeys().contains(device_pubkey),
@@ -133,13 +138,19 @@ fn verify_monotonic_replacement(
         ))));
     }
     if candidate.owner_epoch() == existing.owner_epoch() {
-        if !existing.revoked_pubkeys().is_subset(candidate.revoked_pubkeys()) {
+        if !existing
+            .revoked_pubkeys()
+            .is_subset(candidate.revoked_pubkeys())
+        {
             return Err(MobileError::Dag(DagError::RollbackRejected(
                 "candidate authority state dropped previously revoked device(s) within the same owner_epoch"
                     .to_owned(),
             )));
         }
-        if !existing.revoked_grants().is_subset(candidate.revoked_grants()) {
+        if !existing
+            .revoked_grants()
+            .is_subset(candidate.revoked_grants())
+        {
             return Err(MobileError::Dag(DagError::RollbackRejected(
                 "candidate authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
                     .to_owned(),
@@ -471,7 +482,10 @@ impl RuntimeInner {
                     false
                 } else {
                     verify_monotonic_replacement(live, &staged.state)?;
-                    (staged.state.is_frozen() && !live.is_frozen())
+                    let staged_non_serving =
+                        staged.state.is_frozen() || staged.state.is_pending_delete();
+                    let live_non_serving = live.is_frozen() || live.is_pending_delete();
+                    (staged_non_serving && !live_non_serving)
                         || staged.state.head_seq() > live.head_seq()
                 }
             }
@@ -509,18 +523,19 @@ impl RuntimeInner {
             .authority_state
             .as_ref()
             .expect("pen authority state present after commit");
+        let active_non_serving = active_state.is_frozen() || active_state.is_pending_delete();
         let self_revoked = match device_pubkey {
             Some(pk) => matches!(
                 evaluate_layer0_revocation(active_state, &pk),
                 Layer0RevocationVerdict::ConfirmedRevoked(_)
             ),
-            None => active_state.is_frozen(),
+            None => active_non_serving,
         };
         let outcome = AuthorityUpdateOutcome {
             pen_id,
             head_seq: active_state.head_seq(),
             owner_epoch: active_state.owner_epoch(),
-            is_frozen: active_state.is_frozen(),
+            is_frozen: active_non_serving,
             self_revoked,
         };
 

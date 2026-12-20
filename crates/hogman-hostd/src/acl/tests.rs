@@ -4606,3 +4606,423 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
     cancel.cancel();
     handle.abort();
 }
+
+#[tokio::test]
+async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_without_self_revoke() {
+    use hogman_dag::{
+        CancelDeleteOp, CertGrantScope, DeletePenOp, GrantId, IssueCertGrantOp, PROTOCOL_VERSION,
+        SigAlg, UnsignedLogEntry, sign_acme_root_grant,
+    };
+
+    use crate::config::ShareScope;
+    use crate::http_proxy::ShareCertResolver;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_pk = peer_sk.public_key();
+
+    let (group_id, rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let add_peer = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
+    state.apply_entry(add_peer, None).unwrap();
+
+    let now = 1_800_000_000i64;
+    let exp = now + 86_400;
+    let grant_id = GrantId([0xD1; 16]);
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &grant_id,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    let fqdn = "app--delpen.p.example.invalid";
+    cert_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+    assert_eq!(cert_resolver.len(), 1);
+
+    let root_scope = ShareScope::RootPen;
+    assert_eq!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .expect("grant active before DeletePen")
+            .grant_id,
+        grant_id
+    );
+
+    let session = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .expect("session authorized before DeletePen");
+    let conn_closer = Arc::new(RecordingConnCloser::default());
+    let _conn_guard = acl
+        .register_and_authorize_connection(
+            peer_pk,
+            Arc::clone(&conn_closer) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .expect("connection authorized before DeletePen");
+
+    let mut rev_rx = acl.subscribe_state_rev();
+    let mut expected_rev = *rev_rx.borrow_and_update();
+    let self_revoked_tok = acl.self_revoked_token();
+
+    // 1. DeletePen by owner: cancels active sessions & conns with HOSTD_CLOSE_CODE_PENDING_DELETE,
+    //    clears certs, rejects new scopes, hides cert grants, keeps self_revoked false.
+    let delete_seq = state.head_seq() + 1;
+    let delete_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: delete_seq,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: now as u64,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(delete_entry.clone(), None).unwrap();
+
+    let del_outcome = acl
+        .apply_log_entry(delete_entry, None)
+        .await
+        .expect("DeletePen must apply cleanly");
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(del_outcome.pen_pending_delete);
+    assert!(!del_outcome.pen_frozen);
+    assert!(!del_outcome.self_revoked);
+    assert!(acl.is_pending_delete().await);
+    assert!(!acl.is_self_revoked());
+    assert!(
+        !self_revoked_tok.is_cancelled(),
+        "DeletePen must NOT cancel self_revoked_token so registry watch stays alive for CancelDelete"
+    );
+    assert!(session.token().is_cancelled());
+    assert_eq!(
+        conn_closer.closed_code(),
+        Some(HOSTD_CLOSE_CODE_PENDING_DELETE)
+    );
+    assert!(
+        cert_resolver.is_empty(),
+        "DeletePen must clear cached TLS certificates"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .is_none(),
+        "DeletePen must disable active CertGrant lookup"
+    );
+    assert!(
+        find_active_cert_grant_in_state(&state, &host_pk, &root_scope, now).is_none(),
+        "find_active_cert_grant_in_state must return None while pending deletion"
+    );
+    let denied_err = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .expect_err("new peer scope must be rejected while pending deletion");
+    assert!(
+        denied_err.to_string().contains("pending deletion"),
+        "unexpected error: {denied_err}"
+    );
+
+    // 2. Re-attaching a resolver while pending deletion must also clear it.
+    let late_resolver = ShareCertResolver::new();
+    late_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    acl.attach_cert_resolver(Arc::clone(&late_resolver));
+    assert!(
+        late_resolver.is_empty(),
+        "attach_cert_resolver must clear certs while pen is pending deletion"
+    );
+
+    // 3. CancelDelete by owner clears pending delete, wakes state_rev_tx, and restores
+    //    peer authorization, cert grant visibility, and serving on the attached resolver.
+    let cancel_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(CancelDeleteOp { delete_seq }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(cancel_entry.clone(), None).unwrap();
+
+    let cancel_outcome = acl
+        .apply_log_entry(cancel_entry, None)
+        .await
+        .expect("CancelDelete by owner must apply cleanly");
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(!cancel_outcome.pen_pending_delete);
+    assert!(!cancel_outcome.self_revoked);
+    assert!(!acl.is_pending_delete().await);
+    assert_eq!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .expect("grant restored after CancelDelete")
+            .grant_id,
+        grant_id
+    );
+    let _restored_session = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .expect("peer authorization must be restored after CancelDelete");
+    late_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    assert!(
+        late_resolver.has_cert(fqdn),
+        "attached ShareCertResolver handle must remain usable after CancelDelete"
+    );
+
+    // 4. CancelDelete by recovery key also restores state cleanly.
+    let delete_seq_2 = state.head_seq() + 1;
+    let delete_entry_2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: delete_seq_2,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: (now + 10) as u64,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(delete_entry_2.clone(), None).unwrap();
+    acl.apply_log_entry(delete_entry_2, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(late_resolver.is_empty());
+
+    let cancel_by_recovery = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CancelDelete(CancelDeleteOp {
+            delete_seq: delete_seq_2,
+        }),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+    let rec_cancel_outcome = acl
+        .apply_log_entry(cancel_by_recovery, None)
+        .await
+        .expect("CancelDelete by recovery key must apply cleanly");
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(!rec_cancel_outcome.pen_pending_delete);
+    assert!(!acl.is_pending_delete().await);
+    assert_eq!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .expect("grant restored after recovery CancelDelete")
+            .grant_id,
+        grant_id
+    );
+}
+
+#[tokio::test]
+async fn d100_self_revoke_other_peer_kicks_peer_without_gmk_rotation_or_host_quarantine() {
+    use hogman_dag::{PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, UnsignedLogEntry};
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_a_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_a_pk = peer_a_sk.public_key();
+    let peer_b_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_b_pk = peer_b_sk.public_key();
+
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let add_a = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_a_sk);
+    state.apply_entry(add_a, None).unwrap();
+    let add_b = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_b_sk);
+    state.apply_entry(add_b, None).unwrap();
+
+    let initial_gmk_epoch = state.gmk_epoch();
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    let sess_a = acl
+        .register_and_authorize(peer_a_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let sess_b = acl
+        .register_and_authorize(peer_b_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let closer_a = Arc::new(RecordingConnCloser::default());
+    let _conn_a = acl
+        .register_and_authorize_connection(
+            peer_a_pk,
+            Arc::clone(&closer_a) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+    let closer_b = Arc::new(RecordingConnCloser::default());
+    let _conn_b = acl
+        .register_and_authorize_connection(
+            peer_b_pk,
+            Arc::clone(&closer_b) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+
+    let self_revoke_a = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: peer_a_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: peer_a_pk,
+        }),
+    }
+    .sign(&peer_a_sk)
+    .unwrap();
+    state.apply_entry(self_revoke_a.clone(), None).unwrap();
+
+    let outcome = acl
+        .apply_log_entry(self_revoke_a, None)
+        .await
+        .expect("SelfRevokeDevice by peer must apply cleanly");
+
+    assert_eq!(state.gmk_epoch(), initial_gmk_epoch, "GMK must NOT rotate");
+    assert_eq!(outcome.root_kicked_peers, vec![peer_a_pk]);
+    assert!(!outcome.self_revoked);
+    assert!(!outcome.pen_pending_delete);
+    assert!(!acl.is_self_revoked());
+    assert!(!acl.self_revoked_token().is_cancelled());
+    assert!(sess_a.token().is_cancelled());
+    assert_eq!(closer_a.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
+    assert!(!sess_b.token().is_cancelled());
+    assert_eq!(closer_b.closed_code(), None);
+}
+
+#[tokio::test]
+async fn d100_self_revoke_own_host_triggers_full_quarantine_teardown() {
+    use hogman_dag::{PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, UnsignedLogEntry};
+
+    use crate::http_proxy::ShareCertResolver;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_pk = peer_sk.public_key();
+
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let add_peer = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
+    state.apply_entry(add_peer, None).unwrap();
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    let fqdn = "app--selfhost.p.example.invalid";
+    cert_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+
+    let peer_session = acl
+        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let peer_closer = Arc::new(RecordingConnCloser::default());
+    let _peer_conn = acl
+        .register_and_authorize_connection(
+            peer_pk,
+            Arc::clone(&peer_closer) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+    let self_revoked_tok = acl.self_revoked_token();
+
+    let self_revoke_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: host_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: host_pk,
+        }),
+    }
+    .sign(&host_sk)
+    .unwrap();
+
+    let outcome = acl
+        .apply_log_entry(self_revoke_host, None)
+        .await
+        .expect("SelfRevokeDevice on own host must apply cleanly");
+
+    assert!(outcome.self_revoked);
+    assert!(acl.is_self_revoked());
+    assert!(self_revoked_tok.is_cancelled());
+    assert!(cert_resolver.is_empty());
+    assert!(peer_session.token().is_cancelled());
+    assert_eq!(peer_closer.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
+    assert!(
+        acl.register_and_authorize(peer_pk, AclScope::RootPen)
+            .await
+            .is_err()
+    );
+}

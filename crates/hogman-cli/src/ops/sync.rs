@@ -71,6 +71,8 @@ pub struct SyncPenOutcome {
     pub gmk_unwrap_ok: bool,
     pub revoked: bool,
     pub frozen: bool,
+    #[serde(default)]
+    pub pending_delete: bool,
     pub layer0_revocation_confirmed: bool,
     pub registry_access_denied: bool,
     pub allowed_relay_urls: Vec<String>,
@@ -171,8 +173,16 @@ impl fmt::Debug for FetchedActivePenSync {
 /// Outcome of the lock-free async registry fetch & cryptographic verification phase (`C5`).
 pub enum FetchedPenSync {
     RegistryAccessDenied(RegistryClientError),
-    Revoked { state: Box<AuthorityState> },
-    Frozen { state: Box<AuthorityState> },
+    Revoked {
+        state: Box<AuthorityState>,
+    },
+    Frozen {
+        state: Box<AuthorityState>,
+    },
+    PendingDelete {
+        state: Box<AuthorityState>,
+        delete_at_unix: Option<i64>,
+    },
     Active(Box<FetchedActivePenSync>),
 }
 
@@ -189,6 +199,14 @@ impl fmt::Debug for FetchedPenSync {
             Self::Frozen { state } => f
                 .debug_struct("Frozen")
                 .field("head_seq", &state.head_seq())
+                .finish(),
+            Self::PendingDelete {
+                state,
+                delete_at_unix,
+            } => f
+                .debug_struct("PendingDelete")
+                .field("head_seq", &state.head_seq())
+                .field("delete_at_unix", delete_at_unix)
                 .finish(),
             Self::Active(active) => f.debug_tuple("Active").field(active).finish(),
         }
@@ -296,6 +314,12 @@ async fn fetch_pen_sync_network_inner(
     if state.is_frozen() {
         return Ok(FetchedPenSync::Frozen {
             state: Box::new(state),
+        });
+    }
+    if state.is_pending_delete() {
+        return Ok(FetchedPenSync::PendingDelete {
+            state: Box::new(state),
+            delete_at_unix: meta.delete_at_unix,
         });
     }
 
@@ -512,6 +536,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 gmk_unwrap_ok: false,
                 revoked: true,
                 frozen: false,
+                pending_delete: false,
                 layer0_revocation_confirmed: true,
                 registry_access_denied: false,
                 allowed_relay_urls: Vec::new(),
@@ -548,6 +573,62 @@ fn apply_pen_sync_result_with_hostd_init(
                 gmk_unwrap_ok: false,
                 revoked: false,
                 frozen: true,
+                pending_delete: false,
+                layer0_revocation_confirmed: true,
+                registry_access_denied: false,
+                allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
+                committed_owner_ek: false,
+                directory: None,
+            };
+            Ok((outcome, Some(*state), None))
+        }
+        FetchedPenSync::PendingDelete {
+            state,
+            delete_at_unix,
+        } => {
+            latest_rec.verify_authority_state(&state)?;
+            reconcile_staged_pending_owner_keys(keychain, group_id, &state)?;
+            keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+            let delete_seq = state.pending_delete_seq().unwrap_or(state.head_seq());
+            let requested_at_unix = state.pending_delete_requested_at_unix().unwrap_or(0);
+            let effective_delete_at_unix = delete_at_unix.or_else(|| {
+                (requested_at_unix > 0).then(|| {
+                    requested_at_unix.saturating_add(hogman_dag::PEN_DELETE_GRACE_SECS) as i64
+                })
+            });
+            store.mutate_pen_atomic(&group_id, |pd_rec| {
+                pd_rec.verify_authority_state(&state)?;
+                pd_rec.zeroize_gmk_and_caches();
+                pd_rec.record_verified_authority_head(&state);
+                pd_rec.status = PenLifecycleStatus::PendingDelete {
+                    delete_seq,
+                    requested_at_unix,
+                    delete_at_unix: effective_delete_at_unix,
+                };
+                Ok(())
+            })?;
+            store.save_pen_authority_log(&state)?;
+            crate::config::clear_default_pen_if_matches(
+                store.root_dir(),
+                &latest_rec.pen_slug,
+                prepared.allow_insecure_http,
+            );
+            let outcome = SyncPenOutcome {
+                group_id,
+                pen_slug: latest_rec.pen_slug,
+                head_seq: state.head_seq(),
+                owner_epoch: state.owner_epoch(),
+                gmk_epoch: state.gmk_epoch(),
+                directory_seq: 0,
+                device_pubkey: latest_rec.device_pubkey,
+                wrapped_gmk_bytes: 0,
+                gmk_unwrap_ok: false,
+                revoked: false,
+                frozen: false,
+                pending_delete: true,
                 layer0_revocation_confirmed: true,
                 registry_access_denied: false,
                 allowed_relay_urls: Vec::new(),
@@ -934,6 +1015,7 @@ fn apply_pen_sync_result_with_hostd_init(
                 gmk_unwrap_ok: true,
                 revoked: false,
                 frozen: false,
+                pending_delete: false,
                 layer0_revocation_confirmed: false,
                 registry_access_denied: false,
                 allowed_relay_urls: effective_relay_strings,
@@ -1151,7 +1233,13 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
     outcome: &mut SyncPenOutcome,
     state: &mut AuthorityState,
 ) -> anyhow::Result<()> {
-    if outcome.revoked || outcome.frozen || outcome.registry_access_denied || state.is_frozen() {
+    if outcome.revoked
+        || outcome.frozen
+        || outcome.pending_delete
+        || outcome.registry_access_denied
+        || state.is_frozen()
+        || state.is_pending_delete()
+    {
         return Ok(());
     }
     let group_id = state.group_id();
@@ -1471,6 +1559,7 @@ fn handle_registry_403_local(
                 gmk_unwrap_ok: false,
                 revoked: false,
                 frozen: false,
+                pending_delete: false,
                 layer0_revocation_confirmed: false,
                 registry_access_denied: true,
                 allowed_relay_urls: preserved_relays,
@@ -1509,6 +1598,7 @@ fn handle_registry_403_local(
                 gmk_unwrap_ok: false,
                 revoked: true,
                 frozen: false,
+                pending_delete: false,
                 layer0_revocation_confirmed: true,
                 registry_access_denied: true,
                 allowed_relay_urls: Vec::new(),
@@ -1540,6 +1630,54 @@ fn handle_registry_403_local(
                 gmk_unwrap_ok: false,
                 revoked: false,
                 frozen: true,
+                pending_delete: false,
+                layer0_revocation_confirmed: true,
+                registry_access_denied: true,
+                allowed_relay_urls: Vec::new(),
+                new_member_devices: Vec::new(),
+                hosting_enabled_notice: false,
+                pending_notices: Vec::new(),
+                committed_owner_ek: false,
+                directory: None,
+            });
+        }
+        if local_state.is_pending_delete() {
+            let delete_seq = local_state
+                .pending_delete_seq()
+                .unwrap_or(local_state.head_seq());
+            let requested_at_unix = local_state.pending_delete_requested_at_unix().unwrap_or(0);
+            let delete_at_unix = (requested_at_unix > 0).then(|| {
+                requested_at_unix.saturating_add(hogman_dag::PEN_DELETE_GRACE_SECS) as i64
+            });
+            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+            store.mutate_pen_atomic(&rec.group_id, |pd_rec| {
+                pd_rec.zeroize_gmk_and_caches();
+                pd_rec.record_verified_authority_head(&local_state);
+                pd_rec.status = PenLifecycleStatus::PendingDelete {
+                    delete_seq,
+                    requested_at_unix,
+                    delete_at_unix,
+                };
+                Ok(())
+            })?;
+            crate::config::clear_default_pen_if_matches(
+                store.root_dir(),
+                &rec.pen_slug,
+                allow_insecure_http,
+            );
+            return Ok(SyncPenOutcome {
+                group_id: rec.group_id,
+                pen_slug: rec.pen_slug.clone(),
+                head_seq: local_state.head_seq(),
+                owner_epoch: local_state.owner_epoch(),
+                gmk_epoch: local_state.gmk_epoch(),
+                directory_seq: 0,
+                device_pubkey: rec.device_pubkey,
+                wrapped_gmk_bytes: 0,
+                gmk_unwrap_ok: false,
+                revoked: false,
+                frozen: false,
+                pending_delete: true,
                 layer0_revocation_confirmed: true,
                 registry_access_denied: true,
                 allowed_relay_urls: Vec::new(),
@@ -1570,6 +1708,7 @@ fn handle_registry_403_local(
         gmk_unwrap_ok: false,
         revoked: false,
         frozen: false,
+        pending_delete: false,
         layer0_revocation_confirmed: false,
         registry_access_denied: true,
         allowed_relay_urls: preserved_relays,

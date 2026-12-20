@@ -106,6 +106,9 @@ impl AuthorityState {
             last_spine_hash: self.last_spine_hash,
             prefix_chain_hash: self.prefix_chain_hash,
             owner_ek_hash: self.owner_ek_hash,
+            pending_delete: self.pending_delete,
+            pending_delete_seq: self.pending_delete_seq,
+            pending_delete_requested_at_unix: self.pending_delete_requested_at_unix,
         }
     }
 
@@ -344,6 +347,24 @@ impl AuthorityState {
                 }
                 LogOp::CommitOwnerEk(op) => {
                     snap.owner_ek_hash = Some(op.owner_ek_hash);
+                }
+                LogOp::DeletePen(op) => {
+                    snap.pending_delete = true;
+                    snap.pending_delete_seq = Some(s);
+                    snap.pending_delete_requested_at_unix = Some(op.requested_at_unix);
+                }
+                LogOp::CancelDelete(_) => {
+                    snap.pending_delete = false;
+                    snap.pending_delete_seq = None;
+                    snap.pending_delete_requested_at_unix = None;
+                }
+                LogOp::SelfRevokeDevice(op) => {
+                    snap.active_devices.remove(&op.device_pubkey);
+                    snap.revoked_pubkeys.insert(op.device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_members, &op.device_pubkey);
+                    remove_from_all_subpens(&mut snap.subpen_admins, &op.device_pubkey);
+                    snap.subpen_admin_delegations
+                        .retain(|&(_, pk), _| pk != op.device_pubkey);
                 }
                 LogOp::Genesis(_) | LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_) => {
                     // Spine ops are always pinned at or below `min_floor`, so replay

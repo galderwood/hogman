@@ -150,7 +150,7 @@ pub fn validate_signup_email(raw: &str) -> anyhow::Result<String> {
     Ok(norm)
 }
 
-fn read_regular_file_bounded(
+pub(super) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
     label: &str,
@@ -194,7 +194,10 @@ fn read_regular_file_bounded(
     Ok(raw)
 }
 
-fn read_stdin_bounded(max_bytes: u64, label: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+pub(super) fn read_stdin_bounded(
+    max_bytes: u64,
+    label: &str,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut raw = Zeroizing::new(Vec::new());
     std::io::stdin()
         .lock()

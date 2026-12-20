@@ -22,6 +22,11 @@ impl AuthorityState {
                 seq: self.equiv_seq.unwrap_or(self.head_seq),
             });
         }
+        if self.pending_delete {
+            return Err(DagError::PenPendingDelete {
+                delete_seq: self.pending_delete_seq.unwrap_or(self.head_seq),
+            });
+        }
         if req.group_id != self.group_id {
             return Err(DagError::Unauthorized(
                 "ACME request group_id mismatch".to_owned(),
@@ -167,6 +172,11 @@ impl AuthorityState {
             return Err(DagError::Equivocation {
                 owner_epoch: self.owner_epoch,
                 seq: self.equiv_seq.unwrap_or(self.head_seq),
+            });
+        }
+        if self.pending_delete {
+            return Err(DagError::PenPendingDelete {
+                delete_seq: self.pending_delete_seq.unwrap_or(self.head_seq),
             });
         }
         if self.revoked_grants.contains(grant_id) {
@@ -538,6 +548,11 @@ impl AuthorityState {
             return Err(DagError::Equivocation {
                 owner_epoch: self.owner_epoch,
                 seq: self.equiv_seq.unwrap_or(self.head_seq),
+            });
+        }
+        if self.pending_delete {
+            return Err(DagError::PenPendingDelete {
+                delete_seq: self.pending_delete_seq.unwrap_or(self.head_seq),
             });
         }
         if !self.is_host_active(&signed.host_pubkey) {

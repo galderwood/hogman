@@ -309,7 +309,7 @@ impl DaemonRuntime {
             ops::resolve_pen(&store, pen_or_group_id)?.group_id
         };
         let outcome = self.inner.sync_and_apply_pen(group_id, false).await?;
-        if !outcome.revoked && !outcome.frozen {
+        if !outcome.revoked && !outcome.frozen && !outcome.pending_delete {
             self.inner.refresh_from_store().await?;
         }
         Ok(outcome)
@@ -342,7 +342,9 @@ impl DaemonRuntime {
             )?
         };
 
-        if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {
+        if (outcome.revoked || outcome.frozen || outcome.pending_delete)
+            && outcome.layer0_revocation_confirmed
+        {
             self.inner.teardown_pen(group_id, true, false).await;
             self.inner.publish_snapshots().await;
         } else {

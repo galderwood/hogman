@@ -207,15 +207,28 @@ test("Firefox unknown pen refresh honors cooldown and routes newly added pen", a
 
   await ctrl.refreshSnapshot(true);
   assert.equal(fake.getNativeCalls(), 1);
+  // Stale beta zone not present in the live snapshot is pruned from enabledZones.
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
 
-  // Add beta pen; first request for unknown beta forces refresh and succeeds.
+  // Add beta pen; first request for unknown beta forces refresh (discovering beta, kept
+  // blocked until explicitly enabled in this profile).
   pens = [
     ...pens,
     { pen: "beta", apex: "p.hogpen.network", port: 54311, up: true },
   ];
+  const betaBeforeEnable = await ctrl.handleProxyRequest({ url: "https://app--beta.p.hogpen.network/" });
+  assert.deepEqual(betaBeforeEnable, FAIL_CLOSED_FIREFOX);
+  assert.equal(fake.getNativeCalls(), 2);
+  assert.ok(ctrl.state.entries.some((e) => e.zone === "beta.p.hogpen.network"));
+
+  // Once enabled in this profile, beta routes to its loopback port.
+  await ctrl.handleMessage({
+    type: "setZoneEnabled",
+    zone: "beta.p.hogpen.network",
+    enabled: true,
+  });
   const betaProxy = await ctrl.handleProxyRequest({ url: "https://app--beta.p.hogpen.network/" });
   assert.deepEqual(betaProxy, { type: "http", host: "127.0.0.1", port: 54311 });
-  assert.equal(fake.getNativeCalls(), 2);
 
   // Another unknown pen within 15s cooldown must fail closed without re-spawning native host.
   now += 2000;
@@ -508,4 +521,206 @@ test("Firefox setZoneEnabled message fully serializes popup untick against in-fl
   await ctrl.handleMessage({ type: "setZoneEnabled", zone: "__proto__", enabled: true });
   await ctrl.handleMessage({ type: "setZoneEnabled", zone: "evil.example", enabled: true });
   assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+});
+
+test("Firefox prunes removed pen zones from enabledZones, preserves remaining state, and keeps sole remaining disabled pen off", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  let pens = [
+    { pen: "beta", apex: "p.hogpen.network", port: 54312, up: true },
+    { pen: "gamma", apex: "p.hogpen.network", port: 54313, up: true },
+  ];
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: true,
+    sendNativeMessage: async () => ({ ok: true, version: "2", pens }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+  ctrl.start();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "beta.p.hogpen.network": true });
+  assert.equal(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c).length,
+    1,
+    "pruning must persist exactly once without a storage.onChanged write loop",
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--alpha.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--beta.p.hogpen.network/" }),
+    { type: "http", host: "127.0.0.1", port: 54312 },
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--gamma.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+
+  // Leaving beta leaves only gamma (which was disabled) -> prunes to {} and does NOT auto-enable gamma.
+  pens = [{ pen: "gamma", apex: "p.hogpen.network", port: 54313, up: true }];
+  await ctrl.refreshSnapshot(true);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.equal(ctrl.state.entries[0].allowedByProfile, false);
+  assert.equal(ctrl.state.entries[0].routeStatus, "disabled");
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--gamma.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+
+  // Fresh profile with null/undefined enabledZones still auto-enables sole active pen (null vs {} preserved).
+  const fakeFresh = makeFakeBrowser({
+    initialStorage: { [STORAGE_KEYS.enabledZones]: null },
+    emitStorageChanged: true,
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "solo", apex: "p.hogpen.network", port: 54319, up: true }],
+    }),
+  });
+  const ctrlFresh = createFirefoxBackgroundController(fakeFresh.browserApi, { nativeTimeoutMs: 200 });
+  await ctrlFresh.refreshSnapshot(true);
+  assert.deepEqual(fakeFresh.storage[STORAGE_KEYS.enabledZones], { "solo.p.hogpen.network": true });
+});
+
+test("Firefox pruning respects concurrent setZoneEnabled toggles and external writes", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: true,
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [
+        { pen: "beta", apex: "p.hogpen.network", port: 54312, up: true },
+        { pen: "gamma", apex: "p.hogpen.network", port: 54313, up: true },
+      ],
+    }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+
+  const origGet = fake.browserApi.storage.local.get.bind(fake.browserApi.storage.local);
+  let togglePromise = null;
+  fake.browserApi.storage.local.get = async (keys) => {
+    if (!togglePromise && keys.length === 1 && keys[0] === STORAGE_KEYS.enabledZones) {
+      togglePromise = ctrl.handleMessage({
+        type: "setZoneEnabled",
+        zone: "gamma.p.hogpen.network",
+        enabled: true,
+      });
+    }
+    return origGet(keys);
+  };
+
+  await ctrl.refreshSnapshot(true);
+  assert.ok(togglePromise, "expected concurrent toggle during prune re-read");
+  await togglePromise;
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {
+    "beta.p.hogpen.network": true,
+    "gamma.p.hogpen.network": true,
+  });
+
+  // External write clearing enabledZones to {} before re-read must not be overwritten.
+  const fakeExt = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: false,
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "beta", apex: "p.hogpen.network", port: 54312, up: true }],
+    }),
+  });
+  const ctrlExt = createFirefoxBackgroundController(fakeExt.browserApi, { nativeTimeoutMs: 200 });
+
+  const origExtGet = fakeExt.browserApi.storage.local.get.bind(fakeExt.browserApi.storage.local);
+  let extRaceInjected = false;
+  fakeExt.browserApi.storage.local.get = async (keys) => {
+    if (!extRaceInjected && keys.length === 1 && keys[0] === STORAGE_KEYS.enabledZones) {
+      extRaceInjected = true;
+      await fakeExt.browserApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: {} });
+    }
+    return origExtGet(keys);
+  };
+
+  await ctrlExt.refreshSnapshot(true);
+  assert.equal(extRaceInjected, true);
+  assert.deepEqual(fakeExt.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fakeExt.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+  );
+});
+
+test("Firefox blocks pending_delete pens from routing when proxy_port is null or stale port is present", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "dying.p.hogpen.network": true,
+        "stale.p.hogpen.network": true,
+        "live.p.hogpen.network": true,
+      },
+    },
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [
+        { pen: "dying", apex: "p.hogpen.network", status: "pending_delete", proxy_port: null },
+        { pen: "stale", apex: "p.hogpen.network", status: "pending_delete", port: 54399, up: true },
+        { pen: "live", apex: "p.hogpen.network", port: 54310, up: true },
+      ],
+    }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+  await ctrl.refreshSnapshot(true);
+
+  const byZone = Object.fromEntries(ctrl.state.entries.map((e) => [e.zone, e]));
+  assert.equal(byZone["dying.p.hogpen.network"].routeStatus, "down");
+  assert.equal(byZone["dying.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+  assert.equal(byZone["dying.p.hogpen.network"].port, 0);
+  assert.equal(byZone["stale.p.hogpen.network"].routeStatus, "down");
+  assert.equal(byZone["stale.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+  assert.equal(byZone["stale.p.hogpen.network"].port, 0);
+  assert.equal(byZone["live.p.hogpen.network"].routeStatus, "active");
+
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--dying.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--stale.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--live.p.hogpen.network/" }),
+    { type: "http", host: "127.0.0.1", port: 54310 },
+  );
+
+  // Still present in snap.pens so not pruned yet.
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {
+    "dying.p.hogpen.network": true,
+    "stale.p.hogpen.network": true,
+    "live.p.hogpen.network": true,
+  });
 });

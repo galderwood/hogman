@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Pen deletion, delete cancellation, and member leave (`hogman-dag`, `hogman-cli`, `hogman-hostd`, `browser-ext`):**
+  - Added Layer-0 authority ops `DeletePen`, `CancelDelete`, and `SelfRevokeDevice` (`PenLifecycleStatus::PendingDelete`) enforcing a 72-hour freeze window before purge and permanent slug retirement.
+  - Added `hogman pen delete <pen> [--confirm <slug>]` (positional `<pen>` required, no `-y`/`--yes` flag) displaying member/device/share scope, paid-plan Stripe cancellation notice, the 72-hour cancel window, permanent slug retirement, and explicit disclosure that Backblaze B2 Object Lock retains encrypted pen backup data for up to 28 days after deletion.
+  - Added `hogman pen cancel-delete <pen> [--recovery | --phrase-file <path|->]` supporting owner-key and 24-word recovery phrase cancellation within the freeze window (`O_NOFOLLOW` bounded phrase-file reader, never passed on argv).
+  - Added `hogman leave <pen> [-y|--yes]` refusing pen owners upfront, appending `SelfRevokeDevice` when reachable (including a member's sole/last device), securely wiping all 6 per-pen keychain slots, logs, pin, shares, and matching `hostd.json`/`hostd.key`/`acme/*` state (wiping the transport master seed only when zero pens remain), and printing `hogman kick <handle> --device <name>` guidance if the registry is unreachable.
+  - Updated `hogman status`, `hogman sync`, `hogman doctor`, and `hogman vt100` to surface `pending delete` state and guard mutating actions, and pruned allowlisted pens from `browser-ext` when leaving or entering pending deletion.
 - **`hogman vt100` multi-pen VT100 console (`hogman-cli`):**
   - Added interactive `hogman vt100 [--pen <slug>] [--refresh-secs <n>]` TUI with a top multi-pen switcher bar (`Tab`/`Shift+Tab`, `Alt+1`..`Alt+9`, or `/pen <slug>`) displaying active pen highlight and per-pen pending approval badges.
   - Added ANSI/BiDi control sanitization (`sanitize_single_line` / `sanitize_multiline`), `NO_COLOR` monochrome fallback, slash commands (`/help`, `/status`, `/sync`, `/doctor`, `/pen`, `/approve`, `/share`, `/unshare`, `/kick`, `/open`, `/close`, `/quit`), and explicit confirmation gates (`SERVER` for server approvals, `y`/`KICK` for revocations, `y` for SAS-verified door knocks).

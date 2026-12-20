@@ -242,7 +242,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+/// Maximum bytes overwritten with zeroes before unlinking a private file (64 MiB).
+const MAX_WIPE_ZERO_BYTES: u64 = 64 * 1024 * 1024;
+/// Reusable chunk size for zero-overwriting private files (64 KiB).
+const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
+
+pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
@@ -259,10 +264,16 @@ pub(super) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
                     path.display()
                 )));
             }
-            let len = meta.len();
-            if len > 0 && len <= 1024 * 1024 {
-                let zeros = vec![0u8; len as usize];
-                let _ = file.write_all(&zeros);
+            let mut remaining = meta.len().min(MAX_WIPE_ZERO_BYTES);
+            if remaining > 0 {
+                let zeros = vec![0u8; WIPE_ZERO_CHUNK_BYTES.min(remaining as usize)];
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len() as u64) as usize;
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
                 let _ = file.sync_all();
             }
         }

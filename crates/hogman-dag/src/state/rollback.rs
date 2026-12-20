@@ -113,6 +113,11 @@ impl AuthorityState {
                 "rollback_to_seq {rb_seq} snapshot was garbage-collected (> {ROLLBACK_RETENTION_DAYS}d)"
             ))
         })?;
+        if snap.pending_delete {
+            return Err(DagError::RollbackRejected(format!(
+                "cannot roll back to pending-delete snapshot at seq {rb_seq}"
+            )));
+        }
         let deps_retained = snap.all_active_seqs_match(|s| {
             self.is_seq_retained(s)
                 || (self
@@ -244,11 +249,14 @@ impl AuthorityState {
         self.last_owner_rot_seq = new_seq;
         self.latest_freshness_attestation = new_freshness_att;
 
-        // Unfreeze pen!
+        // Unfreeze pen and clear any pending deletion!
         self.frozen = false;
         self.equiv_seq = None;
         self.frozen_at_head_seq = None;
         self.active_equiv_seen = false;
+        self.pending_delete = false;
+        self.pending_delete_seq = None;
+        self.pending_delete_requested_at_unix = None;
 
         self.min_sig_alg = new_min_sig;
         self.min_wrap_alg = new_min_wrap;

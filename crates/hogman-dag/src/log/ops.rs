@@ -267,7 +267,28 @@ pub struct CommitOwnerEkOp {
     pub owner_ek_hash: [u8; 32],
 }
 
-/// All 16 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
+/// `DeletePen` operation payload (Owner-only, CBOR tag 17; enters the 72-hour pending-deletion
+/// grace window during which only `CancelDelete` or `RotateOwner` is accepted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletePenOp {
+    pub requested_at_unix: u64,
+}
+
+/// `CancelDelete` operation payload (signed by active `pk_owner` or `pk_recovery`, CBOR tag 18;
+/// cancels the pending `DeletePen` at `delete_seq`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelDeleteOp {
+    pub delete_seq: u64,
+}
+
+/// `SelfRevokeDevice` operation payload (self-signed by `device_pubkey`, CBOR tag 19;
+/// leaves the pen without requiring another active device and without rotating `GMK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfRevokeDeviceOp {
+    pub device_pubkey: Ed25519PublicKey,
+}
+
+/// All 19 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LogOp {
@@ -287,6 +308,9 @@ pub enum LogOp {
     RotateRecoveryKey(Box<RotateRecoveryKeyOp>),
     SetDeviceHost(SetDeviceHostOp),
     CommitOwnerEk(CommitOwnerEkOp),
+    DeletePen(DeletePenOp),
+    CancelDelete(CancelDeleteOp),
+    SelfRevokeDevice(SelfRevokeDeviceOp),
 }
 
 impl LogOp {
@@ -330,6 +354,9 @@ impl LogOp {
             Self::RotateRecoveryKey(_) => "RotateRecoveryKey",
             Self::SetDeviceHost(_) => "SetDeviceHost",
             Self::CommitOwnerEk(_) => "CommitOwnerEk",
+            Self::DeletePen(_) => "DeletePen",
+            Self::CancelDelete(_) => "CancelDelete",
+            Self::SelfRevokeDevice(_) => "SelfRevokeDevice",
         }
     }
 
@@ -520,6 +547,18 @@ impl CanonicalCbor for LogOp {
             Self::CommitOwnerEk(c) => {
                 map.insert(0, cbor_u64(16))
                     .insert(1, cbor_bytes(c.owner_ek_hash.as_slice()));
+            }
+            Self::DeletePen(d) => {
+                map.insert(0, cbor_u64(17))
+                    .insert(1, cbor_u64(d.requested_at_unix));
+            }
+            Self::CancelDelete(c) => {
+                map.insert(0, cbor_u64(18))
+                    .insert(1, cbor_u64(c.delete_seq));
+            }
+            Self::SelfRevokeDevice(s) => {
+                map.insert(0, cbor_u64(19))
+                    .insert(1, cbor_bytes(s.device_pubkey.as_bytes().as_slice()));
             }
         }
         Ok(map.build())
@@ -795,6 +834,23 @@ impl CanonicalCbor for LogOp {
             }),
             16 => Self::CommitOwnerEk(CommitOwnerEkOp {
                 owner_ek_hash: expect_fixed_bytes::<32>(r.take_required(1)?)?,
+            }),
+            17 => {
+                let requested_at_unix = expect_u64(r.take_required(1)?)?;
+                if requested_at_unix == 0 {
+                    return Err(DagError::CanonicalCbor(
+                        "DeletePen requested_at_unix must be > 0".to_owned(),
+                    ));
+                }
+                Self::DeletePen(DeletePenOp { requested_at_unix })
+            }
+            18 => Self::CancelDelete(CancelDeleteOp {
+                delete_seq: expect_u64(r.take_required(1)?)?,
+            }),
+            19 => Self::SelfRevokeDevice(SelfRevokeDeviceOp {
+                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
+                    r.take_required(1)?,
+                )?),
             }),
             other => {
                 return Err(DagError::CanonicalCbor(format!(

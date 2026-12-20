@@ -22,6 +22,52 @@ export const RECONNECT_MAX_MS = 60000;
 
 const HOST_MISSING_RE = /not found|does not exist|not registered/i;
 
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function pruneEnabledZones(pens, enabledZones) {
+  if (!isPlainObject(enabledZones)) {
+    return { enabledZones, pruned: false };
+  }
+  const liveZones = new Set(pens.map((p) => p.zone));
+  const next = {};
+  let pruned = false;
+  for (const key of Object.keys(enabledZones)) {
+    if (liveZones.has(key)) {
+      next[key] = enabledZones[key];
+    } else {
+      pruned = true;
+    }
+  }
+  return pruned ? { enabledZones: next, pruned: true } : { enabledZones, pruned: false };
+}
+
+function normalizePendingDeleteSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.pens)) {
+    return raw;
+  }
+  const hasPendingDelete = raw.pens.some(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete"),
+  );
+  if (!hasPendingDelete) {
+    return raw;
+  }
+  return {
+    ...raw,
+    pens: raw.pens.map((item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete")
+        ? { ...item, port: 0, up: false }
+        : item,
+    ),
+  };
+}
+
 export function createChromeBackgroundController(chromeApi, opts = {}) {
   const proxyErrorCooldownMs = opts.proxyErrorCooldownMs ?? PROXY_ERROR_COOLDOWN_MS;
   const refreshWaitTimeoutMs = opts.refreshWaitTimeoutMs ?? REFRESH_WAIT_TIMEOUT_MS;
@@ -141,7 +187,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     let routes = {};
     let nextEntries = [];
     if (lastSnapshot) {
-      snap = sanitizeNativeSnapshot(lastSnapshot);
+      snap = sanitizeNativeSnapshot(normalizePendingDeleteSnapshot(lastSnapshot));
       state.osProxyConflict = snap.osProxyConflict;
       state.osProxyKind = snap.osProxyKind;
       if (
@@ -154,26 +200,53 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         });
       }
 
-      const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
-      let effectiveEnabledZones = autoEnable.enabledZones;
-      if (autoEnable.shouldPersist) {
-        if (pendingZoneToggles.length > 0) {
-          // A serialized popup toggle arrived while this pass was awaiting I/O;
-          // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
-          effectiveEnabledZones = {};
-        } else {
-          // Re-read enabledZones right before writing as defense in depth against
-          // any external storage write racing with an in-flight auto-enable.
+      let effectiveEnabledZones = prefs.enabledZones;
+      const pruned = snap.ok
+        ? pruneEnabledZones(snap.pens, prefs.enabledZones)
+        : { enabledZones: prefs.enabledZones, pruned: false };
+      if (pruned.pruned) {
+        effectiveEnabledZones = pruned.enabledZones;
+        if (pendingZoneToggles.length === 0) {
+          // Re-read enabledZones right before writing so a concurrent user
+          // toggle or external storage write is never overwritten.
           const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
           const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
           if (pendingZoneToggles.length > 0) {
-            effectiveEnabledZones = {};
-          } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
-            effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+            effectiveEnabledZones = pruned.enabledZones;
+          } else if (isPlainObject(freshEnabledZones)) {
+            const freshPruned = pruneEnabledZones(snap.pens, freshEnabledZones);
+            effectiveEnabledZones = freshPruned.enabledZones;
+            if (freshPruned.pruned) {
+              await chromeApi.storage.local.set({
+                [STORAGE_KEYS.enabledZones]: freshPruned.enabledZones,
+              });
+            }
           } else {
-            await chromeApi.storage.local.set({
-              [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
-            });
+            effectiveEnabledZones = {};
+          }
+        }
+      } else {
+        const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+        effectiveEnabledZones = autoEnable.enabledZones;
+        if (autoEnable.shouldPersist) {
+          if (pendingZoneToggles.length > 0) {
+            // A serialized popup toggle arrived while this pass was awaiting I/O;
+            // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
+            effectiveEnabledZones = {};
+          } else {
+            // Re-read enabledZones right before writing as defense in depth against
+            // any external storage write racing with an in-flight auto-enable.
+            const freshStored = await chromeApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+            const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+            if (pendingZoneToggles.length > 0) {
+              effectiveEnabledZones = {};
+            } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+              effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+            } else {
+              await chromeApi.storage.local.set({
+                [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+              });
+            }
           }
         }
       }

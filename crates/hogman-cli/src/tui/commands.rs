@@ -595,7 +595,14 @@ pub async fn execute_slash_command(
         SlashCommand::Kick { target, device } => {
             execute_kick_prepare(state, ctx, &target, device.as_deref()).await
         }
-        SlashCommand::Open { max_duration_secs } => CommandOutcome::OpenDoor { max_duration_secs },
+        SlashCommand::Open { max_duration_secs } => {
+            if is_active_pen_pending_delete(state) {
+                let slug = state.active_pen.as_deref().unwrap_or("").to_owned();
+                log_pending_delete_guard(state, &slug);
+                return CommandOutcome::None;
+            }
+            CommandOutcome::OpenDoor { max_duration_secs }
+        }
         SlashCommand::Close => CommandOutcome::CloseDoor,
         SlashCommand::Quit => {
             state.should_quit = true;
@@ -814,6 +821,39 @@ fn require_active_pen(state: &mut TuiState) -> Option<String> {
     None
 }
 
+fn is_pending_delete_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("pending delete") || status.eq_ignore_ascii_case("pending_delete")
+}
+
+fn is_active_pen_pending_delete(state: &TuiState) -> bool {
+    let status_pending = state
+        .active_pen_status()
+        .is_some_and(|s| is_pending_delete_status(&s.status));
+    let view_pending = state
+        .active_pen_view()
+        .is_some_and(|v| is_pending_delete_status(&v.status));
+    status_pending || view_pending
+}
+
+fn log_pending_delete_guard(state: &mut TuiState, pen_slug: &str) {
+    let slug = sanitize_single_line(pen_slug);
+    state.push_log(
+        LogLevel::Warn,
+        format!(
+            "Pen '{slug}' is pending deletion; cancel with `hogman pen cancel-delete {slug}` before running this action."
+        ),
+    );
+}
+
+fn require_mutable_active_pen(state: &mut TuiState) -> Option<String> {
+    let slug = require_active_pen(state)?;
+    if is_active_pen_pending_delete(state) {
+        log_pending_delete_guard(state, &slug);
+        return None;
+    }
+    Some(slug)
+}
+
 async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
     let Some(pen_slug) = require_active_pen(state) else {
         return CommandOutcome::None;
@@ -853,17 +893,28 @@ async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> Command
     .await
     {
         Ok(out) => {
-            state.push_log(
-                LogLevel::Ok,
-                format!(
-                    "Synced '{}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
-                    sanitize_single_line(&out.pen_slug),
-                    out.head_seq,
-                    out.owner_epoch,
-                    out.gmk_epoch,
-                    out.directory_seq
-                ),
-            );
+            if out.pending_delete {
+                let slug = sanitize_single_line(&out.pen_slug);
+                state.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "Pen '{slug}' is pending deletion (seq={}). Cancel within 72 hours with `hogman pen cancel-delete {slug}`.",
+                        out.head_seq
+                    ),
+                );
+            } else {
+                state.push_log(
+                    LogLevel::Ok,
+                    format!(
+                        "Synced '{}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
+                        sanitize_single_line(&out.pen_slug),
+                        out.head_seq,
+                        out.owner_epoch,
+                        out.gmk_epoch,
+                        out.directory_seq
+                    ),
+                );
+            }
             CommandOutcome::RefreshSnapshot
         }
         Err(err) => {
@@ -985,7 +1036,7 @@ pub fn log_pending_approval_list(state: &mut TuiState, items: &[PreparedApproveI
 }
 
 async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
     };
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
@@ -1043,7 +1094,7 @@ async fn execute_approve_prepare(
     verify_code: &str,
     allow_server: bool,
 ) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
     };
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
@@ -1251,7 +1302,7 @@ async fn execute_share_publish(
     subpen: Option<String>,
     allow_dir_listing: bool,
 ) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
     };
     let target = match crate::cli::share::infer_publish_target(
@@ -1339,7 +1390,7 @@ async fn execute_unshare(
     slug: String,
     subpen: Option<String>,
 ) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
     };
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
@@ -1405,7 +1456,7 @@ async fn execute_kick_prepare(
     target: &str,
     device_narrow: Option<&str>,
 ) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
     };
     let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {

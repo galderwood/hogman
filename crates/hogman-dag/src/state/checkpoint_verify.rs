@@ -462,6 +462,9 @@ pub(super) fn validate_and_hydrate_checkpoint(
         last_spine_hash: spine.last_spine_hash,
         prefix_chain_hash: cp_prefix_chain_hash,
         owner_ek_hash: blob.owner_ek_hash,
+        pending_delete: false,
+        pending_delete_seq: None,
+        pending_delete_requested_at_unix: None,
     };
     spine.snapshots.insert(cp_seq, cp_snap);
 
@@ -509,6 +512,9 @@ pub(super) fn validate_and_hydrate_checkpoint(
         frozen_at_head_seq: None,
         active_equiv_seen: false,
         retired_equiv_ignored_count: 0,
+        pending_delete: false,
+        pending_delete_seq: None,
+        pending_delete_requested_at_unix: None,
         min_sig_alg: blob.min_sig_alg,
         min_wrap_alg: blob.min_wrap_alg,
         gmk_epoch: blob.gmk_epoch,

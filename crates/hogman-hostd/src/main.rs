@@ -238,6 +238,13 @@ async fn run_hostd(
             if matches!(share.target, UpstreamTarget::Game { .. }) {
                 continue;
             }
+            if authority_state.is_pending_delete() {
+                info!(
+                    fqdn = %share.fqdn,
+                    "skipping cached single-SAN certificate on startup because pen is pending deletion"
+                );
+                continue;
+            }
             if cfg.acme.is_some()
                 && find_active_cert_grant_in_state(
                     &authority_state,

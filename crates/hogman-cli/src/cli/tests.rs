@@ -4101,6 +4101,49 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         pen_help.contains("use"),
         "pen use must be visible:\n{pen_help}"
     );
+    assert!(
+        pen_help.contains("delete"),
+        "pen delete must be visible:\n{pen_help}"
+    );
+    assert!(
+        pen_help.contains("cancel-delete"),
+        "pen cancel-delete must be visible:\n{pen_help}"
+    );
+    let delete_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
+        .find_subcommand_mut("delete")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        !delete_help.contains("--yes") && !delete_help.contains("-y,"),
+        "pen delete must NOT expose -y/--yes:\n{delete_help}"
+    );
+    assert!(
+        delete_help.contains("--confirm"),
+        "pen delete must expose --confirm:\n{delete_help}"
+    );
+    let cancel_delete_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
+        .find_subcommand_mut("cancel-delete")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        cancel_delete_help.contains("--recovery") && cancel_delete_help.contains("--phrase-file"),
+        "pen cancel-delete must expose --recovery and --phrase-file:\n{cancel_delete_help}"
+    );
+    let leave_help = root
+        .find_subcommand_mut("leave")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        leave_help.contains("--yes") && leave_help.contains("-y"),
+        "leave must expose -y/--yes:\n{leave_help}"
+    );
 
     let subpen_help = root
         .find_subcommand_mut("subpen")

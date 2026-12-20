@@ -344,7 +344,10 @@ impl DaemonInner {
                     break;
                 }
                 match inner.sync_and_apply_pen(group_id, true).await {
-                    Ok(out) if (out.revoked || out.frozen) && out.layer0_revocation_confirmed => {
+                    Ok(out)
+                        if (out.revoked || out.frozen || out.pending_delete)
+                            && out.layer0_revocation_confirmed =>
+                    {
                         break;
                     }
                     Ok(out) => {
@@ -423,9 +426,10 @@ impl DaemonInner {
             )?;
             ops::log_sync_pending_notices_warn(&outcome);
 
-            let verified_revoked_or_frozen = (outcome.revoked || outcome.frozen)
-                && outcome.layer0_revocation_confirmed
-                && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
+            let verified_revoked_or_frozen =
+                (outcome.revoked || outcome.frozen || outcome.pending_delete)
+                    && outcome.layer0_revocation_confirmed
+                    && confirm_revoked_or_frozen_in_store(&mut store, &group_id, &device_pubkey);
 
             let updated_rec = store.get_pen(&group_id).cloned();
             let authority_routes = state_opt
@@ -462,7 +466,8 @@ impl DaemonInner {
                 group_id = %group_id.to_hex(),
                 revoked = outcome.revoked,
                 frozen = outcome.frozen,
-                "verified Layer-0 revocation/freeze detected; tearing down pen proxy and endpoint"
+                pending_delete = outcome.pending_delete,
+                "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
             );
             self.teardown_pen(&group_id, true, from_sync_task).await;
             self.publish_snapshots().await;
@@ -470,7 +475,11 @@ impl DaemonInner {
         }
 
         // Zero unsigned-403 cloud kill-switch: keep proxy, endpoint, and route table intact.
-        if outcome.registry_access_denied && !outcome.revoked && !outcome.frozen {
+        if outcome.registry_access_denied
+            && !outcome.revoked
+            && !outcome.frozen
+            && !outcome.pending_delete
+        {
             return Ok(outcome);
         }
 

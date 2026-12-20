@@ -239,9 +239,14 @@ impl AclController {
     }
 
     /// Attaches a [`ShareCertResolver`] so any live Layer-0 update that leaves this host
-    /// inactive (`!is_host_active`) immediately clears all cached TLS certificates atomically.
+    /// inactive (`!is_host_active`) or puts the pen into pending deletion immediately clears
+    /// all cached TLS certificates atomically.
     pub fn attach_cert_resolver(&self, resolver: Arc<ShareCertResolver>) {
-        if self.is_self_revoked() {
+        let pending_delete = self
+            .state
+            .try_read()
+            .is_ok_and(|runtime| runtime.state.is_pending_delete());
+        if self.is_self_revoked() || pending_delete {
             resolver.clear();
         }
         *self.cert_resolver.write().expect("poisoned") = Some(resolver);
@@ -450,6 +455,11 @@ impl AclController {
         self.state.read().await.state.is_frozen()
     }
 
+    /// Returns whether the pen is currently in a `DeletePen` pending-deletion grace window.
+    pub async fn is_pending_delete(&self) -> bool {
+        self.state.read().await.state.is_pending_delete()
+    }
+
     /// Checks whether `peer` is currently authorized for `scope` against `AuthorityState`.
     fn check_peer_scope_locked(
         &self,
@@ -466,6 +476,9 @@ impl AclController {
             return Err(HostdError::Forbidden(
                 "pen is frozen due to active-epoch equivocation".to_owned(),
             ));
+        }
+        if state.is_pending_delete() {
+            return Err(HostdError::Forbidden("pen is pending deletion".to_owned()));
         }
         if state.revoked_pubkeys().contains(peer) {
             return Err(HostdError::Forbidden(
@@ -645,7 +658,7 @@ pub fn find_active_cert_grant_in_state(
     ) {
         return None;
     }
-    if state.is_frozen() || !state.is_host_active(host_pubkey) {
+    if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pubkey) {
         return None;
     }
 

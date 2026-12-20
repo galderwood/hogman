@@ -61,6 +61,8 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
                 pen_slug: (*slug).to_owned(),
                 pen_apex: "p.example.net".to_owned(),
                 status: "active".to_owned(),
+                delete_seq: None,
+                delete_at_unix: None,
                 is_owner: *is_owner,
                 head_seq: 12,
                 owner_epoch: 1,

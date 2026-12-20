@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
@@ -147,6 +147,7 @@ struct MockPen {
     revocation_acks: HashMap<Ed25519PublicKey, (i64, Vec<u8>)>,
     admission_voucher: Option<SignupAdmissionVoucher>,
     plan_tier: String,
+    delete_at_unix: Option<i64>,
     watch_tx: broadcast::Sender<WatchEvent>,
     dir_watch_tx: watch::Sender<Option<DirectoryUpdateEvent>>,
     host_shares_watch_tx: watch::Sender<Option<HostSharesUpdateEvent>>,
@@ -172,6 +173,7 @@ struct MockStoreInner {
     fleet_relay_urls: Vec<String>,
     pens: HashMap<GroupId, MockPen>,
     invites: HashMap<InviteId, MockInvite>,
+    active_subscription_pens: HashSet<GroupId>,
     faults: MockFaults,
 }
 
@@ -209,6 +211,7 @@ impl MockRegistry {
             fleet_relay_urls,
             pens: HashMap::new(),
             invites: HashMap::new(),
+            active_subscription_pens: HashSet::new(),
             faults: MockFaults::default(),
         }));
         let state = AppState {
@@ -268,6 +271,30 @@ impl MockRegistry {
         self.inner.lock().unwrap().faults.put_directory_status = fault;
     }
 
+    /// Marks (or unmarks) `group_id` as having an active Stripe subscription blocking `DeletePen`.
+    pub fn set_pen_active_subscription(&self, group_id: GroupId, active: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if active {
+            guard.active_subscription_pens.insert(group_id);
+        } else {
+            guard.active_subscription_pens.remove(&group_id);
+        }
+    }
+
+    /// Overrides the `plan_tier` reported by `GET /v2/pens/{group_id}/entries`.
+    pub fn set_pen_plan_tier(&self, group_id: GroupId, tier: impl Into<String>) {
+        if let Some(pen) = self.inner.lock().unwrap().pens.get_mut(&group_id) {
+            pen.plan_tier = tier.into();
+        }
+    }
+
+    /// Overrides the `delete_at_unix` deadline reported for a pending-delete pen.
+    pub fn set_pen_delete_at_unix(&self, group_id: GroupId, delete_at_unix: Option<i64>) {
+        if let Some(pen) = self.inner.lock().unwrap().pens.get_mut(&group_id) {
+            pen.delete_at_unix = delete_at_unix;
+        }
+    }
+
     /// Returns the `SignupAdmissionVoucher` captured on `POST /v2/pens` for `group_id`, if any.
     pub fn pen_admission_voucher(&self, group_id: GroupId) -> Option<SignupAdmissionVoucher> {
         self.inner
@@ -302,7 +329,7 @@ impl MockRegistry {
     pub fn get_directory_snapshot(&self, group_id: &GroupId) -> Option<Vec<u8>> {
         let guard = self.inner.lock().unwrap();
         let pen = guard.pens.get(group_id)?;
-        if pen.state.is_frozen() {
+        if pen.state.is_frozen() || pen.state.is_pending_delete() {
             return None;
         }
         let (oe, ge, _, bytes) = pen.directory.as_ref()?;
@@ -814,6 +841,7 @@ fn build_entries_page_json(
         "recovery_epoch": pen.state.recovery_epoch(),
         "gmk_epoch": pen.state.gmk_epoch(),
         "frozen": pen.state.is_frozen(),
+        "delete_at_unix": pen.delete_at_unix,
         "plan_tier": pen.plan_tier,
         "pinned_relay_url": pinned_relay_url,
         "allowed_relay_urls": allowed_relay_urls,
@@ -989,6 +1017,7 @@ async fn handle_create_pen(
             revocation_acks: HashMap::new(),
             admission_voucher: req.admission_voucher,
             plan_tier,
+            delete_at_unix: None,
             watch_tx,
             dir_watch_tx,
             host_shares_watch_tx,
@@ -1061,17 +1090,39 @@ async fn handle_append_entry(
 
     let mut guard = st.inner.lock().unwrap();
     let fleet = guard.fleet_relay_urls.clone();
+    let has_active_sub = guard.active_subscription_pens.contains(&group_id);
     let Some(pen) = guard.pens.get_mut(&group_id) else {
         return err_resp(StatusCode::NOT_FOUND, "pen not found");
     };
 
     let role = CallerRole::inspect(&pen.state, &caller);
     let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
+    let is_cancel_delete = matches!(entry.body.op, LogOp::CancelDelete(_));
+    let is_delete_pen = matches!(entry.body.op, LogOp::DeletePen(_));
+
     if is_rotate_owner {
         if !role.is_recovery {
             return err_resp(
                 StatusCode::FORBIDDEN,
                 "RotateOwner requires authenticated pk_recovery",
+            );
+        }
+    } else if is_cancel_delete {
+        if !(role.is_owner || role.is_recovery) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "CancelDelete requires authenticated pk_owner or pk_recovery",
+            );
+        }
+        if role.is_frozen {
+            return err_resp(StatusCode::LOCKED, "pen is frozen pending RotateOwner");
+        }
+        if let Some(delete_at) = pen.delete_at_unix
+            && unix_now_secs() >= delete_at
+        {
+            return err_resp(
+                StatusCode::CONFLICT,
+                "pen deletion grace window has expired; CancelDelete is no longer accepted",
             );
         }
     } else {
@@ -1084,6 +1135,24 @@ async fn handle_append_entry(
         if role.is_frozen {
             return err_resp(StatusCode::LOCKED, "pen is frozen pending RotateOwner");
         }
+        if pen.state.is_pending_delete() {
+            return err_resp(
+                StatusCode::CONFLICT,
+                "pen is pending deletion; only CancelDelete or RotateOwner is allowed",
+            );
+        }
+        if is_delete_pen && has_active_sub {
+            return json_resp(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "active_subscription",
+                    "message": "cannot delete a paid pen while its Stripe subscription is active; cancel the subscription first",
+                }),
+            );
+        }
+    }
+
+    if !is_rotate_owner {
         let expected_seq = pen.state.head_seq() + 1;
         if entry.body.seq != expected_seq || entry.body.prev_hash != pen.state.head_hash() {
             if entry.body.owner_epoch == pen.state.owner_epoch()
@@ -1127,6 +1196,7 @@ async fn handle_append_entry(
     let prev_owner_epoch = pen.state.owner_epoch();
     let prev_gmk_epoch = pen.state.gmk_epoch();
     let prev_active_len = pen.state.active_devices().len();
+    let prev_pending_delete = pen.state.is_pending_delete();
     let is_spine = entry.body.op.is_spine_op();
     let is_gmk_rotate = entry.body.op.is_gmk_rotate_op();
 
@@ -1191,6 +1261,7 @@ async fn handle_append_entry(
         || new_owner_epoch != prev_owner_epoch
         || new_gmk_epoch != prev_gmk_epoch
         || staged.is_frozen()
+        || staged.is_pending_delete()
     {
         pen.directory = None;
         pen.host_shares.clear();
@@ -1206,10 +1277,27 @@ async fn handle_append_entry(
     {
         pen.host_shares.remove(&op.device_pubkey);
     }
+    let mut clear_pen_invites = false;
+    let mut self_revoked_pk: Option<Ed25519PublicKey> = None;
+    if let LogOp::DeletePen(ref op) = entry.body.op {
+        pen.delete_at_unix = Some(
+            op.requested_at_unix
+                .saturating_add(hogman_dag::PEN_DELETE_GRACE_SECS) as i64,
+        );
+        pen.directory = None;
+        pen.host_shares.clear();
+        clear_pen_invites = true;
+    } else if matches!(entry.body.op, LogOp::CancelDelete(_)) {
+        pen.delete_at_unix = None;
+    } else if let LogOp::SelfRevokeDevice(ref op) = entry.body.op {
+        pen.host_shares.remove(&op.device_pubkey);
+        self_revoked_pk = Some(op.device_pubkey);
+    }
 
     let auth_changed = staged.active_devices().len() != prev_active_len
         || new_owner_epoch != prev_owner_epoch
-        || staged.is_frozen();
+        || staged.is_frozen()
+        || staged.is_pending_delete() != prev_pending_delete;
     pen.state = staged;
 
     let watch_ev = WatchEvent {
@@ -1237,6 +1325,15 @@ async fn handle_append_entry(
                 inv.consumed = true;
             }
         }
+    }
+    if clear_pen_invites {
+        guard.invites.retain(|_, inv| inv.group_id != group_id);
+    } else if let Some(revoked_pk) = self_revoked_pk {
+        guard.invites.retain(|_, inv| {
+            !(inv.group_id == group_id
+                && (inv.requester_device_pubkey == Some(revoked_pk)
+                    || inv.submitted_device_pubkey == Some(revoked_pk)))
+        });
     }
 
     json_resp(StatusCode::CREATED, resp_json)
@@ -1571,7 +1668,7 @@ async fn handle_get_directory(
             "caller is not authorized to read pen directory",
         );
     }
-    if pen.state.is_frozen() {
+    if pen.state.is_frozen() || pen.state.is_pending_delete() {
         return err_resp(StatusCode::NOT_FOUND, "directory snapshot not found");
     }
     match &pen.directory {
@@ -2060,7 +2157,7 @@ async fn handle_fetch_invite_bundle(
     let Some(pen) = guard.pens.get(&inv.group_id) else {
         return uniform_bundle_not_found();
     };
-    if pen.state.is_frozen() {
+    if pen.state.is_frozen() || pen.state.is_pending_delete() {
         return uniform_bundle_not_found();
     }
     let (Some(ref stored_hash), Some(bundle)) = (inv.fetch_token_hash, &inv.enc_bundle_cbor) else {
@@ -2122,8 +2219,8 @@ async fn handle_submit_invite(
     let Some(pen) = guard.pens.get(&group_id) else {
         return err_resp(StatusCode::NOT_FOUND, "pen not found");
     };
-    if pen.state.is_frozen() {
-        return err_resp(StatusCode::LOCKED, "pen is frozen pending RotateOwner");
+    if pen.state.is_frozen() || pen.state.is_pending_delete() {
+        return err_resp(StatusCode::LOCKED, "pen is frozen or pending deletion");
     }
     if let Err(e) = pen
         .state

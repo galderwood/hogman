@@ -12,7 +12,9 @@ use tracing::{debug, info};
 use hogman_dag::GroupId;
 
 use crate::ops;
-use crate::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus};
+use crate::state::{
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
+};
 
 use super::runtime::DaemonInner;
 
@@ -140,7 +142,11 @@ impl DaemonInner {
 
                 match inner.sync_pen_lock_free(group_id, true).await {
                     Ok((out, _, _, _, _))
-                        if out.head_seq > 0 && out.gmk_unwrap_ok && !out.revoked && !out.frozen =>
+                        if out.head_seq > 0
+                            && out.gmk_unwrap_ok
+                            && !out.revoked
+                            && !out.frozen
+                            && !out.pending_delete =>
                     {
                         info!(
                             pen = %out.pen_slug,
@@ -159,7 +165,9 @@ impl DaemonInner {
                         let _ = inner.refresh_from_store().await;
                         break;
                     }
-                    Ok((out, _, _, _, _)) if out.registry_access_denied && !out.revoked => {
+                    Ok((out, _, _, _, _))
+                        if out.registry_access_denied && !out.revoked && !out.pending_delete =>
+                    {
                         debug!(
                             group_id = %group_id.to_hex(),
                             "pending join still awaiting owner approval (HTTP 403)"
@@ -207,7 +215,13 @@ impl DaemonInner {
                             .list_pens()
                             .into_iter()
                             .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                            .map(|p| (p.group_id, p.head_seq == 0, p.pending_invite_expires_at_unix))
+                            .map(|p| {
+                                (
+                                    p.group_id,
+                                    p.head_seq == 0,
+                                    p.pending_invite_expires_at_unix,
+                                )
+                            })
                             .collect(),
                         Err(_) => continue,
                     }
@@ -223,6 +237,17 @@ impl DaemonInner {
                     .copied()
                     .collect();
 
+                let disk_active_ready: HashSet<GroupId> = disk_active_ids
+                    .iter()
+                    .filter(|(_, is_pending, _)| !*is_pending)
+                    .map(|(gid, _, _)| *gid)
+                    .collect();
+                let disk_pending: HashSet<GroupId> = disk_active_ids
+                    .iter()
+                    .filter(|(_, is_pending, _)| *is_pending)
+                    .map(|(gid, _, _)| *gid)
+                    .collect();
+
                 let needs_refresh = disk_active_ids.iter().any(|(gid, is_pending, exp_opt)| {
                     if *is_pending {
                         let expired = exp_opt.is_some_and(|exp| now_unix >= exp);
@@ -230,7 +255,10 @@ impl DaemonInner {
                     } else {
                         !active_keys.contains(gid)
                     }
-                });
+                }) || active_keys
+                    .iter()
+                    .any(|gid| !disk_active_ready.contains(gid))
+                    || pending_keys.iter().any(|gid| !disk_pending.contains(gid));
                 if needs_refresh {
                     let _ = inner.refresh_from_store().await;
                 }

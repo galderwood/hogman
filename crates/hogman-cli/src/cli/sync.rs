@@ -155,7 +155,11 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
 /// `pending_notices` is safe (`N3`: NEVER clear notices on `registry_access_denied`, `revoked`,
 /// or `frozen` outcomes).
 fn can_clear_pending_notices_after_sync(out: &SyncPenOutcome) -> bool {
-    !out.pending_notices.is_empty() && !out.revoked && !out.frozen && !out.registry_access_denied
+    !out.pending_notices.is_empty()
+        && !out.revoked
+        && !out.frozen
+        && !out.pending_delete
+        && !out.registry_access_denied
 }
 
 /// Clears ONLY the exact [`PendingNotice`] items that were just rendered by `hogman sync`
@@ -204,6 +208,7 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
         "wrapped_gmk_bytes": out.wrapped_gmk_bytes,
         "gmk_unwrap_ok": out.gmk_unwrap_ok,
         "revoked": out.revoked,
+        "pending_delete": out.pending_delete,
         "layer0_revocation_confirmed": out.layer0_revocation_confirmed,
         "registry_access_denied": out.registry_access_denied,
         "allowed_relay_urls": out.allowed_relay_urls,
@@ -269,6 +274,14 @@ fn format_sync_outcome_plain(
             "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).\n",
             out.group_id.to_hex(),
             out.head_seq
+        ));
+    } else if out.pending_delete {
+        rendered.push_str(&format!(
+            "Pen '{}' ({}) is pending deletion at seq={} (GMK wiped; cancel within 72 hours with `hogman pen cancel-delete {}`).\n",
+            sanitize_cli_display(&out.pen_slug),
+            out.group_id.to_hex(),
+            out.head_seq,
+            sanitize_cli_display(&out.pen_slug),
         ));
     } else if out.registry_access_denied {
         rendered.push_str(&format!(

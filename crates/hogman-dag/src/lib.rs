@@ -90,6 +90,9 @@ pub const CANCEL_CONFIRMED_V2_DOMAIN: &[u8] = b"hogman-cancel-confirmed/v2";
 /// `RotateOwner` theft rollback.
 pub const ROLLBACK_RETENTION_DAYS: u64 = 30;
 
+/// Grace period (in seconds) between `DeletePen` and final irreversible deletion (72 hours).
+pub const PEN_DELETE_GRACE_SECS: u64 = 72 * 3_600;
+
 /// NIST FIPS 203 ML-KEM-768 raw public encapsulation key size in bytes.
 pub const ML_KEM_768_EK_LEN: usize = 1184;
 
@@ -167,6 +170,9 @@ pub enum DagError {
 
     #[error("recovery operation failed: {0}")]
     InvalidRecovery(String),
+
+    #[error("pen is pending deletion since seq {delete_seq}; only CancelDelete or RotateOwner is allowed")]
+    PenPendingDelete { delete_seq: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, DagError>;
@@ -248,13 +254,13 @@ pub use crate::invite::{
     verify_submit_token,
 };
 pub use crate::log::{
-    AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, CommitOwnerEkOp, DeviceRecord,
-    EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp,
-    MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp, RevocationAck, RevocationAckBody,
-    RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp,
-    SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp, SubPenAdminDelegation,
-    SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey, genesis_prefix_chain_hash,
-    next_prefix_chain_hash,
+    AddDeviceOp, CancelDeleteOp, CertGrant, CertGrantScope, CheckpointBlob, CommitOwnerEkOp,
+    DeletePenOp, DeviceRecord, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp,
+    LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp, RevocationAck,
+    RevocationAckBody, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp,
+    RotateRecoveryKeyOp, SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp,
+    SubPenAdminDelegation, SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
+    genesis_prefix_chain_hash, next_prefix_chain_hash,
 };
 pub use crate::names::{
     DEFAULT_PEN_APEX, FREE_BASE32_ALPHABET, FREE_LEGACY_MAX_BASE_LEN, FREE_LEGACY_SUFFIX_LEN,

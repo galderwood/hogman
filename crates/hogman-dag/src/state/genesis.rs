@@ -210,6 +210,9 @@ impl AuthorityState {
             last_spine_hash: hash,
             prefix_chain_hash,
             owner_ek_hash,
+            pending_delete: false,
+            pending_delete_seq: None,
+            pending_delete_requested_at_unix: None,
         };
         let mut snapshots = BTreeMap::new();
         snapshots.insert(1, snap);
@@ -258,6 +261,9 @@ impl AuthorityState {
             frozen_at_head_seq: None,
             active_equiv_seen: false,
             retired_equiv_ignored_count: 0,
+            pending_delete: false,
+            pending_delete_seq: None,
+            pending_delete_requested_at_unix: None,
             min_sig_alg,
             min_wrap_alg,
             gmk_epoch: 1,

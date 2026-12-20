@@ -42,6 +42,10 @@ pub struct PenStatusView {
     pub pen_slug: String,
     pub pen_apex: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_at_unix: Option<i64>,
     pub is_owner: bool,
     pub head_seq: u64,
     pub owner_epoch: u64,
@@ -171,11 +175,22 @@ fn build_pen_status_view(
         .ok()
         .flatten();
 
-    let status = match &rec.status {
-        PenLifecycleStatus::Active if rec.head_seq == 0 => "pending approval".to_owned(),
-        PenLifecycleStatus::Active => "active".to_owned(),
-        PenLifecycleStatus::Quarantined { .. } => "quarantined".to_owned(),
-        PenLifecycleStatus::Frozen { .. } => "frozen".to_owned(),
+    let (status, delete_seq, delete_at_unix) = match &rec.status {
+        PenLifecycleStatus::Active if rec.head_seq == 0 => {
+            ("pending approval".to_owned(), None, None)
+        }
+        PenLifecycleStatus::Active => ("active".to_owned(), None, None),
+        PenLifecycleStatus::Quarantined { .. } => ("quarantined".to_owned(), None, None),
+        PenLifecycleStatus::Frozen { .. } => ("frozen".to_owned(), None, None),
+        PenLifecycleStatus::PendingDelete {
+            delete_seq,
+            delete_at_unix,
+            ..
+        } => (
+            "pending delete".to_owned(),
+            Some(*delete_seq),
+            *delete_at_unix,
+        ),
     };
 
     let effective_pk_owner = auth_state.as_ref().map_or(rec.pk_owner, |st| st.pk_owner());
@@ -369,6 +384,8 @@ fn build_pen_status_view(
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
         status,
+        delete_seq,
+        delete_at_unix,
         is_owner,
         head_seq,
         owner_epoch,
@@ -474,6 +491,22 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             "  seq={}, owner_epoch={}, gmk_epoch={}\n",
             pen.head_seq, pen.owner_epoch, pen.gmk_epoch
         ));
+        if let Some(delete_seq) = pen.delete_seq {
+            let when = match pen.delete_at_unix {
+                Some(ts) => format!(", scheduled purge at unix {ts}"),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "  {}\n",
+                super::style::warn(
+                    &format!(
+                        "! Pending deletion (delete_seq={delete_seq}{when}; 72-hour freeze window) — cancel with `hogman pen cancel-delete {}`",
+                        pen.pen_slug
+                    ),
+                    use_color
+                )
+            ));
+        }
         if !pen.staged_recovery_keys.is_empty() {
             for note in &pen.staged_recovery_keys {
                 out.push_str(&format!(

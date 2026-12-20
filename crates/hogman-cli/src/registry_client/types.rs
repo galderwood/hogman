@@ -38,6 +38,22 @@ impl RegistryClientError {
             _ => None,
         }
     }
+
+    /// Returns `true` when the registry refused `DeletePen` with `409 Conflict` because a paid
+    /// Stripe subscription is still active for the pen.
+    #[inline]
+    pub fn is_active_subscription_block(&self) -> bool {
+        match self {
+            Self::HttpStatus {
+                status: 409,
+                message,
+            } => {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("active_subscription") || lower.contains("active subscription")
+            }
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, RegistryClientError>;
@@ -262,6 +278,9 @@ pub(super) struct WireEntriesPage {
     pub(super) recovery_epoch: u64,
     pub(super) gmk_epoch: u64,
     pub(super) frozen: bool,
+    #[serde(default)]
+    pub(super) delete_at_unix: Option<i64>,
+    #[serde(default)]
     pub(super) plan_tier: String,
     pub(super) pinned_relay_url: String,
     pub(super) allowed_relay_urls: Vec<String>,
@@ -298,6 +317,7 @@ pub struct EntriesMeta {
     pub recovery_epoch: u64,
     pub gmk_epoch: u64,
     pub frozen: bool,
+    pub delete_at_unix: Option<i64>,
     pub plan_tier: String,
     pub pinned_relay_url: String,
     pub allowed_relay_urls: Vec<String>,

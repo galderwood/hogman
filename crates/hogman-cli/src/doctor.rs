@@ -625,6 +625,20 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                                 pen.pen_slug
                             ));
                         }
+                        PenLifecycleStatus::PendingDelete {
+                            delete_seq,
+                            delete_at_unix,
+                            ..
+                        } => {
+                            let when = match delete_at_unix {
+                                Some(ts) => format!(", purge at unix {ts}"),
+                                None => String::new(),
+                            };
+                            problem_pens.push(format!(
+                                "{} (pending delete at seq {delete_seq}{when} — cancel with `hogman pen cancel-delete {}`)",
+                                pen.pen_slug, pen.pen_slug
+                            ));
+                        }
                     }
                 }
                 if problem_pens.is_empty() {

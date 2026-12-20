@@ -163,7 +163,9 @@ impl Layer0RevocationVerifier {
             ) {
                 Ok((outcome, _)) => {
                     ops::log_sync_pending_notices_warn(&outcome);
-                    if (outcome.revoked || outcome.frozen) && outcome.layer0_revocation_confirmed {
+                    if (outcome.revoked || outcome.frozen || outcome.pending_delete)
+                        && outcome.layer0_revocation_confirmed
+                    {
                         confirm_revoked_or_frozen_in_store(
                             &mut store,
                             &self.group_id,
@@ -224,14 +226,18 @@ impl RevocationVerifier for Layer0RevocationVerifier {
 }
 
 /// Verifies strictly against the persisted verified Layer-0 authority log that
-/// `device_pubkey` is revoked or the pen is frozen by equivocation.
+/// `device_pubkey` is revoked, the pen is frozen by equivocation, or the pen is pending deletion.
 pub(super) fn confirm_revoked_or_frozen_in_store(
     store: &mut ClientStore,
     group_id: &GroupId,
     device_pubkey: &Ed25519PublicKey,
 ) -> bool {
     match store.load_pen_authority_log(group_id) {
-        Ok(Some(state)) => state.revoked_pubkeys().contains(device_pubkey) || state.is_frozen(),
+        Ok(Some(state)) => {
+            state.revoked_pubkeys().contains(device_pubkey)
+                || state.is_frozen()
+                || state.is_pending_delete()
+        }
         _ => false,
     }
 }
@@ -269,6 +275,7 @@ pub(super) fn evaluate_local_state_transition(
             gmk_unwrap_ok: false,
             revoked: true,
             frozen: false,
+            pending_delete: false,
             layer0_revocation_confirmed: true,
             registry_access_denied: false,
             allowed_relay_urls: Vec::new(),
@@ -300,6 +307,51 @@ pub(super) fn evaluate_local_state_transition(
             gmk_unwrap_ok: false,
             revoked: false,
             frozen: true,
+            pending_delete: false,
+            layer0_revocation_confirmed: true,
+            registry_access_denied: false,
+            allowed_relay_urls: Vec::new(),
+            new_member_devices: Vec::new(),
+            hosting_enabled_notice: false,
+            pending_notices: Vec::new(),
+            committed_owner_ek: false,
+            directory: None,
+        });
+    }
+    if state.is_pending_delete() {
+        let delete_seq = state.pending_delete_seq().unwrap_or(state.head_seq());
+        let requested_at_unix = state.pending_delete_requested_at_unix().unwrap_or(0);
+        let delete_at_unix = (requested_at_unix > 0)
+            .then(|| requested_at_unix.saturating_add(hogman_dag::PEN_DELETE_GRACE_SECS) as i64);
+        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+        store.mutate_pen_atomic(&rec.group_id, |pd_rec| {
+            pd_rec.zeroize_gmk_and_caches();
+            pd_rec.record_verified_authority_head(state);
+            pd_rec.status = PenLifecycleStatus::PendingDelete {
+                delete_seq,
+                requested_at_unix,
+                delete_at_unix,
+            };
+            Ok(())
+        })?;
+        crate::config::clear_default_pen_if_matches(
+            store.root_dir(),
+            &rec.pen_slug,
+            allow_insecure_http,
+        );
+        return Ok(SyncPenOutcome {
+            group_id: rec.group_id,
+            pen_slug: rec.pen_slug.clone(),
+            head_seq: state.head_seq(),
+            owner_epoch: state.owner_epoch(),
+            gmk_epoch: state.gmk_epoch(),
+            directory_seq: 0,
+            device_pubkey: rec.device_pubkey,
+            wrapped_gmk_bytes: 0,
+            gmk_unwrap_ok: false,
+            revoked: false,
+            frozen: false,
+            pending_delete: true,
             layer0_revocation_confirmed: true,
             registry_access_denied: false,
             allowed_relay_urls: Vec::new(),
@@ -322,6 +374,7 @@ pub(super) fn evaluate_local_state_transition(
         gmk_unwrap_ok: ops::load_pen_gmk(keychain, rec.group_id)?.is_some(),
         revoked: false,
         frozen: false,
+        pending_delete: false,
         layer0_revocation_confirmed: false,
         registry_access_denied: false,
         allowed_relay_urls: rec.allowed_relay_urls.iter().map(Url::to_string).collect(),

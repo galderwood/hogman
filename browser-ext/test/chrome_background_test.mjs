@@ -693,3 +693,239 @@ test("Chrome setZoneEnabled message fully serializes popup untick against in-fli
   await sendMsg({ type: "setZoneEnabled", zone: "evil.example", enabled: true });
   assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
 });
+
+test("Chrome prunes removed pen zones from enabledZones, preserves remaining state, and keeps sole remaining disabled pen off", async (t) => {
+  const vm = await import("node:vm");
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+
+  function evalLatestPAC(fake) {
+    const ctx = {};
+    vm.runInNewContext(fake.pacCalls.at(-1).value.pacScript.data, ctx);
+    return ctx.FindProxyForURL;
+  }
+
+  // Start with alpha + beta enabled and gamma disabled.
+  const fake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: true,
+  });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+  ctrl.start();
+
+  // Leaving alpha removes it from snap.pens -> prunes alpha without write loop, keeps beta enabled and gamma disabled.
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "beta", apex: "p.hogpen.network", port: 54302, up: true },
+      { pen: "gamma", apex: "p.hogpen.network", port: 54303, up: true },
+    ],
+  });
+  await ctrl.applyProxyConfig();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "beta.p.hogpen.network": true });
+  assert.equal(
+    fake.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c).length,
+    1,
+    "pruning must persist exactly once without a storage.onChanged write loop",
+  );
+  const find1 = evalLatestPAC(fake);
+  assert.equal(find1("https://app--alpha.p.hogpen.network/", "app--alpha.p.hogpen.network"), "PROXY 127.0.0.1:1");
+  assert.equal(find1("https://app--beta.p.hogpen.network/", "app--beta.p.hogpen.network"), "PROXY 127.0.0.1:54302");
+  assert.equal(find1("https://app--gamma.p.hogpen.network/", "app--gamma.p.hogpen.network"), "PROXY 127.0.0.1:1");
+
+  // Leaving beta leaves only gamma (which was disabled) -> prunes to {} and does NOT auto-enable gamma.
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "gamma", apex: "p.hogpen.network", port: 54303, up: true }],
+  });
+  await ctrl.applyProxyConfig();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {});
+  assert.equal(ctrl.state.entries[0].allowedByProfile, false);
+  assert.equal(ctrl.state.entries[0].routeStatus, "disabled");
+  assert.equal(
+    evalLatestPAC(fake)("https://app--gamma.p.hogpen.network/", "app--gamma.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+
+  // Fresh profile with null/undefined enabledZones still auto-enables sole active pen (null vs {} preserved).
+  const fakeFresh = makeFakeChrome({
+    initialStorage: { [STORAGE_KEYS.enabledZones]: null },
+    emitStorageChanged: true,
+  });
+  const ctrlFresh = createChromeBackgroundController(fakeFresh.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrlFresh.destroy());
+  ctrlFresh.start();
+  fakeFresh.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "solo", apex: "p.hogpen.network", port: 54309, up: true }],
+  });
+  await ctrlFresh.applyProxyConfig();
+  assert.deepEqual(fakeFresh.storage[STORAGE_KEYS.enabledZones], { "solo.p.hogpen.network": true });
+});
+
+test("Chrome pruning respects concurrent setZoneEnabled toggles and external writes", async (t) => {
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+
+  const fake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: true,
+  });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+  ctrl.start();
+  await ctrl.applyProxyConfig();
+
+  function sendMsg(msg) {
+    return new Promise((resolve) => {
+      const keepOpen = ctrl.handleMessage(msg, {}, resolve);
+      assert.equal(keepOpen, true);
+    });
+  }
+
+  // Inject setZoneEnabled(gamma, true) right before the prune re-read.
+  const origGet = fake.chromeApi.storage.local.get.bind(fake.chromeApi.storage.local);
+  let togglePromise = null;
+  fake.chromeApi.storage.local.get = async (keys) => {
+    if (!togglePromise && keys.length === 1 && keys[0] === STORAGE_KEYS.enabledZones) {
+      togglePromise = sendMsg({
+        type: "setZoneEnabled",
+        zone: "gamma.p.hogpen.network",
+        enabled: true,
+      });
+    }
+    return origGet(keys);
+  };
+
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "beta", apex: "p.hogpen.network", port: 54302, up: true },
+      { pen: "gamma", apex: "p.hogpen.network", port: 54303, up: true },
+    ],
+  });
+  await ctrl.applyProxyConfig();
+  assert.ok(togglePromise, "expected concurrent toggle during prune re-read");
+  await togglePromise;
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {
+    "beta.p.hogpen.network": true,
+    "gamma.p.hogpen.network": true,
+  });
+
+  // External write clearing enabledZones to {} before re-read must not be overwritten.
+  const fakeExt = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
+      },
+    },
+    emitStorageChanged: false,
+  });
+  const ctrlExt = createChromeBackgroundController(fakeExt.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrlExt.destroy());
+  ctrlExt.start();
+  await ctrlExt.applyProxyConfig();
+
+  const origExtGet = fakeExt.chromeApi.storage.local.get.bind(fakeExt.chromeApi.storage.local);
+  let extRaceInjected = false;
+  fakeExt.chromeApi.storage.local.get = async (keys) => {
+    if (!extRaceInjected && keys.length === 1 && keys[0] === STORAGE_KEYS.enabledZones) {
+      extRaceInjected = true;
+      await fakeExt.chromeApi.storage.local.set({ [STORAGE_KEYS.enabledZones]: {} });
+    }
+    return origExtGet(keys);
+  };
+
+  fakeExt.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "beta", apex: "p.hogpen.network", port: 54302, up: true }],
+  });
+  await ctrlExt.applyProxyConfig();
+  assert.equal(extRaceInjected, true);
+  assert.deepEqual(fakeExt.storage[STORAGE_KEYS.enabledZones], {});
+  assert.deepEqual(
+    fakeExt.storageSetCalls.filter((c) => STORAGE_KEYS.enabledZones in c),
+    [{ [STORAGE_KEYS.enabledZones]: {} }],
+  );
+});
+
+test("Chrome blocks pending_delete pens from routing when proxy_port is null or stale port is present", async (t) => {
+  const vm = await import("node:vm");
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+
+  const fake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: {
+        "dying.p.hogpen.network": true,
+        "stale.p.hogpen.network": true,
+        "live.p.hogpen.network": true,
+      },
+    },
+  });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+
+  ctrl.connectWatch();
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "dying", apex: "p.hogpen.network", status: "pending_delete", proxy_port: null },
+      { pen: "stale", apex: "p.hogpen.network", status: "pending_delete", port: 54399, up: true },
+      { pen: "live", apex: "p.hogpen.network", port: 54301, up: true },
+    ],
+  });
+  await ctrl.applyProxyConfig();
+
+  const byZone = Object.fromEntries(ctrl.state.entries.map((e) => [e.zone, e]));
+  assert.equal(byZone["dying.p.hogpen.network"].routeStatus, "down");
+  assert.equal(byZone["dying.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+  assert.equal(byZone["dying.p.hogpen.network"].port, 0);
+  assert.equal(byZone["stale.p.hogpen.network"].routeStatus, "down");
+  assert.equal(byZone["stale.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+  assert.equal(byZone["stale.p.hogpen.network"].port, 0);
+  assert.equal(byZone["live.p.hogpen.network"].routeStatus, "active");
+
+  const ctx = {};
+  vm.runInNewContext(fake.pacCalls.at(-1).value.pacScript.data, ctx);
+  assert.equal(
+    ctx.FindProxyForURL("https://app--dying.p.hogpen.network/", "app--dying.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+  assert.equal(
+    ctx.FindProxyForURL("https://app--stale.p.hogpen.network/", "app--stale.p.hogpen.network"),
+    "PROXY 127.0.0.1:1",
+  );
+  assert.equal(
+    ctx.FindProxyForURL("https://app--live.p.hogpen.network/", "app--live.p.hogpen.network"),
+    "PROXY 127.0.0.1:54301",
+  );
+
+  // Still present in snap.pens so not pruned yet.
+  assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], {
+    "dying.p.hogpen.network": true,
+    "stale.p.hogpen.network": true,
+    "live.p.hogpen.network": true,
+  });
+});

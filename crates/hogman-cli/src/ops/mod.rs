@@ -12,6 +12,8 @@ mod hostd_config;
 mod invite;
 mod local_shares_io;
 mod membership;
+mod pen_lifecycle;
+mod pen_wipe;
 mod recovery;
 mod resolve;
 mod server;
@@ -87,6 +89,11 @@ pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
     prepare_kick_targets_with_owner_info,
 };
+pub use pen_lifecycle::{
+    CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome, PenDeleteSummary, execute_leave_pen,
+    execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
+};
+pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
     RecoverRotateOwnerOutcome, mint_and_store_freshness_attestation,
     mint_freshness_attestation_for_state, recover_rotate_owner,

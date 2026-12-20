@@ -190,6 +190,16 @@ fn validate_and_merge_pen_transition(
                 existing.owner_epoch, candidate.owner_epoch
             )));
         }
+        if matches!(existing.status, PenLifecycleStatus::PendingDelete { .. })
+            && matches!(candidate.status, PenLifecycleStatus::Active)
+            && candidate.owner_epoch <= existing.owner_epoch
+            && candidate.head_seq <= existing.head_seq
+        {
+            return Err(CliError::Config(format!(
+                "refusing to clear PendingDelete pen status without advancing head_seq (pinned={}, incoming={}) or owner_epoch (pinned={}, incoming={})",
+                existing.head_seq, candidate.head_seq, existing.owner_epoch, candidate.owner_epoch
+            )));
+        }
         candidate.min_owner_epoch = candidate.min_owner_epoch.max(existing.min_owner_epoch);
         if existing.max_attestation_owner_epoch > 0
             && candidate.max_attestation_owner_epoch > 0
@@ -416,6 +426,7 @@ fn restore_live_gmks(
         if let Some(next_rec) = merged.get_mut(gid)
             && next_rec.gmk.is_none()
             && !next_rec.is_quarantined()
+            && !next_rec.is_pending_delete()
             && next_rec.owner_epoch == prev_rec.owner_epoch
             && next_rec.gmk_epoch == prev_rec.gmk_epoch
         {
@@ -785,14 +796,10 @@ impl ClientStore {
         Ok(Some(record))
     }
 
-    /// Deletes a persisted pending signed op once committed by `hogman-registry`.
+    /// Zero-wipes and deletes a persisted pending signed op once committed by `hogman-registry`.
     pub fn clear_pending_op(&self, group_id: &GroupId, seq: u64) -> Result<()> {
         let path = self.pending_op_path(group_id, seq);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(CliError::Io(err)),
-        }
+        wipe_and_remove_private_file(&path)
     }
 
     fn pending_op_path(&self, group_id: &GroupId, seq: u64) -> PathBuf {

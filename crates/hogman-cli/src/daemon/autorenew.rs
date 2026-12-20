@@ -71,7 +71,11 @@ pub fn collect_expiring_cert_grants(
     rec: &PenClientRecord,
     now_unix: i64,
 ) -> Vec<ExpiringCertGrantInfo> {
-    if state.is_frozen() || rec.is_quarantined() {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
         return Vec::new();
     }
 
@@ -164,11 +168,13 @@ pub(super) fn evaluate_candidate_under_lock(
     now_unix: i64,
 ) -> anyhow::Result<CandidateDecision> {
     if state.is_frozen()
+        || state.is_pending_delete()
         || rec.is_quarantined()
+        || rec.is_pending_delete()
         || !matches!(rec.status, PenLifecycleStatus::Active)
     {
         return Ok(CandidateDecision::Prune {
-            reason: "pen is frozen or not active",
+            reason: "pen is frozen, pending deletion, or not active",
         });
     }
     if !state.is_host_active(&cand.host_pubkey) {
@@ -394,6 +400,7 @@ pub(super) fn apply_committed_renewal_locally(
         }
         rec.remove_auto_renew_for_grant(&old_grant_id);
         if !state.is_frozen()
+            && !state.is_pending_delete()
             && state.is_host_active(&host_pubkey)
             && !state.revoked_grants().contains(&new_grant_id)
             && state.active_grants().contains_key(&new_grant_id)
@@ -473,7 +480,11 @@ pub async fn run_autorenew_pass_for_pen(
             false,
         )?;
         ops::log_sync_pending_notices_warn(&sync_out);
-        if sync_out.revoked || sync_out.frozen || sync_out.registry_access_denied {
+        if sync_out.revoked
+            || sync_out.frozen
+            || sync_out.pending_delete
+            || sync_out.registry_access_denied
+        {
             return Ok(report);
         }
     }

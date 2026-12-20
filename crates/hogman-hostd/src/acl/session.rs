@@ -16,6 +16,9 @@ pub const HOSTD_CLOSE_CODE_REVOKED: u32 = 0x484F_5301;
 /// Application QUIC close code used when closing connections during an equivocation freeze.
 pub const HOSTD_CLOSE_CODE_FROZEN: u32 = 0x484F_5302;
 
+/// Application QUIC close code used when closing connections during a pen pending-deletion grace window.
+pub const HOSTD_CLOSE_CODE_PENDING_DELETE: u32 = 0x484F_5303;
+
 /// Access scope enforced by [`AclController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AclScope {
@@ -182,7 +185,8 @@ impl fmt::Debug for PeerConnectionGuard {
 
 impl Drop for PeerConnectionGuard {
     fn drop(&mut self) {
-        self.controller.unregister_connection(self.peer, self.conn_id);
+        self.controller
+            .unregister_connection(self.peer, self.conn_id);
     }
 }
 
@@ -194,6 +198,7 @@ pub struct ApplyOutcome {
     pub root_kicked_peers: Vec<Ed25519PublicKey>,
     pub subpen_kicked_peers: Vec<(Ed25519PublicKey, SubPenId)>,
     pub pen_frozen: bool,
+    pub pen_pending_delete: bool,
     pub self_revoked: bool,
     pub ack: Option<RevocationAck>,
 }

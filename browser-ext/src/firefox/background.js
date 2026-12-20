@@ -26,6 +26,52 @@ export const NATIVE_ERROR_BACKOFF_MS = 5000;
 export const UNKNOWN_REFRESH_COOLDOWN_MS = 15000;
 export const NATIVE_MESSAGE_TIMEOUT_MS = 3500;
 
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function pruneEnabledZones(pens, enabledZones) {
+  if (!isPlainObject(enabledZones)) {
+    return { enabledZones, pruned: false };
+  }
+  const liveZones = new Set(pens.map((p) => p.zone));
+  const next = {};
+  let pruned = false;
+  for (const key of Object.keys(enabledZones)) {
+    if (liveZones.has(key)) {
+      next[key] = enabledZones[key];
+    } else {
+      pruned = true;
+    }
+  }
+  return pruned ? { enabledZones: next, pruned: true } : { enabledZones, pruned: false };
+}
+
+function normalizePendingDeleteSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.pens)) {
+    return raw;
+  }
+  const hasPendingDelete = raw.pens.some(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete"),
+  );
+  if (!hasPendingDelete) {
+    return raw;
+  }
+  return {
+    ...raw,
+    pens: raw.pens.map((item) =>
+      item &&
+      typeof item === "object" &&
+      (item.status === "pending_delete" || item.state === "pending_delete")
+        ? { ...item, port: 0, up: false }
+        : item,
+    ),
+  };
+}
+
 export function createFirefoxBackgroundController(browserApi, opts = {}) {
   const refreshTtlMs = opts.refreshTtlMs ?? REFRESH_TTL_MS;
   const nativeErrorBackoffMs = opts.nativeErrorBackoffMs ?? NATIVE_ERROR_BACKOFF_MS;
@@ -161,27 +207,54 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       notifyPopup();
       return;
     }
-    const snap = sanitizeNativeSnapshot(cachedSnapshot);
-    const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
-    let effectiveEnabledZones = autoEnable.enabledZones;
-    if (autoEnable.shouldPersist) {
-      if (pendingZoneToggles.length > 0) {
-        // A serialized popup toggle arrived while this pass was awaiting I/O;
-        // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
-        effectiveEnabledZones = {};
-      } else {
-        // Re-read enabledZones right before writing as defense in depth against
-        // any external storage write racing with an in-flight auto-enable.
+    const snap = sanitizeNativeSnapshot(normalizePendingDeleteSnapshot(cachedSnapshot));
+    let effectiveEnabledZones = prefs.enabledZones;
+    const pruned = snap.ok
+      ? pruneEnabledZones(snap.pens, prefs.enabledZones)
+      : { enabledZones: prefs.enabledZones, pruned: false };
+    if (pruned.pruned) {
+      effectiveEnabledZones = pruned.enabledZones;
+      if (pendingZoneToggles.length === 0) {
+        // Re-read enabledZones right before writing so a concurrent user
+        // toggle or external storage write is never overwritten.
         const freshStored = await browserApi.storage.local.get([STORAGE_KEYS.enabledZones]);
         const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
         if (pendingZoneToggles.length > 0) {
-          effectiveEnabledZones = {};
-        } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
-          effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+          effectiveEnabledZones = pruned.enabledZones;
+        } else if (isPlainObject(freshEnabledZones)) {
+          const freshPruned = pruneEnabledZones(snap.pens, freshEnabledZones);
+          effectiveEnabledZones = freshPruned.enabledZones;
+          if (freshPruned.pruned) {
+            await browserApi.storage.local.set({
+              [STORAGE_KEYS.enabledZones]: freshPruned.enabledZones,
+            });
+          }
         } else {
-          await browserApi.storage.local.set({
-            [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
-          });
+          effectiveEnabledZones = {};
+        }
+      }
+    } else {
+      const autoEnable = maybeAutoEnableSolePen(snap.pens, prefs.enabledZones);
+      effectiveEnabledZones = autoEnable.enabledZones;
+      if (autoEnable.shouldPersist) {
+        if (pendingZoneToggles.length > 0) {
+          // A serialized popup toggle arrived while this pass was awaiting I/O;
+          // skip auto-enable so the trailing rerun applies the user's toggle cleanly.
+          effectiveEnabledZones = {};
+        } else {
+          // Re-read enabledZones right before writing as defense in depth against
+          // any external storage write racing with an in-flight auto-enable.
+          const freshStored = await browserApi.storage.local.get([STORAGE_KEYS.enabledZones]);
+          const freshEnabledZones = freshStored?.[STORAGE_KEYS.enabledZones];
+          if (pendingZoneToggles.length > 0) {
+            effectiveEnabledZones = {};
+          } else if (freshEnabledZones !== undefined && freshEnabledZones !== null) {
+            effectiveEnabledZones = maybeAutoEnableSolePen(snap.pens, freshEnabledZones).enabledZones;
+          } else {
+            await browserApi.storage.local.set({
+              [STORAGE_KEYS.enabledZones]: autoEnable.enabledZones,
+            });
+          }
         }
       }
     }

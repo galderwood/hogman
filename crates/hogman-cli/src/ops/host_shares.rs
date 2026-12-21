@@ -24,7 +24,7 @@ use super::local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
     signal_hostd_sighup,
 };
-use super::resolve::{PenTarget, resolve_verified_subpen};
+use super::resolve::PenTarget;
 use super::server::format_short_device_fingerprint;
 use super::share_target_validation::{
     LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec,
@@ -93,7 +93,6 @@ pub struct PublishHostShareRequest {
 pub struct PublishHostShareOutcome {
     pub group_id: GroupId,
     pub pen_slug: String,
-    pub subpen_slug: Option<String>,
     pub slug: String,
     pub fqdn: String,
     pub url: String,
@@ -112,7 +111,6 @@ pub struct PublishHostShareOutcome {
 pub struct RemoveHostShareOutcome {
     pub group_id: GroupId,
     pub pen_slug: String,
-    pub subpen_slug: Option<String>,
     pub slug: String,
     pub fqdn: String,
     pub shares_file: PathBuf,
@@ -132,7 +130,7 @@ fn extract_port_from_backend_addr(raw: &str) -> Option<u16> {
         .and_then(|(_, p)| p.parse::<u16>().ok())
 }
 
-type ShareOverrideKey = (Option<String>, String);
+type ShareOverrideKey = String;
 type HostShareOverrides = (
     BTreeMap<ShareOverrideKey, String>,
     BTreeMap<ShareOverrideKey, u16>,
@@ -143,7 +141,7 @@ fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides 
     let mut port_overrides = BTreeMap::new();
     if let Some(prev_entries) = rec.cached_host_shares.get(&rec.device_pubkey) {
         for prev in prev_entries {
-            let k = (prev.subpen_slug.clone(), prev.slug.clone());
+            let k = prev.slug.clone();
             if let Some(ref dn) = prev.display_name {
                 display_overrides.insert(k.clone(), dn.clone());
             }
@@ -162,8 +160,8 @@ fn build_host_share_entries_from_file(
 ) -> anyhow::Result<Vec<HostShareEntry>> {
     let mut entries = Vec::with_capacity(file.shares.len());
     for spec in &file.shares {
-        let key = (spec.subpen_slug.clone(), spec.slug.clone());
-        let display_name = display_overrides.get(&key).cloned();
+        let key = &spec.slug;
+        let display_name = display_overrides.get(key).cloned();
         let (kind, game_proto, default_port) = match spec.kind {
             LocalShareKind::Web => (HostShareKind::Web, None, None),
             LocalShareKind::Folder => (HostShareKind::Folder, None, None),
@@ -172,7 +170,7 @@ fn build_host_share_entries_from_file(
                     anyhow::anyhow!("local game share {:?} missing game_proto", spec.slug)
                 })?;
                 let proto = GameProtocol::parse_strict(proto_raw)?;
-                let default_port = if let Some(&p) = port_overrides.get(&key) {
+                let default_port = if let Some(&p) = port_overrides.get(key) {
                     validate_game_port(p)?;
                     Some(p)
                 } else if let Some(ref addr_str) = spec.backend_addr {
@@ -186,7 +184,6 @@ fn build_host_share_entries_from_file(
         };
         let entry = HostShareEntry {
             slug: spec.slug.clone(),
-            subpen_slug: spec.subpen_slug.clone(),
             kind,
             display_name,
             game_proto,
@@ -195,11 +192,7 @@ fn build_host_share_entries_from_file(
         entry.validate()?;
         entries.push(entry);
     }
-    entries.sort_by(|a, b| {
-        a.subpen_slug
-            .cmp(&b.subpen_slug)
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
+    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
     Ok(entries)
 }
 
@@ -420,25 +413,7 @@ pub async fn publish_host_share(
     )
     .await?;
 
-    let (subpen_id, scope_salt) = match &req.pen_target.subpen_slug {
-        Some(sp_slug) => {
-            let dir = rec.directory.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "pen '{}' has no decrypted directory cached locally; run `hogman sync` first",
-                    rec.pen_slug
-                )
-            })?;
-            let (sp_id, salt, _) = resolve_verified_subpen(&state, dir, sp_slug)?;
-            (Some(sp_id), Some(salt))
-        }
-        None => (None, None),
-    };
-
-    let label = ShareLabel::new(
-        &req.slug,
-        req.pen_target.subpen_slug.as_deref(),
-        &rec.pen_slug,
-    )?;
+    let label = ShareLabel::new(&req.slug, &rec.pen_slug)?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let shares_path = req
         .shares_file_override
@@ -480,9 +455,6 @@ pub async fn publish_host_share(
                 LocalShareSpec {
                     slug: req.slug.clone(),
                     fqdn: Some(fqdn.clone()),
-                    subpen_slug: req.pen_target.subpen_slug.clone(),
-                    subpen_id,
-                    scope_salt,
                     kind: LocalShareKind::Web,
                     upstream_url: Some(parsed_url.to_string()),
                     upstream_host,
@@ -516,9 +488,6 @@ pub async fn publish_host_share(
                 LocalShareSpec {
                     slug: req.slug.clone(),
                     fqdn: Some(fqdn.clone()),
-                    subpen_slug: req.pen_target.subpen_slug.clone(),
-                    subpen_id,
-                    scope_salt,
                     kind: LocalShareKind::Folder,
                     upstream_url: None,
                     upstream_host: None,
@@ -556,9 +525,6 @@ pub async fn publish_host_share(
                 LocalShareSpec {
                     slug: req.slug.clone(),
                     fqdn: Some(fqdn.clone()),
-                    subpen_slug: req.pen_target.subpen_slug.clone(),
-                    subpen_id,
-                    scope_salt,
                     kind: LocalShareKind::Game,
                     upstream_url: None,
                     upstream_host: None,
@@ -588,7 +554,7 @@ pub async fn publish_host_share(
     local_file.upsert_share(spec);
 
     let (mut display_overrides, mut port_overrides) = collect_existing_host_overrides(&rec);
-    let this_key = (req.pen_target.subpen_slug.clone(), req.slug.clone());
+    let this_key = req.slug.clone();
     match req.display_name {
         Some(dn) => {
             display_overrides.insert(this_key.clone(), dn);
@@ -603,7 +569,7 @@ pub async fn publish_host_share(
 
     let entries =
         build_host_share_entries_from_file(&local_file, &display_overrides, &port_overrides)?;
-    let scope_key = canonical_share_scope_key(req.pen_target.subpen_slug.as_deref(), &req.slug);
+    let scope_key = canonical_share_scope_key(&req.slug);
     let persisted = sign_save_upload_and_signal(
         store,
         keychain,
@@ -622,7 +588,6 @@ pub async fn publish_host_share(
     Ok(PublishHostShareOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
-        subpen_slug: req.pen_target.subpen_slug,
         slug: req.slug,
         url: format!("https://{fqdn}/"),
         fqdn,
@@ -661,7 +626,7 @@ pub async fn remove_host_share(
     )
     .await?;
 
-    let label = ShareLabel::new(slug, pen_target.subpen_slug.as_deref(), &rec.pen_slug)?;
+    let label = ShareLabel::new(slug, &rec.pen_slug)?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let shares_path = shares_file_override
         .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
@@ -670,13 +635,8 @@ pub async fn remove_host_share(
     let mut local_file = load_local_shares_file_optional(&shares_path)?.ok_or_else(|| {
         anyhow::anyhow!("no local shares file found at {}", shares_path.display())
     })?;
-    if !local_file.remove_share(slug, pen_target.subpen_slug.as_deref()) {
-        bail!(
-            "share '{}' (subpen={:?}) not found in {}",
-            slug,
-            pen_target.subpen_slug,
-            shares_path.display()
-        );
+    if !local_file.remove_share(slug) {
+        bail!("share '{}' not found in {}", slug, shares_path.display());
     }
 
     let (display_overrides, port_overrides) = collect_existing_host_overrides(&rec);
@@ -700,7 +660,6 @@ pub async fn remove_host_share(
     Ok(RemoveHostShareOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
-        subpen_slug: pen_target.subpen_slug.clone(),
         slug: slug.to_owned(),
         fqdn,
         shares_file: shares_path,

@@ -144,7 +144,7 @@ pub enum Commands {
         signup_url: Option<Url>,
     },
 
-    /// Show local read-only status of joined pens, members, devices, and Sub-Pens (zero network calls).
+    /// Show local read-only status of joined pens, members, and devices (zero network calls).
     Status {
         /// Filter status output to a specific pen slug.
         #[arg(long)]
@@ -292,11 +292,6 @@ pub enum Commands {
         /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
         #[arg(long, hide = true)]
         no_auto_renew: bool,
-
-        /// Explicit comma-separated Sub-Pen slug(s) to enroll an additional member device into
-        /// (Sub-Pen membership is NEVER inherited implicitly).
-        #[arg(long, hide = true)]
-        add_to_subpens: Option<String>,
     },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
@@ -318,20 +313,16 @@ pub enum Commands {
         save_registry: bool,
     },
 
-    /// Issue a Layer-0 ACME `CertGrant` (Root-Pen or Sub-Pen scope) with zero-CBOR `ns1` attestation.
+    /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
     #[command(hide = true)]
     IssueGrant {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: String,
 
         /// Target active host (`<handle|machine|64-hex>`).
         #[arg(long)]
         server: String,
-
-        /// Optional hex-encoded 32-byte Sub-Pen `scope_salt` override (auto-loaded from verified local directory when omitted).
-        #[arg(long, hide = true)]
-        scope_salt: Option<String>,
 
         /// Grant validity duration in days (`1..=90`, default 90).
         #[arg(long, default_value_t = 90, hide = true)]
@@ -394,12 +385,6 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Manage Sub-Pens and Sub-Pen membership (`<pen>/<subpen>`).
-    Subpen {
-        #[command(subcommand)]
-        action: SubpenCommand,
-    },
-
     /// Publish a local web/folder/game share (`hogman share <name> <target>`) or list shares (`hogman share list`).
     Share(ShareArgs),
 
@@ -408,7 +393,7 @@ pub enum Commands {
         /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
         name: String,
 
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: Option<String>,
 
@@ -661,7 +646,7 @@ pub struct ShareArgs {
     /// `<ip>:<port>` / `localhost:<port>` with `--game`).
     pub target: Option<String>,
 
-    /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+    /// Pen target (`<pen>`).
     #[arg(long)]
     pub pen: Option<String>,
 
@@ -823,99 +808,15 @@ pub struct PenRegisterArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum SubpenCommand {
-    /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen (`<pen>/<subpen>`).
-    #[command(hide = true)]
-    Commit {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-    },
-
-    /// Create a Sub-Pen on Layer-0 (`GrantSubPenAdmin` with salted `dns_scope_commit`).
-    Create {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Optional active device granted `SubPenAdmin` (`<handle|machine|64-hex>`, defaults to this device).
-        #[arg(long)]
-        admin: Option<String>,
-
-        /// Record Sub-Pen creation locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Add a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
-    /// (`<pen>/<subpen> --server <device>`) to a Sub-Pen.
-    Add {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Member handle whose personal devices should be added to the Sub-Pen (never adds servers).
-        #[arg(conflicts_with_all = ["handle_flag", "server"])]
-        handle: Option<String>,
-
-        /// Member handle (legacy flag form).
-        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
-        handle_flag: Option<String>,
-
-        /// Active server device (`<device-name|64-hex>`) to authorize for Sub-Pen hosting + 90-day Sub-Pen CertGrant.
-        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
-        server: Option<String>,
-
-        /// Do not record local `0600` automatic `CertGrant` renewal for an added `--server`.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
-
-        /// Skip interactive `[y/N]` confirmation prompt.
-        #[arg(long)]
-        yes: bool,
-
-        /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Remove a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
-    /// (`<pen>/<subpen> --server <device>`) from a Sub-Pen (revokes Sub-Pen `CertGrant`s).
-    Remove {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Member handle whose personal devices should be removed from the Sub-Pen.
-        #[arg(conflicts_with_all = ["handle_flag", "server"])]
-        handle: Option<String>,
-
-        /// Member handle (legacy flag form).
-        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
-        handle_flag: Option<String>,
-
-        /// Active server device (`<device-name|64-hex>`) to remove from the Sub-Pen (revokes Sub-Pen CertGrants).
-        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
-        server: Option<String>,
-
-        /// Skip interactive `[y/N]` confirmation prompt.
-        #[arg(long)]
-        yes: bool,
-
-        /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
     #[command(hide = true)]
     Url {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: String,
         #[arg(long)]
         share: String,
-        #[arg(long)]
-        subpen: Option<String>,
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
     },
@@ -949,9 +850,6 @@ pub enum ShareCommand {
         /// Optional human-readable display name (defaults to `--share`).
         #[arg(long)]
         display_name: Option<String>,
-        /// Optional Sub-Pen slug for Sub-Pen-scoped shares.
-        #[arg(long)]
-        subpen: Option<String>,
         /// Optional associated Layer-0 ACME `CertGrant` ID (32 hex chars).
         #[arg(long)]
         grant_id: Option<String>,
@@ -969,9 +867,6 @@ pub enum ShareCommand {
         /// Share slug.
         #[arg(long)]
         share: String,
-        /// Optional Sub-Pen slug if removing a Sub-Pen-scoped share.
-        #[arg(long)]
-        subpen: Option<String>,
         /// Persist updated directory locally without PUTting to `hogman-registry`.
         #[arg(long)]
         offline: bool,
@@ -979,7 +874,7 @@ pub enum ShareCommand {
 
     /// List verified shares in a pen (with live HTTPS certificate status when available).
     List {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`, or 64-hex `GroupID`).
+        /// Pen target (`<pen>` or 64-hex `GroupID`).
         #[arg(long)]
         pen: Option<String>,
     },
@@ -1027,7 +922,7 @@ pub enum HostdCommand {
 pub enum GameCommand {
     /// Connect a local loopback TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
     Connect {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: Option<String>,
 

@@ -80,7 +80,7 @@ pub fn new_pen_admission_slot(
 ///
 /// Resolves each share FQDN's [`ShareScope`], selects the active verified Layer-0
 /// `CertGrant` for this host from [`AclController`], fails closed if none is active,
-/// and delegates to a scoped [`Ns1HttpClient`] bound to `(grant_id, issuer_pubkey, scope_salt)`.
+/// and delegates to a scoped [`Ns1HttpClient`] bound to `(grant_id, issuer_pubkey)`.
 pub struct AclBackedNs1Client {
     acl: Arc<AclController>,
     pen_apex: String,
@@ -251,22 +251,6 @@ impl AclBackedNs1Client {
                 )
             })?;
 
-        let scope_salt = match scope {
-            ShareScope::RootPen => None,
-            ShareScope::SubPen {
-                scope_salt: Some(salt),
-                ..
-            } => Some(salt.to_hex()),
-            ShareScope::SubPen {
-                scope_salt: None, ..
-            } => {
-                return Err(AcmeError::DnsChallenge(
-                    "Sub-Pen share is missing scope_salt required for ns1 DNS-01 authentication"
-                        .to_owned(),
-                ));
-            }
-        };
-
         let current_admission = self.pen_admission.load_full();
         let active_binding = match current_admission.pen_slug_binding.as_ref() {
             Some(binding) => match self.acl.verify_pen_slug_binding_status(binding).await {
@@ -303,7 +287,6 @@ impl AclBackedNs1Client {
             group_id: self.acl.group_id().to_hex(),
             signer_pubkey: grant.issuer_pubkey.to_hex(),
             grant_id: grant.grant_id.to_hex(),
-            scope_salt,
             pen_slug_binding: active_binding,
             admission_voucher: current_admission.admission_voucher.clone(),
             host_signer: Arc::clone(&self.host_signer) as Arc<dyn HostKeySigner>,
@@ -638,21 +621,6 @@ pub fn spawn_acme_worker(
                             cert_status.set(
                                 fqdn,
                                 ShareCertStatus::error("no active Layer-0 CertGrant for share"),
-                            );
-                        } else if matches!(
-                            scope,
-                            ShareScope::SubPen {
-                                scope_salt: None,
-                                ..
-                            }
-                        ) {
-                            warn!(
-                                fqdn = %fqdn,
-                                "Sub-Pen share is missing scope_salt; skipping ACME issuance until configured"
-                            );
-                            cert_status.set(
-                                fqdn,
-                                ShareCertStatus::error("Sub-Pen share is missing scope_salt"),
                             );
                         } else {
                             info!(

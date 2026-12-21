@@ -2,12 +2,10 @@ use std::sync::Arc;
 
 use super::{
     ActiveCheckpoint, AuthorityState, MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, checked_next,
-    remove_from_all_subpens, revoke_all_grants_for_device,
+    revoke_all_grants_for_device,
 };
 use crate::crypto::KeyCommit;
-use crate::log::{
-    CertGrant, CheckpointBlob, DeviceRecord, LogOp, SubPenAdminDelegation, next_prefix_chain_hash,
-};
+use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, LogOp, next_prefix_chain_hash};
 use crate::{ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
@@ -33,10 +31,6 @@ impl AuthorityState {
             key_commit: self.key_commit,
             active_devices: self.active_devices.clone(),
             revoked_pubkeys: self.revoked_pubkeys.clone(),
-            subpen_members: self.subpen_members.clone(),
-            subpen_admins: self.subpen_admins.clone(),
-            subpen_commits: self.subpen_commits.clone(),
-            subpen_admin_delegations: self.subpen_admin_delegations.clone(),
             active_grants: self.grants.clone(),
             revoked_grants: self.revoked_grants.clone(),
             genesis_pk_owner: self.genesis_pk_owner,
@@ -90,10 +84,6 @@ impl AuthorityState {
         StateSnapshot {
             active_devices: self.active_devices.clone(),
             revoked_pubkeys: self.revoked_pubkeys.clone(),
-            subpen_members: self.subpen_members.clone(),
-            subpen_admins: self.subpen_admins.clone(),
-            subpen_commits: self.subpen_commits.clone(),
-            subpen_admin_delegations: self.subpen_admin_delegations.clone(),
             grants: self.grants.clone(),
             revoked_grants: self.revoked_grants.clone(),
             min_sig_alg: self.min_sig_alg,
@@ -191,19 +181,11 @@ impl AuthorityState {
                     for dev in op.all_revoked_devices() {
                         snap.active_devices.remove(&dev);
                         snap.revoked_pubkeys.insert(dev);
-                        remove_from_all_subpens(&mut snap.subpen_members, &dev);
-                        remove_from_all_subpens(&mut snap.subpen_admins, &dev);
-                        snap.subpen_admin_delegations
-                            .retain(|&(_, pk), _| pk != dev);
                     }
                 }
                 LogOp::Relink(op) => {
                     snap.active_devices.remove(&op.old_device_pubkey);
                     snap.revoked_pubkeys.insert(op.old_device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_members, &op.old_device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_admins, &op.old_device_pubkey);
-                    snap.subpen_admin_delegations
-                        .retain(|&(_, pk), _| pk != op.old_device_pubkey);
                     snap.active_devices.insert(
                         op.new_device_pubkey,
                         DeviceRecord {
@@ -214,51 +196,12 @@ impl AuthorityState {
                         },
                     );
                 }
-                LogOp::GrantSubPenAdmin(op) => {
-                    snap.subpen_commits
-                        .entry(op.subpen_id)
-                        .or_insert(op.dns_scope_commit);
-                    snap.subpen_members
-                        .entry(op.subpen_id)
-                        .or_default()
-                        .insert(op.device_pubkey);
-                    snap.subpen_admins
-                        .entry(op.subpen_id)
-                        .or_default()
-                        .insert(op.device_pubkey);
-                    snap.subpen_admin_delegations.insert(
-                        (op.subpen_id, op.device_pubkey),
-                        SubPenAdminDelegation {
-                            owner_epoch: entry.body.owner_epoch,
-                            ns1_delegation_sig: op.ns1_delegation_sig,
-                        },
-                    );
-                }
-                LogOp::RevokeSubPenAdmin(op) => {
-                    if let Some(set) = snap.subpen_admins.get_mut(&op.subpen_id) {
-                        set.remove(&op.device_pubkey);
-                    }
-                    snap.subpen_admin_delegations
-                        .remove(&(op.subpen_id, op.device_pubkey));
-                }
-                LogOp::SubPenAddMember(op) => {
-                    snap.subpen_members
-                        .entry(op.subpen_id)
-                        .or_default()
-                        .insert(op.device_pubkey);
-                }
-                LogOp::SubPenRemoveMember(op) => {
-                    if let Some(set) = snap.subpen_members.get_mut(&op.subpen_id) {
-                        set.remove(&op.device_pubkey);
-                    }
-                }
                 LogOp::IssueCertGrant(op) => {
                     snap.grants.insert(
                         op.grant_id,
                         CertGrant {
                             grant_id: op.grant_id,
                             host_pubkey: op.host_pubkey,
-                            scope: op.scope.clone(),
                             issuer_pubkey: entry.body.author,
                             owner_epoch: entry.body.owner_epoch,
                             ns1_grant_sig: op.ns1_grant_sig,
@@ -293,10 +236,6 @@ impl AuthorityState {
                         key_commit: cur_key_commit,
                         active_devices: snap.active_devices.clone(),
                         revoked_pubkeys: snap.revoked_pubkeys.clone(),
-                        subpen_members: snap.subpen_members.clone(),
-                        subpen_admins: snap.subpen_admins.clone(),
-                        subpen_commits: snap.subpen_commits.clone(),
-                        subpen_admin_delegations: snap.subpen_admin_delegations.clone(),
                         active_grants: snap.grants.clone(),
                         revoked_grants: snap.revoked_grants.clone(),
                         genesis_pk_owner: self.genesis_pk_owner,
@@ -361,10 +300,6 @@ impl AuthorityState {
                 LogOp::SelfRevokeDevice(op) => {
                     snap.active_devices.remove(&op.device_pubkey);
                     snap.revoked_pubkeys.insert(op.device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_members, &op.device_pubkey);
-                    remove_from_all_subpens(&mut snap.subpen_admins, &op.device_pubkey);
-                    snap.subpen_admin_delegations
-                        .retain(|&(_, pk), _| pk != op.device_pubkey);
                 }
                 LogOp::Genesis(_) | LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_) => {
                     // Spine ops are always pinned at or below `min_floor`, so replay

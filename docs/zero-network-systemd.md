@@ -27,7 +27,7 @@ With systemd `PrivateNetwork=yes` and a Unix domain socket:
        v
 [hogman-hostd]  (User=ops-hostd, UID 90021, SupplementaryGroups=ops-web)
        |        - Terminates single-SAN TLS 1.3
-       |        - Verifies pen / Sub-Pen membership
+       |        - Verifies pen membership
        |        - Opens socket with O_NOFOLLOW, checks SO_PEERCRED == UID 90020
        v
 /run/my-dashboard/app.sock  (dir 0750, sock 0660, owned by ops-web:ops-web)
@@ -186,4 +186,4 @@ WantedBy=multi-user.target
 - Keep any snapshot or input file strictly read-only (`0640 root:ops-ro`) and free of secrets or personal data.
 - Serve static dashboards with a strict Content-Security-Policy (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, and HTML-escaped output so compromised snapshot data cannot execute scripts in an operator's browser.
 - Authorized pen members viewing the page in a normal browser are outside the network seal.
-- A `"scope": { "kind": "root_pen" }` share is reachable by every active device in the pen (including enrolled bots). Use a Sub-Pen scope to restrict access to a subset of devices (authorization-only; see [docs/architecture.md](architecture.md)).
+- A `"scope": { "kind": "root_pen" }` share is reachable by every active device in the pen (including enrolled bots). Use separate pens to isolate devices (see [docs/architecture.md](architecture.md)).

@@ -25,7 +25,6 @@ function shareMatchesQuery(share, penEntry, normQuery) {
   const haystacks = [
     share.display_name,
     share.name,
-    share.subpen || "",
     penEntry.pen,
     penEntry.zone,
     share.url,
@@ -41,7 +40,7 @@ function shareMatchesQuery(share, penEntry, normQuery) {
 // groupAndFilterShares collects strictly verified shares from enabled active
 // pens only (gated on `linksAllowed`), applies optional pen selection and
 // instant text search, preserves whole-pen D-56 `sharesOmitted` notices, and
-// groups shares by Pen and Sub-Pen ("Main" first, then sorted Sub-Pens).
+// groups shares by Pen.
 export function groupAndFilterShares(
   entries,
   {
@@ -118,7 +117,7 @@ export function groupAndFilterShares(
         zone: penEntry.zone,
         shareCount: penEntry.shareCount,
         sharesOmitted: true,
-        groups: [],
+        shares: [],
       });
       continue;
     }
@@ -129,44 +128,12 @@ export function groupAndFilterShares(
     if (matched.length === 0) continue;
     matchedShareCount += matched.length;
 
-    const mainShares = [];
-    const subpenMap = new Map();
-    for (const share of matched) {
-      if (!share.subpen) {
-        mainShares.push(share);
-      } else {
-        let bucket = subpenMap.get(share.subpen);
-        if (!bucket) {
-          bucket = [];
-          subpenMap.set(share.subpen, bucket);
-        }
-        bucket.push(share);
-      }
-    }
-
-    const groups = [];
-    if (mainShares.length > 0) {
-      groups.push({
-        subpen: "",
-        label: "Main",
-        shares: mainShares,
-      });
-    }
-    const sortedSubpens = [...subpenMap.keys()].sort((a, b) => a.localeCompare(b));
-    for (const sp of sortedSubpens) {
-      groups.push({
-        subpen: sp,
-        label: sp,
-        shares: subpenMap.get(sp),
-      });
-    }
-
     penSections.push({
       pen: penEntry.pen,
       zone: penEntry.zone,
       shareCount: matched.length,
       sharesOmitted: false,
-      groups,
+      shares: matched,
     });
   }
 
@@ -436,67 +403,38 @@ export function createHomeController(doc, api, win = null) {
         continue;
       }
 
-      for (const group of section.groups) {
-        const groupEl = doc.createElement("div");
-        groupEl.className = "subpen-group";
+      const grid = doc.createElement("div");
+      grid.className = "card-grid";
 
-        const heading = doc.createElement("h3");
-        heading.className = "subpen-heading";
-        if (group.subpen) {
-          const prefix = doc.createElement("span");
-          prefix.textContent = "Sub-Pen";
-          heading.appendChild(prefix);
+      for (const share of section.shares) {
+        const card = doc.createElement("a");
+        card.className = "share-card";
+        card.href = share.url;
+        card.target = "_blank";
+        card.rel = "noopener noreferrer";
+        card.title = share.url;
+        card.setAttribute("href", share.url);
+        card.setAttribute("target", "_blank");
+        card.setAttribute("rel", "noopener noreferrer");
 
-          const badge = doc.createElement("span");
-          badge.className = "subpen-badge";
-          badge.textContent = group.subpen;
-          heading.appendChild(badge);
-        } else {
-          heading.textContent = group.label;
-        }
-        groupEl.appendChild(heading);
+        const cardTop = doc.createElement("div");
+        cardTop.className = "card-top";
 
-        const grid = doc.createElement("div");
-        grid.className = "card-grid";
+        const cardTitle = doc.createElement("span");
+        cardTitle.className = "card-title";
+        cardTitle.textContent = share.display_name || share.name;
+        cardTop.appendChild(cardTitle);
 
-        for (const share of group.shares) {
-          const card = doc.createElement("a");
-          card.className = "share-card";
-          card.href = share.url;
-          card.target = "_blank";
-          card.rel = "noopener noreferrer";
-          card.title = share.url;
-          card.setAttribute("href", share.url);
-          card.setAttribute("target", "_blank");
-          card.setAttribute("rel", "noopener noreferrer");
+        const cardUrl = doc.createElement("span");
+        cardUrl.className = "card-url";
+        cardUrl.textContent = formatShareHost(share.url);
 
-          const cardTop = doc.createElement("div");
-          cardTop.className = "card-top";
-
-          const cardTitle = doc.createElement("span");
-          cardTitle.className = "card-title";
-          cardTitle.textContent = share.display_name || share.name;
-          cardTop.appendChild(cardTitle);
-
-          if (share.subpen) {
-            const spBadge = doc.createElement("span");
-            spBadge.className = "subpen-badge";
-            spBadge.textContent = share.subpen;
-            cardTop.appendChild(spBadge);
-          }
-
-          const cardUrl = doc.createElement("span");
-          cardUrl.className = "card-url";
-          cardUrl.textContent = formatShareHost(share.url);
-
-          card.appendChild(cardTop);
-          card.appendChild(cardUrl);
-          grid.appendChild(card);
-        }
-
-        groupEl.appendChild(grid);
-        secEl.appendChild(groupEl);
+        card.appendChild(cardTop);
+        card.appendChild(cardUrl);
+        grid.appendChild(card);
       }
+
+      secEl.appendChild(grid);
 
       directory.appendChild(secEl);
     }

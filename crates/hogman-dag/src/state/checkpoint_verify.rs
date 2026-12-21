@@ -3,16 +3,15 @@ use std::sync::Arc;
 
 use super::{ActiveCheckpoint, AuthorityState, EntryVerifier, StateSnapshot};
 use crate::acme_proof::{
-    FreshnessAttestation, KeyRotationProof, verify_acme_root_grant, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant, verify_freshness_attestation_pinned,
+    FreshnessAttestation, KeyRotationProof, verify_acme_root_grant,
+    verify_freshness_attestation_pinned,
 };
 use crate::crypto::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, HybridKemPublicKey, SigAlg,
     WrapAlg,
 };
 use crate::log::{
-    CertGrantScope, CheckpointBlob, SignedLogEntry, genesis_prefix_chain_hash,
-    next_prefix_chain_hash,
+    CheckpointBlob, SignedLogEntry, genesis_prefix_chain_hash, next_prefix_chain_hash,
 };
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{DagError, Result};
@@ -54,7 +53,7 @@ pub(super) struct VerifiedSpineState {
 }
 
 /// Validates that `latest_checkpoint_entry` and `blob` match the verified Genesis-anchored
-/// spine state, algorithm floors, device/EK uniqueness, Sub-Pen delegations, and CertGrants,
+/// spine state, algorithm floors, device/EK uniqueness, and CertGrants,
 /// then hydrates [`AuthorityState`] at `cp_seq`.
 pub(super) fn validate_and_hydrate_checkpoint(
     mut spine: VerifiedSpineState,
@@ -242,7 +241,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         ));
     }
 
-    // Validate devices, EKs, Sub-Pens, and CertGrants inside CheckpointBlob.
+    // Validate devices, EKs, and CertGrants inside CheckpointBlob.
     let mut seen_x25519 = BTreeSet::new();
     let mut seen_mlkem = BTreeSet::new();
     seen_x25519.insert(spine.ek_recovery.ek_x25519);
@@ -269,58 +268,6 @@ pub(super) fn validate_and_hydrate_checkpoint(
                 "CheckpointBlob contains duplicate or recovery-colliding device hybrid EK"
                     .to_owned(),
             ));
-        }
-    }
-    for members in blob.subpen_members.values() {
-        for m in members {
-            if !blob.active_devices.contains_key(m) {
-                return Err(DagError::InvalidLog(
-                    "CheckpointBlob subpen_members references non-active device".to_owned(),
-                ));
-            }
-        }
-    }
-    for (sp_id, admins) in &blob.subpen_admins {
-        let members = blob.subpen_members.get(sp_id);
-        for a in admins {
-            if !members.is_some_and(|m| m.contains(a)) || !blob.active_devices.contains_key(a) {
-                return Err(DagError::InvalidLog(
-                    "CheckpointBlob subpen_admins not subset of subpen_members/active_devices"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
-    for (&(sp_id, dev_pk), del) in &blob.subpen_admin_delegations {
-        if !blob
-            .subpen_admins
-            .get(&sp_id)
-            .is_some_and(|admins| admins.contains(&dev_pk))
-        {
-            return Err(DagError::InvalidLog(
-                "CheckpointBlob subpen_admin_delegations references non-admin device".to_owned(),
-            ));
-        }
-        if del.owner_epoch < 1 || del.owner_epoch > spine.owner_epoch {
-            return Err(DagError::InvalidLog(
-                "CheckpointBlob subpen_admin_delegations has out-of-range owner_epoch".to_owned(),
-            ));
-        }
-        let Some(commit) = blob.subpen_commits.get(&sp_id) else {
-            return Err(DagError::InvalidLog(
-                "CheckpointBlob subpen_admin_delegations references unknown Sub-Pen".to_owned(),
-            ));
-        };
-        if del.owner_epoch == spine.owner_epoch {
-            verify_acme_subpen_delegation(
-                &spine.pk_owner,
-                &spine.group_id,
-                del.owner_epoch,
-                &sp_id,
-                &dev_pk,
-                commit,
-                &del.ns1_delegation_sig,
-            )?;
         }
     }
     for (gid, g) in &blob.active_grants {
@@ -358,49 +305,22 @@ pub(super) fn validate_and_hydrate_checkpoint(
                     .to_owned(),
             ));
         }
-        match &g.scope {
-            CertGrantScope::RootPen => {
-                if g.owner_epoch == spine.owner_epoch {
-                    if g.issuer_pubkey != spine.pk_owner {
-                        return Err(DagError::Unauthorized(
-                            "CheckpointBlob active-epoch RootPen CertGrant issuer must be active pk_owner"
-                                .to_owned(),
-                        ));
-                    }
-                    verify_acme_root_grant(
-                        &g.issuer_pubkey,
-                        &spine.group_id,
-                        g.owner_epoch,
-                        &g.grant_id,
-                        &g.host_pubkey,
-                        g.expires_at_unix,
-                        &g.ns1_grant_sig,
-                    )?;
-                }
+        if g.owner_epoch == spine.owner_epoch {
+            if g.issuer_pubkey != spine.pk_owner {
+                return Err(DagError::Unauthorized(
+                    "CheckpointBlob active-epoch CertGrant issuer must be active pk_owner"
+                        .to_owned(),
+                ));
             }
-            CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } => {
-                if blob.subpen_commits.get(subpen_id) != Some(dns_scope_commit) {
-                    return Err(DagError::InvalidLog(
-                        "CheckpointBlob Sub-Pen grant commit does not match subpen_commits"
-                            .to_owned(),
-                    ));
-                }
-                if g.owner_epoch == spine.owner_epoch {
-                    verify_acme_subpen_grant(
-                        &g.issuer_pubkey,
-                        &spine.group_id,
-                        g.owner_epoch,
-                        &g.grant_id,
-                        &g.host_pubkey,
-                        dns_scope_commit,
-                        g.expires_at_unix,
-                        &g.ns1_grant_sig,
-                    )?;
-                }
-            }
+            verify_acme_root_grant(
+                &g.issuer_pubkey,
+                &spine.group_id,
+                g.owner_epoch,
+                &g.grant_id,
+                &g.host_pubkey,
+                g.expires_at_unix,
+                &g.ns1_grant_sig,
+            )?;
         }
     }
 
@@ -446,10 +366,6 @@ pub(super) fn validate_and_hydrate_checkpoint(
     let cp_snap = StateSnapshot {
         active_devices: blob.active_devices.clone(),
         revoked_pubkeys: blob.revoked_pubkeys.clone(),
-        subpen_members: blob.subpen_members.clone(),
-        subpen_admins: blob.subpen_admins.clone(),
-        subpen_commits: blob.subpen_commits.clone(),
-        subpen_admin_delegations: blob.subpen_admin_delegations.clone(),
         grants: blob.active_grants.clone(),
         revoked_grants: blob.revoked_grants.clone(),
         min_sig_alg: blob.min_sig_alg,
@@ -523,10 +439,6 @@ pub(super) fn validate_and_hydrate_checkpoint(
         active_devices: blob.active_devices.clone(),
         revoked_pubkeys: blob.revoked_pubkeys.clone(),
         quarantined_pins,
-        subpen_members: blob.subpen_members.clone(),
-        subpen_admins: blob.subpen_admins.clone(),
-        subpen_commits: blob.subpen_commits.clone(),
-        subpen_admin_delegations: blob.subpen_admin_delegations.clone(),
         grants: blob.active_grants.clone(),
         revoked_grants: blob.revoked_grants.clone(),
         ever_grants,

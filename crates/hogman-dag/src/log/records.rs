@@ -6,12 +6,9 @@ use crate::cbor::{
     expect_bool, expect_fixed_bytes, expect_i64, expect_u16, expect_u64,
 };
 use crate::crypto::{
-    DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey,
-    SigAlg, SubPenId,
+    Ed25519PublicKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey, SigAlg,
 };
-use crate::{
-    DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN, Result, SUBPEN_ID_LEN,
-};
+use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN, Result};
 
 /// Canonical out-of-line wrap blob storage key on `hogman-registry` (Quint fix #3).
 ///
@@ -86,71 +83,12 @@ impl CanonicalCbor for WrapBlobKey {
     }
 }
 
-/// Layer-0 scope of an ACME [`CertGrant`] (zero cleartext human names).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CertGrantScope {
-    /// Root-pen certificate scope (Owner-only; authorizes `<share>--<pen>.<apex>`).
-    RootPen,
-    /// Sub-Pen certificate scope (Owner or delegated `SubPenAdmin`; authorizes
-    /// `<share>--<subpen>--<pen>.<apex>` matching `dns_scope_commit`).
-    SubPen {
-        subpen_id: SubPenId,
-        dns_scope_commit: DnsScopeCommit,
-    },
-}
-
-impl CanonicalCbor for CertGrantScope {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        match self {
-            Self::RootPen => {
-                map.insert(0, cbor_u64(0));
-            }
-            Self::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } => {
-                map.insert(0, cbor_u64(1))
-                    .insert(1, cbor_bytes(subpen_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(dns_scope_commit.as_bytes().as_slice()));
-            }
-        }
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let kind = expect_u64(r.take_required(0)?)?;
-        match kind {
-            0 => {
-                r.finish()?;
-                Ok(Self::RootPen)
-            }
-            1 => {
-                let subpen_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?);
-                let dns_scope_commit =
-                    DnsScopeCommit(expect_fixed_bytes::<32>(r.take_required(2)?)?);
-                r.finish()?;
-                Ok(Self::SubPen {
-                    subpen_id,
-                    dns_scope_commit,
-                })
-            }
-            other => Err(DagError::CanonicalCbor(format!(
-                "unknown CertGrantScope kind {other}"
-            ))),
-        }
-    }
-}
-
 /// Long-lived Layer-0-revocable ACME certificate issuance grant with zero-CBOR `ns1`
 /// cryptographic attestation and mandatory positive expiry timestamp (`#4322 #3`, `#4324 #4`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CertGrant {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
-    pub scope: CertGrantScope,
     pub issuer_pubkey: Ed25519PublicKey,
     pub owner_epoch: u64,
     pub ns1_grant_sig: Ed25519Signature,
@@ -162,7 +100,6 @@ impl CanonicalCbor for CertGrant {
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_bytes(self.grant_id.as_bytes().as_slice()))
             .insert(1, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert(2, self.scope.to_cbor_value()?)
             .insert(3, cbor_bytes(self.issuer_pubkey.as_bytes().as_slice()))
             .insert(4, cbor_u64(self.owner_epoch))
             .insert(5, cbor_bytes(self.ns1_grant_sig.as_bytes().as_slice()))
@@ -175,7 +112,6 @@ impl CanonicalCbor for CertGrant {
         let grant_id = GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(0)?)?);
         let host_pubkey =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
-        let scope = CertGrantScope::from_cbor_value(r.take_required(2)?)?;
         let issuer_pubkey =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
         let owner_epoch = expect_u64(r.take_required(4)?)?;
@@ -191,39 +127,10 @@ impl CanonicalCbor for CertGrant {
         Ok(Self {
             grant_id,
             host_pubkey,
-            scope,
             issuer_pubkey,
             owner_epoch,
             ns1_grant_sig,
             expires_at_unix,
-        })
-    }
-}
-
-/// Persisted Owner -> `SubPenAdmin` zero-CBOR `ns1` delegation attestation record (`#4322 #3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SubPenAdminDelegation {
-    pub owner_epoch: u64,
-    pub ns1_delegation_sig: Ed25519Signature,
-}
-
-impl CanonicalCbor for SubPenAdminDelegation {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_u64(self.owner_epoch))
-            .insert(1, cbor_bytes(self.ns1_delegation_sig.as_bytes().as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let owner_epoch = expect_u64(r.take_required(0)?)?;
-        let ns1_delegation_sig =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
-        r.finish()?;
-        Ok(Self {
-            owner_epoch,
-            ns1_delegation_sig,
         })
     }
 }

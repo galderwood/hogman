@@ -13,7 +13,6 @@ export const HOST_PERMISSION_ORIGINS = Object.freeze([
 
 // Hogman V2 flattened URL grammar and ephemeral loopback port bounds:
 //   <share>--<pen>.<pen-apex>
-//   <share>--<subpen>--<pen>.<pen-apex>
 export const V2_EPHEMERAL_PORT_MIN = 1024;
 export const V2_EPHEMERAL_PORT_MAX = 65535;
 export const V2_MAX_SHARES_PER_PEN = 64;
@@ -21,7 +20,6 @@ export const V2_MAX_DISPLAY_NAME_LEN = 64;
 export const POPUP_INLINE_SHARE_LIMIT = 6;
 export const V2_PEN_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])$/;
 export const V2_SHARE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])$/;
-export const V2_SUBPEN_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/;
 export const V2_RESERVED_SHARE_SLUGS = Object.freeze([
   "home",
   "admin",

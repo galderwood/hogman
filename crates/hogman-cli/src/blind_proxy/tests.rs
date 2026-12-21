@@ -11,17 +11,17 @@ fn validate_connect_target_enforces_single_label_pen_and_port_443() {
     .expect("valid root share");
     assert_eq!(ok_root.canonical_fqdn, "photos--myfarm.pens.example");
     assert_eq!(ok_root.label.share(), "photos");
-    assert_eq!(ok_root.label.subpen(), None);
     assert_eq!(ok_root.label.pen(), "myfarm");
 
-    let ok_sub = validate_pen_connect_target(
-        &"WIKI--DEV--MYFARM.PENS.EXAMPLE:443".parse().unwrap(),
-        "myfarm",
-        "pens.example",
-    )
-    .expect("valid subpen share");
-    assert_eq!(ok_sub.canonical_fqdn, "wiki--dev--myfarm.pens.example");
-    assert_eq!(ok_sub.label.subpen(), Some("dev"));
+    // Reject former 3-part hostnames.
+    assert!(
+        validate_pen_connect_target(
+            &"WIKI--DEV--MYFARM.PENS.EXAMPLE:443".parse().unwrap(),
+            "myfarm",
+            "pens.example",
+        )
+        .is_err()
+    );
 
     // Reject wrong port, multi-label prefix, wrong pen, partial suffix, reserved slugs, IP literals.
     for bad in [

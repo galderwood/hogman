@@ -20,8 +20,7 @@ pub use directory::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DirectorySnapshot,
     EncryptedDirectory, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
     MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile, ShareDefinition,
-    SubPenProfile, decrypt_directory, decrypt_directory_bytes, encrypt_directory,
-    encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
+    decrypt_directory, decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
     is_safe_device_name_display, normalize_and_validate_device_name,
     propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
     sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
@@ -43,8 +42,8 @@ pub use keys::{
 pub use padding::{PAD_LEN_PREFIX_BYTES, pad_to_buckets, unpad_from_buckets};
 pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
 pub use types::{
-    DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
-    MlKem768EncapsulationKey, ScopeSalt, SigAlg, SubPenId, WrapAlg, X25519PublicKey,
+    Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
+    MlKem768EncapsulationKey, SigAlg, WrapAlg, X25519PublicKey,
 };
 pub use wrap::{Gmk, WRAPPED_GMK_CT_LEN, WrappedGmk, compute_key_commit, unwrap_gmk, wrap_gmk};
 

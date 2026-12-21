@@ -174,10 +174,9 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
     use axum::routing::get;
     use hogman_dag::{
         AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp,
-        PROTOCOL_VERSION, ScopeSalt, SigAlg, SubPenId, UnsignedLogEntry, WrapAlg,
-        compute_dns_scope_commit, compute_key_commit, encrypt_directory,
-        sign_acme_subpen_delegation, sign_device_pop, wrap_gmk,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
+        LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
     };
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
@@ -185,7 +184,7 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
     assert_eq!(MAX_TOTAL_SYNC_BYTES, 32 * 1024 * 1024);
     assert_eq!(MAX_TOTAL_SYNC_ENTRIES, 100_000);
 
-    // Build 6 valid signed entries (Genesis + 5 GrantSubPenAdmin) for paginated mock serving.
+    // Build 6 valid signed entries (Genesis + 5 IssueCertGrant) for paginated mock serving.
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &sk_owner.public_key(),
@@ -218,7 +217,7 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
             initial_device_key_alg: SigAlg::Ed25519,
             initial_device_ek: dev_ek.clone(),
             initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
-            initial_device_is_host: false,
+            initial_device_is_host: true,
             initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_sk.public_key())
                 .unwrap(),
             recovery_wrap: wrap_gmk(
@@ -267,17 +266,20 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         "is_spine": true,
         "entry_cbor_hex": hex::encode(genesis.to_canonical_cbor().unwrap()),
     })];
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     for idx in 2..=6u64 {
-        let sp_id = SubPenId::generate().unwrap();
-        let salt = ScopeSalt::generate().unwrap();
-        let commit = compute_dns_scope_commit(&group_id, &format!("sp{idx}"), &salt).unwrap();
-        let sig = sign_acme_subpen_delegation(
+        let grant_id = GrantId::generate().unwrap();
+        let expires_at_unix = now_unix + 30 * 86_400;
+        let ns1_grant_sig = sign_acme_root_grant(
             &sk_owner,
             &group_id,
             1,
-            &sp_id,
+            &grant_id,
             &dev_sk.public_key(),
-            &commit,
+            expires_at_unix,
         );
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
@@ -290,11 +292,11 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
             co_signer: None,
             sig_alg: SigAlg::Ed25519,
             wrap_alg: None,
-            op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id: sp_id,
-                device_pubkey: dev_sk.public_key(),
-                dns_scope_commit: commit,
-                ns1_delegation_sig: sig,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: dev_sk.public_key(),
+                expires_at_unix,
+                ns1_grant_sig,
             }),
         }
         .sign(&sk_owner)
@@ -867,7 +869,6 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
         shares_seq: 1,
         shares: vec![HostShareEntry {
             slug: "valheim".to_owned(),
-            subpen_slug: None,
             kind: HostShareKind::Game,
             display_name: Some("Valheim".to_owned()),
             game_proto: Some(GameProtocol::TcpUdp),

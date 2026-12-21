@@ -581,7 +581,7 @@ test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in 
   assert.equal(byId["multi-pen-warning"].hidden, true, "PSL-listed apex clears multi-pen warning");
 });
 
-test("enabled active pen renders verified clickable share links with Sub-Pen badge, rel, and textContent escaping", async () => {
+test("enabled active pen renders verified clickable share links with rel and textContent escaping", async () => {
   const { doc, byId } = makeFakePopupDOM();
   const api = {
     runtime: {
@@ -616,9 +616,8 @@ test("enabled active pen renders verified clickable share links with Sub-Pen bad
                   },
                   {
                     name: "docs",
-                    display_name: "Eng Docs",
-                    url: "https://docs--eng--myfarm.p.hogpen.network/",
-                    subpen: "eng",
+                    display_name: "Docs",
+                    url: "https://docs--myfarm.p.hogpen.network/",
                   },
                 ],
               },
@@ -654,17 +653,13 @@ test("enabled active pen renders verified clickable share links with Sub-Pen bad
   assert.equal(name0.length, 1);
   assert.equal(name0[0].textContent, "Family <script>alert(1)</script> Photos");
   assert.equal("innerHTML" in name0[0], false);
-  assert.equal(collectMatching(links[0], (e) => e.className === "share-subpen").length, 0);
 
-  // Second share: Sub-Pen share renders subtle Sub-Pen badge.
-  assert.equal(links[1].href, "https://docs--eng--myfarm.p.hogpen.network/");
+  // Second share: renders clean link and display name.
+  assert.equal(links[1].href, "https://docs--myfarm.p.hogpen.network/");
   assert.equal(links[1].target, "_blank");
   assert.equal(links[1].rel, "noopener noreferrer");
   const name1 = collectMatching(links[1], (e) => e.className === "share-name");
-  assert.equal(name1[0].textContent, "Eng Docs");
-  const subpen1 = collectMatching(links[1], (e) => e.className === "share-subpen");
-  assert.equal(subpen1.length, 1);
-  assert.equal(subpen1[0].textContent, "eng");
+  assert.equal(name1[0].textContent, "Docs");
 });
 
 test("disabled, down, paused, and quarantined pens hide share links and malicious URLs are never rendered", async () => {

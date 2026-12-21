@@ -1,11 +1,9 @@
-//! Strict Hogman V2 readable URL grammar validator and `dns_scope_commit` derivation.
+//! Strict Hogman V2 readable URL grammar validator.
 //!
 //! Grammar rules (identical to `hogman-acme` and Go `ns1`):
-//! - Root pen share label: `<share>--<pen>`
-//! - Sub-pen share label:  `<share>--<subpen>--<pen>`
+//! - Share label: `<share>--<pen>`
 //! - Every slug matches `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with NO `--` inside any slug
 //! - `3 <= len(share) <= 20`
-//! - `1 <= len(subpen) <= 19` (when present)
 //! - `3 <= len(pen) <= 20`
 //! - Total single label `<= 63` octets and total FQDN `<= 253` octets
 //! - Reserved share slugs blocked: `home`, `admin`, `console`, `ns*`, `_psl`, `_dmarc`
@@ -18,8 +16,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{DnsScopeCommit, GroupId, ScopeSalt};
-use crate::{DNS_SCOPE_DOMAIN, DagError, Result};
+use crate::{DagError, Result};
 
 /// Production Hogman V2 dedicated pen apex domain (`NS p.hogpen.network -> ns1.hogman.network`).
 pub const DEFAULT_PEN_APEX: &str = "p.hogpen.network";
@@ -28,10 +25,6 @@ pub const DEFAULT_PEN_APEX: &str = "p.hogpen.network";
 pub const MIN_SHARE_LEN: usize = 3;
 /// Maximum length of a share slug.
 pub const MAX_SHARE_LEN: usize = 20;
-/// Minimum length of a Sub-Pen slug.
-pub const MIN_SUBPEN_LEN: usize = 1;
-/// Maximum length of a Sub-Pen slug.
-pub const MAX_SUBPEN_LEN: usize = 19;
 /// Minimum length of a pen slug.
 pub const MIN_PEN_LEN: usize = 3;
 /// Maximum length of a pen slug.
@@ -103,11 +96,6 @@ pub fn validate_share_slug(slug: &str) -> Result<()> {
         )));
     }
     validate_slug_common("share", slug, MIN_SHARE_LEN, MAX_SHARE_LEN)
-}
-
-/// Validates a Sub-Pen slug (`1..=19` bytes, lowercase RFC 1123, no `--`).
-pub fn validate_subpen_slug(slug: &str) -> Result<()> {
-    validate_slug_common("subpen", slug, MIN_SUBPEN_LEN, MAX_SUBPEN_LEN)
 }
 
 /// Validates a pen slug (`3..=20` bytes, lowercase RFC 1123, no `--`).
@@ -186,26 +174,21 @@ pub fn validate_pen_apex(pen_apex: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validated Hogman V2 single-label share name (`<share>--<pen>` or `<share>--<subpen>--<pen>`).
+/// Validated Hogman V2 single-label share name (`<share>--<pen>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ShareLabel {
     share: String,
-    subpen: Option<String>,
     pen: String,
 }
 
 impl ShareLabel {
     /// Constructs and validates a [`ShareLabel`] from component slugs.
-    pub fn new(share: &str, subpen: Option<&str>, pen: &str) -> Result<Self> {
+    pub fn new(share: &str, pen: &str) -> Result<Self> {
         validate_share_slug(share)?;
-        if let Some(sp) = subpen {
-            validate_subpen_slug(sp)?;
-        }
         validate_pen_slug(pen)?;
 
         let label = Self {
             share: share.to_owned(),
-            subpen: subpen.map(str::to_owned),
             pen: pen.to_owned(),
         };
         let rendered = label.as_label();
@@ -221,7 +204,7 @@ impl ShareLabel {
         Ok(label)
     }
 
-    /// Parses and strictly validates `<share>--<pen>` or `<share>--<subpen>--<pen>`.
+    /// Parses and strictly validates `<share>--<pen>`.
     pub fn parse(label: &str) -> Result<Self> {
         if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
             return Err(DagError::InvalidName(format!(
@@ -249,10 +232,9 @@ impl ShareLabel {
 
         let parts: Vec<&str> = label.split("--").collect();
         match parts.as_slice() {
-            [share, pen] => Self::new(share, None, pen),
-            [share, subpen, pen] => Self::new(share, Some(subpen), pen),
+            [share, pen] => Self::new(share, pen),
             _ => Err(DagError::InvalidName(format!(
-                "share label {label:?} must have 2 (<share>--<pen>) or 3 (<share>--<subpen>--<pen>) parts"
+                "share label {label:?} must have 2 (<share>--<pen>) parts"
             ))),
         }
     }
@@ -293,24 +275,15 @@ impl ShareLabel {
         &self.share
     }
 
-    /// Returns the optional Sub-Pen slug.
-    #[inline]
-    pub fn subpen(&self) -> Option<&str> {
-        self.subpen.as_deref()
-    }
-
     /// Returns the pen slug.
     #[inline]
     pub fn pen(&self) -> &str {
         &self.pen
     }
 
-    /// Formats the single DNS label (`<share>--<pen>` or `<share>--<subpen>--<pen>`).
+    /// Formats the single DNS label (`<share>--<pen>`).
     pub fn as_label(&self) -> String {
-        match &self.subpen {
-            Some(sp) => format!("{}--{}--{}", self.share, sp, self.pen),
-            None => format!("{}--{}", self.share, self.pen),
-        }
+        format!("{}--{}", self.share, self.pen)
     }
 
     /// Formats the full FQDN under `pen_apex`, validating `pen_apex` and total FQDN length.
@@ -330,25 +303,4 @@ impl fmt::Display for ShareLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.as_label())
     }
-}
-
-/// Computes the salted Layer-0 Sub-Pen DNS scope commitment matching Go `ns1` byte-for-byte:
-///
-/// `dns_scope_commit = BLAKE3("hogman-v2-dns-scope" || group_id || subpen_slug || scope_salt)`
-///
-/// Framing is unambiguous because `DNS_SCOPE_DOMAIN` (19 B), `group_id` (32 B),
-/// and `scope_salt` (32 B) are fixed-length, uniquely bracketing the validated
-/// lowercase ASCII `subpen_slug` (`1..=19` bytes).
-pub fn compute_dns_scope_commit(
-    group_id: &GroupId,
-    subpen_slug: &str,
-    scope_salt: &ScopeSalt,
-) -> Result<DnsScopeCommit> {
-    validate_subpen_slug(subpen_slug)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DNS_SCOPE_DOMAIN);
-    hasher.update(group_id.as_bytes());
-    hasher.update(subpen_slug.as_bytes());
-    hasher.update(scope_salt.as_bytes());
-    Ok(DnsScopeCommit(*hasher.finalize().as_bytes()))
 }

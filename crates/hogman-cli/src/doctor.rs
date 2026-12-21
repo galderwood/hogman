@@ -676,7 +676,7 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                             expiring_warnings.join("; ")
                         ),
                         remediation: Some(
-                            "Ensure `hogman daemon` is running on the owner/SubPenAdmin device for auto-renewal, or run `hogman issue-grant`."
+                            "Ensure `hogman daemon` is running on the owner device for auto-renewal, or run `hogman issue-grant`."
                                 .to_string(),
                         ),
                     });
@@ -1039,7 +1039,7 @@ mod tests {
     async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
         use crate::state::PenClientRecord;
         use hogman_dag::{
-            AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+            AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
             GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
             LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
             encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
@@ -1144,7 +1144,6 @@ mod tests {
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id: gid1,
                 host_pubkey: host_sk.public_key(),
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: exp1,
                 ns1_grant_sig: sign_acme_root_grant(
                     &sk_owner,
@@ -1214,7 +1213,6 @@ mod tests {
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id: gid2,
                 host_pubkey: host_sk.public_key(),
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: exp2,
                 ns1_grant_sig: sign_acme_root_grant(
                     &sk_owner,

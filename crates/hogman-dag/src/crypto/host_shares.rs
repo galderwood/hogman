@@ -24,10 +24,8 @@ use crate::cbor::{
     decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
     expect_fixed_bytes, expect_text, expect_u16, expect_u64,
 };
-use crate::names::{validate_share_slug, validate_subpen_slug};
-use crate::{
-    DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN,
-};
+use crate::names::validate_share_slug;
+use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
 
 /// Wire format version byte for [`SignedHostShares`].
 pub const HOST_SHARES_VERSION_V1: u8 = 0x01;
@@ -166,8 +164,6 @@ impl GameProtocol {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostShareEntry {
     pub slug: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_slug: Option<String>,
     pub kind: HostShareKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -181,9 +177,6 @@ impl HostShareEntry {
     /// Strictly validates slug grammar, display string safety, and `Game` field invariants.
     pub fn validate(&self) -> Result<()> {
         validate_share_slug(&self.slug)?;
-        if let Some(ref sp) = self.subpen_slug {
-            validate_subpen_slug(sp)?;
-        }
         if let Some(ref dn) = self.display_name {
             validate_directory_display_str("host_share.display_name", dn)?;
         }
@@ -226,7 +219,6 @@ impl CanonicalCbor for HostShareEntry {
         self.validate()?;
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.slug))
-            .insert_opt(1, self.subpen_slug.as_deref().map(cbor_text))
             .insert(2, cbor_u64(u64::from(self.kind.as_u8())))
             .insert_opt(3, self.display_name.as_deref().map(cbor_text))
             .insert_opt(4, self.game_proto.map(|p| cbor_u64(u64::from(p.as_u8()))))
@@ -237,10 +229,6 @@ impl CanonicalCbor for HostShareEntry {
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
         let slug = expect_text(r.take_required(0)?)?.to_owned();
-        let subpen_slug = match r.take_optional(1) {
-            Some(v) => Some(expect_text(v)?.to_owned()),
-            None => None,
-        };
         let kind_u64 = expect_u64(r.take_required(2)?)?;
         let kind_u8 = u8::try_from(kind_u64).map_err(|_| {
             DagError::CanonicalCbor(format!("HostShareKind tag {kind_u64} out of u8 range"))
@@ -268,7 +256,6 @@ impl CanonicalCbor for HostShareEntry {
 
         let entry = Self {
             slug,
-            subpen_slug,
             kind,
             display_name,
             game_proto,
@@ -291,7 +278,7 @@ pub struct HostSharesPayload {
 
 impl HostSharesPayload {
     /// Strictly validates header invariants, entry count (`<= 256`), per-entry schema rules,
-    /// and strict ascending uniqueness of `(subpen_slug, slug)`.
+    /// and strict ascending uniqueness of `slug`.
     pub fn validate(&self) -> Result<()> {
         self.host_pubkey.validate()?;
         if self.gmk_epoch == 0 {
@@ -311,15 +298,15 @@ impl HostSharesPayload {
             )));
         }
 
-        let mut prev_key: Option<(Option<&str>, &str)> = None;
+        let mut prev_key: Option<&str> = None;
         for entry in &self.shares {
             entry.validate()?;
-            let key = (entry.subpen_slug.as_deref(), entry.slug.as_str());
+            let key = entry.slug.as_str();
             if let Some(prev) = prev_key
                 && key <= prev
             {
                 return Err(DagError::CanonicalCbor(
-                    "HostSharesPayload shares must be strictly sorted and unique by (subpen_slug, slug)"
+                    "HostSharesPayload shares must be strictly sorted and unique by slug"
                         .to_owned(),
                 ));
             }

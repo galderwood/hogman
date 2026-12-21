@@ -266,7 +266,6 @@ impl DaemonInner {
             rec.allowed_relay_urls.clone(),
             authority_routes,
             hints,
-            Some(rec.device_pubkey),
         )));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
         let dialer = Arc::new(

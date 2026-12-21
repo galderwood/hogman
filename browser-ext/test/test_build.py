@@ -200,7 +200,7 @@ const scriptSrc = pac.buildPACScript(routes);
 const ctx = {{}};
 vm.runInNewContext(scriptSrc, ctx);
 assert.equal(ctx.FindProxyForURL("https://app--smoke1.{suffix}/", "app--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
-assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
+assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://a.b--smoke1.{suffix}/", "a.b--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
 assert.equal(ctx.FindProxyForURL("https://other.{suffix}/", "other.{suffix}"), "PROXY 127.0.0.1:1");
@@ -209,7 +209,7 @@ assert.equal(ctx.FindProxyForURL("https://app--prod.p.hogpen.network/", "app--pr
 assert.equal(ctx.FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 
 assert.deepEqual(pac.resolveFirefoxProxy("app--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
-assert.deepEqual(pac.resolveFirefoxProxy("app--dev--smoke1.{suffix}", routes), {{ type: "http", host: "127.0.0.1", port: 54321 }});
+assert.deepEqual(pac.resolveFirefoxProxy("app--dev--smoke1.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
 assert.deepEqual(pac.resolveFirefoxProxy("home.smoke1.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
 assert.deepEqual(pac.resolveFirefoxProxy("other.{suffix}", routes), pac.FAIL_CLOSED_FIREFOX);
 assert.equal(pac.resolveFirefoxProxy("app--prod.p.hogpen.network", routes), undefined);

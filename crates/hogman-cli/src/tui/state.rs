@@ -803,17 +803,7 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
             let slug = sanitize_single_line(&s.share_slug);
             let name = sanitize_single_line(&s.display_name);
             let tag = share_tag(s.cert_status.as_deref());
-            let command_template = match s.subpen_slug.as_deref() {
-                Some(sub) => {
-                    let clean_sub = sanitize_single_line(sub);
-                    format!(
-                        "/unshare {} --subpen {}",
-                        format_command_arg(&slug),
-                        format_command_arg(&clean_sub)
-                    )
-                }
-                None => format!("/unshare {}", format_command_arg(&slug)),
-            };
+            let command_template = format!("/unshare {}", format_command_arg(&slug));
             let secondary = (!name.is_empty() && name != slug).then_some(name);
             entries.push(AdminOverlayEntry {
                 key: format!("share:{}", s.fqdn),

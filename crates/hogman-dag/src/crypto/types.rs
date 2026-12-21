@@ -7,7 +7,7 @@ use super::hybrid_kem::validate_mlkem_ek;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
 use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN, ML_KEM_768_EK_LEN,
-    Result, SCOPE_SALT_LEN, SUBPEN_ID_LEN, X25519_KEY_LEN,
+    Result, X25519_KEY_LEN,
 };
 
 macro_rules! define_fixed_bytes {
@@ -124,27 +124,9 @@ define_fixed_bytes!(
 );
 
 define_fixed_bytes!(
-    /// 32-byte salted Layer-0 commitment to `(group_id, subpen_slug, scope_salt)`.
-    DnsScopeCommit,
-    32
-);
-
-define_fixed_bytes!(
     /// 16-byte unique Layer-0 `CertGrant` identifier (never reusable).
     GrantId,
     GRANT_ID_LEN
-);
-
-define_fixed_bytes!(
-    /// 16-byte opaque Layer-0 Sub-Pen identifier (contains zero human names).
-    SubPenId,
-    SUBPEN_ID_LEN
-);
-
-define_fixed_bytes!(
-    /// 32-byte random salt protecting Sub-Pen slug privacy in `dns_scope_commit`.
-    ScopeSalt,
-    SCOPE_SALT_LEN
 );
 
 define_fixed_bytes!(
@@ -168,20 +150,6 @@ impl GroupId {
 
 impl GrantId {
     /// Generates a fresh random 16-byte `GrantId`.
-    pub fn generate() -> Result<Self> {
-        Ok(Self(random_bytes()?))
-    }
-}
-
-impl SubPenId {
-    /// Generates a fresh random 16-byte `SubPenId`.
-    pub fn generate() -> Result<Self> {
-        Ok(Self(random_bytes()?))
-    }
-}
-
-impl ScopeSalt {
-    /// Generates a fresh random 16-byte `ScopeSalt`.
     pub fn generate() -> Result<Self> {
         Ok(Self(random_bytes()?))
     }

@@ -110,24 +110,18 @@ fn count_members_and_shares(
     let mut share_keys: BTreeSet<String> = BTreeSet::new();
     if let Some(ref dir) = rec.directory {
         for def in dir.shares.values() {
-            let sp_slug = def
-                .subpen_id
-                .and_then(|id| dir.subpens.get(&id).map(|sp| sp.slug.as_str()));
-            share_keys.insert(canonical_share_scope_key(sp_slug, &def.share_slug));
+            share_keys.insert(canonical_share_scope_key(&def.share_slug));
         }
     }
     for shares in rec.cached_host_shares.values() {
         for entry in shares {
-            share_keys.insert(canonical_share_scope_key(
-                entry.subpen_slug.as_deref(),
-                &entry.slug,
-            ));
+            share_keys.insert(canonical_share_scope_key(&entry.slug));
         }
     }
     let local_shares_path = default_shares_file_path(store.root_dir(), &rec.group_id);
     if let Ok(Some(local_shares)) = load_local_shares_file_optional(&local_shares_path) {
         for s in local_shares.shares {
-            share_keys.insert(canonical_share_scope_key(s.subpen_slug.as_deref(), &s.slug));
+            share_keys.insert(canonical_share_scope_key(&s.slug));
         }
     }
 

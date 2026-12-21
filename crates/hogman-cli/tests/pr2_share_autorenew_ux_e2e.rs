@@ -1,5 +1,5 @@
 //! End-to-end integration test suite for PR 2 (Client + Host UX, 1-command `hogman share`,
-//! `cert_status.json`, automatic 90-day `CertGrant` issuance & renewal, Sub-Pen `<pen>/<subpen>`,
+//! `cert_status.json`, automatic 90-day `CertGrant` issuance & renewal,
 //! handle-based `kick` / `issue-grant`, and `game connect <share>`).
 
 #![forbid(unsafe_code)]
@@ -18,10 +18,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use hogman_cli::cli::{
-    ApprovePromptIo, SubpenCommand, execute_approve_with_options_io, execute_kick_with_io,
-    execute_subpen_with_io,
-};
+use hogman_cli::cli::{ApprovePromptIo, execute_approve_with_options_io, execute_kick_with_io};
 use hogman_cli::daemon::{
     AUTO_RENEW_THRESHOLD_SECS, build_admin_dashboard_snapshot, run_autorenew_pass_for_pen,
 };
@@ -690,7 +687,6 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         false,
         false,
         false,
-        None,
         true,
         &mut io,
     )
@@ -743,54 +739,28 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         "srv1 grant must auto-renew at <= 30d"
     );
 
-    // Create a Sub-Pen and issue a short 7-day Sub-Pen CertGrant for srv2 (<= 14d threshold!)
+    // Issue a short 7-day CertGrant for srv2 (<= 14d threshold!)
     // WITHOUT `--auto-renew` (default is opt-in, B-M1!): verify zero `auto_renew_grants` entry
     // is recorded for srv2, `run_autorenew_pass_for_pen` NEVER widens it to 90 days, and
     // `hogman doctor` emits a `cert_grants` warning!
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "create",
-            "renewpen/ops",
-        ],
-    )
-    .await;
-    // R2-A: Layer-0 requires srv2 to be a member of renewpen/ops before Sub-Pen IssueCertGrant;
-    // add srv2 with --no-auto-renew and revoke its auto-issued 90d grant so only the explicit 7d
-    // grant below exists (triggering doctor's <= 14d warning cleanly).
-    let add_srv2_sp = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "renewpen/ops",
-            "--server",
-            "srv2-box",
-            "--no-auto-renew",
-            "--yes",
-        ],
-    )
-    .await;
+    // First revoke srv2's auto-issued 90d grant so only the explicit 7d grant below exists.
     {
         let mut s = ClientStore::open(owner_dir.clone()).unwrap();
         let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-        for gid_val in add_srv2_sp["issued_grants"].as_array().unwrap() {
-            let _ = hogman_cli::ops::revoke_cert_grant(
-                &mut s,
-                &kc,
-                "renewpen",
-                gid_val.as_str().unwrap(),
-                false,
-                true,
-            )
-            .await
-            .unwrap();
-        }
+        let gid_hex_to_revoke = optout_approved["auto_cert_grant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = hogman_cli::ops::revoke_cert_grant(
+            &mut s,
+            &kc,
+            "renewpen",
+            &gid_hex_to_revoke,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
     }
     let short_default = run_hogman_json(
         &owner_dir,
@@ -799,7 +769,7 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
             "--json",
             "issue-grant",
             "--pen",
-            "renewpen/ops",
+            "renewpen",
             "--server",
             "srv2",
             "--ttl-days",
@@ -863,7 +833,7 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
             "--json",
             "issue-grant",
             "--pen",
-            "renewpen/ops",
+            "renewpen",
             "--server",
             "srv2",
             "--ttl-days",
@@ -917,12 +887,12 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
 }
 
 // ============================================================================
-// 3. One role per handle + zero implicit Sub-Pen inheritance on `--for <personal>`
+// 3. One role per handle + device-add flow
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
-    let tmp = make_temp_dir("role-subpen-inherit");
+async fn e2e_one_role_per_handle_and_device_add_warning() {
+    let tmp = make_temp_dir("role-device-add");
     let owner_dir = tmp.join("owner");
     let alice1_dir = tmp.join("alice1");
     let alice2_dir = tmp.join("alice2");
@@ -950,7 +920,6 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
-    // Enroll personal `alice` and server `nas`, create Sub-Pen `rolepen/family`, add `alice` to `family`.
     let _ = enroll_member(
         &owner_dir,
         &alice1_dir,
@@ -965,32 +934,6 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     .await;
     let _ = enroll_member(
         &owner_dir, &srv_dir, "rolepen", &reg_url, "nas", "nas-1", true, None, false,
-    )
-    .await;
-    let sp_create = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "create",
-            "rolepen/family",
-        ],
-    )
-    .await;
-    let sp_id = hogman_dag::SubPenId::from_hex(sp_create["subpen_id"].as_str().unwrap()).unwrap();
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "rolepen/family",
-            "--handle",
-            "alice",
-            "--yes",
-        ],
     )
     .await;
 
@@ -1045,7 +988,7 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
         "unexpected join --server error: {bad_join_err}"
     );
 
-    // 3. Approving `device add` WITHOUT `--add-to-subpens` MUST NOT implicitly inherit `family`!
+    // 3. Approving `device add` works cleanly.
     let (alice2_approved, _) = enroll_device_add(
         &owner_dir,
         &alice1_dir,
@@ -1058,17 +1001,8 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
     let alice2_pk =
         Ed25519PublicKey::from_hex(alice2_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
-    let reg_state = registry.authority_state(gid).unwrap();
-    assert!(
-        !reg_state
-            .subpen_members()
-            .get(&sp_id)
-            .is_some_and(|s| s.contains(&alice2_pk)),
-        "alice-phone MUST NOT implicitly inherit Sub-Pen `family` membership"
-    );
 
-    // 4. Interactive `device add` approve displays the #4665 §2 stolen-device warning and NEVER
-    //    auto-joins Sub-Pens unless explicit `--add-to-subpens` is passed (#4665 §4)!
+    // 4. Interactive `device add` approve displays the #4665 §2 stolen-device warning.
     let inv_for_alice3 = run_hogman_json(
         &alice1_dir,
         &[
@@ -1109,27 +1043,17 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
         false,
         false,
         false,
-        Some("family".to_owned()),
         true,
         &mut io3,
     )
     .await
-    .expect("interactive device-add approve with explicit --add-to-subpens must succeed");
+    .expect("interactive device-add approve must succeed");
     assert!(
         io3.prompts.contains(
             "alice's alice-laptop is requesting a NEW device \"alice-tablet\". Confirm with alice directly before approving."
         ),
         "expected #4665 §2 stolen-device warning in interactive approve prompt, got:\n{}",
         io3.prompts
-    );
-    let alice3_pk = Ed25519PublicKey::from_hex(join3["device_pubkey"].as_str().unwrap()).unwrap();
-    let reg_state3 = registry.authority_state(gid).unwrap();
-    assert!(
-        reg_state3
-            .subpen_members()
-            .get(&sp_id)
-            .is_some_and(|s| s.contains(&alice3_pk)),
-        "explicit --add-to-subpens must enroll alice-tablet in `family`"
     );
 
     // 5. One member handle can now own BOTH personal devices AND servers via `hogman server enable`!
@@ -1161,13 +1085,12 @@ async fn e2e_one_role_per_handle_and_zero_implicit_subpen_inheritance() {
 }
 
 // ============================================================================
-// 4 & 5. `subpen create/add/remove <pen>/<subpen>`, `kick --pen <slug> <handle>`,
-//        and `issue-grant --pen <pen>/<subpen> --server <handle>`
+// 4 & 5. `kick --pen <slug> <handle>` and `issue-grant --pen <pen> --server <handle>`
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
-    let tmp = make_temp_dir("subpen-kick-grant");
+async fn e2e_kick_handle_and_issue_grant() {
+    let tmp = make_temp_dir("kick-grant");
     let owner_dir = tmp.join("owner");
     let bob1_dir = tmp.join("bob1");
     let bob2_dir = tmp.join("bob2");
@@ -1229,151 +1152,21 @@ async fn e2e_subpen_handle_add_remove_kick_handle_and_issue_grant_auto_salt() {
     let nas_pk =
         Ed25519PublicKey::from_hex(nas_app["approved_device_pubkey"].as_str().unwrap()).unwrap();
 
-    // Create Sub-Pen `opsfarm/media` via `<pen>/<subpen>` grammar.
-    let sp = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "create",
-            "opsfarm/media",
-        ],
-    )
-    .await;
-    let sp_id = hogman_dag::SubPenId::from_hex(sp["subpen_id"].as_str().unwrap()).unwrap();
-
-    // Interactive `subpen add opsfarm/media --server nas-1` must display handle, fingerprint,
-    // role (`SERVER`), and exact cert scope `*--media--opsfarm.p.hogpen.network` for 90 days!
-    let mut sp_add_io = ScriptedPromptIo::new(&["y"]);
-    execute_subpen_with_io(
-        &owner_dir,
-        true,
-        false,
-        SubpenCommand::Add {
-            target: "opsfarm/media".to_owned(),
-            handle: None,
-            handle_flag: None,
-            server: Some("nas-1".to_owned()),
-            no_auto_renew: false,
-            yes: false,
-            offline: false,
-        },
-        true,
-        &mut sp_add_io,
-    )
-    .await
-    .expect("interactive subpen add for SERVER must succeed");
-    assert!(sp_add_io.prompts.contains("SERVER"));
-    assert!(
-        sp_add_io
-            .prompts
-            .contains("*--media--opsfarm.p.hogpen.network for 90 days"),
-        "subpen add prompt must show exact Sub-Pen cert scope, got:\n{}",
-        sp_add_io.prompts
-    );
-
-    // Verify NAS is in Sub-Pen `media` AND has an active Sub-Pen CertGrant!
-    let st_after_add = registry.authority_state(gid).unwrap();
-    assert!(st_after_add.subpen_members()[&sp_id].contains(&nas_pk));
-    assert!(
-        st_after_add.active_grants().values().any(|g| {
-            g.host_pubkey == nas_pk
-                && matches!(g.scope, hogman_dag::CertGrantScope::SubPen { subpen_id, .. } if subpen_id == sp_id)
-        }),
-        "subpen add for SERVER must auto-chain a 90-day Sub-Pen CertGrant"
-    );
-
-    // Add personal handle `bob` -> adds BOTH bob-laptop and bob-phone!
-    let add_bob = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "opsfarm/media",
-            "bob",
-            "--yes",
-        ],
-    )
-    .await;
-    assert_eq!(add_bob["added_devices"].as_array().unwrap().len(), 2);
-
-    // Remove NAS from `opsfarm/media` via `--server nas-1` -> atomically revokes its Sub-Pen CertGrant immediately!
-    let rem_nas = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "remove",
-            "opsfarm/media",
-            "--server",
-            "nas-1",
-            "--yes",
-        ],
-    )
-    .await;
-    assert_eq!(rem_nas["revoked_grants"].as_array().unwrap().len(), 1);
-    let st_after_rem = registry.authority_state(gid).unwrap();
-    assert!(
-        !st_after_rem
-            .subpen_members()
-            .get(&sp_id)
-            .is_some_and(|s| s.contains(&nas_pk))
-    );
-
-    // Remove personal handle `bob` -> cuts Layer-0 Sub-Pen access for BOTH devices!
-    let rem_bob = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "remove",
-            "opsfarm/media",
-            "bob",
-            "--yes",
-        ],
-    )
-    .await;
-    assert_eq!(rem_bob["removed_devices"].as_array().unwrap().len(), 2);
-
-    // Re-add NAS to `opsfarm/media` (R2-A requires Sub-Pen membership before Sub-Pen IssueCertGrant),
-    // then verify `hogman issue-grant --pen opsfarm/media --server nas` auto-loads `scope_salt`!
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "opsfarm/media",
-            "--server",
-            "nas-1",
-            "--no-auto-renew",
-            "--yes",
-        ],
-    )
-    .await;
-    let sp_grant = run_hogman_json(
+    let grant = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
             "issue-grant",
             "--pen",
-            "opsfarm/media",
+            "opsfarm",
             "--server",
             "nas",
         ],
     )
     .await;
-    assert_eq!(sp_grant["scope"], "subpen");
-    assert_eq!(sp_grant["host_pubkey"], nas_pk.to_hex());
-    assert_eq!(sp_grant["subpen_id"], sp_id.to_hex());
-    assert_eq!(sp_grant["auto_renew_enabled"], false);
+    assert_eq!(grant["host_pubkey"], nas_pk.to_hex());
+    assert_eq!(grant["auto_renew_enabled"], false);
 
     // `hogman kick --pen opsfarm alice` MUST exclude owner's own device on handle match!
     let (self_kick_ok, _, _) = run_hogman(

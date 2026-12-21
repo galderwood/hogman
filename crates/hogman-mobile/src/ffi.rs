@@ -227,12 +227,20 @@ pub unsafe extern "C" fn hogman_mobile_create(
             Ok(Some(json_str)) => match serde_json::from_str::<MobileRuntimeConfig>(json_str) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    unsafe { write_err_buf(out_err_buf, out_err_len, &format!("invalid config JSON: {err}")) };
+                    unsafe {
+                        write_err_buf(
+                            out_err_buf,
+                            out_err_len,
+                            &format!("invalid config JSON: {err}"),
+                        )
+                    };
                     return std::ptr::null_mut();
                 }
             },
             Err(_) => {
-                unsafe { write_err_buf(out_err_buf, out_err_len, "config_json is not valid UTF-8") };
+                unsafe {
+                    write_err_buf(out_err_buf, out_err_len, "config_json is not valid UTF-8")
+                };
                 return std::ptr::null_mut();
             }
         };
@@ -249,7 +257,13 @@ pub unsafe extern "C" fn hogman_mobile_create(
     match result {
         Ok(ptr) => ptr,
         Err(_) => {
-            unsafe { write_err_buf(out_err_buf, out_err_len, "internal panic in hogman_mobile_create") };
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "internal panic in hogman_mobile_create",
+                )
+            };
             std::ptr::null_mut()
         }
     }
@@ -275,7 +289,7 @@ pub unsafe extern "C" fn hogman_mobile_destroy(handle: *mut HogmanMobileHandle) 
     }));
 }
 
-/// Starts a per-`(pen_id, subpen_id)` loopback blind `CONNECT` proxy scope and
+/// Starts a per-pen loopback blind `CONNECT` proxy scope and
 /// lazily activates the pen's `iroh` endpoint.
 ///
 /// Writes the bound loopback TCP port (`127.0.0.1:<port>`) to `*out_port` and
@@ -295,7 +309,13 @@ pub unsafe extern "C" fn hogman_mobile_start_scope(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() || out_port.is_null() {
-            unsafe { write_err_buf(out_err_buf, out_err_len, "handle and out_port must be non-null") };
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "handle and out_port must be non-null",
+                )
+            };
             return HOGMAN_ERR_INVALID_ARG;
         }
         let json_str = match unsafe { read_required_cstr(json_config) } {
@@ -313,7 +333,13 @@ pub unsafe extern "C" fn hogman_mobile_start_scope(
         let config: ScopeStartConfig = match serde_json::from_str(json_str) {
             Ok(cfg) => cfg,
             Err(err) => {
-                unsafe { write_err_buf(out_err_buf, out_err_len, &format!("invalid scope JSON: {err}")) };
+                unsafe {
+                    write_err_buf(
+                        out_err_buf,
+                        out_err_len,
+                        &format!("invalid scope JSON: {err}"),
+                    )
+                };
                 return HOGMAN_ERR_INVALID_JSON;
             }
         };
@@ -337,7 +363,13 @@ pub unsafe extern "C" fn hogman_mobile_start_scope(
     match result {
         Ok(code) => code,
         Err(_) => {
-            unsafe { write_err_buf(out_err_buf, out_err_len, "internal panic in hogman_mobile_start_scope") };
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "internal panic in hogman_mobile_start_scope",
+                )
+            };
             HOGMAN_ERR_PANIC
         }
     }
@@ -452,13 +484,21 @@ pub unsafe extern "C" fn hogman_mobile_switch_active_pen(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() || out_port.is_null() {
-            unsafe { write_err_buf(out_err_buf, out_err_len, "handle and out_port must be non-null") };
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "handle and out_port must be non-null",
+                )
+            };
             return HOGMAN_ERR_INVALID_ARG;
         }
         let from_opt = match unsafe { read_optional_cstr(from_scope_id) } {
             Ok(v) => v,
             Err(code) => {
-                unsafe { write_err_buf(out_err_buf, out_err_len, "from_scope_id is not valid UTF-8") };
+                unsafe {
+                    write_err_buf(out_err_buf, out_err_len, "from_scope_id is not valid UTF-8")
+                };
                 return code;
             }
         };
@@ -477,7 +517,13 @@ pub unsafe extern "C" fn hogman_mobile_switch_active_pen(
         let to_config: ScopeStartConfig = match serde_json::from_str(to_json_str) {
             Ok(cfg) => cfg,
             Err(err) => {
-                unsafe { write_err_buf(out_err_buf, out_err_len, &format!("invalid target scope JSON: {err}")) };
+                unsafe {
+                    write_err_buf(
+                        out_err_buf,
+                        out_err_len,
+                        &format!("invalid target scope JSON: {err}"),
+                    )
+                };
                 return HOGMAN_ERR_INVALID_JSON;
             }
         };
@@ -501,14 +547,20 @@ pub unsafe extern "C" fn hogman_mobile_switch_active_pen(
     match result {
         Ok(code) => code,
         Err(_) => {
-            unsafe { write_err_buf(out_err_buf, out_err_len, "internal panic in hogman_mobile_switch_active_pen") };
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "internal panic in hogman_mobile_switch_active_pen",
+                )
+            };
             HOGMAN_ERR_PANIC
         }
     }
 }
 
-/// Immediately transitions `scope_id` into Quarantined state (remote kick or
-/// Sub-Pen kick): tears down affected loopback listener(s), zeroizes in-memory
+/// Immediately transitions `scope_id` into Quarantined state (remote kick):
+/// tears down affected loopback listener(s), zeroizes in-memory
 /// `GMK`, fires the registered event callback (`HOGMAN_EVENT_SCOPE_QUARANTINED`)
 /// so Swift/Kotlin destroys live WebViews and purges data stores, while preserving
 /// the pen identity keypair and `pk_recovery` pin until explicit user deletion.
@@ -539,8 +591,8 @@ pub unsafe extern "C" fn hogman_mobile_quarantine_scope(
 }
 
 /// Immediately transitions an entire pen (identified by 64-character hex `pen_id_hex`)
-/// into Quarantined state, even if no root-pen scope is currently active or only
-/// Sub-Pen scopes exist: tears down all affected loopback listeners and the pen's
+/// into Quarantined state, even if no scope is currently active:
+/// tears down all affected loopback listeners and the pen's
 /// `iroh` endpoint, explicitly zeroizes in-memory `GMK`s, fires quarantine event
 /// callbacks, and preserves the pen identity keypair + `pk_recovery` pin until
 /// explicit user deletion.

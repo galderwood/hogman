@@ -1,67 +1,40 @@
-//! Shared pen/Sub-Pen target parsing (`<pen>` or `<pen>/<subpen>`) and Layer-0-verified
-//! device/handle/machine-name resolution (`#4414`, `#4416`, `#4424`, `#4429`, `#4434`).
+//! Shared pen target parsing and Layer-0-verified device/handle/machine-name resolution.
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
-use hogman_dag::names::{validate_pen_slug, validate_subpen_slug};
-use hogman_dag::{
-    AuthorityState, DirectorySnapshot, DnsScopeCommit, Ed25519PublicKey, ScopeSalt, SubPenId,
-    compute_dns_scope_commit, normalize_member_handle,
-};
+use hogman_dag::names::validate_pen_slug;
+use hogman_dag::{AuthorityState, DirectorySnapshot, Ed25519PublicKey, normalize_member_handle};
 
 use super::membership::format_device_fingerprint;
 
-/// Parsed `<pen>` or `<pen>/<subpen>` CLI/operation target (`#4414`, `#4424`).
+/// Parsed `<pen>` CLI/operation target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PenTarget {
     pub pen_slug: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_slug: Option<String>,
 }
 
 impl PenTarget {
-    /// Formats back to `<pen>` or `<pen>/<subpen>`.
+    /// Formats back to `<pen>`.
     pub fn display_target(&self) -> String {
-        match &self.subpen_slug {
-            Some(sp) => format!("{}/{sp}", self.pen_slug),
-            None => self.pen_slug.clone(),
-        }
+        self.pen_slug.clone()
     }
 }
 
-/// Strictly parses a `<pen>` or `<pen>/<subpen>` target string.
+/// Strictly parses a `<pen>` target string.
 ///
-/// Accepts 0 or 1 `/`, rejects empty segments, leading/trailing `/`, or `> 1` `/`,
-/// and validates `pen_slug` via [`validate_pen_slug`] and optional `subpen_slug` via
-/// [`validate_subpen_slug`].
+/// Rejects whitespace, `/` separators, and validates `pen_slug` via [`validate_pen_slug`].
 pub fn parse_pen_target(raw: &str) -> anyhow::Result<PenTarget> {
     if raw.is_empty() || raw != raw.trim() {
         bail!("invalid pen target {raw:?}: must be non-empty without surrounding whitespace");
     }
-    let slash_count = raw.bytes().filter(|&b| b == b'/').count();
-    if slash_count > 1 {
-        bail!("invalid pen target {raw:?}: expected <pen> or <pen>/<subpen> (at most one '/')");
+    if raw.contains('/') {
+        bail!("invalid pen target {raw:?}: '/' is not allowed (expected <pen>)");
     }
-    if let Some((pen_part, subpen_part)) = raw.split_once('/') {
-        if pen_part.is_empty() || subpen_part.is_empty() {
-            bail!(
-                "invalid pen target {raw:?}: empty pen or sub-pen segment (expected <pen>/<subpen>)"
-            );
-        }
-        validate_pen_slug(pen_part)?;
-        validate_subpen_slug(subpen_part)?;
-        Ok(PenTarget {
-            pen_slug: pen_part.to_owned(),
-            subpen_slug: Some(subpen_part.to_owned()),
-        })
-    } else {
-        validate_pen_slug(raw)?;
-        Ok(PenTarget {
-            pen_slug: raw.to_owned(),
-            subpen_slug: None,
-        })
-    }
+    validate_pen_slug(raw)?;
+    Ok(PenTarget {
+        pen_slug: raw.to_owned(),
+    })
 }
 
 /// Filtering options for [`resolve_target_devices`].
@@ -115,7 +88,10 @@ pub enum ResolvedDeviceMatch {
 
 impl ResolvedDeviceMatch {
     /// Flattens unambiguous matches into candidate slice; returns `Err` on `Ambiguous`.
-    pub fn into_unambiguous_devices(self, query: &str) -> anyhow::Result<Vec<ResolvedDeviceCandidate>> {
+    pub fn into_unambiguous_devices(
+        self,
+        query: &str,
+    ) -> anyhow::Result<Vec<ResolvedDeviceCandidate>> {
         match self {
             Self::ExactPubkey(c) | Self::UniqueDeviceName(c) => Ok(vec![c]),
             Self::Handle { devices, .. } => Ok(devices),
@@ -266,7 +242,9 @@ pub fn resolve_target_devices(
         })
         .collect();
     match name_matches.len() {
-        1 => Ok(ResolvedDeviceMatch::UniqueDeviceName(name_matches.remove(0))),
+        1 => Ok(ResolvedDeviceMatch::UniqueDeviceName(
+            name_matches.remove(0),
+        )),
         n if n > 1 => {
             name_matches.sort_by_key(|a| a.device_pubkey);
             Ok(ResolvedDeviceMatch::Ambiguous(name_matches))
@@ -296,7 +274,11 @@ pub fn resolve_target_devices(
             }
             bail!(
                 "no active {} matching '{trimmed}' found in pen directory",
-                if opts.require_host { "server" } else { "device" }
+                if opts.require_host {
+                    "server"
+                } else {
+                    "device"
+                }
             );
         }
     }
@@ -331,32 +313,6 @@ pub fn resolve_single_device(
                 summary.join("; ")
             );
         }
-    }
-}
-
-/// Resolves a Sub-Pen by `subpen_slug` from the verified `DirectorySnapshot` and cross-checks
-/// its salted `dns_scope_commit` against Layer-0 `state.subpen_commits()` fail-closed.
-pub fn resolve_verified_subpen(
-    state: &AuthorityState,
-    dir: &DirectorySnapshot,
-    subpen_slug: &str,
-) -> anyhow::Result<(SubPenId, ScopeSalt, DnsScopeCommit)> {
-    validate_subpen_slug(subpen_slug)?;
-    let Some((sp_id, salt)) = dir
-        .subpens
-        .iter()
-        .find(|(_, profile)| profile.slug == subpen_slug)
-        .map(|(id, profile)| (*id, profile.scope_salt))
-    else {
-        bail!("Sub-Pen '{subpen_slug}' not found in pen directory");
-    };
-    let commit = compute_dns_scope_commit(&state.group_id(), subpen_slug, &salt)?;
-    match state.subpen_commits().get(&sp_id) {
-        Some(expected) if expected.ct_eq(&commit) => Ok((sp_id, salt, commit)),
-        _ => bail!(
-            "Sub-Pen '{subpen_slug}' (id={}) does not match active Layer-0 commitment",
-            sp_id.to_hex()
-        ),
     }
 }
 

@@ -7,9 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use hogman_dag::{
-    AuthorityState, CertGrant, CertGrantScope, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, GroupId, LogOp, PenSlugBinding, PenSlugBindingStatus, RevocationAck, SignedLogEntry,
-    compute_dns_scope_commit,
+    AuthorityState, CertGrant, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+    GroupId, LogOp, PenSlugBinding, PenSlugBindingStatus, RevocationAck, SignedLogEntry,
 };
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -429,9 +428,7 @@ impl AclController {
     /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
     /// authorizing this host (`self.host_pubkey`) for `scope` at `now_unix`.
     ///
-    /// Performs a zero-network preflight against `AuthorityState` (requiring `scope_salt`,
-    /// current Sub-Pen membership in `state.subpen_members()`, and failing closed on
-    /// missing/mismatched Sub-Pen `dns_scope_commit` as well as verifying
+    /// Performs a zero-network preflight against `AuthorityState` (verifying
     /// `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the valid grant
     /// with the largest `expires_at_unix`.
     pub async fn find_active_cert_grant_for_scope(
@@ -501,18 +498,7 @@ impl AclController {
                 "peer key_alg is below pen min_sig_alg floor".to_owned(),
             ));
         }
-        if let AclScope::SubPen(subpen_id) = scope {
-            let is_member = state
-                .subpen_members()
-                .get(&subpen_id)
-                .is_some_and(|members| members.contains(peer));
-            if !is_member {
-                return Err(HostdError::Forbidden(format!(
-                    "peer is not a member of sub-pen {}",
-                    hex::encode(subpen_id.as_bytes())
-                )));
-            }
-        }
+        let _ = scope;
         Ok(())
     }
 
@@ -658,77 +644,24 @@ impl AclController {
 
 /// Pure Layer-0 preflight helper returning the active, non-expired, proof-verified
 /// [`CertGrant`] authorizing `host_pubkey` for `scope` at `now_unix` (with the largest
-/// `expires_at_unix`). Sub-Pen grants additionally require `host_pubkey` to be a current
-/// member of `subpen_id` in `state.subpen_members()`.
+/// `expires_at_unix`).
 pub fn find_active_cert_grant_in_state(
     state: &AuthorityState,
     host_pubkey: &Ed25519PublicKey,
-    scope: &ShareScope,
+    _scope: &ShareScope,
     now_unix: i64,
 ) -> Option<CertGrant> {
-    if matches!(
-        scope,
-        ShareScope::SubPen {
-            scope_salt: None,
-            ..
-        }
-    ) {
-        return None;
-    }
     if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pubkey) {
         return None;
     }
-
-    let expected_subpen_commit = match scope {
-        ShareScope::RootPen => None,
-        ShareScope::SubPen {
-            subpen_id,
-            subpen_slug,
-            scope_salt: Some(salt),
-        } => {
-            if !state
-                .subpen_members()
-                .get(subpen_id)
-                .is_some_and(|m| m.contains(host_pubkey))
-            {
-                return None;
-            }
-            Some(compute_dns_scope_commit(&state.group_id(), subpen_slug, salt).ok()?)
-        }
-        ShareScope::SubPen {
-            scope_salt: None, ..
-        } => return None,
-    };
 
     state
         .active_grants()
         .values()
         .filter(|grant| {
-            if grant.host_pubkey != *host_pubkey {
-                return false;
-            }
-            if grant.expires_at_unix <= now_unix {
-                return false;
-            }
-            let scope_matches = match (scope, &grant.scope) {
-                (ShareScope::RootPen, CertGrantScope::RootPen) => true,
-                (
-                    ShareScope::SubPen { subpen_id, .. },
-                    CertGrantScope::SubPen {
-                        subpen_id: grant_subpen_id,
-                        dns_scope_commit,
-                    },
-                ) => {
-                    if grant_subpen_id != subpen_id {
-                        return false;
-                    }
-                    expected_subpen_commit
-                        .as_ref()
-                        .is_some_and(|expected| expected.ct_eq(dns_scope_commit))
-                }
-                _ => false,
-            };
-            scope_matches && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
+            grant.host_pubkey == *host_pubkey
+                && grant.expires_at_unix > now_unix
+                && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
         })
         .max_by_key(|grant| (grant.expires_at_unix, grant.grant_id))
         .cloned()

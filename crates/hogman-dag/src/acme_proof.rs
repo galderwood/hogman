@@ -8,13 +8,9 @@
 //!
 //! 1. Root grant (7 lines — includes `expires_at_unix`):
 //!    `"hogman-v2-acme-grant\n{group_id_hex64}\n{owner_epoch}\n{grant_id_hex32}\n{host_pubkey_hex64}\nroot\n{expires_at_unix}\n"`
-//! 2. Sub-Pen grant (8 lines — includes `expires_at_unix`):
-//!    `"hogman-v2-acme-grant\n{group_id_hex64}\n{owner_epoch}\n{grant_id_hex32}\n{host_pubkey_hex64}\nsubpen\n{dns_scope_commit_hex64}\n{expires_at_unix}\n"`
-//! 3. Sub-Pen Admin delegation (6 lines):
-//!    `"hogman-v2-acme-subpen-delegate\n{group_id_hex64}\n{owner_epoch}\n{subpen_id_hex32}\n{subpen_admin_pubkey_hex64}\n{dns_scope_commit_hex64}\n"`
-//! 4. Owner rotation (4 lines):
+//! 2. Owner rotation (4 lines):
 //!    `"hogman-v2-acme-owner-rotate\n{group_id_hex64}\n{owner_epoch}\n{new_pk_owner_hex64}\n"`
-//! 5. Recovery key rotation (6 lines — dual-signed by active `pk_owner` and `old_pk_recovery`):
+//! 3. Recovery key rotation (6 lines — dual-signed by active `pk_owner` and `old_pk_recovery`):
 //!    `"hogman-v2-acme-recovery-rotate\n{group_id_hex64}\n{owner_epoch}\n{recovery_epoch}\n{old_pk_recovery_hex64}\n{new_pk_recovery_hex64}\n"`
 
 use std::collections::BTreeSet;
@@ -27,18 +23,14 @@ use crate::cbor::{
     cbor_u64, expect_bytes, expect_fixed_bytes, expect_i64, expect_text, expect_u16, expect_u64,
 };
 use crate::crypto::{
-    DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GrantId, GroupId,
-    SigAlg, SubPenId,
+    Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, SigAlg,
 };
 use crate::log::GenesisOp;
 use crate::names::validate_pen_slug;
 use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result};
 
-/// Domain line (line 1) for Root and Sub-Pen ACME grant attestations.
+/// Domain line (line 1) for ACME grant attestations.
 pub const ACME_GRANT_ATTESTATION_DOMAIN: &str = "hogman-v2-acme-grant";
-
-/// Domain line (line 1) for Owner -> SubPenAdmin delegation attestations.
-pub const ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN: &str = "hogman-v2-acme-subpen-delegate";
 
 /// Domain line (line 1) for Recovery -> Owner rotation attestations.
 pub const ACME_OWNER_ROTATE_ATTESTATION_DOMAIN: &str = "hogman-v2-acme-owner-rotate";
@@ -521,11 +513,10 @@ impl CanonicalCbor for KeyRotationProof {
 ///
 /// `ns1` verifies `group_id == BLAKE3("hogman-v2-group-id" || genesis_pk_owner || genesis_pk_recovery)`,
 /// replays every ordered [`KeyRotationProof`] step from Genesis `(1, 1)` to `(owner_epoch, recovery_epoch)`,
-/// enforces `expires_at_unix > now_unix`, and verifies the delegation (if `issuer_pubkey != pk_owner`)
-/// and grant signatures with zero CBOR parsing.
+/// enforces `expires_at_unix > now_unix`, and verifies the owner-signed grant signature with zero CBOR parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeGrantProofBundle {
-    /// Active `owner_epoch` in which the grant (and any Sub-Pen delegation) was signed.
+    /// Active `owner_epoch` in which the grant was signed.
     pub owner_epoch: u64,
     /// Active `recovery_epoch` reached after replaying `key_rotations`.
     pub recovery_epoch: u64,
@@ -537,17 +528,12 @@ pub struct AcmeGrantProofBundle {
     pub pk_owner: Ed25519PublicKey,
     /// Active `pk_recovery` for `recovery_epoch`.
     pub pk_recovery: Ed25519PublicKey,
-    /// Public key that signed `grant_sig` (`pk_owner` or an active `SubPenAdmin`).
+    /// Public key that signed `grant_sig` (must equal active `pk_owner`).
     pub issuer_pubkey: Ed25519PublicKey,
     /// Mandatory positive Unix timestamp (seconds) after which this grant expires.
     pub expires_at_unix: i64,
-    /// Strict Ed25519 signature by `issuer_pubkey` over the Root or Sub-Pen grant payload.
+    /// Strict Ed25519 signature by `issuer_pubkey` over the grant payload.
     pub grant_sig: Ed25519Signature,
-    /// Opaque Sub-Pen identifier when this grant has `CertGrantScope::SubPen`.
-    pub subpen_id: Option<SubPenId>,
-    /// Strict Ed25519 signature by `pk_owner` over the Sub-Pen Admin delegation payload
-    /// when `issuer_pubkey != pk_owner` (i.e. issued by a delegated `SubPenAdmin`).
-    pub delegation_sig: Option<Ed25519Signature>,
     /// Complete ordered chain of `RotateOwner` and `RotateRecoveryKey` proofs from Genesis
     /// `(owner_epoch = 1, recovery_epoch = 1)` to `(owner_epoch, recovery_epoch)`.
     pub key_rotations: Vec<KeyRotationProof>,
@@ -562,7 +548,6 @@ impl AcmeGrantProofBundle {
     /// with **NO cross-call rollback protection** (`min_att_owner_epoch = 1`,
     /// `min_att_recovery_epoch = 1`).
     ///
-    /// Pass `dns_scope_commit = None` for RootPen grants and `Some(&commit)` for Sub-Pen grants.
     /// Requires `now_unix = Some(now)` and enforces:
     /// - Grant expiry: `self.expires_at_unix > now`
     /// - Contiguous `key_rotations` replay from Genesis `(1, 1)` to `(owner_epoch, recovery_epoch)`
@@ -581,7 +566,6 @@ impl AcmeGrantProofBundle {
         group_id: &GroupId,
         grant_id: &GrantId,
         host_pubkey: &Ed25519PublicKey,
-        dns_scope_commit: Option<&DnsScopeCommit>,
         now_unix: Option<i64>,
     ) -> Result<()> {
         let now = now_unix.ok_or_else(|| {
@@ -590,7 +574,7 @@ impl AcmeGrantProofBundle {
                     .to_owned(),
             )
         })?;
-        self.verify_inner(group_id, grant_id, host_pubkey, dns_scope_commit, now, false, 1, 1)
+        self.verify_inner(group_id, grant_id, host_pubkey, now, false, 1, 1)
     }
 
     /// End-to-end zero-CBOR verification for an already-pinned verifier (`ns1`, `hostd`,
@@ -605,7 +589,6 @@ impl AcmeGrantProofBundle {
         group_id: &GroupId,
         grant_id: &GrantId,
         host_pubkey: &Ed25519PublicKey,
-        dns_scope_commit: Option<&DnsScopeCommit>,
         now_unix: i64,
         min_att_owner_epoch: u64,
         min_att_recovery_epoch: u64,
@@ -614,7 +597,6 @@ impl AcmeGrantProofBundle {
             group_id,
             grant_id,
             host_pubkey,
-            dns_scope_commit,
             now_unix,
             false,
             min_att_owner_epoch,
@@ -628,7 +610,6 @@ impl AcmeGrantProofBundle {
         group_id: &GroupId,
         grant_id: &GrantId,
         host_pubkey: &Ed25519PublicKey,
-        dns_scope_commit: Option<&DnsScopeCommit>,
         now_unix: i64,
         enforce_freshness_expiry: bool,
         min_att_owner_epoch: u64,
@@ -699,69 +680,20 @@ impl AcmeGrantProofBundle {
             )?;
         }
 
-        match dns_scope_commit {
-            None => {
-                if self.subpen_id.is_some() || self.delegation_sig.is_some() {
-                    return Err(DagError::Unauthorized(
-                        "RootPen proof bundle must not include subpen_id or delegation_sig"
-                            .to_owned(),
-                    ));
-                }
-                if self.issuer_pubkey != cur_owner {
-                    return Err(DagError::Unauthorized(
-                        "RootPen grant issuer_pubkey must equal active pk_owner".to_owned(),
-                    ));
-                }
-                verify_acme_root_grant(
-                    &cur_owner,
-                    group_id,
-                    cur_owner_epoch,
-                    grant_id,
-                    host_pubkey,
-                    self.expires_at_unix,
-                    &self.grant_sig,
-                )
-            }
-            Some(commit) => {
-                let subpen_id = self.subpen_id.ok_or_else(|| {
-                    DagError::Unauthorized(
-                        "SubPen proof bundle must include subpen_id".to_owned(),
-                    )
-                })?;
-                if self.issuer_pubkey == cur_owner {
-                    if self.delegation_sig.is_some() {
-                        return Err(DagError::Unauthorized(
-                            "Owner-issued SubPen grant must not include delegation_sig".to_owned(),
-                        ));
-                    }
-                } else {
-                    let del_sig = self.delegation_sig.as_ref().ok_or_else(|| {
-                        DagError::Unauthorized(
-                            "SubPenAdmin-issued grant requires delegation_sig".to_owned(),
-                        )
-                    })?;
-                    verify_acme_subpen_delegation(
-                        &cur_owner,
-                        group_id,
-                        cur_owner_epoch,
-                        &subpen_id,
-                        &self.issuer_pubkey,
-                        commit,
-                        del_sig,
-                    )?;
-                }
-                verify_acme_subpen_grant(
-                    &self.issuer_pubkey,
-                    group_id,
-                    cur_owner_epoch,
-                    grant_id,
-                    host_pubkey,
-                    commit,
-                    self.expires_at_unix,
-                    &self.grant_sig,
-                )
-            }
+        if self.issuer_pubkey != cur_owner {
+            return Err(DagError::Unauthorized(
+                "RootPen grant issuer_pubkey must equal active pk_owner".to_owned(),
+            ));
         }
+        verify_acme_root_grant(
+            &cur_owner,
+            group_id,
+            cur_owner_epoch,
+            grant_id,
+            host_pubkey,
+            self.expires_at_unix,
+            &self.grant_sig,
+        )
     }
 
     /// Strictly verifies this proof bundle AND enforces `now_unix < freshness_attestation.expires_at_unix`
@@ -771,19 +703,9 @@ impl AcmeGrantProofBundle {
         group_id: &GroupId,
         grant_id: &GrantId,
         host_pubkey: &Ed25519PublicKey,
-        dns_scope_commit: Option<&DnsScopeCommit>,
         now_unix: i64,
     ) -> Result<()> {
-        self.verify_inner(
-            group_id,
-            grant_id,
-            host_pubkey,
-            dns_scope_commit,
-            now_unix,
-            true,
-            1,
-            1,
-        )
+        self.verify_inner(group_id, grant_id, host_pubkey, now_unix, true, 1, 1)
     }
 }
 
@@ -794,10 +716,9 @@ pub fn verify_acme_grant_proof_bundle_with_freshness(
     group_id: &GroupId,
     grant_id: &GrantId,
     host_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: Option<&DnsScopeCommit>,
     now_unix: i64,
 ) -> Result<()> {
-    bundle.verify_with_freshness(group_id, grant_id, host_pubkey, dns_scope_commit, now_unix)
+    bundle.verify_with_freshness(group_id, grant_id, host_pubkey, now_unix)
 }
 
 /// Formats the canonical 8-line UTF-8 `\n`-terminated freshness attestation payload (`M1`):
@@ -957,7 +878,9 @@ pub fn sign_genesis_freshness_attestation(
 ) -> Result<FreshnessAttestation> {
     let expires_at_unix = issued_at_unix
         .checked_add(FRESHNESS_MAX_TTL_SECS)
-        .ok_or_else(|| DagError::InvalidLog("freshness attestation expires_at_unix overflow".to_owned()))?;
+        .ok_or_else(|| {
+            DagError::InvalidLog("freshness attestation expires_at_unix overflow".to_owned())
+        })?;
     sign_freshness_attestation(
         recovery_sk,
         group_id,
@@ -983,7 +906,9 @@ pub fn sign_epoch_freshness_attestation(
 ) -> Result<FreshnessAttestation> {
     let expires_at_unix = issued_at_unix
         .checked_add(FRESHNESS_MAX_TTL_SECS)
-        .ok_or_else(|| DagError::InvalidLog("freshness attestation expires_at_unix overflow".to_owned()))?;
+        .ok_or_else(|| {
+            DagError::InvalidLog("freshness attestation expires_at_unix overflow".to_owned())
+        })?;
     sign_freshness_attestation(
         recovery_sk,
         group_id,
@@ -1064,7 +989,9 @@ pub(crate) fn verify_embedded_freshness_attestation(
     expected_pk_recovery
         .verify_strict(&payload, &sig)
         .map_err(|_| {
-            DagError::Unauthorized("invalid embedded recovery freshness attestation signature".to_owned())
+            DagError::Unauthorized(
+                "invalid embedded recovery freshness attestation signature".to_owned(),
+            )
         })
 }
 
@@ -1117,9 +1044,12 @@ fn verify_freshness_attestation_core(
         attestation.issued_at_unix,
         attestation.expires_at_unix,
     );
-    chain.pk_recovery.verify_strict(&payload, &sig).map_err(|_| {
-        DagError::Unauthorized("invalid recovery freshness attestation signature".to_owned())
-    })
+    chain
+        .pk_recovery
+        .verify_strict(&payload, &sig)
+        .map_err(|_| {
+            DagError::Unauthorized("invalid recovery freshness attestation signature".to_owned())
+        })
 }
 
 /// Strictly verifies a recovery-signed [`FreshnessAttestation`] anchored to
@@ -1327,9 +1257,7 @@ pub fn verify_pen_slug_binding_status(
     let sig = Ed25519Signature::from_slice(&binding.signature)?;
     expected_owner_pk
         .verify_strict(&payload, &sig)
-        .map_err(|_| {
-            DagError::Unauthorized("invalid owner PenSlugBinding signature".to_owned())
-        })?;
+        .map_err(|_| DagError::Unauthorized("invalid owner PenSlugBinding signature".to_owned()))?;
     if binding.owner_epoch == chain.owner_epoch {
         Ok(PenSlugBindingStatus::Active)
     } else {
@@ -1383,48 +1311,6 @@ pub fn acme_root_grant_payload(
         grant_id.to_hex(),
         host_pubkey.to_hex(),
         expires_at_unix,
-    )
-    .into_bytes()
-}
-
-/// Formats the canonical 8-line UTF-8 `\n`-terminated Sub-Pen ACME grant attestation payload:
-/// `"hogman-v2-acme-grant\n{group_id_hex64}\n{owner_epoch}\n{grant_id_hex32}\n{host_pubkey_hex64}\nsubpen\n{dns_scope_commit_hex64}\n{expires_at_unix}\n"`.
-pub fn acme_subpen_grant_payload(
-    group_id: &GroupId,
-    owner_epoch: u64,
-    grant_id: &GrantId,
-    host_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-    expires_at_unix: i64,
-) -> Vec<u8> {
-    format!(
-        "{ACME_GRANT_ATTESTATION_DOMAIN}\n{}\n{}\n{}\n{}\nsubpen\n{}\n{}\n",
-        group_id.to_hex(),
-        owner_epoch,
-        grant_id.to_hex(),
-        host_pubkey.to_hex(),
-        dns_scope_commit.to_hex(),
-        expires_at_unix,
-    )
-    .into_bytes()
-}
-
-/// Formats the canonical 6-line UTF-8 `\n`-terminated Sub-Pen Admin delegation attestation payload:
-/// `"hogman-v2-acme-subpen-delegate\n{group_id_hex64}\n{owner_epoch}\n{subpen_id_hex32}\n{subpen_admin_pubkey_hex64}\n{dns_scope_commit_hex64}\n"`.
-pub fn acme_subpen_delegation_payload(
-    group_id: &GroupId,
-    owner_epoch: u64,
-    subpen_id: &SubPenId,
-    subpen_admin_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-) -> Vec<u8> {
-    format!(
-        "{ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN}\n{}\n{}\n{}\n{}\n{}\n",
-        group_id.to_hex(),
-        owner_epoch,
-        subpen_id.to_hex(),
-        subpen_admin_pubkey.to_hex(),
-        dns_scope_commit.to_hex(),
     )
     .into_bytes()
 }
@@ -1509,102 +1395,6 @@ pub fn verify_acme_root_grant(
     );
     owner_pk.verify_strict(&payload, sig).map_err(|_| {
         DagError::Unauthorized("invalid ns1 RootPen ACME grant attestation signature".to_owned())
-    })
-}
-
-/// Signs the canonical 8-line Sub-Pen ACME grant attestation payload with `issuer_sk`
-/// (either active `pk_owner` or an active delegated `SubPenAdmin`).
-pub fn sign_acme_subpen_grant(
-    issuer_sk: &Ed25519SecretKey,
-    group_id: &GroupId,
-    owner_epoch: u64,
-    grant_id: &GrantId,
-    host_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-    expires_at_unix: i64,
-) -> Ed25519Signature {
-    let payload = acme_subpen_grant_payload(
-        group_id,
-        owner_epoch,
-        grant_id,
-        host_pubkey,
-        dns_scope_commit,
-        expires_at_unix,
-    );
-    issuer_sk.sign(&payload)
-}
-
-/// Strictly verifies an 8-line Sub-Pen ACME grant attestation signature under `issuer_pk`
-/// (failing closed if `expires_at_unix <= 0`).
-#[allow(clippy::too_many_arguments)]
-pub fn verify_acme_subpen_grant(
-    issuer_pk: &Ed25519PublicKey,
-    group_id: &GroupId,
-    owner_epoch: u64,
-    grant_id: &GrantId,
-    host_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-    expires_at_unix: i64,
-    sig: &Ed25519Signature,
-) -> Result<()> {
-    if expires_at_unix <= 0 {
-        return Err(DagError::Unauthorized(
-            "ns1 SubPen ACME grant expires_at_unix must be > 0".to_owned(),
-        ));
-    }
-    let payload = acme_subpen_grant_payload(
-        group_id,
-        owner_epoch,
-        grant_id,
-        host_pubkey,
-        dns_scope_commit,
-        expires_at_unix,
-    );
-    issuer_pk.verify_strict(&payload, sig).map_err(|_| {
-        DagError::Unauthorized("invalid ns1 SubPen ACME grant attestation signature".to_owned())
-    })
-}
-
-/// Signs the canonical Sub-Pen Admin delegation attestation payload with `owner_sk`.
-pub fn sign_acme_subpen_delegation(
-    owner_sk: &Ed25519SecretKey,
-    group_id: &GroupId,
-    owner_epoch: u64,
-    subpen_id: &SubPenId,
-    subpen_admin_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-) -> Ed25519Signature {
-    let payload = acme_subpen_delegation_payload(
-        group_id,
-        owner_epoch,
-        subpen_id,
-        subpen_admin_pubkey,
-        dns_scope_commit,
-    );
-    owner_sk.sign(&payload)
-}
-
-/// Strictly verifies a Sub-Pen Admin delegation attestation signature under `owner_pk`.
-pub fn verify_acme_subpen_delegation(
-    owner_pk: &Ed25519PublicKey,
-    group_id: &GroupId,
-    owner_epoch: u64,
-    subpen_id: &SubPenId,
-    subpen_admin_pubkey: &Ed25519PublicKey,
-    dns_scope_commit: &DnsScopeCommit,
-    sig: &Ed25519Signature,
-) -> Result<()> {
-    let payload = acme_subpen_delegation_payload(
-        group_id,
-        owner_epoch,
-        subpen_id,
-        subpen_admin_pubkey,
-        dns_scope_commit,
-    );
-    owner_pk.verify_strict(&payload, sig).map_err(|_| {
-        DagError::Unauthorized(
-            "invalid ns1 SubPenAdmin delegation attestation signature".to_owned(),
-        )
     })
 }
 

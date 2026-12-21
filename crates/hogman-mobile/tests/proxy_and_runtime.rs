@@ -6,7 +6,7 @@
 //! - End-to-end PQ TLS 1.3 tunnel over live `iroh` `ALPN_WEB` bi-stream
 //! - Same-port foreground resume re-bind + fallback `requires_webview_recreate`
 //! - Serialized Android pen switch (Pen A closed strictly before Pen B exposed)
-//! - Root-Pen vs Sub-Pen quarantine + GMK zeroization + preserved identity/recovery pin
+//! - Pen quarantine + GMK zeroization + preserved identity/recovery pin
 
 #![forbid(unsafe_code)]
 
@@ -19,8 +19,8 @@ use std::time::Duration;
 use hogman_dag::{
     ALPN_WEB, AddDeviceOp, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey,
     EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp,
-    PROTOCOL_VERSION, RevokeDeviceOp, ShareLabel, SigAlg, SignedLogEntry, SubPenId,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    PROTOCOL_VERSION, RevokeDeviceOp, ShareLabel, SigAlg, SignedLogEntry, UnsignedLogEntry,
+    WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig, RevocationAction};
 use hogman_net::preamble::WebStreamPreamble;
@@ -43,7 +43,6 @@ const TEST_APEX: &str = "pens.example";
 fn make_scope_config(
     pen_id: GroupId,
     pen_slug: &str,
-    subpen: Option<(SubPenId, &str)>,
     routes: Vec<ShareRouteConfig>,
 ) -> ScopeStartConfig {
     let transport_sk = Ed25519SecretKey::generate().expect("generate transport key");
@@ -53,8 +52,6 @@ fn make_scope_config(
         scope_id: None,
         pen_id,
         pen_slug: pen_slug.to_owned(),
-        subpen_id: subpen.map(|(id, _)| id),
-        subpen_slug: subpen.map(|(_, s)| s.to_owned()),
         pen_apex: TEST_APEX.to_owned(),
         transport_secret_key_hex: hex::encode(transport_sk.as_bytes()),
         pk_recovery: recovery_sk.public_key(),
@@ -199,7 +196,7 @@ async fn blind_connect_pq_client_hello_passes_and_proxies_tls() {
         target: upstream_addr,
         dials: Arc::clone(&dials),
     });
-    let policy = ScopeProxyPolicy::new("home", None, TEST_APEX).expect("valid policy");
+    let policy = ScopeProxyPolicy::new("home", TEST_APEX).expect("valid policy");
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
     let mut tcp = TcpStream::connect(proxy.addr())
@@ -243,7 +240,7 @@ async fn blind_connect_pq_client_hello_passes_and_proxies_tls() {
 
 #[tokio::test]
 async fn blind_connect_fragmented_pq_client_hello_preserves_verbatim_trailing_bytes() {
-    let fqdn = "docs--devs--home.pens.example";
+    let fqdn = "docs--home.pens.example";
     let (_server_cfg, client_cfg) = generate_leaf_tls_configs(fqdn);
     let single_hello = capture_pq_client_hello(fqdn, client_cfg);
     // Fragment across 6 TLS records (well within <= 16 record limit) + trailing 0-RTT bytes.
@@ -271,8 +268,7 @@ async fn blind_connect_fragmented_pq_client_hello_preserves_verbatim_trailing_by
         target: upstream_addr,
         dials: Arc::clone(&dials),
     });
-    let policy =
-        ScopeProxyPolicy::new("home", Some("devs".to_owned()), TEST_APEX).expect("subpen policy");
+    let policy = ScopeProxyPolicy::new("home", TEST_APEX).expect("policy");
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
     let mut tcp = TcpStream::connect(proxy.addr())
@@ -314,7 +310,7 @@ async fn blind_connect_rejects_sni_mismatch_non_443_multi_label_and_limits() {
         dials: Arc::clone(&dials),
     });
 
-    let mut policy = ScopeProxyPolicy::new("home", None, TEST_APEX).expect("policy");
+    let mut policy = ScopeProxyPolicy::new("home", TEST_APEX).expect("policy");
     policy.client_hello_timeout = Duration::from_millis(200);
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
@@ -363,7 +359,7 @@ async fn blind_connect_rejects_sni_mismatch_non_443_multi_label_and_limits() {
     .await;
     assert!(r.starts_with("HTTP/1.1 403"), "expected 403, got {r:?}");
 
-    // 6. Cross-pen & cross-Sub-Pen scope violations -> 403
+    // 6. Cross-pen scope violation & 3-part FQDN -> 403
     let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
     let r = send_connect(
         &mut s,
@@ -507,7 +503,7 @@ async fn end_to_end_iroh_alpn_web_pq_tls_and_quarantine_teardown() {
         relay_urls: vec![],
         direct_addrs: host_addr.direct_addrs.clone(),
     };
-    let scope_cfg = make_scope_config(pen_id, "home", None, vec![route]);
+    let scope_cfg = make_scope_config(pen_id, "home", vec![route]);
     let expected_pk_recovery = scope_cfg.pk_recovery;
     let (scope_id, port) = runtime
         .start_scope_async(scope_cfg)
@@ -597,7 +593,7 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
     let pen_a = GroupId::generate().expect("pen a");
     let pen_b = GroupId::generate().expect("pen b");
 
-    let cfg_a = make_scope_config(pen_a, "pena", None, vec![]);
+    let cfg_a = make_scope_config(pen_a, "pena", vec![]);
     let (id_a, port_a) = runtime.start_scope_async(cfg_a).await.expect("start pen a");
     assert_eq!(id_a, "pena");
     *recorder.watched_port_a.lock().expect("lock") = Some(port_a);
@@ -609,7 +605,7 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
     drop(probe_a);
 
     // Invalid target config must NOT tear down Pen A (fail-closed pre-validation).
-    let mut bad_cfg_b = make_scope_config(pen_b, "penb", None, vec![]);
+    let mut bad_cfg_b = make_scope_config(pen_b, "penb", vec![]);
     bad_cfg_b.pen_slug = "x".to_owned(); // too short (<3)
     assert!(
         runtime
@@ -623,7 +619,7 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
     );
 
     // Valid serialized switch Pen A -> Pen B.
-    let cfg_b = make_scope_config(pen_b, "penb", None, vec![]);
+    let cfg_b = make_scope_config(pen_b, "penb", vec![]);
     let switched = runtime
         .switch_active_pen_with_dialer_async(Some("pena"), cfg_b, None)
         .await
@@ -690,7 +686,7 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
 async fn foreground_resume_rebinds_same_port_and_falls_back_when_claimed() {
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
     let pen_id = GroupId::generate().expect("pen id");
-    let cfg = make_scope_config(pen_id, "alpha", None, vec![]);
+    let cfg = make_scope_config(pen_id, "alpha", vec![]);
     let (scope_id, orig_port) = runtime.start_scope_async(cfg).await.expect("start scope");
 
     // Case 1: Normal foreground resume reclaims exact same port.
@@ -726,50 +722,21 @@ async fn foreground_resume_rebinds_same_port_and_falls_back_when_claimed() {
 }
 
 #[tokio::test]
-async fn subpen_kick_vs_root_pen_kick_isolation_and_identity_preservation() {
+async fn root_pen_kick_quarantine_and_identity_preservation() {
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
     let pen_id = GroupId::generate().expect("pen id");
-    let subpen_id = SubPenId::generate().expect("subpen id");
 
-    let root_cfg = make_scope_config(pen_id, "family", None, vec![]);
+    let root_cfg = make_scope_config(pen_id, "family", vec![]);
     let pk_recovery = root_cfg.pk_recovery;
-    let transport_hex = root_cfg.transport_secret_key_hex.clone();
-
-    let mut sub_cfg = make_scope_config(pen_id, "family", Some((subpen_id, "kids")), vec![]);
-    sub_cfg.transport_secret_key_hex = transport_hex;
-    sub_cfg.pk_recovery = pk_recovery;
 
     let (root_id, root_port) = runtime
         .start_scope_async(root_cfg)
         .await
         .expect("start root");
-    let (sub_id, sub_port) = runtime
-        .start_scope_async(sub_cfg)
-        .await
-        .expect("start subpen");
     assert_eq!(root_id, "family");
-    assert_eq!(sub_id, "family/kids");
-    assert_ne!(root_port, sub_port);
-
-    // Both scopes MUST share ONE lazy per-pen iroh::Endpoint.
     assert_eq!(runtime.endpoint_manager().active_pen_ids().len(), 1);
 
-    // 1. Sub-Pen kick quarantines ONLY the Sub-Pen; root pen + shared endpoint remain active.
-    let sub_report = runtime
-        .on_revoked_async(&sub_id, "subpen-removed")
-        .await
-        .expect("subpen revoke");
-    assert_eq!(
-        sub_report.quarantined_scopes,
-        vec!["family/kids".to_owned()]
-    );
-    assert!(sub_report.gmk_zeroized);
-    assert!(sub_report.identity_preserved);
-    assert!(TcpStream::connect(("127.0.0.1", sub_port)).await.is_err());
-    assert!(TcpStream::connect(("127.0.0.1", root_port)).await.is_ok());
-    assert_eq!(runtime.endpoint_manager().active_pen_ids().len(), 1);
-
-    // 2. Root-Pen kick tears down root scope + shared endpoint, zeros pen GMK, preserves identity.
+    // Root-Pen kick tears down root scope + endpoint, zeros pen GMK, preserves identity.
     let root_report = runtime
         .on_revoked_async(&root_id, "device-revoked")
         .await
@@ -786,7 +753,7 @@ async fn subpen_kick_vs_root_pen_kick_isolation_and_identity_preservation() {
     assert_eq!(preserved.pk_recovery, pk_recovery);
 
     // Re-starting while quarantined fails closed.
-    let retry_cfg = make_scope_config(pen_id, "family", None, vec![]);
+    let retry_cfg = make_scope_config(pen_id, "family", vec![]);
     let err = runtime
         .start_scope_async(retry_cfg)
         .await
@@ -816,7 +783,7 @@ fn invalid_runtime_worker_bounds_fail_closed() {
 #[test]
 fn scope_start_config_debug_redacts_secrets() {
     let pen_id = GroupId::generate().expect("group id");
-    let cfg = make_scope_config(pen_id, "secretpen", None, vec![]);
+    let cfg = make_scope_config(pen_id, "secretpen", vec![]);
     let mut rendered = Vec::new();
     write!(&mut rendered, "{cfg:?}").expect("debug write");
     let text = String::from_utf8(rendered).expect("utf8");
@@ -840,7 +807,7 @@ async fn blind_connect_rejects_missing_sni_client_hello() {
         target: upstream_addr,
         dials: Arc::clone(&dials),
     });
-    let policy = ScopeProxyPolicy::new("home", None, TEST_APEX).expect("policy");
+    let policy = ScopeProxyPolicy::new("home", TEST_APEX).expect("policy");
     let proxy = BlindConnectProxy::bind(0, policy, dialer).expect("bind proxy");
 
     let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
@@ -879,7 +846,7 @@ async fn quarantine_immediately_severs_active_streaming_tunnel() {
 
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
     let pen_id = GroupId::generate().expect("pen id");
-    let cfg = make_scope_config(pen_id, "home", None, vec![]);
+    let cfg = make_scope_config(pen_id, "home", vec![]);
     let dialer = Arc::new(LoopbackTcpDialer {
         target: upstream_addr,
         dials: Arc::new(AtomicUsize::new(0)),
@@ -930,7 +897,7 @@ async fn relay_policy_fails_closed_without_allowed_relays_and_pins_custom_relay(
     let pen_id = GroupId::generate().expect("pen id");
 
     // Default `allow_relay_disabled = false` with empty relays must fail closed (zero public n0 fallback).
-    let mut no_relay_cfg = make_scope_config(pen_id, "pinned", None, vec![]);
+    let mut no_relay_cfg = make_scope_config(pen_id, "pinned", vec![]);
     no_relay_cfg.allow_relay_disabled = false;
     no_relay_cfg.allowed_relay_urls.clear();
     let err = runtime
@@ -940,7 +907,7 @@ async fn relay_policy_fails_closed_without_allowed_relays_and_pins_custom_relay(
     assert!(matches!(err, MobileError::InvalidArgument(_)));
 
     // Explicit custom relay URL binds cleanly and exposes ONLY that pinned relay (zero n0 URLs).
-    let mut pinned_cfg = make_scope_config(pen_id, "pinned", None, vec![]);
+    let mut pinned_cfg = make_scope_config(pen_id, "pinned", vec![]);
     pinned_cfg.allow_relay_disabled = false;
     pinned_cfg.allowed_relay_urls = vec!["https://relay-1.example.invalid".to_owned()];
     let (scope_id, port) = runtime
@@ -973,20 +940,12 @@ async fn relay_policy_fails_closed_without_allowed_relays_and_pins_custom_relay(
 async fn stop_scope_zeroizes_pen_gmk_when_last_scope_stops() {
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
     let pen_id = GroupId::generate().expect("pen id");
-    let subpen_id = SubPenId::generate().expect("subpen id");
 
-    let root_cfg = make_scope_config(pen_id, "family", None, vec![]);
-    let transport_hex = root_cfg.transport_secret_key_hex.clone();
-    let pk_recovery = root_cfg.pk_recovery;
-    let mut sub_cfg = make_scope_config(pen_id, "family", Some((subpen_id, "kids")), vec![]);
-    sub_cfg.transport_secret_key_hex = transport_hex;
-    sub_cfg.pk_recovery = pk_recovery;
-
+    let root_cfg = make_scope_config(pen_id, "family", vec![]);
     let (root_id, _) = runtime
         .start_scope_async(root_cfg)
         .await
         .expect("start root");
-    let (sub_id, _) = runtime.start_scope_async(sub_cfg).await.expect("start sub");
 
     assert!(
         runtime
@@ -994,12 +953,6 @@ async fn stop_scope_zeroizes_pen_gmk_when_last_scope_stops() {
             .unwrap()
             .has_gmk_in_memory
     );
-
-    // Stopping one scope while another remains active keeps the pen endpoint & GMK live.
-    runtime.stop_scope_async(&sub_id).await.expect("stop sub");
-    let mid = runtime.preserved_identity(&pen_id).unwrap();
-    assert!(mid.has_gmk_in_memory);
-    assert!(mid.endpoint_active);
 
     // Stopping the last active scope MUST zeroize PenState.gmk and deactivate the endpoint.
     runtime.stop_scope_async(&root_id).await.expect("stop root");
@@ -1017,7 +970,7 @@ async fn stop_scope_zeroizes_pen_gmk_when_last_scope_stops() {
 async fn concurrent_background_and_foreground_transitions_never_leave_inconsistent_sockets() {
     let runtime = Arc::new(MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime"));
     let pen_id = GroupId::generate().expect("pen id");
-    let cfg = make_scope_config(pen_id, "racepen", None, vec![]);
+    let cfg = make_scope_config(pen_id, "racepen", vec![]);
     let (scope_id, _) = runtime.start_scope_async(cfg).await.expect("start scope");
 
     // Race background and foreground concurrently across multiple iterations.
@@ -1136,7 +1089,7 @@ async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_con
     ];
 
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
-    let cfg = make_scope_config(pen_id, "home", None, routes);
+    let cfg = make_scope_config(pen_id, "home", routes);
     let (_scope_id, port) = runtime.start_scope_async(cfg).await.expect("start scope");
 
     // 1. Start a slow/hanging dial to the unreachable peer in the background.
@@ -1441,8 +1394,6 @@ impl Layer0PenFixture {
             scope_id: None,
             pen_id: self.pen_id,
             pen_slug: pen_slug.to_owned(),
-            subpen_id: None,
-            subpen_slug: None,
             pen_apex: TEST_APEX.to_owned(),
             transport_secret_key_hex: hex::encode(self.mobile_sk.as_bytes()),
             pk_recovery: self.rec_bundle.pk_recovery,
@@ -1630,7 +1581,7 @@ async fn swinherd_4324_1_bare_relay_deny_keeps_active_member_running_and_preserv
     // Case 2: Pen with NO verified Layer-0 state loaded yet also MUST NOT wipe on bare relay Deny.
     let unseeded_pen = GroupId::generate().expect("unseeded pen");
     let (_unseeded_scope, unseeded_port) = runtime
-        .start_scope_async(make_scope_config(unseeded_pen, "unseeded", None, vec![]))
+        .start_scope_async(make_scope_config(unseeded_pen, "unseeded", vec![]))
         .await
         .expect("start unseeded");
     let action_unseeded = verifier

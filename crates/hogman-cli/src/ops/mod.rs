@@ -3,6 +3,7 @@
 
 mod approve;
 mod approve_commit;
+mod cert_grants;
 mod cert_status;
 mod device_add;
 mod directory;
@@ -19,8 +20,6 @@ mod resolve;
 mod server;
 mod share_resolve;
 mod share_target_validation;
-mod subpen;
-mod subpen_grants;
 mod sync;
 mod sync_reconstruct;
 
@@ -51,6 +50,10 @@ pub use approve::{
 };
 pub use approve_commit::{
     approve_invite, commit_approve_invite, commit_approve_invite_with_options,
+};
+pub use cert_grants::{
+    IssueCertGrantOutcome, IssueGrantTargetPreview, RevokeCertGrantOutcome, issue_cert_grant,
+    prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -103,7 +106,6 @@ pub use recovery::{
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
     active_devices_for_handle, parse_pen_target, resolve_single_device, resolve_target_devices,
-    resolve_verified_subpen,
 };
 pub use server::{
     ServerDeviceCandidate, ServerDisableOutcome, ServerEnableOutcome, ServerTargetResolution,
@@ -120,15 +122,6 @@ pub use share_target_validation::{
     LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile,
     TargetValidationPolicy, is_denied_game_port, validate_folder_target, validate_game_port,
     validate_game_target, validate_web_target,
-};
-pub use subpen::{
-    PreparedSubpenHandleTarget, SubpenAddOutcome, SubpenRemoveOutcome, SubpenTargetSelector,
-    prepare_subpen_targets, subpen_add_target, subpen_remove_target,
-};
-pub use subpen_grants::{
-    CreateSubpenOutcome, GrantSubpenAdminOutcome, IssueCertGrantOutcome, IssueGrantTargetPreview,
-    RevokeCertGrantOutcome, create_subpen, grant_subpen_admin, issue_cert_grant,
-    prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,

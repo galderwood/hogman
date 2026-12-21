@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use hogman_dag::{Ed25519SecretKey, Gmk, GroupId, SubPenId};
+use hogman_dag::{Ed25519SecretKey, Gmk, GroupId};
 use hogman_mobile::{
     CRATE_VERSION, HOGMAN_ERR_ALREADY_EXISTS, HOGMAN_ERR_INVALID_ARG, HOGMAN_ERR_INVALID_JSON,
     HOGMAN_ERR_INVALID_UTF8, HOGMAN_ERR_NOT_FOUND, HOGMAN_ERR_QUARANTINED,
@@ -106,9 +106,8 @@ fn ffi_version_and_null_safety_checks() {
     assert!(read_err_buf(&err_buf).contains("invalid config JSON"));
 
     let bad_threads = CString::new(r#"{"worker_threads": 99}"#).unwrap();
-    let h = unsafe {
-        hogman_mobile_create(bad_threads.as_ptr(), err_buf.as_mut_ptr(), err_buf.len())
-    };
+    let h =
+        unsafe { hogman_mobile_create(bad_threads.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
     assert!(h.is_null());
     assert!(read_err_buf(&err_buf).contains("worker_threads"));
 
@@ -148,7 +147,10 @@ fn ffi_version_and_null_safety_checks() {
             hogman_mobile_stop_scope(ptr::null_mut(), scope_c.as_ptr()),
             HOGMAN_ERR_INVALID_ARG
         );
-        assert_eq!(hogman_mobile_on_background(ptr::null_mut()), HOGMAN_ERR_INVALID_ARG);
+        assert_eq!(
+            hogman_mobile_on_background(ptr::null_mut()),
+            HOGMAN_ERR_INVALID_ARG
+        );
         assert_eq!(
             hogman_mobile_on_foreground(ptr::null_mut(), &mut flags),
             HOGMAN_ERR_INVALID_ARG
@@ -186,7 +188,13 @@ fn ffi_version_and_null_safety_checks() {
     assert!(!handle.is_null());
     unsafe {
         assert_eq!(
-            hogman_mobile_start_scope(handle, ptr::null(), &mut port, err_buf.as_mut_ptr(), err_buf.len()),
+            hogman_mobile_start_scope(
+                handle,
+                ptr::null(),
+                &mut port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
             HOGMAN_ERR_INVALID_ARG
         );
         assert_eq!(
@@ -218,12 +226,7 @@ fn ffi_version_and_null_safety_checks() {
             HOGMAN_ERR_NOT_FOUND
         );
         assert_eq!(
-            hogman_mobile_quarantine_pen(
-                handle,
-                ptr::null(),
-                err_buf.as_mut_ptr(),
-                err_buf.len()
-            ),
+            hogman_mobile_quarantine_pen(handle, ptr::null(), err_buf.as_mut_ptr(), err_buf.len()),
             HOGMAN_ERR_INVALID_ARG
         );
         assert_eq!(
@@ -268,12 +271,18 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
     let mut err_buf = [0 as c_char; 512];
     let handle =
         unsafe { hogman_mobile_create(cfg_json.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
-    assert!(!handle.is_null(), "create failed: {}", read_err_buf(&err_buf));
+    assert!(
+        !handle.is_null(),
+        "create failed: {}",
+        read_err_buf(&err_buf)
+    );
 
     let collector = Box::new(EventCollector {
         events: Mutex::new(Vec::new()),
     });
-    let collector_ptr = (&*collector as *const EventCollector).cast_mut().cast::<c_void>();
+    let collector_ptr = (&*collector as *const EventCollector)
+        .cast_mut()
+        .cast::<c_void>();
     unsafe {
         assert_eq!(
             hogman_mobile_register_event_cb(handle, Some(test_event_cb), collector_ptr),
@@ -332,7 +341,10 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
     // 2. Foreground resume re-binds exact same port (`HOGMAN_FOREGROUND_ALL_SAME_PORT`).
     let mut fg_flags: u32 = 0;
     unsafe {
-        assert_eq!(hogman_mobile_on_foreground(handle, &mut fg_flags), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_on_foreground(handle, &mut fg_flags),
+            HOGMAN_OK
+        );
     }
     assert_eq!(fg_flags, HOGMAN_FOREGROUND_ALL_SAME_PORT);
     assert!(TcpStream::connect(("127.0.0.1", port_a)).is_ok());
@@ -344,9 +356,15 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
     let rival = TcpListener::bind(("127.0.0.1", port_a)).expect("rival holds old port");
     let mut fg_flags_2: u32 = 0;
     unsafe {
-        assert_eq!(hogman_mobile_on_foreground(handle, &mut fg_flags_2), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_on_foreground(handle, &mut fg_flags_2),
+            HOGMAN_OK
+        );
     }
-    assert_eq!(fg_flags_2 & HOGMAN_FOREGROUND_ANY_RECREATE_REQUIRED, HOGMAN_FOREGROUND_ANY_RECREATE_REQUIRED);
+    assert_eq!(
+        fg_flags_2 & HOGMAN_FOREGROUND_ANY_RECREATE_REQUIRED,
+        HOGMAN_FOREGROUND_ANY_RECREATE_REQUIRED
+    );
     let mut new_port_a: u16 = 0;
     unsafe {
         assert_eq!(
@@ -385,18 +403,28 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
 
     // 5. Quarantine beta -> closes port_b, zeroes GMK, fires HOGMAN_EVENT_SCOPE_QUARANTINED, preserves identity!
     unsafe {
-        assert_eq!(hogman_mobile_quarantine_scope(handle, scope_b.as_ptr()), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_quarantine_scope(handle, scope_b.as_ptr()),
+            HOGMAN_OK
+        );
     }
     assert!(TcpStream::connect(("127.0.0.1", port_b)).is_err());
 
     // Snapshot JSON shows beta quarantined, GMK zeroized, identity + pk_recovery preserved!
     let snap_ptr = unsafe { hogman_mobile_snapshot_json(handle) };
     assert!(!snap_ptr.is_null());
-    let snap_str = unsafe { CStr::from_ptr(snap_ptr) }.to_str().expect("utf8").to_owned();
+    let snap_str = unsafe { CStr::from_ptr(snap_ptr) }
+        .to_str()
+        .expect("utf8")
+        .to_owned();
     unsafe { hogman_mobile_free_string(snap_ptr) };
 
     let snap: RuntimeSnapshot = serde_json::from_str(&snap_str).expect("parse snapshot json");
-    let beta_scope = snap.scopes.iter().find(|s| s.scope_id == "beta").expect("beta scope");
+    let beta_scope = snap
+        .scopes
+        .iter()
+        .find(|s| s.scope_id == "beta")
+        .expect("beta scope");
     assert!(beta_scope.quarantined);
     assert!(!beta_scope.listener_running);
     assert!(!beta_scope.has_gmk_in_memory);
@@ -426,24 +454,61 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
 
     // Explicit user deletion removes preserved identity keypair & pk_recovery pin.
     unsafe {
-        assert_eq!(hogman_mobile_delete_pen_identity(handle, pen_b_hex.as_ptr()), HOGMAN_OK);
-        assert_eq!(hogman_mobile_delete_pen_identity(handle, pen_b_hex.as_ptr()), HOGMAN_ERR_NOT_FOUND);
-        assert_eq!(hogman_mobile_delete_pen_identity(handle, pen_a_hex.as_ptr()), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_delete_pen_identity(handle, pen_b_hex.as_ptr()),
+            HOGMAN_OK
+        );
+        assert_eq!(
+            hogman_mobile_delete_pen_identity(handle, pen_b_hex.as_ptr()),
+            HOGMAN_ERR_NOT_FOUND
+        );
+        assert_eq!(
+            hogman_mobile_delete_pen_identity(handle, pen_a_hex.as_ptr()),
+            HOGMAN_OK
+        );
     }
 
     // Verify all expected event callback kinds fired cleanly.
     let captured = collector.events.lock().expect("lock");
-    assert!(captured.iter().any(|e| e.kind == HOGMAN_EVENT_SCOPE_STARTED && e.scope_id == "alpha"));
-    assert!(captured.iter().any(|e| e.kind == HOGMAN_EVENT_FOREGROUND_RESUMED));
-    assert!(captured.iter().any(|e| e.kind == HOGMAN_EVENT_SCOPE_PORT_CHANGED && e.scope_id == "alpha"));
-    assert!(captured.iter().any(|e| e.kind == HOGMAN_EVENT_SCOPE_STOPPED && e.scope_id == "alpha"));
-    assert!(captured.iter().any(|e| e.kind == HOGMAN_EVENT_PEN_SWITCHED && e.scope_id == "beta"));
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_STARTED && e.scope_id == "alpha")
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_FOREGROUND_RESUMED)
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_PORT_CHANGED && e.scope_id == "alpha")
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_STOPPED && e.scope_id == "alpha")
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_PEN_SWITCHED && e.scope_id == "beta")
+    );
     let kick_ev = captured
         .iter()
         .find(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "beta")
         .expect("quarantine event callback must fire");
-    assert!(kick_ev.payload_json.contains(r#""purge_webview_data":true"#));
-    assert!(kick_ev.payload_json.contains(r#""identity_preserved":true"#));
+    assert!(
+        kick_ev
+            .payload_json
+            .contains(r#""purge_webview_data":true"#)
+    );
+    assert!(
+        kick_ev
+            .payload_json
+            .contains(r#""identity_preserved":true"#)
+    );
     drop(captured);
 
     // Unregister callback before dropping collector & handle.
@@ -457,7 +522,7 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
 }
 
 #[test]
-fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
+fn ffi_quarantine_pen_handles_zero_active_scopes() {
     let mut err_buf = [0 as c_char; 512];
     let handle = unsafe { hogman_mobile_create(ptr::null(), err_buf.as_mut_ptr(), err_buf.len()) };
     assert!(!handle.is_null());
@@ -475,91 +540,13 @@ fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
         );
     }
 
-    // Case 1: Pen with ONLY a Sub-Pen scope (no active root scope).
-    let pen_sub_only = GroupId::generate().expect("pen id");
-    let pen_sub_only_hex = CString::new(pen_sub_only.to_hex()).unwrap();
-    let subpen_id = SubPenId::generate().expect("subpen id");
-    let sk = Ed25519SecretKey::generate().expect("sk");
-    let rec = Ed25519SecretKey::generate().expect("rec");
-    let gmk = Gmk::generate().expect("gmk");
-    let sub_cfg_json = CString::new(
-        serde_json::json!({
-            "pen_id": pen_sub_only.to_hex(),
-            "pen_slug": "team",
-            "subpen_id": subpen_id.to_hex(),
-            "subpen_slug": "eng",
-            "pen_apex": "pens.example",
-            "transport_secret_key_hex": hex::encode(sk.as_bytes()),
-            "pk_recovery": rec.public_key().to_hex(),
-            "gmk_hex": hex::encode(gmk.as_bytes()),
-            "allow_relay_disabled": true
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let mut sub_port: u16 = 0;
-    unsafe {
-        assert_eq!(
-            hogman_mobile_start_scope(
-                handle,
-                sub_cfg_json.as_ptr(),
-                &mut sub_port,
-                err_buf.as_mut_ptr(),
-                err_buf.len()
-            ),
-            HOGMAN_OK
-        );
-        assert_eq!(
-            hogman_mobile_quarantine_pen(
-                handle,
-                pen_sub_only_hex.as_ptr(),
-                err_buf.as_mut_ptr(),
-                err_buf.len()
-            ),
-            HOGMAN_OK,
-            "quarantine_pen failed: {}",
-            read_err_buf(&err_buf)
-        );
-    }
-    assert!(TcpStream::connect(("127.0.0.1", sub_port)).is_err());
-
-    let snap_ptr = unsafe { hogman_mobile_snapshot_json(handle) };
-    let snap_str = unsafe { CStr::from_ptr(snap_ptr) }.to_str().unwrap().to_owned();
-    unsafe { hogman_mobile_free_string(snap_ptr) };
-    let snap: RuntimeSnapshot = serde_json::from_str(&snap_str).unwrap();
-    let sub_scope = snap.scopes.iter().find(|s| s.scope_id == "team/eng").unwrap();
-    assert!(sub_scope.quarantined);
-    assert!(!sub_scope.has_gmk_in_memory);
-    let pen_snap = snap
-        .pen_identities
-        .iter()
-        .find(|p| p.pen_id == pen_sub_only)
-        .unwrap();
-    assert!(pen_snap.pen_quarantined);
-    assert!(!pen_snap.has_gmk_in_memory);
-    assert!(!pen_snap.endpoint_active);
-
-    // Restarting either Sub-Pen or root scope fails closed with HOGMAN_ERR_QUARANTINED.
-    let mut dummy_port: u16 = 0;
-    unsafe {
-        assert_eq!(
-            hogman_mobile_start_scope(
-                handle,
-                sub_cfg_json.as_ptr(),
-                &mut dummy_port,
-                err_buf.as_mut_ptr(),
-                err_buf.len()
-            ),
-            HOGMAN_ERR_QUARANTINED
-        );
-    }
-
-    // Case 2: Pen whose scope was stopped (zero active scopes), then quarantined by pen_id.
+    // Pen whose scope was stopped (zero active scopes), then quarantined by pen_id.
     let pen_idle = GroupId::generate().expect("pen idle");
     let pen_idle_hex = CString::new(pen_idle.to_hex()).unwrap();
     let idle_scope_c = CString::new("idlepen").unwrap();
     let idle_cfg_json = build_scope_json(pen_idle, "idlepen", Some("idlepen"));
     let mut idle_port: u16 = 0;
+    let mut dummy_port: u16 = 0;
     unsafe {
         assert_eq!(
             hogman_mobile_start_scope(
@@ -571,7 +558,10 @@ fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
             ),
             HOGMAN_OK
         );
-        assert_eq!(hogman_mobile_stop_scope(handle, idle_scope_c.as_ptr()), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_stop_scope(handle, idle_scope_c.as_ptr()),
+            HOGMAN_OK
+        );
         assert_eq!(
             hogman_mobile_quarantine_pen(
                 handle,
@@ -579,7 +569,9 @@ fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
                 err_buf.as_mut_ptr(),
                 err_buf.len()
             ),
-            HOGMAN_OK
+            HOGMAN_OK,
+            "quarantine_pen failed: {}",
+            read_err_buf(&err_buf)
         );
         assert_eq!(
             hogman_mobile_start_scope(
@@ -594,16 +586,6 @@ fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
     }
 
     let captured = collector.events.lock().unwrap();
-    assert!(
-        captured
-            .iter()
-            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "team/eng")
-    );
-    assert!(
-        captured
-            .iter()
-            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "team")
-    );
     assert!(
         captured
             .iter()
@@ -761,7 +743,9 @@ fn ffi_register_event_cb_null_drains_in_flight_callback() {
         exited: Arc::clone(&exited),
         sentinel: AtomicU64::new(0),
     });
-    let ctx_ptr = (&*ctx as *const DrainBarrierCtx).cast_mut().cast::<c_void>();
+    let ctx_ptr = (&*ctx as *const DrainBarrierCtx)
+        .cast_mut()
+        .cast::<c_void>();
     unsafe {
         assert_eq!(
             hogman_mobile_register_event_cb(handle, Some(slow_drain_cb), ctx_ptr),

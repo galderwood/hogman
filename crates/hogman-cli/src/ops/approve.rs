@@ -13,7 +13,7 @@ use hogman_dag::{
     AuthorityState, BindKey, CanonicalCbor, DEVICE_ADD_ENVELOPE_VERSION_V2, DeviceKeyPop,
     DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId, HybridKemKeyPair, HybridKemPublicKey,
     InviteId, InviteSubmission, InviteSubmissionMeta, MAX_INVITE_TTL_SECS, SealedDeviceAddEnvelope,
-    SigAlg, SubPenId, derive_invite_verify_code, format_device_name_for_render, format_verify_code,
+    SigAlg, derive_invite_verify_code, format_device_name_for_render, format_verify_code,
     normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
     verify_device_pop,
 };
@@ -77,9 +77,6 @@ pub struct PreparedApproveInvite {
     pub device_name_collision: bool,
     /// Active normalized member handles in the pen's live decrypted `DirectorySnapshot`.
     pub active_handles: BTreeSet<String>,
-    /// Sub-Pens where existing devices of `handle` are currently members (always empty for
-    /// `device add` per `#4665` §4 — never auto-join Sub-Pens).
-    pub existing_handle_subpens: Vec<(SubPenId, String)>,
     /// If `Some(reason)`, this verified submission is shown in pending listings for visibility
     /// (e.g. a legacy `v0.2.1` joiner with a non-canonical device name) but MUST be refused if
     /// targeted for approval.
@@ -168,20 +165,17 @@ impl PreparedApproveInvite {
     }
 }
 
-/// Options controlling Step-3 Owner invite approval commit behavior (`#4416`, `#4433`).
+/// Options controlling Step-3 Owner invite approval commit behavior.
 #[derive(Debug, Clone, Default)]
 pub struct ApproveCommitOptions {
-    /// Explicit Sub-Pen IDs confirmed by the owner to add an additional device into.
-    /// NEVER inherited implicitly (`#4433` #2, `#4665` §4).
-    pub add_to_subpens: Vec<SubPenId>,
     /// Disable local `0600` automatic 90-day CertGrant renewal for `--server` approvals.
     /// Defaults to `false` for interactive local owner approvals, including `hogman vt100`
-    /// (which requires exact `SERVER` confirmation before committing; `#4416`).
+    /// (which requires exact `SERVER` confirmation before committing).
     pub no_auto_renew: bool,
 }
 
 /// Result of Step-3 Owner invite approval (`AddDevice` + optional auto 90-day `IssueCertGrant`
-/// + optional explicit `SubPenAddMember`s + mandatory directory profile publish).
+/// + mandatory directory profile publish).
 #[derive(Debug, Clone, Serialize)]
 pub struct ApproveInviteOutcome {
     pub group_id: GroupId,
@@ -211,8 +205,6 @@ pub struct ApproveInviteOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_cert_expires_at_unix: Option<i64>,
     pub auto_renew_enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub added_to_subpens: Vec<SubPenId>,
 }
 
 /// Validates an incoming join submission's `device_name` fail-closed on owner ingestion (`#4675`).
@@ -651,7 +643,6 @@ pub async fn prepare_approve_invite_with_options(
             handle_collision,
             device_name_collision: false,
             active_handles,
-            existing_handle_subpens: Vec::new(),
             unapprovable_reason: None,
         });
     }
@@ -751,7 +742,6 @@ pub async fn prepare_approve_invite_with_options(
         handle_collision: false,
         device_name_collision: false,
         active_handles,
-        existing_handle_subpens: Vec::new(),
         unapprovable_reason: None,
     })
 }
@@ -936,7 +926,6 @@ pub async fn list_verified_pending_approvals(
             handle_collision,
             device_name_collision,
             active_handles: active_handles.clone(),
-            existing_handle_subpens: Vec::new(),
             unapprovable_reason,
         });
     }
@@ -1017,7 +1006,6 @@ pub async fn list_verified_pending_approvals(
                 handle_collision: false,
                 device_name_collision,
                 active_handles: active_handles.clone(),
-                existing_handle_subpens: Vec::new(),
                 unapprovable_reason: None,
             });
         }

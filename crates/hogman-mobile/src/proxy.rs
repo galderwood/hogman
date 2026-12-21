@@ -1,12 +1,12 @@
-//! Per-`(pen_id, subpen_id)` loopback blind `CONNECT` PQ SNI-pinning proxy.
+//! Per-pen loopback blind `CONNECT` PQ SNI-pinning proxy.
 //!
 //! Contracts enforced (Hogman V2 Blueprint Section 4.3.3 & 4.3.4):
 //! - Listens strictly on `127.0.0.1:<port>` (supports exact same-port re-bind on
 //!   iOS foreground resume via `SO_REUSEADDR` without `SO_REUSEPORT`).
 //! - Accepts ONLY `CONNECT <single-label>:443` matching the scope's
-//!   `(pen_slug, subpen_slug_opt, pen_apex)` under [`hogman_dag::ShareLabel::parse_fqdn`].
+//!   `(pen_slug, pen_apex)` under [`hogman_dag::ShareLabel::parse_fqdn`].
 //! - Rejects non-`CONNECT` methods, non-443 ports, IP literals, wildcards,
-//!   multi-label hosts, reserved share slugs, and cross-pen / cross-Sub-Pen hosts.
+//!   multi-label hosts, reserved share slugs, and cross-pen hosts.
 //! - Tees raw client bytes (`<= 16 KiB`, `<= 16` TLS records, `5 s` timeout)
 //!   through [`rustls::server::Acceptor`], enforcing exact
 //!   `CONNECT host == ClientHello SNI`, and flushes the entire raw buffer
@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hogman_dag::{ShareLabel, validate_pen_apex, validate_pen_slug, validate_subpen_slug};
+use hogman_dag::{ShareLabel, validate_pen_apex, validate_pen_slug};
 use hogman_net::transport::BoxFuture;
 use rustls::server::Acceptor;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -78,7 +78,6 @@ pub trait ScopeUpstreamDialer: fmt::Debug + Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeProxyPolicy {
     pub pen_slug: String,
-    pub subpen_slug: Option<String>,
     pub pen_apex: String,
     pub max_concurrent_conns: usize,
     pub connect_header_timeout: Duration,
@@ -86,22 +85,14 @@ pub struct ScopeProxyPolicy {
 }
 
 impl ScopeProxyPolicy {
-    /// Creates and validates a scope proxy policy for `(pen_slug, subpen_slug, pen_apex)`.
-    pub fn new(
-        pen_slug: impl Into<String>,
-        subpen_slug: Option<String>,
-        pen_apex: impl Into<String>,
-    ) -> Result<Self> {
+    /// Creates and validates a scope proxy policy for `(pen_slug, pen_apex)`.
+    pub fn new(pen_slug: impl Into<String>, pen_apex: impl Into<String>) -> Result<Self> {
         let pen_slug = pen_slug.into();
         let pen_apex = pen_apex.into();
         validate_pen_slug(&pen_slug)?;
-        if let Some(ref sp) = subpen_slug {
-            validate_subpen_slug(sp)?;
-        }
         validate_pen_apex(&pen_apex)?;
         Ok(Self {
             pen_slug,
-            subpen_slug,
             pen_apex,
             max_concurrent_conns: DEFAULT_MAX_CONCURRENT_CONNS,
             connect_header_timeout: CONNECT_HEADER_TIMEOUT,
@@ -139,7 +130,7 @@ struct ValidatedConnect {
     trailing: Vec<u8>,
 }
 
-/// Running loopback blind `CONNECT` proxy for one `(pen_id, subpen_id)` scope.
+/// Running loopback blind `CONNECT` proxy for one pen scope.
 pub struct BlindConnectProxy {
     addr: SocketAddr,
     cancel: CancellationToken,
@@ -404,7 +395,11 @@ async fn read_and_validate_connect(
             res = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..max_read])) => res,
         };
         match read_res {
-            Ok(Ok(0)) => return Err(ProxyRejectReason::BadRequest("unexpected EOF in CONNECT headers")),
+            Ok(Ok(0)) => {
+                return Err(ProxyRejectReason::BadRequest(
+                    "unexpected EOF in CONNECT headers",
+                ));
+            }
             Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
             Ok(Err(_)) => return Err(ProxyRejectReason::BadRequest("socket read error")),
             Err(_) => return Err(ProxyRejectReason::HeaderTimeout),
@@ -447,7 +442,9 @@ fn parse_and_validate_connect_head(
         .next()
         .ok_or(ProxyRejectReason::BadRequest("missing HTTP version"))?;
     if parts.next().is_some() {
-        return Err(ProxyRejectReason::BadRequest("extra tokens in request line"));
+        return Err(ProxyRejectReason::BadRequest(
+            "extra tokens in request line",
+        ));
     }
 
     if method != "CONNECT" {
@@ -513,7 +510,9 @@ pub(crate) fn validate_connect_authority(
         .next()
         .ok_or(ProxyRejectReason::BadRequest("missing CONNECT port"))?;
     if split.next().is_some() {
-        return Err(ProxyRejectReason::BadRequest("multiple colons in CONNECT authority"));
+        return Err(ProxyRejectReason::BadRequest(
+            "multiple colons in CONNECT authority",
+        ));
     }
 
     let port: u16 = port_str
@@ -530,7 +529,7 @@ pub(crate) fn validate_connect_authority(
     let label = ShareLabel::parse_fqdn(host, &policy.pen_apex)
         .map_err(|err| ProxyRejectReason::InvalidShareFqdn(err.to_string()))?;
 
-    if label.pen() != policy.pen_slug || label.subpen() != policy.subpen_slug.as_deref() {
+    if label.pen() != policy.pen_slug {
         return Err(ProxyRejectReason::ScopeViolation);
     }
 
@@ -569,10 +568,9 @@ async fn inspect_client_hello_and_pin_sni(
                     "expected TLS Handshake record (22), got {content_type}"
                 )));
             }
-            let rec_len = u16::from_be_bytes([
-                raw_buf[record_cursor + 3],
-                raw_buf[record_cursor + 4],
-            ]) as usize;
+            let rec_len =
+                u16::from_be_bytes([raw_buf[record_cursor + 3], raw_buf[record_cursor + 4]])
+                    as usize;
             if rec_len == 0 {
                 return Err(ProxyRejectReason::InvalidTlsClientHello(
                     "zero-length TLS Handshake record forbidden".into(),
@@ -660,36 +658,22 @@ mod tests {
 
     #[test]
     fn connect_authority_enforces_single_label_port_443_and_scope() {
-        let root = ScopeProxyPolicy::new("home", None, "pens.example").expect("root policy");
+        let root = ScopeProxyPolicy::new("home", "pens.example").expect("root policy");
         let (host, label) =
             validate_connect_authority("app--home.pens.example:443", &root).expect("valid root");
         assert_eq!(host, "app--home.pens.example");
         assert_eq!(label.share(), "app");
         assert_eq!(label.pen(), "home");
-        assert_eq!(label.subpen(), None);
 
-        // Sub-Pen policy accepts ONLY matching Sub-Pen shares.
-        let sub = ScopeProxyPolicy::new("home", Some("devs".to_owned()), "pens.example")
-            .expect("subpen policy");
-        let (sub_host, sub_label) =
-            validate_connect_authority("docs--devs--home.pens.example:443", &sub)
-                .expect("valid subpen");
-        assert_eq!(sub_host, "docs--devs--home.pens.example");
-        assert_eq!(sub_label.subpen(), Some("devs"));
-
-        // Root policy rejects Sub-Pen; Sub-Pen policy rejects Root and sibling Sub-Pen.
+        // Cross-pen host rejected; 3-part FQDN rejected as invalid.
         assert_eq!(
+            validate_connect_authority("app--other.pens.example:443", &root),
+            Err(ProxyRejectReason::ScopeViolation)
+        );
+        assert!(matches!(
             validate_connect_authority("docs--devs--home.pens.example:443", &root),
-            Err(ProxyRejectReason::ScopeViolation)
-        );
-        assert_eq!(
-            validate_connect_authority("app--home.pens.example:443", &sub),
-            Err(ProxyRejectReason::ScopeViolation)
-        );
-        assert_eq!(
-            validate_connect_authority("docs--ops--home.pens.example:443", &sub),
-            Err(ProxyRejectReason::ScopeViolation)
-        );
+            Err(ProxyRejectReason::InvalidShareFqdn(_))
+        ));
 
         // Non-443 ports, IP literals, IPv6, multi-label, uppercase, R-LDH/xn--, wildcards.
         assert_eq!(
@@ -724,7 +708,7 @@ mod tests {
 
     #[test]
     fn connect_header_parser_enforces_method_version_and_host() {
-        let policy = ScopeProxyPolicy::new("home", None, "pens.example").expect("policy");
+        let policy = ScopeProxyPolicy::new("home", "pens.example").expect("policy");
 
         let ok = parse_and_validate_connect_head(
             b"CONNECT app--home.pens.example:443 HTTP/1.1\r\nHost: app--home.pens.example:443\r\nProxy-Connection: keep-alive",
@@ -767,29 +751,21 @@ mod tests {
 
     #[test]
     fn scope_policy_accepts_production_p_hogpen_network_and_rejects_multilabel_prefix() {
-        let root = ScopeProxyPolicy::new("pen", None, crate::DEFAULT_PEN_APEX).expect("root");
-        let sub = ScopeProxyPolicy::new("pen", Some("subpen".to_owned()), crate::DEFAULT_PEN_APEX)
-            .expect("sub");
+        let root = ScopeProxyPolicy::new("pen", crate::DEFAULT_PEN_APEX).expect("root");
 
         let (host, label) =
             validate_connect_authority("share--pen.p.hogpen.network:443", &root).expect("root ok");
         assert_eq!(host, "share--pen.p.hogpen.network");
         assert_eq!(label.share(), "share");
-        assert_eq!(label.subpen(), None);
         assert_eq!(label.pen(), "pen");
 
-        let (sub_host, sub_label) =
-            validate_connect_authority("share--subpen--pen.p.hogpen.network:443", &sub)
-                .expect("sub ok");
-        assert_eq!(sub_host, "share--subpen--pen.p.hogpen.network");
-        assert_eq!(sub_label.subpen(), Some("subpen"));
-
-        // Any dot before `.p.hogpen.network` or parent domain mismatch must fail closed.
+        // Any dot before `.p.hogpen.network`, 3-part label, or parent domain mismatch must fail closed.
         for bad in [
             "a.share--pen.p.hogpen.network:443",
             "share--pen.sub.p.hogpen.network:443",
             "share--pen.hogpen.network:443",
             "p.hogpen.network:443",
+            "share--extra--pen.p.hogpen.network:443",
         ] {
             assert!(
                 matches!(

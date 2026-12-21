@@ -4,24 +4,21 @@
 //! - `#4322 #3`: Zero-CBOR canonical UTF-8 `\n`-terminated `ns1` ACME attestations +
 //!   `AuthorityState::acme_grant_proof_bundle`.
 //! - `#4322 #8`: Equivocation freeze ONLY when BOTH conflicting entries are `pk_owner`-signed
-//!   (SubPenAdmin vs Owner seq collision returns `DagError::SequenceConflict` without freezing).
+//!   (non-owner seq collision returns `DagError::Unauthorized` without freezing).
 //! - `#4322 #9`: Bounded in-memory `snapshots` (`MAX_IN_MEMORY_SNAPSHOTS = 64`) over 2,000+
 //!   entries with lossless `RotateOwner` rollback reconstruction across evicted snapshots.
 
 use std::collections::BTreeSet;
 
 use hogman_dag::{
-    AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DagError,
-    DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
-    GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, KeyRotationProof, LogOp,
-    MAX_IN_MEMORY_SNAPSHOTS, PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg,
-    StrictV2Verifier, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg,
-    acme_owner_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
-    acme_subpen_grant_payload, compute_bind_mac, compute_dns_scope_commit, compute_key_commit,
-    encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_device_pop, verify_acme_owner_rotate, verify_acme_root_grant,
-    verify_acme_subpen_delegation, verify_acme_subpen_grant, wrap_gmk,
+    AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, DagError, DirectorySnapshot,
+    Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+    GrantId, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission,
+    InviteSubmissionMeta, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
+    PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, SigAlg, StrictV2Verifier, UnsignedLogEntry,
+    WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload, compute_bind_mac,
+    compute_key_commit, encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant,
+    sign_device_pop, verify_acme_owner_rotate, verify_acme_root_grant, wrap_gmk,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
@@ -433,15 +430,10 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     let (sk_admin, _) = add_device(&mut pen, false);
 
     let host_pk = sk_host.public_key();
-    let admin_pk = sk_admin.public_key();
     let owner_pk = pen.sk_owner.public_key();
     let rec_pk = pen.rec_bundle.pk_recovery;
 
-    let subpen_id = SubPenId([0xab; 16]);
-    let salt = ScopeSalt([0x33; 32]);
-    let commit = compute_dns_scope_commit(&pen.group_id, "ops", &salt).unwrap();
     let root_grant_id = GrantId([0x01; 16]);
-    let subpen_grant_id = GrantId([0x02; 16]);
 
     // 1. Verify exact canonical UTF-8 `\n`-terminated byte payloads (matching Go challenge-dns).
     let root_payload = acme_root_grant_payload(
@@ -461,37 +453,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(root_payload, expected_root.as_bytes());
     assert_eq!(root_payload.iter().filter(|&&b| b == b'\n').count(), 7);
 
-    let subpen_payload = acme_subpen_grant_payload(
-        &pen.group_id,
-        1,
-        &subpen_grant_id,
-        &host_pk,
-        &commit,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let expected_subpen = format!(
-        "hogman-v2-acme-grant\n{}\n1\n{}\n{}\nsubpen\n{}\n{}\n",
-        pen.group_id.to_hex(),
-        subpen_grant_id.to_hex(),
-        host_pk.to_hex(),
-        commit.to_hex(),
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    assert_eq!(subpen_payload, expected_subpen.as_bytes());
-    assert_eq!(subpen_payload.iter().filter(|&&b| b == b'\n').count(), 8);
-
-    let del_payload =
-        acme_subpen_delegation_payload(&pen.group_id, 1, &subpen_id, &admin_pk, &commit);
-    let expected_del = format!(
-        "hogman-v2-acme-subpen-delegate\n{}\n1\n{}\n{}\n{}\n",
-        pen.group_id.to_hex(),
-        subpen_id.to_hex(),
-        admin_pk.to_hex(),
-        commit.to_hex(),
-    );
-    assert_eq!(del_payload, expected_del.as_bytes());
-    assert_eq!(del_payload.iter().filter(|&&b| b == b'\n').count(), 6);
-
     let sk_owner2 = Ed25519SecretKey::generate().unwrap();
     let owner2_pk = sk_owner2.public_key();
     let rot_payload = acme_owner_rotate_payload(&pen.group_id, 2, &owner2_pk);
@@ -503,66 +464,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(rot_payload, expected_rot.as_bytes());
     assert_eq!(rot_payload.iter().filter(|&&b| b == b'\n').count(), 4);
 
-    // 2. Forged ns1_delegation_sig is rejected by AuthorityState.
-    let bad_del_sig =
-        sign_acme_subpen_delegation(&sk_admin, &pen.group_id, 1, &subpen_id, &admin_pk, &commit);
-    let bad_del_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: admin_pk,
-            dns_scope_commit: commit,
-            ns1_delegation_sig: bad_del_sig,
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    assert!(matches!(
-        pen.state.apply_entry(bad_del_entry, None),
-        Err(DagError::Unauthorized(_))
-    ));
-
-    // Valid GrantSubPenAdmin succeeds.
-    let good_del_sig = sign_acme_subpen_delegation(
-        &pen.sk_owner,
-        &pen.group_id,
-        1,
-        &subpen_id,
-        &admin_pk,
-        &commit,
-    );
-    let del_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: admin_pk,
-            dns_scope_commit: commit,
-            ns1_delegation_sig: good_del_sig,
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    pen.state.apply_entry(del_entry, None).unwrap();
-
-    // 3. Forged ns1_grant_sig on IssueCertGrant is rejected; valid Root + SubPen grants succeed.
+    // 2. Forged ns1_grant_sig on IssueCertGrant is rejected; valid owner-signed grant succeeds.
     let bad_root_sig = sign_acme_root_grant(
         &sk_admin,
         &pen.group_id,
@@ -585,7 +487,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: bad_root_sig,
         }),
@@ -619,7 +520,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: good_root_sig,
         }),
@@ -628,63 +528,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     .unwrap();
     pen.state.apply_entry(root_entry, None).unwrap();
 
-    // Add host_pk to subpen_id before issuing Sub-Pen CertGrant (S3).
-    let add_host_sp = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id,
-            device_pubkey: host_pk,
-        }),
-    }
-    .sign(&sk_admin)
-    .unwrap();
-    pen.state.apply_entry(add_host_sp, None).unwrap();
-
-    let good_subpen_sig = sign_acme_subpen_grant(
-        &sk_admin,
-        &pen.group_id,
-        1,
-        &subpen_grant_id,
-        &host_pk,
-        &commit,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let subpen_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: subpen_grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit: commit,
-            },
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: good_subpen_sig,
-        }),
-    }
-    .sign(&sk_admin)
-    .unwrap();
-    pen.state.apply_entry(subpen_entry, None).unwrap();
-
-    // Verify Root proof bundle.
+    // Verify owner-signed proof bundle.
     let root_bundle = pen.state.acme_grant_proof_bundle(&root_grant_id).unwrap();
     assert_eq!(root_bundle.owner_epoch, 1);
     assert_eq!(root_bundle.recovery_epoch, 1);
@@ -694,8 +538,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(root_bundle.pk_recovery, rec_pk);
     assert_eq!(root_bundle.issuer_pubkey, owner_pk);
     assert_eq!(root_bundle.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
-    assert_eq!(root_bundle.subpen_id, None);
-    assert_eq!(root_bundle.delegation_sig, None);
     assert!(root_bundle.key_rotations.is_empty());
     verify_acme_root_grant(
         &root_bundle.pk_owner,
@@ -708,39 +550,8 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     )
     .unwrap();
 
-    // Verify SubPenAdmin proof bundle (2-link chain: pk_owner -> admin_pk -> grant).
-    let sub_bundle = pen.state.acme_grant_proof_bundle(&subpen_grant_id).unwrap();
-    assert_eq!(sub_bundle.owner_epoch, 1);
-    assert_eq!(sub_bundle.recovery_epoch, 1);
-    assert_eq!(sub_bundle.issuer_pubkey, admin_pk);
-    assert_eq!(sub_bundle.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
-    assert_eq!(sub_bundle.subpen_id, Some(subpen_id));
-    assert!(sub_bundle.delegation_sig.is_some());
-    assert!(sub_bundle.key_rotations.is_empty());
-    verify_acme_subpen_delegation(
-        &sub_bundle.pk_owner,
-        &pen.group_id,
-        sub_bundle.owner_epoch,
-        &subpen_id,
-        &sub_bundle.issuer_pubkey,
-        &commit,
-        sub_bundle.delegation_sig.as_ref().unwrap(),
-    )
-    .unwrap();
-    verify_acme_subpen_grant(
-        &sub_bundle.issuer_pubkey,
-        &pen.group_id,
-        sub_bundle.owner_epoch,
-        &subpen_grant_id,
-        &host_pk,
-        &commit,
-        sub_bundle.expires_at_unix,
-        &sub_bundle.grant_sig,
-    )
-    .unwrap();
-
-    // 4. RotateOwner with forged ns1_rotate_sig is rejected; valid RotateOwner succeeds
-    //    and yields a full 3-link chain (pk_recovery -> owner2 -> admin -> grant)!
+    // 3. RotateOwner with forged ns1_rotate_sig is rejected; valid RotateOwner succeeds
+    //    and yields a full 2-link chain (pk_recovery -> owner2 -> grant)!
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&pen.group_id, 2, 2, &gmk2);
     let rec_wrap2 = wrap_gmk(
@@ -864,14 +675,20 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         .verify_genesis_pin(&pen.genesis_hash, &owner2_pk)
         .unwrap();
 
-    // Superseded epoch-1 grants are rejected by acme_grant_proof_bundle.
+    // Superseded epoch-1 grant is rejected by acme_grant_proof_bundle.
     assert!(pen.state.acme_grant_proof_bundle(&root_grant_id).is_err());
-    assert!(pen.state.acme_grant_proof_bundle(&subpen_grant_id).is_err());
 
-    // Owner2 re-delegates admin in epoch 2 and admin issues epoch-2 SubPen grant.
-    let del2_sig =
-        sign_acme_subpen_delegation(&sk_owner2, &pen.group_id, 2, &subpen_id, &admin_pk, &commit);
-    let del2_entry = UnsignedLogEntry {
+    // Owner2 issues an epoch-2 pen-wide grant.
+    let grant2_id = GrantId([0x22; 16]);
+    let grant2_sig = sign_acme_root_grant(
+        &sk_owner2,
+        &pen.group_id,
+        2,
+        &grant2_id,
+        &host_pk,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
+    let grant2_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
         seq: pen.state.head_seq() + 1,
@@ -882,50 +699,14 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         co_signer: None,
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: admin_pk,
-            dns_scope_commit: commit,
-            ns1_delegation_sig: del2_sig,
-        }),
-    }
-    .sign(&sk_owner2)
-    .unwrap();
-    pen.state.apply_entry(del2_entry, None).unwrap();
-
-    let grant2_id = GrantId([0x22; 16]);
-    let grant2_sig = sign_acme_subpen_grant(
-        &sk_admin,
-        &pen.group_id,
-        2,
-        &grant2_id,
-        &host_pk,
-        &commit,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let grant2_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: grant2_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit: commit,
-            },
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: grant2_sig,
         }),
     }
-    .sign(&sk_admin)
+    .sign(&sk_owner2)
     .unwrap();
     pen.state.apply_entry(grant2_entry, None).unwrap();
 
@@ -936,12 +717,11 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(bundle2.genesis_pk_recovery, rec_pk);
     assert_eq!(bundle2.pk_owner, owner2_pk);
     assert_eq!(bundle2.pk_recovery, rec_pk);
-    assert_eq!(bundle2.issuer_pubkey, admin_pk);
+    assert_eq!(bundle2.issuer_pubkey, owner2_pk);
     assert_eq!(bundle2.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
     assert_eq!(bundle2.key_rotations.len(), 1);
-    assert!(bundle2.delegation_sig.is_some());
 
-    // Verify all 3 links end-to-end with zero CBOR parsing!
+    // Verify all 2 links end-to-end with zero CBOR parsing!
     let KeyRotationProof::Owner { recovery_sig, .. } = &bundle2.key_rotations[0] else {
         panic!("expected Owner key rotation proof");
     };
@@ -953,38 +733,26 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         recovery_sig,
     )
     .unwrap();
-    verify_acme_subpen_delegation(
-        &bundle2.pk_owner,
-        &pen.group_id,
-        bundle2.owner_epoch,
-        &subpen_id,
-        &bundle2.issuer_pubkey,
-        &commit,
-        bundle2.delegation_sig.as_ref().unwrap(),
-    )
-    .unwrap();
-    verify_acme_subpen_grant(
+    verify_acme_root_grant(
         &bundle2.issuer_pubkey,
         &pen.group_id,
         bundle2.owner_epoch,
         &grant2_id,
         &host_pk,
-        &commit,
         bundle2.expires_at_unix,
         &bundle2.grant_sig,
     )
     .unwrap();
 
-    // Also verify verify_acme_grant_at succeeds for the epoch-2 SubPen grant.
+    // Also verify verify_acme_grant_at succeeds for the epoch-2 grant.
     pen.state
         .verify_acme_grant_at(
             &AcmeGrantCheck {
                 group_id: pen.group_id,
                 grant_id: grant2_id,
                 host_pubkey: host_pk,
-                share_label: "web--ops--acme",
+                share_label: "web--acme",
                 bound_pen_slug: "acme",
-                scope_salt: Some(salt),
             },
             TEST_GRANT_EXPIRY_UNIX - 1,
         )
@@ -1001,150 +769,11 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
     let admin_pk = sk_admin.public_key();
     let owner_pk = pen.sk_owner.public_key();
 
-    let subpen_id = SubPenId([0x77; 16]);
-    let commit = compute_dns_scope_commit(&pen.group_id, "ops", &ScopeSalt([0x55; 32])).unwrap();
-    let del_sig = sign_acme_subpen_delegation(
-        &pen.sk_owner,
-        &pen.group_id,
-        1,
-        &subpen_id,
-        &admin_pk,
-        &commit,
-    );
-    let del_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: admin_pk,
-            dns_scope_commit: commit,
-            ns1_delegation_sig: del_sig,
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    pen.state.apply_entry(del_entry, None).unwrap();
-
-    // Add host_pk to subpen_id before SubPenAdmin issues Sub-Pen grant (S3).
-    let add_host_sp = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id,
-            device_pubkey: host_pk,
-        }),
-    }
-    .sign(&sk_admin)
-    .unwrap();
-    pen.state.apply_entry(add_host_sp, None).unwrap();
-
-    // Race at seq = N: SubPenAdmin wins seq N, stale Owner entry arrives at the same seq N!
-    let race_seq = pen.state.head_seq() + 1;
-    let race_prev = pen.state.head_hash();
-
-    let g_admin = GrantId([0x10; 16]);
-    let admin_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: race_seq,
-        prev_hash: race_prev,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_admin,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit: commit,
-            },
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &sk_admin,
-                &pen.group_id,
-                1,
-                &g_admin,
-                &host_pk,
-                &commit,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    }
-    .sign(&sk_admin)
-    .unwrap();
-    pen.state.apply_entry(admin_entry, None).unwrap();
-
-    let g_owner = GrantId([0x20; 16]);
-    let stale_owner_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: race_seq,
-        prev_hash: race_prev,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_owner,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_root_grant(
-                &pen.sk_owner,
-                &pen.group_id,
-                1,
-                &g_owner,
-                &host_pk,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-
-    // Must return SequenceConflict and MUST NOT freeze the pen!
-    let err = pen
-        .state
-        .apply_entry(stale_owner_entry, None)
-        .expect_err("stale owner entry colliding with SubPenAdmin winner must fail");
-    assert!(matches!(
-        err,
-        DagError::SequenceConflict {
-            owner_epoch: 1,
-            seq,
-        } if seq == race_seq
-    ));
-    assert!(
-        !pen.state.is_frozen(),
-        "pen must NOT freeze on SubPenAdmin vs Owner seq race"
-    );
-    pen.state.check_invariants().unwrap();
-
-    // Owner retries cleanly at seq = race_seq + 1 and succeeds!
+    // Owner writes an entry at seq = retry_seq.
     let retry_seq = pen.state.head_seq() + 1;
     let retry_prev = pen.state.head_hash();
-    let owner_retry_entry = UnsignedLogEntry {
+    let g_owner = GrantId([0x20; 16]);
+    let owner_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
         seq: retry_seq,
@@ -1158,7 +787,6 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_owner,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,
@@ -1172,9 +800,9 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
     }
     .sign(&pen.sk_owner)
     .unwrap();
-    pen.state.apply_entry(owner_retry_entry, None).unwrap();
+    pen.state.apply_entry(owner_entry, None).unwrap();
 
-    // Reverse race: SubPenAdmin colliding with an Owner winner at retry_seq also does NOT freeze.
+    // Non-owner colliding with an Owner winner at retry_seq MUST return Unauthorized and NOT freeze.
     let g_admin2 = GrantId([0x21; 16]);
     let colliding_admin_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -1190,18 +818,13 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_admin2,
             host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit: commit,
-            },
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
+            ns1_grant_sig: sign_acme_root_grant(
                 &sk_admin,
                 &pen.group_id,
                 1,
                 &g_admin2,
                 &host_pk,
-                &commit,
                 TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
@@ -1210,10 +833,7 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
     .unwrap();
     assert!(matches!(
         pen.state.apply_entry(colliding_admin_entry, None),
-        Err(DagError::SequenceConflict {
-            owner_epoch: 1,
-            seq,
-        }) if seq == retry_seq
+        Err(DagError::Unauthorized(_))
     ));
     assert!(!pen.state.is_frozen());
 
@@ -1233,7 +853,6 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_equiv,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,
@@ -1295,7 +914,6 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id,
                 host_pubkey: host_pk,
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
                 ns1_grant_sig: sign_acme_root_grant(
                     &pen.sk_owner,

@@ -3,8 +3,8 @@
 // Lean formal specification (Gate 5) of Hogman V2.0 Section 4.1 & Section 6:
 //   - Linear hash-chained Layer-0 authority log (seq = 1, 2, 3...)
 //   - Single pen key (GMK) with per-device wraps, key_commit & mandatory recovery_wrap
-//   - Primary Owner, offline 24-word recovery key, Sub-Pen Admins, active/revoked/quarantined devices
-//   - Adversarial actors: stolen laptop, equivocating writer, malicious Sub-Pen Admin, downgrade attacker
+//   - Primary Owner, offline 24-word recovery key, active/revoked/quarantined devices
+//   - Adversarial actors: stolen laptop, equivocating writer, downgrade attacker
 //   - All 5 mandatory Gate 5 safety invariants + reachability witnesses + unit & negative tests
 //
 // Verify with:
@@ -23,9 +23,6 @@ module hogman_v2 {
 
   pure val BOUND_PEN_SLUG: str = "pen1"
   pure val OTHER_PEN_SLUG: str = "pen2"
-  pure val VALID_SUBPENS: Set[str] = Set("sub1", "sub2")
-  pure val ALL_SUBPENS: Set[str] = Set("", "sub1", "sub2")
-  pure val SALTS: Set[int] = Set(10, 20)
   pure val ALGS: Set[int] = Set(1, 2, 3)
 
   pure val OWNER_PKS: Set[str] = Set("own1", "own2", "own3", "own_weak")
@@ -48,8 +45,6 @@ module hogman_v2 {
     "pen1"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
     "pen2"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
     "p--1"  -> { len: 4, hasDoubleDash: true,  hasDot: false, reserved: false },
-    "sub1"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
-    "sub2"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
     "app1"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
     "web2"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: false },
     "ab"    -> { len: 2, hasDoubleDash: false, hasDot: false, reserved: false },
@@ -60,23 +55,18 @@ module hogman_v2 {
     "_psl"  -> { len: 4, hasDoubleDash: false, hasDot: false, reserved: true  }
   )
 
-  pure def isValidFqdn(shareSlug: str, subPen: str, penSlug: str): bool = {
+  pure def isValidFqdn(shareSlug: str, penSlug: str): bool = {
     val sh = shareSlug.in(SLUG_META.keys()) and { val m = SLUG_META.get(shareSlug); m.len >= 3 and not(m.hasDoubleDash) and not(m.hasDot) and not(m.reserved) }
     val pn = penSlug.in(SLUG_META.keys()) and { val m = SLUG_META.get(penSlug); m.len >= 3 and not(m.hasDoubleDash) and not(m.hasDot) }
-    val sp = subPen == "" or (subPen.in(SLUG_META.keys()) and { val m = SLUG_META.get(subPen); m.len >= 1 and not(m.hasDoubleDash) and not(m.hasDot) })
-    sh and pn and sp
+    sh and pn
   }
 
   pure def maxInt(a: int, b: int): int = if (a >= b) a else b
   pure def isSpineOp(op: str): bool = op == "Genesis" or op == "RotateOwner" or op == "RotateRecoveryKey"
   pure def isGmkRotateOp(op: str): bool = op == "Genesis" or op == "RevokeDevice" or op == "Relink" or op == "RotateOwner" or op == "RotateRecoveryKey"
   pure def calcKeyCommit(oEpoch: int, gEpoch: int, gVal: int): int = oEpoch * 1000000 + gEpoch * 1000 + gVal
-  pure def calcScopeCommit(penSlug: str, subPen: str, salt: int): int =
-    (if (penSlug == "pen1") 1 else 2) * 1000 + (if (subPen == "sub1") 1 else if (subPen == "sub2") 2 else 9) * 100 + salt
   pure def mapRemoveStr(m: str -> a, k: str): str -> a = m.keys().exclude(Set(k)).mapBy(x => m.get(x))
   pure def mapRemoveSet(m: str -> a, ks: Set[str]): str -> a = m.keys().exclude(ks).mapBy(x => m.get(x))
-  pure def removeFromAllSubPens(spMap: str -> Set[str], dev: str): str -> Set[str] =
-    spMap.keys().mapBy(sp => spMap.get(sp).exclude(Set(dev)))
   pure def makeDeviceWraps(existing: (int, int, str) -> int, oEpoch: int, gEpoch: int, devs: Set[str], gVal: int): (int, int, str) -> int =
     devs.fold(existing, (acc, d) => acc.put((oEpoch, gEpoch, d), gVal))
 
@@ -91,11 +81,11 @@ module hogman_v2 {
     gmkEpoch: int, keyCommit: int, hasRecoveryWrap: bool, recoveryWrapEk: str, rollbackToSeq: int,
     targetDev: str, targetIsHost: bool, ownerEkHash: str
   }
-  type CertGrant = { grantId: str, penSlug: str, subPen: str, shareSlug: str, hostDev: str, scopeCommit: int }
+  type CertGrant = { grantId: str, penSlug: str, shareSlug: str, hostDev: str }
   type AcmeReceipt = {
-    penSlug: str, subPen: str, shareSlug: str, grantId: str, hostDev: str, scopeCommit: int,
+    penSlug: str, shareSlug: str, grantId: str, hostDev: str,
     grantWasActive: bool, grantWasRevoked: bool, hostWasActive: bool, hostWasRevoked: bool,
-    hostWasInSubPen: bool, popWasValid: bool, penWasFrozen: bool, penWasPendingDelete: bool
+    popWasValid: bool, penWasFrozen: bool, penWasPendingDelete: bool
   }
   type HostSharesReceipt = {
     ownerEpoch: int, seqAtAccept: int, hostDev: str,
@@ -109,7 +99,6 @@ module hogman_v2 {
   type SupersededRec = { seq: int, entryHash: int, supersededDay: int }
   type SnapState = {
     activeDevices: Set[str], hostPubkeys: Set[str], revokedPubkeys: Set[str],
-    subPenMembers: str -> Set[str], subPenAdmins: str -> Set[str], subPenCommit: str -> int, subPenSalt: str -> int,
     grants: str -> CertGrant, revokedGrants: Set[str], minSigAlg: int, minWrapAlg: int, ownerEkHash: str,
     activeSeqs: Set[int], hasCheckpoint: bool, checkpoint: CheckpointBlob,
     pendingDelete: bool, pendingDeleteSeq: int, pendingDeleteAtDay: int
@@ -132,7 +121,6 @@ module hogman_v2 {
   }
   type RosterState = {
     activeDevices: Set[str], hostPubkeys: Set[str], revokedPubkeys: Set[str], selfRevokedPubkeys: Set[str], quarantinedPins: str -> str,
-    subPenMembers: str -> Set[str], subPenAdmins: str -> Set[str], subPenCommit: str -> int, subPenSalt: str -> int,
     grants: str -> CertGrant, revokedGrants: Set[str], everGrants: Set[str],
     acceptedAcme: Set[AcmeReceipt], acceptedHostShares: Set[HostSharesReceipt]
   }
@@ -142,13 +130,11 @@ module hogman_v2 {
     prevPendingDelete: bool, prevPendingDeleteSeq: int,
     prevOwnerEpoch: int, prevOwnerEkHash: str,
     prevRevokedPubkeys: Set[str], prevRevokedGrants: Set[str],
-    prevSubPenMembers: str -> Set[str], prevSubPenAdmins: str -> Set[str], prevGrants: str -> CertGrant,
+    prevGrants: str -> CertGrant,
     prevMinSigAlg: int, prevMinWrapAlg: int, allRollbackRevoked: Set[str], retiredEquivIgnoredCount: int
   }
 
   pure val EMPTY_CP: CheckpointBlob = { seq: 0, entryHash: 0, ownerEpoch: 0, recoveryEpoch: 0, pkRecovery: "", ekRecovery: "", ownerEkHash: "", revokedPubkeys: Set(), revokedGrants: Set() }
-  pure val EMPTY_SP_MAP: str -> Set[str] = Map("sub1" -> Set(), "sub2" -> Set())
-  pure val ZERO_SP_INT: str -> int = Map("sub1" -> 0, "sub2" -> 0)
 
   pure def grantIdsForDevices(grants: str -> CertGrant, devs: Set[str]): Set[str] =
     grants.keys().filter(gid => grants.get(gid).hostDev.in(devs))
@@ -159,7 +145,6 @@ module hogman_v2 {
       g.hostDev.in(r.hostPubkeys) and g.hostDev.in(r.activeDevices)
         and not(g.hostDev.in(r.revokedPubkeys))
         and DEV_KEY_ALG.get(g.hostDev) >= a.minSigAlg
-        and (g.subPen == "" or g.hostDev.in(r.subPenMembers.get(g.subPen)))
     }
 
   pure def effectiveActiveGrants(r: RosterState, a: AuthState): Set[str] =
@@ -174,7 +159,6 @@ module hogman_v2 {
 
   pure def takeSnap(r: RosterState, a: AuthState, activeS: Set[int], hasCp: bool, cp: CheckpointBlob): SnapState = {
     activeDevices: r.activeDevices, hostPubkeys: r.hostPubkeys, revokedPubkeys: r.revokedPubkeys,
-    subPenMembers: r.subPenMembers, subPenAdmins: r.subPenAdmins, subPenCommit: r.subPenCommit, subPenSalt: r.subPenSalt,
     grants: r.grants, revokedGrants: r.revokedGrants, minSigAlg: a.minSigAlg, minWrapAlg: a.minWrapAlg,
     ownerEkHash: a.ownerEkHash, activeSeqs: activeS, hasCheckpoint: hasCp, checkpoint: cp,
     pendingDelete: a.pendingDelete, pendingDeleteSeq: a.pendingDeleteSeq, pendingDeleteAtDay: a.pendingDeleteAtDay
@@ -185,13 +169,9 @@ module hogman_v2 {
     prevPendingDelete: a.pendingDelete, prevPendingDeleteSeq: a.pendingDeleteSeq,
     prevOwnerEpoch: a.ownerEpoch, prevOwnerEkHash: a.ownerEkHash,
     prevRevokedPubkeys: r.revokedPubkeys, prevRevokedGrants: r.revokedGrants,
-    prevSubPenMembers: r.subPenMembers, prevSubPenAdmins: r.subPenAdmins, prevGrants: r.grants,
+    prevGrants: r.grants,
     prevMinSigAlg: a.minSigAlg, prevMinWrapAlg: a.minWrapAlg
   }
-
-  pure def isSubPenAdminActive(r: RosterState, a: AuthState, actor: str, sp: str): bool =
-    sp.in(VALID_SUBPENS) and actor.in(r.subPenAdmins.get(sp))
-      and actor.in(r.activeDevices) and DEV_KEY_ALG.get(actor) >= a.minSigAlg
 
   pure def rotateGmk(c: CryptoState, oEpoch: int, activeDevs: Set[str], ekRec: str): CryptoState = {
     val nge = c.maxGmkEpoch + 1
@@ -269,7 +249,6 @@ module hogman_v2 {
       activeDevices: Set("d1"),
       hostPubkeys: if (initialIsHost) Set("d1") else Set(),
       revokedPubkeys: Set(), selfRevokedPubkeys: Set(), quarantinedPins: Map(),
-      subPenMembers: EMPTY_SP_MAP, subPenAdmins: EMPTY_SP_MAP, subPenCommit: ZERO_SP_INT, subPenSalt: ZERO_SP_INT,
       grants: Map(), revokedGrants: Set(), everGrants: Set(),
       acceptedAcme: Set(), acceptedHostShares: Set()
     }
@@ -292,7 +271,7 @@ module hogman_v2 {
         prevPendingDelete: false, prevPendingDeleteSeq: 0,
         prevOwnerEpoch: 1, prevOwnerEkHash: initOwnerEkHash,
         prevRevokedPubkeys: Set(), prevRevokedGrants: Set(),
-        prevSubPenMembers: EMPTY_SP_MAP, prevSubPenAdmins: EMPTY_SP_MAP, prevGrants: Map(),
+        prevGrants: Map(),
         prevMinSigAlg: 1, prevMinWrapAlg: 1, allRollbackRevoked: Set(), retiredEquivIgnoredCount: 0
       }
     }
@@ -335,9 +314,7 @@ module hogman_v2 {
           hostPubkeys: roster.hostPubkeys.exclude(devs),
           revokedPubkeys: roster.revokedPubkeys.union(devs),
           selfRevokedPubkeys: Set(),
-          quarantinedPins: devs.fold(roster.quarantinedPins, (acc, d) => acc.put(d, auth.pkRecovery)),
-          subPenMembers: devs.fold(roster.subPenMembers, (acc, d) => removeFromAllSubPens(acc, d)),
-          subPenAdmins: devs.fold(roster.subPenAdmins, (acc, d) => removeFromAllSubPens(acc, d)) }
+          quarantinedPins: devs.fold(roster.quarantinedPins, (acc, d) => acc.put(d, auth.pkRecovery)) }
       )
     } else rejectOp("RevokeDevice", actor, "rejected")
 
@@ -400,126 +377,60 @@ module hogman_v2 {
           hostPubkeys: if (isHost) baseHosts.union(Set(newDev)) else baseHosts,
           revokedPubkeys: roster.revokedPubkeys.union(Set(oldDev)),
           selfRevokedPubkeys: Set(),
-          quarantinedPins: roster.quarantinedPins.put(oldDev, auth.pkRecovery),
-          subPenMembers: removeFromAllSubPens(roster.subPenMembers, oldDev),
-          subPenAdmins: removeFromAllSubPens(roster.subPenAdmins, oldDev) }
+          quarantinedPins: roster.quarantinedPins.put(oldDev, auth.pkRecovery) }
       )
     } else rejectOp("Relink", actor, "rejected")
 
-  action grantSubPenAdmin(actor: str, subPen: str, dev: str, salt: int, sigAlg: int): bool =
-    if (
-      not(auth.frozen) and not(auth.pendingDelete) and actor == auth.pkOwner and sigAlg >= auth.minSigAlg
-      and subPen.in(VALID_SUBPENS) and salt.in(SALTS) and dev.in(roster.activeDevices)
-    ) {
-      val chosenSalt = if (roster.subPenSalt.get(subPen) != 0) roster.subPenSalt.get(subPen) else salt
-      commitAppend(
-        "GrantSubPenAdmin", actor, "", sigAlg, 0, false, "", auth, crypto,
-        { ...roster,
-          subPenMembers: roster.subPenMembers.put(subPen, roster.subPenMembers.get(subPen).union(Set(dev))),
-          subPenAdmins: roster.subPenAdmins.put(subPen, roster.subPenAdmins.get(subPen).union(Set(dev))),
-          subPenCommit: roster.subPenCommit.put(subPen, calcScopeCommit(BOUND_PEN_SLUG, subPen, chosenSalt)),
-          subPenSalt: roster.subPenSalt.put(subPen, chosenSalt) }
-      )
-    } else rejectOp("GrantSubPenAdmin", actor, "rejected")
-
-  action revokeSubPenAdmin(actor: str, subPen: str, targetDev: str, sigAlg: int): bool =
-    if (
-      not(auth.frozen) and not(auth.pendingDelete) and actor == auth.pkOwner and sigAlg >= auth.minSigAlg
-      and subPen.in(VALID_SUBPENS) and targetDev.in(roster.subPenAdmins.get(subPen))
-    ) commitAppend(
-      "RevokeSubPenAdmin", actor, "", sigAlg, 0, false, "", auth, crypto,
-      { ...roster, subPenAdmins: roster.subPenAdmins.put(subPen, roster.subPenAdmins.get(subPen).exclude(Set(targetDev))) }
-    ) else rejectOp("RevokeSubPenAdmin", actor, "rejected")
-
-  action subPenAddMember(actor: str, subPen: str, targetDev: str, sigAlg: int): bool =
-    if (
-      not(auth.frozen) and not(auth.pendingDelete) and sigAlg >= auth.minSigAlg and subPen.in(VALID_SUBPENS)
-      and targetDev.in(roster.activeDevices)
-      and (actor == auth.pkOwner or isSubPenAdminActive(roster, auth, actor, subPen))
-    ) commitAppend(
-      "SubPenAddMember", actor, "", sigAlg, 0, false, "", auth, crypto,
-      { ...roster, subPenMembers: roster.subPenMembers.put(subPen, roster.subPenMembers.get(subPen).union(Set(targetDev))) }
-    ) else rejectOp("SubPenAddMember", actor, "rejected")
-
-  action subPenRemoveMember(actor: str, subPen: str, targetDev: str, sigAlg: int): bool =
-    if (
-      not(auth.frozen) and not(auth.pendingDelete) and sigAlg >= auth.minSigAlg and subPen.in(VALID_SUBPENS)
-      and targetDev.in(roster.subPenMembers.get(subPen))
-      and not(targetDev.in(roster.subPenAdmins.get(subPen)))
-      and (actor == auth.pkOwner or isSubPenAdminActive(roster, auth, actor, subPen))
-    ) commitAppend(
-      "SubPenRemoveMember", actor, "", sigAlg, 0, false, "", auth, crypto,
-      { ...roster,
-        subPenMembers: roster.subPenMembers.put(subPen, roster.subPenMembers.get(subPen).exclude(Set(targetDev))) }
-    ) else rejectOp("SubPenRemoveMember", actor, "rejected")
-
   action issueCertGrant(
-    actor: str, grantId: str, penSlug: str, subPen: str,
-    shareSlug: str, hostDev: str, presentedCommit: int, sigAlg: int
-  ): bool = {
-    val scopeOk =
-      if (subPen == "") actor == auth.pkOwner and presentedCommit == 0
-      else (
-        subPen.in(VALID_SUBPENS) and roster.subPenCommit.get(subPen) != 0
-        and presentedCommit == roster.subPenCommit.get(subPen)
-        and (actor == auth.pkOwner or isSubPenAdminActive(roster, auth, actor, subPen))
-      )
+    actor: str, grantId: str, penSlug: str,
+    shareSlug: str, hostDev: str, sigAlg: int
+  ): bool =
     if (
-      not(auth.frozen) and not(auth.pendingDelete) and sigAlg >= auth.minSigAlg
+      not(auth.frozen) and not(auth.pendingDelete) and actor == auth.pkOwner and sigAlg >= auth.minSigAlg
       and grantId.in(GRANT_IDS) and not(grantId.in(roster.everGrants))
       and hostDev.in(roster.hostPubkeys) and DEV_KEY_ALG.get(hostDev) >= auth.minSigAlg
-      and penSlug == BOUND_PEN_SLUG and isValidFqdn(shareSlug, subPen, penSlug) and scopeOk
+      and penSlug == BOUND_PEN_SLUG and isValidFqdn(shareSlug, penSlug)
     ) commitAppend(
       "IssueCertGrant", actor, "", sigAlg, 0, false, "", auth, crypto,
       { ...roster,
-        grants: roster.grants.put(grantId, { grantId: grantId, penSlug: penSlug, subPen: subPen, shareSlug: shareSlug, hostDev: hostDev, scopeCommit: presentedCommit }),
+        grants: roster.grants.put(grantId, { grantId: grantId, penSlug: penSlug, shareSlug: shareSlug, hostDev: hostDev }),
         everGrants: roster.everGrants.union(Set(grantId)) }
     ) else rejectOp("IssueCertGrant", actor, "rejected")
-  }
 
   action revokeGrant(actor: str, grantId: str, sigAlg: int): bool =
-    if (not(auth.frozen) and not(auth.pendingDelete) and sigAlg >= auth.minSigAlg and grantId.in(roster.grants.keys())) {
-      val g = roster.grants.get(grantId)
-      if (actor == auth.pkOwner or (g.subPen != "" and isSubPenAdminActive(roster, auth, actor, g.subPen)))
-        commitAppend(
-          "RevokeGrant", actor, "", sigAlg, 0, false, "", auth, crypto,
-          { ...roster, grants: mapRemoveStr(roster.grants, grantId), revokedGrants: roster.revokedGrants.union(Set(grantId)) }
-        )
-      else rejectOp("RevokeGrant", actor, "rejected")
-    } else rejectOp("RevokeGrant", actor, "rejected")
+    if (
+      not(auth.frozen) and not(auth.pendingDelete) and actor == auth.pkOwner
+      and sigAlg >= auth.minSigAlg and grantId.in(roster.grants.keys())
+    ) commitAppend(
+      "RevokeGrant", actor, "", sigAlg, 0, false, "", auth, crypto,
+      { ...roster, grants: mapRemoveStr(roster.grants, grantId), revokedGrants: roster.revokedGrants.union(Set(grantId)) }
+    ) else rejectOp("RevokeGrant", actor, "rejected")
 
   action ns1ValidateAcme(
-    reqPenSlug: str, reqSubPen: str, reqShareSlug: str,
-    reqGrantId: str, reqHostDev: str, reqPopValid: bool, reqSalt: int
+    reqPenSlug: str, reqShareSlug: str,
+    reqGrantId: str, reqHostDev: str, reqPopValid: bool
   ): bool = {
     val gActive = reqGrantId.in(roster.grants.keys())
     val gRevoked = reqGrantId.in(roster.revokedGrants)
     val hRevoked = reqHostDev.in(roster.revokedPubkeys)
     val hActive = reqHostDev.in(roster.hostPubkeys) and reqHostDev.in(roster.activeDevices)
       and not(hRevoked) and DEV_KEY_ALG.get(reqHostDev) >= auth.minSigAlg
-    val hInSubPen = reqSubPen == "" or (reqSubPen.in(VALID_SUBPENS) and reqHostDev.in(roster.subPenMembers.get(reqSubPen)))
     if (
       not(auth.frozen) and not(auth.pendingDelete) and reqPopValid and reqPenSlug == BOUND_PEN_SLUG
-      and isValidFqdn(reqShareSlug, reqSubPen, reqPenSlug)
-      and isGrantValid(roster, auth, reqGrantId) and hActive and hInSubPen
+      and isValidFqdn(reqShareSlug, reqPenSlug)
+      and isGrantValid(roster, auth, reqGrantId) and hActive
       and {
         val g = roster.grants.get(reqGrantId)
-        val scopeMatch =
-          if (reqSubPen == "") g.scopeCommit == 0
-          else (reqSubPen.in(VALID_SUBPENS) and roster.subPenCommit.get(reqSubPen) != 0
-                and calcScopeCommit(reqPenSlug, reqSubPen, reqSalt) == g.scopeCommit
-                and g.scopeCommit == roster.subPenCommit.get(reqSubPen))
-        g.penSlug == reqPenSlug and g.subPen == reqSubPen
-          and g.shareSlug == reqShareSlug and g.hostDev == reqHostDev and scopeMatch
+        g.penSlug == reqPenSlug and g.shareSlug == reqShareSlug and g.hostDev == reqHostDev
       }
     ) all {
       log' = log, auth' = auth, crypto' = crypto, clockDay' = clockDay,
       roster' = { ...roster, acceptedAcme: roster.acceptedAcme.union(Set({
-        penSlug: reqPenSlug, subPen: reqSubPen, shareSlug: reqShareSlug, grantId: reqGrantId,
-        hostDev: reqHostDev, scopeCommit: roster.grants.get(reqGrantId).scopeCommit,
+        penSlug: reqPenSlug, shareSlug: reqShareSlug, grantId: reqGrantId,
+        hostDev: reqHostDev,
         grantWasActive: gActive, grantWasRevoked: gRevoked,
         hostWasActive: hActive, hostWasRevoked: hRevoked,
-        hostWasInSubPen: hInSubPen, popWasValid: reqPopValid,
+        popWasValid: reqPopValid,
         penWasFrozen: auth.frozen, penWasPendingDelete: auth.pendingDelete
       })) },
       ghost' = nextGhost(ghost, roster, auth, "Ns1ValidateAcme", reqHostDev, "ok")
@@ -622,9 +533,6 @@ module hogman_v2 {
         revokedPubkeys: snap.revokedPubkeys.union(newlyRevoked),
         selfRevokedPubkeys: Set(),
         quarantinedPins: newlyRevoked.fold(unquarantined, (acc, d) => acc.put(d, auth.pkRecovery)),
-        subPenMembers: newlyRevoked.fold(snap.subPenMembers, (acc, d) => removeFromAllSubPens(acc, d)),
-        subPenAdmins: newlyRevoked.fold(snap.subPenAdmins, (acc, d) => removeFromAllSubPens(acc, d)),
-        subPenCommit: snap.subPenCommit, subPenSalt: snap.subPenSalt,
         grants: snap.grants,
         revokedGrants: snap.revokedGrants,
         everGrants: roster.everGrants, acceptedAcme: roster.acceptedAcme,
@@ -737,9 +645,7 @@ module hogman_v2 {
         hostPubkeys: roster.hostPubkeys.exclude(Set(dev)),
         revokedPubkeys: roster.revokedPubkeys.union(Set(dev)),
         selfRevokedPubkeys: roster.selfRevokedPubkeys.union(Set(dev)),
-        quarantinedPins: roster.quarantinedPins.put(dev, auth.pkRecovery),
-        subPenMembers: removeFromAllSubPens(roster.subPenMembers, dev),
-        subPenAdmins: removeFromAllSubPens(roster.subPenAdmins, dev) }
+        quarantinedPins: roster.quarantinedPins.put(dev, auth.pkRecovery) }
     ) else rejectOp("SelfRevokeDevice", actor, "rejected")
 
   action advanceDay(delta: int): bool = all {
@@ -773,33 +679,22 @@ module hogman_v2 {
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet ekh = Set("ekh1", "ekh2").oneOf(); commitOwnerEk(a, ekh, auth.minSigAlg) },
     { nondet d = DEVICES.oneOf(); acceptHostShares(d) },
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet od = DEVICES.oneOf(); nondet nd = DEVICES.oneOf(); nondet h = Set(true, false).oneOf(); relink(a, od, nd, h, auth.minSigAlg, auth.minWrapAlg) },
-    { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet sp = VALID_SUBPENS.oneOf(); nondet d = DEVICES.oneOf(); nondet s = SALTS.oneOf(); grantSubPenAdmin(a, sp, d, s, auth.minSigAlg) },
-    { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet sp = VALID_SUBPENS.oneOf(); nondet d = DEVICES.oneOf(); revokeSubPenAdmin(a, sp, d, auth.minSigAlg) },
-    { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet sp = VALID_SUBPENS.oneOf(); nondet d = DEVICES.oneOf(); subPenAddMember(a, sp, d, auth.minSigAlg) },
-    { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet sp = VALID_SUBPENS.oneOf(); nondet d = DEVICES.oneOf(); subPenRemoveMember(a, sp, d, auth.minSigAlg) },
     any {
       if (roster.hostPubkeys != Set()) {
-        nondet gid = GRANT_IDS.oneOf(); nondet sp = ALL_SUBPENS.oneOf(); nondet sh = Set("app1", "web2").oneOf()
-        val eligibleHosts = if (sp == "") roster.hostPubkeys else roster.hostPubkeys.intersect(roster.subPenMembers.get(sp))
-        if (eligibleHosts != Set()) {
-          nondet hDev = eligibleHosts.oneOf()
-          val commit = if (sp == "") 0 else roster.subPenCommit.get(sp)
-          val actors = if (sp == "") Set(auth.pkOwner) else Set(auth.pkOwner).union(roster.subPenAdmins.get(sp))
-          nondet a = actors.oneOf()
-          issueCertGrant(a, gid, BOUND_PEN_SLUG, sp, sh, hDev, commit, auth.minSigAlg)
-        } else rejectOp("IssueCertGrant", auth.pkOwner, "rejected")
+        nondet gid = GRANT_IDS.oneOf(); nondet sh = Set("app1", "web2").oneOf()
+        nondet hDev = roster.hostPubkeys.oneOf()
+        issueCertGrant(auth.pkOwner, gid, BOUND_PEN_SLUG, sh, hDev, auth.minSigAlg)
       } else rejectOp("IssueCertGrant", auth.pkOwner, "rejected"),
-      { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet gid = GRANT_IDS.oneOf(); nondet sp = ALL_SUBPENS.oneOf(); nondet sh = SHARE_SLUGS.oneOf(); nondet pen = PEN_SLUGS.oneOf(); nondet hDev = Set("h1", "h2", "d1").oneOf(); nondet c = Set(0, calcScopeCommit(BOUND_PEN_SLUG, "sub1", 10), calcScopeCommit(OTHER_PEN_SLUG, "sub1", 10)).oneOf(); issueCertGrant(a, gid, pen, sp, sh, hDev, c, auth.minSigAlg) }
+      { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet gid = GRANT_IDS.oneOf(); nondet sh = SHARE_SLUGS.oneOf(); nondet pen = PEN_SLUGS.oneOf(); nondet hDev = Set("h1", "h2", "d1").oneOf(); issueCertGrant(a, gid, pen, sh, hDev, auth.minSigAlg) }
     },
     { nondet a = Set(auth.pkOwner, "d2", "d3").oneOf(); nondet gid = GRANT_IDS.oneOf(); revokeGrant(a, gid, auth.minSigAlg) },
     any {
       if (roster.grants.keys() != Set()) {
         nondet gid = roster.grants.keys().oneOf()
         val g = roster.grants.get(gid)
-        val salt = if (g.subPen == "") 0 else roster.subPenSalt.get(g.subPen)
-        ns1ValidateAcme(g.penSlug, g.subPen, g.shareSlug, gid, g.hostDev, true, salt)
+        ns1ValidateAcme(g.penSlug, g.shareSlug, gid, g.hostDev, true)
       } else rejectOp("Ns1ValidateAcme", "none", "rejected"),
-      { nondet pen = PEN_SLUGS.oneOf(); nondet sp = ALL_SUBPENS.oneOf(); nondet sh = SHARE_SLUGS.oneOf(); nondet gid = GRANT_IDS.oneOf(); nondet hDev = Set("h1", "h2", "d1").oneOf(); nondet pop = Set(true, false).oneOf(); nondet salt = SALTS.oneOf(); ns1ValidateAcme(pen, sp, sh, gid, hDev, pop, salt) }
+      { nondet pen = PEN_SLUGS.oneOf(); nondet sh = SHARE_SLUGS.oneOf(); nondet gid = GRANT_IDS.oneOf(); nondet hDev = Set("h1", "h2", "d1").oneOf(); nondet pop = Set(true, false).oneOf(); ns1ValidateAcme(pen, sh, gid, hDev, pop) }
     },
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); emitCheckpoint(a, auth.minSigAlg) },
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet ns = ALGS.oneOf(); nondet nw = ALGS.oneOf(); nondet sa = Set(auth.minSigAlg, 1).oneOf(); raiseAlgFloor(a, ns, nw, sa) },
@@ -892,7 +787,7 @@ module hogman_v2 {
 
   // Invariant 4: Out-of-line Checkpoints preserve monotonic revoked_pubkeys + revoked_grants + active
   // recovery params; compaction never prunes Genesis/RotateOwner/RotateRecoveryKey; no key resurrection
-  // outside RotateOwner rollback; Sub-Pen Admins cannot kick other Sub-Pen Admins.
+  // outside RotateOwner rollback.
   val InvCheckpointAndRevocationSafety: bool =
     1.to(log.headSeq).forall(s => not(isSpineOp(log.entries.get(s).op)) or s.in(log.activeSeqs))
     and (not(log.hasCheckpoint) or (
@@ -908,17 +803,9 @@ module hogman_v2 {
     and roster.activeDevices.intersect(roster.revokedPubkeys) == Set()
     and roster.hostPubkeys.subseteq(roster.activeDevices)
     and roster.grants.keys().intersect(roster.revokedGrants) == Set()
-    and VALID_SUBPENS.forall(sp =>
-      roster.subPenAdmins.get(sp).subseteq(roster.subPenMembers.get(sp))
-      and roster.subPenMembers.get(sp).subseteq(roster.activeDevices)
-    )
-    and (ghost.lastActor == auth.pkOwner or ghost.lastOp == "RotateOwner" or ghost.lastOp == "Genesis"
-         or (ghost.lastOp == "SelfRevokeDevice" and VALID_SUBPENS.forall(sp =>
-              roster.subPenAdmins.get(sp) == ghost.prevSubPenAdmins.get(sp).exclude(Set(ghost.lastActor))))
-         or ghost.prevSubPenAdmins == roster.subPenAdmins)
 
   // Invariant 5: Monotonic min_sig_alg / min_wrap_alg + per-key key_alg prevent downgrade;
-  // salted Layer-0 dns_scope_commit + RevokeGrant + strict --free grammar prevent ACME hijacks.
+  // RevokeGrant + strict --free grammar prevent ACME hijacks.
   val InvAlgFloorAndDnsScope: bool =
     auth.minSigAlg >= ghost.prevMinSigAlg and auth.minWrapAlg >= ghost.prevMinWrapAlg
     and OWNER_KEY_ALG.get(auth.pkOwner) >= auth.minSigAlg
@@ -929,23 +816,21 @@ module hogman_v2 {
     })
     and roster.grants.keys().forall(gid => {
       val g = roster.grants.get(gid)
-      g.penSlug == BOUND_PEN_SLUG and isValidFqdn(g.shareSlug, g.subPen, g.penSlug) and not(gid.in(roster.revokedGrants))
-      and (g.subPen == "" or (g.scopeCommit != 0 and g.scopeCommit == roster.subPenCommit.get(g.subPen)))
+      g.penSlug == BOUND_PEN_SLUG and isValidFqdn(g.shareSlug, g.penSlug) and not(gid.in(roster.revokedGrants))
     })
     and effectiveActiveGrants(roster, auth).forall(gid => {
       val g = roster.grants.get(gid)
-      g.hostDev.in(roster.hostPubkeys) and (g.subPen == "" or g.hostDev.in(roster.subPenMembers.get(g.subPen)))
+      g.hostDev.in(roster.hostPubkeys)
     })
     and roster.acceptedAcme.forall(r =>
-      r.penSlug == BOUND_PEN_SLUG and isValidFqdn(r.shareSlug, r.subPen, r.penSlug)
+      r.penSlug == BOUND_PEN_SLUG and isValidFqdn(r.shareSlug, r.penSlug)
       and r.grantWasActive and not(r.grantWasRevoked) and r.hostWasActive and not(r.hostWasRevoked)
       and r.popWasValid and not(r.penWasFrozen)
-      and (r.subPen == "" or (r.scopeCommit != 0 and r.hostWasInSubPen))
     )
 
   // Invariant 6 (v0.2.2 #4665 & #4680): Host-role transitions, atomic grant revocation on
   // SetDeviceHost(false), effective-grant validity (legacy replay compatible), SignedHostShares
-  // acceptance gating, Genesis --server fidelity, Sub-Pen non-escalation, and RevokeDevice eviction.
+  // acceptance gating, Genesis --server fidelity, non-escalation, and RevokeDevice eviction.
   val InvHostRoleAndGrantRevocation: bool =
     // (a) Only current-epoch owner appends SetDeviceHost (and CommitOwnerEk), with no GMK rotation.
     1.to(log.headSeq).forall(s => {
@@ -956,7 +841,7 @@ module hogman_v2 {
         and (e.ownerEpoch != auth.ownerEpoch or e.author == auth.pkOwner)))
     })
     and (ghost.lastOp != "SetDeviceHost" or ghost.lastResult != "ok" or ghost.lastActor == auth.pkOwner)
-    // (b) !is_host(d) => no valid CertGrant(d) (Root-Pen or Sub-Pen), AND active non-host devices
+    // (b) !is_host(d) => no valid CertGrant(d), AND active non-host devices
     //     never hold un-evicted raw grants (SetDeviceHost(false) evicts atomically), AND every
     //     raw grant targets an active or revoked device.
     and roster.activeDevices.exclude(roster.hostPubkeys).forall(d =>
@@ -969,7 +854,6 @@ module hogman_v2 {
     and effectiveActiveGrants(roster, auth).forall(gid => {
       val g = roster.grants.get(gid)
       g.hostDev.in(roster.hostPubkeys) and g.hostDev.in(roster.activeDevices)
-      and (g.subPen == "" or g.hostDev.in(roster.subPenMembers.get(g.subPen)))
     })
     // (c) RevokeDevice(d) => !is_host(d), and no revoked key appears in activeDevices,
     //     active hosts, current-epoch wraps, or effective active CertGrants (#4680).
@@ -1006,12 +890,10 @@ module hogman_v2 {
       and "d1".in(log.snapshots.get(1).hostPubkeys) == ghost.genesisInitialIsHost
       and (log.headSeq != 1 or "d1".in(roster.hostPubkeys) == ghost.genesisInitialIsHost)
     )
-    // (f) Enabling host role never grants Sub-Pen membership, Sub-Pen admin, or CertGrants.
+    // (f) Enabling host role never grants CertGrants.
     and (ghost.lastOp != "SetDeviceHost" or ghost.lastResult != "ok"
          or not(log.entries.get(log.headSeq).targetIsHost)
-         or (roster.subPenMembers == ghost.prevSubPenMembers
-             and roster.subPenAdmins == ghost.prevSubPenAdmins
-             and roster.grants == ghost.prevGrants))
+         or roster.grants == ghost.prevGrants)
 
   // Invariant 7 (v0.2.2 #4665 & #4680): owner_ek_hash lifecycle — CommitOwnerEk is strictly
   // one-shot per owner_epoch (only when None/""), immutable within an owner_epoch once committed,
@@ -1109,11 +991,9 @@ module hogman_v2 {
     init
       .then(addDevice("own1", "d2", false, 1, 1))
       .then(addDevice("own1", "h1", true, 1, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d2", 10, 1))
-      .then(subPenAddMember("d2", "sub1", "h1", 1))
-      .then(issueCertGrant("d2", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
       .expect(ghost.lastResult == "ok" and "g1".in(roster.grants.keys()))
-      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10))
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
       .expect(ghost.lastResult == "ok" and roster.acceptedAcme != Set())
       .then(rotateRecoveryKey("own1", "own1", "rec2", "ek_rec2", 1, 1))
       .expect(ghost.lastResult == "rejected" and auth.recoveryEpoch == 1)
@@ -1169,31 +1049,21 @@ module hogman_v2 {
       .then(rotateOwner("rec2", "own2", 3, Set("d1"), 1, 1))
       .expect(ghost.lastResult == "ok" and not(auth.frozen) and auth.ownerEpoch == 2 and auth.recoveryEpoch == 2 and AllInvariants)
 
-  run testMaliciousSubPenAdminAndDnsScopeHijackRejectedTest =
+  run testUnauthorizedGrantAndDnsScopeHijackRejectedTest =
     init
       .then(addDevice("own1", "d2", false, 1, 1))
-      .then(addDevice("own1", "d3", false, 1, 1))
       .then(addDevice("own1", "h1", true, 1, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d2", 10, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d3", 10, 1))
-      .then(grantSubPenAdmin("own1", "sub2", "d3", 20, 1))
-      .then(revokeSubPenAdmin("d2", "sub1", "d3", 1)).expect(ghost.lastResult == "rejected" and "d3".in(roster.subPenAdmins.get("sub1")))
-      .then(subPenRemoveMember("d2", "sub1", "d3", 1)).expect(ghost.lastResult == "rejected" and "d3".in(roster.subPenMembers.get("sub1")))
-      .then(issueCertGrant("d2", "g1", "pen1", "", "app1", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("d2", "g1", "pen1", "sub2", "app1", "h1", calcScopeCommit("pen1", "sub2", 20), 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("own1", "g1", "pen2", "", "app1", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("own1", "g1", "pen1", "", "ab", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("own1", "g1", "pen1", "", "x--y", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("own1", "g1", "pen1", "", "a.b", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      .then(issueCertGrant("own1", "g1", "pen1", "", "home", "h1", 0, 1)).expect(ghost.lastResult == "rejected")
-      // N1: Legacy v0.2.1 Sub-Pen IssueCertGrant for host NOT in sub1 replays in Layer-0,
-      // while isGrantValid and ns1ValidateAcme reject it fail-closed until membership is granted!
-      .then(issueCertGrant("d2", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
-      .expect(ghost.lastResult == "ok" and "g1".in(roster.grants.keys()) and not(isGrantValid(roster, auth, "g1")))
-      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10)).expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set())
-      .then(subPenAddMember("d2", "sub1", "h1", 1)).expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
-      .then(revokeGrant("d2", "g1", 1)).expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants))
-      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10)).expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set() and AllInvariants)
+      .then(issueCertGrant("d2", "g1", "pen1", "app1", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen2", "app1", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen1", "ab", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen1", "x--y", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen1", "a.b", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen1", "home", "h1", 1)).expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(revokeGrant("d2", "g1", 1)).expect(ghost.lastResult == "rejected")
+      .then(revokeGrant("own1", "g1", 1)).expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants))
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true)).expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set() and AllInvariants)
 
   run testAlgFloorDowngradeRelinkAndRetentionExpiryTest =
     init
@@ -1235,24 +1105,18 @@ module hogman_v2 {
       .expect(ghost.lastResult == "ok" and auth.ownerEkHash == "ekh1")
       .then(commitOwnerEk("own1", "ekh2", 1))
       .expect(ghost.lastResult == "rejected" and auth.ownerEkHash == "ekh1")
-      // Add client d2 and enable host role (must not grant Sub-Pen scope).
+      // Add client d2 and enable host role.
       .then(addDevice("own1", "d2", false, 1, 1))
       .then(addDevice("own1", "d3", false, 1, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1))
       .then(setDeviceHost("d2", "d2", true, 1)).expect(ghost.lastResult == "rejected")
       .then(setDeviceHost("own1", "d2", false, 1)).expect(ghost.lastResult == "rejected")
       .then(setDeviceHost("own1", "d2", true, 1))
-      .expect(ghost.lastResult == "ok" and "d2".in(roster.hostPubkeys) and not("d2".in(roster.subPenMembers.get("sub1"))))
-      // N1: Legacy Sub-Pen grant issued before Sub-Pen membership stays inert until SubPenAddMember!
-      .then(issueCertGrant("own1", "g2", "pen1", "sub1", "web2", "d2", calcScopeCommit("pen1", "sub1", 10), 1))
-      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g2")))
-      .then(ns1ValidateAcme("pen1", "sub1", "web2", "g2", "d2", true, 10)).expect(ghost.lastResult == "rejected")
-      .then(subPenAddMember("own1", "sub1", "d2", 1)).expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
-      // Issue RootPen grant for d2, accept HostShares, then disable host role!
-      .then(issueCertGrant("own1", "g1", "pen1", "", "app1", "d2", 0, 1)).expect(ghost.lastResult == "ok")
+      .expect(ghost.lastResult == "ok" and "d2".in(roster.hostPubkeys))
+      // Issue grant for d2, accept HostShares, then disable host role!
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "d2", 1)).expect(ghost.lastResult == "ok")
       .then(acceptHostShares("d2")).expect(ghost.lastResult == "ok")
       .then(setDeviceHost("own1", "d2", false, 1))
-      .expect(ghost.lastResult == "ok" and not("d2".in(roster.hostPubkeys)) and not("g1".in(roster.grants.keys())) and not("g2".in(roster.grants.keys())) and "g1".in(roster.revokedGrants) and "g2".in(roster.revokedGrants))
+      .expect(ghost.lastResult == "ok" and not("d2".in(roster.hostPubkeys)) and not("g1".in(roster.grants.keys())) and "g1".in(roster.revokedGrants))
       .then(acceptHostShares("d2")).expect(ghost.lastResult == "rejected")
       // Atomic batch revoke of d2 + d3, while rejecting revoking the last remaining device d1.
       .then(revokeDevices("own1", Set("d2", "d3"), 1, 1))
@@ -1260,51 +1124,16 @@ module hogman_v2 {
       .then(revokeDevice("own1", "d1", 1, 1))
       .expect(ghost.lastResult == "rejected" and "d1".in(roster.activeDevices) and AllInvariants)
 
-  run testLegacyInertGrantFailClosedAndRevokeGrantCompatTest =
-    initWithGenesis(true, "")
-      .then(addDevice("own1", "h1", true, 1, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1))
-      .then(subPenAddMember("own1", "sub1", "h1", 1))
-      .then(issueCertGrant("own1", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
-      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
-      // Removing h1 from sub1 leaves g1 inert (B1 replay compat), fails ACME closed, allows RevokeGrant.
-      .then(subPenRemoveMember("own1", "sub1", "h1", 1))
-      .expect(ghost.lastResult == "ok" and "g1".in(roster.grants.keys()) and not(isGrantValid(roster, auth, "g1")))
-      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10)).expect(ghost.lastResult == "rejected")
-      .then(emitCheckpoint("own1", 1)).expect(ghost.lastResult == "ok")
-      .then(revokeGrant("own1", "g1", 1)).expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants))
-      .expect(AllInvariants)
-
-  run testSubPenRemoveAndRevokeGrantStaysInvalidAfterReAddTest =
-    initWithGenesis(true, "")
-      .then(addDevice("own1", "h1", true, 1, 1))
-      .then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1))
-      .then(subPenAddMember("own1", "sub1", "h1", 1)).expect(ghost.lastResult == "ok")
-      .then(issueCertGrant("own1", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
-      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
-      // N2: Remove host from Sub-Pen + explicitly revoke grant, then re-add host to Sub-Pen.
-      // The old revoked grant MUST stay permanently invalid and cannot be re-activated or reused.
-      .then(subPenRemoveMember("own1", "sub1", "h1", 1))
-      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g1")))
-      .then(revokeGrant("own1", "g1", 1))
-      .expect(ghost.lastResult == "ok" and "g1".in(roster.revokedGrants) and not("g1".in(roster.grants.keys())))
-      .then(subPenAddMember("own1", "sub1", "h1", 1))
-      .expect(ghost.lastResult == "ok" and "h1".in(roster.subPenMembers.get("sub1")) and not(isGrantValid(roster, auth, "g1")) and "g1".in(roster.revokedGrants))
-      .then(ns1ValidateAcme("pen1", "sub1", "app1", "g1", "h1", true, 10))
-      .expect(ghost.lastResult == "rejected" and roster.acceptedAcme == Set())
-      .then(issueCertGrant("own1", "g1", "pen1", "sub1", "app1", "h1", calcScopeCommit("pen1", "sub1", 10), 1))
-      .expect(ghost.lastResult == "rejected" and not(isGrantValid(roster, auth, "g1")) and AllInvariants)
-
   run testDeletePenCancelByOwnerTest =
     initWithGenesis(true, "")
-      .then(issueCertGrant("own1", "g1", "pen1", "", "app1", "d1", 0, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "d1", 1))
       .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
       .then(deletePen("d2", 1)).expect(ghost.lastResult == "rejected" and not(auth.pendingDelete))
       .then(deletePen("own1", 1))
       .expect(ghost.lastResult == "ok" and auth.pendingDelete and auth.pendingDeleteSeq == 3 and not(isGrantValid(roster, auth, "g1")))
       .then(addDevice("own1", "d2", false, 1, 1)).expect(ghost.lastResult == "rejected")
       .then(emitCheckpoint("own1", 1)).expect(ghost.lastResult == "rejected")
-      .then(ns1ValidateAcme("pen1", "", "app1", "g1", "d1", true, 0)).expect(ghost.lastResult == "rejected")
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "d1", true)).expect(ghost.lastResult == "rejected")
       .then(acceptHostShares("d1")).expect(ghost.lastResult == "rejected")
       .then(cancelDeleteByOwner("own1", 2, 1)).expect(ghost.lastResult == "rejected" and auth.pendingDelete)
       .then(cancelDeleteByOwner("own1", 3, 1))
@@ -1347,7 +1176,6 @@ module hogman_v2 {
 
   run testSelfRevokeDeviceLastDeviceTest =
     initWithGenesis(true, "")
-      .then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1))
       .then(selfRevokeDevice("own1", "d1", 1)).expect(ghost.lastResult == "rejected")
       .then(selfRevokeDevice("rec1", "d1", 1)).expect(ghost.lastResult == "rejected")
       .then(selfRevokeDevice("d2", "d1", 1)).expect(ghost.lastResult == "rejected")
@@ -1357,8 +1185,6 @@ module hogman_v2 {
         ghost.lastResult == "ok" and roster.activeDevices == Set()
         and "d1".in(roster.revokedPubkeys) and "d1".in(roster.selfRevokedPubkeys)
         and "d1".in(roster.quarantinedPins.keys())
-        and roster.subPenMembers.get("sub1") == Set()
-        and roster.subPenAdmins.get("sub1") == Set()
         and crypto.gmkEpoch == 1 and AllInvariants
       )
 
@@ -1385,9 +1211,9 @@ module hogman_v2 {
   action mutantAcceptRevokedGrantAcme: bool = all {
     log' = log, auth' = auth, crypto' = crypto, clockDay' = clockDay, ghost' = ghost,
     roster' = { ...roster, acceptedAcme: roster.acceptedAcme.union(Set({
-      penSlug: "pen1", subPen: "sub1", shareSlug: "app1", grantId: "g1", hostDev: "h1", scopeCommit: 1110,
+      penSlug: "pen1", shareSlug: "app1", grantId: "g1", hostDev: "h1",
       grantWasActive: false, grantWasRevoked: true, hostWasActive: true, hostWasRevoked: false,
-      hostWasInSubPen: true, popWasValid: true, penWasFrozen: false, penWasPendingDelete: false
+      popWasValid: true, penWasFrozen: false, penWasPendingDelete: false
     })) }
   }
   action mutantNonOwnerSetDeviceHost: bool =
@@ -1399,7 +1225,7 @@ module hogman_v2 {
     log' = log, auth' = auth, crypto' = crypto, clockDay' = clockDay, ghost' = ghost,
     roster' = { ...roster,
       hostPubkeys: Set(),
-      grants: roster.grants.put("g1", { grantId: "g1", penSlug: "pen1", subPen: "", shareSlug: "app1", hostDev: "d1", scopeCommit: 0 })
+      grants: roster.grants.put("g1", { grantId: "g1", penSlug: "pen1", shareSlug: "app1", hostDev: "d1" })
     }
   }
   action mutantRevokeLeavesHostActive: bool = all {
@@ -1423,13 +1249,6 @@ module hogman_v2 {
     roster' = { ...roster, hostPubkeys: Set("d1") },
     log' = { ...log, snapshots: log.snapshots.put(1, { ...log.snapshots.get(1), hostPubkeys: Set("d1") }) }
   }
-  action mutantEnableHostEscalatesSubPen: bool =
-    commitAppendTarget(
-      "SetDeviceHost", auth.pkOwner, "", 1, 0, false, "", "d2", true, "", auth, crypto,
-      { ...roster,
-        hostPubkeys: roster.hostPubkeys.union(Set("d2")),
-        subPenMembers: roster.subPenMembers.put("sub1", roster.subPenMembers.get("sub1").union(Set("d2"))) }
-    )
   action mutantOverwriteCommittedOwnerEk: bool =
     commitAppendTarget(
       "CommitOwnerEk", auth.pkOwner, "", 1, 0, false, "", "", false, "ekh2",
@@ -1470,8 +1289,6 @@ module hogman_v2 {
     init.then(addDevice("own1", "d2", true, 1, 1)).then(setDeviceHost("own1", "d2", false, 1)).then(mutantAcceptHostSharesAfterDisable).expect(not(InvHostRoleAndGrantRevocation))
   run testNegInv6eCatchesGenesisHostMismatchTest =
     initWithGenesis(false, "").then(mutantGenesisWrongInitialHost).expect(not(InvHostRoleAndGrantRevocation))
-  run testNegInv6fCatchesEnableHostSubPenEscalationTest =
-    init.then(addDevice("own1", "d2", false, 1, 1)).then(grantSubPenAdmin("own1", "sub1", "d1", 10, 1)).then(mutantEnableHostEscalatesSubPen).expect(not(InvHostRoleAndGrantRevocation))
   run testNegOwnerEkOverwriteRejectedTest =
     initWithGenesis(false, "").then(commitOwnerEk("own1", "ekh1", 1)).then(mutantOverwriteCommittedOwnerEk).expect(not(InvOwnerEkHashLifecycle))
   run testNegNormalOpWhilePendingDeleteTest =

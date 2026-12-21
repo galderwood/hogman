@@ -1,13 +1,13 @@
-//! Snapshot builders populating [`AdminDashboardSnapshot`] (full members, Sub-Pens,
+//! Snapshot builders populating [`AdminDashboardSnapshot`] (members,
 //! canonical share FQDNs, and live proxy ports) and [`NativeHostSnapshot`] from
 //! [`ClientStore`] + persisted verified Layer-0 authority logs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use hogman_dag::names::ShareLabel;
-use hogman_dag::{AuthorityState, GroupId, SubPenId};
+use hogman_dag::{AuthorityState, GroupId};
 
 use crate::native_host::{
     MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
@@ -37,7 +37,6 @@ pub struct AdminPenView {
     pub head_seq: u64,
     pub proxy_port: Option<u16>,
     pub members: Vec<AdminMemberView>,
-    pub subpens: Vec<AdminSubPenView>,
     pub shares: Vec<AdminShareView>,
     /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
     #[serde(default)]
@@ -77,19 +76,10 @@ pub struct AdminMemberView {
     pub is_host: bool,
 }
 
-/// Sub-Pen summary included in [`AdminPenView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminSubPenView {
-    pub slug: String,
-    pub name: String,
-    pub member_count: usize,
-}
-
 /// Share summary included in [`AdminPenView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminShareView {
     pub share_slug: String,
-    pub subpen_slug: Option<String>,
     pub fqdn: String,
     pub display_name: String,
     /// Optional validated HTTPS certificate status read from `0600` `cert_status.json` (`#4441`).
@@ -98,7 +88,7 @@ pub struct AdminShareView {
 }
 
 /// Builds a populated [`AdminDashboardSnapshot`] from `store`, merging persisted verified
-/// Layer-0 `AuthorityState` membership/Sub-Pen data with each pen's decrypted
+/// Layer-0 `AuthorityState` membership data with each pen's decrypted
 /// `DirectorySnapshot` and live `proxy_ports`.
 pub fn build_admin_dashboard_snapshot(
     store: &mut ClientStore,
@@ -176,49 +166,7 @@ fn build_admin_pen_view(
             .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
     });
 
-    // 2. Sub-Pens: merge AuthorityState::subpen_members() + subpen_commits() with directory.subpens.
-    let mut subpen_map: BTreeMap<SubPenId, AdminSubPenView> = BTreeMap::new();
-    if let Some(d) = dir {
-        for (sp_id, profile) in &d.subpens {
-            let member_count = authority
-                .and_then(|st| st.subpen_members().get(sp_id))
-                .map_or(0, |s| s.len());
-            subpen_map.insert(
-                *sp_id,
-                AdminSubPenView {
-                    slug: profile.slug.clone(),
-                    name: profile.name.clone(),
-                    member_count,
-                },
-            );
-        }
-    }
-    if let Some(state) = authority {
-        for (sp_id, mems) in state.subpen_members() {
-            subpen_map.entry(*sp_id).or_insert_with(|| {
-                let short = sp_id.to_hex()[..12].to_owned();
-                AdminSubPenView {
-                    slug: short.clone(),
-                    name: short,
-                    member_count: mems.len(),
-                }
-            });
-        }
-        for sp_id in state.subpen_commits().keys() {
-            subpen_map.entry(*sp_id).or_insert_with(|| {
-                let short = sp_id.to_hex()[..12].to_owned();
-                AdminSubPenView {
-                    slug: short.clone(),
-                    name: short,
-                    member_count: 0,
-                }
-            });
-        }
-    }
-    let mut subpens: Vec<AdminSubPenView> = subpen_map.into_values().collect();
-    subpens.sort_by(|a, b| a.slug.cmp(&b.slug));
-
-    // 3. Shares: prefer fail-closed `resolve_effective_pen_shares` (merging Owner directory +
+    // 2. Shares: prefer fail-closed `resolve_effective_pen_shares` (merging Owner directory +
     //    verified anti-hijack pinned SignedHostShares) when verified Layer-0 state is present,
     //    and enrich non-game shares with validated local `0600` `cert_status.json` state (#4441).
     let now_unix = ops::unix_now_secs();
@@ -245,7 +193,6 @@ fn build_admin_pen_view(
             };
             shares.push(AdminShareView {
                 share_slug: route.share_slug,
-                subpen_slug: route.subpen_slug,
                 fqdn: route.fqdn,
                 display_name: route.display_name,
                 cert_status,
@@ -253,15 +200,7 @@ fn build_admin_pen_view(
         }
     } else if let Some(d) = dir {
         for (share_key, def) in &d.shares {
-            let subpen_slug = match def.subpen_id {
-                Some(id) => match d.subpens.get(&id) {
-                    Some(sp) => Some(sp.slug.clone()),
-                    None => continue,
-                },
-                None => None,
-            };
-            let Ok(label) = ShareLabel::new(&def.share_slug, subpen_slug.as_deref(), &rec.pen_slug)
-            else {
+            let Ok(label) = ShareLabel::new(&def.share_slug, &rec.pen_slug) else {
                 continue;
             };
             if share_key.as_str() != label.as_label().as_str() {
@@ -273,7 +212,6 @@ fn build_admin_pen_view(
             let cert_status = lookup_cert_status(&fqdn);
             shares.push(AdminShareView {
                 share_slug: def.share_slug.clone(),
-                subpen_slug,
                 fqdn,
                 display_name: def.display_name.clone(),
                 cert_status,
@@ -335,7 +273,6 @@ fn build_admin_pen_view(
         head_seq: rec.head_seq,
         proxy_port: effective_port,
         members,
-        subpens,
         shares,
         expiring_cert_grants,
         auto_renew_audit,
@@ -394,34 +331,15 @@ fn build_native_shares_for_pen(
         {
             continue;
         }
-        // Fail closed for Sub-Pen shares when this device is not a verified Sub-Pen member or
-        // admin, matching LivePenRouteTable::resolve_at.
-        if let Some(sp_id) = route.subpen_id {
-            let is_member_or_admin = state
-                .subpen_members()
-                .get(&sp_id)
-                .is_some_and(|m| m.contains(&rec.device_pubkey))
-                || state
-                    .subpen_admins()
-                    .get(&sp_id)
-                    .is_some_and(|a| a.contains(&rec.device_pubkey));
-            if !is_member_or_admin {
-                continue;
-            }
-        }
         let trimmed_display = route.display_name.trim();
         let display_name = if trimmed_display.is_empty() {
             route.share_slug.clone()
         } else {
             trimmed_display.to_owned()
         };
-        let Ok(entry) = NativeShareEntry::new(
-            route.share_slug,
-            display_name,
-            route.subpen_slug,
-            &rec.pen_slug,
-            &rec.pen_apex,
-        ) else {
+        let Ok(entry) =
+            NativeShareEntry::new(route.share_slug, display_name, &rec.pen_slug, &rec.pen_apex)
+        else {
             continue;
         };
         if entry.url != route.url || !seen_urls.insert(entry.url.clone()) {
@@ -443,7 +361,6 @@ fn build_native_shares_for_pen(
             .cmp(&b.display_name.to_ascii_lowercase())
             .then_with(|| a.display_name.cmp(&b.display_name))
             .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.subpen.cmp(&b.subpen))
             .then_with(|| a.url.cmp(&b.url))
     });
     let share_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);

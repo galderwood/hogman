@@ -1,16 +1,14 @@
 //! Linear Layer-0 authority log state machine reducer matching `formal/hogman_v2.qnt`
-//! 1:1 across all 19 operations, all 8 Gate 5 safety invariants, and all 5 Quint-verified
+//! 1:1 across all 15 operations, all 8 Gate 5 safety invariants, and all Quint-verified
 //! edge cases:
 //!
 //! 1. Reconstructibility guard on `RotateOwner` (cannot roll back across >30d GC'd Checkpoint)
-//! 2. Sub-Pen Admin anti-kick on BOTH `RevokeSubPenAdmin` and `SubPenRemoveMember`
-//! 3. `WrapBlobKey` includes `owner_epoch` + monotonic `max_seen_gmk_epoch + 1`
-//! 4. `RaiseAlgFloor` recovery-lockout guard + monotonic carry-forward across rollback
-//! 5. Active-epoch equivocation scoping, co-signed `RotateRecoveryKey`, and compaction spine protection
+//! 2. `WrapBlobKey` includes `owner_epoch` + monotonic `max_seen_gmk_epoch + 1`
+//! 3. `RaiseAlgFloor` recovery-lockout guard + monotonic carry-forward across rollback
+//! 4. Active-epoch equivocation scoping, co-signed `RotateRecoveryKey`, and compaction spine protection
 
 mod acme;
 mod apply;
-mod apply_subpen;
 mod checkpoint_verify;
 mod cold_start;
 mod genesis;
@@ -27,13 +25,10 @@ use std::sync::Arc;
 
 use crate::acme_proof::{FreshnessAttestation, KeyRotationProof};
 use crate::crypto::{
-    DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId,
-    HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
+    Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, HybridKemPublicKey, KeyCommit,
+    SigAlg, WrapAlg,
 };
-use crate::log::{
-    CertGrant, CertGrantScope, DeviceRecord, SignedLogEntry, SubPenAdminDelegation, WrapBlobKey,
-    next_prefix_chain_hash,
-};
+use crate::log::{CertGrant, DeviceRecord, SignedLogEntry, WrapBlobKey, next_prefix_chain_hash};
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{DagError, Result};
 
@@ -106,10 +101,6 @@ pub struct AuthorityState {
     active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
     revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
     quarantined_pins: BTreeMap<Ed25519PublicKey, Ed25519PublicKey>,
-    subpen_members: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
-    subpen_admins: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
-    subpen_commits: BTreeMap<SubPenId, DnsScopeCommit>,
-    subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     grants: BTreeMap<GrantId, CertGrant>,
     revoked_grants: BTreeSet<GrantId>,
     ever_grants: BTreeSet<GrantId>,
@@ -118,20 +109,6 @@ pub struct AuthorityState {
 }
 
 impl AuthorityState {
-    /// Returns `true` iff `device` is an active pen member, an admin of `subpen_id`,
-    /// and its per-key `key_alg >= min_sig_alg`.
-    pub fn is_subpen_admin_active(&self, device: &Ed25519PublicKey, subpen_id: &SubPenId) -> bool {
-        let Some(rec) = self.active_devices.get(device) else {
-            return false;
-        };
-        if rec.key_alg < self.min_sig_alg {
-            return false;
-        }
-        self.subpen_admins
-            .get(subpen_id)
-            .is_some_and(|admins| admins.contains(device))
-    }
-
     /// Returns `true` iff `host` is an active non-revoked host with `key_alg >= min_sig_alg`.
     pub fn is_host_active(&self, host: &Ed25519PublicKey) -> bool {
         if self.revoked_pubkeys.contains(host) {
@@ -144,30 +121,19 @@ impl AuthorityState {
 
     /// Returns `true` iff `grant` is currently operationally valid:
     /// the pen is not frozen or pending deletion, `grant` is present in `self.grants` and not in
-    /// `self.revoked_grants`, matches the active `owner_epoch`, its `host_pubkey` is an active
-    /// compliant host, and (for Sub-Pen grants) `host_pubkey` is currently a member of that Sub-Pen.
+    /// `self.revoked_grants`, matches the active `owner_epoch`, and its `host_pubkey` is an active
+    /// compliant host.
     pub fn is_grant_valid(&self, grant: &CertGrant) -> bool {
-        if self.frozen
-            || self.pending_delete
-            || self.revoked_grants.contains(&grant.grant_id)
-            || self.grants.get(&grant.grant_id) != Some(grant)
-            || grant.owner_epoch != self.owner_epoch
-            || !self.is_host_active(&grant.host_pubkey)
-        {
-            return false;
-        }
-        match &grant.scope {
-            CertGrantScope::RootPen => true,
-            CertGrantScope::SubPen { subpen_id, .. } => self
-                .subpen_members
-                .get(subpen_id)
-                .is_some_and(|members| members.contains(&grant.host_pubkey)),
-        }
+        !self.frozen
+            && !self.pending_delete
+            && !self.revoked_grants.contains(&grant.grant_id)
+            && self.grants.get(&grant.grant_id) == Some(grant)
+            && grant.owner_epoch == self.owner_epoch
+            && self.is_host_active(&grant.host_pubkey)
     }
 
     /// Iterates over all operationally valid (effective) active grants, excluding any
-    /// inert legacy grants whose host was revoked/demoted or removed from the Sub-Pen,
-    /// or whose `owner_epoch` was superseded.
+    /// inert legacy grants whose host was revoked/demoted or whose `owner_epoch` was superseded.
     pub fn effective_active_grants(&self) -> impl Iterator<Item = (&GrantId, &CertGrant)> {
         self.grants.iter().filter(|(_, g)| self.is_grant_valid(g))
     }
@@ -410,28 +376,6 @@ impl AuthorityState {
     }
 
     #[inline]
-    pub fn subpen_members(&self) -> &BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>> {
-        &self.subpen_members
-    }
-
-    #[inline]
-    pub fn subpen_admins(&self) -> &BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>> {
-        &self.subpen_admins
-    }
-
-    #[inline]
-    pub fn subpen_commits(&self) -> &BTreeMap<SubPenId, DnsScopeCommit> {
-        &self.subpen_commits
-    }
-
-    #[inline]
-    pub fn subpen_admin_delegations(
-        &self,
-    ) -> &BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation> {
-        &self.subpen_admin_delegations
-    }
-
-    #[inline]
     pub fn active_grants(&self) -> &BTreeMap<GrantId, CertGrant> {
         &self.grants
     }
@@ -584,15 +528,6 @@ impl AuthorityState {
 fn checked_next(val: u64, label: &str) -> Result<u64> {
     val.checked_add(1)
         .ok_or_else(|| DagError::InvalidLog(format!("{label} overflow")))
-}
-
-fn remove_from_all_subpens(
-    map: &mut BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
-    dev: &Ed25519PublicKey,
-) {
-    for set in map.values_mut() {
-        set.remove(dev);
-    }
 }
 
 pub(super) fn revoke_all_grants_for_device(

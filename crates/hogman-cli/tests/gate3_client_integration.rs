@@ -295,7 +295,7 @@ async fn gate3_blind_proxy_fragmented_2400b_pq_client_hello_and_0rtt_verbatim_fl
 async fn gate3_blind_proxy_real_rustls_pq_end_to_end_tls_tunnel() {
     hogman_net::ensure_crypto_provider();
 
-    let fqdn = "wiki--dev--myfarm.pens.example";
+    let fqdn = "wiki--myfarm.pens.example";
     let certified = rcgen::generate_simple_self_signed(vec![fqdn.to_string()]).expect("rcgen cert");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
@@ -589,7 +589,7 @@ fn gate3_static_pac_exact_suffix_routing_verified_in_rust_and_js() {
     );
     assert_eq!(
         evaluate_pac_route(&entries, "app--sub--bar.pens.example", true),
-        "PROXY 127.0.0.1:54321"
+        FAIL_CLOSED_PAC_PROXY
     );
     assert_eq!(
         evaluate_pac_route(&entries, "app--foobar.pens.example", true),
@@ -608,7 +608,7 @@ fn gate3_static_pac_exact_suffix_routing_verified_in_rust_and_js() {
             r#"{pac}
 const assert = require("node:assert/strict");
 assert.equal(FindProxyForURL("https://app--bar.pens.example/", "app--bar.pens.example"), "PROXY 127.0.0.1:54321");
-assert.equal(FindProxyForURL("https://app--sub--bar.pens.example/", "app--sub--bar.pens.example"), "PROXY 127.0.0.1:54321");
+assert.equal(FindProxyForURL("https://app--sub--bar.pens.example/", "app--sub--bar.pens.example"), "{FAIL_CLOSED_PAC_PROXY}");
 assert.equal(FindProxyForURL("https://app--foobar.pens.example/", "app--foobar.pens.example"), "{FAIL_CLOSED_PAC_PROXY}");
 assert.equal(FindProxyForURL("https://a.b--bar.pens.example/", "a.b--bar.pens.example"), "{FAIL_CLOSED_PAC_PROXY}");
 assert.equal(FindProxyForURL("https://--bar.pens.example/", "--bar.pens.example"), "{FAIL_CLOSED_PAC_PROXY}");

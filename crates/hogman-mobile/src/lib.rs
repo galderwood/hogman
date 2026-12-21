@@ -1,6 +1,6 @@
 //! Hogman V2 C-ABI mobile core (`libhogman_mobile.a` / `libhogman.a` for iOS 17.0+,
 //! `libhogman_mobile.so` / `libhogman.so` 16 KiB-aligned for Android) powering
-//! V2.0 strictly VPN-free per-`(pen_id, subpen_id)` `WKWebView` and Android
+//! V2.0 strictly VPN-free per-pen `WKWebView` and Android
 //! `WebView` isolation.
 //!
 //! All `unsafe` code is strictly confined to [`ffi`]; the entire internal runtime

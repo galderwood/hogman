@@ -953,7 +953,7 @@ pub fn clear_default_pen_if_matches(state_dir: &Path, pen_slug: &str, allow_inse
 /// Result of resolving an optional `--pen` CLI argument against local `ClientStore` + `HogmanConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPenArg {
-    /// Resolved pen slug (or explicit `<pen>/<subpen>` / 64-hex GroupId passed by the user).
+    /// Resolved pen slug (or explicit 64-hex GroupId passed by the user).
     pub pen: String,
     /// `true` iff resolved implicitly without an explicit `--pen` flag.
     pub implicit: bool,

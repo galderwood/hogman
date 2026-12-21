@@ -4,7 +4,7 @@
 //! Wire parity with Go `challenge-dns` (`v2_pop.go`, `api.go`, `v2_grammar.go`):
 //! - Routes: `POST /v1/txt`, `DELETE /v1/txt`, `POST /v1/check`,
 //!   `POST /v1/issued`, `POST /v1/eab`.
-//! - Request JSON: `{"fqdn","value","auth":{group_id,host_pubkey,signer_pubkey,grant_id,scope_salt,ts,nonce,signature}}`
+//! - Request JSON: `{"fqdn","value","auth":{group_id,host_pubkey,signer_pubkey,grant_id,ts,nonce,signature}}`
 //!   (strict lowercase hex encodings for all cryptographic fields).
 //! - Exact 11-line `\n`-terminated `hogman-v2-ns1-pop` Ed25519 signing payload.
 //! - `TxtRecordGuard`: deterministic awaited + drop-safe immediate `DELETE` of

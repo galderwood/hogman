@@ -4,11 +4,11 @@
 //! - Capped Tokio multi-thread runtime (`2..=4` worker threads, 1 MiB stacks)
 //!   matching Gate 1's `6.84 MiB` mobile memory profile, installing
 //!   `rustls::crypto::aws_lc_rs::default_provider()`.
-//! - Manages active pen and Sub-Pen scopes `(pen_slug, subpen_slug_opt)` over
+//! - Manages active pen scopes over
 //!   lazy per-active-pen `hogman-net` `ManagedPenEndpoint`s (`tls-aws-lc-rs`,
 //!   V3 relay pinning, zero public `n0` leakage, `portmapper` disabled).
 //! - Allocates one loopback blind `CONNECT` SNI-pinning proxy listener
-//!   (`127.0.0.1:<port>`) per `(pen_id, subpen_id)` scope for iOS 17+
+//!   (`127.0.0.1:<port>`) per pen scope for iOS 17+
 //!   `WKWebsiteDataStore(forIdentifier:)` and Android `MULTI_PROFILE` isolation.
 //! - Same-port foreground resume (`on_foreground`): re-binds each active scope
 //!   on its exact previous loopback port first (`rebound_same_port = true`),
@@ -16,7 +16,7 @@
 //!   if unclaimable, and triggers `iroh` `network_change()` across all active pens.
 //! - Android serialized pen-switch helper (`switch_active_pen`): closes Pen A's
 //!   loopback port and awaits full teardown before exposing Pen B's port.
-//! - Quarantined remote-kick / Sub-Pen-kick transition (`on_revoked`): tears
+//! - Quarantined remote-kick transition (`on_revoked`): tears
 //!   down affected loopback listener(s), explicitly zeroizes in-memory `GMK`,
 //!   and fires the registered kick callback so Swift/Kotlin destroys live
 //!   WebViews and purges `WKWebsiteDataStore` / `Profile` caches while
@@ -110,7 +110,7 @@ impl RuntimeInner {
 }
 
 /// Top-level VPN-free Hogman V2 mobile runtime owning a capped Tokio thread pool,
-/// lazy per-active-pen `iroh` endpoints, and per-`(pen_id, subpen_id)` loopback
+/// lazy per-active-pen `iroh` endpoints, and per-pen loopback
 /// blind `CONNECT` SNI-pinning proxies.
 pub struct MobileRuntime {
     rt: Option<TokioRuntime>,
@@ -458,8 +458,8 @@ impl MobileRuntime {
         res
     }
 
-    /// Synchronously transitions a scope (or entire pen for a root-pen scope) into
-    /// Quarantined state on remote kick / Sub-Pen kick: immediately tears down
+    /// Synchronously transitions a scope's pen into
+    /// Quarantined state on remote kick: immediately tears down
     /// loopback listeners, zeroizes in-memory `GMK`, fires the kick callback, and
     /// preserves the pen identity keypair + `pk_recovery` pin.
     pub fn on_revoked(&self, scope_id: &str, reason: impl Into<String>) -> Result<QuarantineReport> {
@@ -493,8 +493,8 @@ impl MobileRuntime {
         Ok(report)
     }
 
-    /// Synchronously quarantines an entire pen by `pen_id` (even when no root-pen
-    /// scope is active or only Sub-Pen scopes exist), zeroizing in-memory `GMK`s,
+    /// Synchronously quarantines an entire pen by `pen_id` (even when no
+    /// scope is active), zeroizing in-memory `GMK`s,
     /// shutting down all loopback proxies and the pen's `iroh` endpoint, firing
     /// quarantine callbacks, and preserving the pen identity + `pk_recovery` pin.
     pub fn on_revoked_pen(

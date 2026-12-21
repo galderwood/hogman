@@ -14,9 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use hogman_dag::names::{
-    ShareLabel, validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
-};
+use hogman_dag::names::{ShareLabel, validate_pen_apex, validate_pen_slug, validate_share_slug};
 use hogman_dag::validate_directory_display_str;
 
 use super::{
@@ -38,8 +36,6 @@ pub struct NativeShareEntry {
     pub name: String,
     pub display_name: String,
     pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen: Option<String>,
 }
 
 impl NativeShareEntry {
@@ -47,13 +43,12 @@ impl NativeShareEntry {
     pub fn new(
         name: impl Into<String>,
         display_name: impl Into<String>,
-        subpen: Option<String>,
         pen: &str,
         apex: &str,
     ) -> Result<Self, NativeHostError> {
         let name = name.into();
         let display_name = display_name.into();
-        let label = ShareLabel::new(&name, subpen.as_deref(), pen)
+        let label = ShareLabel::new(&name, pen)
             .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
         let fqdn = label
             .to_fqdn(apex)
@@ -62,7 +57,6 @@ impl NativeShareEntry {
             name,
             display_name,
             url: format!("https://{fqdn}/"),
-            subpen,
         };
         entry.validate_for_pen(pen, apex)?;
         Ok(entry)
@@ -73,10 +67,6 @@ impl NativeShareEntry {
     pub fn validate_for_pen(&self, pen: &str, apex: &str) -> Result<(), NativeHostError> {
         validate_share_slug(&self.name)
             .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
-        if let Some(ref sp) = self.subpen {
-            validate_subpen_slug(sp)
-                .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
-        }
         if self.display_name.trim().is_empty() {
             return Err(NativeHostError::InvalidSnapshot(
                 "share display_name must not be empty".to_owned(),
@@ -111,13 +101,10 @@ impl NativeShareEntry {
         };
         let parsed = ShareLabel::parse_fqdn(host, apex)
             .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
-        if parsed.pen() != pen
-            || parsed.share() != self.name
-            || parsed.subpen() != self.subpen.as_deref()
-        {
+        if parsed.pen() != pen || parsed.share() != self.name {
             return Err(NativeHostError::InvalidSnapshot(format!(
-                "share url {:?} does not match share={:?} subpen={:?} pen={:?} apex={:?}",
-                self.url, self.name, self.subpen, pen, apex
+                "share url {:?} does not match share={:?} pen={:?} apex={:?}",
+                self.url, self.name, pen, apex
             )));
         }
         Ok(())

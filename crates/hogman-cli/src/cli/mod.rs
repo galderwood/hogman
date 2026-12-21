@@ -6,6 +6,7 @@ mod args;
 mod browser_setup;
 mod cli_handoff;
 mod device;
+mod grant;
 mod invite;
 mod kick;
 mod open;
@@ -16,7 +17,6 @@ mod service;
 pub(crate) mod share;
 mod status;
 pub(crate) mod style;
-mod subpen;
 mod sync;
 mod terminal;
 mod update;
@@ -45,7 +45,6 @@ pub use approve::{
 pub use args::{
     BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand, HostdCommand,
     MemberCommand, PenCommand, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
-    SubpenCommand,
 };
 pub use invite::{
     POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret, resolve_join_prompts_with_io,
@@ -64,9 +63,8 @@ pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
     DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
-    SubpenStatusView, build_status_report, render_status_plain,
+    build_status_report, render_status_plain,
 };
-pub use subpen::execute_subpen_with_io;
 pub use sync::execute_sync_with_io;
 pub use terminal::{
     DEVICE_NAME_VISIBILITY_HINT, default_device_name, default_device_name_with_config,
@@ -289,7 +287,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             yes,
             confirm_server,
             no_auto_renew,
-            add_to_subpens,
         } => {
             Box::pin(approve::run_approve(
                 &ctx,
@@ -301,7 +298,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 yes,
                 confirm_server,
                 no_auto_renew,
-                add_to_subpens,
             ))
             .await
         }
@@ -314,13 +310,12 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::IssueGrant {
             pen,
             server,
-            scope_salt,
             ttl_days,
             auto_renew,
             offline,
         } => {
-            Box::pin(subpen::run_issue_grant(
-                &ctx, pen, server, scope_salt, ttl_days, auto_renew, offline,
+            Box::pin(grant::run_issue_grant(
+                &ctx, pen, server, ttl_days, auto_renew, offline,
             ))
             .await
         }
@@ -336,7 +331,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Leave { pen, yes, offline } => {
             Box::pin(pen::run_leave(&ctx, pen, yes, offline)).await
         }
-        Commands::Subpen { action } => Box::pin(subpen::run_subpen(&ctx, action)).await,
         Commands::Share(args) => Box::pin(share::run_share(&ctx, args)).await,
         Commands::Unshare {
             name,

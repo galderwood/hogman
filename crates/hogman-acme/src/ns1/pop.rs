@@ -46,9 +46,6 @@ pub struct HostPoP {
     pub signer_pubkey: String,
     /// 32 lowercase hex characters (16-byte Layer-0 `CertGrant` ID).
     pub grant_id: String,
-    /// Optional 64 lowercase hex characters (32-byte Sub-Pen `scope_salt`); omitted for Root scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_salt: Option<String>,
     /// Positive Unix epoch seconds timestamp (enforced within `±60s` by `ns1`).
     pub ts: i64,
     /// 32..=64 lowercase hex single-use nonce.
@@ -65,7 +62,6 @@ fn validate_pop_fields(
     host_pubkey: &str,
     signer_pubkey: &str,
     grant_id: &str,
-    scope_salt: Option<&str>,
     ts: i64,
     nonce: &str,
 ) -> Result<[u8; 32]> {
@@ -88,9 +84,6 @@ fn validate_pop_fields(
         ));
     }
     let _ = decode_lower_hex_fixed::<16>(grant_id, "grant_id")?;
-    if let Some(salt) = scope_salt {
-        let _ = decode_lower_hex_fixed::<32>(salt, "scope_salt")?;
-    }
     if !(32..=64).contains(&nonce.len()) || !is_lower_hex(nonce) {
         return Err(AcmeError::DnsChallenge(
             "nonce must be 32..=64 lowercase hex characters".into(),
@@ -112,7 +105,7 @@ fn validate_pop_fields(
 /// <host_pubkey>\n
 /// <signer_pubkey>\n
 /// <grant_id>\n
-/// <scope_salt>\n
+/// \n
 /// <fqdn>\n
 /// <value>\n
 /// <ts>\n
@@ -127,7 +120,6 @@ pub fn canonical_host_pop_message(
     host_pubkey: &str,
     signer_pubkey: &str,
     grant_id: &str,
-    scope_salt: Option<&str>,
     ts: i64,
     nonce: &str,
 ) -> Result<Vec<u8>> {
@@ -139,13 +131,11 @@ pub fn canonical_host_pop_message(
         host_pubkey,
         signer_pubkey,
         grant_id,
-        scope_salt,
         ts,
         nonce,
     )?;
-    let salt = scope_salt.unwrap_or("");
     let payload = format!(
-        "{NS1_POP_DOMAIN}\n{}\n{group_id}\n{host_pubkey}\n{signer_pubkey}\n{grant_id}\n{salt}\n{norm_fqdn}\n{value}\n{ts}\n{nonce}\n",
+        "{NS1_POP_DOMAIN}\n{}\n{group_id}\n{host_pubkey}\n{signer_pubkey}\n{grant_id}\n\n{norm_fqdn}\n{value}\n{ts}\n{nonce}\n",
         action.as_str()
     );
     Ok(payload.into_bytes())
@@ -161,7 +151,6 @@ pub fn sign_host_pop(
     group_id: &str,
     signer_pubkey: &str,
     grant_id: &str,
-    scope_salt: Option<&str>,
     ts: i64,
 ) -> Result<HostPoP> {
     let nonce = hex::encode(random_bytes(16)?);
@@ -173,7 +162,6 @@ pub fn sign_host_pop(
         group_id,
         signer_pubkey,
         grant_id,
-        scope_salt,
         ts,
         &nonce,
     )
@@ -189,7 +177,6 @@ pub fn sign_host_pop_with_nonce(
     group_id: &str,
     signer_pubkey: &str,
     grant_id: &str,
-    scope_salt: Option<&str>,
     ts: i64,
     nonce: &str,
 ) -> Result<HostPoP> {
@@ -202,7 +189,6 @@ pub fn sign_host_pop_with_nonce(
         &host_pubkey,
         signer_pubkey,
         grant_id,
-        scope_salt,
         ts,
         nonce,
     )?;
@@ -213,7 +199,6 @@ pub fn sign_host_pop_with_nonce(
         host_pubkey,
         signer_pubkey: signer_pubkey.to_owned(),
         grant_id: grant_id.to_owned(),
-        scope_salt: scope_salt.map(str::to_owned),
         ts,
         nonce: nonce.to_owned(),
         signature: hex::encode(sig),
@@ -237,7 +222,6 @@ pub fn verify_host_pop(
         &pop.host_pubkey,
         &pop.signer_pubkey,
         &pop.grant_id,
-        pop.scope_salt.as_deref(),
         pop.ts,
         &pop.nonce,
     )?;
@@ -258,7 +242,6 @@ pub fn verify_host_pop(
         &pop.host_pubkey,
         &pop.signer_pubkey,
         &pop.grant_id,
-        pop.scope_salt.as_deref(),
         pop.ts,
         &pop.nonce,
     )?;

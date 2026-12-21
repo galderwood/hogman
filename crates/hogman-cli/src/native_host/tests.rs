@@ -573,41 +573,19 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
 
 #[test]
 fn native_share_entry_validation_serialization_and_whole_pen_omission() {
-    // 1. Valid root and Sub-Pen shares round-trip cleanly and omit empty fields cleanly.
+    // 1. Valid shares round-trip cleanly and omit empty fields cleanly.
     let mut pen = NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
-    let root_share = NativeShareEntry::new(
-        "photos",
-        "Family Photos",
-        None,
-        "myfarm",
-        "p.hogpen.network",
-    )
-    .expect("valid root share");
+    let root_share = NativeShareEntry::new("photos", "Family Photos", "myfarm", "p.hogpen.network")
+        .expect("valid share");
     assert_eq!(root_share.url, "https://photos--myfarm.p.hogpen.network/");
-    assert_eq!(root_share.subpen, None);
 
-    let subpen_share = NativeShareEntry::new(
-        "docs",
-        "Eng Docs",
-        Some("eng".to_owned()),
-        "myfarm",
-        "p.hogpen.network",
-    )
-    .expect("valid subpen share");
-    assert_eq!(
-        subpen_share.url,
-        "https://docs--eng--myfarm.p.hogpen.network/"
-    );
-    assert_eq!(subpen_share.subpen.as_deref(), Some("eng"));
-
-    pen.shares = vec![subpen_share.clone(), root_share.clone()];
+    pen.shares = vec![root_share.clone()];
     let snap = NativeHostSnapshot::v2(vec![pen]);
     snap.validate().expect("valid snapshot with shares");
 
     let json = serde_json::to_string(&snap).unwrap();
     assert!(json.contains("\"shares\""));
     assert!(json.contains("https://photos--myfarm.p.hogpen.network/"));
-    assert!(json.contains("https://docs--eng--myfarm.p.hogpen.network/"));
     let decoded: NativeHostSnapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, snap);
 
@@ -624,85 +602,71 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
             name: "photos".to_owned(),
             display_name: "HTTP".to_owned(),
             url: "http://photos--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "JS".to_owned(),
             url: "javascript:alert(1)".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "No Slash".to_owned(),
             url: "https://photos--myfarm.p.hogpen.network".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Extra Path".to_owned(),
             url: "https://photos--myfarm.p.hogpen.network/admin/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Wrong Pen".to_owned(),
             url: "https://photos--otherpen.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Wrong Apex".to_owned(),
             url: "https://photos--myfarm.evil.example/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Multi Label".to_owned(),
             url: "https://sub.photos--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Name Mismatch".to_owned(),
             url: "https://other--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
-            display_name: "Subpen Mismatch".to_owned(),
+            display_name: "Three Part".to_owned(),
             url: "https://photos--eng--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "admin".to_owned(),
             display_name: "Reserved".to_owned(),
             url: "https://admin--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "Newline".to_owned(),
             url: "https://photos--myfarm.p.hogpen.network/\n".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "   ".to_owned(),
             url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "BiDi\u{202E}Spoof".to_owned(),
             url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
         NativeShareEntry {
             name: "photos".to_owned(),
             display_name: "x".repeat(65),
             url: "https://photos--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         },
     ];
 
@@ -726,9 +690,8 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
     // 5. Validation enforces D-56 whole-pen omission invariants (never half-truncated).
     let mut partial_omitted =
         NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
-    partial_omitted.shares = vec![
-        NativeShareEntry::new("app001", "App 001", None, "myfarm", "p.hogpen.network").unwrap(),
-    ];
+    partial_omitted.shares =
+        vec![NativeShareEntry::new("app001", "App 001", "myfarm", "p.hogpen.network").unwrap()];
     partial_omitted.shares_omitted = true;
     partial_omitted.share_count = 65;
     assert!(matches!(
@@ -746,9 +709,8 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
 
     let mut mismatched_count =
         NativePenEntry::new("myfarm", "p.hogpen.network", 54321, true).unwrap();
-    mismatched_count.shares = vec![
-        NativeShareEntry::new("app001", "App 001", None, "myfarm", "p.hogpen.network").unwrap(),
-    ];
+    mismatched_count.shares =
+        vec![NativeShareEntry::new("app001", "App 001", "myfarm", "p.hogpen.network").unwrap()];
     mismatched_count.shares_omitted = false;
     mismatched_count.share_count = 2;
     assert!(matches!(
@@ -764,7 +726,6 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
             NativeShareEntry::new(
                 format!("app{i:03}"),
                 format!("App {i:03}"),
-                None,
                 "myfarm",
                 "p.hogpen.network",
             )
@@ -808,7 +769,6 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
                 NativeShareEntry::new(
                     format!("app{s:03}"),
                     format!("Service {p:03}-{s:03} Dashboard"),
-                    None,
                     &slug,
                     "p.hogpen.network",
                 )

@@ -35,11 +35,8 @@ use tokio_rustls::TlsAcceptor;
 
 const TEST_APEX: &str = "hogmanpens.example";
 const TEST_GROUP_ID: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-const TEST_SIGNER_PUBKEY: &str =
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TEST_SIGNER_PUBKEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEST_GRANT_ID: &str = "0123456789abcdef0123456789abcdef";
-const TEST_SCOPE_SALT: &str =
-    "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40";
 
 // ---------------------------------------------------------------------------
 // Test PKI & Minimal HTTPS/1.1 Server Harness
@@ -192,7 +189,10 @@ impl HttpResp {
     }
 }
 
-async fn spawn_https_server<F>(tls_cfg: Arc<ServerConfig>, handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+async fn spawn_https_server<F>(
+    tls_cfg: Arc<ServerConfig>,
+    handler: F,
+) -> (SocketAddr, tokio::task::JoinHandle<()>)
 where
     F: Fn(HttpReq) -> HttpResp + Send + Sync + 'static,
 {
@@ -302,7 +302,8 @@ fn unique_temp_dir(name: &str) -> PathBuf {
         .secure_random
         .fill(&mut rand_buf)
         .unwrap();
-    let dir = std::env::temp_dir().join(format!("hogman-acme-e2e-{name}-{}", hex::encode(rand_buf)));
+    let dir =
+        std::env::temp_dir().join(format!("hogman-acme-e2e-{name}-{}", hex::encode(rand_buf)));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -316,7 +317,6 @@ struct MockNs1State {
     expected_pubkey: [u8; 32],
     expected_signer_pubkey: String,
     expected_grant_id: String,
-    expected_scope_salt: Option<String>,
     now_unix: Arc<AtomicI64>,
     seen_nonces: HashSet<String>,
     active_txt: HashMap<String, String>,
@@ -338,7 +338,6 @@ impl MockNs1Server {
         pki: &TestPki,
         expected_pubkey: [u8; 32],
         grant_id: &str,
-        scope_salt: Option<&str>,
         now_unix: Arc<AtomicI64>,
     ) -> Self {
         let state = Arc::new(Mutex::new(MockNs1State {
@@ -346,7 +345,6 @@ impl MockNs1Server {
             expected_pubkey,
             expected_signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
             expected_grant_id: grant_id.to_owned(),
-            expected_scope_salt: scope_salt.map(str::to_owned),
             now_unix,
             seen_nonces: HashSet::new(),
             active_txt: HashMap::new(),
@@ -367,7 +365,11 @@ impl MockNs1Server {
                     let body: TxtRecordRequest = match serde_json::from_slice(&req.body) {
                         Ok(b) => b,
                         Err(e) => {
-                            return HttpResp::json(400, "Bad Request", &json!({"error": e.to_string()}));
+                            return HttpResp::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            );
                         }
                     };
                     if let Err(e) = verify_pop_and_nonce(
@@ -388,7 +390,11 @@ impl MockNs1Server {
                     let body: TxtRecordRequest = match serde_json::from_slice(&req.body) {
                         Ok(b) => b,
                         Err(e) => {
-                            return HttpResp::json(400, "Bad Request", &json!({"error": e.to_string()}));
+                            return HttpResp::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            );
                         }
                     };
                     if let Err(e) = verify_pop_and_nonce(
@@ -409,7 +415,11 @@ impl MockNs1Server {
                     let body: CheckTxtRequest = match serde_json::from_slice(&req.body) {
                         Ok(b) => b,
                         Err(e) => {
-                            return HttpResp::json(400, "Bad Request", &json!({"error": e.to_string()}));
+                            return HttpResp::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            );
                         }
                     };
                     if let Err(e) = verify_pop_and_nonce(
@@ -429,7 +439,11 @@ impl MockNs1Server {
                     let body: IssuedCertRequest = match serde_json::from_slice(&req.body) {
                         Ok(b) => b,
                         Err(e) => {
-                            return HttpResp::json(400, "Bad Request", &json!({"error": e.to_string()}));
+                            return HttpResp::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            );
                         }
                     };
                     let canon_fqdn = if body.fqdn.starts_with("_acme-challenge.") {
@@ -455,18 +469,17 @@ impl MockNs1Server {
                     let body: EabRequest = match serde_json::from_slice(&req.body) {
                         Ok(b) => b,
                         Err(e) => {
-                            return HttpResp::json(400, "Bad Request", &json!({"error": e.to_string()}));
+                            return HttpResp::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            );
                         }
                     };
                     let fqdn = body.fqdn.as_deref().unwrap_or("");
-                    if let Err(e) = verify_pop_and_nonce(
-                        &mut st,
-                        &body.auth,
-                        Ns1Action::MintEab,
-                        fqdn,
-                        "",
-                        now,
-                    ) {
+                    if let Err(e) =
+                        verify_pop_and_nonce(&mut st, &body.auth, Ns1Action::MintEab, fqdn, "", now)
+                    {
                         return HttpResp::json(403, "Forbidden", &json!({"error": e}));
                     }
                     st.eab_mint_count += 1;
@@ -506,8 +519,7 @@ fn verify_pop_and_nonce(
     value: &str,
     now_unix: i64,
 ) -> Result<(), String> {
-    let pubkey =
-        verify_host_pop(auth, action, fqdn, value, now_unix).map_err(|e| e.to_string())?;
+    let pubkey = verify_host_pop(auth, action, fqdn, value, now_unix).map_err(|e| e.to_string())?;
     if pubkey != st.expected_pubkey {
         return Err("unexpected host_pubkey".into());
     }
@@ -520,21 +532,8 @@ fn verify_pop_and_nonce(
     if auth.grant_id != st.expected_grant_id {
         return Err("unexpected grant_id".into());
     }
-    let is_subpen = if fqdn.is_empty() {
-        false
-    } else {
-        hogman_acme::ShareFqdn::parse_challenge_fqdn(fqdn, TEST_APEX)
-            .map_err(|e| e.to_string())?
-            .subpen()
-            .is_some()
-    };
-    let expected_salt = if is_subpen {
-        st.expected_scope_salt.as_deref()
-    } else {
-        None
-    };
-    if auth.scope_salt.as_deref() != expected_salt {
-        return Err("unexpected scope_salt for scope".into());
+    if !fqdn.is_empty() {
+        hogman_acme::ShareFqdn::parse_challenge_fqdn(fqdn, TEST_APEX).map_err(|e| e.to_string())?;
     }
     if !st.seen_nonces.insert(auth.nonce.clone()) {
         return Err("replayed single-use nonce".into());
@@ -883,7 +882,10 @@ impl MockAcmeServer {
                         status: 200,
                         reason: "OK",
                         headers: vec![
-                            ("Content-Type".into(), "application/pem-certificate-chain".into()),
+                            (
+                                "Content-Type".into(),
+                                "application/pem-certificate-chain".into(),
+                            ),
                             ("Replay-Nonce".into(), nonce),
                         ],
                         body: pem.into_bytes(),
@@ -960,7 +962,6 @@ fn build_test_manager(
             group_id: TEST_GROUP_ID.to_owned(),
             signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
             grant_id: TEST_GRANT_ID.to_owned(),
-            scope_salt: Some(TEST_SCOPE_SALT.to_owned()),
             pen_slug_binding: None,
             admission_voucher: None,
             host_signer: signer,
@@ -1000,12 +1001,13 @@ async fn e2e_le_happy_path_pop_signing_immediate_delete_and_certified_key() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
 
     let storage_dir = pki.temp_dir.join("storage");
     let mgr = build_test_manager(
@@ -1019,8 +1021,8 @@ async fn e2e_le_happy_path_pop_signing_immediate_delete_and_certified_key() {
         LockMode::Auto,
     );
 
-    // Issue 3-part sub-pen share cert
-    let fqdn1 = "photos--media--my-pen.hogmanpens.example";
+    // Issue 2-part share cert
+    let fqdn1 = "photos--my-pen.hogmanpens.example";
     let issued1 = mgr.ensure_certificate(fqdn1).await.unwrap();
     assert_eq!(issued1.fqdn, fqdn1);
     assert_eq!(issued1.metadata.provider, AcmeProvider::LetsEncrypt);
@@ -1038,7 +1040,10 @@ async fn e2e_le_happy_path_pop_signing_immediate_delete_and_certified_key() {
         let ns1_st = ns1.state.lock().unwrap();
         assert_eq!(ns1_st.present_count, 1);
         assert_eq!(ns1_st.delete_count, 1);
-        assert_eq!(ns1_st.eab_mint_count, 0, "GTS EAB must NOT be minted when LE succeeds");
+        assert_eq!(
+            ns1_st.eab_mint_count, 0,
+            "GTS EAB must NOT be minted when LE succeeds"
+        );
     }
     assert!(storage_dir.join("account-le.json").exists());
     assert!(!storage_dir.join("account-gts.json").exists());
@@ -1061,12 +1066,13 @@ async fn e2e_immediate_delete_on_validation_failure_and_no_failover_on_dns_or_40
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
 
     let storage_dir = pki.temp_dir.join("storage");
     let mgr = build_test_manager(
@@ -1089,7 +1095,10 @@ async fn e2e_immediate_delete_on_validation_failure_and_no_failover_on_dns_or_40
     {
         let ns1_st = ns1.state.lock().unwrap();
         assert_eq!(ns1_st.present_count, 1);
-        assert_eq!(ns1_st.delete_count, 1, "DELETE must fire even on validation failure");
+        assert_eq!(
+            ns1_st.delete_count, 1,
+            "DELETE must fire even on validation failure"
+        );
         assert_eq!(ns1_st.eab_mint_count, 0);
     }
     assert_eq!(gts.state.lock().unwrap().account_count, 0);
@@ -1109,7 +1118,13 @@ async fn e2e_immediate_delete_on_validation_failure_and_no_failover_on_dns_or_40
         .ensure_certificate("badreq--pen.hogmanpens.example")
         .await
         .unwrap_err();
-    assert!(matches!(err_400, AcmeError::AcmeProblem { status: Some(400), .. }));
+    assert!(matches!(
+        err_400,
+        AcmeError::AcmeProblem {
+            status: Some(400),
+            ..
+        }
+    ));
     assert_eq!(ns1.state.lock().unwrap().eab_mint_count, 0);
     assert_eq!(gts.state.lock().unwrap().account_count, 0);
 }
@@ -1124,12 +1139,13 @@ async fn e2e_failover_le_to_lazy_gts_on_429_and_503_reuses_single_gts_account() 
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
 
     let storage_dir = pki.temp_dir.join("storage");
     let mgr = build_test_manager(
@@ -1207,12 +1223,13 @@ async fn e2e_ari_replaces_matching_account_and_one_shot_retry_on_409_and_403() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), true, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), true, true, Some(Arc::clone(&ns1.state))).await;
 
     let storage_dir = pki.temp_dir.join("storage");
     let mgr = build_test_manager(
@@ -1236,7 +1253,10 @@ async fn e2e_ari_replaces_matching_account_and_one_shot_retry_on_409_and_403() {
     // 2. ARI renewal check: window starts in 2020 (< now) -> RenewNow!
     let decision = mgr.check_ari_renewal(fqdn).await.unwrap();
     assert!(matches!(decision, RenewalDecision::RenewNow { .. }));
-    assert_eq!(le.state.lock().unwrap().ari_queries, vec![cert1_ari.clone()]);
+    assert_eq!(
+        le.state.lock().unwrap().ari_queries,
+        vec![cert1_ari.clone()]
+    );
 
     // 3. Normal renewal on same (LE, account): passes exact `replaces = Some(cert1_ari)`!
     let cert2 = mgr.renew_now(fqdn).await.unwrap();
@@ -1291,7 +1311,10 @@ async fn e2e_ari_replaces_matching_account_and_one_shot_retry_on_409_and_403() {
     });
     let cert6 = mgr.renew_now(fqdn).await.unwrap();
     assert_eq!(cert6.metadata.provider, AcmeProvider::GoogleTrustServices);
-    assert_ne!(cert6.metadata.ari_cert_id.as_deref(), Some(cert5_ari.as_str()));
+    assert_ne!(
+        cert6.metadata.ari_cert_id.as_deref(),
+        Some(cert5_ari.as_str())
+    );
     assert_eq!(
         gts.state.lock().unwrap().new_order_replaces_seen,
         vec![None],
@@ -1309,12 +1332,13 @@ async fn e2e_failover_on_le_transport_outage_and_no_failover_on_duplicate_cert_4
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
 
     // 1. Duplicate-cert 429 ("exact set of identifiers") -> MUST NOT fail over to GTS!
     le.set_behavior(OrderBehavior::FailNewOrder {
@@ -1336,7 +1360,13 @@ async fn e2e_failover_on_le_transport_outage_and_no_failover_on_duplicate_cert_4
         .ensure_certificate("dup--pen.hogmanpens.example")
         .await
         .unwrap_err();
-    assert!(matches!(err, AcmeError::AcmeProblem { status: Some(429), .. }));
+    assert!(matches!(
+        err,
+        AcmeError::AcmeProblem {
+            status: Some(429),
+            ..
+        }
+    ));
     assert_eq!(ns1.state.lock().unwrap().eab_mint_count, 0);
     assert_eq!(gts.state.lock().unwrap().account_count, 0);
 
@@ -1375,12 +1405,12 @@ async fn e2e_no_ari_queries_or_replaces_when_ca_directory_lacks_renewal_info() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
     // supports_ari = false!
-    let le = MockAcmeServer::start(Arc::clone(&pki), false, false, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), false, false, Some(Arc::clone(&ns1.state))).await;
 
     let mgr = build_test_manager(
         &pki,
@@ -1399,7 +1429,10 @@ async fn e2e_no_ari_queries_or_replaces_when_ca_directory_lacks_renewal_info() {
     let _c2 = mgr.renew_now(fqdn).await.unwrap();
 
     let st = le.state.lock().unwrap();
-    assert!(st.ari_queries.is_empty(), "must never hit /ari when directory omits renewalInfo");
+    assert!(
+        st.ari_queries.is_empty(),
+        "must never hit /ari when directory omits renewalInfo"
+    );
     assert_eq!(st.new_order_replaces_seen, vec![None, None]);
 }
 
@@ -1413,12 +1446,13 @@ async fn e2e_rejects_wildcard_leaf_cert_and_runs_nfs_fallback_plus_gc() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
-    let le = MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
-    let gts = MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
+    let le =
+        MockAcmeServer::start(Arc::clone(&pki), true, false, Some(Arc::clone(&ns1.state))).await;
+    let gts =
+        MockAcmeServer::start(Arc::clone(&pki), false, true, Some(Arc::clone(&ns1.state))).await;
 
     let mgr = build_test_manager(
         &pki,
@@ -1457,7 +1491,11 @@ async fn e2e_rejects_wildcard_leaf_cert_and_runs_nfs_fallback_plus_gc() {
     assert_eq!(gc_removed, vec![drop_me.to_owned()]);
     assert!(mgr.load_certified_key(keep).unwrap().is_some());
     assert!(mgr.load_certified_key(drop_me).unwrap().is_none());
-    assert!(mgr.storage().account_path(AcmeProvider::LetsEncrypt).exists());
+    assert!(
+        mgr.storage()
+            .account_path(AcmeProvider::LetsEncrypt)
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -1470,7 +1508,6 @@ async fn e2e_ns1_check_txt_and_record_issued_routes() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
@@ -1482,7 +1519,6 @@ async fn e2e_ns1_check_txt_and_record_issued_routes() {
         group_id: TEST_GROUP_ID.to_owned(),
         signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
         grant_id: TEST_GRANT_ID.to_owned(),
-        scope_salt: Some(TEST_SCOPE_SALT.to_owned()),
         pen_slug_binding: None,
         admission_voucher: None,
         host_signer: signer,
@@ -1492,22 +1528,21 @@ async fn e2e_ns1_check_txt_and_record_issued_routes() {
     })
     .unwrap();
 
-    // Sub-Pen POST /v1/check and POST /v1/issued
+    // POST /v1/check and POST /v1/issued
     client
-        .check_txt("_acme-challenge.app--eng--pen.hogmanpens.example")
+        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
         .await
         .unwrap();
     client
         .record_issued(
-            "app--eng--pen.hogmanpens.example",
+            "app--pen.hogmanpens.example",
             "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
         )
         .await
         .unwrap();
 
-    // Root-Pen POST /v1/check (omits scope_salt automatically)
     client
-        .check_txt("_acme-challenge.app--pen.hogmanpens.example")
+        .check_txt("_acme-challenge.blog--pen.hogmanpens.example")
         .await
         .unwrap();
 
@@ -1616,7 +1651,6 @@ async fn e2e_ns1_307_redirect_fails_closed_without_replaying_pop() {
         group_id: TEST_GROUP_ID.to_owned(),
         signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
         grant_id: TEST_GRANT_ID.to_owned(),
-        scope_salt: Some(TEST_SCOPE_SALT.to_owned()),
         pen_slug_binding: None,
         admission_voucher: None,
         host_signer: signer,
@@ -1639,7 +1673,10 @@ async fn e2e_ns1_307_redirect_fails_closed_without_replaying_pop() {
                 "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
             )
             .await,
-        client.request_gts_eab_for(Some(challenge)).await.map(|_| ()),
+        client
+            .request_gts_eab_for(Some(challenge))
+            .await
+            .map(|_| ()),
     ] {
         let err = res.expect_err("307 redirect from ns1 must fail closed");
         match err {
@@ -1691,7 +1728,6 @@ async fn e2e_acme_directory_and_ari_redirects_fail_closed_without_following() {
         &pki,
         signer.public_key_bytes(),
         TEST_GRANT_ID,
-        Some(TEST_SCOPE_SALT),
         Arc::clone(&now),
     )
     .await;
@@ -1799,7 +1835,6 @@ async fn e2e_oversized_http_response_bodies_fail_closed_without_oom() {
         group_id: TEST_GROUP_ID.to_owned(),
         signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
         grant_id: TEST_GRANT_ID.to_owned(),
-        scope_salt: None,
         pen_slug_binding: None,
         admission_voucher: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
@@ -1837,7 +1872,6 @@ async fn e2e_oversized_http_response_bodies_fail_closed_without_oom() {
         group_id: TEST_GROUP_ID.to_owned(),
         signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
         grant_id: TEST_GRANT_ID.to_owned(),
-        scope_salt: None,
         pen_slug_binding: None,
         admission_voucher: None,
         host_signer: signer,
@@ -1927,10 +1961,14 @@ async fn e2e_ari_retry_after_header_clamped_over_https() {
     let r0 = fetch_renewal_info(&http, &base, "zero", now).await.unwrap();
     assert_eq!(r0.retry_after, Duration::from_secs(60));
 
-    let r5 = fetch_renewal_info(&http, &base, "short", now).await.unwrap();
+    let r5 = fetch_renewal_info(&http, &base, "short", now)
+        .await
+        .unwrap();
     assert_eq!(r5.retry_after, Duration::from_secs(60));
 
-    let r3600 = fetch_renewal_info(&http, &base, "normal", now).await.unwrap();
+    let r3600 = fetch_renewal_info(&http, &base, "normal", now)
+        .await
+        .unwrap();
     assert_eq!(r3600.retry_after, Duration::from_secs(3600));
 
     let rhuge = fetch_renewal_info(&http, &base, "huge", now).await.unwrap();
@@ -1973,7 +2011,6 @@ async fn e2e_ns1_plaintext_http_refused_by_default_and_allowed_with_explicit_opt
             group_id: TEST_GROUP_ID.to_owned(),
             signer_pubkey: TEST_SIGNER_PUBKEY.to_owned(),
             grant_id: TEST_GRANT_ID.to_owned(),
-            scope_salt: None,
             pen_slug_binding: None,
             admission_voucher: None,
             host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,

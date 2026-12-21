@@ -3,11 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{
-    DnsScopeCommit, Ed25519PublicKey, EntryHash, GrantId, GroupId, ScopeSalt, SigAlg, SubPenId,
-    WrapAlg,
-};
-use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry, SubPenAdminDelegation};
+use crate::crypto::{Ed25519PublicKey, EntryHash, GrantId, GroupId, SigAlg, WrapAlg};
+use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry};
 use crate::{DagError, Result};
 
 /// Maximum number of non-anchor in-memory rollback snapshots retained alongside the
@@ -92,10 +89,6 @@ pub struct SupersededRecord {
 pub struct StateSnapshot {
     pub active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
     pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
-    pub subpen_members: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
-    pub subpen_admins: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>>,
-    pub subpen_commits: BTreeMap<SubPenId, DnsScopeCommit>,
-    pub subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     pub grants: BTreeMap<GrantId, CertGrant>,
     pub revoked_grants: BTreeSet<GrantId>,
     pub min_sig_alg: SigAlg,
@@ -164,5 +157,4 @@ pub struct AcmeGrantCheck<'a> {
     pub share_label: &'a str,
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
-    pub scope_salt: Option<ScopeSalt>,
 }

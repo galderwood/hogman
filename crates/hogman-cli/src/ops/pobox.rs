@@ -12,6 +12,7 @@
 //!   require `sender_pubkey == state.pk_owner()` for pinned shouts, and never trial-decrypt
 //!   shouts across `gmk_epoch`.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -103,6 +104,10 @@ pub struct SyncShoutsOutcome {
     pub rejected: usize,
     pub shout_cursor: u64,
     pub needs_layer0_resync: bool,
+    /// Sequences observed with `env.gmk_epoch > expected_epoch` on this pass so a post-resync
+    /// retry only skips previously seen future-epoch rows (never an unseen rotation that lands
+    /// between the resync and the retry fetch).
+    pub future_epoch_seqs: BTreeSet<u64>,
 }
 
 /// Parses a 32-char lowercase/uppercase hex string into a 16-byte PO Box `msg_id`.
@@ -647,6 +652,31 @@ pub async fn sync_shouts(
     sk_device: &Ed25519SecretKey,
     now_unix: i64,
 ) -> anyhow::Result<SyncShoutsOutcome> {
+    sync_shouts_with_options(
+        client,
+        store,
+        state,
+        gmk,
+        sk_device,
+        now_unix,
+        &BTreeSet::new(),
+    )
+    .await
+}
+
+/// Same as [`sync_shouts`], with `skip_future_seqs` listing the specific shout sequence numbers
+/// already observed with `env.gmk_epoch > state.gmk_epoch()` prior to a successful Layer-0 resync.
+/// Only those sequences are skipped so a bogus future-epoch row cannot permanently wedge the shout
+/// lane while any newly arriving unseen future-epoch row still triggers a halt/resync.
+pub async fn sync_shouts_with_options(
+    client: &RegistryClient,
+    store: &ClientStore,
+    state: &AuthorityState,
+    gmk: &Gmk,
+    sk_device: &Ed25519SecretKey,
+    now_unix: i64,
+    skip_future_seqs: &BTreeSet<u64>,
+) -> anyhow::Result<SyncShoutsOutcome> {
     let group_id = state.group_id();
     let expected_epoch = state.gmk_epoch();
     let start_cursor = get_shout_cursor(store, &group_id)?;
@@ -682,8 +712,19 @@ pub async fn sync_shouts(
             continue;
         }
         if env.gmk_epoch > expected_epoch {
-            outcome.needs_layer0_resync = true;
             outcome.skipped_epoch += 1;
+            if skip_future_seqs.contains(&seq) {
+                tracing::warn!(
+                    seq,
+                    env_gmk_epoch = env.gmk_epoch,
+                    expected_epoch,
+                    "skipping shout with future gmk_epoch after Layer-0 resync"
+                );
+                max_seq = max_seq.max(seq);
+                continue;
+            }
+            outcome.future_epoch_seqs.insert(seq);
+            outcome.needs_layer0_resync = true;
             break;
         }
 
@@ -2027,6 +2068,125 @@ mod tests {
         assert_eq!(inbox.len(), 2);
         assert_eq!(inbox[0].body_text, "current epoch shout");
         assert_eq!(inbox[1].body_text, "future epoch shout");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bogus_future_epoch_shout_blocks_initially_and_skips_on_retry() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+
+        // Seq 1: bogus future-epoch shout (epoch + 99) that will never exist on Layer-0.
+        let bogus_gmk = Gmk::generate().unwrap();
+        let mut bogus_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x91; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch() + 99,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("bogus future shout".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        bogus_payload.sign(&pen.alice.sk).unwrap();
+        let bogus_env = seal_shout_mail(&bogus_gmk, &bogus_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((1, bogus_env));
+
+        // Seq 2: valid current-epoch shout behind the bogus row.
+        let mut valid_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x92; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch(),
+                pinned: false,
+            },
+            body: MailBody::TextMessage("valid after bogus".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        valid_payload.sign(&pen.alice.sk).unwrap();
+        let valid_env = seal_shout_mail(&pen.gmk, &valid_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((2, valid_env));
+
+        // Initial pass (empty skip set): stops at seq 1, cursor unchanged, records seq 1.
+        let empty = BTreeSet::new();
+        let out1 = sync_shouts_with_options(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+            &empty,
+        )
+        .await
+        .unwrap();
+        assert!(out1.needs_layer0_resync);
+        assert_eq!(out1.skipped_epoch, 1);
+        assert_eq!(out1.accepted, 0);
+        assert_eq!(out1.shout_cursor, 0);
+        assert_eq!(out1.future_epoch_seqs, BTreeSet::from([1]));
+
+        // Append seq 3 (unseen future-epoch row arriving between resync and retry fetch).
+        let mut unseen_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x93; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch() + 1,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("unseen future rotation".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        unseen_payload.sign(&pen.alice.sk).unwrap();
+        let unseen_gmk = Gmk::from_bytes([0x55; 32]);
+        let unseen_env = seal_shout_mail(&unseen_gmk, &unseen_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((3, unseen_env));
+
+        // Retry pass scoped to out1.future_epoch_seqs: skips seq 1, delivers seq 2,
+        // and halts at unseen seq 3 instead of skipping it.
+        let out2 = sync_shouts_with_options(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+            &out1.future_epoch_seqs,
+        )
+        .await
+        .unwrap();
+        assert!(out2.needs_layer0_resync);
+        assert_eq!(out2.skipped_epoch, 2);
+        assert_eq!(out2.accepted, 1);
+        assert_eq!(out2.shout_cursor, 2);
+        assert_eq!(out2.future_epoch_seqs, BTreeSet::from([3]));
+
+        let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].body_text, "valid after bogus");
 
         server.abort();
     }

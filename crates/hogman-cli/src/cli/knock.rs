@@ -128,7 +128,7 @@ fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
     )
 }
 
-enum PromptOutcome {
+pub(super) enum PromptOutcome {
     Matched(String),
     Mismatch,
     Eof,
@@ -161,7 +161,7 @@ fn prompt_typed_sas<IO: ApprovePromptIo>(
     }
 }
 
-fn prompt_exact_token<IO: ApprovePromptIo>(
+pub(super) fn prompt_exact_token<IO: ApprovePromptIo>(
     io: &mut IO,
     prompt: &str,
     expected: &str,
@@ -629,25 +629,65 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 }
             };
             if state.active_devices().contains_key(&drop.knock.pk_device) {
-                if let Some(_dir_seq) = backfill_join_drop_directory_if_missing(
+                if hydrated
+                    .snapshot
+                    .members
+                    .contains_key(&drop.knock.pk_device)
+                {
+                    continue;
+                }
+                let confirm_owner_handle = if owner_handle.as_deref()
+                    == Some(normalized_handle.as_str())
+                {
+                    io.write_prompt(&format!(
+                            "WARNING: backfilling directory entry for '{}' ({}) uses the owner's handle; host/server role must be OFF.\n",
+                            sanitize_cli_display(&normalized_handle),
+                            sanitize_cli_display(&drop.knock.device_name),
+                        ))?;
+                    let prompt = "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips]: ";
+                    match prompt_exact_token(io, prompt, "OWNER-HANDLE")? {
+                        PromptOutcome::Matched(_) => true,
+                        PromptOutcome::Mismatch => {
+                            io.write_prompt(
+                                "Owner-handle confirmation mismatch; skipping backfill.\n",
+                            )?;
+                            continue;
+                        }
+                        PromptOutcome::Eof => break,
+                    }
+                } else {
+                    false
+                };
+                match backfill_join_drop_directory_if_missing(
                     &mut store,
                     &keychain,
                     &client,
                     &sk_owner,
                     &state,
                     &mut hydrated,
+                    &rec.device_pubkey,
                     &drop.knock.pk_device,
                     normalized_handle.clone(),
                     drop.knock.device_name.clone(),
+                    confirm_owner_handle,
                 )
-                .await?
-                    && !json
+                .await
                 {
-                    io.write_output(&format!(
-                        "Backfilled directory entry for '{}' ({}).\n",
-                        sanitize_cli_display(&normalized_handle),
-                        sanitize_cli_display(&drop.knock.device_name),
-                    ))?;
+                    Ok(Some(_dir_seq)) if !json => {
+                        io.write_output(&format!(
+                            "Backfilled directory entry for '{}' ({}).\n",
+                            sanitize_cli_display(&normalized_handle),
+                            sanitize_cli_display(&drop.knock.device_name),
+                        ))?;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        io.write_prompt(&format!(
+                            "Warning: skipping directory backfill for '{}' ({}): {err}\n",
+                            sanitize_cli_display(&normalized_handle),
+                            sanitize_cli_display(&drop.knock.device_name),
+                        ))?;
+                    }
                 }
                 continue;
             }
@@ -1414,5 +1454,301 @@ mod tests {
         assert_eq!(parsed["device_pubkey"], submitted.device_pubkey.to_hex());
         // With --no-wait, probe_pen_exists must never have been called.
         assert_eq!(fx.mock.lock().unwrap().probe_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn approve_backfill_refusal_skips_instead_of_aborting_remaining_drops() {
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        // First joiner ("alice") knocks, then gets added to Layer-0 ONLY (with a colliding
+        // handle already owned by another active device) so backfill fails closed.
+        let j1_dir = LocalTestDir::new("bf-j1");
+        let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
+        let j1_kc = LocalFileKeychain::open(j1_dir.path().join("keys")).unwrap();
+        let k1 = submit_pobox_knock(
+            &mut j1_store,
+            &j1_kc,
+            &client,
+            &opened.door_key,
+            "alice",
+            "alice-bad",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Add k1's device to Layer-0 without adding it to directory snapshot, and add a
+        // separate active member claiming "alice" so backfill hits handle collision refusal.
+        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let gid = owner_store.list_pens()[0].group_id;
+        let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
+        let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
+
+        let alice_real_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let alice_real_kp = hogman_dag::HybridKemKeyPair::generate().unwrap();
+        let alice_real_ek = alice_real_kp.public_key().unwrap();
+        let alice_real_pop =
+            hogman_dag::sign_device_pop(&alice_real_sk, &gid, &alice_real_ek).unwrap();
+        let alice_real_wrap = hogman_dag::wrap_gmk(
+            &gmk,
+            &alice_real_ek,
+            &gid,
+            1,
+            1,
+            &alice_real_sk.public_key(),
+        )
+        .unwrap();
+        let add_real = hogman_dag::UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: hogman_dag::SigAlg::Ed25519,
+            wrap_alg: Some(alice_real_wrap.wrap_alg),
+            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+                device_pubkey: alice_real_sk.public_key(),
+                device_key_alg: hogman_dag::SigAlg::Ed25519,
+                device_ek: alice_real_ek,
+                device_pop: alice_real_pop,
+                is_host: false,
+                device_wrap: alice_real_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        state.apply_entry(add_real.clone(), None).unwrap();
+
+        // Add k1's device to Layer-0 ONLY (missing from directory).
+        let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
+            .await
+            .unwrap();
+        let drop1 = &batch.drops[0];
+        let k1_wrap =
+            hogman_dag::wrap_gmk(&gmk, &drop1.knock.ek_device, &gid, 1, 1, &k1.device_pubkey)
+                .unwrap();
+        let add_k1 = hogman_dag::UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: hogman_dag::SigAlg::Ed25519,
+            wrap_alg: Some(k1_wrap.wrap_alg),
+            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+                device_pubkey: k1.device_pubkey,
+                device_key_alg: hogman_dag::SigAlg::Ed25519,
+                device_ek: drop1.knock.ek_device.clone(),
+                device_pop: drop1.knock.device_pop,
+                is_host: false,
+                device_wrap: k1_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        state.apply_entry(add_k1.clone(), None).unwrap();
+        owner_store.save_pen_authority_log(&state).unwrap();
+
+        let mut dir_snap = owner_store.list_pens()[0].directory.clone().unwrap();
+        dir_snap.members.insert(
+            alice_real_sk.public_key(),
+            hogman_dag::MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-real".to_owned(),
+            },
+        );
+        let signed_dir =
+            hogman_dag::SignedDirectorySnapshot::sign(&fx.sk_owner, gid, 1, 1, 2, &gmk, &dir_snap)
+                .unwrap();
+        {
+            let mut m = fx.mock.lock().unwrap();
+            m.entries.push((add_real.body.seq, add_real));
+            m.entries.push((add_k1.body.seq, add_k1));
+            m.directory_cbor = Some(signed_dir.to_canonical_cbor().unwrap());
+        }
+
+        // Second joiner ("carol") knocks behind the broken drop.
+        let j2_dir = LocalTestDir::new("bf-j2");
+        let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
+        let j2_kc = LocalFileKeychain::open(j2_dir.path().join("keys")).unwrap();
+        let k2 = submit_pobox_knock(
+            &mut j2_store,
+            &j2_kc,
+            &client,
+            &opened.door_key,
+            "carol",
+            "carol-box",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut app_io = ScriptedIo::new(&[&k2.sas]);
+        let approved = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut app_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved, 1);
+        assert!(app_io.prompts.contains("skipping directory backfill"));
+        assert!(app_io.output.contains("Approved 'carol'"));
+    }
+
+    #[tokio::test]
+    async fn approve_owner_handle_crash_backfill_recovers_after_fresh_confirmation() {
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        // Owner's new laptop knocks under handle "owner" (wants_host=false).
+        let j_dir = LocalTestDir::new("owner-crash-bf");
+        let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
+        let j_kc = LocalFileKeychain::open(j_dir.path().join("keys")).unwrap();
+        let k = submit_pobox_knock(
+            &mut j_store,
+            &j_kc,
+            &client,
+            &opened.door_key,
+            "owner",
+            "owner-laptop",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Simulate crash between AddDevice and PUT /directory.
+        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let gid = owner_store.list_pens()[0].group_id;
+        let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
+        let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
+        let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
+            .await
+            .unwrap();
+        let drop = &batch.drops[0];
+        let wrap = hogman_dag::wrap_gmk(&gmk, &drop.knock.ek_device, &gid, 1, 1, &k.device_pubkey)
+            .unwrap();
+        let add_entry = hogman_dag::UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: hogman_dag::SigAlg::Ed25519,
+            wrap_alg: Some(wrap.wrap_alg),
+            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+                device_pubkey: k.device_pubkey,
+                device_key_alg: hogman_dag::SigAlg::Ed25519,
+                device_ek: drop.knock.ek_device.clone(),
+                device_pop: drop.knock.device_pop,
+                is_host: false,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        state.apply_entry(add_entry.clone(), None).unwrap();
+        owner_store.save_pen_authority_log(&state).unwrap();
+        fx.mock
+            .lock()
+            .unwrap()
+            .entries
+            .push((add_entry.body.seq, add_entry));
+
+        // Mismatched confirmation skips without inserting.
+        let mut io_skip = ScriptedIo::new(&["nope"]);
+        let count_skip = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut io_skip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_skip, 0);
+        assert!(io_skip.prompts.contains("OWNER-HANDLE"));
+        assert!(io_skip.prompts.contains("skipping backfill"));
+
+        // Fresh OWNER-HANDLE confirmation completes backfill cleanly.
+        let mut io_ok = ScriptedIo::new(&["OWNER-HANDLE"]);
+        let count_ok = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut io_ok,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_ok, 0);
+        assert!(
+            io_ok
+                .output
+                .contains("Backfilled directory entry for 'owner'")
+        );
+
+        // Verify directory now contains the device.
+        let mut owner_store2 = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let state2 = owner_store2.load_pen_authority_log(&gid).unwrap().unwrap();
+        let hydrated = load_or_hydrate_directory(
+            &owner_store2,
+            &owner_kc,
+            &state2,
+            Some(&client),
+            &fx.sk_owner,
+        )
+        .await
+        .unwrap();
+        let profile = hydrated.snapshot.members.get(&k.device_pubkey).unwrap();
+        assert_eq!(profile.handle, "owner");
+        assert_eq!(profile.device_name, "owner-laptop");
     }
 }

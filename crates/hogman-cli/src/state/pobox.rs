@@ -517,7 +517,7 @@ impl PoboxReplayCache {
     pub fn prune(&mut self, now_unix: i64) -> Result<()> {
         if now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS) < self.max_now_seen_unix {
             return Err(CliError::Config(format!(
-                "PO Box replay cache detected backward clock jump (now={now_unix}, max_seen={}); refusing to prune",
+                "PO Box replay cache detected backward clock jump (now={now_unix}, max_seen={}); refusing to prune. Fix the system clock first, then run 'hogman inbox --reset-clock-guard' to lower only the clock watermark while preserving all recorded replay entries and floors.",
                 self.max_now_seen_unix
             )));
         }
@@ -653,6 +653,22 @@ impl PoboxReplayCache {
 
 fn min_entry(msgs: &BTreeMap<[u8; POBOX_ID_LEN], i64>) -> Option<(i64, [u8; POBOX_ID_LEN])> {
     msgs.iter().map(|(&id, &ts)| (ts, id)).min()
+}
+
+/// Lowers only `max_now_seen_unix` in `<state_dir>/pobox/<gid>/replay.json` to `now_unix`
+/// (never raising it) while preserving all recorded replay entries and `min_accepted_sent_at`
+/// floors. Returns `(previous_max_now_seen_unix, new_max_now_seen_unix)`.
+pub fn reset_clock_watermark(
+    store: &ClientStore,
+    group_id: &GroupId,
+    now_unix: i64,
+) -> Result<(i64, i64)> {
+    PoboxReplayCache::with_locked(store, group_id, |cache| {
+        let old = cache.max_now_seen_unix;
+        let new = old.min(now_unix);
+        cache.max_now_seen_unix = new;
+        Ok((old, new))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,7 +1344,15 @@ mod tests {
         let mut reloaded = PoboxReplayCache::load(&store, &gid).unwrap();
         assert_eq!(reloaded.max_now_seen_unix, jumped_now);
         assert_eq!(reloaded.total_entries(), 1);
-        assert!(reloaded.prune(real_now).is_err());
+        let err_msg = reloaded.prune(real_now).unwrap_err().to_string();
+        assert!(
+            err_msg.contains("hogman inbox --reset-clock-guard"),
+            "unexpected msg: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("delete"),
+            "error must not advise deleting replay.json: {err_msg}"
+        );
         assert!(
             reloaded
                 .check_and_record(sender, msg_id_from_u64(3), real_now, real_now)
@@ -1336,6 +1360,80 @@ mod tests {
         );
         assert_eq!(reloaded.total_entries(), 1);
         assert_eq!(reloaded.max_now_seen_unix, jumped_now);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_clock_watermark_lowers_only_watermark_and_preserves_entries_and_floors() {
+        let dir = temp_store_dir("replay-reset-clock");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender = [0x55; 32];
+        let real_now = 10_000_000i64;
+        let jumped_now = real_now + 10 * 86_400;
+
+        let mut cache = PoboxReplayCache::new();
+        // Force an eviction floor for `sender` with small per-sender cap.
+        assert!(
+            cache
+                .check_and_record_with_limits(
+                    sender,
+                    msg_id_from_u64(1),
+                    real_now - 100,
+                    real_now,
+                    1,
+                    10
+                )
+                .unwrap()
+        );
+        assert!(
+            cache
+                .check_and_record_with_limits(
+                    sender,
+                    msg_id_from_u64(2),
+                    real_now - 10,
+                    real_now,
+                    1,
+                    10
+                )
+                .unwrap()
+        );
+        assert_eq!(cache.min_accepted_sent_at(&sender), Some(real_now - 100));
+        // Simulate forward clock jump.
+        cache.max_now_seen_unix = jumped_now;
+        cache.save(&store, &gid).unwrap();
+
+        let (old, new) = reset_clock_watermark(&store, &gid, real_now).unwrap();
+        assert_eq!(old, jumped_now);
+        assert_eq!(new, real_now);
+
+        // Calling reset when watermark is already <= now does not raise it.
+        let (old2, new2) = reset_clock_watermark(&store, &gid, real_now + 500).unwrap();
+        assert_eq!(old2, real_now);
+        assert_eq!(new2, real_now);
+
+        let mut reloaded = PoboxReplayCache::load(&store, &gid).unwrap();
+        assert_eq!(reloaded.max_now_seen_unix, real_now);
+        assert_eq!(reloaded.total_entries(), 1);
+        assert_eq!(reloaded.min_accepted_sent_at(&sender), Some(real_now - 100));
+        // Duplicate msg_id=2 and below-floor ts are still rejected after reset.
+        assert!(
+            !reloaded
+                .check_and_record(sender, msg_id_from_u64(2), real_now - 10, real_now)
+                .unwrap()
+        );
+        assert!(
+            !reloaded
+                .check_and_record(sender, msg_id_from_u64(3), real_now - 100, real_now)
+                .unwrap()
+        );
+        // Fresh message at real_now now succeeds.
+        assert!(
+            reloaded
+                .check_and_record(sender, msg_id_from_u64(4), real_now, real_now)
+                .unwrap()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

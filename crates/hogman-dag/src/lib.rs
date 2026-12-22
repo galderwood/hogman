@@ -125,6 +125,9 @@ pub enum DagError {
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 
+    #[error("freshness error: {0}")]
+    Freshness(String),
+
     #[error("invalid key material: {0}")]
     InvalidKey(String),
 

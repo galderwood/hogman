@@ -18,7 +18,7 @@ use crate::config::resolve_effective_pen_arg;
 use crate::ops::pobox::{
     SendDirectOutcome, SendShoutOutcome, consume_secret_drop_to_file, load_or_hydrate_directory,
     parse_msg_id_hex, read_secret_drop_file, send_direct_message, send_shout, sync_direct_inbox,
-    sync_shouts,
+    sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
@@ -28,9 +28,11 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultMeta, ClientStore, InboxEntry, InboxKind, LocalFileKeychain, SealedSecretIndexEntry,
-    list_agent_results, list_inbox_entries, list_sealed_secrets, sweep_expired_sealed_secrets,
+    list_agent_results, list_inbox_entries, list_sealed_secrets, reset_clock_watermark,
+    sweep_expired_sealed_secrets,
 };
 
+use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
 
@@ -252,14 +254,46 @@ pub(super) async fn run_shout(
     Ok(())
 }
 
-/// CLI entrypoint for `hogman inbox [--pen <pen>]`.
-pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+/// CLI entrypoint for `hogman inbox [--pen <pen>]` (and hidden `--reset-clock-guard`).
+pub(super) async fn run_inbox(
+    ctx: &CliContext,
+    pen: Option<String>,
+    reset_clock_guard: bool,
+) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
+    if reset_clock_guard {
+        let mut io = StdApproveIo;
+        let prompt = format!(
+            "Type RESET-CLOCK to lower the PO Box clock watermark for pen '{}' to current time (all replay entries and floors are kept): ",
+            sanitize_cli_display(&rec.pen_slug),
+        );
+        match prompt_exact_token(&mut io, &prompt, "RESET-CLOCK")? {
+            PromptOutcome::Matched(_) => {}
+            PromptOutcome::Mismatch => bail!("confirmation mismatch; clock watermark unchanged"),
+            PromptOutcome::Eof => bail!("canceled (EOF); clock watermark unchanged"),
+        }
+        let (previous, new) = reset_clock_watermark(&store, &rec.group_id, now_unix)?;
+        if ctx.json {
+            let json = serde_json::json!({
+                "pen": rec.pen_slug,
+                "previous_max_now_seen_unix": previous,
+                "new_max_now_seen_unix": new,
+                "entries_preserved": true,
+            });
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        } else {
+            println!(
+                "Lowered PO Box clock watermark for pen '{}' from {previous} to {new} (all replay entries and floors preserved).",
+                sanitize_cli_display(&rec.pen_slug),
+            );
+        }
+        return Ok(());
+    }
     let _ = sweep_expired_doors(&store, &keychain);
     let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
 
@@ -292,9 +326,16 @@ pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::
                 state = resynced_state;
                 match load_verified_pen_gmk(&keychain, &state) {
                     Ok(new_gmk) => {
-                        if let Err(err) =
-                            sync_shouts(&client, &store, &state, &new_gmk, &sk_device, now_unix)
-                                .await
+                        if let Err(err) = sync_shouts_with_options(
+                            &client,
+                            &store,
+                            &state,
+                            &new_gmk,
+                            &sk_device,
+                            now_unix,
+                            &out.future_epoch_seqs,
+                        )
+                        .await
                         {
                             tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
                         }

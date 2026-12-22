@@ -7,7 +7,7 @@ For native Linux services that can bind a Unix domain socket directly without Do
 ## What it guarantees (and what it does not)
 
 - **Inside the app container:** `app` runs with `network_mode: none` (`lo` only). It has no `eth0`, no default route, no LAN access, no cloud metadata access (`169.254.169.254` / `fd00:ec2::254`), and no external DNS. Even if the application has hidden telemetry, a compromised dependency, or a prompt-injected agent, direct outbound connections fail at the kernel level (`Network is unreachable`).
-- **Inbound access:** Only active, non-revoked members of your pen (or designated Sub-Pen) can connect to `https://<share>--<pen>.<pen-apex>` (or `https://<share>--<subpen>--<pen>.<pen-apex>`). Zero host ports are opened, and you do not have to modify the upstream application image.
+- **Inbound access:** Only active, non-revoked members of your pen can connect to `https://<share>--<pen>.<pen-apex>`. Zero host ports are opened, and you do not have to modify the upstream application image.
 - **Honest security boundaries:**
   - Anyone with root on the Docker host can inspect or change container isolation. This protects a cooperative operator's data from leaky or compromised applications, not against a hostile host administrator.
   - Authorized pen members viewing the application in a normal internet-connected browser are outside the container (they can copy or screenshot data, and a compromised web app can still attempt browser-side redirects or links if opened outside a confined browser).
@@ -30,7 +30,7 @@ The `hogman-sidecar` image (`deploy/sidecar/Dockerfile.sidecar`) is a `FROM scra
    - Runs `hogman-hostd sidecar --config /etc/hogman/hostd.json` as UID `65532:65532`.
    - Connects outward to allowed Hogman relays, `hogman-registry` watch streams, and ACME endpoints.
    - Connects to `/run/hogman-in/app.sock` using `O_NOFOLLOW` symlink checks and `SO_PEERCRED` verification (`uid == 65532`).
-   - Terminates single-SAN TLS 1.3 (`ALPN_WEB`) with RFC 9113 Triple-Lock (`SNI == HTTP Host == Cert SAN`) and enforces Layer-0 pen/Sub-Pen membership on every request.
+   - Terminates single-SAN TLS 1.3 (`ALPN_WEB`) with RFC 9113 Triple-Lock (`SNI == HTTP Host == Cert SAN`) and enforces Layer-0 pen membership on every request.
 
 ```
 [Pen Client] --(QUIC + TLS 1.3 / ALPN_WEB)--> [hogman-sidecar (egress, UID 65532)]

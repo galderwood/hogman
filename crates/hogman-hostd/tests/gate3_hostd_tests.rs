@@ -11,8 +11,6 @@
 //!    unconditional `X-Hogman-*` / `X_Hogman_*` ingress stripping and opt-in verified
 //!    identity header injection.
 //! 4. Pre-ACL active `wss://` live teardown over real loopback `iroh` QUIC connections:
-//!    - Sub-Pen kick kills the active Sub-Pen `wss://` stream immediately while the
-//!      Root-Pen `wss://` stream on the SAME `iroh::Connection` stays alive!
 //!    - Direct Owner->`hostd` signed log push (`ALPN_REVOCATION_PUSH`) returns a valid
 //!      signed `RevocationAck` receipt!
 //!    - Root-Pen kick kills the Root-Pen `wss://` stream AND closes the entire
@@ -27,7 +25,7 @@
 //!    with `416`.
 //! 6. Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only` post-`incoming.await`
 //!    and `watch_direct_only`), TCP bi-stream & 6-byte framed 4 KB UDP loopback bridge,
-//!    and Sub-Pen ACL rejection + live kick termination.
+//!    and live kick termination.
 //! 7. Persistent `hogman-registry` watch stream ingestion, signed `RevocationAck` POST,
 //!    and zero cloud kill-switch offline operation.
 //! 8. End-to-end 3-container sealed sidecar topology (`HttpProxyServer` -> `O_NOFOLLOW` &
@@ -49,11 +47,9 @@ use futures_util::{SinkExt, StreamExt};
 use hogman_acme::build_certified_key;
 use hogman_dag::{
     ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp,
-    GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, ScopeSalt, SigAlg,
-    SignedLogEntry, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, WrapAlg,
-    compute_dns_scope_commit, compute_key_commit, encrypt_directory, sign_acme_subpen_delegation,
-    sign_device_pop, wrap_gmk,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
+    HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, SignedLogEntry,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, LogPushItem, send_direct_log_push};
@@ -119,7 +115,6 @@ struct TestPen {
     peer_sk: Ed25519SecretKey,
     peer_pk: Ed25519PublicKey,
     peer2_sk: Ed25519SecretKey,
-    ops_subpen_id: SubPenId,
     gmk: Gmk,
     state: AuthorityState,
 }
@@ -212,7 +207,6 @@ impl TestPen {
         let peer_sk = Ed25519SecretKey::generate().unwrap();
         let peer_pk = peer_sk.public_key();
         let peer2_sk = Ed25519SecretKey::generate().unwrap();
-        let ops_subpen_id = SubPenId([0x42; 16]);
 
         let mut pen = Self {
             group_id,
@@ -223,46 +217,15 @@ impl TestPen {
             peer_sk,
             peer_pk,
             peer2_sk,
-            ops_subpen_id,
             gmk,
             state,
         };
 
-        // Add peer and peer2 to Root-Pen, create `ops` Sub-Pen (host as admin), add peer to `ops`.
+        // Add peer and peer2 to the pen.
         let e2 = pen.sign_add_device(&pen.peer_sk.clone(), false);
         pen.state.apply_entry(e2, None).unwrap();
         let e3 = pen.sign_add_device(&pen.peer2_sk.clone(), false);
         pen.state.apply_entry(e3, None).unwrap();
-
-        let scope_salt = ScopeSalt([0x11; 32]);
-        let commit = compute_dns_scope_commit(&pen.group_id, "ops", &scope_salt).unwrap();
-        let ns1_delegation_sig = sign_acme_subpen_delegation(
-            &pen.owner_sk,
-            &pen.group_id,
-            pen.state.owner_epoch(),
-            &pen.ops_subpen_id,
-            &pen.host_pk,
-            &commit,
-        );
-        let e4 = pen.sign_owner_op(
-            None,
-            LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id: pen.ops_subpen_id,
-                device_pubkey: pen.host_pk,
-                dns_scope_commit: commit,
-                ns1_delegation_sig,
-            }),
-        );
-        pen.state.apply_entry(e4, None).unwrap();
-
-        let e5 = pen.sign_owner_op(
-            None,
-            LogOp::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id: pen.ops_subpen_id,
-                device_pubkey: pen.peer_pk,
-            }),
-        );
-        pen.state.apply_entry(e5, None).unwrap();
 
         pen
     }
@@ -310,18 +273,6 @@ impl TestPen {
                 device_wrap: wrap,
             })),
         )
-    }
-
-    fn sign_subpen_kick(&mut self, peer: Ed25519PublicKey) -> SignedLogEntry {
-        let entry = self.sign_owner_op(
-            None,
-            LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-                subpen_id: self.ops_subpen_id,
-                device_pubkey: peer,
-            }),
-        );
-        self.state.apply_entry(entry.clone(), None).unwrap();
-        entry
     }
 
     fn sign_root_kick(&mut self, peer: Ed25519PublicKey) -> SignedLogEntry {
@@ -882,19 +833,19 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
 }
 
 #[tokio::test]
-async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_gossip() {
+async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
     let mut pen = TestPen::new();
     let ca = TestCa::new();
 
     let root_fqdn = format!("root--mypen.{PEN_APEX}");
-    let subpen_fqdn = format!("secret--ops--mypen.{PEN_APEX}");
+    let app_fqdn = format!("secret--mypen.{PEN_APEX}");
 
     let (root_ws_addr, root_ws_cancel) = spawn_ws_echo_upstream("root").await;
-    let (sub_ws_addr, sub_ws_cancel) = spawn_ws_echo_upstream("ops").await;
+    let (app_ws_addr, sub_ws_cancel) = spawn_ws_echo_upstream("ops").await;
 
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&root_fqdn, ca.issue_single_san(&root_fqdn));
-    resolver.insert_cert(&subpen_fqdn, ca.issue_single_san(&subpen_fqdn));
+    resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
 
     let host_cfg = HostdConfig {
         group_id: pen.group_id,
@@ -929,14 +880,10 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
                 set_cookie_guard: SetCookieGuardMode::Strip,
             },
             ShareConfig {
-                fqdn: subpen_fqdn.clone(),
-                scope: ShareScope::SubPen {
-                    subpen_id: pen.ops_subpen_id,
-                    subpen_slug: "ops".to_owned(),
-                    scope_salt: None,
-                },
+                fqdn: app_fqdn.clone(),
+                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
-                    url: loopback_http_url(sub_ws_addr),
+                    url: loopback_http_url(app_ws_addr),
                     upstream_host: None,
                 },
                 identity_headers: IdentityHeaderConfig::default(),
@@ -994,9 +941,8 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     let peer1_conn = peer1_ep.connect(host_addr.clone(), ALPN_WEB).await.unwrap();
 
     // Open TWO simultaneous wss:// WebSockets over the SAME iroh::Connection:
-    // Stream A -> Root-Pen share, Stream B -> ops Sub-Pen share!
     let mut ws_root = open_wss_over_iroh(&peer1_conn, &ca, &root_fqdn, Vec::new()).await;
-    let mut ws_subpen = open_wss_over_iroh(&peer1_conn, &ca, &subpen_fqdn, Vec::new()).await;
+    let mut ws_app = open_wss_over_iroh(&peer1_conn, &ca, &app_fqdn, Vec::new()).await;
 
     ws_root
         .send(tokio_websockets::Message::text("hello-root"))
@@ -1005,15 +951,21 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     let r1 = ws_root.next().await.unwrap().unwrap();
     assert_eq!(r1.as_text(), Some("root:hello-root"));
 
-    ws_subpen
+    ws_app
         .send(tokio_websockets::Message::text("hello-ops"))
         .await
         .unwrap();
-    let s1 = ws_subpen.next().await.unwrap().unwrap();
+    let s1 = ws_app.next().await.unwrap().unwrap();
     assert_eq!(s1.as_text(), Some("ops:hello-ops"));
 
-    // --- PHASE 1: Sub-Pen kick via Direct Owner->hostd LAN/QUIC Push (ALPN_REVOCATION_PUSH)! ---
-    let subpen_kick_entry = pen.sign_subpen_kick(pen.peer_pk);
+    // --- PHASE 1: Direct Owner->hostd LAN/QUIC Push (ALPN_REVOCATION_PUSH) with harmless op returns signed ack! ---
+    let push_entry = pen.sign_owner_op(
+        None,
+        LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
+            owner_ek_hash: [0x12; 32],
+        }),
+    );
+    pen.state.apply_entry(push_entry.clone(), None).unwrap();
     let push_conn = peer2_ep
         .connect(host_addr.clone(), ALPN_REVOCATION_PUSH)
         .await
@@ -1022,49 +974,15 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
     let push_io = tokio::io::join(push_recv, push_send);
     let (push_resp, ack) = send_direct_log_push(
         push_io,
-        vec![LogPushItem::from_entry(&subpen_kick_entry, None).unwrap()],
+        vec![LogPushItem::from_entry(&push_entry, None).unwrap()],
     )
     .await
     .unwrap();
     assert_eq!(push_resp.applied_count, 1);
     let verified_ack = ack.expect("hostd must emit signed RevocationAck");
     verified_ack.verify().unwrap();
-    assert_eq!(verified_ack.body.acked_seq, subpen_kick_entry.body.seq);
+    assert_eq!(verified_ack.body.acked_seq, push_entry.body.seq);
     assert_eq!(verified_ack.body.host_pubkey, pen.host_pk);
-
-    // Sub-Pen wss:// stream MUST tear down immediately!
-    let sub_closed = tokio::time::timeout(Duration::from_secs(2), async {
-        // Sending or reading on the kicked Sub-Pen WS must immediately fail or yield EOF/close!
-        let _ = ws_subpen
-            .send(tokio_websockets::Message::text("should-fail"))
-            .await;
-        loop {
-            match ws_subpen.next().await {
-                None => break true,
-                Some(Err(_)) => break true,
-                Some(Ok(m)) if m.is_close() => break true,
-                Some(Ok(_)) => continue,
-            }
-        }
-    })
-    .await
-    .expect("Sub-Pen wss:// stream must terminate within 2s on Sub-Pen kick");
-    assert!(sub_closed);
-
-    // Root-Pen wss:// stream on the SAME iroh::Connection MUST STAY ALIVE!
-    assert!(!peer1_conn.is_closed());
-    ws_root
-        .send(tokio_websockets::Message::text(
-            "still-alive-after-subpen-kick",
-        ))
-        .await
-        .unwrap();
-    let r2 = tokio::time::timeout(Duration::from_secs(2), ws_root.next())
-        .await
-        .expect("Root-Pen wss:// must remain responsive")
-        .unwrap()
-        .unwrap();
-    assert_eq!(r2.as_text(), Some("root:still-alive-after-subpen-kick"));
 
     // --- PHASE 2: Root-Pen kick via automatic PEER GOSSIP (zero registry!) ---
     let root_kick_entry = pen.sign_root_kick(pen.peer_pk);
@@ -1528,7 +1446,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     });
 
     let game_tcp_fqdn = format!("mine--mypen.{PEN_APEX}");
-    let game_udp_fqdn = format!("valh--ops--mypen.{PEN_APEX}");
+    let game_udp_fqdn = format!("valh--mypen.{PEN_APEX}");
 
     let mut shares = vec![ShareConfig {
         fqdn: game_tcp_fqdn.clone(),
@@ -1546,11 +1464,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     }];
     shares.push(ShareConfig {
         fqdn: game_udp_fqdn.clone(),
-        scope: ShareScope::SubPen {
-            subpen_id: pen.ops_subpen_id,
-            subpen_slug: "ops".to_owned(),
-            scope_salt: None,
-        },
+        scope: ShareScope::RootPen,
         target: UpstreamTarget::Game {
             protocol: GameProtocol::Udp,
             target: udp_addr,
@@ -1629,15 +1543,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
 
     let host_addr = host.local_addr();
 
-    // 1. peer2 is NOT in `ops` Sub-Pen -> ALPN_GAME bind to `valh--ops--mypen` MUST be rejected!
-    let p2_game_conn = peer2_ep.connect_game(host_addr.clone()).await.unwrap();
-    assert!(
-        send_game_bind_control(&p2_game_conn, &game_udp_fqdn)
-            .await
-            .is_err()
-    );
-
-    // 2. peer1 connects to Root-Pen TCP game share -> Direct-Path Barrier passes & TCP echoes!
+    // 1. peer1 connects to Root-Pen TCP game share -> Direct-Path Barrier passes & TCP echoes!
     let tcp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
     send_game_bind_control(&tcp_conn, &game_tcp_fqdn)
         .await
@@ -1648,7 +1554,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     g_recv.read_exact(&mut tcp_reply).await.unwrap();
     assert_eq!(&tcp_reply, b"minecraft-chunk-packet");
 
-    // 3. peer1 connects to `ops` Sub-Pen UDP game share -> 6-byte fragmented 4,000 B datagram round-trip!
+    // 2. peer1 connects to UDP game share -> 6-byte fragmented 4,000 B datagram round-trip!
     let udp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
     send_game_bind_control(&udp_conn, &game_udp_fqdn)
         .await
@@ -1682,25 +1588,21 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     .expect("fragmented 4000B UDP datagram must echo back via hostd 6B bridge");
     assert_eq!(&echoed[..], &big_payload[..]);
 
-    // 4. Live Sub-Pen kick terminates peer1's `ops` UDP game connection immediately while TCP Root-Pen stays open!
-    let kick = pen.sign_subpen_kick(pen.peer_pk);
+    // 3. Live Root-Pen kick terminates peer1's TCP and UDP game connections immediately!
+    let kick = pen.sign_root_kick(pen.peer_pk);
     host.acl().apply_log_entry(kick, None).await.unwrap();
 
     let udp_closed = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if udp_conn.is_closed() {
+            if udp_conn.is_closed() && tcp_conn.is_closed() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("Sub-Pen ALPN_GAME connection must close immediately on Sub-Pen kick");
+    .expect("ALPN_GAME connections must close immediately on Root-Pen kick");
     assert!(udp_closed);
-    assert!(
-        !tcp_conn.is_closed(),
-        "Root-Pen ALPN_GAME connection stays alive on Sub-Pen kick"
-    );
 
     peer1_ep.shutdown().await;
     peer2_ep.shutdown().await;
@@ -1723,17 +1625,13 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
         None,
     );
 
-    // Register an active Sub-Pen session BEFORE revocation arrives via registry watch stream.
-    let subpen_guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::SubPen(pen.ops_subpen_id))
-        .await
-        .unwrap();
+    // Register an active Root-Pen session BEFORE revocation arrives via registry watch stream.
     let root_guard = acl
         .register_and_authorize(pen.peer_pk, AclScope::RootPen)
         .await
         .unwrap();
 
-    let kick_entry = pen.sign_subpen_kick(pen.peer_pk);
+    let kick_entry = pen.sign_root_kick(pen.peer_pk);
     let watch_line = format!(
         "event: log_entry\ndata: {}\n\n",
         serde_json::to_string(&LogPushItem::from_entry(&kick_entry, None).unwrap()).unwrap()
@@ -1822,14 +1720,10 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
         watch_cancel.clone(),
     );
 
-    // Sub-Pen token MUST cancel immediately upon receiving the watch stream entry!
-    tokio::time::timeout(Duration::from_secs(3), subpen_guard.token().cancelled())
+    // Root-Pen token MUST cancel immediately upon receiving the watch stream entry!
+    tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
         .await
-        .expect("registry watch stream must cancel kicked Sub-Pen session");
-    assert!(
-        !root_guard.is_cancelled(),
-        "Root-Pen session must stay active"
-    );
+        .expect("registry watch stream must cancel kicked Root-Pen session");
 
     // Signed RevocationAck MUST be posted back and verified!
     tokio::time::timeout(Duration::from_secs(3), ack_rx)
@@ -1840,12 +1734,19 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     assert_eq!(received_ack.body.acked_seq, kick_entry.body.seq);
     assert_eq!(received_ack.body.host_pubkey, pen.host_pk);
 
-    // Zero cloud kill-switch: stopping the registry MUST NOT prevent local Root-Pen authorization!
+    // Zero cloud kill-switch: stopping the registry MUST preserve the local revocation of
+    // pen.peer_pk while continuing to serve authorized peer2 locally offline!
     reg_cancel.cancel();
+    assert!(
+        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .await
+            .is_err(),
+        "revoked peer must stay rejected locally while registry is offline"
+    );
     let offline_guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
         .await
-        .expect("hostd must continue serving locally while registry is offline");
+        .expect("hostd must continue serving authorized peers locally while registry is offline");
     assert!(!offline_guard.is_cancelled());
 
     watch_cancel.cancel();
@@ -2082,11 +1983,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::SubPen {
-                subpen_id: pen.ops_subpen_id,
-                subpen_slug: "ops".to_owned(),
-                scope_salt: None,
-            },
+            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
                 upstream_host: None,
@@ -2126,9 +2023,10 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     let proxy_ws = Arc::clone(&proxy);
     let ws_fqdn_srv = ws_fqdn.clone();
     let srv_cancel = CancellationToken::new();
+    let srv_cancel_task = srv_cancel.clone();
     tokio::spawn(async move {
         let _ = proxy_ws
-            .handle_tls_stream(pen.peer_pk, ws_fqdn_srv, server_io, srv_cancel)
+            .handle_tls_stream(pen.peer_pk, ws_fqdn_srv, server_io, srv_cancel_task)
             .await;
     });
 
@@ -2162,19 +2060,13 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
         "upgraded wss:// task must retain per-peer concurrency permit"
     );
 
-    // Kick peer from Sub-Pen -> WS tears down immediately AND releases peer permit!
-    let kick = pen.sign_subpen_kick(pen.peer_pk);
-    acl.apply_log_entry(kick, None).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(Ok(m)) = ws.next().await {
-            if m.is_close() {
-                break;
-            }
-        }
-    })
-    .await;
+    // Close the first WS cleanly from the client -> copy_bidirectional exits and releases the
+    // per-peer concurrency permit!
+    let _ = ws.close().await;
+    drop(ws);
+    srv_cancel.cancel();
 
-    // Give the aborted upgrade task a brief moment to drop its Arc<OwnedSemaphorePermit>.
+    // Give the cancelled upgrade task a brief moment to drop its Arc<OwnedSemaphorePermit>.
     let mut recovered = false;
     for _ in 0..20 {
         let req_after = Request::builder()
@@ -2215,7 +2107,69 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     }
     assert!(
         recovered,
-        "peer concurrency permit must be released after wss:// kick teardown"
+        "peer concurrency permit must be released after wss:// clean teardown"
+    );
+
+    // Open a second wss:// upgrade, then kick peer from pen -> WS tears down immediately AND
+    // releases its permit so the next call fails with Forbidden (ACL revoked), NOT permit exhaustion!
+    let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+    let proxy_ws2 = Arc::clone(&proxy);
+    let ws_fqdn_srv2 = ws_fqdn.clone();
+    let srv_cancel2 = CancellationToken::new();
+    tokio::spawn(async move {
+        let _ = proxy_ws2
+            .handle_tls_stream(pen.peer_pk, ws_fqdn_srv2, server_io2, srv_cancel2)
+            .await;
+    });
+    let tls_client2 = ca
+        .client_tls_connector(vec![b"http/1.1".to_vec()])
+        .connect(ServerName::try_from(ws_fqdn.clone()).unwrap(), client_io2)
+        .await
+        .unwrap();
+    let (mut ws2, up_resp2) = tokio_websockets::ClientBuilder::new()
+        .uri(&format!("wss://{ws_fqdn}/ws"))
+        .unwrap()
+        .connect_on(tls_client2)
+        .await
+        .unwrap();
+    assert_eq!(up_resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws2.send(tokio_websockets::Message::text("hold-permit-kick"))
+        .await
+        .unwrap();
+    let msg2 = ws2.next().await.unwrap().unwrap();
+    assert_eq!(msg2.as_text(), Some("cap:hold-permit-kick"));
+
+    let kick = pen.sign_root_kick(pen.peer_pk);
+    acl.apply_log_entry(kick, None).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(m)) = ws2.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let mut saw_forbidden = false;
+    for _ in 0..20 {
+        let (_c_after, s_after) = tokio::io::duplex(4096);
+        let res = proxy
+            .handle_tls_stream(
+                pen.peer_pk,
+                good_fqdn.clone(),
+                s_after,
+                CancellationToken::new(),
+            )
+            .await;
+        if matches!(res, Err(hogman_hostd::HostdError::Forbidden(_))) {
+            saw_forbidden = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_forbidden,
+        "peer concurrency permit must be released after wss:// kick teardown (expected Forbidden, not permit exhaustion)"
     );
 
     ws_cancel.cancel();
@@ -2545,11 +2499,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::SubPen {
-                subpen_id: pen.ops_subpen_id,
-                subpen_slug: "ops".to_owned(),
-                scope_salt: None,
-            },
+            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
                 upstream_host: None,
@@ -2598,34 +2548,33 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     let msg = ws.next().await.unwrap().unwrap();
     assert_eq!(msg.as_text(), Some("equiv:before-equiv"));
 
-    // Craft an active-epoch equivocation: conflicting entry signed by active pk_owner at seq 5!
-    let seq4_hash = pen.state.entry_hash(4).unwrap();
-    let conflicting_e5 = UnsignedLogEntry {
+    // Craft an active-epoch equivocation: conflicting entry signed by active pk_owner at seq 3!
+    let seq2_hash = pen.state.entry_hash(2).unwrap();
+    let conflicting_e3 = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
-        seq: 5,
-        prev_hash: seq4_hash,
+        seq: 3,
+        prev_hash: seq2_hash,
         owner_epoch: pen.state.owner_epoch(),
         recovery_epoch: pen.state.recovery_epoch(),
         author: pen.owner_sk.public_key(),
         co_signer: None,
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: pen.ops_subpen_id,
-            device_pubkey: pen.peer2_sk.public_key(), // conflicts with seq 5 adding peer_pk!
+        op: LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
+            owner_ek_hash: [0xEE; 32],
         }),
     }
     .sign(&pen.owner_sk)
     .unwrap();
 
     // Direct call to `apply_log_entry` MUST freeze pen AND immediately terminate active sessions!
-    let err = acl.apply_log_entry(conflicting_e5, None).await.unwrap_err();
+    let err = acl.apply_log_entry(conflicting_e3, None).await.unwrap_err();
     assert!(matches!(
         err,
         HostdError::Dag(DagError::Equivocation {
             owner_epoch: 1,
-            seq: 5
+            seq: 3
         })
     ));
     assert!(acl.is_frozen().await);
@@ -2660,19 +2609,18 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
         Some(pen2.host_sk.clone()),
         None,
     );
-    let e6 = pen2.sign_owner_op(
+    let e4 = pen2.sign_owner_op(
         None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: pen2.ops_subpen_id,
-            device_pubkey: pen2.peer2_sk.public_key(),
+        LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
+            owner_ek_hash: [0x11; 32],
         }),
     );
-    pen2.state.apply_entry(e6.clone(), None).unwrap();
-    let e7 = pen2.sign_subpen_kick(pen2.peer2_sk.public_key());
+    pen2.state.apply_entry(e4.clone(), None).unwrap();
+    let e5 = pen2.sign_root_kick(pen2.peer2_sk.public_key());
 
     let (r1, r2) = tokio::join!(
-        acl2.ingest_log_batch(vec![(e6.clone(), None)]),
-        acl2.ingest_log_batch(vec![(e6.clone(), None), (e7.clone(), None)]),
+        acl2.ingest_log_batch(vec![(e4.clone(), None)]),
+        acl2.ingest_log_batch(vec![(e4.clone(), None), (e5.clone(), None)]),
     );
     assert!(
         r1.is_ok(),
@@ -2680,9 +2628,9 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     );
     assert!(
         r2.is_ok(),
-        "concurrent overlapping batch must skip duplicate e6 and still apply e7: {r2:?}"
+        "concurrent overlapping batch must skip duplicate e4 and still apply e5: {r2:?}"
     );
-    assert_eq!(acl2.head_seq().await, 7);
+    assert_eq!(acl2.head_seq().await, 5);
 
     ws_cancel.cancel();
 }
@@ -2889,7 +2837,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     fs::create_dir_all(&base).unwrap();
     let log_path = base.join("authority.json");
 
-    // Persist initial state (seq 5) to authority_log_path.
+    // Persist initial state (seq 3) to authority_log_path.
     save_authority_state_to_file(&log_path, &pen.state).unwrap();
 
     // Load into AclController wired with durable persistence path.
@@ -2918,7 +2866,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
         outcome.ack.is_some(),
         "RevocationAck must be emitted after persistence"
     );
-    assert_eq!(outcome.seq, 6);
+    assert_eq!(outcome.seq, 4);
 
     // Verify file exists with strict 0600 permissions on Unix and zero leftover .tmp files!
     #[cfg(unix)]
@@ -2941,7 +2889,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     let (reloaded_state, _) =
         load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
             .unwrap();
-    assert_eq!(reloaded_state.head_seq(), 6);
+    assert_eq!(reloaded_state.head_seq(), 4);
     let reloaded_acl = test_pinned_acl(
         reloaded_state,
         pen.host_pk,
@@ -4498,9 +4446,7 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
 async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_without_revoke_grant()
 {
     use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
-    use hogman_dag::{
-        CertGrantScope, GrantId, IssueCertGrantOp, SetDeviceHostOp, sign_acme_root_grant,
-    };
+    use hogman_dag::{GrantId, IssueCertGrantOp, SetDeviceHostOp, sign_acme_root_grant};
     use hogman_hostd::acl::AclScope;
 
     let mut pen = TestPen::new();
@@ -4518,7 +4464,6 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: pen.host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.owner_sk,

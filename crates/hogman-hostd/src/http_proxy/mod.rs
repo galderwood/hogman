@@ -17,7 +17,7 @@
 //!   (configured with `hyper_util::rt::TokioTimer`).
 //! - Full HTTP/1.1 `Upgrade: websocket` (`wss://`) support transferring per-peer
 //!   and per-share semaphore permits + [`crate::acl::SessionCancellationGuard`] into the upgraded
-//!   bidirectional copy task so a live Sub-Pen or Root-Pen kick tears down active
+//!   bidirectional copy task so a live Root-Pen kick tears down active
 //!   WebSockets immediately and fires `iroh` `send.reset()` / `recv.stop()`.
 
 mod forward;

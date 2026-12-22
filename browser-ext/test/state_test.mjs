@@ -194,12 +194,6 @@ test("sanitizeNativeShares strictly accepts matching V2 https URLs, rejects mali
         display_name: "Family Photos",
         url: "https://photos--myfarm.p.hogpen.network/",
       },
-      {
-        name: "docs",
-        display_name: "Eng Docs",
-        url: "https://docs--eng--myfarm.p.hogpen.network/",
-        subpen: "eng",
-      },
       // Duplicate URL must be deduplicated.
       {
         name: "photos",
@@ -225,7 +219,7 @@ test("sanitizeNativeShares strictly accepts matching V2 https URLs, rejects mali
       { name: "auth", display_name: "Userinfo", url: "https://user@auth--myfarm.p.hogpen.network/" },
       { name: "noslash", display_name: "No Slash", url: "https://noslash--myfarm.p.hogpen.network" },
       { name: "mismatch", display_name: "Slug Mismatch", url: "https://other--myfarm.p.hogpen.network/" },
-      { name: "spbad", display_name: "Subpen Mismatch", url: "https://spbad--eng--myfarm.p.hogpen.network/" },
+      { name: "threelbl", display_name: "Three Label", url: "https://threelbl--eng--myfarm.p.hogpen.network/" },
       { name: "bidi", display_name: "Safe\u202ESpoof", url: "https://bidi--myfarm.p.hogpen.network/" },
       { name: "ctrl", display_name: "Bad\nName", url: "https://ctrl--myfarm.p.hogpen.network/" },
       { name: "toolong", display_name: "a".repeat(65), url: "https://toolong--myfarm.p.hogpen.network/" },
@@ -236,18 +230,12 @@ test("sanitizeNativeShares strictly accepts matching V2 https URLs, rejects mali
 
   assert.deepEqual(result, {
     omitted: false,
-    shareCount: 3,
+    shareCount: 2,
     shares: [
       {
         name: "photos",
         display_name: "Family Photos",
         url: "https://photos--myfarm.p.hogpen.network/",
-      },
-      {
-        name: "docs",
-        display_name: "Eng Docs",
-        url: "https://docs--eng--myfarm.p.hogpen.network/",
-        subpen: "eng",
       },
       {
         name: "wiki",

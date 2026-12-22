@@ -71,7 +71,6 @@ impl RuntimeInner {
         let decoded = config.validate_and_decode()?;
         let scope_id = decoded.scope_id.clone();
         let pen_id = decoded.pen_id;
-        let subpen_id = decoded.subpen_id;
 
         // Fail closed if this pen or scope is currently quarantined or pending deletion, or if scope_id is already active.
         {
@@ -101,7 +100,7 @@ impl RuntimeInner {
             }
         }
 
-        // Activate lazy per-active-pen `iroh::Endpoint` (shared across root pen & all Sub-Pens of the same pen).
+        // Activate lazy per-active-pen `iroh::Endpoint`.
         let verifier: Arc<dyn RevocationVerifier> = Arc::new(MobileRevocationVerifier {
             runtime: Arc::downgrade(self),
         });
@@ -210,8 +209,6 @@ impl RuntimeInner {
                         scope_id: scope_id.clone(),
                         pen_id,
                         pen_slug: decoded.pen_slug,
-                        subpen_id,
-                        subpen_slug: decoded.subpen_slug,
                         pen_apex: decoded.pen_apex,
                         policy: decoded.policy,
                         dialer,
@@ -254,7 +251,6 @@ impl RuntimeInner {
         let events = vec![MobileEvent::ScopeStarted {
             scope_id: scope_id.clone(),
             pen_id,
-            subpen_id,
             port: bound_port,
         }];
 

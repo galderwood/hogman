@@ -1947,7 +1947,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     // and increments local_host_shares_seq.
     let app_entry = HostShareEntry {
         slug: "app".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: Some("App".to_owned()),
         game_proto: None,
@@ -2926,8 +2925,8 @@ fn b1_b2_cli_record_verifies_embedded_freshness_advances_high_water_mark_and_rej
 #[test]
 fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_floors() {
     use hogman_dag::{
-        AddDeviceOp, CertGrantScope, CheckpointBlob, EntryVerifier, GrantId, IssueCertGrantOp,
-        RaiseAlgFloorOp, RevokeDeviceOp, RevokeGrantOp, sign_acme_root_grant,
+        AddDeviceOp, CheckpointBlob, EntryVerifier, GrantId, IssueCertGrantOp, RaiseAlgFloorOp,
+        RevokeDeviceOp, RevokeGrantOp, sign_acme_root_grant,
     };
 
     struct PermissiveVerifier;
@@ -3109,7 +3108,6 @@ fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_flo
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: host.public_key(),
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner,

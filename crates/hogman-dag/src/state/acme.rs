@@ -8,8 +8,8 @@ use crate::crypto::{
     Ed25519PublicKey, EntryHash, Gmk, GrantId, HostSharesPayload, SignedHostShares,
     verify_and_decrypt_host_shares,
 };
-use crate::log::{CertGrant, CertGrantScope};
-use crate::names::{ShareLabel, compute_dns_scope_commit};
+use crate::log::CertGrant;
+use crate::names::ShareLabel;
 use crate::{DagError, Result};
 
 impl AuthorityState {
@@ -55,7 +55,7 @@ impl AuthorityState {
         };
         if !self.is_grant_valid(grant) {
             return Err(DagError::Unauthorized(
-                "ACME CertGrant is not valid (revoked, superseded epoch, inactive/non-host, or removed from Sub-Pen)"
+                "ACME CertGrant is not valid (revoked, superseded epoch, or inactive/non-host)"
                     .to_owned(),
             ));
         }
@@ -72,79 +72,13 @@ impl AuthorityState {
 
         let issuer_is_active_owner =
             grant.issuer_pubkey == self.pk_owner && self.owner_key_alg >= self.min_sig_alg;
-
-        match (parsed.subpen(), &grant.scope) {
-            (None, CertGrantScope::RootPen) => {
-                if !issuer_is_active_owner {
-                    return Err(DagError::Unauthorized(
-                        "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
-                            .to_owned(),
-                    ));
-                }
-                Ok(grant)
-            }
-            (
-                Some(subpen_slug),
-                CertGrantScope::SubPen {
-                    subpen_id,
-                    dns_scope_commit,
-                },
-            ) => {
-                let salt = req.scope_salt.ok_or_else(|| {
-                    DagError::Unauthorized(
-                        "Sub-Pen ACME request requires scope_salt matching dns_scope_commit"
-                            .to_owned(),
-                    )
-                })?;
-                let computed = compute_dns_scope_commit(&self.group_id, subpen_slug, &salt)?;
-                if !computed.ct_eq(dns_scope_commit) {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen dns_scope_commit mismatch".to_owned(),
-                    ));
-                }
-                let Some(active_commit) = self.subpen_commits.get(subpen_id) else {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen commitment no longer active".to_owned(),
-                    ));
-                };
-                if !active_commit.ct_eq(dns_scope_commit) {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen grant commitment does not match active Layer-0 Sub-Pen commitment"
-                            .to_owned(),
-                    ));
-                }
-                if !issuer_is_active_owner {
-                    if !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id) {
-                        return Err(DagError::Unauthorized(
-                            "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
-                                .to_owned(),
-                        ));
-                    }
-                    let Some(del) = self
-                        .subpen_admin_delegations
-                        .get(&(*subpen_id, grant.issuer_pubkey))
-                    else {
-                        return Err(DagError::Unauthorized(
-                            "Sub-Pen ACME CertGrant issuer is missing ns1 delegation attestation"
-                                .to_owned(),
-                        ));
-                    };
-                    if del.owner_epoch != self.owner_epoch {
-                        return Err(DagError::Unauthorized(
-                            "Sub-Pen Admin delegation was issued in a superseded owner_epoch"
-                                .to_owned(),
-                        ));
-                    }
-                }
-                Ok(grant)
-            }
-            (None, CertGrantScope::SubPen { .. }) => Err(DagError::Unauthorized(
-                "Sub-Pen CertGrant cannot authorize root-pen share".to_owned(),
-            )),
-            (Some(_), CertGrantScope::RootPen) => Err(DagError::Unauthorized(
-                "RootPen CertGrant cannot authorize Sub-Pen share without Sub-Pen scope".to_owned(),
-            )),
+        if !issuer_is_active_owner {
+            return Err(DagError::Unauthorized(
+                "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
+                    .to_owned(),
+            ));
         }
+        Ok(grant)
     }
 
     /// Live ACME grant verification with explicit wall-clock expiry enforcement
@@ -191,7 +125,7 @@ impl AuthorityState {
         };
         if !self.is_grant_valid(grant) {
             return Err(DagError::Unauthorized(
-                "ACME CertGrant is not valid (revoked, superseded epoch, inactive/non-host, or removed from Sub-Pen)"
+                "ACME CertGrant is not valid (revoked, superseded epoch, or inactive/non-host)"
                     .to_owned(),
             ));
         }
@@ -202,59 +136,12 @@ impl AuthorityState {
         }
         let issuer_is_active_owner =
             grant.issuer_pubkey == self.pk_owner && self.owner_key_alg >= self.min_sig_alg;
-
-        let (subpen_id, delegation_sig) = match &grant.scope {
-            CertGrantScope::RootPen => {
-                if !issuer_is_active_owner {
-                    return Err(DagError::Unauthorized(
-                        "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
-                            .to_owned(),
-                    ));
-                }
-                (None, None)
-            }
-            CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } => {
-                let Some(active_commit) = self.subpen_commits.get(subpen_id) else {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen commitment no longer active".to_owned(),
-                    ));
-                };
-                if !active_commit.ct_eq(dns_scope_commit) {
-                    return Err(DagError::Unauthorized(
-                        "Sub-Pen grant commitment does not match active Layer-0 Sub-Pen commitment"
-                            .to_owned(),
-                    ));
-                }
-                if issuer_is_active_owner {
-                    (Some(*subpen_id), None)
-                } else {
-                    if !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id) {
-                        return Err(DagError::Unauthorized(
-                            "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
-                                .to_owned(),
-                        ));
-                    }
-                    let Some(del) = self
-                        .subpen_admin_delegations
-                        .get(&(*subpen_id, grant.issuer_pubkey))
-                    else {
-                        return Err(DagError::Unauthorized(
-                            "missing ns1 delegation signature for active SubPenAdmin".to_owned(),
-                        ));
-                    };
-                    if del.owner_epoch != self.owner_epoch {
-                        return Err(DagError::Unauthorized(
-                            "SubPenAdmin delegation was signed in a superseded owner_epoch"
-                                .to_owned(),
-                        ));
-                    }
-                    (Some(*subpen_id), Some(del.ns1_delegation_sig))
-                }
-            }
-        };
+        if !issuer_is_active_owner {
+            return Err(DagError::Unauthorized(
+                "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
+                    .to_owned(),
+            ));
+        }
 
         let expected_rotations = (self.owner_epoch.saturating_sub(1))
             .saturating_add(self.recovery_epoch.saturating_sub(1));
@@ -274,8 +161,6 @@ impl AuthorityState {
             issuer_pubkey: grant.issuer_pubkey,
             expires_at_unix: grant.expires_at_unix,
             grant_sig: grant.ns1_grant_sig,
-            subpen_id,
-            delegation_sig,
             key_rotations: self.key_rotations.clone(),
             freshness_attestation: self.latest_freshness_attestation.clone(),
         })

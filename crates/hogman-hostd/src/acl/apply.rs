@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, DagError, Ed25519PublicKey, EntryHash, EquivocationOutcome,
-    LogOp, RevocationAck, RevocationAckBody, SignedLogEntry, SubPenId,
+    LogOp, RevocationAck, RevocationAckBody, SignedLogEntry,
 };
 use tracing::{info, warn};
 
@@ -18,7 +18,7 @@ use crate::{HostdError, Result};
 
 impl AclController {
     /// Applies one verified Layer-0 [`SignedLogEntry`], immediately enforces any resulting
-    /// Sub-Pen kicks, Root-Pen kicks, or active-epoch equivocation freeze, atomically persists
+    /// Root-Pen kicks or active-epoch equivocation freeze, atomically persists
     /// to `authority_log_path` (if configured), and emits a signed [`RevocationAck`] receipt.
     pub async fn apply_log_entry(
         &self,
@@ -41,7 +41,6 @@ impl AclController {
             entry_hash,
             owner_epoch,
             root_kicked_peers,
-            subpen_kicked_peers,
             became_frozen,
             is_frozen_now,
             became_pending_delete,
@@ -129,15 +128,13 @@ impl AclController {
                 ))));
             }
 
-            // Snapshot authorized peers and Sub-Pen memberships prior to reduction.
+            // Snapshot authorized peers prior to reduction.
             let prev_active: BTreeSet<Ed25519PublicKey> = state
                 .active_devices()
                 .iter()
                 .filter(|(_, rec)| rec.key_alg >= state.min_sig_alg())
                 .map(|(pk, _)| *pk)
                 .collect();
-            let prev_subpens: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>> =
-                state.subpen_members().clone();
 
             let blob_to_store = checkpoint_blob.clone();
             let entry_hash = match state.apply_entry(entry, checkpoint_blob) {
@@ -173,26 +170,10 @@ impl AclController {
                 .map(|(pk, _)| *pk)
                 .collect();
 
-            // 1. Peers removed from Root-Pen active devices (RevokeDevice, Relink old key,
-            //    RotateOwner rollback, or RaiseAlgFloor).
+            // Peers removed from Root-Pen active devices (RevokeDevice, Relink old key,
+            // RotateOwner rollback, or RaiseAlgFloor).
             let root_kicked: Vec<Ed25519PublicKey> =
                 prev_active.difference(&post_active).copied().collect();
-            let root_kicked_set: BTreeSet<Ed25519PublicKey> = root_kicked.iter().copied().collect();
-
-            // 2. Peers removed from a specific Sub-Pen while remaining active in Root-Pen.
-            let mut subpen_kicked = Vec::new();
-            for (subpen_id, prev_members) in &prev_subpens {
-                let post_members = state.subpen_members().get(subpen_id);
-                for peer in prev_members {
-                    if root_kicked_set.contains(peer) {
-                        continue; // Already getting full Root-Pen kick!
-                    }
-                    let still_member = post_members.is_some_and(|set| set.contains(peer));
-                    if !still_member {
-                        subpen_kicked.push((*peer, *subpen_id));
-                    }
-                }
-            }
 
             let head_seq = state.head_seq();
             let owner_epoch = state.owner_epoch();
@@ -261,7 +242,6 @@ impl AclController {
                 entry_hash,
                 owner_epoch,
                 root_kicked,
-                subpen_kicked,
                 became_frozen,
                 is_frozen_now,
                 became_pending_delete,
@@ -277,10 +257,6 @@ impl AclController {
 
         for peer in &root_kicked_peers {
             self.enforce_root_pen_kick(peer);
-        }
-
-        for (peer, subpen_id) in &subpen_kicked_peers {
-            self.enforce_subpen_kick(peer, *subpen_id);
         }
 
         if became_frozen {
@@ -342,7 +318,6 @@ impl AclController {
             seq,
             entry_hash,
             root_kicked_peers,
-            subpen_kicked_peers,
             pen_frozen: is_frozen_now,
             pen_pending_delete: is_pending_delete_now,
             self_revoked: self_revoked_now,
@@ -350,26 +325,7 @@ impl AclController {
         }))
     }
 
-    /// Immediately cancels ALL active sessions for `(peer, SubPen(subpen_id))` ONLY.
-    /// Does NOT touch Root-Pen streams, other Sub-Pens, or the peer's `iroh::Connection`.
-    fn enforce_subpen_kick(&self, peer: &Ed25519PublicKey, subpen_id: SubPenId) {
-        let key = (*peer, AclScope::SubPen(subpen_id));
-        let mut cancelled_count = 0usize;
-        if let Some(bucket) = self.sessions.get(&key) {
-            for entry in bucket.iter() {
-                entry.value().cancel_and_abort();
-                cancelled_count += 1;
-            }
-        }
-        info!(
-            peer = %hex::encode(peer.as_bytes()),
-            subpen = %hex::encode(subpen_id.as_bytes()),
-            cancelled_count,
-            "enforced instant Sub-Pen kick"
-        );
-    }
-
-    /// Immediately cancels ALL active sessions for `peer` (Root-Pen + ALL Sub-Pens)
+    /// Immediately cancels ALL active sessions for `peer`
     /// AND closes EVERY active `iroh::Connection` held by `peer`.
     fn enforce_root_pen_kick(&self, peer: &Ed25519PublicKey) {
         let mut cancelled_sessions = 0usize;

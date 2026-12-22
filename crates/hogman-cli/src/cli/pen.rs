@@ -12,11 +12,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CertGrantScope, DefaultDeviceNameProposal, DirectorySnapshot,
-    Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
-    GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION,
-    RecoveryPhrase, SigAlg, SignedDirectorySnapshot, SignedLogEntry, SignupAdmissionVoucher,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash, derive_pen_transport_key,
+    AuthorityState, CanonicalCbor, DefaultDeviceNameProposal, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId,
+    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
+    SigAlg, SignedDirectorySnapshot, SignedLogEntry, SignupAdmissionVoucher, UnsignedLogEntry,
+    WrapAlg, compute_key_commit, compute_owner_ek_hash, derive_pen_transport_key,
     encrypt_directory, normalize_and_validate_device_name, normalize_member_handle,
     sign_acme_root_grant, sign_device_pop, sign_genesis_freshness_attestation,
     sign_pen_slug_binding, validate_directory_display_str, wrap_gmk,
@@ -939,7 +939,6 @@ pub(super) async fn run_init_with_verbosity(
                     op: LogOp::IssueCertGrant(IssueCertGrantOp {
                         grant_id,
                         host_pubkey: sk_transport.public_key(),
-                        scope: CertGrantScope::RootPen,
                         expires_at_unix,
                         ns1_grant_sig,
                     }),

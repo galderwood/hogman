@@ -12,9 +12,8 @@ use url::Url;
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
     GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
-    PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot, SubPenId, UnsignedLogEntry,
-    WrapAlg, compute_key_commit, derive_pen_transport_key, encrypt_directory, sign_device_pop,
-    wrap_gmk,
+    PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+    compute_key_commit, derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
@@ -426,7 +425,6 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
         ShareDefinition {
             share_slug: "old".to_owned(),
             display_name: "Old".to_owned(),
-            subpen_id: None,
             host_pubkey: fix.sk_host_transport.public_key(),
             grant_id: None,
         },
@@ -443,7 +441,6 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
         ShareDefinition {
             share_slug: "fresh".to_owned(),
             display_name: "Fresh".to_owned(),
-            subpen_id: None,
             host_pubkey: fix.sk_host_transport.public_key(),
             grant_id: None,
         },
@@ -581,7 +578,6 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
         &fix.sk_host_transport.public_key().to_hex(),
         Some("Farm App".to_owned()),
         None,
-        None,
         false,
         true,
     )
@@ -647,7 +643,6 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
         ShareDefinition {
             share_slug: "app".to_owned(),
             display_name: "Legit App".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -658,18 +653,6 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
         ShareDefinition {
             share_slug: "invalid/slug".to_owned(),
             display_name: "Phish".to_owned(),
-            subpen_id: None,
-            host_pubkey: host_pk,
-            grant_id: None,
-        },
-    );
-    // Share referencing a missing Sub-Pen profile MUST also be dropped.
-    shares.insert(
-        "ghost--missing--myfarm".to_owned(),
-        ShareDefinition {
-            share_slug: "ghost".to_owned(),
-            display_name: "Ghost".to_owned(),
-            subpen_id: Some(SubPenId::generate().unwrap()),
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -680,7 +663,6 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
         ShareDefinition {
             share_slug: "other".to_owned(),
             display_name: "Mismatched Key".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -730,7 +712,6 @@ async fn b_l1_add_share_rejects_control_and_bidi_display_names() {
             "app",
             &host_hex,
             Some(bad.clone()),
-            None,
             None,
             true,
             false,
@@ -813,7 +794,6 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
         ShareDefinition {
             share_slug: "alive".to_owned(),
             display_name: "Alive Share".to_owned(),
-            subpen_id: None,
             host_pubkey: active_host_pk,
             grant_id: None,
         },
@@ -823,7 +803,6 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
         ShareDefinition {
             share_slug: "revoked".to_owned(),
             display_name: "Revoked Host Share".to_owned(),
-            subpen_id: None,
             host_pubkey: inactive_host_pk,
             grant_id: None,
         },
@@ -1375,7 +1354,6 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "docs",
         &rec.device_pubkey.to_hex(),
         Some("Docs".to_owned()),
-        None,
         None,
         false,
         true,

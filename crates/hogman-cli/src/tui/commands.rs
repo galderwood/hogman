@@ -56,12 +56,10 @@ pub enum SlashCommand {
         slug: String,
         target: String,
         display_name: Option<String>,
-        subpen: Option<String>,
         allow_dir_listing: bool,
     },
     Unshare {
         slug: String,
-        subpen: Option<String>,
     },
     Kick {
         target: String,
@@ -283,7 +281,6 @@ fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
     }
     let mut positionals = Vec::new();
     let mut display_name = None;
-    let mut subpen = None;
     let mut allow_dir_listing = false;
 
     let mut idx = 0;
@@ -294,13 +291,6 @@ fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
                     .get(idx + 1)
                     .ok_or_else(|| "missing value after --display-name".to_owned())?;
                 display_name = Some(val.clone());
-                idx += 2;
-            }
-            "--subpen" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value after --subpen".to_owned())?;
-                subpen = Some(val.clone());
                 idx += 2;
             }
             "--allow-dir-listing" => {
@@ -322,7 +312,7 @@ fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
 
     if positionals.len() != 2 {
         return Err(
-            "usage: /share [<slug> <target> [--display-name <name>] [--subpen <subpen>] [--allow-dir-listing]]"
+            "usage: /share [<slug> <target> [--display-name <name>] [--allow-dir-listing]]"
                 .to_owned(),
         );
     }
@@ -331,24 +321,15 @@ fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
         slug: positionals.remove(0),
         target: positionals.remove(0),
         display_name,
-        subpen,
         allow_dir_listing,
     })
 }
 
 fn parse_unshare(args: &[String]) -> Result<SlashCommand, String> {
     let mut slug = None;
-    let mut subpen = None;
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
-            "--subpen" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value after --subpen".to_owned())?;
-                subpen = Some(val.clone());
-                idx += 2;
-            }
             flag if flag.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for /unshare",
@@ -360,15 +341,15 @@ fn parse_unshare(args: &[String]) -> Result<SlashCommand, String> {
                     slug = Some(pos.to_owned());
                     idx += 1;
                 } else {
-                    return Err("usage: /unshare <slug> [--subpen <subpen>]".to_owned());
+                    return Err("usage: /unshare <slug>".to_owned());
                 }
             }
         }
     }
     let Some(slug) = slug else {
-        return Err("usage: /unshare <slug> [--subpen <subpen>]".to_owned());
+        return Err("usage: /unshare <slug>".to_owned());
     };
-    Ok(SlashCommand::Unshare { slug, subpen })
+    Ok(SlashCommand::Unshare { slug })
 }
 
 fn parse_kick(args: &[String]) -> Result<SlashCommand, String> {
@@ -577,21 +558,9 @@ pub async fn execute_slash_command(
             slug,
             target,
             display_name,
-            subpen,
             allow_dir_listing,
-        } => {
-            execute_share_publish(
-                state,
-                ctx,
-                slug,
-                target,
-                display_name,
-                subpen,
-                allow_dir_listing,
-            )
-            .await
-        }
-        SlashCommand::Unshare { slug, subpen } => execute_unshare(state, ctx, slug, subpen).await,
+        } => execute_share_publish(state, ctx, slug, target, display_name, allow_dir_listing).await,
+        SlashCommand::Unshare { slug } => execute_unshare(state, ctx, slug).await,
         SlashCommand::Kick { target, device } => {
             execute_kick_prepare(state, ctx, &target, device.as_deref()).await
         }
@@ -799,8 +768,8 @@ fn log_help(state: &mut TuiState) {
             "  /doctor                                      Run diagnostics\n",
             "  /pen [slug]                                  List pens or switch active pen\n",
             "  /approve [list | <6-digit-code> [--server]]  List or approve pending join requests\n",
-            "  /share [<slug> <target> [--display-name <n>] [--subpen <s>] [--allow-dir-listing]]\n",
-            "  /unshare <slug> [--subpen <s>]               Remove a hosted share\n",
+            "  /share [<slug> <target> [--display-name <n>] [--allow-dir-listing]]\n",
+            "  /unshare <slug>                              Remove a hosted share\n",
             "  /kick <target> [--device <name|hex>]         Revoke a device (requires confirm)\n",
             "  /open [--for <dur> | --no-timeout]           Open a Timed Door\n",
             "  /close                                       Close the active Timed Door\n",
@@ -1280,13 +1249,8 @@ fn execute_share_list(state: &mut TuiState) {
                 .as_deref()
                 .map(sanitize_single_line)
                 .unwrap_or_else(|| "—".to_owned());
-            let sub = share
-                .subpen_slug
-                .as_deref()
-                .map(|s| format!(" [subpen:{}]", sanitize_single_line(s)))
-                .unwrap_or_default();
             format!(
-                "  {} ({}) -> {} [cert: {cert}]{sub}",
+                "  {} ({}) -> {} [cert: {cert}]",
                 sanitize_single_line(&share.share_slug),
                 sanitize_single_line(&share.display_name),
                 sanitize_single_line(&share.fqdn)
@@ -1305,7 +1269,6 @@ async fn execute_share_publish(
     slug: String,
     raw_target: String,
     display_name: Option<String>,
-    subpen: Option<String>,
     allow_dir_listing: bool,
 ) -> CommandOutcome {
     let Some(pen_slug) = require_mutable_active_pen(state) else {
@@ -1348,10 +1311,7 @@ async fn execute_share_publish(
             return CommandOutcome::None;
         }
     };
-    let pen_target = PenTarget {
-        pen_slug,
-        subpen_slug: subpen,
-    };
+    let pen_target = PenTarget { pen_slug };
     match publish_host_share(
         &mut store,
         &keychain,
@@ -1394,7 +1354,6 @@ async fn execute_unshare(
     state: &mut TuiState,
     ctx: &CommandContext<'_>,
     slug: String,
-    subpen: Option<String>,
 ) -> CommandOutcome {
     let Some(pen_slug) = require_mutable_active_pen(state) else {
         return CommandOutcome::None;
@@ -1419,10 +1378,7 @@ async fn execute_unshare(
             return CommandOutcome::None;
         }
     };
-    let pen_target = PenTarget {
-        pen_slug,
-        subpen_slug: subpen,
-    };
+    let pen_target = PenTarget { pen_slug };
     match remove_host_share(
         &mut store,
         &keychain,

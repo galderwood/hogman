@@ -51,7 +51,6 @@ pub struct PenStatusView {
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub members: Vec<MemberStatusView>,
-    pub subpens: Vec<SubpenStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub self_revokes_since_gmk_rotation: usize,
@@ -95,14 +94,6 @@ pub struct DeviceStatusView {
     pub is_this_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_count: Option<usize>,
-}
-
-/// Sub-Pen summary view in [`PenStatusView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SubpenStatusView {
-    pub slug: String,
-    pub member_count: usize,
-    pub server_count: usize,
 }
 
 fn sanitize_render(raw: &str) -> String {
@@ -152,19 +143,13 @@ fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) 
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if let Some(cached) = rec.cached_host_shares.get(host_pk) {
         for entry in cached {
-            let sub = entry.subpen_slug.as_deref().unwrap_or("");
-            keys.insert(format!("{sub}/{}", entry.slug));
+            keys.insert(entry.slug.clone());
         }
     }
     if let Some(ref dir) = rec.directory {
         for def in dir.shares.values() {
             if def.host_pubkey == *host_pk {
-                let sub = def
-                    .subpen_id
-                    .and_then(|id| dir.subpens.get(&id))
-                    .map(|sp| sp.slug.as_str())
-                    .unwrap_or("");
-                keys.insert(format!("{sub}/{}", def.share_slug));
+                keys.insert(def.share_slug.clone());
             }
         }
     }
@@ -262,45 +247,6 @@ fn build_pen_status_view(
                 .then_with(|| a.fingerprint.cmp(&b.fingerprint))
         });
         members.push(MemberStatusView { handle, devices });
-    }
-
-    let mut subpens: Vec<SubpenStatusView> = Vec::new();
-    if let Some(ref dir) = rec.directory {
-        for (sp_id, sp_profile) in &dir.subpens {
-            if let Some(ref st) = auth_state
-                && !st.subpen_commits().contains_key(sp_id)
-            {
-                continue;
-            }
-            let (member_count, server_count) = match auth_state
-                .as_ref()
-                .and_then(|st| st.subpen_members().get(sp_id))
-            {
-                Some(pks) => {
-                    let st = auth_state.as_ref().expect("checked Some");
-                    let mut servers = 0usize;
-                    let mut active_members = 0usize;
-                    for pk in pks {
-                        if !st.active_devices().contains_key(pk) {
-                            continue;
-                        }
-                        if st.is_host_active(pk) {
-                            servers += 1;
-                        } else {
-                            active_members += 1;
-                        }
-                    }
-                    (active_members, servers)
-                }
-                None => (0, 0),
-            };
-            subpens.push(SubpenStatusView {
-                slug: sanitize_render(&sp_profile.slug),
-                member_count,
-                server_count,
-            });
-        }
-        subpens.sort_by(|a, b| a.slug.cmp(&b.slug));
     }
 
     let pending_notices: Vec<PendingNoticeStatusView> = rec
@@ -405,7 +351,6 @@ fn build_pen_status_view(
         owner_epoch,
         gmk_epoch,
         members,
-        subpens,
         pending_notices,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
@@ -558,16 +503,6 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             }
         }
 
-        if !pen.subpens.is_empty() {
-            out.push_str("  Sub-Pens:\n");
-            for sp in &pen.subpens {
-                out.push_str(&format!(
-                    "    - {} ({} member(s), {} server(s))\n",
-                    sp.slug, sp.member_count, sp.server_count
-                ));
-            }
-        }
-
         if !pen.pending_notices.is_empty() {
             out.push_str("  Pending notices:\n");
             for notice in &pen.pending_notices {
@@ -632,11 +567,10 @@ mod tests {
 
     use hogman_dag::{
         AddDeviceOp, AuthorityState, BindKey, DirectorySnapshot, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
-        InviteId, LogOp, MemberProfile, PROTOCOL_VERSION, ScopeSalt, ShareDefinition, SigAlg,
-        SignupAdmissionVoucher, SubPenId, SubPenProfile, UnsignedLogEntry, WrapAlg,
-        compute_dns_scope_commit, compute_key_commit, encrypt_directory,
-        sign_acme_subpen_delegation, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, InviteId, LogOp,
+        MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher,
+        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
     };
     use url::Url;
 
@@ -705,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn status_renders_members_devices_subpens_and_excludes_all_secrets() {
+    fn status_renders_members_devices_and_excludes_all_secrets() {
         let work = TempDirGuard::new("secrets");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
@@ -741,8 +675,6 @@ mod tests {
             )
             .unwrap();
 
-        let subpen_id = SubPenId::from_bytes([0x44; 16]);
-        let scope_salt = ScopeSalt::from_bytes([0x55u8; 32]);
         let grant_id = GrantId::from_bytes([0x77; 16]);
 
         let mut dir = DirectorySnapshot {
@@ -764,19 +696,10 @@ mod tests {
                 device_name: "nas-box".to_owned(),
             },
         );
-        dir.subpens.insert(
-            subpen_id,
-            SubPenProfile {
-                name: "Family".to_owned(),
-                slug: "family".to_owned(),
-                scope_salt,
-            },
-        );
         dir.shares.insert(
             "photos--homepen".to_owned(),
             ShareDefinition {
                 share_slug: "photos".to_owned(),
-                subpen_id: None,
                 host_pubkey: server_dev.public_key(),
                 display_name: "Photos".to_owned(),
                 grant_id: Some(grant_id),
@@ -852,37 +775,6 @@ mod tests {
         .sign(&sk_owner)
         .unwrap();
         state.apply_entry(add_srv, None).unwrap();
-
-        let dns_scope_commit = compute_dns_scope_commit(&gid, "family", &scope_salt).unwrap();
-        let ns1_delegation_sig = sign_acme_subpen_delegation(
-            &sk_owner,
-            &gid,
-            1,
-            &subpen_id,
-            &owner_dev.public_key(),
-            &dns_scope_commit,
-        );
-        let grant_sp = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: gid,
-            seq: 3,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id,
-                device_pubkey: owner_dev.public_key(),
-                dns_scope_commit,
-                ns1_delegation_sig,
-            }),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        state.apply_entry(grant_sp, None).unwrap();
 
         // Populate sensitive local records: pending invite with bind_key + admission voucher!
         let invite_id = InviteId::from_bytes([0xAB; 16]);
@@ -1005,12 +897,10 @@ mod tests {
             .unwrap();
         assert_eq!(home.status, "active");
         assert!(home.is_owner);
-        assert_eq!(home.head_seq, 3);
+        assert_eq!(home.head_seq, 2);
         assert_eq!(home.owner_epoch, 1);
         assert_eq!(home.gmk_epoch, 1);
         assert_eq!(home.members.len(), 2);
-        assert_eq!(home.subpens.len(), 1);
-        assert_eq!(home.subpens[0].slug, "family");
 
         let alice = home.members.iter().find(|m| m.handle == "alice").unwrap();
         assert_eq!(alice.devices.len(), 1);
@@ -1062,7 +952,6 @@ mod tests {
             hex::encode(gmk.as_bytes()),
             grant_id.to_hex(),
             gid.to_hex(),
-            scope_salt.to_hex(),
             "VOUCHER_SECRET_NONCE_999".to_owned(),
             "VOUCHER_SECRET_SIG_888".to_owned(),
             "proxyuser".to_owned(),

@@ -230,13 +230,6 @@ export function createPopupController(doc, api) {
           nameEl.textContent = share.display_name || share.name;
           link.appendChild(nameEl);
 
-          if (share.subpen) {
-            const subpenEl = doc.createElement("span");
-            subpenEl.className = "share-subpen";
-            subpenEl.textContent = share.subpen;
-            link.appendChild(subpenEl);
-          }
-
           shareItem.appendChild(link);
           shareList.appendChild(shareItem);
         }

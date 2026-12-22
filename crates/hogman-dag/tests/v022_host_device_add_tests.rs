@@ -2,7 +2,7 @@
 //! `#4665`, `#4675`, `#4680`):
 //! - Layer-0 `SetDeviceHost` (tag 15) & `CommitOwnerEk` (tag 16) + fail-closed unknown discriminants
 //! - Atomic grant revocation on `SetDeviceHost(false)`, `RevokeDevice` (single & batch),
-//!   `Relink`, `SubPenRemoveMember`, and `RotateOwner`
+//!   `Relink`, and `RotateOwner`
 //! - Atomic batch `RevokeDevice.additional_device_pubkeys` bounds, last-device guard, & CBOR compat
 //! - `owner_ek_hash` in Genesis / `RotateOwner` / `CheckpointBlob` + `owner_ek` in `DirectorySnapshot`
 //! - `SealedDeviceAddEnvelope` + `InviteBundle` device-add mode + `#4665` §1 leak containment
@@ -12,26 +12,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ciborium::Value;
 use hogman_dag::acme_proof::{
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_epoch_freshness_attestation, sign_genesis_freshness_attestation,
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_epoch_freshness_attestation,
+    sign_genesis_freshness_attestation,
 };
 use hogman_dag::cbor::{
     CanonicalCbor, CborMapBuilder, cbor_bytes, cbor_text, cbor_u64, decode_canonical,
     encode_canonical, encode_canonical_value_int_keys,
 };
 use hogman_dag::{
-    AcmeGrantCheck, AddDeviceOp, AuthorityState, CertGrantScope, CheckpointBlob, CommitOwnerEkOp,
-    DEFAULT_PEN_APEX, DagError, DefaultDeviceNameProposal, DeviceAddOwnerSecrets,
-    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EmitCheckpointOp, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HostShareEntry,
-    HostShareKind, HostSharesPayload, HybridKemKeyPair, HybridKemPublicKey, InviteBundle, InviteId,
-    InviteSecret, InviteSubmission, InviteSubmissionMeta, IssueCertGrantOp, LogOp,
-    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MAX_IN_MEMORY_SNAPSHOTS, MemberProfile,
-    MlKem768EncapsulationKey, OWNER_EK_HASH_DOMAIN, PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp,
-    RevokeGrantOp, RotateOwnerOp, ScopeSalt, SealedDeviceAddEnvelope, SetDeviceHostOp, SigAlg,
-    SignedLogEntry, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp, SubmitToken,
-    UnsignedLogEntry, WrapAlg, X25519PublicKey, compute_dns_scope_commit, compute_key_commit,
-    compute_owner_ek_hash, decrypt_directory, decrypt_invite_bundle, decrypt_submission_meta,
+    AcmeGrantCheck, AddDeviceOp, AuthorityState, CheckpointBlob, CommitOwnerEkOp, DEFAULT_PEN_APEX,
+    DagError, DefaultDeviceNameProposal, DeviceAddOwnerSecrets, DirectorySnapshot,
+    Ed25519PublicKey, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
+    GenesisOp, Gmk, GrantId, GroupId, HostShareEntry, HostShareKind, HostSharesPayload,
+    HybridKemKeyPair, HybridKemPublicKey, InviteBundle, InviteId, InviteSecret, InviteSubmission,
+    InviteSubmissionMeta, IssueCertGrantOp, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES,
+    MAX_DEVICE_NAME_LEN, MAX_IN_MEMORY_SNAPSHOTS, MemberProfile, MlKem768EncapsulationKey,
+    OWNER_EK_HASH_DOMAIN, PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp, RevokeGrantOp, RotateOwnerOp,
+    SealedDeviceAddEnvelope, SetDeviceHostOp, SigAlg, SignedLogEntry, SubmitToken,
+    UnsignedLogEntry, WrapAlg, X25519PublicKey, compute_key_commit, compute_owner_ek_hash,
+    decrypt_directory, decrypt_invite_bundle, decrypt_submission_meta,
     encrypt_and_sign_host_shares, encrypt_directory, encrypt_invite_bundle,
     format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
     normalize_and_validate_device_name, propose_default_device_name_from_hostname,
@@ -270,7 +269,6 @@ impl TestPen {
             LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id: gid,
                 host_pubkey: host_pk,
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
                 ns1_grant_sig: sign_acme_root_grant(
                     &self.owner_sk,
@@ -278,68 +276,6 @@ impl TestPen {
                     self.state.owner_epoch(),
                     &gid,
                     &host_pk,
-                    TEST_GRANT_EXPIRY_UNIX,
-                ),
-            }),
-        );
-        self.state.apply_entry(e, None).unwrap();
-        gid
-    }
-
-    fn create_subpen(
-        &mut self,
-        slug: &str,
-        admin_pk: Ed25519PublicKey,
-    ) -> (SubPenId, ScopeSalt, hogman_dag::DnsScopeCommit) {
-        let subpen_id = SubPenId::generate().unwrap();
-        let salt = ScopeSalt::generate().unwrap();
-        let commit = compute_dns_scope_commit(&self.group_id, slug, &salt).unwrap();
-        let e = self.sign_next(
-            &self.owner_sk,
-            None,
-            LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id,
-                device_pubkey: admin_pk,
-                dns_scope_commit: commit,
-                ns1_delegation_sig: sign_acme_subpen_delegation(
-                    &self.owner_sk,
-                    &self.group_id,
-                    self.state.owner_epoch(),
-                    &subpen_id,
-                    &admin_pk,
-                    &commit,
-                ),
-            }),
-        );
-        self.state.apply_entry(e, None).unwrap();
-        (subpen_id, salt, commit)
-    }
-
-    fn issue_subpen_grant(
-        &mut self,
-        host_pk: Ed25519PublicKey,
-        subpen_id: SubPenId,
-        commit: hogman_dag::DnsScopeCommit,
-    ) -> GrantId {
-        let gid = GrantId::generate().unwrap();
-        let e = self.sign_next(
-            &self.owner_sk,
-            None,
-            LogOp::IssueCertGrant(IssueCertGrantOp {
-                grant_id: gid,
-                host_pubkey: host_pk,
-                scope: CertGrantScope::SubPen {
-                    subpen_id,
-                    dns_scope_commit: commit,
-                },
-                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-                ns1_grant_sig: sign_acme_subpen_grant(
-                    &self.owner_sk,
-                    &self.group_id,
-                    self.state.owner_epoch(),
-                    &gid,
-                    &host_pk,
-                    &commit,
                     TEST_GRANT_EXPIRY_UNIX,
                 ),
             }),
@@ -469,9 +405,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     pen.add_device(&d2, false);
     pen.add_device(&d3, false);
 
-    // Establish a Sub-Pen so we can verify enabling host role never escalates Sub-Pen scope (f).
-    let (sub1, salt1, commit1) = pen.create_subpen("ops", pen.d1.pk);
-
     // Non-owner SetDeviceHost rejected (invariant (a)).
     let non_owner = pen.sign_next(
         &d2.sk,
@@ -528,7 +461,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         Err(DagError::InvalidLog(_))
     ));
 
-    // Enable host role on d2 -> succeeds without GMK rotation or Sub-Pen escalation.
+    // Enable host role on d2 -> succeeds without GMK rotation.
     let gmk_epoch_before = pen.state.gmk_epoch();
     let enable_d2 = pen.sign_next(
         &pen.owner_sk,
@@ -541,8 +474,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     pen.state.apply_entry(enable_d2, None).unwrap();
     assert_eq!(pen.state.gmk_epoch(), gmk_epoch_before);
     assert!(pen.state.is_host_active(&d2.pk));
-    assert!(!pen.state.subpen_members()[&sub1].contains(&d2.pk));
-    assert!(!pen.state.subpen_admins()[&sub1].contains(&d2.pk));
     assert!(pen.state.active_grants().is_empty());
 
     // No-op (already true -> true) rejected.
@@ -559,20 +490,8 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         Err(DagError::InvalidLog(_))
     ));
 
-    // Add d2 to sub1 explicitly (S3: Sub-Pen IssueCertGrant requires Sub-Pen membership),
-    // then issue BOTH a RootPen and a SubPen CertGrant to d2, and sign HostShares.
-    let add_d2_sp = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-        }),
-    );
-    pen.state.apply_entry(add_d2_sp, None).unwrap();
-
+    // Issue a pen-wide CertGrant to d2, and sign HostShares.
     let g_root = pen.issue_root_grant(d2.pk);
-    let g_sub = pen.issue_subpen_grant(d2.pk, sub1, commit1);
     let seq_with_grants = pen.state.head_seq();
 
     let shares_payload = HostSharesPayload {
@@ -582,7 +501,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         shares_seq: 1,
         shares: vec![HostShareEntry {
             slug: "portal".to_owned(),
-            subpen_slug: None,
             kind: HostShareKind::Web,
             display_name: Some("Portal".to_owned()),
             game_proto: None,
@@ -597,7 +515,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         shares_payload
     );
 
-    // Disable host role on d2 -> atomically revokes BOTH RootPen & SubPen grants (invariant (b))
+    // Disable host role on d2 -> atomically revokes grant (invariant (b))
     // AND immediately rejects SignedHostShares (invariant (d))!
     let disable_d2 = pen.sign_next(
         &pen.owner_sk,
@@ -610,9 +528,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     pen.state.apply_entry(disable_d2, None).unwrap();
     assert!(!pen.state.is_host_active(&d2.pk));
     assert!(!pen.state.active_grants().contains_key(&g_root));
-    assert!(!pen.state.active_grants().contains_key(&g_sub));
     assert!(pen.state.revoked_grants().contains(&g_root));
-    assert!(pen.state.revoked_grants().contains(&g_sub));
     assert!(
         pen.state
             .verify_acme_grant_at(
@@ -622,22 +538,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
                     share_label: "portal--homelab",
                     grant_id: g_root,
                     host_pubkey: d2.pk,
-                    scope_salt: None,
-                },
-                TEST_GRANT_EXPIRY_UNIX - 1,
-            )
-            .is_err()
-    );
-    assert!(
-        pen.state
-            .verify_acme_grant_at(
-                &AcmeGrantCheck {
-                    group_id: pen.group_id,
-                    bound_pen_slug: "homelab",
-                    share_label: "portal--ops--homelab",
-                    grant_id: g_sub,
-                    host_pubkey: d2.pk,
-                    scope_salt: Some(salt1),
                 },
                 TEST_GRANT_EXPIRY_UNIX - 1,
             )
@@ -664,7 +564,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     assert!(!cold.is_host_active(&d2.pk));
     assert!(cold.active_grants().is_empty());
     assert!(cold.revoked_grants().contains(&g_root));
-    assert!(cold.revoked_grants().contains(&g_sub));
     cold.check_invariants().unwrap();
 
     // Revoke d3, then confirm SetDeviceHost on revoked device fails closed.
@@ -711,15 +610,14 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     pen.rotate_owner(seq_with_grants, BTreeSet::new(), None);
     assert!(pen.state.is_host_active(&d2.pk));
     assert!(pen.state.active_grants().contains_key(&g_root));
-    assert!(pen.state.active_grants().contains_key(&g_sub));
     assert!(!pen.state.revoked_grants().contains(&g_root));
     pen.state.check_invariants().unwrap();
 }
 
 #[test]
 fn unknown_log_op_discriminants_and_extra_keys_fail_closed() {
-    // Unknown discriminants (0, 17, 99) MUST fail closed.
-    for bad_tag in [0u64, 17, 99, 255] {
+    // Unknown and removed Sub-Pen discriminants (0, 5..=8, 17, 99, 255) MUST fail closed.
+    for bad_tag in [0u64, 5, 6, 7, 8, 17, 99, 255] {
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_u64(bad_tag));
         let bytes = encode_canonical_value_int_keys(&map.build()).unwrap();
@@ -1010,20 +908,8 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
     let over_cbor = encode_canonical_value_int_keys(&over_map.build()).unwrap();
     assert!(LogOp::from_canonical_cbor(&over_cbor).is_err());
 
-    // 2. Atomic batch revocation of h1 + h2 + d3 with active RootPen & SubPen grants!
-    let (sub1, _, commit1) = pen.create_subpen("team", h1.pk);
-    let add_h2_sp = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h2.pk,
-        }),
-    );
-    pen.state.apply_entry(add_h2_sp, None).unwrap();
-
+    // 2. Atomic batch revocation of h1 + h2 + d3 with active grants!
     let g_h1_root = pen.issue_root_grant(h1.pk);
-    let g_h1_sub = pen.issue_subpen_grant(h1.pk, sub1, commit1);
     let g_h2_root = pen.issue_root_grant(h2.pk);
     let g_d1_root = pen.issue_root_grant(pen.d1.pk);
 
@@ -1064,13 +950,11 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
         assert!(!pen.state.is_host_active(&rev_pk));
         assert!(pen.state.revoked_pubkeys().contains(&rev_pk));
         assert!(pen.state.quarantined_pins().contains_key(&rev_pk));
-        assert!(!pen.state.subpen_members()[&sub1].contains(&rev_pk));
-        assert!(!pen.state.subpen_admins()[&sub1].contains(&rev_pk));
     }
     // Every grant of h1 and h2 is immediately operationally invalid (B1: raw grants map
     // preserved for v0.2.1 replay compatibility, while is_grant_valid / effective_active_grants /
     // acme_grant_proof_bundle fail closed); d1's grant remains valid!
-    for gid in [g_h1_root, g_h1_sub, g_h2_root] {
+    for gid in [g_h1_root, g_h2_root] {
         let g = &pen.state.active_grants()[&gid];
         assert!(!pen.state.is_grant_valid(g));
         assert!(pen.state.acme_grant_proof_bundle(&gid).is_err());
@@ -1111,7 +995,7 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
 }
 
 #[test]
-fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
+fn relink_and_rotate_owner_atomic_grant_revocation() {
     let mut pen = TestPen::new(true, None);
     let h1 = Dev::new();
     let h1_new = Dev::new();
@@ -1119,57 +1003,11 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
     pen.add_device(&h1, true);
     pen.add_device(&h2, true);
 
-    let (sub1, _, commit1) = pen.create_subpen("alpha", pen.d1.pk);
-    let (sub2, _, commit2) = pen.create_subpen("beta", pen.d1.pk);
-    for (sp, dev_pk) in [(sub1, h1.pk), (sub2, h1.pk), (sub1, h2.pk)] {
-        let e = pen.sign_next(
-            &pen.owner_sk,
-            None,
-            LogOp::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id: sp,
-                device_pubkey: dev_pk,
-            }),
-        );
-        pen.state.apply_entry(e, None).unwrap();
-    }
-
     let g_h1_root = pen.issue_root_grant(h1.pk);
-    let g_h1_sub1 = pen.issue_subpen_grant(h1.pk, sub1, commit1);
-    let g_h1_sub2 = pen.issue_subpen_grant(h1.pk, sub2, commit2);
     let g_h2_root = pen.issue_root_grant(h2.pk);
-    let g_h2_sub1 = pen.issue_subpen_grant(h2.pk, sub1, commit1);
     let seq_before_mutations = pen.state.head_seq();
 
-    // 1. SubPenRemoveMember(sub1, h1) immediately invalidates ONLY h1's sub1 grant
-    //    (B1: raw grants map preserves inert entry for legacy replay compatibility).
-    let rem_h1_sub1 = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h1.pk,
-        }),
-    );
-    pen.state.apply_entry(rem_h1_sub1, None).unwrap();
-    assert!(
-        !pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub1])
-    );
-    assert!(pen.state.acme_grant_proof_bundle(&g_h1_sub1).is_err());
-    assert!(
-        pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h1_root])
-    );
-    assert!(
-        pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub2])
-    );
-    assert!(
-        pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h2_sub1])
-    );
-
-    // 2. Relink(h1 -> h1_new) immediately invalidates all remaining grants of h1!
+    // 1. Relink(h1 -> h1_new) immediately invalidates all grants of h1!
     let new_gmk = Gmk::generate().unwrap();
     let new_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
     let kc = compute_key_commit(
@@ -1221,17 +1059,12 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
         !pen.state
             .is_grant_valid(&pen.state.active_grants()[&g_h1_root])
     );
-    assert!(
-        !pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h1_sub2])
-    );
     assert!(pen.state.acme_grant_proof_bundle(&g_h1_root).is_err());
-    assert!(pen.state.acme_grant_proof_bundle(&g_h1_sub2).is_err());
     assert!(pen.state.is_host_active(&h1_new.pk));
     pen.state.check_invariants().unwrap();
 
-    // 3. RotateOwner rolling back to `seq_before_mutations` while revoking `h2` MUST
-    //    immediately invalidate h2's grants (and all superseded epoch-1 grants)!
+    // 2. RotateOwner rolling back to `seq_before_mutations` while revoking `h2` MUST
+    //    immediately invalidate h2's grant (and all superseded epoch-1 grants)!
     let mut rev_h2 = BTreeSet::new();
     rev_h2.insert(h2.pk);
     pen.rotate_owner(seq_before_mutations, rev_h2, None);
@@ -1240,12 +1073,7 @@ fn relink_subpen_remove_member_and_rotate_owner_atomic_grant_revocation() {
         !pen.state
             .is_grant_valid(&pen.state.active_grants()[&g_h2_root])
     );
-    assert!(
-        !pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h2_sub1])
-    );
     assert!(pen.state.acme_grant_proof_bundle(&g_h2_root).is_err());
-    assert!(pen.state.acme_grant_proof_bundle(&g_h2_sub1).is_err());
     assert_eq!(pen.state.effective_active_grants().count(), 0);
     pen.state.check_invariants().unwrap();
 }
@@ -1290,7 +1118,6 @@ fn owner_ek_directory_sealed_device_add_envelope_and_leak_containment() {
         pen_name: "Home Lab".to_owned(),
         pen_slug: "homelab".to_owned(),
         members: BTreeMap::new(),
-        subpens: BTreeMap::new(),
         shares: BTreeMap::new(),
         pen_slug_binding: None,
         allowed_relay_urls: vec!["https://relay.example.net".to_owned()],
@@ -1903,7 +1730,6 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         pen_name: "Home Lab".to_owned(),
         pen_slug: "homelab".to_owned(),
         members: legacy_members,
-        subpens: BTreeMap::new(),
         shares: BTreeMap::new(),
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
@@ -1922,7 +1748,7 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
 }
 
 #[test]
-fn b1_legacy_log_replay_revoke_device_and_subpen_remove_member_compatibility() {
+fn b1_legacy_log_replay_revoke_device_compatibility() {
     // Regression 1: Base-format (v0.2.1) log:
     //   IssueCertGrant(h) -> RevokeDevice(h) -> EmitCheckpoint
     // Both live replay and checkpoint cold-start MUST PASS while is_grant_valid /
@@ -1970,7 +1796,6 @@ fn b1_legacy_log_replay_revoke_device_and_subpen_remove_member_compatibility() {
                     share_label: "app--homelab",
                     grant_id: g_root,
                     host_pubkey: h.pk,
-                    scope_salt: None,
                 },
                 TEST_GRANT_EXPIRY_UNIX - 1,
             )
@@ -2027,88 +1852,7 @@ fn b1_legacy_log_replay_revoke_device_and_subpen_remove_member_compatibility() {
     assert!(pen.state.apply_entry(e_double_revoke, None).is_err());
     pen.state.check_invariants().unwrap();
 
-    // Regression 3: Base-format log:
-    //   IssueCertGrant(h2, subpen) -> SubPenRemoveMember(subpen, h2) -> EmitCheckpoint -> RevokeGrant(g_sub)
-    let h2 = Dev::new();
-    pen.add_device(&h2, true);
-    let (sub1, salt1, commit1) = pen.create_subpen("ops", pen.d1.pk);
-    let e_add_sp = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h2.pk,
-        }),
-    );
-    pen.state.apply_entry(e_add_sp, None).unwrap();
-    let g_sub = pen.issue_subpen_grant(h2.pk, sub1, commit1);
-    assert!(pen.state.is_grant_valid(&pen.state.active_grants()[&g_sub]));
-    pen.state.acme_grant_proof_bundle(&g_sub).unwrap();
-
-    let e_rem_sp = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h2.pk,
-        }),
-    );
-    pen.state.apply_entry(e_rem_sp, None).unwrap();
-
-    // Immediately invalid for ACME and proof bundles, while raw grants preserves v0.2.1 state!
-    assert!(pen.state.active_grants().contains_key(&g_sub));
-    assert!(!pen.state.revoked_grants().contains(&g_sub));
-    assert!(!pen.state.is_grant_valid(&pen.state.active_grants()[&g_sub]));
-    assert!(
-        pen.state
-            .effective_active_grants()
-            .all(|(&gid, _)| gid != g_sub)
-    );
-    assert!(pen.state.acme_grant_proof_bundle(&g_sub).is_err());
-    assert!(
-        pen.state
-            .verify_acme_grant_at(
-                &AcmeGrantCheck {
-                    group_id: pen.group_id,
-                    bound_pen_slug: "homelab",
-                    share_label: "app--ops--homelab",
-                    grant_id: g_sub,
-                    host_pubkey: h2.pk,
-                    scope_salt: Some(salt1),
-                },
-                TEST_GRANT_EXPIRY_UNIX - 1,
-            )
-            .is_err()
-    );
-
-    // EmitCheckpoint + cold-start PASS cleanly.
-    let (cp2_entry, cp2_blob) = pen.emit_checkpoint();
-    let cold2 = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&pen.genesis),
-        Some(&cp2_entry),
-        Some(&cp2_blob),
-        &pen.state.genesis_hash(),
-        &pen.state.genesis_pk_owner(),
-        1,
-        &[],
-    )
-    .unwrap();
-    cold2.check_invariants().unwrap();
-    assert!(!cold2.is_grant_valid(&cold2.active_grants()[&g_sub]));
-    assert!(cold2.acme_grant_proof_bundle(&g_sub).is_err());
-
-    // Subsequent explicit RevokeGrant(g_sub) PASSES!
-    let e_revoke_sub = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_sub }),
-    );
-    pen.state.apply_entry(e_revoke_sub, None).unwrap();
-    assert!(!pen.state.active_grants().contains_key(&g_sub));
-    assert!(pen.state.revoked_grants().contains(&g_sub));
-    pen.state.check_invariants().unwrap();
-
-    // Regression 4: CheckpointBlob forging an un-evicted grant on an ACTIVE non-host device
+    // Regression 3: CheckpointBlob forging an un-evicted grant on an ACTIVE non-host device
     // (is_host == false) MUST still be rejected fail-closed!
     let g_d1 = pen.issue_root_grant(pen.d1.pk);
     let mut forged_blob = pen.state.build_checkpoint_blob().unwrap();
@@ -2138,464 +1882,4 @@ fn b1_legacy_log_replay_revoke_device_and_subpen_remove_member_compatibility() {
         .is_err(),
         "CheckpointBlob with grant on active non-host device must fail closed"
     );
-}
-
-#[test]
-fn s3_subpen_issue_cert_grant_requires_subpen_membership() {
-    let mut pen = TestPen::new(true, None);
-    let admin = Dev::new();
-    let outsider_host = Dev::new();
-    pen.add_device(&admin, false);
-    pen.add_device(&outsider_host, true);
-
-    let (sub1, salt1, commit1) = pen.create_subpen("ops", admin.pk);
-    assert!(!pen.state.subpen_members()[&sub1].contains(&outsider_host.pk));
-
-    // N1: Legacy v0.2.1 logs may contain Sub-Pen IssueCertGrant entries (signed by Owner or
-    // SubPenAdmin) for a host that is NOT in subpen_members. Layer-0 apply MUST accept them for
-    // replay compatibility WHILE is_grant_valid, effective_active_grants, acme_grant_proof_bundle,
-    // and verify_acme_grant_at ALL reject them fail-closed!
-    let mut legacy_gids = Vec::new();
-    for signer_sk in [&pen.owner_sk, &admin.sk] {
-        let gid = GrantId::generate().unwrap();
-        let legacy_grant = pen.sign_next(
-            signer_sk,
-            None,
-            LogOp::IssueCertGrant(IssueCertGrantOp {
-                grant_id: gid,
-                host_pubkey: outsider_host.pk,
-                scope: CertGrantScope::SubPen {
-                    subpen_id: sub1,
-                    dns_scope_commit: commit1,
-                },
-                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-                ns1_grant_sig: sign_acme_subpen_grant(
-                    signer_sk,
-                    &pen.group_id,
-                    pen.state.owner_epoch(),
-                    &gid,
-                    &outsider_host.pk,
-                    &commit1,
-                    TEST_GRANT_EXPIRY_UNIX,
-                ),
-            }),
-        );
-        pen.state.apply_entry(legacy_grant, None).unwrap();
-        pen.state.check_invariants().unwrap();
-
-        assert!(pen.state.active_grants().contains_key(&gid));
-        assert!(
-            !pen.state.is_grant_valid(&pen.state.active_grants()[&gid]),
-            "non-member Sub-Pen grant MUST be inert before SubPenAddMember"
-        );
-        assert!(
-            pen.state
-                .effective_active_grants()
-                .all(|(&active_id, _)| active_id != gid)
-        );
-        assert!(pen.state.acme_grant_proof_bundle(&gid).is_err());
-        assert!(
-            pen.state
-                .verify_acme_grant_at(
-                    &AcmeGrantCheck {
-                        group_id: pen.group_id,
-                        bound_pen_slug: "homelab",
-                        share_label: "svc--ops--homelab",
-                        grant_id: gid,
-                        host_pubkey: outsider_host.pk,
-                        scope_salt: Some(salt1),
-                    },
-                    TEST_GRANT_EXPIRY_UNIX - 1,
-                )
-                .is_err()
-        );
-        legacy_gids.push(gid);
-    }
-
-    // Adding outsider_host to sub1 makes the Sub-Pen grant operationally valid for ACME.
-    let e_join = pen.sign_next(
-        &admin.sk,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: outsider_host.pk,
-        }),
-    );
-    pen.state.apply_entry(e_join, None).unwrap();
-    for &gid in &legacy_gids {
-        assert!(pen.state.is_grant_valid(&pen.state.active_grants()[&gid]));
-        pen.state.acme_grant_proof_bundle(&gid).unwrap();
-        pen.state
-            .verify_acme_grant_at(
-                &AcmeGrantCheck {
-                    group_id: pen.group_id,
-                    bound_pen_slug: "homelab",
-                    share_label: "svc--ops--homelab",
-                    grant_id: gid,
-                    host_pubkey: outsider_host.pk,
-                    scope_salt: Some(salt1),
-                },
-                TEST_GRANT_EXPIRY_UNIX - 1,
-            )
-            .unwrap();
-    }
-    pen.state.check_invariants().unwrap();
-}
-
-#[derive(Debug)]
-struct GoldenFixtureEntry {
-    seq: u64,
-    op: String,
-    entry_cbor_hex: String,
-    checkpoint_blob_cbor_hex: String,
-}
-
-#[derive(Debug)]
-struct GoldenFixture {
-    pen_slug: String,
-    subpen_slug: String,
-    scope_salt_hex: String,
-    subpen_id_hex: String,
-    group_id_hex: String,
-    genesis_hash_hex: String,
-    genesis_pk_owner_hex: String,
-    host_pubkey_hex: String,
-    grant_id_hex: String,
-    grant_expires_at_unix: i64,
-    entries: Vec<GoldenFixtureEntry>,
-}
-
-fn parse_golden_fixture_json(raw: &str) -> GoldenFixture {
-    fn extract_str(block: &str, key: &str) -> String {
-        let needle = format!("\"{key}\": \"");
-        let start = block
-            .find(&needle)
-            .unwrap_or_else(|| panic!("missing JSON string key {key:?}"))
-            + needle.len();
-        let rest = &block[start..];
-        let end = rest
-            .find('"')
-            .unwrap_or_else(|| panic!("unterminated JSON string for {key:?}"));
-        rest[..end].to_owned()
-    }
-    fn extract_num(block: &str, key: &str) -> i64 {
-        let needle = format!("\"{key}\": ");
-        let start = block
-            .find(&needle)
-            .unwrap_or_else(|| panic!("missing JSON numeric key {key:?}"))
-            + needle.len();
-        let rest = &block[start..];
-        let num_str: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        num_str
-            .parse::<i64>()
-            .unwrap_or_else(|e| panic!("invalid JSON number for {key:?}: {e}"))
-    }
-
-    let entries_marker = "\"entries\": [";
-    let entries_start =
-        raw.find(entries_marker).expect("missing entries array") + entries_marker.len();
-    let header = &raw[..entries_start];
-    let entries_body = &raw[entries_start..];
-    let mut entries = Vec::new();
-    let mut offset = 0usize;
-    while let Some(obj_open) = entries_body[offset..].find('{') {
-        let abs_open = offset + obj_open;
-        let obj_close = entries_body[abs_open..]
-            .find('}')
-            .expect("unterminated entry object");
-        let block = &entries_body[abs_open..abs_open + obj_close + 1];
-        entries.push(GoldenFixtureEntry {
-            seq: extract_num(block, "seq") as u64,
-            op: extract_str(block, "op"),
-            entry_cbor_hex: extract_str(block, "entry_cbor_hex"),
-            checkpoint_blob_cbor_hex: extract_str(block, "checkpoint_blob_cbor_hex"),
-        });
-        offset = abs_open + obj_close + 1;
-    }
-
-    GoldenFixture {
-        pen_slug: extract_str(header, "pen_slug"),
-        subpen_slug: extract_str(header, "subpen_slug"),
-        scope_salt_hex: extract_str(header, "scope_salt_hex"),
-        subpen_id_hex: extract_str(header, "subpen_id_hex"),
-        group_id_hex: extract_str(header, "group_id_hex"),
-        genesis_hash_hex: extract_str(header, "genesis_hash_hex"),
-        genesis_pk_owner_hex: extract_str(header, "genesis_pk_owner_hex"),
-        host_pubkey_hex: extract_str(header, "host_pubkey_hex"),
-        grant_id_hex: extract_str(header, "grant_id_hex"),
-        grant_expires_at_unix: extract_num(header, "grant_expires_at_unix"),
-        entries,
-    }
-}
-
-fn decode_hex_fixed<const N: usize>(hex_str: &str) -> [u8; N] {
-    let bytes = hex::decode(hex_str).expect("valid hex");
-    bytes.try_into().expect("expected fixed length")
-}
-
-#[test]
-fn n1_real_v021_base_17dfd2c_golden_fixtures_replay_and_cold_start() {
-    // Fixture 1: Real v0.2.1 (base commit 17dfd2c) canonical CBOR sequence:
-    //   Genesis -> AddDevice(host) -> IssueCertGrant(Root) -> RevokeDevice(host)
-    //   -> EmitCheckpoint (with CheckpointBlob) -> RevokeGrant
-    let fx1 = parse_golden_fixture_json(include_str!(
-        "testdata/v021_base_17dfd2c_revoke_grant_checkpoint.json"
-    ));
-    assert_eq!(fx1.entries.len(), 6);
-    let fx1_group_id = GroupId(decode_hex_fixed::<32>(&fx1.group_id_hex));
-    let fx1_genesis_hash = EntryHash(decode_hex_fixed::<32>(&fx1.genesis_hash_hex));
-    let fx1_genesis_pk_owner = Ed25519PublicKey(decode_hex_fixed::<32>(&fx1.genesis_pk_owner_hex));
-    let fx1_host_pk = Ed25519PublicKey(decode_hex_fixed::<32>(&fx1.host_pubkey_hex));
-    let fx1_grant_id = GrantId(decode_hex_fixed::<16>(&fx1.grant_id_hex));
-
-    let fx1_decoded: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = fx1
-        .entries
-        .iter()
-        .map(|item| {
-            let entry_bytes = hex::decode(&item.entry_cbor_hex).unwrap();
-            let entry = SignedLogEntry::from_canonical_cbor(&entry_bytes).unwrap();
-            assert_eq!(entry.body.seq, item.seq);
-            let blob = if item.checkpoint_blob_cbor_hex.is_empty() {
-                None
-            } else {
-                let blob_bytes = hex::decode(&item.checkpoint_blob_cbor_hex).unwrap();
-                Some(CheckpointBlob::from_canonical_cbor(&blob_bytes).unwrap())
-            };
-            (entry, blob)
-        })
-        .collect();
-
-    let fx1_genesis = fx1_decoded[0].0.clone();
-    let mut state1 = AuthorityState::from_genesis(fx1_genesis.clone()).unwrap();
-    assert_eq!(state1.group_id(), fx1_group_id);
-    assert_eq!(state1.genesis_hash(), fx1_genesis_hash);
-    assert_eq!(state1.genesis_pk_owner(), fx1_genesis_pk_owner);
-    state1.check_invariants().unwrap();
-
-    for (idx, ((entry, blob), meta)) in fx1_decoded.iter().zip(&fx1.entries).enumerate().skip(1) {
-        state1.apply_entry(entry.clone(), blob.clone()).unwrap();
-        state1.check_invariants().unwrap();
-        match (idx + 1, meta.op.as_str()) {
-            (3, "IssueCertGrant") => {
-                assert!(state1.is_grant_valid(&state1.active_grants()[&fx1_grant_id]));
-                state1.acme_grant_proof_bundle(&fx1_grant_id).unwrap();
-            }
-            (4, "RevokeDevice") | (5, "EmitCheckpoint") => {
-                assert!(state1.active_grants().contains_key(&fx1_grant_id));
-                assert!(!state1.is_grant_valid(&state1.active_grants()[&fx1_grant_id]));
-                assert!(
-                    state1
-                        .effective_active_grants()
-                        .all(|(&gid, _)| gid != fx1_grant_id)
-                );
-                assert!(state1.acme_grant_proof_bundle(&fx1_grant_id).is_err());
-                assert!(
-                    state1
-                        .verify_acme_grant_at(
-                            &AcmeGrantCheck {
-                                group_id: fx1_group_id,
-                                bound_pen_slug: &fx1.pen_slug,
-                                share_label: &format!("app--{}", fx1.pen_slug),
-                                grant_id: fx1_grant_id,
-                                host_pubkey: fx1_host_pk,
-                                scope_salt: None,
-                            },
-                            fx1.grant_expires_at_unix - 1,
-                        )
-                        .is_err()
-                );
-            }
-            (6, "RevokeGrant") => {
-                assert!(!state1.active_grants().contains_key(&fx1_grant_id));
-                assert!(state1.revoked_grants().contains(&fx1_grant_id));
-                assert!(state1.acme_grant_proof_bundle(&fx1_grant_id).is_err());
-            }
-            _ => {}
-        }
-    }
-
-    // Cold-start from CheckpointBlob at seq 5 (RevokeDevice already applied, grant still in raw active_grants)
-    // and replay seq 6 (RevokeGrant) on top!
-    let (cp1_entry, cp1_blob) = &fx1_decoded[4];
-    let mut cold1 = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&fx1_genesis),
-        Some(cp1_entry),
-        cp1_blob.as_ref(),
-        &fx1_genesis_hash,
-        &fx1_genesis_pk_owner,
-        1,
-        &[],
-    )
-    .unwrap();
-    cold1.check_invariants().unwrap();
-    assert!(!cold1.is_grant_valid(&cold1.active_grants()[&fx1_grant_id]));
-    assert!(cold1.acme_grant_proof_bundle(&fx1_grant_id).is_err());
-    cold1.apply_entry(fx1_decoded[5].0.clone(), None).unwrap();
-    cold1.check_invariants().unwrap();
-    assert!(cold1.revoked_grants().contains(&fx1_grant_id));
-
-    // Fixture 2: Real v0.2.1 (base commit 17dfd2c) canonical CBOR sequence:
-    //   Genesis -> AddDevice(host) -> GrantSubPenAdmin(owner/admin)
-    //   -> IssueCertGrant(SubPen, host NOT in subpen_members) -> EmitCheckpoint #1
-    //   -> SubPenAddMember(host) -> SubPenRemoveMember(host) -> EmitCheckpoint #2 -> RevokeGrant
-    let fx2 = parse_golden_fixture_json(include_str!(
-        "testdata/v021_base_17dfd2c_subpen_nonmember_grant.json"
-    ));
-    assert_eq!(fx2.entries.len(), 9);
-    let fx2_group_id = GroupId(decode_hex_fixed::<32>(&fx2.group_id_hex));
-    let fx2_genesis_hash = EntryHash(decode_hex_fixed::<32>(&fx2.genesis_hash_hex));
-    let fx2_genesis_pk_owner = Ed25519PublicKey(decode_hex_fixed::<32>(&fx2.genesis_pk_owner_hex));
-    let fx2_host_pk = Ed25519PublicKey(decode_hex_fixed::<32>(&fx2.host_pubkey_hex));
-    let fx2_grant_id = GrantId(decode_hex_fixed::<16>(&fx2.grant_id_hex));
-    let fx2_subpen_id = SubPenId(decode_hex_fixed::<16>(&fx2.subpen_id_hex));
-    let fx2_salt = ScopeSalt(decode_hex_fixed::<32>(&fx2.scope_salt_hex));
-    let fx2_share_label = format!("app--{}--{}", fx2.subpen_slug, fx2.pen_slug);
-
-    let fx2_decoded: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = fx2
-        .entries
-        .iter()
-        .map(|item| {
-            let entry_bytes = hex::decode(&item.entry_cbor_hex).unwrap();
-            let entry = SignedLogEntry::from_canonical_cbor(&entry_bytes).unwrap();
-            assert_eq!(entry.body.seq, item.seq);
-            let blob = if item.checkpoint_blob_cbor_hex.is_empty() {
-                None
-            } else {
-                let blob_bytes = hex::decode(&item.checkpoint_blob_cbor_hex).unwrap();
-                Some(CheckpointBlob::from_canonical_cbor(&blob_bytes).unwrap())
-            };
-            (entry, blob)
-        })
-        .collect();
-
-    let fx2_genesis = fx2_decoded[0].0.clone();
-    let mut state2 = AuthorityState::from_genesis(fx2_genesis.clone()).unwrap();
-    assert_eq!(state2.group_id(), fx2_group_id);
-    assert_eq!(state2.genesis_hash(), fx2_genesis_hash);
-    assert_eq!(state2.genesis_pk_owner(), fx2_genesis_pk_owner);
-    state2.check_invariants().unwrap();
-
-    let assert_fx2_grant_inert = |st: &AuthorityState, phase: &str| {
-        assert!(
-            st.active_grants().contains_key(&fx2_grant_id),
-            "{phase}: raw active_grants must preserve legacy grant for checkpoint/RevokeGrant compat"
-        );
-        assert!(
-            !st.is_grant_valid(&st.active_grants()[&fx2_grant_id]),
-            "{phase}: non-member Sub-Pen grant MUST be inert"
-        );
-        assert!(
-            st.effective_active_grants()
-                .all(|(&gid, _)| gid != fx2_grant_id),
-            "{phase}: non-member Sub-Pen grant MUST NOT appear in effective_active_grants"
-        );
-        assert!(
-            st.acme_grant_proof_bundle(&fx2_grant_id).is_err(),
-            "{phase}: acme_grant_proof_bundle MUST reject non-member Sub-Pen grant"
-        );
-        assert!(
-            st.verify_acme_grant_at(
-                &AcmeGrantCheck {
-                    group_id: fx2_group_id,
-                    bound_pen_slug: &fx2.pen_slug,
-                    share_label: &fx2_share_label,
-                    grant_id: fx2_grant_id,
-                    host_pubkey: fx2_host_pk,
-                    scope_salt: Some(fx2_salt),
-                },
-                fx2.grant_expires_at_unix - 1,
-            )
-            .is_err(),
-            "{phase}: verify_acme_grant_at MUST reject non-member Sub-Pen grant"
-        );
-    };
-
-    for (idx, ((entry, blob), meta)) in fx2_decoded.iter().zip(&fx2.entries).enumerate().skip(1) {
-        state2.apply_entry(entry.clone(), blob.clone()).unwrap();
-        state2.check_invariants().unwrap();
-        match (idx + 1, meta.op.as_str()) {
-            (4, "IssueCertGrant") => {
-                assert!(!state2.subpen_members()[&fx2_subpen_id].contains(&fx2_host_pk));
-                assert_fx2_grant_inert(&state2, "replay seq 4 (before SubPenAddMember)");
-            }
-            (5, "EmitCheckpoint") => {
-                assert_fx2_grant_inert(&state2, "replay seq 5 (checkpoint #1 before add)");
-            }
-            (6, "SubPenAddMember") => {
-                assert!(state2.subpen_members()[&fx2_subpen_id].contains(&fx2_host_pk));
-                assert!(state2.is_grant_valid(&state2.active_grants()[&fx2_grant_id]));
-                state2.acme_grant_proof_bundle(&fx2_grant_id).unwrap();
-                state2
-                    .verify_acme_grant_at(
-                        &AcmeGrantCheck {
-                            group_id: fx2_group_id,
-                            bound_pen_slug: &fx2.pen_slug,
-                            share_label: &fx2_share_label,
-                            grant_id: fx2_grant_id,
-                            host_pubkey: fx2_host_pk,
-                            scope_salt: Some(fx2_salt),
-                        },
-                        fx2.grant_expires_at_unix - 1,
-                    )
-                    .unwrap();
-            }
-            (7, "SubPenRemoveMember") => {
-                assert!(!state2.subpen_members()[&fx2_subpen_id].contains(&fx2_host_pk));
-                assert_fx2_grant_inert(&state2, "replay seq 7 (after SubPenRemoveMember)");
-            }
-            (8, "EmitCheckpoint") => {
-                assert_fx2_grant_inert(&state2, "replay seq 8 (checkpoint #2 after remove)");
-            }
-            (9, "RevokeGrant") => {
-                assert!(!state2.active_grants().contains_key(&fx2_grant_id));
-                assert!(state2.revoked_grants().contains(&fx2_grant_id));
-                assert!(state2.acme_grant_proof_bundle(&fx2_grant_id).is_err());
-            }
-            _ => {}
-        }
-    }
-
-    // Cold-start from CheckpointBlob #1 (seq 5: BEFORE SubPenAddMember) and replay seq 6..=9.
-    let (cp2a_entry, cp2a_blob) = &fx2_decoded[4];
-    let mut cold2a = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&fx2_genesis),
-        Some(cp2a_entry),
-        cp2a_blob.as_ref(),
-        &fx2_genesis_hash,
-        &fx2_genesis_pk_owner,
-        1,
-        &[],
-    )
-    .unwrap();
-    cold2a.check_invariants().unwrap();
-    assert_fx2_grant_inert(&cold2a, "cold-start checkpoint #1 (before SubPenAddMember)");
-    for (entry, blob) in &fx2_decoded[5..] {
-        cold2a.apply_entry(entry.clone(), blob.clone()).unwrap();
-        cold2a.check_invariants().unwrap();
-    }
-    assert!(cold2a.revoked_grants().contains(&fx2_grant_id));
-
-    // Cold-start from CheckpointBlob #2 (seq 8: AFTER SubPenRemoveMember) and replay seq 9.
-    let (cp2b_entry, cp2b_blob) = &fx2_decoded[7];
-    let mut cold2b = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&fx2_genesis),
-        Some(cp2b_entry),
-        cp2b_blob.as_ref(),
-        &fx2_genesis_hash,
-        &fx2_genesis_pk_owner,
-        1,
-        &[],
-    )
-    .unwrap();
-    cold2b.check_invariants().unwrap();
-    assert_fx2_grant_inert(
-        &cold2b,
-        "cold-start checkpoint #2 (after SubPenRemoveMember)",
-    );
-    cold2b.apply_entry(fx2_decoded[8].0.clone(), None).unwrap();
-    cold2b.check_invariants().unwrap();
-    assert!(cold2b.revoked_grants().contains(&fx2_grant_id));
 }

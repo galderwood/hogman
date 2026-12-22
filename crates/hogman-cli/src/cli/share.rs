@@ -45,7 +45,7 @@ fn effective_cert_wait_timeout() -> Duration {
     DEFAULT_CERT_WAIT_TIMEOUT
 }
 
-/// Resolves `--pen <pen[/subpen]>` via shared default-pen resolution (`#4649`).
+/// Resolves `--pen <pen>` via shared default-pen resolution (`#4649`).
 fn resolve_host_pen_target(
     ctx: &CliContext,
     store: &ClientStore,
@@ -61,14 +61,9 @@ fn resolve_list_pen_target(
     ctx: &CliContext,
     store: &ClientStore,
     pen_arg: Option<&str>,
-) -> anyhow::Result<(String, Option<String>)> {
+) -> anyhow::Result<String> {
     let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
-    if resolved.pen.contains('/') {
-        let parsed = parse_pen_target(&resolved.pen)?;
-        Ok((parsed.pen_slug, parsed.subpen_slug))
-    } else {
-        Ok((resolved.pen, None))
-    }
+    Ok(resolved.pen)
 }
 
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
@@ -197,7 +192,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     let Some(name) = args.name else {
         bail!(
-            "usage: `hogman share <name> <target> [--pen <pen[/subpen]>]` or `hogman share <list|url|pac|add|remove>`"
+            "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|url|pac|add|remove>`"
         );
     };
     let Some(raw_target) = args.target else {
@@ -303,7 +298,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 serde_json::to_string_pretty(&serde_json::json!({
                     "group_id": out.group_id.to_hex(),
                     "pen_slug": out.pen_slug,
-                    "subpen_slug": out.subpen_slug,
                     "slug": out.slug,
                     "fqdn": out.fqdn,
                     "url": out.url,
@@ -356,7 +350,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             serde_json::to_string_pretty(&serde_json::json!({
                 "group_id": out.group_id.to_hex(),
                 "pen_slug": out.pen_slug,
-                "subpen_slug": out.subpen_slug,
                 "slug": out.slug,
                 "fqdn": out.fqdn,
                 "url": out.url,
@@ -460,22 +453,9 @@ pub(super) async fn run_unshare(
 
 async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow::Result<()> {
     match action {
-        ShareCommand::Url {
-            pen,
-            share,
-            subpen,
-            apex,
-        } => {
-            let (pen_slug, subpen_slug) = if pen.contains('/') {
-                if subpen.is_some() {
-                    bail!("specify Sub-Pen either as --pen <pen>/<subpen> OR --subpen, not both");
-                }
-                let parsed = parse_pen_target(&pen)?;
-                (parsed.pen_slug, parsed.subpen_slug)
-            } else {
-                (pen, subpen)
-            };
-            let label = ShareLabel::new(&share, subpen_slug.as_deref(), &pen_slug)?;
+        ShareCommand::Url { pen, share, apex } => {
+            let parsed = parse_pen_target(&pen)?;
+            let label = ShareLabel::new(&share, &parsed.pen_slug)?;
             let fqdn = label.to_fqdn(&apex)?;
             let url = format!("https://{fqdn}/");
             if ctx.json {
@@ -507,7 +487,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             share,
             host_pubkey,
             display_name,
-            subpen,
             grant_id,
             offline,
         } => {
@@ -520,7 +499,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 &share,
                 &host_pubkey,
                 display_name,
-                subpen,
                 grant_id,
                 offline,
                 ctx.allow_insecure_http,
@@ -544,7 +522,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
         ShareCommand::Remove {
             pen,
             share,
-            subpen,
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
@@ -554,7 +531,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 &keychain,
                 &pen,
                 &share,
-                subpen,
                 offline,
                 ctx.allow_insecure_http,
             )
@@ -580,7 +556,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
 
 fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let (pen_sel, subpen_filter) = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
+    let pen_sel = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
     let rec = resolve_pen(&store, &pen_sel)?.clone();
     let now_unix = unix_now_secs();
 
@@ -591,7 +567,6 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     struct ShareListItem {
         share_key: String,
         share_slug: String,
-        subpen_slug: Option<String>,
         fqdn: String,
         url: String,
         display_name: String,
@@ -606,7 +581,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         std::collections::BTreeMap::new();
 
     for r in list_effective_shares(&mut store, &rec.pen_slug)? {
-        let share_key = ShareLabel::new(&r.share_slug, r.subpen_slug.as_deref(), &rec.pen_slug)
+        let share_key = ShareLabel::new(&r.share_slug, &rec.pen_slug)
             .map(|l| l.as_label().to_owned())
             .unwrap_or_else(|_| r.scope_key.clone());
         by_fqdn.insert(
@@ -614,7 +589,6 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
             ShareListItem {
                 share_key,
                 share_slug: r.share_slug,
-                subpen_slug: r.subpen_slug,
                 fqdn: r.fqdn,
                 url: r.url,
                 display_name: r.display_name,
@@ -633,7 +607,6 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         by_fqdn.entry(s.fqdn.clone()).or_insert(ShareListItem {
             share_key: s.share_key,
             share_slug: s.share_slug,
-            subpen_slug: s.subpen_slug,
             fqdn: s.fqdn,
             url: s.url,
             display_name: s.display_name,
@@ -645,13 +618,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         });
     }
 
-    let items: Vec<ShareListItem> = by_fqdn
-        .into_values()
-        .filter(|r| match &subpen_filter {
-            Some(sp) => r.subpen_slug.as_deref() == Some(sp.as_str()),
-            None => true,
-        })
-        .collect();
+    let items: Vec<ShareListItem> = by_fqdn.into_values().collect();
 
     if ctx.json {
         let rows: Vec<serde_json::Value> = items
@@ -669,7 +636,6 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                 serde_json::json!({
                     "share_key": r.share_key,
                     "share_slug": r.share_slug,
-                    "subpen_slug": r.subpen_slug,
                     "fqdn": r.fqdn,
                     "url": r.url,
                     "display_name": r.display_name,

@@ -12,10 +12,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
-    AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, FreshnessAttestation, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair,
-    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SigAlg,
-    SignupAdmissionVoucher, SubPenId, WrapAlg, X25519_KEY_LEN,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+    FreshnessAttestation, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair, LogOp,
+    ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, SigAlg, SignupAdmissionVoucher, WrapAlg,
+    X25519_KEY_LEN,
 };
 
 use crate::{CliError, Result};
@@ -311,25 +311,16 @@ pub const MAX_AUTO_RENEW_AUDIT_ENTRIES: usize = 64;
 /// [`PendingNotice::NewMemberDeviceOverflow`] so no notice is ever silently dropped.
 pub const MAX_PENDING_NOTICES: usize = 256;
 
-/// Builds the canonical anti-hijack share scope key (`"<slug>"` for Root-Pen shares,
-/// `"<subpen>/<slug>"` for Sub-Pen shares).
-pub fn canonical_share_scope_key(subpen_slug: Option<&str>, share_slug: &str) -> String {
-    match subpen_slug {
-        Some(sp) => format!("{sp}/{share_slug}"),
-        None => share_slug.to_owned(),
-    }
+/// Builds the canonical anti-hijack share scope key (`"<slug>"`).
+pub fn canonical_share_scope_key(share_slug: &str) -> String {
+    share_slug.to_owned()
 }
 
-/// Narrow Layer-0 `CertGrant` scope eligible for local `0600` automatic 90-day renewal (`#4416`).
+/// Narrow Layer-0 `CertGrant` scope eligible for local `0600` automatic 90-day renewal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AutoRenewScope {
     RootPen,
-    SubPen {
-        subpen_id: SubPenId,
-        subpen_slug: String,
-        scope_salt: ScopeSalt,
-    },
 }
 
 impl AutoRenewScope {
@@ -337,21 +328,6 @@ impl AutoRenewScope {
     pub fn label(&self) -> String {
         match self {
             Self::RootPen => "root".to_owned(),
-            Self::SubPen { subpen_slug, .. } => format!("subpen:{subpen_slug}"),
-        }
-    }
-
-    /// Returns `true` iff this local scope matches the Layer-0 [`CertGrantScope`].
-    pub fn matches_cert_grant_scope(&self, grant_scope: &CertGrantScope) -> bool {
-        match (self, grant_scope) {
-            (Self::RootPen, CertGrantScope::RootPen) => true,
-            (
-                Self::SubPen { subpen_id, .. },
-                CertGrantScope::SubPen {
-                    subpen_id: g_sp, ..
-                },
-            ) => subpen_id == g_sp,
-            _ => false,
         }
     }
 }
@@ -363,11 +339,11 @@ const fn default_auto_renew_ttl_days() -> u64 {
     DEFAULT_AUTO_RENEW_TTL_DAYS
 }
 
-/// Strictly local `0600` owner/SubPenAdmin auto-renew grant entry (`#4402`, `#4416`, `#4433`).
+/// Strictly local `0600` owner auto-renew grant entry.
 ///
 /// NEVER populated from `hogman-registry` — written strictly by local
-/// owner/SubPenAdmin CLI flows (`approve --server` / `subpen add` for servers unless
-/// `--no-auto-renew` is passed, or explicit `issue-grant --auto-renew` opt-in). Preserves
+/// owner CLI flows (`approve --server` unless `--no-auto-renew` is passed,
+/// or explicit `issue-grant --auto-renew` opt-in). Preserves
 /// the original grant's `ttl_days` (`1..=90`) so renewals never widen short-TTL grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRenewGrantRecord {
@@ -529,8 +505,8 @@ pub struct PenClientRecord {
     /// Monotonic local sequence counter for `hogman share` publications on this host.
     #[serde(default)]
     pub local_host_shares_seq: u64,
-    /// Anti-hijack pin mapping canonical share scope key (`"<slug>"` or `"<subpen>/<slug>"`)
-    /// to its pinned owning `host_pubkey` (`#4395`). Never silently transferred when a host drops a slug.
+    /// Anti-hijack pin mapping canonical share scope key (`"<slug>"`)
+    /// to its pinned owning `host_pubkey`. Never silently transferred when a host drops a slug.
     #[serde(default)]
     pub pinned_share_hosts: BTreeMap<String, Ed25519PublicKey>,
     /// Local-only `0600` auto-renew grant list (`#4402`, `#4416`, `#4433`). Never populated
@@ -867,23 +843,6 @@ impl PenClientRecord {
         self.auto_renew_grants.retain(|g| g.grant_id != *grant_id);
     }
 
-    /// Removes any local auto-renew entry targeting `(host_pubkey, subpen_id)`.
-    pub fn remove_auto_renew_for_host_subpen(
-        &mut self,
-        host_pubkey: &Ed25519PublicKey,
-        subpen_id: &SubPenId,
-    ) {
-        self.auto_renew_grants.retain(|g| {
-            !(g.host_pubkey == *host_pubkey
-                && matches!(
-                    g.scope,
-                    AutoRenewScope::SubPen {
-                        subpen_id: sp_id, ..
-                    } if sp_id == *subpen_id
-                ))
-        });
-    }
-
     /// Enqueues a [`PendingNotice`] deduplicated by identity (`device_pubkey_hex` for
     /// `NewMemberDevice`, singleton for `HostingEnabled`) while bounding `pending_notices` to
     /// [`MAX_PENDING_NOTICES`] by folding excess `NewMemberDevice` entries into
@@ -1003,7 +962,7 @@ impl PenClientRecord {
 
     /// Prunes local `auto_renew_grants` against a verified Layer-0 [`AuthorityState`]:
     /// clears ALL grants if the pen is frozen or `owner_epoch` rotated, and removes any grant
-    /// that was revoked, whose host is no longer active, or whose Sub-Pen no longer exists.
+    /// that was revoked or whose host is no longer active.
     pub fn prune_auto_renew_against_state(&mut self, state: &AuthorityState) {
         if state.is_frozen() || state.is_pending_delete() || state.owner_epoch() != self.owner_epoch
         {
@@ -1020,15 +979,7 @@ impl PenClientRecord {
             let Some(live) = state.active_grants().get(&g.grant_id) else {
                 return false;
             };
-            if !state.is_grant_valid(live)
-                || live.host_pubkey != g.host_pubkey
-                || !g.scope.matches_cert_grant_scope(&live.scope)
-            {
-                return false;
-            }
-            if let AutoRenewScope::SubPen { subpen_id, .. } = &g.scope
-                && !state.subpen_commits().contains_key(subpen_id)
-            {
+            if !state.is_grant_valid(live) || live.host_pubkey != g.host_pubkey {
                 return false;
             }
             true

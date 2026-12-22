@@ -1,6 +1,6 @@
 use super::{
     AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier, SupersededRecord,
-    checked_next, remove_from_all_subpens,
+    checked_next,
 };
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_embedded_freshness_attestation,
@@ -202,15 +202,9 @@ impl AuthorityState {
         // Restore roster from snapshot, atomically revoking stolen device pubkeys.
         let mut restored_active = snap.active_devices;
         let mut restored_revoked = snap.revoked_pubkeys;
-        let mut restored_sp_members = snap.subpen_members;
-        let mut restored_sp_admins = snap.subpen_admins;
-        let mut restored_sp_delegations = snap.subpen_admin_delegations;
         for rev_dev in &op.revoked_device_pubkeys {
             restored_active.remove(rev_dev);
             restored_revoked.insert(*rev_dev);
-            remove_from_all_subpens(&mut restored_sp_members, rev_dev);
-            remove_from_all_subpens(&mut restored_sp_admins, rev_dev);
-            restored_sp_delegations.retain(|&(_, pk), _| pk != *rev_dev);
         }
 
         // Unquarantine restored honest devices; quarantine newly revoked stolen devices.
@@ -266,10 +260,6 @@ impl AuthorityState {
 
         self.active_devices = restored_active;
         self.revoked_pubkeys = restored_revoked;
-        self.subpen_members = restored_sp_members;
-        self.subpen_admins = restored_sp_admins;
-        self.subpen_commits = snap.subpen_commits;
-        self.subpen_admin_delegations = restored_sp_delegations;
         self.grants = snap.grants;
         self.revoked_grants = snap.revoked_grants;
         // Note: `self.ever_grants` is intentionally NOT rolled back so rolled-back
@@ -359,9 +349,6 @@ impl AuthorityState {
         // Active-epoch pk_owner equivocation -> FREEZE pen ONLY when BOTH the
         // existing committed entry at `target_seq` AND the incoming conflicting entry
         // were authored by the active `pk_owner` in the active `owner_epoch` (`#4322 #8`).
-        // If a SubPenAdmin won a 409 race at `target_seq`, a stale replayed `pk_owner`
-        // entry (or a SubPenAdmin entry colliding with an owner/admin winner) returns
-        // `Err(DagError::SequenceConflict)` WITHOUT freezing!
         if !self.frozen
             && target_epoch == self.owner_epoch
             && target_seq > self.last_owner_rot_seq
@@ -369,37 +356,22 @@ impl AuthorityState {
             && candidate.body.sig_alg >= self.min_sig_alg
             && let Some(existing) = self.entries.get(&target_seq)
             && existing.body.owner_epoch == self.owner_epoch
+            && candidate.body.author == self.pk_owner
         {
-            if candidate.body.author == self.pk_owner {
-                if existing.body.author == self.pk_owner {
-                    self.frozen = true;
-                    self.equiv_seq = Some(target_seq);
-                    self.frozen_at_head_seq = Some(self.head_seq);
-                    self.active_equiv_seen = true;
-                    return Ok(EquivocationOutcome::Frozen {
-                        owner_epoch: self.owner_epoch,
-                        seq: target_seq,
-                    });
-                }
-                return Err(DagError::SequenceConflict {
-                    owner_epoch: target_epoch,
+            if existing.body.author == self.pk_owner {
+                self.frozen = true;
+                self.equiv_seq = Some(target_seq);
+                self.frozen_at_head_seq = Some(self.head_seq);
+                self.active_equiv_seen = true;
+                return Ok(EquivocationOutcome::Frozen {
+                    owner_epoch: self.owner_epoch,
                     seq: target_seq,
                 });
             }
-            let is_active_subpen_admin = self
-                .active_devices
-                .get(&candidate.body.author)
-                .is_some_and(|rec| rec.key_alg >= self.min_sig_alg)
-                && self
-                    .subpen_admins
-                    .values()
-                    .any(|admins| admins.contains(&candidate.body.author));
-            if is_active_subpen_admin {
-                return Err(DagError::SequenceConflict {
-                    owner_epoch: target_epoch,
-                    seq: target_seq,
-                });
-            }
+            return Err(DagError::SequenceConflict {
+                owner_epoch: target_epoch,
+                seq: target_seq,
+            });
         }
 
         // Retired-epoch fork -> safely ignored without changing freeze state!

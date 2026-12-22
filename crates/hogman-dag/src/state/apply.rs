@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use super::{
     ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
-    checked_next, remove_from_all_subpens, revoke_all_grants_for_device,
+    checked_next, revoke_all_grants_for_device,
 };
 use crate::acme_proof::{
-    KeyRotationProof, verify_acme_recovery_rotate, verify_embedded_freshness_attestation,
+    KeyRotationProof, verify_acme_recovery_rotate, verify_acme_root_grant,
+    verify_embedded_freshness_attestation,
 };
 use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
 use crate::log::{
-    CheckpointBlob, DeviceRecord, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, SignedLogEntry,
+    CertGrant, CheckpointBlob, DeviceRecord, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, SignedLogEntry,
     next_prefix_chain_hash,
 };
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
@@ -133,18 +134,6 @@ impl AuthorityState {
                 self.apply_revoke_device(entry, hash, floor_at_write, verifier)?
             }
             LogOp::Relink(_) => self.apply_relink(entry, hash, floor_at_write, verifier)?,
-            LogOp::GrantSubPenAdmin(_) => {
-                self.apply_grant_subpen_admin(entry, hash, floor_at_write)?
-            }
-            LogOp::RevokeSubPenAdmin(_) => {
-                self.apply_revoke_subpen_admin(entry, hash, floor_at_write)?
-            }
-            LogOp::SubPenAddMember(_) => {
-                self.apply_subpen_add_member(entry, hash, floor_at_write)?
-            }
-            LogOp::SubPenRemoveMember(_) => {
-                self.apply_subpen_remove_member(entry, hash, floor_at_write)?
-            }
             LogOp::IssueCertGrant(_) => self.apply_issue_cert_grant(entry, hash, floor_at_write)?,
             LogOp::RevokeGrant(_) => self.apply_revoke_grant(entry, hash, floor_at_write)?,
             LogOp::EmitCheckpoint(_) => {
@@ -291,10 +280,6 @@ impl AuthorityState {
             self.active_devices.remove(dev);
             self.revoked_pubkeys.insert(*dev);
             self.quarantined_pins.insert(*dev, self.pk_recovery);
-            remove_from_all_subpens(&mut self.subpen_members, dev);
-            remove_from_all_subpens(&mut self.subpen_admins, dev);
-            self.subpen_admin_delegations
-                .retain(|&(_, pk), _| pk != *dev);
         }
         self.gmk_epoch = gmk_epoch;
         self.max_seen_gmk_epoch = gmk_epoch;
@@ -378,10 +363,6 @@ impl AuthorityState {
         self.active_devices.remove(&old_dev);
         self.revoked_pubkeys.insert(old_dev);
         self.quarantined_pins.insert(old_dev, self.pk_recovery);
-        remove_from_all_subpens(&mut self.subpen_members, &old_dev);
-        remove_from_all_subpens(&mut self.subpen_admins, &old_dev);
-        self.subpen_admin_delegations
-            .retain(|&(_, pk), _| pk != old_dev);
         self.active_devices.insert(new_rec.device_pubkey, new_rec);
         self.gmk_epoch = gmk_epoch;
         self.max_seen_gmk_epoch = gmk_epoch;
@@ -689,12 +670,10 @@ impl AuthorityState {
             rec_mut.is_host = is_host;
         }
         if !is_host {
-            // Atomically invalidate every active CertGrant (RootPen and SubPen) for the
-            // disabled host so `!is_host(d) => no valid CertGrant(d)` holds unconditionally.
+            // Atomically invalidate every active CertGrant for the disabled host so
+            // `!is_host(d) => no valid CertGrant(d)` holds unconditionally.
             revoke_all_grants_for_device(&mut self.grants, &mut self.revoked_grants, &dev);
         }
-        // Enabling (`is_host == true`) updates `rec.is_host` ONLY and NEVER escalates
-        // Sub-Pen membership, Sub-Pen admin roles, or CertGrants.
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }
@@ -867,10 +846,77 @@ impl AuthorityState {
         self.active_devices.remove(&dev);
         self.revoked_pubkeys.insert(dev);
         self.quarantined_pins.insert(dev, self.pk_recovery);
-        remove_from_all_subpens(&mut self.subpen_members, &dev);
-        remove_from_all_subpens(&mut self.subpen_admins, &dev);
-        self.subpen_admin_delegations
-            .retain(|&(_, pk), _| pk != dev);
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_issue_cert_grant(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::IssueCertGrant(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if self.ever_grants.contains(&op.grant_id) {
+            return Err(DagError::InvalidLog(
+                "CertGrant grant_id has already been used and cannot be reused".to_owned(),
+            ));
+        }
+        if op.expires_at_unix <= 0 {
+            return Err(DagError::InvalidLog(
+                "IssueCertGrant expires_at_unix must be > 0".to_owned(),
+            ));
+        }
+        if !self.is_host_active(&op.host_pubkey) {
+            return Err(DagError::InvalidLog(
+                "IssueCertGrant target host_pubkey is not an active compliant host".to_owned(),
+            ));
+        }
+        verify_acme_root_grant(
+            &entry.body.author,
+            &self.group_id,
+            self.owner_epoch,
+            &op.grant_id,
+            &op.host_pubkey,
+            op.expires_at_unix,
+            &op.ns1_grant_sig,
+        )?;
+        let grant = CertGrant {
+            grant_id: op.grant_id,
+            host_pubkey: op.host_pubkey,
+            issuer_pubkey: entry.body.author,
+            owner_epoch: self.owner_epoch,
+            ns1_grant_sig: op.ns1_grant_sig,
+            expires_at_unix: op.expires_at_unix,
+        };
+        self.grants.insert(op.grant_id, grant);
+        self.ever_grants.insert(op.grant_id);
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_revoke_grant(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+    ) -> Result<()> {
+        let LogOp::RevokeGrant(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if !self.grants.contains_key(&op.grant_id) {
+            return Err(DagError::InvalidLog(
+                "RevokeGrant references unknown or already-revoked grant_id".to_owned(),
+            ));
+        }
+        self.grants.remove(&op.grant_id);
+        self.revoked_grants.insert(op.grant_id);
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }

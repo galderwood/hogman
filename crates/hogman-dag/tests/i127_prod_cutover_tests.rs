@@ -13,14 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
     ACME_PEN_SLUG_BINDING_DOMAIN, AcmeGrantProofBundle, AddDeviceOp, AuthorityState, CanonicalCbor,
-    CertGrantScope, CheckpointBlob, DagError, DirectorySnapshot, DirectorySnapshotBody,
-    Ed25519SecretKey, EmitCheckpointOp, EntryHash, FRESHNESS_ATTESTATION_DOMAIN,
-    FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, IssueCertGrantOp,
-    LogOp, PROTOCOL_VERSION, PenSlugBinding, PenSlugBindingStatus, RotateOwnerOp,
-    RotateRecoveryKeyOp, SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry,
-    WrapAlg, acme_pen_slug_binding_payload, compute_key_commit, decrypt_directory,
-    encrypt_directory, encrypt_directory_bytes, freshness_attestation_payload,
+    CheckpointBlob, DagError, DirectorySnapshot, DirectorySnapshotBody, Ed25519SecretKey,
+    EmitCheckpointOp, EntryHash, FRESHNESS_ATTESTATION_DOMAIN, FRESHNESS_MAX_FUTURE_SKEW_SECS,
+    FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId,
+    GroupId, HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, PenSlugBinding,
+    PenSlugBindingStatus, RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedDirectorySnapshot,
+    SignedLogEntry, UnsignedLogEntry, WrapAlg, acme_pen_slug_binding_payload, compute_key_commit,
+    decrypt_directory, encrypt_directory, encrypt_directory_bytes, freshness_attestation_payload,
     genesis_prefix_chain_hash, next_prefix_chain_hash, sign_acme_owner_rotate,
     sign_acme_recovery_rotate, sign_acme_root_grant, sign_device_pop,
     sign_epoch_freshness_attestation, sign_freshness_attestation,
@@ -384,7 +383,6 @@ impl TestPen {
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id,
                 host_pubkey: host_pk,
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: grant_expiry_unix,
                 ns1_grant_sig: sign_acme_root_grant(
                     &self.owner_sk,
@@ -485,20 +483,13 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     assert_eq!(ep2_bundle.freshness_attestation.owner_epoch, 2);
     assert_eq!(ep2_bundle.freshness_attestation.recovery_epoch, 2);
     ep2_bundle
-        .verify_unpinned_no_rollback_protection(
-            &pen.group_id,
-            &grant_ep2,
-            &host_pk,
-            None,
-            Some(now_unix),
-        )
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, Some(now_unix))
         .expect("bundle automatically verifies with embedded Layer-0 freshness attestation");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
         &pen.group_id,
         &grant_ep2,
         &host_pk,
-        None,
         now_unix,
     )
     .expect("verify_acme_grant_proof_bundle_with_freshness succeeds automatically");
@@ -506,27 +497,20 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     // Replacing with head-anchored attestation also verifies.
     ep2_bundle.freshness_attestation = att.clone();
     ep2_bundle
-        .verify_unpinned_no_rollback_protection(
-            &pen.group_id,
-            &grant_ep2,
-            &host_pk,
-            None,
-            Some(now_unix),
-        )
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, Some(now_unix))
         .expect("bundle with head-anchored freshness verifies");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
         &pen.group_id,
         &grant_ep2,
         &host_pk,
-        None,
         now_unix,
     )
     .expect("verify_acme_grant_proof_bundle_with_freshness succeeds");
     // Unpinned verify MUST fail closed when now_unix is None!
     assert!(
         ep2_bundle
-            .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, None)
+            .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None)
             .is_err()
     );
 
@@ -568,7 +552,6 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
             &pen_trunc.group_id,
             &g_trunc,
             &h_trunc.public_key(),
-            None,
             Some(now_unix),
         ),
         Err(DagError::RollbackRejected(_))
@@ -588,7 +571,6 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
                 &pen.group_id,
                 &grant_ep1,
                 &host_pk,
-                None,
                 Some(now_unix)
             )
             .is_err()
@@ -1332,7 +1314,6 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: grant_ep2,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: day_91 + 7 * 86_400,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.owner_sk,
@@ -1355,14 +1336,14 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
     // (`verify_with_freshness` / `verify_freshness_attestation_with_ttl`) still reject expired
     // attestations!
     ep2_bundle
-        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
+        .verify_unpinned_no_rollback_protection(&pen.group_id, &grant_ep2, &host_pk, Some(day_91))
         .expect("R2-C2: AcmeGrantProofBundle::verify_unpinned_no_rollback_protection MUST succeed past Day 90 without rotation");
     ep2_bundle
-        .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, None, day_91, 2, 2)
+        .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, day_91, 2, 2)
         .expect("pinned steady-state verify MUST succeed past Day 90 without offline recovery");
     assert!(
         ep2_bundle
-            .verify_with_freshness(&pen.group_id, &grant_ep2, &host_pk, None, day_91)
+            .verify_with_freshness(&pen.group_id, &grant_ep2, &host_pk, day_91)
             .is_err(),
         "explicit short-lived verify_with_freshness MUST reject expired attestation at Day 91+"
     );
@@ -1384,7 +1365,6 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
                 &pen.group_id,
                 &grant_ep2,
                 &host_pk,
-                None,
                 Some(day_91 + 7 * 86_400),
             )
             .is_err(),
@@ -1392,7 +1372,7 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
     );
     // Pinned verifier at high-water mark (2, 1) MUST reject old epoch-1 bundle even before expiry!
     assert!(matches!(
-        ep1_bundle.verify_pinned(&pen.group_id, &grant_ep1, &host_pk, None, now_unix, 2, 1),
+        ep1_bundle.verify_pinned(&pen.group_id, &grant_ep1, &host_pk, now_unix, 2, 1),
         Err(DagError::RollbackRejected(_))
     ));
 
@@ -1521,10 +1501,6 @@ fn lower_directory_snapshot_legacy_cbor_without_key_6_decodes_cleanly() {
             ciborium::Value::Array(vec![]),
         ),
         (
-            ciborium::Value::Integer(3.into()),
-            ciborium::Value::Array(vec![]),
-        ),
-        (
             ciborium::Value::Integer(4.into()),
             ciborium::Value::Array(vec![]),
         ),
@@ -1617,4 +1593,88 @@ fn slow_clock_device_can_apply_fresh_genesis_rotate_owner_and_rotate_recovery() 
     .expect("slow-clock cold-start replay MUST succeed");
     assert_eq!(cold.owner_epoch(), 2);
     assert_eq!(cold.recovery_epoch(), 2);
+}
+
+#[test]
+fn clean_post_subpen_wire_replays_and_legacy_subpen_keys_or_ops_fail_closed() {
+    use ciborium::Value;
+    use hogman_dag::cbor::encode_canonical_value_int_keys;
+
+    let int_key = |k: u64| Value::Integer(k.into());
+
+    let mut pen = TestPen::new();
+    let (host_sk, _add_host_entry) = pen.add_device(true);
+    let host_pk = host_sk.public_key();
+    pen.issue_root_grant(host_pk, GrantId([0x44; 16]));
+    let grant_seq = pen.state.head_seq();
+    let grant_entry = pen.state.entry(grant_seq).unwrap().clone();
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+
+    // Clean post-Sub-Pen IssueCertGrant + EmitCheckpoint + DirectorySnapshot round-trip and replay cleanly.
+    let grant_cbor = grant_entry.body.op.to_canonical_cbor().unwrap();
+    assert_eq!(
+        LogOp::from_canonical_cbor(&grant_cbor).unwrap(),
+        grant_entry.body.op
+    );
+    let cp_blob_cbor = cp_blob.to_canonical_cbor().unwrap();
+    assert_eq!(
+        CheckpointBlob::from_canonical_cbor(&cp_blob_cbor).unwrap(),
+        cp_blob
+    );
+    let dir = DirectorySnapshot::default();
+    let dir_cbor = dir.to_canonical_cbor().unwrap();
+    assert_eq!(
+        DirectorySnapshot::from_canonical_cbor(&dir_cbor).unwrap(),
+        dir
+    );
+
+    let replayed = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[pen.state.entry(1).unwrap().clone()],
+        Some(&cp_entry),
+        Some(&cp_blob),
+        &pen.genesis_hash,
+        &pen.genesis_pk_owner,
+        1,
+        &[],
+    )
+    .expect("clean post-Sub-Pen spine + checkpoint must replay");
+    assert_eq!(replayed.head_seq(), pen.state.head_seq());
+
+    // Legacy Sub-Pen key 3 (RootPen scope marker `{0: 0}`) on IssueCertGrant must fail closed.
+    let Value::Map(mut grant_map) = grant_entry.body.op.to_cbor_value().unwrap() else {
+        panic!("IssueCertGrant must encode as CBOR map");
+    };
+    grant_map.push((
+        int_key(3),
+        Value::Map(vec![(int_key(0), Value::Integer(0.into()))]),
+    ));
+    let legacy_grant_cbor = encode_canonical_value_int_keys(&Value::Map(grant_map)).unwrap();
+    assert!(matches!(
+        LogOp::from_canonical_cbor(&legacy_grant_cbor),
+        Err(DagError::CanonicalCbor(_))
+    ));
+
+    // Legacy Sub-Pen key 3 (`subpens: []`) on DirectorySnapshot must fail closed.
+    let Value::Map(mut dir_map) = dir.to_cbor_value().unwrap() else {
+        panic!("DirectorySnapshot must encode as CBOR map");
+    };
+    dir_map.push((int_key(3), Value::Array(Vec::new())));
+    let legacy_dir_cbor = encode_canonical_value_int_keys(&Value::Map(dir_map)).unwrap();
+    assert!(matches!(
+        DirectorySnapshot::from_canonical_cbor(&legacy_dir_cbor),
+        Err(DagError::CanonicalCbor(_))
+    ));
+
+    // Legacy Sub-Pen op discriminants 5..=8 must fail closed with DagError::CanonicalCbor.
+    for tag in 5u64..=8 {
+        let legacy_op_cbor = encode_canonical_value_int_keys(&Value::Map(vec![(
+            int_key(0),
+            Value::Integer(tag.into()),
+        )]))
+        .unwrap();
+        assert!(matches!(
+            LogOp::from_canonical_cbor(&legacy_op_cbor),
+            Err(DagError::CanonicalCbor(_))
+        ));
+    }
 }

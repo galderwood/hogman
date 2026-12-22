@@ -539,8 +539,8 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert!(hostd.game_host().has_share(fqdn_game));
 
     // 4. Remove app1 and mc -> reload_shares() unloads app1 cert and removes routes!
-    assert!(file.remove_share("app1", None));
-    assert!(file.remove_share("mcsrv", None));
+    assert!(file.remove_share("app1"));
+    assert!(file.remove_share("mcsrv"));
     file.save_to_file(&shares_path).unwrap();
     assert_eq!(hostd.reload_shares().await.unwrap(), 2);
 

@@ -1,6 +1,6 @@
 //! Comprehensive end-to-end tests for Hogman `v0.2.2` member/device model, owner KEM,
 //! `hogman device add`, `hogman server enable|disable`, uniform `hogman share` hosting gate,
-//! positional `hogman subpen` `--server` isolation, sync notices, and atomic `hogman kick --all`.
+//! sync notices, and atomic `hogman kick --all`.
 
 mod common;
 
@@ -27,12 +27,12 @@ use hogman_cli::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
 };
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CertGrantScope, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
-    HybridKemKeyPair, InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile,
-    PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, SubPenId, UnsignedLogEntry, WrapAlg,
-    compute_key_commit, compute_owner_ek_hash, derive_invite_verify_code, derive_pen_transport_key,
-    encrypt_directory, format_verify_code, parse_invite_token, sign_device_pop, wrap_gmk,
+    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
+    EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair,
+    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
+    derive_invite_verify_code, derive_pen_transport_key, encrypt_directory, format_verify_code,
+    parse_invite_token, sign_device_pop, wrap_gmk,
 };
 
 fn hogman_bin() -> &'static str {
@@ -986,12 +986,12 @@ async fn e2e_device_add_revoked_requester_server_flag_and_name_collision_refused
 // ============================================================================
 // 3. Server enable/disable (with TTY multi-device picker + fingerprints),
 //    uniform `hogman share` hosting gate (`#4669`), sync notices (`#4665` §2–3),
-//    positional `subpen add|remove` `--server` isolation (`#4665` §4),
+//    sync notices, and atomic `hogman kick --all`.
 //    and atomic `hogman kick <handle> --all` (`#4665` §5, `#4680` §4)
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_atomic_kick() {
+async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
     let tmp = make_temp_dir("full-v022");
     let owner_dir = tmp.join("owner");
     let alice1_dir = tmp.join("alice1");
@@ -1148,7 +1148,6 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         false,
         false,
         false,
-        None,
         true,
         &mut approve_io,
     )
@@ -1246,8 +1245,8 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         st_after_enable
             .active_grants()
             .values()
-            .any(|g| g.host_pubkey == alice2_pk && matches!(g.scope, CertGrantScope::RootPen)),
-        "server enable must chain a 90-day Root-Pen CertGrant"
+            .any(|g| g.host_pubkey == alice2_pk),
+        "server enable must chain a 90-day CertGrant"
     );
 
     // 6. `#4665` §3 [MUST]: Sync on `alice-phone` after remote `is_host: false -> true` MUST emit
@@ -1292,178 +1291,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         "local `hogman share` on an enabled host must auto-initialize hostd.json and hostd.key"
     );
 
-    // 7. Positional Sub-Pen isolation (`#4664`, `#4665` §4):
-    //    `alice` owns BOTH personal `alice-laptop` AND server `alice-phone`!
-    let sp = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "create",
-            "v22pen/media",
-        ],
-        None,
-    )
-    .await;
-    let sp_id = SubPenId::from_hex(sp["subpen_id"].as_str().unwrap()).unwrap();
-
-    // `subpen add v22pen/media alice --yes` adds ONLY personal `alice-laptop` (NEVER `alice-phone`, 0 grants)!
-    let add_alice_personal = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "v22pen/media",
-            "alice",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(
-        add_alice_personal["added_devices"],
-        serde_json::json!([alice1_pk.to_hex()])
-    );
-    assert_eq!(
-        add_alice_personal["issued_grants"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0,
-        "#4665 §4 [MUST]: positional handle subpen add MUST issue zero CertGrants"
-    );
-    let st_sp1 = registry.authority_state(gid).unwrap();
-    assert!(st_sp1.subpen_members()[&sp_id].contains(&alice1_pk));
-    assert!(
-        !st_sp1.subpen_members()[&sp_id].contains(&alice2_pk),
-        "#4665 §4 [MUST]: positional handle subpen add MUST NEVER include server devices"
-    );
-
-    // `subpen add v22pen/media --server alice-laptop --yes` (personal device) MUST fail closed!
-    let (bad_srv_sp_ok, _, bad_srv_sp_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "subpen",
-            "add",
-            "v22pen/media",
-            "--server",
-            "alice-laptop",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !bad_srv_sp_ok,
-        "subpen add --server on a personal device MUST fail closed"
-    );
-    assert!(
-        bad_srv_sp_err.contains("is not enabled as a server")
-            && bad_srv_sp_err.contains("hogman server enable"),
-        "expected server-enable guidance, got: {bad_srv_sp_err}"
-    );
-
-    // `subpen add v22pen/media --server alice-phone --yes` authorizes server + scoped Sub-Pen grant!
-    let add_alice_srv = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "v22pen/media",
-            "--server",
-            "alice-phone",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(
-        add_alice_srv["added_devices"],
-        serde_json::json!([alice2_pk.to_hex()])
-    );
-    assert_eq!(add_alice_srv["issued_grants"].as_array().unwrap().len(), 1);
-    let sp_grant_hex = add_alice_srv["issued_grants"][0]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // `subpen remove v22pen/media --server alice-phone --yes` atomically revokes the Sub-Pen grant
-    // while leaving personal `alice-laptop` in the Sub-Pen!
-    let seq_before_sp_rm = registry.authority_state(gid).unwrap().head_seq();
-    let rm_alice_srv = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "remove",
-            "v22pen/media",
-            "--server",
-            "alice-phone",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(
-        rm_alice_srv["revoked_grants"],
-        serde_json::json!([sp_grant_hex])
-    );
-    let st_after_sp_rm = registry.authority_state(gid).unwrap();
-    assert_eq!(
-        st_after_sp_rm.head_seq(),
-        seq_before_sp_rm + 2,
-        "N2: subpen remove must emit explicit RevokeGrant + SubPenRemoveMember (2 ops)"
-    );
-    let sp_grant_id = hogman_dag::GrantId::from_hex(&sp_grant_hex).unwrap();
-    assert!(
-        st_after_sp_rm.revoked_grants().contains(&sp_grant_id),
-        "N2: old Sub-Pen grant must be permanently recorded in revoked_grants"
-    );
-    assert!(
-        st_after_sp_rm.active_grants().get(&sp_grant_id).is_none(),
-        "N2: old Sub-Pen grant must be removed from raw active_grants"
-    );
-    assert!(
-        st_after_sp_rm
-            .acme_grant_proof_bundle(&sp_grant_id)
-            .is_err(),
-        "N2: old Sub-Pen grant must fail acme_grant_proof_bundle"
-    );
-    assert!(st_after_sp_rm.subpen_members()[&sp_id].contains(&alice1_pk));
-    assert!(!st_after_sp_rm.subpen_members()[&sp_id].contains(&alice2_pk));
-
-    // Re-add `alice-phone` to Sub-Pen: prove old `sp_grant_id` STILL fails `acme_grant_proof_bundle`
-    // even after re-adding, then verify `hogman server disable alice alice-phone` revokes BOTH
-    // the Root-Pen grant AND the newly issued Sub-Pen grant (2 total) + clears auto_renew_grants!
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "v22pen/media",
-            "--server",
-            "alice-phone",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    let st_after_readd = registry.authority_state(gid).unwrap();
-    assert!(
-        st_after_readd
-            .acme_grant_proof_bundle(&sp_grant_id)
-            .is_err(),
-        "N2: previously revoked Sub-Pen grant MUST stay permanently invalid even after re-adding server"
-    );
+    // 7. Verify `hogman server disable alice alice-phone` revokes the CertGrant + clears auto_renew_grants!
     let dis_out = run_hogman_json(
         &owner_dir,
         &[
@@ -1479,9 +1307,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
         None,
     )
     .await;
-    // N2: Prior Sub-Pen grant was permanently revoked on `subpen remove`; re-adding issued one
-    // new Sub-Pen grant alongside the Root-Pen grant (2 total), both revoked by SetDeviceHost(false).
-    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 2);
+    assert_eq!(dis_out["revoked_grants"].as_array().unwrap().len(), 1);
     let st_after_dis = registry.authority_state(gid).unwrap();
     assert!(!st_after_dis.is_host_active(&alice2_pk));
     assert!(
@@ -1489,7 +1315,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
             .active_grants()
             .values()
             .any(|g| g.host_pubkey == alice2_pk),
-        "SetDeviceHost(false) must atomically revoke ALL Root-Pen and Sub-Pen grants"
+        "SetDeviceHost(false) must atomically revoke ALL grants for the disabled host"
     );
     let owner_store_dis = ClientStore::open(owner_dir.clone()).unwrap();
     assert!(
@@ -1650,7 +1476,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_subpen_isolation_and_
 }
 
 #[tokio::test]
-async fn e2e_server_and_subpen_disambiguation_edge_cases() {
+async fn e2e_server_disambiguation_edge_cases() {
     let tmp = make_temp_dir("disambig");
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
@@ -1682,101 +1508,16 @@ async fn e2e_server_and_subpen_disambiguation_edge_cases() {
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
     // Enroll two server-only members sharing the SAME device_name ("nas-box").
-    let (_, bob_pk) = enroll_new_member(
+    let (_, _bob_pk) = enroll_new_member(
         &owner_dir, &bob_dir, "edgepen", &reg_url, "bob", "nas-box", true,
     )
     .await;
-    let (_, carol_pk) = enroll_new_member(
+    let (_, _carol_pk) = enroll_new_member(
         &owner_dir, &carol_dir, "edgepen", &reg_url, "carol", "nas-box", true,
     )
     .await;
 
-    // Create Sub-Pen `edgepen/lab`.
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "create",
-            "edgepen/lab",
-        ],
-        None,
-    )
-    .await;
-
-    // 1. Server-only handle `bob`: `subpen add edgepen/lab bob --yes` MUST fail closed instructing `--server <device>`!
-    let (srv_only_ok, _, srv_only_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "subpen",
-            "add",
-            "edgepen/lab",
-            "bob",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !srv_only_ok,
-        "server-only handle must fail closed on positional subpen add"
-    );
-    assert!(
-        srv_only_err.contains("--server"),
-        "expected --server hint for server-only handle, got: {srv_only_err}"
-    );
-
-    // 2. Ambiguous `--server nas-box` across bob and carol MUST fail closed with fingerprints + 64-hex pubkeys!
-    let (ambig_srv_ok, _, ambig_srv_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "subpen",
-            "add",
-            "edgepen/lab",
-            "--server",
-            "nas-box",
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !ambig_srv_ok,
-        "ambiguous --server name across members must fail closed"
-    );
-    assert!(
-        ambig_srv_err.contains(&format_short_device_fingerprint(&bob_pk))
-            && ambig_srv_err.contains(&format_short_device_fingerprint(&carol_pk))
-            && ambig_srv_err.contains(&bob_pk.to_hex()),
-        "ambiguous --server error must display fingerprints and 64-hex pubkeys, got: {ambig_srv_err}"
-    );
-
-    // Passing exact 64-hex pubkey resolves cleanly!
-    let exact_add = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "subpen",
-            "add",
-            "edgepen/lab",
-            "--server",
-            &bob_pk.to_hex(),
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(
-        exact_add["added_devices"],
-        serde_json::json!([bob_pk.to_hex()])
-    );
-    assert_eq!(exact_add["issued_grants"].as_array().unwrap().len(), 1);
-
-    // 3. Colliding legacy device names under one member (`alice` having two devices named
+    // Colliding legacy device names under one member (`alice` having two devices named
     //    `workstation` in DirectorySnapshot) -> non-TTY `server enable alice workstation` fails
     //    closed showing fingerprints & 64-hex pubkeys, and exact 64-hex succeeds!
     let (_, alice1_pk) = enroll_new_member(

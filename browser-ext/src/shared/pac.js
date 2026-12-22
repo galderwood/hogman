@@ -13,7 +13,6 @@ import {
   V2_PEN_SLUG_RE,
   V2_RESERVED_SHARE_SLUGS,
   V2_SHARE_SLUG_RE,
-  V2_SUBPEN_SLUG_RE,
   ZONE_SUFFIX,
 } from "./constants.js";
 
@@ -49,12 +48,8 @@ export function isValidV2ShareSlug(slug) {
   return true;
 }
 
-export function isValidV2SubPenSlug(slug) {
-  return typeof slug === "string" && !slug.includes("--") && V2_SUBPEN_SLUG_RE.test(slug);
-}
-
 // Validates a Hogman V2 flattened single DNS label:
-//   <share>--<pen> or <share>--<subpen>--<pen>
+//   <share>--<pen>
 // Rejects dots, wildcards, >63 chars, reserved share slugs, and `--` inside any slug.
 export function isValidV2ShareLabel(label) {
   if (typeof label !== "string" || label.length === 0 || label.length > 63) {
@@ -67,20 +62,13 @@ export function isValidV2ShareLabel(label) {
   if (parts.length === 2) {
     return isValidV2ShareSlug(parts[0]) && isValidV2PenSlug(parts[1]);
   }
-  if (parts.length === 3) {
-    return (
-      isValidV2ShareSlug(parts[0]) &&
-      isValidV2SubPenSlug(parts[1]) &&
-      isValidV2PenSlug(parts[2])
-    );
-  }
   return false;
 }
 
 // Matches a V2 flattened single-label share FQDN strictly belonging to (penSlug, apex):
 // - Rejects any `.` before `.${apex}` (e.g. `a.b--bar.<apex>` -> false)
 // - Enforces exact `--${penSlug}.${apex}` suffix (e.g. `app--foobar.<apex>` never matches `bar`)
-// - Validates the single-label share/subpen/pen grammar.
+// - Validates the single-label share/pen grammar.
 export function matchV2FlattenedHost(rawHost, penSlug, apex = ZONE_SUFFIX) {
   const host = normalizeHost(rawHost);
   const normApex = normalizeHost(apex);
@@ -231,28 +219,16 @@ export function sanitizeNativeShares(rawShares, penSlug, apex = ZONE_SUFFIX) {
 
     const label = rawHost.slice(0, rawHost.length - apexSuffix.length);
     const parts = label.split("--");
-    const urlShare = parts[0];
-    const urlSubpen = parts.length === 3 ? parts[1] : "";
-    const urlPen = parts[parts.length - 1];
-    if (urlPen !== pen || !isValidV2ShareSlug(urlShare)) {
+    if (parts.length !== 2) {
       continue;
     }
-    if (urlSubpen && !isValidV2SubPenSlug(urlSubpen)) {
+    const urlShare = parts[0];
+    const urlPen = parts[1];
+    if (urlPen !== pen || !isValidV2ShareSlug(urlShare)) {
       continue;
     }
 
     if (typeof item.name !== "string" || item.name !== urlShare) {
-      continue;
-    }
-
-    let subpen = "";
-    if (item.subpen != null && item.subpen !== "") {
-      if (typeof item.subpen !== "string" || !isValidV2SubPenSlug(item.subpen)) {
-        continue;
-      }
-      subpen = item.subpen;
-    }
-    if (subpen !== urlSubpen) {
       continue;
     }
 
@@ -268,15 +244,11 @@ export function sanitizeNativeShares(rawShares, penSlug, apex = ZONE_SUFFIX) {
     if (seenUrls.has(item.url)) continue;
     seenUrls.add(item.url);
 
-    const share = {
+    out.push({
       name: urlShare,
       display_name: displayName,
       url: item.url,
-    };
-    if (subpen) {
-      share.subpen = subpen;
-    }
-    out.push(share);
+    });
   }
 
   return { shares: out, omitted: false, shareCount: out.length };
@@ -454,12 +426,11 @@ export function computeEffectiveRoutes(pens, profilePrefs = {}) {
 }
 
 // buildPACScript generates a pure-data, fail-closed V2 PAC script in memory.
-// Routes only valid single-label `<share>--<pen>.<apex>` and
-// `<share>--<subpen>--<pen>.<apex>` hosts to ephemeral loopback ports
-// (1024..65535), strictly rejecting any `.` before `.<apex>`, reserved share
-// slugs, and partial pen suffixes such as `app--foobar.<apex>` against pen
-// `bar`. Never interpolates raw strings as JS code, never uses dnsResolve(),
-// and never appends "; DIRECT".
+// Routes only valid single-label `<share>--<pen>.<apex>` hosts to ephemeral
+// loopback ports (1024..65535), strictly rejecting any `.` before `.<apex>`,
+// reserved share slugs, and partial pen suffixes such as `app--foobar.<apex>`
+// against pen `bar`. Never interpolates raw strings as JS code, never uses
+// dnsResolve(), and never appends "; DIRECT".
 export function buildPACScript(routes = {}) {
   const safeInput = routes && typeof routes === "object" ? routes : {};
   const zones = Object.keys(safeInput).sort((a, b) => (b.length - a.length) || a.localeCompare(b));
@@ -485,7 +456,6 @@ export function buildPACScript(routes = {}) {
     `var V2_ROUTES = ${JSON.stringify(v2Routes)};`,
     `var V2_RESERVED = ${JSON.stringify(V2_RESERVED_SHARE_SLUGS)};`,
     `var SHARE_RE = ${V2_SHARE_SLUG_RE.toString()};`,
-    `var SUBPEN_RE = ${V2_SUBPEN_SLUG_RE.toString()};`,
     `var FAIL_CLOSED = ${JSON.stringify(FAIL_CLOSED_PROXY)};`,
     "function FindProxyForURL(url, host) {",
     '  host = String(host || "").toLowerCase().replace(/\\.+$/, "");',
@@ -498,13 +468,12 @@ export function buildPACScript(routes = {}) {
     "        if (label.length >= sfx.length + 3 && label.slice(-sfx.length) === sfx) {",
     "          var prefix = label.slice(0, label.length - sfx.length);",
     '          var parts = prefix.split("--");',
-    "          if (parts.length !== 1 && parts.length !== 2) return FAIL_CLOSED;",
+    "          if (parts.length !== 1) return FAIL_CLOSED;",
     "          var share = parts[0];",
     '          if (!SHARE_RE.test(share) || share.slice(0, 2) === "ns") return FAIL_CLOSED;',
     "          for (var k = 0; k < V2_RESERVED.length; k++) {",
     "            if (share === V2_RESERVED[k]) return FAIL_CLOSED;",
     "          }",
-    "          if (parts.length === 2 && !SUBPEN_RE.test(parts[1])) return FAIL_CLOSED;",
     "          return V2_ROUTES[V2_PENS[j]];",
     "        }",
     "      }",
@@ -518,7 +487,7 @@ export function buildPACScript(routes = {}) {
 }
 
 // isKnownPenHost reports whether rawHost matches a V2 flattened single-label
-// share host (`<share>--<pen>.<apex>` or `<share>--<subpen>--<pen>.<apex>`)
+// share host (`<share>--<pen>.<apex>`)
 // for a pen already present in routes.
 export function isKnownPenHost(rawHost, routes = {}) {
   const host = normalizeHost(rawHost);

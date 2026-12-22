@@ -198,31 +198,6 @@ button:disabled {
   background: #dcfce7;
   color: #166534;
 }
-.subpen-group + .subpen-group {
-  margin-top: 16px;
-}
-.subpen-heading {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 8px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #52525b;
-}
-.subpen-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: 0;
-  background: #e4e4e7;
-  color: #3f3f46;
-}
 .card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
@@ -320,8 +295,6 @@ code {
   .pen-section { background: #18181b; border-color: #27272a; }
   .pen-section-hdr { border-color: #27272a; }
   .pill-active { background: #14532d; color: #bbf7d0; }
-  .subpen-heading { color: #a1a1aa; }
-  .subpen-badge { background: #27272a; color: #d4d4d8; }
   .share-card { background: #202024; border-color: #2e2e33; }
   .share-card:hover { background: #1e293b; border-color: #60a5fa; }
   .card-title { color: #93c5fd; }

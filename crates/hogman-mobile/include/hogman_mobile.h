@@ -58,7 +58,7 @@ typedef enum HogmanEventKind {
 
 /**
  * Opaque handle owning the Hogman V2 VPN-free mobile runtime (capped Tokio
- * worker pool, lazy per-active-pen iroh endpoints, and per-(pen_id, subpen_id)
+ * worker pool, lazy per-active-pen iroh endpoints, and per-pen
  * loopback blind CONNECT SNI-pinning proxy listeners).
  */
 typedef struct HogmanMobileHandle HogmanMobileHandle;
@@ -134,7 +134,7 @@ void hogman_mobile_destroy(HogmanMobileHandle *handle);
  * ============================================================================ */
 
 /**
- * Starts a per-`(pen_id, subpen_id)` loopback blind `CONNECT` proxy listener
+ * Starts a per-pen loopback blind `CONNECT` proxy listener
  * (`127.0.0.1:<port>`) and lazily activates the pen's `iroh` endpoint.
  *
  * - `handle`: Non-null runtime handle.
@@ -203,7 +203,7 @@ int32_t hogman_mobile_switch_active_pen(
 
 /**
  * Transitions `scope_id` into Quarantined state upon remote kick
- * (`RevokeDevice(self)`) or Sub-Pen kick (`SubPenRemoveMember`):
+ * (`RevokeDevice(self)`):
  * - Immediately tears down affected loopback listener(s) and active tunnels.
  * - Explicitly zeroizes in-memory `GMK`.
  * - Fires `HOGMAN_EVENT_SCOPE_QUARANTINED` so Swift/Kotlin destroys live
@@ -218,10 +218,9 @@ int32_t hogman_mobile_quarantine_scope(
 
 /**
  * Transitions an entire pen (identified by its 64-character hex `GroupID`)
- * into Quarantined state, even when no root-pen scope is active or only
- * Sub-Pen scopes are running:
- * - Immediately tears down all active loopback listeners for the pen and its
- *   Sub-Pen scopes and shuts down the pen's `iroh` endpoint.
+ * into Quarantined state, even when no scope is currently active:
+ * - Immediately tears down all active loopback listeners for the pen and shuts
+ *   down the pen's `iroh` endpoint.
  * - Explicitly zeroizes in-memory pen and scope `GMK`s.
  * - Fires `HOGMAN_EVENT_SCOPE_QUARANTINED` so Swift/Kotlin destroys live
  *   WebViews and purges `WKWebsiteDataStore` / `Profile` caches.

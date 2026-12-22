@@ -163,8 +163,6 @@ impl TestLayer0Pen {
             scope_id: None,
             pen_id: self.pen_id,
             pen_slug: pen_slug.to_owned(),
-            subpen_id: None,
-            subpen_slug: None,
             pen_apex: "pens.example".to_owned(),
             transport_secret_key_hex: hex::encode(self.mobile_sk.as_bytes()),
             pk_recovery: self.rec_bundle.pk_recovery,
@@ -237,8 +235,6 @@ fn test_scope_config(pen_id: GroupId, pen_slug: &str) -> ScopeStartConfig {
         scope_id: None,
         pen_id,
         pen_slug: pen_slug.to_owned(),
-        subpen_id: None,
-        subpen_slug: None,
         pen_apex: "pens.example".to_owned(),
         transport_secret_key_hex: hex::encode(sk.as_bytes()),
         pk_recovery: rec.public_key(),
@@ -807,8 +803,8 @@ impl hogman_dag::EntryVerifier for PermissiveAlgTestVerifier {
 fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation_or_alg_floor_drops()
  {
     use hogman_dag::{
-        CertGrantScope, CheckpointBlob, EmitCheckpointOp, GrantId, IssueCertGrantOp,
-        RaiseAlgFloorOp, RevokeGrantOp, sign_acme_root_grant,
+        CheckpointBlob, EmitCheckpointOp, GrantId, IssueCertGrantOp, RaiseAlgFloorOp,
+        RevokeGrantOp, sign_acme_root_grant,
     };
 
     let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
@@ -886,7 +882,6 @@ fn security_preaudit_h2_rejects_forged_prev_checkpoint_and_same_epoch_revocation
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,

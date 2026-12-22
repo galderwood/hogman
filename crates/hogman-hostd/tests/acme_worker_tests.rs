@@ -15,12 +15,10 @@ use std::time::Duration;
 use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
 use hogman_acme::{AcmeStorage, HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
 use hogman_dag::{
-    AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId,
-    HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, ScopeSalt, SigAlg, SignedLogEntry,
-    SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit,
-    encrypt_directory, sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant,
-    sign_device_pop, wrap_gmk,
+    AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+    GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION,
+    SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+    sign_acme_root_grant, sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::acl::AclController;
 use hogman_hostd::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
@@ -356,7 +354,7 @@ struct MockNs1State {
     now_unix: Arc<AtomicI64>,
     seen_nonces: HashSet<String>,
     active_txt: HashMap<String, String>,
-    seen_grants: Vec<(String, String, Option<String>)>,
+    seen_grants: Vec<(String, String)>,
     present_count: usize,
     delete_count: usize,
     issued_fqdns: Vec<String>,
@@ -415,11 +413,8 @@ impl MockNs1Server {
                 if !st.seen_nonces.insert(auth.nonce.clone()) {
                     return Err("replayed nonce".into());
                 }
-                st.seen_grants.push((
-                    auth.grant_id.clone(),
-                    auth.signer_pubkey.clone(),
-                    auth.scope_salt.clone(),
-                ));
+                st.seen_grants
+                    .push((auth.grant_id.clone(), auth.signer_pubkey.clone()));
                 Ok(())
             };
 
@@ -834,10 +829,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
     fs::write(stale_dir.join("meta.json"), b"{}").unwrap();
 
     let root_fqdn = "app--mypen.pens.example";
-    let subpen_fqdn = "dash--ops--mypen.pens.example";
     let game_fqdn = "mc--mypen.pens.example";
-    let subpen_id = SubPenId([0x55; 16]);
-    let scope_salt = ScopeSalt([0x99; 32]);
 
     let shares = vec![
         ShareConfig {
@@ -845,20 +837,6 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
-                upstream_host: None,
-            },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
-        },
-        ShareConfig {
-            fqdn: subpen_fqdn.to_owned(),
-            scope: ShareScope::SubPen {
-                subpen_id,
-                subpen_slug: "ops".to_owned(),
-                scope_salt: Some(scope_salt),
-            },
-            target: UpstreamTarget::Http {
-                url: Url::parse("http://127.0.0.1:8081").unwrap(),
                 upstream_host: None,
             },
             identity_headers: IdentityHeaderConfig::default(),
@@ -931,7 +909,6 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
         "missing grant MUST NOT write retry.json backoff"
     );
     assert!(!cert_resolver.has_cert(root_fqdn));
-    assert!(!cert_resolver.has_cert(subpen_fqdn));
 
     // Phase 2: Dynamically apply Root-Pen IssueCertGrant -> immediate wakeup & live hot-reload!
     let now_val = now_unix.load(Ordering::SeqCst);
@@ -951,7 +928,6 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -983,126 +959,32 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
         !cert_resolver.has_cert(game_fqdn),
         "UpstreamTarget::Game shares MUST NEVER receive ACME TLS certs"
     );
-    assert!(
-        !cert_resolver.has_cert(subpen_fqdn),
-        "Sub-Pen share must still wait for Sub-Pen CertGrant"
-    );
-    assert!(
-        !storage_dir.join("retry.json").exists(),
-        "Sub-Pen share waiting for grant must NOT write retry.json"
-    );
 
-    // Phase 3: Dynamically establish Sub-Pen commitment + issue Sub-Pen CertGrant!
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: mirror_state.head_seq() + 1,
-        prev_hash: mirror_state.head_hash(),
-        owner_epoch: mirror_state.owner_epoch(),
-        recovery_epoch: mirror_state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                mirror_state.owner_epoch(),
-                &subpen_id,
-                &host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    mirror_state.apply_entry(grant_admin.clone(), None).unwrap();
-    acl.apply_log_entry(grant_admin, None).await.unwrap();
-
-    let sub_grant_id = GrantId([0xB2; 16]);
-    let sub_exp = now_val + 86_400;
-    let issue_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: mirror_state.head_seq() + 1,
-        prev_hash: mirror_state.head_hash(),
-        owner_epoch: mirror_state.owner_epoch(),
-        recovery_epoch: mirror_state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: sub_grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: sub_exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &owner_sk,
-                &group_id,
-                mirror_state.owner_epoch(),
-                &sub_grant_id,
-                &host_pk,
-                &dns_scope_commit,
-                sub_exp,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    mirror_state.apply_entry(issue_sub.clone(), None).unwrap();
-    acl.apply_log_entry(issue_sub, None).await.unwrap();
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !cert_resolver.has_cert(subpen_fqdn)
-            || ns1.state.lock().unwrap().issued_fqdns.len() < 2
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("state_rev_rx wakeup must issue and hot-reload Sub-Pen cert with scope_salt");
-
-    // Verify 1 LE account per hostd, immediate TXT cleanup, and exact ns1 grants/salts.
+    // Verify 1 LE account per hostd, immediate TXT cleanup, and exact ns1 grant.
     {
         let acme_st = acme.state.lock().unwrap();
         assert_eq!(
             acme_st.account_count, 1,
             "ONE CertManager must reuse a single LE account across all shares"
         );
-        assert_eq!(acme_st.order_count, 2);
-        assert_eq!(acme_st.txt_seen_at_validation.len(), 2);
+        assert_eq!(acme_st.order_count, 1);
+        assert_eq!(acme_st.txt_seen_at_validation.len(), 1);
     }
     {
         let ns1_st = ns1.state.lock().unwrap();
-        assert_eq!(ns1_st.present_count, 2);
-        assert_eq!(ns1_st.delete_count, 2);
+        assert_eq!(ns1_st.present_count, 1);
+        assert_eq!(ns1_st.delete_count, 1);
         assert!(
             ns1_st.active_txt.is_empty(),
             "all DNS-01 TXT records must be immediately deleted after validation"
         );
         assert!(ns1_st.issued_fqdns.contains(&root_fqdn.to_owned()));
-        assert!(ns1_st.issued_fqdns.contains(&subpen_fqdn.to_owned()));
         assert!(
             ns1_st
                 .seen_grants
                 .iter()
-                .any(|(gid, _, salt)| gid == &root_grant_id.to_hex() && salt.is_none()),
-            "Root-Pen ns1 auth must carry Root-Pen grant_id and scope_salt=None"
-        );
-        assert!(
-            ns1_st.seen_grants.iter().any(|(gid, _, salt)| {
-                gid == &sub_grant_id.to_hex() && salt.as_deref() == Some(&scope_salt.to_hex())
-            }),
-            "Sub-Pen ns1 auth must carry Sub-Pen grant_id and exact scope_salt hex"
+                .any(|(gid, _)| gid == &root_grant_id.to_hex()),
+            "Root-Pen ns1 auth must carry Root-Pen grant_id"
         );
     }
     assert!(!cert_resolver.has_cert(game_fqdn));
@@ -1145,7 +1027,6 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: gid,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -1344,7 +1225,6 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: gid,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -1503,7 +1383,6 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: gid,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -1537,8 +1416,6 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
 
 #[tokio::test]
 async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_without_retry_backoff() {
-    use hogman_dag::RevokeGrantOp;
-
     let pki = Arc::new(TestPki::new("a2-unload-cert"));
     let storage_dir = pki.temp_dir.join("acme-storage");
     let now_unix = Arc::new(AtomicI64::new(
@@ -1554,15 +1431,12 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     let (group_id, mut mirror_state) = make_test_pen(&owner_sk, &host_sk);
 
     let root_fqdn = "app--mypen.pens.example";
-    let subpen_fqdn = "dash--ops--mypen.pens.example";
-    let subpen_id = SubPenId([0x66; 16]);
-    let scope_salt = ScopeSalt([0x77; 32]);
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+    let short_fqdn = "dash--mypen.pens.example";
 
-    // Establish Sub-Pen delegation and issue both Root-Pen and short-TTL Sub-Pen grants.
+    // Issue a short-TTL grant (2s) so the worker automatically wakes on grant expiry after mock clock advances.
     let now_val = now_unix.load(Ordering::SeqCst);
     let root_grant_id = GrantId([0xD1; 16]);
-    let root_exp = now_val + 86_400;
+    let root_exp = now_val + 2;
     let issue_root = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -1577,7 +1451,6 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -1592,72 +1465,6 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     .sign(&owner_sk)
     .unwrap();
     mirror_state.apply_entry(issue_root, None).unwrap();
-
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: mirror_state.head_seq() + 1,
-        prev_hash: mirror_state.head_hash(),
-        owner_epoch: mirror_state.owner_epoch(),
-        recovery_epoch: mirror_state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                mirror_state.owner_epoch(),
-                &subpen_id,
-                &host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    mirror_state.apply_entry(grant_admin, None).unwrap();
-
-    let sub_grant_id = GrantId([0xD2; 16]);
-    // Short 2-second TTL so the worker automatically wakes on grant expiry after mock clock advances.
-    let sub_exp = now_val + 2;
-    let issue_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: mirror_state.head_seq() + 1,
-        prev_hash: mirror_state.head_hash(),
-        owner_epoch: mirror_state.owner_epoch(),
-        recovery_epoch: mirror_state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: sub_grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: sub_exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &owner_sk,
-                &group_id,
-                mirror_state.owner_epoch(),
-                &sub_grant_id,
-                &host_pk,
-                &dns_scope_commit,
-                sub_exp,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    mirror_state.apply_entry(issue_sub, None).unwrap();
 
     let acl = test_pinned_acl(mirror_state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
@@ -1677,12 +1484,8 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
             set_cookie_guard: SetCookieGuardMode::Strip,
         },
         ShareConfig {
-            fqdn: subpen_fqdn.to_owned(),
-            scope: ShareScope::SubPen {
-                subpen_id,
-                subpen_slug: "ops".to_owned(),
-                scope_salt: Some(scope_salt),
-            },
+            fqdn: short_fqdn.to_owned(),
+            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8081").unwrap(),
                 upstream_host: None,
@@ -1726,84 +1529,39 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
 
     // Wait for BOTH certs to be issued and hot-loaded into ShareCertResolver + disk storage.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !cert_resolver.has_cert(root_fqdn) || !cert_resolver.has_cert(subpen_fqdn) {
+        while !cert_resolver.has_cert(root_fqdn) || !cert_resolver.has_cert(short_fqdn) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("both Root-Pen and Sub-Pen certs must be issued initially");
+    .expect("both certs must be issued initially");
 
     let storage = AcmeStorage::open(&storage_dir).unwrap();
     assert!(storage.load_cert(root_fqdn).unwrap().is_some());
-    assert!(storage.load_cert(subpen_fqdn).unwrap().is_some());
+    assert!(storage.load_cert(short_fqdn).unwrap().is_some());
     assert!(
         storage_dir.join("account-le.json").exists(),
         "CA account key file must exist after issuance"
     );
 
-    // Phase 1: Apply RevokeGrant for Root-Pen grant -> immediate wakeup via state_rev_rx
-    // removes Root-Pen cert from BOTH ShareCertResolver AND disk storage without touching
-    // Sub-Pen cert, CA account key, or writing retry.json!
-    let revoke_root = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: mirror_state.head_seq() + 1,
-        prev_hash: mirror_state.head_hash(),
-        owner_epoch: mirror_state.owner_epoch(),
-        recovery_epoch: mirror_state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::RevokeGrant(RevokeGrantOp {
-            grant_id: root_grant_id,
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    mirror_state.apply_entry(revoke_root.clone(), None).unwrap();
-    acl.apply_log_entry(revoke_root, None).await.unwrap();
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while cert_resolver.has_cert(root_fqdn) || storage.load_cert(root_fqdn).unwrap().is_some() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("RevokeGrant MUST immediately unload Root-Pen cert from ShareCertResolver and disk");
-
-    assert!(!cert_resolver.has_cert(root_fqdn));
-    assert!(storage.load_cert(root_fqdn).unwrap().is_none());
-    assert!(
-        cert_resolver.has_cert(subpen_fqdn),
-        "unrelated active Sub-Pen share cert must stay loaded"
-    );
-    assert!(storage.load_cert(subpen_fqdn).unwrap().is_some());
-    assert!(
-        storage_dir.join("account-le.json").exists(),
-        "disk cleanup MUST preserve CA account keys"
-    );
-    assert!(
-        !storage_dir.join("retry.json").exists(),
-        "RevokeGrant unload MUST NOT write spurious retry.json backoff"
-    );
-
-    // Phase 2: Advance mock clock past sub_exp -> scheduled grant-expiry sweep unloads
-    // Sub-Pen cert from BOTH ShareCertResolver AND disk storage without touching account keys!
-    now_unix.store(sub_exp + 10, Ordering::SeqCst);
+    // Phase 1: Advance mock clock past root_exp -> scheduled grant-expiry sweep unloads
+    // BOTH certs from ShareCertResolver AND disk storage without touching account keys!
+    now_unix.store(root_exp + 10, Ordering::SeqCst);
 
     tokio::time::timeout(Duration::from_secs(6), async {
-        while cert_resolver.has_cert(subpen_fqdn)
-            || storage.load_cert(subpen_fqdn).unwrap().is_some()
+        while !cert_resolver.is_empty()
+            || storage.load_cert(root_fqdn).unwrap().is_some()
+            || storage.load_cert(short_fqdn).unwrap().is_some()
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("expired CertGrant MUST unload Sub-Pen cert from ShareCertResolver and disk on sweep");
+    .expect("expired CertGrant MUST unload certs from ShareCertResolver and disk on sweep");
 
     assert!(cert_resolver.is_empty());
-    assert!(storage.load_cert(subpen_fqdn).unwrap().is_none());
+    assert!(storage.load_cert(root_fqdn).unwrap().is_none());
+    assert!(storage.load_cert(short_fqdn).unwrap().is_none());
     assert!(
         storage_dir.join("account-le.json").exists(),
         "grant expiry cleanup MUST preserve CA account keys"
@@ -1898,7 +1656,6 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -2101,7 +1858,6 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -2261,7 +2017,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     // 4. Remove `alpha` (keeping only `beta`) and send SIGHUP:
     //    `alpha` route + in-memory cert + disk cert MUST be removed/GC'd while keeping `beta`
     //    AND preserving the ACME CA account key on disk!
-    assert!(shares_file.remove_share("alpha", None));
+    assert!(shares_file.remove_share("alpha"));
     shares_file.save_to_file(&shares_path).unwrap();
     let status = std::process::Command::new("/bin/kill")
         .args(["-HUP", &pid.to_string()])
@@ -2342,7 +2098,6 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -2536,7 +2291,6 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: root_exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -2892,7 +2646,6 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: gid,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,

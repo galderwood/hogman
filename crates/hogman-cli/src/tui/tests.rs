@@ -68,7 +68,6 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
                 owner_epoch: 1,
                 gmk_epoch: 2,
                 members: Vec::new(),
-                subpens: Vec::new(),
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
@@ -127,25 +126,21 @@ fn sample_populated_state() -> TuiState {
                         is_host: true,
                     },
                 ],
-                subpens: Vec::new(),
                 shares: vec![
                     AdminShareView {
                         share_slug: "photos".to_owned(),
-                        subpen_slug: None,
                         fqdn: "photos--homepen.p.example.net".to_owned(),
                         display_name: "Family Photos".to_owned(),
                         cert_status: Some("ready".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "wiki".to_owned(),
-                        subpen_slug: Some("team".to_owned()),
-                        fqdn: "wiki--team--homepen.p.example.net".to_owned(),
+                        fqdn: "wiki--homepen.p.example.net".to_owned(),
                         display_name: "Wiki".to_owned(),
                         cert_status: Some("minting".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "mc".to_owned(),
-                        subpen_slug: None,
                         fqdn: "mc--homepen.p.example.net".to_owned(),
                         display_name: "Minecraft".to_owned(),
                         cert_status: None,
@@ -192,7 +187,6 @@ fn sample_prepared_approve(requested_server: bool) -> PreparedApproveInvite {
         handle_collision: false,
         device_name_collision: false,
         active_handles: Default::default(),
-        existing_handle_subpens: Vec::new(),
         unapprovable_reason: None,
     }
 }
@@ -269,21 +263,19 @@ fn parse_slash_commands_and_quotes() {
     );
     assert_eq!(
         parse_slash_command(
-            "/share app 127.0.0.1:8080 --display-name \"My App\" --subpen team --allow-dir-listing"
+            "/share app 127.0.0.1:8080 --display-name \"My App\" --allow-dir-listing"
         ),
         Ok(SlashCommand::SharePublish {
             slug: "app".to_owned(),
             target: "127.0.0.1:8080".to_owned(),
             display_name: Some("My App".to_owned()),
-            subpen: Some("team".to_owned()),
             allow_dir_listing: true,
         })
     );
     assert_eq!(
-        parse_slash_command("/unshare app --subpen team"),
+        parse_slash_command("/unshare app"),
         Ok(SlashCommand::Unshare {
             slug: "app".to_owned(),
-            subpen: Some("team".to_owned()),
         })
     );
     assert_eq!(
@@ -474,10 +466,8 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields() {
                     device_pubkey_hex: "aa".repeat(32),
                     is_host: true,
                 }],
-                subpens: Vec::new(),
                 shares: vec![AdminShareView {
                     share_slug: "app".to_owned(),
-                    subpen_slug: None,
                     fqdn: "app--homepen.p.example.net".to_owned(),
                     display_name: bomb.to_owned(),
                     cert_status: Some("ready".to_owned()),
@@ -519,7 +509,6 @@ fn sample_multi_pen_state() -> TuiState {
         head_seq: 1,
         proxy_port: None,
         members: Vec::new(),
-        subpens: Vec::new(),
         shares: Vec::new(),
         expiring_cert_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
@@ -1412,7 +1401,6 @@ async fn overlay_enter_fill_debounces_immediate_submit_and_rejects_oversize_temp
     let mut state = sample_populated_state();
     state.snapshot.dashboard.pens[0].shares = vec![AdminShareView {
         share_slug: "immich".to_owned(),
-        subpen_slug: None,
         fqdn: "immich--homepen.p.example.net".to_owned(),
         display_name: "Immich".to_owned(),
         cert_status: Some("ready".to_owned()),
@@ -1491,14 +1479,12 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
 
     let share_a = AdminShareView {
         share_slug: "alpha".to_owned(),
-        subpen_slug: None,
         fqdn: "alpha--homepen.p.example.net".to_owned(),
         display_name: "Alpha".to_owned(),
         cert_status: Some("ready".to_owned()),
     };
     let share_b = AdminShareView {
         share_slug: "beta".to_owned(),
-        subpen_slug: None,
         fqdn: "beta--homepen.p.example.net".to_owned(),
         display_name: "Beta".to_owned(),
         cert_status: Some("ready".to_owned()),

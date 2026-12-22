@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 
 use hogman_dag::acme_proof::{
     sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
-    sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_epoch_freshness_attestation,
-    sign_genesis_freshness_attestation,
+    sign_epoch_freshness_attestation, sign_genesis_freshness_attestation,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
@@ -23,18 +22,16 @@ fn test_now_unix() -> i64 {
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
-    HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, ScopeSalt, SigAlg,
-    SubPenId, WrapAlg, compute_key_commit, compute_owner_ek_hash, encrypt_and_sign_host_shares,
-    encrypt_directory, sign_device_pop, unwrap_gmk, wrap_gmk,
+    HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, SigAlg, WrapAlg,
+    compute_key_commit, compute_owner_ek_hash, encrypt_and_sign_host_shares, encrypt_directory,
+    sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_dag::log::{
-    AddDeviceOp, CancelDeleteOp, CertGrantScope, CommitOwnerEkOp, DeletePenOp, EmitCheckpointOp,
-    GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp,
-    RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, RotateRecoveryKeyOp,
-    SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp, SubPenRemoveMemberOp,
+    AddDeviceOp, CancelDeleteOp, CommitOwnerEkOp, DeletePenOp, EmitCheckpointOp, GenesisOp,
+    IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp, RevokeGrantOp,
+    RotateOwnerOp, RotateRecoveryKeyOp, SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry,
     UnsignedLogEntry, WrapBlobKey,
 };
-use hogman_dag::names::compute_dns_scope_commit;
 use hogman_dag::recovery::{GeneratedRecoveryBundle, RecoveryPhrase, recover_gmk_from_entries};
 use hogman_dag::state::{
     AcmeGrantCheck, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
@@ -355,7 +352,7 @@ impl PenFixture {
 }
 
 /// Quint Scenario 1 (`testHappyPathAndRecoveryRotationTest`):
-/// Happy path + Sub-Pen ACME grant + Owner-only `RotateRecoveryKey` rejected +
+/// Happy path + pen-wide ACME grant + Owner-only `RotateRecoveryKey` rejected +
 /// Co-signed `RotateRecoveryKey` accepted + Checkpoint preserves spine ops (`Genesis` & `RotateRecoveryKey`).
 #[test]
 fn quint_01_happy_path_and_recovery_rotation() {
@@ -369,62 +366,22 @@ fn quint_01_happy_path_and_recovery_rotation() {
     let e3 = fx.make_add_device(&fx.owner_sk, &h1, true, SigAlg::Ed25519);
     fx.state.apply_entry(e3, None).unwrap();
 
-    let sub1 = SubPenId::generate().unwrap();
-    let salt1 = ScopeSalt::generate().unwrap();
-    let commit1 = compute_dns_scope_commit(&fx.group_id, "sub1", &salt1).unwrap();
-    let e4 = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-            dns_scope_commit: commit1,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &sub1,
-                &d2.pk,
-                &commit1,
-            ),
-        }),
-    );
-    fx.state.apply_entry(e4, None).unwrap();
-
-    // Add h1 to sub1 before issuing a Sub-Pen CertGrant (S3: Sub-Pen membership required).
-    let e4b = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h1.pk,
-        }),
-    );
-    fx.state.apply_entry(e4b, None).unwrap();
-
-    // Sub-Pen Admin d2 issues a scoped CertGrant for host h1.
+    // Owner issues a pen-wide CertGrant for host h1.
     let g1 = GrantId::generate().unwrap();
     let e5 = fx.sign_next(
-        &d2.sk,
+        &fx.owner_sk,
         SigAlg::Ed25519,
         None,
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g1,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sub1,
-                dns_scope_commit: commit1,
-            },
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &d2.sk,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &g1,
                 &h1.pk,
-                &commit1,
                 TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
@@ -438,14 +395,13 @@ fn quint_01_happy_path_and_recovery_rotation() {
             &AcmeGrantCheck {
                 group_id: fx.group_id,
                 bound_pen_slug: "pen1",
-                share_label: "app1--sub1--pen1",
+                share_label: "app1--pen1",
                 grant_id: g1,
                 host_pubkey: h1.pk,
-                scope_salt: Some(salt1),
             },
             TEST_GRANT_EXPIRY_UNIX - 1,
         )
-        .expect("valid Sub-Pen ACME grant");
+        .expect("valid pen-wide ACME grant");
 
     // Prepare recovery key #2.
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
@@ -1133,119 +1089,29 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     fx.state.check_invariants().unwrap();
 }
 
-/// Quint Scenario 5 (`testMaliciousSubPenAdminAndDnsScopeHijackRejectedTest`):
-/// Sub-Pen Admin anti-kick on BOTH `RevokeSubPenAdmin` and `SubPenRemoveMember`,
-/// cross-Sub-Pen / root-pen / cross-pen / malformed-URL / revoked-grant ACME hijack rejection.
+/// Quint Scenario 5 (`testUnauthorizedGrantAndDnsScopeHijackRejectedTest`):
+/// Non-owner `IssueCertGrant` / `RevokeGrant` rejections and
+/// cross-pen / malformed-URL / 3-label / reserved / revoked-grant ACME hijack rejection.
 #[test]
-fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
+fn quint_05_unauthorized_grant_and_dns_scope_hijack_rejected() {
     let mut fx = PenFixture::new_v2();
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
-    let d3 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let h1 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
 
-    for (dev, is_host) in [(&d2, false), (&d3, false), (&h1, true)] {
+    for (dev, is_host) in [(&d2, false), (&h1, true)] {
         let e = fx.make_add_device(&fx.owner_sk, dev, is_host, SigAlg::Ed25519);
         fx.state.apply_entry(e, None).unwrap();
     }
 
-    let sub1 = SubPenId::generate().unwrap();
-    let sub2 = SubPenId::generate().unwrap();
-    let salt1 = ScopeSalt::generate().unwrap();
-    let salt2 = ScopeSalt::generate().unwrap();
-    let commit1 = compute_dns_scope_commit(&fx.group_id, "sub1", &salt1).unwrap();
-    let commit2 = compute_dns_scope_commit(&fx.group_id, "sub2", &salt2).unwrap();
-
-    // Owner grants sub1 admin to d2 and d3, and sub2 admin to d3.
-    for (sp, dev, commit) in [
-        (sub1, d2.pk, commit1),
-        (sub1, d3.pk, commit1),
-        (sub2, d3.pk, commit2),
-    ] {
-        let e = fx.sign_next(
-            &fx.owner_sk,
-            SigAlg::Ed25519,
-            None,
-            LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id: sp,
-                device_pubkey: dev,
-                dns_scope_commit: commit,
-                ns1_delegation_sig: sign_acme_subpen_delegation(
-                    &fx.owner_sk,
-                    &fx.group_id,
-                    fx.state.owner_epoch(),
-                    &sp,
-                    &dev,
-                    &commit,
-                ),
-            }),
-        );
-        fx.state.apply_entry(e, None).unwrap();
-    }
-
-    // Anti-kick #1: Sub-Pen Admin d2 tries RevokeSubPenAdmin on fellow admin d3 -> REJECTED!
-    let kick_admin = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::RevokeSubPenAdmin(RevokeSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: d3.pk,
-        }),
-    );
-    assert!(matches!(
-        fx.state.apply_entry(kick_admin, None),
-        Err(DagError::Unauthorized(_))
-    ));
-    assert!(fx.state.subpen_admins()[&sub1].contains(&d3.pk));
-
-    // Anti-kick #2: Sub-Pen Admin d2 tries SubPenRemoveMember on fellow admin d3 -> REJECTED!
-    let rm_admin = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sub1,
-            device_pubkey: d3.pk,
-        }),
-    );
-    assert!(matches!(
-        fx.state.apply_entry(rm_admin, None),
-        Err(DagError::Unauthorized(_))
-    ));
-    assert!(fx.state.subpen_members()[&sub1].contains(&d3.pk));
-
-    // Sub-Pen Admin d2 CAN add and remove normal non-admin member h1 in sub1.
-    let add_h1 = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h1.pk,
-        }),
-    );
-    fx.state.apply_entry(add_h1, None).unwrap();
-    let rm_h1 = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h1.pk,
-        }),
-    );
-    fx.state.apply_entry(rm_h1, None).unwrap();
-
-    // Malicious d2 tries to issue RootPen CertGrant -> REJECTED!
+    // Malicious non-owner d2 tries to issue a CertGrant -> REJECTED!
     let g1 = GrantId::generate().unwrap();
-    let bad_root = fx.sign_next(
+    let bad_grant = fx.sign_next(
         &d2.sk,
         SigAlg::Ed25519,
         None,
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g1,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &d2.sk,
@@ -1257,108 +1123,52 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
             ),
         }),
     );
-    assert!(fx.state.apply_entry(bad_root, None).is_err());
+    assert!(matches!(
+        fx.state.apply_entry(bad_grant, None),
+        Err(DagError::Unauthorized(_))
+    ));
 
-    // Malicious d2 tries to issue CertGrant for sub2 (not admin of sub2!) -> REJECTED!
-    let bad_sub2 = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g1,
-            host_pubkey: h1.pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sub2,
-                dns_scope_commit: commit2,
-            },
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &d2.sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &g1,
-                &h1.pk,
-                &commit2,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    );
-    assert!(fx.state.apply_entry(bad_sub2, None).is_err());
-
-    // Malicious d2 tries to issue CertGrant for sub1 with forged commit2 -> REJECTED!
-    let bad_commit = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g1,
-            host_pubkey: h1.pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sub1,
-                dns_scope_commit: commit2,
-            },
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &d2.sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &g1,
-                &h1.pk,
-                &commit2,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    );
-    assert!(fx.state.apply_entry(bad_commit, None).is_err());
-
-    // Add h1 to sub1 before issuing a Sub-Pen CertGrant (S3: Sub-Pen membership required).
-    let join_h1_sub1 = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: h1.pk,
-        }),
-    );
-    fx.state.apply_entry(join_h1_sub1, None).unwrap();
-
-    // Valid Sub-Pen CertGrant g1 issued by d2 for sub1 succeeds!
+    // Valid pen-wide CertGrant g1 issued by owner succeeds!
     let good_grant = fx.sign_next(
-        &d2.sk,
+        &fx.owner_sk,
         SigAlg::Ed25519,
         None,
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g1,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sub1,
-                dns_scope_commit: commit1,
-            },
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &d2.sk,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &g1,
                 &h1.pk,
-                &commit1,
                 TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
     fx.state.apply_entry(good_grant, None).unwrap();
 
-    // ACME hijack rejections: cross-pen, short share, `--`, dot, reserved, root scope, cross-subpen!
-    for (label, salt) in [
-        ("app1--sub1--pen2", Some(salt1)), // cross-pen
-        ("ab--sub1--pen1", Some(salt1)),   // len(share) < 3
-        ("x--y--sub1--pen1", Some(salt1)), // double dash
-        ("a.b--sub1--pen1", Some(salt1)),  // dot
-        ("home--sub1--pen1", Some(salt1)), // reserved
-        ("app1--pen1", None),              // root share using subpen grant
-        ("app1--sub2--pen1", Some(salt2)), // cross-subpen
-        ("app1--sub1--pen1", Some(salt2)), // wrong salt
+    // Non-owner cannot revoke the owner's grant.
+    let bad_rev = fx.sign_next(
+        &d2.sk,
+        SigAlg::Ed25519,
+        None,
+        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g1 }),
+    );
+    assert!(matches!(
+        fx.state.apply_entry(bad_rev, None),
+        Err(DagError::Unauthorized(_))
+    ));
+
+    // ACME hijack rejections: cross-pen, short share, 3-label, `--`, dot, reserved!
+    for label in [
+        "app1--pen2",       // cross-pen
+        "ab--pen1",         // len(share) < 3
+        "app1--sub1--pen1", // removed 3-label grammar
+        "x--y--pen1",       // extra delimiter
+        "a.b--pen1",        // dot
+        "home--pen1",       // reserved
     ] {
         assert!(
             fx.state
@@ -1369,7 +1179,6 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                         share_label: label,
                         grant_id: g1,
                         host_pubkey: h1.pk,
-                        scope_salt: salt,
                     },
                     TEST_GRANT_EXPIRY_UNIX - 1,
                 )
@@ -1378,9 +1187,9 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
         );
     }
 
-    // RevokeGrant immediately kills ACME validation!
+    // RevokeGrant by owner immediately kills ACME validation!
     let rev_g1 = fx.sign_next(
-        &d2.sk,
+        &fx.owner_sk,
         SigAlg::Ed25519,
         None,
         LogOp::RevokeGrant(RevokeGrantOp { grant_id: g1 }),
@@ -1393,10 +1202,9 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 &AcmeGrantCheck {
                     group_id: fx.group_id,
                     bound_pen_slug: "pen1",
-                    share_label: "app1--sub1--pen1",
+                    share_label: "app1--pen1",
                     grant_id: g1,
                     host_pubkey: h1.pk,
-                    scope_salt: Some(salt1),
                 },
                 TEST_GRANT_EXPIRY_UNIX - 1,
             )
@@ -1966,7 +1774,6 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_g,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
@@ -2034,7 +1841,6 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
                 share_label: "app1--pen1",
                 grant_id: root_g,
                 host_pubkey: h1.pk,
-                scope_salt: None,
             },
             TEST_GRANT_EXPIRY_UNIX - 1,
         ),
@@ -2047,9 +1853,9 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
 }
 
 /// Quint Negative Test 9: Production `StrictV2Verifier` enforces V2.0 recovery-lockout
-/// guard, duplicate EK rejection, and Sub-Pen scope commit immutability.
+/// guard and duplicate EK rejection.
 #[test]
-fn quint_09_neg_strict_v2_alg_floor_duplicate_ek_and_commit_immutability() {
+fn quint_09_neg_strict_v2_alg_floor_and_duplicate_ek() {
     let mut fx = PenFixture::new_v2();
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
@@ -2093,90 +1899,6 @@ fn quint_09_neg_strict_v2_alg_floor_duplicate_ek_and_commit_immutability() {
         fx.state.apply_entry(dup_ek_entry, None),
         Err(DagError::InvalidKey(_))
     ));
-
-    // GrantSubPenAdmin establishes dns_scope_commit; second grant cannot overwrite it!
-    let sub1 = SubPenId::generate().unwrap();
-    let c1 = compute_dns_scope_commit(&fx.group_id, "sub1", &ScopeSalt([0x01; 32])).unwrap();
-    let c2 = compute_dns_scope_commit(&fx.group_id, "sub1", &ScopeSalt([0x02; 32])).unwrap();
-    let g_first = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-            dns_scope_commit: c1,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &sub1,
-                &d2.pk,
-                &c1,
-            ),
-        }),
-    );
-    fx.state.apply_entry(g_first, None).unwrap();
-
-    let g_overwrite = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: fx.d1.pk,
-            dns_scope_commit: c2,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &sub1,
-                &fx.d1.pk,
-                &c2,
-            ),
-        }),
-    );
-    assert!(fx.state.apply_entry(g_overwrite, None).is_err());
-
-    // Owner demotes d2 via RevokeSubPenAdmin, then removes d2 via SubPenRemoveMember.
-    let demote = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::RevokeSubPenAdmin(RevokeSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-        }),
-    );
-    fx.state.apply_entry(demote, None).unwrap();
-    assert!(!fx.state.is_subpen_admin_active(&d2.pk, &sub1));
-
-    // Demoted d2 can no longer add members.
-    let unauthorized_add = fx.sign_next(
-        &d2.sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: fx.d1.pk,
-        }),
-    );
-    assert!(matches!(
-        fx.state.apply_entry(unauthorized_add, None),
-        Err(DagError::Unauthorized(_))
-    ));
-
-    // Now that d2 is no longer a SubPenAdmin, Owner can remove d2 from Sub-Pen members.
-    let rm_member = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-        }),
-    );
-    fx.state.apply_entry(rm_member, None).unwrap();
     fx.state.check_invariants().unwrap();
 }
 
@@ -2411,7 +2133,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_g,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
@@ -2432,7 +2153,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
                 share_label: "app1--pen1",
                 grant_id: root_g,
                 host_pubkey: h1.pk,
-                scope_salt: None,
             },
             TEST_GRANT_EXPIRY_UNIX - 1,
         )
@@ -2513,7 +2233,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_g,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &own2_sk,
@@ -2536,7 +2255,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: fresh_g,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &own2_sk,
@@ -2562,7 +2280,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
                     share_label: "app1--pen1",
                     grant_id: fresh_g,
                     host_pubkey: h1.pk,
-                    scope_salt: None,
                 },
                 TEST_GRANT_EXPIRY_UNIX - 1,
             )
@@ -2573,8 +2290,8 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
 
 /// Quint Scenario 13 (`testSetDeviceHostAndBatchRevokeAndCommitOwnerEkTest`):
 /// End-to-end mirror of v0.2.2 Quint spec covering one-shot `CommitOwnerEk`, `SetDeviceHost`
-/// enable/disable with atomic RootPen + SubPen grant revocation & `SignedHostShares` gating,
-/// Sub-Pen non-escalation on enable, atomic batch `RevokeDevice`, and last-device guard.
+/// enable/disable with atomic grant revocation & `SignedHostShares` gating,
+/// atomic batch `RevokeDevice`, and last-device guard.
 #[test]
 fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     let mut fx = PenFixture::new_v2();
@@ -2608,36 +2325,13 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     assert!(fx.state.apply_entry(e_commit2, None).is_err());
     assert_eq!(fx.state.owner_ek_hash(), Some(&owner_ek_hash1));
 
-    // 2. Add client devices d2 and d3, establish sub1, and test SetDeviceHost guards.
+    // 2. Add client devices d2 and d3 and test SetDeviceHost guards.
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let d3 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let e_add_d2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
     fx.state.apply_entry(e_add_d2, None).unwrap();
     let e_add_d3 = fx.make_add_device(&fx.owner_sk, &d3, false, SigAlg::Ed25519);
     fx.state.apply_entry(e_add_d3, None).unwrap();
-
-    let sub1 = SubPenId::generate().unwrap();
-    let salt1 = ScopeSalt::generate().unwrap();
-    let commit1 = compute_dns_scope_commit(&fx.group_id, "sub1", &salt1).unwrap();
-    let e_sp = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: sub1,
-            device_pubkey: fx.d1.pk,
-            dns_scope_commit: commit1,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &sub1,
-                &fx.d1.pk,
-                &commit1,
-            ),
-        }),
-    );
-    fx.state.apply_entry(e_sp, None).unwrap();
 
     // Non-owner and no-op SetDeviceHost rejected.
     let e_non_owner = fx.sign_next(
@@ -2667,7 +2361,7 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
         Err(DagError::InvalidLog(_))
     ));
 
-    // Owner enables d2 as host -> NEVER grants Sub-Pen membership/admin/grants.
+    // Owner enables d2 as host.
     let e_enable = fx.sign_next(
         &fx.owner_sk,
         SigAlg::Ed25519,
@@ -2679,22 +2373,8 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     );
     fx.state.apply_entry(e_enable, None).unwrap();
     assert!(fx.state.is_host_active(&d2.pk));
-    assert!(!fx.state.subpen_members()[&sub1].contains(&d2.pk));
-    assert!(!fx.state.subpen_admins()[&sub1].contains(&d2.pk));
 
-    // Add d2 explicitly to sub1 before issuing a Sub-Pen grant (S3).
-    let e_add_d2_sp = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: sub1,
-            device_pubkey: d2.pk,
-        }),
-    );
-    fx.state.apply_entry(e_add_d2_sp, None).unwrap();
-
-    // Issue RootPen + SubPen grants for d2 and verify SignedHostShares accepted.
+    // Issue pen-wide grant for d2 and verify SignedHostShares accepted.
     let g_root = GrantId::generate().unwrap();
     let e_g_root = fx.sign_next(
         &fx.owner_sk,
@@ -2703,7 +2383,6 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_root,
             host_pubkey: d2.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
@@ -2717,32 +2396,6 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     );
     fx.state.apply_entry(e_g_root, None).unwrap();
 
-    let g_sub = GrantId::generate().unwrap();
-    let e_g_sub = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_sub,
-            host_pubkey: d2.pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sub1,
-                dns_scope_commit: commit1,
-            },
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &g_sub,
-                &d2.pk,
-                &commit1,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    );
-    fx.state.apply_entry(e_g_sub, None).unwrap();
-
     let shares_payload = HostSharesPayload {
         group_id: fx.group_id,
         host_pubkey: d2.pk,
@@ -2750,7 +2403,6 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
         shares_seq: 1,
         shares: vec![HostShareEntry {
             slug: "app1".to_owned(),
-            subpen_slug: None,
             kind: HostShareKind::Web,
             display_name: Some("App 1".to_owned()),
             game_proto: None,
@@ -2765,7 +2417,7 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
         shares_payload
     );
 
-    // Disable host role on d2 -> atomically revokes BOTH grants and rejects SignedHostShares!
+    // Disable host role on d2 -> atomically revokes grant and rejects SignedHostShares!
     let e_disable = fx.sign_next(
         &fx.owner_sk,
         SigAlg::Ed25519,
@@ -2778,9 +2430,7 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
     fx.state.apply_entry(e_disable, None).unwrap();
     assert!(!fx.state.is_host_active(&d2.pk));
     assert!(!fx.state.active_grants().contains_key(&g_root));
-    assert!(!fx.state.active_grants().contains_key(&g_sub));
     assert!(fx.state.revoked_grants().contains(&g_root));
-    assert!(fx.state.revoked_grants().contains(&g_sub));
     assert!(matches!(
         fx.state.verify_host_shares(&fx.gmk, &signed_shares),
         Err(DagError::Unauthorized(_))
@@ -2870,7 +2520,6 @@ fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
         LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_root,
             host_pubkey: h1.pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
@@ -2893,7 +2542,6 @@ fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
         shares_seq: 1,
         shares: vec![HostShareEntry {
             slug: "app1".to_owned(),
-            subpen_slug: None,
             kind: HostShareKind::Web,
             display_name: Some("App 1".to_owned()),
             game_proto: None,
@@ -3064,7 +2712,6 @@ fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
         share_label: "app1-pen1",
         grant_id: g_root,
         host_pubkey: h1.pk,
-        scope_salt: None,
     };
     assert!(matches!(
         fx.state.verify_acme_grant_at(&acme_req, test_now_unix()),
@@ -3332,37 +2979,13 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
 }
 
 /// Quint D-100 (`testSelfRevokeDeviceLastDeviceTest`):
-/// `SelfRevokeDevice` rejects owner/recovery/other-device/wrap_alg, cleans Sub-Pen state,
+/// `SelfRevokeDevice` rejects owner/recovery/other-device/wrap_alg,
 /// bypasses the last-device guard leaving `active_devices` empty, does not rotate `GMK`,
 /// and satisfies `check_invariants()`.
 #[test]
 fn quint_d100_self_revoke_device_last_device_and_auth() {
     let mut fx = PenFixture::new_v2();
     let other = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
-    let sp_id = SubPenId([0x77; 16]);
-    let salt = ScopeSalt([0x88; 32]);
-    let commit = compute_dns_scope_commit(&fx.group_id, "team1", &salt).unwrap();
-
-    // Grant d1 SubPenAdmin so we verify full Sub-Pen cleanup on SelfRevokeDevice.
-    let e_sp = fx.sign_next(
-        &fx.owner_sk,
-        SigAlg::Ed25519,
-        None,
-        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: sp_id,
-            device_pubkey: fx.d1.pk,
-            dns_scope_commit: commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &fx.owner_sk,
-                &fx.group_id,
-                fx.state.owner_epoch(),
-                &sp_id,
-                &fx.d1.pk,
-                &commit,
-            ),
-        }),
-    );
-    fx.state.apply_entry(e_sp, None).unwrap();
     let gmk_before = fx.state.gmk_epoch();
 
     // Reject owner, recovery, other device, and wrap_alg.
@@ -3442,23 +3065,6 @@ fn quint_d100_self_revoke_device_last_device_and_auth() {
     assert_eq!(
         fx.state.quarantined_pins().get(&fx.d1.pk),
         Some(&fx.rec_bundle.pk_recovery)
-    );
-    assert!(
-        !fx.state
-            .subpen_members()
-            .get(&sp_id)
-            .is_some_and(|s| s.contains(&fx.d1.pk))
-    );
-    assert!(
-        !fx.state
-            .subpen_admins()
-            .get(&sp_id)
-            .is_some_and(|s| s.contains(&fx.d1.pk))
-    );
-    assert!(
-        !fx.state
-            .subpen_admin_delegations()
-            .contains_key(&(sp_id, fx.d1.pk))
     );
     assert_eq!(fx.state.gmk_epoch(), gmk_before);
     fx.state.check_invariants().unwrap();

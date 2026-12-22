@@ -6,7 +6,7 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::hybrid_kem::{HybridKemPublicKey, validate_mlkem_ek, validate_x25519_public_key};
-use super::types::{Ed25519PublicKey, GrantId, GroupId, ScopeSalt, SigAlg, SubPenId};
+use super::types::{Ed25519PublicKey, GrantId, GroupId, SigAlg};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
 use crate::acme_proof::PenSlugBinding;
@@ -17,7 +17,7 @@ use crate::cbor::{
 use crate::names::{MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, validate_pen_slug};
 use crate::{
     DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
-    Result, SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
+    Result, XCHACHA20_NONCE_LEN,
 };
 
 /// Domain separator for out-of-log owner-signed [`SignedDirectorySnapshot`] payloads.
@@ -243,7 +243,7 @@ fn strip_ansi_sequences(s: &str) -> String {
 }
 
 /// Validates a human-readable Layer-1 directory display string (`pen_name`, `handle`,
-/// `device_name`, `subpen.name`, `share.display_name`): `<= 64` chars, printable, rejecting
+/// `device_name`, `share.display_name`): `<= 64` chars, printable, rejecting
 /// all ASCII control chars (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), Unicode
 /// BiDi/line/zero-width/tag controls, and any other Unicode control characters.
 pub fn validate_directory_display_str(field: &str, s: &str) -> Result<()> {
@@ -446,43 +446,11 @@ impl CanonicalCbor for MemberProfile {
     }
 }
 
-/// Layer-1 Sub-Pen metadata (encrypted under `GMK`, never in Layer-0).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubPenProfile {
-    pub name: String,
-    pub slug: String,
-    pub scope_salt: ScopeSalt,
-}
-
-impl CanonicalCbor for SubPenProfile {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_text(&self.name))
-            .insert(1, cbor_text(&self.slug))
-            .insert(2, cbor_bytes(self.scope_salt.as_bytes().as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let name = expect_text(r.take_required(0)?)?.to_owned();
-        let slug = expect_text(r.take_required(1)?)?.to_owned();
-        let scope_salt = ScopeSalt(expect_fixed_bytes::<SCOPE_SALT_LEN>(r.take_required(2)?)?);
-        r.finish()?;
-        Ok(Self {
-            name,
-            slug,
-            scope_salt,
-        })
-    }
-}
-
 /// Layer-1 share definition (encrypted under `GMK`, never in Layer-0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareDefinition {
     pub share_slug: String,
     pub display_name: String,
-    pub subpen_id: Option<SubPenId>,
     pub host_pubkey: Ed25519PublicKey,
     pub grant_id: Option<GrantId>,
 }
@@ -492,11 +460,6 @@ impl CanonicalCbor for ShareDefinition {
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.share_slug))
             .insert(1, cbor_text(&self.display_name))
-            .insert_opt(
-                2,
-                self.subpen_id
-                    .map(|id| cbor_bytes(id.as_bytes().as_slice())),
-            )
             .insert(3, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
             .insert_opt(
                 4,
@@ -509,10 +472,6 @@ impl CanonicalCbor for ShareDefinition {
         let mut r = CborMapReader::new(value)?;
         let share_slug = expect_text(r.take_required(0)?)?.to_owned();
         let display_name = expect_text(r.take_required(1)?)?.to_owned();
-        let subpen_id = match r.take_optional(2) {
-            Some(v) => Some(SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(v)?)),
-            None => None,
-        };
         let host_pubkey =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
         let grant_id = match r.take_optional(4) {
@@ -523,7 +482,6 @@ impl CanonicalCbor for ShareDefinition {
         Ok(Self {
             share_slug,
             display_name,
-            subpen_id,
             host_pubkey,
             grant_id,
         })
@@ -533,15 +491,14 @@ impl CanonicalCbor for ShareDefinition {
 /// Complete Layer-1 pen directory snapshot encrypted under `GMK`.
 ///
 /// Contains ALL human-readable names (pen name, member handles, device display
-/// names, Sub-Pen names/slugs/salts, and share definitions) plus optional
-/// owner-signed `pen_slug_binding` (`R3-ops-2`) and `allowed_relay_urls` (`L4`)
-/// so `hogman-registry` remains provably payload-blind.
+/// names, and share definitions) plus optional owner-signed `pen_slug_binding`
+/// (`R3-ops-2`) and `allowed_relay_urls` (`L4`) so `hogman-registry` remains
+/// provably payload-blind.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySnapshot {
     pub pen_name: String,
     pub pen_slug: String,
     pub members: BTreeMap<Ed25519PublicKey, MemberProfile>,
-    pub subpens: BTreeMap<SubPenId, SubPenProfile>,
     pub shares: BTreeMap<String, ShareDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<PenSlugBinding>,
@@ -563,10 +520,6 @@ impl DirectorySnapshot {
         for profile in self.members.values() {
             validate_directory_display_str("member.handle", &profile.handle)?;
             validate_directory_display_str("member.device_name", &profile.device_name)?;
-        }
-        for profile in self.subpens.values() {
-            validate_directory_display_str("subpen.name", &profile.name)?;
-            validate_directory_display_str("subpen.slug", &profile.slug)?;
         }
         for (key, share) in &self.shares {
             validate_directory_display_str("share.key", key)?;
@@ -647,14 +600,6 @@ impl CanonicalCbor for DirectorySnapshot {
             members_arr.push(item.build());
         }
 
-        let mut subpens_arr = Vec::with_capacity(self.subpens.len());
-        for (id, profile) in &self.subpens {
-            let mut item = CborMapBuilder::new();
-            item.insert(0, cbor_bytes(id.as_bytes().as_slice()))
-                .insert(1, profile.to_cbor_value()?);
-            subpens_arr.push(item.build());
-        }
-
         let mut shares_arr = Vec::with_capacity(self.shares.len());
         for (key, share) in &self.shares {
             let mut item = CborMapBuilder::new();
@@ -687,7 +632,6 @@ impl CanonicalCbor for DirectorySnapshot {
         map.insert(0, cbor_text(&self.pen_name))
             .insert(1, cbor_text(&self.pen_slug))
             .insert(2, Value::Array(members_arr))
-            .insert(3, Value::Array(subpens_arr))
             .insert(4, Value::Array(shares_arr))
             .insert_opt(5, binding_val)
             .insert_opt(6, relays_val)
@@ -716,24 +660,6 @@ impl CanonicalCbor for DirectorySnapshot {
             }
             prev_member = Some(pk);
             members.insert(pk, prof);
-        }
-
-        let mut subpens = BTreeMap::new();
-        let mut prev_subpen: Option<SubPenId> = None;
-        for item in crate::cbor::expect_array(r.take_required(3)?)? {
-            let mut ir = CborMapReader::new(item)?;
-            let id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
-            let prof = SubPenProfile::from_cbor_value(ir.take_required(1)?)?;
-            ir.finish()?;
-            if let Some(prev) = prev_subpen
-                && id <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "DirectorySnapshot subpens must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_subpen = Some(id);
-            subpens.insert(id, prof);
         }
 
         let mut shares = BTreeMap::new();
@@ -781,7 +707,6 @@ impl CanonicalCbor for DirectorySnapshot {
             pen_name,
             pen_slug,
             members,
-            subpens,
             shares,
             pen_slug_binding,
             allowed_relay_urls,

@@ -11,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use hogman_acme::ShareFqdn;
-use hogman_dag::{ScopeSalt, SubPenId};
 use serde::{Deserialize, Serialize};
 
 use super::secret_io::CONFIG_TMP_NONCE;
@@ -58,16 +57,16 @@ pub enum LocalShareKind {
 /// Complete local shares file persisted as `0600` JSON alongside `hostd.json`.
 ///
 /// `hogman-hostd` remains 100% GMK-free: this file stores only local routing targets
-/// and public scope metadata (`slug`, `fqdn`, optional Sub-Pen identifiers/salt),
+/// and public scope metadata (`slug`, `fqdn`),
 /// never Layer-1 encrypted payloads or GMK secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSharesFile {
     /// Schema version (must equal [`LOCAL_SHARES_FILE_VERSION`] = `1`).
     pub version: u32,
-    /// Optional pen slug used to derive FQDNs (`<slug>--<pen_slug>.<pen_apex>` or
-    /// `<slug>--<subpen_slug>--<pen_slug>.<pen_apex>`) when `LocalShareSpec::fqdn`
-    /// is omitted, and cross-checked against `fqdn` when both are set.
+    /// Optional pen slug used to derive FQDNs (`<slug>--<pen_slug>.<pen_apex>`)
+    /// when `LocalShareSpec::fqdn` is omitted, and cross-checked against `fqdn`
+    /// when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug: Option<String>,
     /// Local share entries served by `hogman-hostd`.
@@ -81,20 +80,10 @@ pub struct LocalSharesFile {
 pub struct LocalShareSpec {
     /// Canonical lowercase V2 share slug (`3..=20` chars, `[a-z0-9-]`, no `--`).
     pub slug: String,
-    /// Optional explicit canonical V2 FQDN (`<slug>--<pen>.<apex>` or
-    /// `<slug>--<subpen>--<pen>.<apex>`). When omitted, derived from `slug`,
-    /// `subpen_slug`, `LocalSharesFile::pen_slug`, and `HostdConfig::pen_apex`.
+    /// Optional explicit canonical V2 FQDN (`<slug>--<pen>.<apex>`). When omitted,
+    /// derived from `slug`, `LocalSharesFile::pen_slug`, and `HostdConfig::pen_apex`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
-    /// Optional Sub-Pen human slug (requires `subpen_id` when set).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_slug: Option<String>,
-    /// Optional 16-byte Layer-0 `SubPenId` (required when `subpen_slug` is `Some`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_id: Option<SubPenId>,
-    /// Optional 32-byte Sub-Pen `dns_scope_commit` salt for Sub-Pen ACME DNS-01 issuance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_salt: Option<ScopeSalt>,
     /// Share kind (`web`, `folder`, or `game`).
     pub kind: LocalShareKind,
 
@@ -152,9 +141,6 @@ impl LocalShareSpec {
         Self {
             slug: slug.into(),
             fqdn: None,
-            subpen_slug: None,
-            subpen_id: None,
-            scope_salt: None,
             kind: LocalShareKind::Web,
             upstream_url: Some(upstream_url.into()),
             upstream_host: None,
@@ -181,9 +167,6 @@ impl LocalShareSpec {
         Self {
             slug: slug.into(),
             fqdn: None,
-            subpen_slug: None,
-            subpen_id: None,
-            scope_salt: None,
             kind: LocalShareKind::Folder,
             upstream_url: None,
             upstream_host: None,
@@ -210,9 +193,6 @@ impl LocalShareSpec {
         Self {
             slug: slug.into(),
             fqdn: None,
-            subpen_slug: None,
-            subpen_id: None,
-            scope_salt: None,
             kind: LocalShareKind::Game,
             upstream_url: None,
             upstream_host: None,
@@ -248,19 +228,6 @@ impl LocalShareSpec {
         self
     }
 
-    /// Scopes this share to a Sub-Pen.
-    pub fn with_subpen(
-        mut self,
-        subpen_slug: impl Into<String>,
-        subpen_id: SubPenId,
-        scope_salt: Option<ScopeSalt>,
-    ) -> Self {
-        self.subpen_slug = Some(subpen_slug.into());
-        self.subpen_id = Some(subpen_id);
-        self.scope_salt = scope_salt;
-        self
-    }
-
     /// Validates this local share spec against `pen_apex` and [`TargetValidationPolicy`],
     /// converting it into a runtime [`ShareConfig`].
     pub fn to_share_config(
@@ -269,39 +236,11 @@ impl LocalShareSpec {
         pen_apex: &str,
         policy: &TargetValidationPolicy,
     ) -> Result<ShareConfig> {
-        let scope = match (&self.subpen_slug, self.subpen_id, self.scope_salt) {
-            (None, None, None) => ShareScope::RootPen,
-            (Some(sp_slug), Some(sp_id), salt) => ShareScope::SubPen {
-                subpen_id: sp_id,
-                subpen_slug: sp_slug.clone(),
-                scope_salt: salt,
-            },
-            (Some(_), None, _) => {
-                return Err(HostdError::Config(format!(
-                    "share {:?} sets subpen_slug without required subpen_id",
-                    self.slug
-                )));
-            }
-            (None, Some(_), _) => {
-                return Err(HostdError::Config(format!(
-                    "share {:?} sets subpen_id without required subpen_slug",
-                    self.slug
-                )));
-            }
-            (None, None, Some(_)) => {
-                return Err(HostdError::Config(format!(
-                    "share {:?} sets scope_salt on a RootPen share",
-                    self.slug
-                )));
-            }
-        };
+        let scope = ShareScope::RootPen;
 
         let fqdn_str = match (&self.fqdn, default_pen_slug) {
             (Some(explicit), _) => explicit.clone(),
-            (None, Some(pen_slug)) => match &self.subpen_slug {
-                Some(sp_slug) => format!("{}--{}--{pen_slug}.{pen_apex}", self.slug, sp_slug),
-                None => format!("{}--{pen_slug}.{pen_apex}", self.slug),
-            },
+            (None, Some(pen_slug)) => format!("{}--{pen_slug}.{pen_apex}", self.slug),
             (None, None) => {
                 return Err(HostdError::Config(format!(
                     "share {:?} omits fqdn and LocalSharesFile has no pen_slug to derive it",
@@ -319,14 +258,6 @@ impl LocalShareSpec {
                 parsed.as_str(),
                 parsed.share(),
                 self.slug
-            )));
-        }
-        if parsed.subpen() != self.subpen_slug.as_deref() {
-            return Err(HostdError::Config(format!(
-                "share FQDN {:?} sub-pen slug {:?} does not match spec subpen_slug {:?}",
-                parsed.as_str(),
-                parsed.subpen(),
-                self.subpen_slug
             )));
         }
         if let Some(pen_slug) = default_pen_slug
@@ -472,24 +403,19 @@ impl LocalSharesFile {
         Self::new(pen_slug, Vec::new())
     }
 
-    /// Inserts or replaces a share entry matched by `(slug, subpen_slug)`.
+    /// Inserts or replaces a share entry matched by `slug`.
     pub fn upsert_share(&mut self, spec: LocalShareSpec) {
-        if let Some(existing) = self
-            .shares
-            .iter_mut()
-            .find(|s| s.slug == spec.slug && s.subpen_slug == spec.subpen_slug)
-        {
+        if let Some(existing) = self.shares.iter_mut().find(|s| s.slug == spec.slug) {
             *existing = spec;
         } else {
             self.shares.push(spec);
         }
     }
 
-    /// Removes a share entry matched by `(slug, subpen_slug)`, returning `true` if removed.
-    pub fn remove_share(&mut self, slug: &str, subpen_slug: Option<&str>) -> bool {
+    /// Removes a share entry matched by `slug`, returning `true` if removed.
+    pub fn remove_share(&mut self, slug: &str) -> bool {
         let before = self.shares.len();
-        self.shares
-            .retain(|s| !(s.slug == slug && s.subpen_slug.as_deref() == subpen_slug));
+        self.shares.retain(|s| s.slug != slug);
         self.shares.len() != before
     }
 

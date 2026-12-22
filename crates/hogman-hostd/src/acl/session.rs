@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use hogman_dag::{Ed25519PublicKey, EntryHash, RevocationAck, SubPenId};
+use hogman_dag::{Ed25519PublicKey, EntryHash, RevocationAck};
 use hogman_net::transport::{IrohPeerConnection, PeerConnection};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
@@ -24,15 +24,12 @@ pub const HOSTD_CLOSE_CODE_PENDING_DELETE: u32 = 0x484F_5303;
 pub enum AclScope {
     /// Root-Pen access (any active, non-revoked pen device).
     RootPen,
-    /// Sub-Pen access (active pen device who is a member of `SubPenId`).
-    SubPen(SubPenId),
 }
 
 impl From<&ShareScope> for AclScope {
     fn from(scope: &ShareScope) -> Self {
         match scope {
             ShareScope::RootPen => Self::RootPen,
-            ShareScope::SubPen { subpen_id, .. } => Self::SubPen(*subpen_id),
         }
     }
 }
@@ -41,7 +38,6 @@ impl From<AclScope> for IdentityScope {
     fn from(scope: AclScope) -> Self {
         match scope {
             AclScope::RootPen => Self::RootPen,
-            AclScope::SubPen(id) => Self::SubPen(id),
         }
     }
 }
@@ -196,7 +192,6 @@ pub struct ApplyOutcome {
     pub seq: u64,
     pub entry_hash: EntryHash,
     pub root_kicked_peers: Vec<Ed25519PublicKey>,
-    pub subpen_kicked_peers: Vec<(Ed25519PublicKey, SubPenId)>,
     pub pen_frozen: bool,
     pub pen_pending_delete: bool,
     pub self_revoked: bool,

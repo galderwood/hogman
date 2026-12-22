@@ -8,13 +8,13 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use hogman_dag::{SubPenId, format_device_name_for_render, format_verify_code, parse_verify_code};
+use hogman_dag::{format_device_name_for_render, format_verify_code, parse_verify_code};
 
 use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
     ApproveCommitOptions, PreparedApproveInvite, SAS_VERIFY_CODE_WARNING,
     commit_approve_invite_with_options, list_verified_pending_approvals,
-    prepare_approve_invite_with_options, resolve_pen,
+    prepare_approve_invite_with_options,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
@@ -68,7 +68,6 @@ pub(super) async fn run_approve(
     yes: bool,
     confirm_server: bool,
     no_auto_renew: bool,
-    add_to_subpens: Option<String>,
 ) -> anyhow::Result<()> {
     let store = ClientStore::open(ctx.state_dir.clone())?;
     let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
@@ -87,7 +86,6 @@ pub(super) async fn run_approve(
         yes,
         confirm_server,
         no_auto_renew,
-        add_to_subpens,
         interactive,
         &mut std_io,
     )
@@ -124,15 +122,13 @@ pub async fn execute_approve_with_io<IO: ApprovePromptIo>(
         yes,
         confirm_server,
         false,
-        None,
         interactive,
         io,
     )
     .await
 }
 
-/// Extended [`execute_approve_with_io`] exposing `--no-auto-renew` and `--add-to-subpens`
-/// for deterministic CLI approval tests (`#4393`, `#4402`, `#4433`).
+/// Extended [`execute_approve_with_io`] exposing `--no-auto-renew` for deterministic CLI approval tests.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_approve_with_options_io<IO: ApprovePromptIo>(
     state_dir: &Path,
@@ -146,7 +142,6 @@ pub async fn execute_approve_with_options_io<IO: ApprovePromptIo>(
     yes: bool,
     confirm_server: bool,
     no_auto_renew: bool,
-    add_to_subpens: Option<String>,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
@@ -168,7 +163,6 @@ pub async fn execute_approve_with_options_io<IO: ApprovePromptIo>(
         yes,
         confirm_server,
         no_auto_renew,
-        add_to_subpens,
         interactive,
         io,
     )
@@ -186,7 +180,6 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
     yes: bool,
     confirm_server: bool,
     no_auto_renew: bool,
-    add_to_subpens_csv: Option<String>,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
@@ -335,19 +328,7 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         );
     }
 
-    // Explicit Sub-Pen enrollment for `--for <handle>` devices (NEVER implicit per #4433 #2!).
-    let add_to_subpens = resolve_explicit_approve_subpens(
-        &store,
-        &selected,
-        add_to_subpens_csv.as_deref(),
-        interactive_flow,
-        io,
-    )?;
-
-    let commit_opts = ApproveCommitOptions {
-        add_to_subpens,
-        no_auto_renew,
-    };
+    let commit_opts = ApproveCommitOptions { no_auto_renew };
     let out = commit_approve_invite_with_options(
         &mut store,
         &keychain,
@@ -720,84 +701,6 @@ pub(super) fn confirm_approval_interactive_io<IO: ApprovePromptIo>(
             bail!("approval canceled by owner");
         }
     }
-}
-
-fn resolve_explicit_approve_subpens<IO: ApprovePromptIo>(
-    store: &ClientStore,
-    selected: &PreparedApproveInvite,
-    add_to_subpens_csv: Option<&str>,
-    interactive_flow: bool,
-    io: &mut IO,
-) -> anyhow::Result<Vec<SubPenId>> {
-    if let Some(csv) = add_to_subpens_csv {
-        if !selected.is_additional_device {
-            bail!(
-                "--add-to-subpens is only valid when approving an additional device for an existing member"
-            );
-        }
-        let requested: Vec<&str> = csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if requested.is_empty() {
-            bail!("--add-to-subpens must list at least one Sub-Pen slug");
-        }
-        let rec = resolve_pen(store, &selected.pen_slug)?;
-        let dir = rec.directory.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "local directory snapshot missing for pen '{}'; run `hogman sync` first",
-                selected.pen_slug
-            )
-        })?;
-        let mut out = Vec::with_capacity(requested.len());
-        for slug in requested {
-            let sp_id = selected
-                .existing_handle_subpens
-                .iter()
-                .find_map(|(id, s)| (s == slug).then_some(*id))
-                .or_else(|| {
-                    dir.subpens
-                        .iter()
-                        .find_map(|(id, sp)| (sp.slug == slug).then_some(*id))
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Sub-Pen '{slug}' not found in pen '{}'", selected.pen_slug)
-                })?;
-            if !out.contains(&sp_id) {
-                out.push(sp_id);
-            }
-        }
-        return Ok(out);
-    }
-
-    if interactive_flow
-        && selected.is_additional_device
-        && !selected.is_device_add
-        && !selected.existing_handle_subpens.is_empty()
-    {
-        let names: Vec<String> = selected
-            .existing_handle_subpens
-            .iter()
-            .map(|(_, slug)| sanitize_cli_display(slug))
-            .collect();
-        io.write_prompt(&format!(
-            "also add to Sub-Pens: {}? [y/N]: ",
-            names.join(", ")
-        ))?;
-        if let Some(line) = io.read_line()? {
-            let trimmed = line.trim();
-            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-                return Ok(selected
-                    .existing_handle_subpens
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .collect());
-            }
-        }
-    }
-
-    Ok(Vec::new())
 }
 
 pub(super) fn match_candidate_by_verify_code(

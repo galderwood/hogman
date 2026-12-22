@@ -155,7 +155,7 @@ test("buildPACScript is fail-closed for empty/paused/no-host, apex, trailing dot
   const findProxy = evalPAC(script);
   assert.equal(findProxy("https://app--farm2.p.hogpen.network/", "app--farm2.p.hogpen.network"), "PROXY 127.0.0.1:54321");
   assert.equal(findProxy("https://app--farm2.p.hogpen.network./", "APP--FARM2.P.HOGPEN.NETWORK."), "PROXY 127.0.0.1:54321");
-  assert.equal(findProxy("https://app--dev--farm2.p.hogpen.network/", "app--dev--farm2.p.hogpen.network"), "PROXY 127.0.0.1:54321");
+  assert.equal(findProxy("https://app--dev--farm2.p.hogpen.network/", "app--dev--farm2.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://app---farm2.p.hogpen.network/", "app---farm2.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://-app--farm2.p.hogpen.network/", "-app--farm2.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://app---dev--farm2.p.hogpen.network/", "app---dev--farm2.p.hogpen.network"), FAIL_CLOSED_PROXY);
@@ -178,10 +178,7 @@ test("resolveFirefoxProxy and isKnownPenHost handle active, disabled, apex, unkn
     resolveFirefoxProxy("photos--farm2.p.hogpen.network.", routes),
     { type: "http", host: "127.0.0.1", port: 54321 },
   );
-  assert.deepEqual(
-    resolveFirefoxProxy("photos--sub--farm2.p.hogpen.network", routes),
-    { type: "http", host: "127.0.0.1", port: 54321 },
-  );
+  assert.deepEqual(resolveFirefoxProxy("photos--sub--farm2.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("photos.farm2.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("app--work.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("app--other.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
@@ -245,7 +242,7 @@ test("deleted and quarantined pens always fail closed with port 0, up false, and
 });
 
 test("V2 flattened single-label grammar, exact suffix routing, digit-leading pen slugs, and reserved slug rejection", () => {
-  // Slug & label grammar validation (3..=20 share, 1..=19 subpen, 3..=20 pen, no `--` inside slugs, reserved blocked).
+  // Slug & label grammar validation (3..=20 share, 3..=20 pen, no `--` inside slugs, reserved blocked).
   assert.equal(isValidV2PenSlug("bar"), true);
   assert.equal(isValidV2PenSlug("42farm"), true);
   assert.equal(isValidV2PenSlug("my-farm-1"), true);
@@ -258,7 +255,7 @@ test("V2 flattened single-label grammar, exact suffix routing, digit-leading pen
   assert.equal(isValidV2Zone("ns1.p.hogpen.network"), false);
 
   assert.equal(isValidV2ShareLabel("app--bar"), true);
-  assert.equal(isValidV2ShareLabel("app--dev--bar"), true);
+  assert.equal(isValidV2ShareLabel("app--dev--bar"), false); // 3-part label forbidden
   assert.equal(isValidV2ShareLabel("a.b--bar"), false); // multi-label forbidden
   assert.equal(isValidV2ShareLabel("admin--bar"), false); // reserved share slug
   assert.equal(isValidV2ShareLabel("home--bar"), false); // reserved share slug
@@ -266,7 +263,7 @@ test("V2 flattened single-label grammar, exact suffix routing, digit-leading pen
   assert.equal(isValidV2ShareLabel("ab--bar"), false); // share < 3 (prevents R-LDH)
 
   assert.equal(matchV2FlattenedHost("app--bar.p.hogpen.network", "bar"), true);
-  assert.equal(matchV2FlattenedHost("APP--DEV--BAR.P.HOGPEN.NETWORK.", "bar"), true);
+  assert.equal(matchV2FlattenedHost("APP--DEV--BAR.P.HOGPEN.NETWORK.", "bar"), false);
   assert.equal(matchV2FlattenedHost("app--42farm.p.hogpen.network", "42farm"), true);
   assert.equal(matchV2FlattenedHost("app--foobar.p.hogpen.network", "bar"), false);
   assert.equal(matchV2FlattenedHost("a.b--bar.p.hogpen.network", "bar"), false);
@@ -299,7 +296,7 @@ test("V2 flattened single-label grammar, exact suffix routing, digit-leading pen
 
   const findProxy = evalPAC(buildPACScript(injectedRoutes));
   assert.equal(findProxy("https://app--42farm.p.hogpen.network/", "app--42farm.p.hogpen.network"), "PROXY 127.0.0.1:54321");
-  assert.equal(findProxy("https://app--dev--42farm.p.hogpen.network/", "app--dev--42farm.p.hogpen.network"), "PROXY 127.0.0.1:54321");
+  assert.equal(findProxy("https://app--dev--42farm.p.hogpen.network/", "app--dev--42farm.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://app--foo42farm.p.hogpen.network/", "app--foo42farm.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://admin--42farm.p.hogpen.network/", "admin--42farm.p.hogpen.network"), FAIL_CLOSED_PROXY);
   assert.equal(findProxy("https://home--42farm.p.hogpen.network/", "home--42farm.p.hogpen.network"), FAIL_CLOSED_PROXY);
@@ -315,10 +312,7 @@ test("V2 flattened single-label grammar, exact suffix routing, digit-leading pen
     resolveFirefoxProxy("app--42farm.p.hogpen.network", injectedRoutes),
     { type: "http", host: "127.0.0.1", port: 54321 },
   );
-  assert.deepEqual(
-    resolveFirefoxProxy("app--dev--42farm.p.hogpen.network", injectedRoutes),
-    { type: "http", host: "127.0.0.1", port: 54321 },
-  );
+  assert.deepEqual(resolveFirefoxProxy("app--dev--42farm.p.hogpen.network", injectedRoutes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("app--foo42farm.p.hogpen.network", injectedRoutes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("admin--42farm.p.hogpen.network", injectedRoutes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("home--42farm.p.hogpen.network", injectedRoutes), FAIL_CLOSED_FIREFOX);
@@ -352,13 +346,13 @@ test("V2_DEFAULT_PEN_APEX locks multi-label p.hogpen.network and rejects any dot
   assert.equal(ZONE_SUFFIX, "p.hogpen.network");
 
   assert.equal(matchV2FlattenedHost("share--pen.p.hogpen.network", "pen"), true);
-  assert.equal(matchV2FlattenedHost("share--subpen--pen.p.hogpen.network", "pen"), true);
-  assert.equal(matchV2FlattenedHost("SHARE--SUBPEN--PEN.P.HOGPEN.NETWORK.", "pen"), true);
+  assert.equal(matchV2FlattenedHost("share--mid--pen.p.hogpen.network", "pen"), false);
+  assert.equal(matchV2FlattenedHost("SHARE--MID--PEN.P.HOGPEN.NETWORK.", "pen"), false);
 
   // Reject any `.` before `.p.hogpen.network`, partial pen suffix, and parent/sibling apexes.
   assert.equal(matchV2FlattenedHost("a.share--pen.p.hogpen.network", "pen"), false);
   assert.equal(matchV2FlattenedHost("share--pen.sub.p.hogpen.network", "pen"), false);
-  assert.equal(matchV2FlattenedHost("sub.share--subpen--pen.p.hogpen.network", "pen"), false);
+  assert.equal(matchV2FlattenedHost("sub.share--mid--pen.p.hogpen.network", "pen"), false);
   assert.equal(matchV2FlattenedHost("share--otherpen.p.hogpen.network", "pen"), false);
   assert.equal(matchV2FlattenedHost("share--pen.hogpen.network", "pen"), false);
   assert.equal(matchV2FlattenedHost("share--pen.otherp.hogpen.network", "pen"), false);
@@ -383,8 +377,8 @@ test("V2_DEFAULT_PEN_APEX locks multi-label p.hogpen.network and rejects any dot
     "PROXY 127.0.0.1:54321",
   );
   assert.equal(
-    findV2("https://share--subpen--pen.p.hogpen.network/", "share--subpen--pen.p.hogpen.network"),
-    "PROXY 127.0.0.1:54321",
+    findV2("https://share--mid--pen.p.hogpen.network/", "share--mid--pen.p.hogpen.network"),
+    FAIL_CLOSED_PROXY,
   );
   assert.equal(
     findV2("https://a.share--pen.p.hogpen.network/", "a.share--pen.p.hogpen.network"),
@@ -408,8 +402,8 @@ test("V2_DEFAULT_PEN_APEX locks multi-label p.hogpen.network and rejects any dot
     { type: "http", host: "127.0.0.1", port: 54321 },
   );
   assert.deepEqual(
-    resolveFirefoxProxy("share--subpen--pen.p.hogpen.network", routes),
-    { type: "http", host: "127.0.0.1", port: 54321 },
+    resolveFirefoxProxy("share--mid--pen.p.hogpen.network", routes),
+    FAIL_CLOSED_FIREFOX,
   );
   assert.deepEqual(resolveFirefoxProxy("a.share--pen.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy("share--pen.sub.p.hogpen.network", routes), FAIL_CLOSED_FIREFOX);
@@ -430,7 +424,7 @@ test("sanitizeNativeSnapshot retains validated shares for up pens and clears sha
         up: true,
         shares: [
           { name: "app", display_name: "Main App", url: "https://app--farm2.p.hogpen.network/" },
-          { name: "docs", display_name: "Docs", url: "https://docs--eng--farm2.p.hogpen.network/", subpen: "eng" },
+          { name: "docs", display_name: "Three Label", url: "https://docs--eng--farm2.p.hogpen.network/" },
           { name: "bad", display_name: "JS", url: "javascript:alert(1)" },
           { name: "wrongpen", display_name: "Other", url: "https://wrongpen--other.p.hogpen.network/" },
         ],
@@ -460,10 +454,9 @@ test("sanitizeNativeSnapshot retains validated shares for up pens and clears sha
   const byPen = Object.fromEntries(snap.pens.map((p) => [p.pen, p]));
   assert.deepEqual(byPen.farm2.shares, [
     { name: "app", display_name: "Main App", url: "https://app--farm2.p.hogpen.network/" },
-    { name: "docs", display_name: "Docs", url: "https://docs--eng--farm2.p.hogpen.network/", subpen: "eng" },
   ]);
   assert.equal(byPen.farm2.sharesOmitted, false);
-  assert.equal(byPen.farm2.shareCount, 2);
+  assert.equal(byPen.farm2.shareCount, 1);
   assert.deepEqual(byPen.quar.shares, []);
   assert.equal(byPen.quar.sharesOmitted, false);
   assert.equal(byPen.quar.shareCount, 0);

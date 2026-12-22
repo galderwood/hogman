@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::{AuthorityState, MAX_IN_MEMORY_SNAPSHOTS};
 use crate::crypto::EntryHash;
-use crate::log::{CertGrantScope, LogOp, SignedLogEntry};
+use crate::log::{LogOp, SignedLogEntry};
 use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
@@ -362,27 +362,6 @@ impl AuthorityState {
                 "Inv4 failed: active grants intersects revoked_grants".to_owned(),
             ));
         }
-        for (sp_id, admins) in &self.subpen_admins {
-            let members = self.subpen_members.get(sp_id);
-            for a in admins {
-                if !members.is_some_and(|m| m.contains(a)) || !self.active_devices.contains_key(a) {
-                    return Err(DagError::InvalidLog(
-                        "Inv4 failed: SubPenAdmin not subset of SubPenMembers/active_devices"
-                            .to_owned(),
-                    ));
-                }
-            }
-        }
-        for members in self.subpen_members.values() {
-            for m in members {
-                if !self.active_devices.contains_key(m) {
-                    return Err(DagError::InvalidLog(
-                        "Inv4 failed: SubPenMember not in active_devices".to_owned(),
-                    ));
-                }
-            }
-        }
-
         // Invariant 5: Algorithm floor & DNS scope
         if self.owner_key_alg < self.min_sig_alg
             || self.recovery_key_alg < self.min_sig_alg
@@ -419,32 +398,11 @@ impl AuthorityState {
                         .to_owned(),
                 ));
             }
-            if let CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } = &g.scope
-                && self.subpen_commits.get(subpen_id) != Some(dns_scope_commit)
-            {
-                return Err(DagError::InvalidLog(
-                    "Inv5 failed: active Sub-Pen grant commit mismatch".to_owned(),
-                ));
-            }
         }
         for (_, g) in self.effective_active_grants() {
             if !self.is_host_active(&g.host_pubkey) {
                 return Err(DagError::InvalidLog(
                     "Inv4 failed: effective active CertGrant references non-host or inactive device"
-                        .to_owned(),
-                ));
-            }
-            if let CertGrantScope::SubPen { subpen_id, .. } = &g.scope
-                && !self
-                    .subpen_members
-                    .get(subpen_id)
-                    .is_some_and(|members| members.contains(&g.host_pubkey))
-            {
-                return Err(DagError::InvalidLog(
-                    "Inv5 failed: effective active Sub-Pen CertGrant host is not a Sub-Pen member"
                         .to_owned(),
                 ));
             }

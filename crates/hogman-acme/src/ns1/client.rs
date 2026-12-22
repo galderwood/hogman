@@ -37,8 +37,6 @@ pub struct Ns1ClientConfig {
     pub signer_pubkey: String,
     /// 32 lowercase hex characters (16-byte Layer-0 revocable `CertGrant` identifier).
     pub grant_id: String,
-    /// Optional 64 lowercase hex characters (32-byte Sub-Pen `scope_salt` matching `dns_scope_commit`).
-    pub scope_salt: Option<String>,
     /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
     pub pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
     /// Optional Ed25519-signed V2 signup admission voucher forwarded to `ns1` (`POST /v1/txt`,
@@ -62,7 +60,6 @@ impl fmt::Debug for Ns1ClientConfig {
             .field("group_id", &self.group_id)
             .field("signer_pubkey", &self.signer_pubkey)
             .field("grant_id", &self.grant_id)
-            .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field(
@@ -84,7 +81,6 @@ pub struct Ns1HttpClient {
     group_id: String,
     signer_pubkey: String,
     grant_id: String,
-    scope_salt: Option<String>,
     pen_slug_binding: Option<hogman_dag::PenSlugBinding>,
     admission_voucher: Option<hogman_dag::SignupAdmissionVoucher>,
     host_signer: Arc<dyn HostKeySigner>,
@@ -99,7 +95,6 @@ impl fmt::Debug for Ns1HttpClient {
             .field("group_id", &self.group_id)
             .field("signer_pubkey", &self.signer_pubkey)
             .field("grant_id", &self.grant_id)
-            .field("has_scope_salt", &self.scope_salt.is_some())
             .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
             .field("has_admission_voucher", &self.admission_voucher.is_some())
             .field(
@@ -139,9 +134,6 @@ impl Ns1HttpClient {
             ));
         }
         let _ = decode_lower_hex_fixed::<16>(&config.grant_id, "grant_id")?;
-        if let Some(salt) = config.scope_salt.as_deref() {
-            let _ = decode_lower_hex_fixed::<32>(salt, "scope_salt")?;
-        }
         if let Some(ref binding) = config.pen_slug_binding {
             if binding.group_id.to_hex() != config.group_id {
                 return Err(AcmeError::DnsChallenge(
@@ -238,7 +230,6 @@ impl Ns1HttpClient {
             group_id: config.group_id,
             signer_pubkey: config.signer_pubkey,
             grant_id: config.grant_id,
-            scope_salt: config.scope_salt,
             pen_slug_binding: config.pen_slug_binding,
             admission_voucher: config.admission_voucher,
             host_signer: config.host_signer,
@@ -254,20 +245,6 @@ impl Ns1HttpClient {
         Ok(base)
     }
 
-    fn scope_salt_for_share(&self, parsed: &ShareFqdn) -> Result<Option<&str>> {
-        if parsed.subpen().is_some() {
-            let salt = self.scope_salt.as_deref().ok_or_else(|| {
-                AcmeError::DnsChallenge(
-                    "subpen challenge FQDN requires 64-hex scope_salt on Ns1HttpClient".into(),
-                )
-            })?;
-            Ok(Some(salt))
-        } else {
-            // Go `challenge-dns` rejects non-empty scope_salt on Root-Pen scope.
-            Ok(None)
-        }
-    }
-
     async fn send_txt_op(
         &self,
         method: reqwest::Method,
@@ -279,7 +256,6 @@ impl Ns1HttpClient {
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical_challenge = parsed.challenge_fqdn();
         validate_txt_value(txt_value)?;
-        let scope_salt = self.scope_salt_for_share(&parsed)?;
         if matches!(action, Ns1Action::PutTxt)
             && let Some(ref binding) = self.pen_slug_binding
             && parsed.pen() != binding.pen_slug
@@ -310,7 +286,6 @@ impl Ns1HttpClient {
             &self.group_id,
             &self.signer_pubkey,
             &self.grant_id,
-            scope_salt,
             ts,
         )?;
 
@@ -351,7 +326,6 @@ impl Ns1HttpClient {
         let parsed = ShareFqdn::parse_challenge_fqdn(challenge_fqdn, &self.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical_challenge = parsed.challenge_fqdn();
-        let scope_salt = self.scope_salt_for_share(&parsed)?;
         if let Some(ref binding) = self.pen_slug_binding
             && parsed.pen() != binding.pen_slug
         {
@@ -380,7 +354,6 @@ impl Ns1HttpClient {
             &self.group_id,
             &self.signer_pubkey,
             &self.grant_id,
-            scope_salt,
             ts,
         )?;
 
@@ -427,7 +400,6 @@ impl Ns1HttpClient {
         .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
 
         let canonical_challenge = parsed.challenge_fqdn();
-        let scope_salt = self.scope_salt_for_share(&parsed)?;
         let chain_digest = compute_chain_pem_digest(chain_pem.as_bytes());
 
         let ts = (self.clock)();
@@ -439,7 +411,6 @@ impl Ns1HttpClient {
             &self.group_id,
             &self.signer_pubkey,
             &self.grant_id,
-            scope_salt,
             ts,
         )?;
 
@@ -470,7 +441,7 @@ impl Ns1HttpClient {
         &self,
         challenge_fqdn: Option<&str>,
     ) -> Result<GtsEabCredentials> {
-        let (canonical_fqdn, scope_salt) = match challenge_fqdn {
+        let canonical_fqdn = match challenge_fqdn {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = ShareFqdn::parse_challenge_fqdn(raw, &self.pen_apex)
                     .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
@@ -492,10 +463,9 @@ impl Ns1HttpClient {
                         voucher.pen_slug
                     )));
                 }
-                let salt = self.scope_salt_for_share(&parsed)?;
-                (Some(parsed.challenge_fqdn()), salt)
+                Some(parsed.challenge_fqdn())
             }
-            _ => (None, None),
+            _ => None,
         };
 
         let ts = (self.clock)();
@@ -507,7 +477,6 @@ impl Ns1HttpClient {
             &self.group_id,
             &self.signer_pubkey,
             &self.grant_id,
-            scope_salt,
             ts,
         )?;
 

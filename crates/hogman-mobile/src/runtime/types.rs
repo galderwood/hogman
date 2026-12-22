@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
     AuthorityState, CheckpointBlob, DagError, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
-    FreshnessAttestation, Gmk, GrantId, GroupId, LogOp, SigAlg, SignedLogEntry, SubPenId, WrapAlg,
-    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
+    FreshnessAttestation, Gmk, GrantId, GroupId, LogOp, SigAlg, SignedLogEntry, WrapAlg,
+    validate_pen_apex, validate_pen_slug, validate_share_slug,
 };
 use hogman_net::transport::{BoxFuture, PeerEndpointAddr, peer_id_to_endpoint_id};
 use serde::{Deserialize, Serialize};
@@ -582,14 +582,14 @@ pub struct ShareRouteConfig {
     pub direct_addrs: Vec<SocketAddr>,
 }
 
-/// JSON-deserializable configuration for starting a mobile `(pen_id, subpen_id)` scope.
+/// JSON-deserializable configuration for starting a mobile pen scope.
 ///
 /// Secrets (`transport_secret_key_hex`, `gmk_hex`) are zeroized on drop and
 /// redacted from `Debug` output.
 #[derive(Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ScopeStartConfig {
     /// Optional explicit scope identifier (e.g., iOS `WKWebsiteDataStore` UUID).
-    /// Defaults to `<pen_slug>` for root pen or `<pen_slug>/<subpen_slug>` for Sub-Pen.
+    /// Defaults to `<pen_slug>`.
     #[zeroize(skip)]
     #[serde(default)]
     pub scope_id: Option<String>,
@@ -599,14 +599,6 @@ pub struct ScopeStartConfig {
     /// Validated pen slug (`3..=20` chars, lowercase RFC 1123, no `--`).
     #[zeroize(skip)]
     pub pen_slug: String,
-    /// Optional 16-byte opaque Sub-Pen identifier (32-char hex).
-    #[zeroize(skip)]
-    #[serde(default)]
-    pub subpen_id: Option<SubPenId>,
-    /// Optional validated Sub-Pen slug (`1..=19` chars, lowercase RFC 1123, no `--`).
-    #[zeroize(skip)]
-    #[serde(default)]
-    pub subpen_slug: Option<String>,
     /// Dedicated pen apex domain (e.g. `pens.example`).
     #[zeroize(skip)]
     pub pen_apex: String,
@@ -648,8 +640,6 @@ impl fmt::Debug for ScopeStartConfig {
             .field("scope_id", &self.scope_id)
             .field("pen_id", &self.pen_id)
             .field("pen_slug", &self.pen_slug)
-            .field("subpen_id", &self.subpen_id)
-            .field("subpen_slug", &self.subpen_slug)
             .field("pen_apex", &self.pen_apex)
             .field("transport_secret_key_hex", &"<redacted>")
             .field("pk_recovery", &self.pk_recovery)
@@ -668,8 +658,6 @@ pub(super) struct ValidatedScopeConfig {
     pub(super) scope_id: String,
     pub(super) pen_id: GroupId,
     pub(super) pen_slug: String,
-    pub(super) subpen_id: Option<SubPenId>,
-    pub(super) subpen_slug: Option<String>,
     pub(super) pen_apex: String,
     pub(super) transport_secret_key: Ed25519SecretKey,
     pub(super) pk_recovery: Ed25519PublicKey,
@@ -685,13 +673,6 @@ pub(super) struct ValidatedScopeConfig {
 impl ScopeStartConfig {
     pub(super) fn validate_and_decode(&self) -> Result<ValidatedScopeConfig> {
         validate_pen_slug(&self.pen_slug)?;
-        if let Some(ref sp) = self.subpen_slug {
-            validate_subpen_slug(sp)?;
-        } else if self.subpen_id.is_some() {
-            return Err(MobileError::InvalidArgument(
-                "subpen_id requires subpen_slug to enforce Sub-Pen SNI scope".into(),
-            ));
-        }
         validate_pen_apex(&self.pen_apex)?;
 
         let scope_id = match &self.scope_id {
@@ -699,10 +680,7 @@ impl ScopeStartConfig {
                 validate_scope_id(explicit)?;
                 explicit.clone()
             }
-            None => match &self.subpen_slug {
-                Some(sp) => format!("{}/{sp}", self.pen_slug),
-                None => self.pen_slug.clone(),
-            },
+            None => self.pen_slug.clone(),
         };
 
         // Validate recovery public key pin (rejects weak/small-order Ed25519 points).
@@ -745,18 +723,12 @@ impl ScopeStartConfig {
             routes.insert(route.share_slug.clone(), addr);
         }
 
-        let policy = ScopeProxyPolicy::new(
-            self.pen_slug.clone(),
-            self.subpen_slug.clone(),
-            self.pen_apex.clone(),
-        )?;
+        let policy = ScopeProxyPolicy::new(self.pen_slug.clone(), self.pen_apex.clone())?;
 
         Ok(ValidatedScopeConfig {
             scope_id,
             pen_id: self.pen_id,
             pen_slug: self.pen_slug.clone(),
-            subpen_id: self.subpen_id,
-            subpen_slug: self.subpen_slug.clone(),
             pen_apex: self.pen_apex.clone(),
             transport_secret_key,
             pk_recovery: self.pk_recovery,
@@ -888,8 +860,6 @@ pub struct ScopeSnapshot {
     pub scope_id: String,
     pub pen_id: GroupId,
     pub pen_slug: String,
-    pub subpen_id: Option<SubPenId>,
-    pub subpen_slug: Option<String>,
     pub pen_apex: String,
     pub bound_port: u16,
     pub listener_running: bool,
@@ -925,7 +895,6 @@ pub enum MobileEvent {
     ScopeStarted {
         scope_id: String,
         pen_id: GroupId,
-        subpen_id: Option<SubPenId>,
         port: u16,
     },
     ScopeStopped {
@@ -947,7 +916,6 @@ pub enum MobileEvent {
     ScopeQuarantined {
         scope_id: String,
         pen_id: GroupId,
-        subpen_id: Option<SubPenId>,
         scope_kind: String,
         purge_webview_data: bool,
         identity_preserved: bool,

@@ -37,26 +37,6 @@ fn clap_parses_all_v2_subcommands() {
         vec![
             "hogman", "server", "disable", "alice", "macbook", "--pen", "myfarm",
         ],
-        vec!["hogman", "subpen", "add", "myfarm/dev", "alice", "--yes"],
-        vec![
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "--server",
-            "nas-1",
-            "--yes",
-        ],
-        vec!["hogman", "subpen", "remove", "myfarm/dev", "alice", "--yes"],
-        vec![
-            "hogman",
-            "subpen",
-            "remove",
-            "myfarm/dev",
-            "--server",
-            "nas-1",
-            "--yes",
-        ],
         vec!["hogman", "pen", "relays", "myfarm"],
         vec!["hogman", "pen", "relays", "myfarm", "--json"],
         vec![
@@ -172,12 +152,10 @@ fn clap_parses_all_v2_subcommands() {
             "hogman",
             "issue-grant",
             "--pen",
-            "myfarm/dev",
+            "myfarm",
             "--server",
             "nas",
             "--auto-renew",
-            "--scope-salt",
-            "3333333333333333333333333333333333333333333333333333333333333333",
         ],
         vec![
             "hogman",
@@ -196,34 +174,6 @@ fn clap_parses_all_v2_subcommands() {
             "--device",
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--confirm",
-        ],
-        vec!["hogman", "subpen", "commit", "myfarm/dev"],
-        vec![
-            "hogman",
-            "subpen",
-            "create",
-            "myfarm/dev",
-            "--admin",
-            "alice",
-        ],
-        vec![
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "--handle",
-            "nas",
-            "--no-auto-renew",
-            "--yes",
-        ],
-        vec![
-            "hogman",
-            "subpen",
-            "remove",
-            "myfarm/dev",
-            "--handle",
-            "nas",
-            "--yes",
         ],
         vec![
             "hogman",
@@ -293,8 +243,6 @@ fn clap_parses_all_v2_subcommands() {
             "--yes",
             "--confirm-server",
             "--no-auto-renew",
-            "--add-to-subpens",
-            "family,dev",
         ],
         vec![
             "hogman",
@@ -308,8 +256,6 @@ fn clap_parses_all_v2_subcommands() {
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--display-name",
             "Family Photos",
-            "--subpen",
-            "dev",
             "--grant-id",
             "00000000000000000000000000000000",
             "--offline",
@@ -322,8 +268,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--share",
             "photos",
-            "--subpen",
-            "dev",
             "--offline",
         ],
         vec!["hogman", "share", "list", "--pen", "myfarm"],
@@ -932,7 +876,6 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
             handle_collision: false,
             device_name_collision: false,
             active_handles: BTreeSet::new(),
-            existing_handle_subpens: Vec::new(),
             unapprovable_reason: None,
         }
     };
@@ -1029,7 +972,6 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
             handle_collision: false,
             device_name_collision: false,
             active_handles: BTreeSet::new(),
-            existing_handle_subpens: Vec::new(),
             unapprovable_reason: None,
         }
     };
@@ -1180,7 +1122,6 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
         handle_collision: false,
         device_name_collision: false,
         active_handles: BTreeSet::new(),
-        existing_handle_subpens: Vec::new(),
         unapprovable_reason: None,
     };
 
@@ -1339,7 +1280,7 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         "owner-signed InviteBundle relay_urls MUST be stored in owner_signed_relay_urls"
     );
 
-    // 3. Non-owner invite (signed by a non-owner / Sub-Pen Admin key != pk_owner) -> MUST NOT pin `owner_signed_relay_urls`!
+    // 3. Non-owner invite (signed by a non-owner key != pk_owner) -> MUST NOT pin `owner_signed_relay_urls`!
     let non_owner_sk = Ed25519SecretKey::generate().unwrap();
     let non_owner_secret = InviteSecret::generate().unwrap();
     let non_owner_id = non_owner_secret.invite_id();
@@ -1351,7 +1292,7 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
         pen_apex: owner_rec.pen_apex.clone(),
         expires_at_unix: now + 3600,
         registry_url: Some(reg_url.to_string()),
-        relay_urls: vec!["https://subpen-admin-relay.hogman.example".to_owned()],
+        relay_urls: vec!["https://non-owner-relay.hogman.example".to_owned()],
         pinned_handle: None,
         owner_sig: None,
         owner_epoch: 1,
@@ -1412,7 +1353,7 @@ async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
     );
     assert_eq!(
         joiner_non_owner_rec.allowed_relay_urls,
-        vec![Url::parse("https://subpen-admin-relay.hogman.example").unwrap()],
+        vec![Url::parse("https://non-owner-relay.hogman.example").unwrap()],
         "non-owner invite relay_urls remain advisory only until owner-signed DirectorySnapshot syncs"
     );
 
@@ -4087,7 +4028,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         );
     }
 
-    // Check hidden subcommands under `pen`, `subpen`, `share`.
+    // Check hidden subcommands under `pen`, `share`.
     let pen_help = root
         .find_subcommand_mut("pen")
         .unwrap()
@@ -4143,16 +4084,6 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     assert!(
         leave_help.contains("--yes") && leave_help.contains("-y"),
         "leave must expose -y/--yes:\n{leave_help}"
-    );
-
-    let subpen_help = root
-        .find_subcommand_mut("subpen")
-        .unwrap()
-        .render_help()
-        .to_string();
-    assert!(
-        !subpen_help.contains("  commit"),
-        "subpen commit must be hidden:\n{subpen_help}"
     );
 
     let share_help = root
@@ -4605,7 +4536,7 @@ fn s5_s6_forbidden_display_chars_and_zero_truncation_hostname_proposals() {
 }
 
 #[tokio::test]
-async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_log() {
+async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     use crate::state::KeychainStore;
     use url::Url;
 
@@ -4692,23 +4623,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
         );
     }
 
-    // 2. Hidden `--scope-salt` negative tests:
-    // 2a. `subpen` must NOT accept `--scope-salt` at all.
-    assert!(
-        Cli::try_parse_from([
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "alice",
-            "--scope-salt",
-            &"aa".repeat(32),
-        ])
-        .is_err(),
-        "S12: subpen must reject misplaced --scope-salt"
-    );
-
-    // Initialize an offline pen + offline subpen to test `issue-grant --scope-salt` fail-closed.
+    // Initialize an offline pen so we have a valid pen fixture.
     run_cli(
         Cli::try_parse_from([
             "hogman",
@@ -4731,7 +4646,6 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     .await
     .unwrap();
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
     let rec = store.find_by_slug("s12pen").unwrap().clone();
     // Default `hogman init` (without `--client-only`) already marks the owner device as a host.
     {
@@ -4746,76 +4660,6 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
             "default hogman init must set is_host = true on founding device"
         );
     }
-    let _sp = crate::ops::create_subpen(&mut store, &kc, "s12pen", "dev", None, true, false)
-        .await
-        .unwrap();
-
-    // 2b. Misplaced `--scope-salt` on Root-Pen `issue-grant` must fail closed.
-    let misplaced_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: None,
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("aa".repeat(32)),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: misplaced --scope-salt on Root-Pen issue-grant must fail closed");
-    assert!(
-        misplaced_salt_err.to_string().contains("--scope-salt"),
-        "expected --scope-salt error, got: {misplaced_salt_err}"
-    );
-
-    // 2c. Invalid hex `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
-    let invalid_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: Some("dev".to_owned()),
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("not-valid-64-hex".to_owned()),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: invalid --scope-salt hex on Sub-Pen issue-grant must fail closed");
-    assert!(
-        invalid_salt_err.to_string().contains("ScopeSalt")
-            || invalid_salt_err.to_string().contains("invalid hex"),
-        "expected ScopeSalt/hex parse error for invalid --scope-salt, got: {invalid_salt_err}"
-    );
-
-    // 2d. Mismatched (wrong) `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
-    let wrong_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: Some("dev".to_owned()),
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("ff".repeat(32)),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: wrong --scope-salt on Sub-Pen issue-grant must fail closed");
-    assert!(
-        wrong_salt_err.to_string().contains("no active Sub-Pen"),
-        "expected unmatched scope_salt error, got: {wrong_salt_err}"
-    );
 
     // 3. Hidden `--authority-log` on `recover`: missing, malformed JSON, and symlinked file MUST fail closed!
     // Create a local pen with a known RecoveryPhrase so `recover_rotate_owner` passes recovery-key

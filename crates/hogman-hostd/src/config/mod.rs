@@ -5,8 +5,7 @@
 //!   and `tcp:`/`udp:`/`tcp+udp:` game ports) live exclusively in local `hostd`
 //!   configuration and are NEVER read from or mutated by remote Layer-0/1 logs.
 //! - Every share FQDN is validated against the V2 flattened single-label grammar
-//!   (`<share>--<pen>.<pen-apex>` or `<share>--<subpen>--<pen>.<pen-apex>`) and
-//!   bound strictly to its configured `ShareScope`.
+//!   (`<share>--<pen>.<pen-apex>`) and bound strictly to `ShareScope::RootPen`.
 
 pub mod cert_status;
 mod hostd;

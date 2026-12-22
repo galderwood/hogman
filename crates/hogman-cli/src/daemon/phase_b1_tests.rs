@@ -1,7 +1,7 @@
 //! Unit tests for PR 2 Phase B1 `daemon` features:
 //! - Anti-hijack share pinning (`#4395`): Host B with valid CertGrant NEVER hijacks Host A's share
 //! - SSE `event: host_shares` waking daemon sync
-//! - Owner & `SubPenAdmin` local-only `0600` automatic `CertGrant` renewal (`#4416`, `#4433` #4)
+//! - Owner local-only `0600` automatic `CertGrant` renewal
 //! - `<= 14d` expiring `CertGrant` warnings and `auto_renew_audit` in snapshots.
 
 use std::collections::HashMap;
@@ -14,20 +14,17 @@ use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
-    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION,
-    RevokeSubPenAdminOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
-    derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory, parse_invite_token,
-    sign_device_pop, wrap_gmk,
+    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
+    encrypt_and_sign_host_shares, encrypt_directory, parse_invite_token, sign_device_pop, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    self, ApproveCommitOptions, PenTarget, SubpenTargetSelector,
-    commit_approve_invite_with_options, create_invite, create_subpen, grant_subpen_admin,
+    self, ApproveCommitOptions, PenTarget, commit_approve_invite_with_options, create_invite,
     issue_cert_grant, load_or_init_master_seed, prepare_approve_invite, revoke_cert_grant,
-    store_device_hybrid_kem, store_pen_gmk, subpen_add_target, sync_pen_once, unix_now_secs,
-    update_share_host_pin,
+    store_device_hybrid_kem, store_pen_gmk, sync_pen_once, unix_now_secs, update_share_host_pin,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -331,7 +328,6 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     // 1. Host A publishes `plex` (seq=1) -> client syncs -> pinned to Host A & routes ONLY to Host A.
     let plex_entry = HostShareEntry {
         slug: "plex".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: Some("Host A Plex".to_owned()),
         game_proto: None,
@@ -357,7 +353,7 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
         .await
         .unwrap();
-    let label = ShareLabel::new("plex", None, "myfarm").unwrap();
+    let label = ShareLabel::new("plex", "myfarm").unwrap();
     let now = unix_now_secs();
     {
         let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
@@ -444,7 +440,7 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     }
 
     // 4. Only after explicit owner pin update does `plex` route to Host B.
-    let scope_key = canonical_share_scope_key(None, "plex");
+    let scope_key = canonical_share_scope_key("plex");
     update_share_host_pin(&mut owner_store, &fx.group_id, &scope_key, host_b_pk).unwrap();
     {
         let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
@@ -463,12 +459,11 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
 }
 
 #[tokio::test]
-async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unauthorized() {
+async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     let fx = DaemonFixture::setup().await;
     let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
-    let (admin_dir, admin_sk, _) = fx.enroll("sp-admin", "carol", "carol-mac", false).await;
+    let (member_dir, _member_sk, _) = fx.enroll("member", "carol", "carol-mac", false).await;
     let host_pk = host_sk.public_key();
-    let admin_pk = admin_sk.public_key();
     let initial_root_grant_id = approve_host.auto_cert_grant_id.unwrap();
     let initial_root_exp = approve_host.auto_cert_expires_at_unix.unwrap();
 
@@ -540,54 +535,15 @@ async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unau
     );
     assert_eq!(r3.pruned, 1);
 
-    // 4. SubPenAdmin (without sk_owner!) auto-renews ONLY its own Sub-Pen grant and NEVER widens to RootPen!
-    let sp = {
-        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-        let created = create_subpen(&mut s, &kc, "myfarm", "dev", None, false, true)
+    // 4. Non-owner device (without sk_owner) MUST prune & refuse tampered auto-renew entry!
+    {
+        let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
+        let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
             .await
             .unwrap();
-        grant_subpen_admin(
-            &mut s,
-            &kc,
-            "myfarm",
-            "dev",
-            &admin_pk.to_hex(),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        created
-    };
-
-    // SubPenAdmin syncs & runs `subpen_add_handle` on `myfarm/dev` for `nas` -> records local Sub-Pen auto-renew!
-    let (sp_grant_id, sp_grant_exp) = {
-        let mut admin_store = ClientStore::open(admin_dir.clone()).unwrap();
-        let admin_kc = LocalFileKeychain::open(admin_dir.join("keys")).unwrap();
-        sync_pen_once(&mut admin_store, &admin_kc, "myfarm", None, false, true)
-            .await
-            .unwrap();
-        let add_out = subpen_add_target(
-            &mut admin_store,
-            &admin_kc,
-            &PenTarget {
-                pen_slug: "myfarm".to_owned(),
-                subpen_slug: Some("dev".to_owned()),
-            },
-            SubpenTargetSelector::ServerDevice("nas-1"),
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(add_out.issued_grants.len(), 1);
-        let rec = admin_store.get_pen(&fx.group_id).unwrap().clone();
-        let ar = rec.auto_renew_grants[0].clone();
-        // Tamper a RootPen auto-renew entry into SubPenAdmin's local store to prove fail-closed scope confinement!
-        let mut rec2 = rec;
-        rec2.record_auto_renew_grant(AutoRenewGrantRecord {
+        let mut rec = member_store.get_pen(&fx.group_id).unwrap().clone();
+        rec.record_auto_renew_grant(AutoRenewGrantRecord {
             grant_id: initial_root_grant_id,
             host_pubkey: host_pk,
             scope: AutoRenewScope::RootPen,
@@ -595,71 +551,16 @@ async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unau
             last_renewed_at_unix: 1,
             expires_at_unix: initial_root_exp,
         });
-        admin_store.upsert_pen(rec2).unwrap();
-        (ar.grant_id, ar.expires_at_unix)
-    };
-
-    let sp_due_now = sp_grant_exp - (AUTO_RENEW_THRESHOLD_SECS - 1_000);
-    let r4 = run_autorenew_pass_for_pen(&admin_dir, fx.group_id, &lock, true, sp_due_now)
-        .await
-        .unwrap();
-    assert_eq!(
-        r4.renewed.len(),
-        1,
-        "SubPenAdmin must renew its own Sub-Pen grant"
-    );
-    assert_eq!(r4.renewed[0].old_grant_id, sp_grant_id);
-    assert_eq!(r4.renewed[0].scope_label, "subpen:dev");
-    assert_eq!(
-        r4.pruned, 1,
-        "SubPenAdmin MUST prune & refuse tampered RootPen entry"
-    );
-
-    // 5. After Owner revokes SubPenAdmin, SubPenAdmin auto-renew MUST refuse & prune!
-    {
-        let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
-        let (mut st, _) = ops::sync_authority_state_from_registry(
-            &mut owner_store,
-            &client,
-            &fx.owner_sk,
-            &fx.group_id,
-        )
-        .await
-        .unwrap();
-        let rev_admin = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: fx.group_id,
-            seq: st.head_seq() + 1,
-            prev_hash: st.head_hash(),
-            owner_epoch: st.owner_epoch(),
-            recovery_epoch: st.recovery_epoch(),
-            author: fx.owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::RevokeSubPenAdmin(RevokeSubPenAdminOp {
-                subpen_id: sp.subpen_id,
-                device_pubkey: admin_pk,
-            }),
-        }
-        .sign(&fx.owner_sk)
-        .unwrap();
-        st.apply_entry(rev_admin.clone(), None).unwrap();
-        client
-            .append_entry(&fx.owner_sk, &fx.group_id, &rev_admin, None, &[])
-            .await
-            .unwrap();
+        member_store.upsert_pen(rec).unwrap();
     }
-    let far_future = r4.renewed[0].expires_at_unix - 1_000;
-    let r5 = run_autorenew_pass_for_pen(&admin_dir, fx.group_id, &lock, true, far_future)
+    let r4 = run_autorenew_pass_for_pen(&member_dir, fx.group_id, &lock, true, now_due + 100)
         .await
         .unwrap();
     assert!(
-        r5.renewed.is_empty(),
-        "revoked SubPenAdmin MUST NOT auto-renew"
+        r4.renewed.is_empty(),
+        "non-owner device MUST NOT auto-renew"
     );
-    assert_eq!(r5.pruned, 1);
+    assert_eq!(r4.pruned, 1);
 
     fx.shutdown().await;
 }
@@ -724,7 +625,6 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
         &kc,
         &prepared,
         &ApproveCommitOptions {
-            add_to_subpens: Vec::new(),
             no_auto_renew: true,
         },
         true,
@@ -746,10 +646,8 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
         &kc,
         &PenTarget {
             pen_slug: "myfarm".to_owned(),
-            subpen_slug: None,
         },
         &srv_pk.to_hex(),
-        None,
         90,
         false,
         false,
@@ -764,14 +662,14 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
 }
 
 /// Regression test for MEDIUM #2:
-/// A lower-`AddDevice`-seq active server with ZERO Sub-Pen `beta` `CertGrant` advertising
-/// `beta/app` MUST NOT squat `pinned_share_hosts["beta/app"]` or block a higher-seq authorized
-/// server `HostB` holding a valid Sub-Pen `beta` `CertGrant`.
+/// A lower-`AddDevice`-seq active server with ZERO active `CertGrant` advertising
+/// `app` MUST NOT squat `pinned_share_hosts["app"]` or block a higher-seq authorized
+/// server `HostB` holding a valid `CertGrant`.
 #[tokio::test]
-async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorized_squatting() {
+async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squatting() {
     let fx = DaemonFixture::setup().await;
     // Enroll HostA FIRST (lower AddDevice seq) and HostB SECOND (higher AddDevice seq).
-    let (_a_dir, host_a_sk, _) = fx.enroll("host-a", "hosta", "box-a", true).await;
+    let (_a_dir, host_a_sk, approve_a) = fx.enroll("host-a", "hosta", "box-a", true).await;
     let (_b_dir, host_b_sk, _) = fx.enroll("host-b", "hostb", "box-b", true).await;
     let host_a_pk = host_a_sk.public_key();
     let host_b_pk = host_b_sk.public_key();
@@ -781,44 +679,28 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
     let gmk = ops::load_pen_gmk(&owner_kc, fx.group_id).unwrap().unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
-    // Create Sub-Pen `beta` and authorize ONLY HostB (NOT HostA!) on `myfarm/beta`.
-    let _beta = create_subpen(
+    // Revoke HostA's auto-issued CertGrant so ONLY HostB holds an active CertGrant.
+    let grant_a = approve_a.auto_cert_grant_id.unwrap();
+    revoke_cert_grant(
         &mut owner_store,
         &owner_kc,
         "myfarm",
-        "beta",
-        None,
+        &grant_a.to_hex(),
         false,
         true,
     )
     .await
     .unwrap();
-    let add_b = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &PenTarget {
-            pen_slug: "myfarm".to_owned(),
-            subpen_slug: Some("beta".to_owned()),
-        },
-        SubpenTargetSelector::ServerDevice("box-b"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add_b.issued_grants.len(), 1);
 
-    let beta_app_entry = HostShareEntry {
+    let app_entry = HostShareEntry {
         slug: "app".to_owned(),
-        subpen_slug: Some("beta".to_owned()),
         kind: HostShareKind::Web,
-        display_name: Some("Beta App".to_owned()),
+        display_name: Some("App".to_owned()),
         game_proto: None,
         default_port: None,
     };
 
-    // 1. Unauthorized lower-seq HostA advertises `beta/app` FIRST.
+    // 1. Unauthorized lower-seq HostA advertises `app` FIRST.
     let signed_a1 = encrypt_and_sign_host_shares(
         &gmk,
         &host_a_sk,
@@ -827,7 +709,7 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
             host_pubkey: host_a_pk,
             gmk_epoch: 1,
             shares_seq: 1,
-            shares: vec![beta_app_entry.clone()],
+            shares: vec![app_entry.clone()],
         },
     )
     .unwrap();
@@ -839,14 +721,14 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
     sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
         .await
         .unwrap();
-    let beta_scope_key = canonical_share_scope_key(Some("beta"), "app");
+    let scope_key = canonical_share_scope_key("app");
     let rec_after_a = owner_store.get_pen(&fx.group_id).unwrap().clone();
     assert!(
-        !rec_after_a.pinned_share_hosts.contains_key(&beta_scope_key),
-        "unauthorized server HostA with zero beta CertGrant MUST NOT squat pinned_share_hosts[\"beta/app\"]"
+        !rec_after_a.pinned_share_hosts.contains_key(&scope_key),
+        "unauthorized server HostA with zero CertGrant MUST NOT squat pinned_share_hosts[\"app\"]"
     );
 
-    // 2. Authorized higher-seq HostB now advertises `beta/app` while HostA STILL advertises it.
+    // 2. Authorized higher-seq HostB now advertises `app` while HostA STILL advertises it.
     let signed_b1 = encrypt_and_sign_host_shares(
         &gmk,
         &host_b_sk,
@@ -855,7 +737,7 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
             host_pubkey: host_b_pk,
             gmk_epoch: 1,
             shares_seq: 1,
-            shares: vec![beta_app_entry.clone()],
+            shares: vec![app_entry.clone()],
         },
     )
     .unwrap();
@@ -874,38 +756,38 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
         .unwrap()
         .unwrap();
     assert_eq!(
-        rec_after_b.pinned_share_hosts.get(&beta_scope_key),
+        rec_after_b.pinned_share_hosts.get(&scope_key),
         Some(&host_b_pk),
-        "authorized server HostB must claim pinned_share_hosts[\"beta/app\"] despite higher AddDevice seq"
+        "authorized server HostB must claim pinned_share_hosts[\"app\"] despite higher AddDevice seq"
     );
 
     // Also verify resolve_effective_pen_shares directly with an unpinned record selects HostB (not HostA).
     let mut unpinned_rec = rec_after_b.clone();
-    unpinned_rec.pinned_share_hosts.remove(&beta_scope_key);
+    unpinned_rec.pinned_share_hosts.remove(&scope_key);
     let direct_routes = ops::resolve_effective_pen_shares(&st, &unpinned_rec, now);
-    let beta_route = direct_routes
+    let route = direct_routes
         .iter()
-        .find(|r| r.scope_key == beta_scope_key)
-        .expect("beta/app must resolve to authorized HostB when unpinned");
-    assert_eq!(beta_route.host_pubkey, host_b_pk);
+        .find(|r| r.scope_key == scope_key)
+        .expect("app must resolve to authorized HostB when unpinned");
+    assert_eq!(route.host_pubkey, host_b_pk);
 
-    let label = ShareLabel::new("app", Some("beta"), "myfarm").unwrap();
+    let label = ShareLabel::new("app", "myfarm").unwrap();
     let table = LivePenRouteTable::from_verified_state(&st, &rec_after_b, HashMap::new(), now);
     let addr = table
         .resolve_at(&label, now)
-        .expect("HostB beta/app should route cleanly");
+        .expect("HostB app should route cleanly");
     assert_eq!(addr.peer_id, *host_b_pk.as_bytes());
 
-    // 3. Preserve #4395 immutability: if HostB drops `beta/app` AND HostA is later granted `beta`,
+    // 3. Preserve #4395 immutability: if HostB drops `app` AND HostA is later granted a CertGrant,
     //    the existing pin MUST stay on HostB and NEVER silently transfer to HostA!
-    let _ = subpen_add_target(
+    let _ = issue_cert_grant(
         &mut owner_store,
         &owner_kc,
         &PenTarget {
             pen_slug: "myfarm".to_owned(),
-            subpen_slug: Some("beta".to_owned()),
         },
-        SubpenTargetSelector::ServerDevice("box-a"),
+        &host_a_pk.to_hex(),
+        90,
         false,
         false,
         true,
@@ -937,7 +819,7 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
         .unwrap()
         .unwrap();
     assert_eq!(
-        rec_after_drop.pinned_share_hosts.get(&beta_scope_key),
+        rec_after_drop.pinned_share_hosts.get(&scope_key),
         Some(&host_b_pk),
         "existing anti-hijack pin MUST NOT transfer away from HostB without explicit confirmation"
     );
@@ -949,7 +831,7 @@ async fn unpinned_subpen_share_requires_active_cert_grant_and_blocks_unauthorize
     );
     assert!(
         table_after_drop.resolve_at(&label, now).is_none(),
-        "HostA MUST NOT take over pinned beta/app after HostB drops it"
+        "HostA MUST NOT take over pinned app after HostB drops it"
     );
 
     fx.shutdown().await;
@@ -1080,36 +962,10 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     let host_pk = host_sk.public_key();
     let initial_root_gid = approve_host.auto_cert_grant_id.unwrap();
 
-    // Clear the automatic 90d RootPen auto-renew so we test explicit `issue_cert_grant` in isolation.
+    // Clear the automatic 90d auto-renew so we test explicit `issue_cert_grant` in isolation.
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-        let sp = create_subpen(&mut store, &kc, "myfarm", "short", None, false, true)
-            .await
-            .unwrap();
-        // R2-A: Layer-0 requires the server host to be a member of the Sub-Pen before issuing
-        // a Sub-Pen CertGrant; add `nas-1` to `short` and revoke the auto-issued 90d grant so
-        // we test explicit short-TTL `issue_cert_grant` in isolation.
-        let sp_target_add = PenTarget {
-            pen_slug: "myfarm".to_owned(),
-            subpen_slug: Some(sp.subpen_slug.clone()),
-        };
-        let add_srv = subpen_add_target(
-            &mut store,
-            &kc,
-            &sp_target_add,
-            SubpenTargetSelector::ServerDevice("nas-1"),
-            true,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        for gid in add_srv.issued_grants {
-            let _ = revoke_cert_grant(&mut store, &kc, "myfarm", &gid.to_hex(), false, true)
-                .await
-                .unwrap();
-        }
         let _ = revoke_cert_grant(
             &mut store,
             &kc,
@@ -1130,9 +986,8 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     }
 
     let lock = Mutex::new(());
-    let sp_target = PenTarget {
+    let pen_target = PenTarget {
         pen_slug: "myfarm".to_owned(),
-        subpen_slug: Some("short".to_owned()),
     };
 
     // 1. Default `issue_cert_grant` (`ttl_days = 7`, `auto_renew = false`):
@@ -1143,9 +998,8 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
         let out = issue_cert_grant(
             &mut store,
             &kc,
-            &sp_target,
+            &pen_target,
             &host_pk.to_hex(),
-            None,
             7,
             false,
             false,
@@ -1186,9 +1040,8 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
         let out = issue_cert_grant(
             &mut store,
             &kc,
-            &sp_target,
+            &pen_target,
             &host_pk.to_hex(),
-            None,
             7,
             true,
             false,

@@ -65,9 +65,6 @@ pub const RECOVERY_KEK_DOMAIN: &[u8] = b"hogman-v2-recovery-kek";
 /// Domain separator for `enc_dk_recovery` AEAD Associated Data (AAD).
 pub const RECOVERY_DK_AAD_DOMAIN: &[u8] = b"hogman-v2-recovery-dk-aad";
 
-/// Domain separator for salted Layer-0 Sub-Pen DNS scope commitments (`ns1` parity).
-pub const DNS_SCOPE_DOMAIN: &[u8] = b"hogman-v2-dns-scope";
-
 /// Domain separator for out-of-line `CheckpointBlob` hashes.
 pub const CHECKPOINT_BLOB_DOMAIN: &[u8] = b"hogman-v2-checkpoint-blob";
 
@@ -123,12 +120,6 @@ pub const XCHACHA20_NONCE_LEN: usize = 24;
 /// Unique Layer-0 `CertGrant` identifier size in bytes (128 bits).
 pub const GRANT_ID_LEN: usize = 16;
 
-/// Opaque Layer-0 Sub-Pen identifier size in bytes (128 bits).
-pub const SUBPEN_ID_LEN: usize = 16;
-
-/// Sub-Pen `dns_scope_commit` salt size in bytes (256 bits).
-pub const SCOPE_SALT_LEN: usize = 32;
-
 /// 2-step invite identifier size in bytes (128 bits).
 pub const INVITE_ID_LEN: usize = 16;
 
@@ -181,34 +172,31 @@ pub type Result<T> = std::result::Result<T, DagError>;
 pub use crate::acme_proof::{
     ACME_GRANT_ATTESTATION_DOMAIN, ACME_OWNER_ROTATE_ATTESTATION_DOMAIN,
     ACME_PEN_SLUG_BINDING_DOMAIN, ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN,
-    ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN, ADMISSION_VOUCHER_VERSION, AcmeGrantProofBundle,
-    FRESHNESS_ATTESTATION_DOMAIN, FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS,
-    FreshnessAttestation, KeyRotationProof, PenSlugBinding, PenSlugBindingStatus,
-    SignupAdmissionVoucher, acme_owner_rotate_payload, acme_pen_slug_binding_payload,
-    acme_recovery_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
-    acme_subpen_grant_payload, freshness_attestation_payload, sign_acme_owner_rotate,
-    sign_acme_recovery_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_epoch_freshness_attestation, sign_freshness_attestation,
+    ADMISSION_VOUCHER_VERSION, AcmeGrantProofBundle, FRESHNESS_ATTESTATION_DOMAIN,
+    FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, KeyRotationProof,
+    PenSlugBinding, PenSlugBindingStatus, SignupAdmissionVoucher, acme_owner_rotate_payload,
+    acme_pen_slug_binding_payload, acme_recovery_rotate_payload, acme_root_grant_payload,
+    freshness_attestation_payload, sign_acme_owner_rotate, sign_acme_recovery_rotate,
+    sign_acme_root_grant, sign_epoch_freshness_attestation, sign_freshness_attestation,
     sign_genesis_freshness_attestation, sign_pen_slug_binding,
     verify_acme_grant_proof_bundle_with_freshness, verify_acme_owner_rotate,
-    verify_acme_recovery_rotate, verify_acme_root_grant, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant, verify_freshness_attestation, verify_freshness_attestation_pinned,
-    verify_freshness_attestation_with_expiry, verify_freshness_attestation_with_ttl,
-    verify_pen_slug_binding, verify_pen_slug_binding_status,
+    verify_acme_recovery_rotate, verify_acme_root_grant, verify_freshness_attestation,
+    verify_freshness_attestation_pinned, verify_freshness_attestation_with_expiry,
+    verify_freshness_attestation_with_ttl, verify_pen_slug_binding, verify_pen_slug_binding_status,
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DeviceKeyPop, DirectorySnapshot,
-    DirectorySnapshotBody, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
+    DirectorySnapshotBody, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
     EncryptedDirectory, EntryHash, GameProtocol, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
     HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES,
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
     HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
     HybridKemPublicKey, KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
     MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile,
-    MlKem768EncapsulationKey, MlKem768KeyPair, PAD_LEN_PREFIX_BYTES, ScopeSalt, ShareDefinition,
-    SigAlg, SignedDirectorySnapshot, SignedHostShares, SubPenId, SubPenProfile, WrapAlg,
-    WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit, compute_owner_ek_hash,
+    MlKem768EncapsulationKey, MlKem768KeyPair, PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg,
+    SignedDirectorySnapshot, SignedHostShares, WrapAlg, WrappedGmk, X25519PublicKey,
+    X25519SecretKey, compute_key_commit, compute_owner_ek_hash,
     decrypt_directory, decrypt_directory_bytes, derive_host_shares_key, derive_pen_transport_key,
     encrypt_and_sign_host_shares, encrypt_directory, encrypt_directory_bytes,
     format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
@@ -254,19 +242,17 @@ pub use crate::invite::{
     verify_submit_token,
 };
 pub use crate::log::{
-    AddDeviceOp, CancelDeleteOp, CertGrant, CertGrantScope, CheckpointBlob, CommitOwnerEkOp,
-    DeletePenOp, DeviceRecord, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp,
-    LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp, RevocationAck,
-    RevocationAckBody, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp,
-    RotateRecoveryKeyOp, SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry, SubPenAddMemberOp,
-    SubPenAdminDelegation, SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
-    genesis_prefix_chain_hash, next_prefix_chain_hash,
+    AddDeviceOp, CancelDeleteOp, CertGrant, CheckpointBlob, CommitOwnerEkOp, DeletePenOp,
+    DeviceRecord, EmitCheckpointOp, GenesisOp, IssueCertGrantOp, LogOp,
+    MAX_ADDITIONAL_REVOKE_DEVICES, RaiseAlgFloorOp, RelinkOp, RevocationAck, RevocationAckBody,
+    RevokeDeviceOp, RevokeGrantOp, RotateOwnerOp, RotateRecoveryKeyOp, SelfRevokeDeviceOp,
+    SetDeviceHostOp, SignedLogEntry, UnsignedLogEntry, WrapBlobKey, genesis_prefix_chain_hash,
+    next_prefix_chain_hash,
 };
 pub use crate::names::{
     DEFAULT_PEN_APEX, FREE_BASE32_ALPHABET, FREE_LEGACY_MAX_BASE_LEN, FREE_LEGACY_SUFFIX_LEN,
-    FREE_RANDOM_PEN_LEN, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
-    is_v2_free_random_pen_slug, is_v2_free_suffixed_pen_slug, validate_pen_apex,
-    validate_pen_slug, validate_share_slug, validate_subpen_slug,
+    FREE_RANDOM_PEN_LEN, ShareLabel, is_reserved_share_slug, is_v2_free_random_pen_slug,
+    is_v2_free_suffixed_pen_slug, validate_pen_apex, validate_pen_slug, validate_share_slug,
 };
 pub use crate::recovery::{
     EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,

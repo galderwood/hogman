@@ -585,13 +585,10 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
 }
 
 #[tokio::test]
-async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revocation_and_latest_pick()
- {
+async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_pick() {
     use hogman_dag::{
-        AddDeviceOp, CertGrantScope, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
-        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenAddMemberOp,
-        SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
-        sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, wrap_gmk,
+        AddDeviceOp, GrantId, HybridKemKeyPair, IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp,
+        SigAlg, UnsignedLogEntry, WrapAlg, sign_acme_root_grant, sign_device_pop, wrap_gmk,
     };
 
     use crate::config::ShareScope;
@@ -609,41 +606,11 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
     assert_eq!(*rev_rx.borrow(), 0);
 
     let now = 1_750_000_000i64;
-    let subpen_id = SubPenId([0x33u8; 16]);
-    let scope_salt = ScopeSalt([0x77u8; 32]);
-    let wrong_salt = ScopeSalt([0x88u8; 32]);
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
-
     let root_scope = ShareScope::RootPen;
-    let subpen_scope = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(scope_salt),
-    };
-    let subpen_wrong_salt = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(wrong_salt),
-    };
-    let subpen_wrong_slug = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: "media".to_owned(),
-        scope_salt: Some(scope_salt),
-    };
-    let subpen_wrong_id = ShareScope::SubPen {
-        subpen_id: SubPenId([0x99u8; 16]),
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(scope_salt),
-    };
 
     // Initially no grants exist.
     assert!(
         acl.find_active_cert_grant_for_scope(&root_scope, now)
-            .await
-            .is_none()
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
             .await
             .is_none()
     );
@@ -711,7 +678,6 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_other,
             host_pubkey: other_host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: now + 9_999,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -757,7 +723,6 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id: gid,
                 host_pubkey: host_pk,
-                scope: CertGrantScope::RootPen,
                 expires_at_unix: exp,
                 ns1_grant_sig: sign_acme_root_grant(
                     &owner_sk,
@@ -789,12 +754,6 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
     // Exact boundary (now == expires_at_unix) is expired and returns None.
     assert!(
         acl.find_active_cert_grant_for_scope(&root_scope, now + 5_000)
-            .await
-            .is_none()
-    );
-    // RootPen grant must NOT satisfy SubPen scope.
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
             .await
             .is_none()
     );
@@ -832,162 +791,6 @@ async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revoca
         acl.find_active_cert_grant_for_scope(&root_scope, now + 1_000)
             .await
             .is_none()
-    );
-
-    // Establish Sub-Pen commitment via GrantSubPenAdmin + issue Sub-Pen CertGrant.
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: other_host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &subpen_id,
-                &other_host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    acl.apply_log_entry(apply_both(grant_admin, &mut state), None)
-        .await
-        .unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
-
-    // Add `host_pk` to the Sub-Pen before issuing its Sub-Pen CertGrant.
-    let add_host_to_subpen = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: other_host_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id,
-            device_pubkey: host_pk,
-        }),
-    }
-    .sign(&other_host_sk)
-    .unwrap();
-    acl.apply_log_entry(apply_both(add_host_to_subpen, &mut state), None)
-        .await
-        .unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
-
-    let g_sub = GrantId([0x21; 16]);
-    let sub_exp = now + 7_200;
-    let issue_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: other_host_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_sub,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: sub_exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &other_host_sk,
-                &group_id,
-                state.owner_epoch(),
-                &g_sub,
-                &host_pk,
-                &dns_scope_commit,
-                sub_exp,
-            ),
-        }),
-    }
-    .sign(&other_host_sk)
-    .unwrap();
-    acl.apply_log_entry(apply_both(issue_sub, &mut state), None)
-        .await
-        .unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
-
-    // Matching Sub-Pen scope + salt succeeds!
-    let found_sub = acl
-        .find_active_cert_grant_for_scope(&subpen_scope, now)
-        .await
-        .expect("matching Sub-Pen grant");
-    assert_eq!(found_sub.grant_id, g_sub);
-    assert_eq!(found_sub.issuer_pubkey, other_host_pk);
-
-    // Wrong salt, wrong slug, or wrong subpen_id MUST return None.
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_wrong_salt, now)
-            .await
-            .is_none(),
-        "mismatched scope_salt must fail dns_scope_commit preflight"
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_wrong_slug, now)
-            .await
-            .is_none(),
-        "mismatched subpen_slug must fail dns_scope_commit preflight"
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_wrong_id, now)
-            .await
-            .is_none(),
-        "mismatched subpen_id must return None"
-    );
-
-    // Revoking SubPenAdmin immediately invalidates the delegated grant via acme_grant_proof_bundle!
-    let revoke_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::RevokeSubPenAdmin(hogman_dag::RevokeSubPenAdminOp {
-            subpen_id,
-            device_pubkey: other_host_pk,
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    acl.apply_log_entry(apply_both(revoke_admin, &mut state), None)
-        .await
-        .unwrap();
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
-            .await
-            .is_none(),
-        "revoking SubPenAdmin must invalidate delegated grant in zero-network proof preflight"
     );
 }
 
@@ -1472,123 +1275,6 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
     cancel_compacted.cancel();
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[tokio::test]
-async fn find_active_cert_grant_for_scope_fails_closed_when_subpen_scope_salt_is_missing() {
-    use hogman_dag::{
-        CertGrantScope, GrantId, GrantSubPenAdminOp, IssueCertGrantOp, PROTOCOL_VERSION, ScopeSalt,
-        SigAlg, SubPenId, UnsignedLogEntry, compute_dns_scope_commit, sign_acme_subpen_delegation,
-        sign_acme_subpen_grant,
-    };
-
-    use crate::config::ShareScope;
-
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let host_sk = Ed25519SecretKey::generate().unwrap();
-    let host_pk = host_sk.public_key();
-    let (group_id, _rec, _gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
-    let mut state = AuthorityState::from_genesis(genesis).unwrap();
-
-    let subpen_id = SubPenId([0x44; 16]);
-    let subpen_slug = "media".to_owned();
-    let salt = ScopeSalt([0x77; 32]);
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, &subpen_slug, &salt).unwrap();
-
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &subpen_id,
-                &host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(grant_admin, None).unwrap();
-
-    let now = 1_750_000_000_i64;
-    let grant_id = GrantId([0x55; 16]);
-    let exp = now + 86_400;
-    let issue_grant = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &grant_id,
-                &host_pk,
-                &dns_scope_commit,
-                exp,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(issue_grant, None).unwrap();
-
-    let acl = AclController::new(state, host_pk, Some(host_sk)).unwrap();
-
-    // Sanity check: with matching scope_salt, the valid active Sub-Pen CertGrant is found.
-    let with_salt = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: subpen_slug.clone(),
-        scope_salt: Some(salt),
-    };
-    assert_eq!(
-        acl.find_active_cert_grant_for_scope(&with_salt, now)
-            .await
-            .expect("valid active Sub-Pen grant must be returned when scope_salt matches")
-            .grant_id,
-        grant_id
-    );
-
-    // Missing scope_salt MUST fail closed and return None even though a valid grant exists!
-    let without_salt = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug,
-        scope_salt: None,
-    };
-    assert!(
-        acl.find_active_cert_grant_for_scope(&without_salt, now)
-            .await
-            .is_none(),
-        "Sub-Pen scope with scope_salt: None MUST fail closed and return None"
-    );
 }
 
 #[tokio::test]
@@ -3319,7 +3005,7 @@ async fn b1_b2_hostd_pin_verifies_embedded_freshness_and_rejects_old_epoch_repla
 #[test]
 fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_floors() {
     use hogman_dag::{
-        CertGrantScope, CheckpointBlob, DirectorySnapshot, EmitCheckpointOp, EntryVerifier,
+        CheckpointBlob, DirectorySnapshot, EmitCheckpointOp, EntryVerifier,
         GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
         PROTOCOL_VERSION, RaiseAlgFloorOp, RevokeDeviceOp, RevokeGrantOp, SigAlg, UnsignedLogEntry,
         WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant, sign_device_pop,
@@ -3411,7 +3097,6 @@ fn lower_hostd_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_f
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: host_sk.public_key(),
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -3710,10 +3395,8 @@ fn make_test_certified_key(fqdn: &str) -> Arc<rustls::sign::CertifiedKey> {
 async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_and_revokes_grants_without_revoke_grant()
  {
     use hogman_dag::{
-        CertGrantScope, GrantId, GrantSubPenAdminOp, IssueCertGrantOp, PROTOCOL_VERSION, ScopeSalt,
-        SetDeviceHostOp, SigAlg, SubPenAddMemberOp, SubPenId, UnsignedLogEntry,
-        compute_dns_scope_commit, sign_acme_root_grant, sign_acme_subpen_delegation,
-        sign_acme_subpen_grant,
+        GrantId, IssueCertGrantOp, PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry,
+        sign_acme_root_grant,
     };
 
     use crate::config::ShareScope;
@@ -3730,59 +3413,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
 
     let add_peer = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
     state.apply_entry(add_peer, None).unwrap();
-
-    let subpen_id = SubPenId([0x51; 16]);
-    let scope_salt = ScopeSalt([0x62; 32]);
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
-
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &subpen_id,
-                &host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(grant_admin, None).unwrap();
-
-    let add_peer_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id,
-            device_pubkey: peer_pk,
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(add_peer_sub, None).unwrap();
 
     let now = 1_800_000_000i64;
     let exp = now + 86_400;
@@ -3801,7 +3431,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: g_root,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,
@@ -3817,41 +3446,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
     .unwrap();
     state.apply_entry(issue_root, None).unwrap();
 
-    let g_sub = GrantId([0xA2; 16]);
-    let issue_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_sub,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &g_sub,
-                &host_pk,
-                &dns_scope_commit,
-                exp,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(issue_sub, None).unwrap();
-
     let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
     let cert_resolver = ShareCertResolver::new();
     cert_resolver.insert_cert(
@@ -3862,18 +3456,8 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
     assert_eq!(cert_resolver.len(), 1);
 
     let root_scope = ShareScope::RootPen;
-    let subpen_scope = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(scope_salt),
-    };
     assert!(
         acl.find_active_cert_grant_for_scope(&root_scope, now)
-            .await
-            .is_some()
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
             .await
             .is_some()
     );
@@ -3882,10 +3466,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         .register_and_authorize(peer_pk, AclScope::RootPen)
         .await
         .expect("root session authorized");
-    let subpen_session = acl
-        .register_and_authorize(peer_pk, AclScope::SubPen(subpen_id))
-        .await
-        .expect("subpen session authorized");
     let conn_closer = Arc::new(RecordingConnCloser::default());
     let _conn_guard = acl
         .register_and_authorize_connection(
@@ -3938,10 +3518,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         root_session.token().is_cancelled(),
         "active Root-Pen share session must be cancelled"
     );
-    assert!(
-        subpen_session.token().is_cancelled(),
-        "active Sub-Pen share session must be cancelled"
-    );
     assert_eq!(
         conn_closer.closed_code(),
         Some(HOSTD_CLOSE_CODE_REVOKED),
@@ -3956,12 +3532,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
             .await
             .is_none(),
         "RootPen CertGrant must be invalidated without any separate RevokeGrant"
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
-            .await
-            .is_none(),
-        "SubPen CertGrant must be invalidated without any separate RevokeGrant"
     );
     assert_eq!(
         *state_rev_rx.borrow_and_update(),
@@ -3979,9 +3549,8 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
 #[tokio::test]
 async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
     use hogman_dag::{
-        DirectorySnapshot, Gmk, GrantSubPenAdminOp, PROTOCOL_VERSION, RevokeDeviceOp, ScopeSalt,
-        SigAlg, SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit,
-        compute_key_commit, encrypt_directory, sign_acme_subpen_delegation, wrap_gmk,
+        DirectorySnapshot, Gmk, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, wrap_gmk,
     };
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
@@ -4005,60 +3574,6 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
         state.apply_entry(add, None).unwrap();
     }
 
-    let subpen_id = SubPenId([0x71; 16]);
-    let dns_scope_commit =
-        compute_dns_scope_commit(&group_id, "ops", &ScopeSalt([0x72; 32])).unwrap();
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: host_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &subpen_id,
-                &host_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(grant_admin, None).unwrap();
-
-    for pk in [p1_pk, p2_pk, p3_pk, stay_pk] {
-        let add_sp = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id,
-                device_pubkey: pk,
-            }),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        state.apply_entry(add_sp, None).unwrap();
-    }
-
     let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
     let mut state_rev_rx = acl.subscribe_state_rev();
     let rev_before = *state_rev_rx.borrow_and_update();
@@ -4071,16 +3586,12 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
             .register_and_authorize(pk, AclScope::RootPen)
             .await
             .unwrap();
-        let sub_s = acl
-            .register_and_authorize(pk, AclScope::SubPen(subpen_id))
-            .await
-            .unwrap();
         let closer = Arc::new(RecordingConnCloser::default());
         let guard = acl
             .register_and_authorize_connection(pk, Arc::clone(&closer) as Arc<dyn ConnectionCloser>)
             .await
             .unwrap();
-        sessions.push((pk, root_s, sub_s));
+        sessions.push((pk, root_s));
         closers.push((pk, closer));
         conn_guards.push(guard);
     }
@@ -4147,24 +3658,16 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
     assert!(!outcome.self_revoked);
     assert_eq!(*state_rev_rx.borrow_and_update(), rev_before + 1);
 
-    for (pk, root_s, sub_s) in &sessions {
+    for (pk, root_s) in &sessions {
         if *pk == stay_pk {
             assert!(
                 !root_s.token().is_cancelled(),
                 "unrevoked peer root session must stay live"
             );
-            assert!(
-                !sub_s.token().is_cancelled(),
-                "unrevoked peer subpen session must stay live"
-            );
         } else {
             assert!(
                 root_s.token().is_cancelled(),
                 "revoked peer root session must be cancelled"
-            );
-            assert!(
-                sub_s.token().is_cancelled(),
-                "revoked peer subpen session must be cancelled"
             );
         }
     }
@@ -4187,254 +3690,19 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
 }
 
 #[tokio::test]
-async fn v022_subpen_remove_member_invalidates_server_subpen_cert_grant_without_revoke_grant() {
-    use hogman_dag::{
-        CertGrantScope, CommitOwnerEkOp, GrantId, GrantSubPenAdminOp, IssueCertGrantOp,
-        PROTOCOL_VERSION, ScopeSalt, SigAlg, SubPenAddMemberOp, SubPenId, SubPenRemoveMemberOp,
-        UnsignedLogEntry, compute_dns_scope_commit, sign_acme_root_grant,
-        sign_acme_subpen_delegation, sign_acme_subpen_grant,
-    };
-
-    use crate::config::ShareScope;
+async fn v022_commit_owner_ek_wakes_state_rev_tx() {
+    use hogman_dag::{CommitOwnerEkOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry};
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
-    let admin_sk = Ed25519SecretKey::generate().unwrap();
-    let admin_pk = admin_sk.public_key();
-    let peer_sk = Ed25519SecretKey::generate().unwrap();
-    let peer_pk = peer_sk.public_key();
-
-    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
-    let mut state = AuthorityState::from_genesis(genesis).unwrap();
-    for sk in [&admin_sk, &peer_sk] {
-        let add = make_unit_test_add_device(&state, &owner_sk, &gmk, sk);
-        state.apply_entry(add, None).unwrap();
-    }
-
-    let subpen_id = SubPenId([0x81; 16]);
-    let scope_salt = ScopeSalt([0x82; 32]);
-    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
-
-    // admin_pk is SubPenAdmin; host_pk and peer_pk are regular Sub-Pen members.
-    let grant_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id,
-            device_pubkey: admin_pk,
-            dns_scope_commit,
-            ns1_delegation_sig: sign_acme_subpen_delegation(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &subpen_id,
-                &admin_pk,
-                &dns_scope_commit,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(grant_admin, None).unwrap();
-
-    for pk in [host_pk, peer_pk] {
-        let add_member = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id,
-                device_pubkey: pk,
-            }),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        state.apply_entry(add_member, None).unwrap();
-    }
-
-    let now = 1_800_000_000i64;
-    let exp = now + 86_400;
-    let g_root = GrantId([0x91; 16]);
-    let issue_root = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_root,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
-            expires_at_unix: exp,
-            ns1_grant_sig: sign_acme_root_grant(
-                &owner_sk,
-                &group_id,
-                state.owner_epoch(),
-                &g_root,
-                &host_pk,
-                exp,
-            ),
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(issue_root, None).unwrap();
-
-    let g_sub = GrantId([0x92; 16]);
-    let issue_sub = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_sub,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            },
-            expires_at_unix: exp,
-            ns1_grant_sig: sign_acme_subpen_grant(
-                &admin_sk,
-                &group_id,
-                state.owner_epoch(),
-                &g_sub,
-                &host_pk,
-                &dns_scope_commit,
-                exp,
-            ),
-        }),
-    }
-    .sign(&admin_sk)
-    .unwrap();
-    state.apply_entry(issue_sub, None).unwrap();
-
-    let root_scope = ShareScope::RootPen;
-    let subpen_scope = ShareScope::SubPen {
-        subpen_id,
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(scope_salt),
-    };
-
-    assert_eq!(
-        find_active_cert_grant_in_state(&state, &host_pk, &subpen_scope, now)
-            .expect("SubPen grant active before removal")
-            .grant_id,
-        g_sub
-    );
+    let (group_id, _rec, _gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let state = AuthorityState::from_genesis(genesis).unwrap();
 
     let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
     let mut rev_rx = acl.subscribe_state_rev();
-    let mut expected_rev = *rev_rx.borrow_and_update();
+    let expected_rev = *rev_rx.borrow_and_update();
 
-    let peer_root_session = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
-        .await
-        .unwrap();
-    let peer_subpen_session = acl
-        .register_and_authorize(peer_pk, AclScope::SubPen(subpen_id))
-        .await
-        .unwrap();
-
-    // 1. SubPenRemoveMember on peer cancels ONLY peer's SubPen session and wakes state_rev_tx.
-    let remove_peer = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id,
-            device_pubkey: peer_pk,
-        }),
-    }
-    .sign(&admin_sk)
-    .unwrap();
-    state.apply_entry(remove_peer.clone(), None).unwrap();
-    let outcome_peer = acl.apply_log_entry(remove_peer, None).await.unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
-    assert_eq!(outcome_peer.subpen_kicked_peers, vec![(peer_pk, subpen_id)]);
-    assert!(peer_subpen_session.token().is_cancelled());
-    assert!(!peer_root_session.token().is_cancelled());
-
-    // 2. SubPenRemoveMember on the server itself immediately invalidates its Sub-Pen CertGrant
-    //    (even WITHOUT any separate RevokeGrant op) while preserving its RootPen grant!
-    let remove_host = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenRemoveMember(SubPenRemoveMemberOp {
-            subpen_id,
-            device_pubkey: host_pk,
-        }),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(remove_host.clone(), None).unwrap();
-    let outcome_host = acl.apply_log_entry(remove_host, None).await.unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
-    assert!(!outcome_host.self_revoked);
-
-    assert!(
-        find_active_cert_grant_in_state(&state, &host_pk, &subpen_scope, now).is_none(),
-        "SubPenRemoveMember on a server MUST immediately invalidate find_active_cert_grant_in_state without a separate RevokeGrant"
-    );
-    assert!(
-        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
-            .await
-            .is_none(),
-        "AclController must observe Sub-Pen grant invalidation immediately so ACME sweep removes the Sub-Pen cert"
-    );
-    assert_eq!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
-            .await
-            .expect("RootPen grant must remain active")
-            .grant_id,
-        g_root
-    );
-
-    // 3. CommitOwnerEk also cleanly applies and wakes state_rev_tx.
     let commit_ek = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -4453,8 +3721,7 @@ async fn v022_subpen_remove_member_invalidates_server_subpen_cert_grant_without_
     .sign(&owner_sk)
     .unwrap();
     acl.apply_log_entry(commit_ek, None).await.unwrap();
-    expected_rev += 1;
-    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev + 1);
 }
 
 #[test]
@@ -4610,8 +3877,8 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
 #[tokio::test]
 async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_without_self_revoke() {
     use hogman_dag::{
-        CancelDeleteOp, CertGrantScope, DeletePenOp, GrantId, IssueCertGrantOp, PROTOCOL_VERSION,
-        SigAlg, UnsignedLogEntry, sign_acme_root_grant,
+        CancelDeleteOp, DeletePenOp, GrantId, IssueCertGrantOp, PROTOCOL_VERSION, SigAlg,
+        UnsignedLogEntry, sign_acme_root_grant,
     };
 
     use crate::config::ShareScope;
@@ -4645,7 +3912,6 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner_sk,

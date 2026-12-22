@@ -1,14 +1,11 @@
 //! Step-3 Owner invite approval commit/sign phase (`#4393`, `#4402`, `#4416`, `#4433`,
 //! `#4665` §2 & §5, `#4675`).
 
-use std::collections::BTreeSet;
-
 use anyhow::bail;
 
 use hogman_dag::{
-    AddDeviceOp, CanonicalCbor, CertGrantScope, GrantId, IssueCertGrantOp, LogOp, MemberProfile,
-    PROTOCOL_VERSION, SigAlg, SubPenAddMemberOp, UnsignedLogEntry, format_device_name_for_render,
-    sign_acme_root_grant, wrap_gmk,
+    AddDeviceOp, CanonicalCbor, GrantId, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION,
+    SigAlg, UnsignedLogEntry, format_device_name_for_render, sign_acme_root_grant, wrap_gmk,
 };
 
 use crate::registry_client::RegistryClient;
@@ -274,16 +271,6 @@ pub async fn commit_approve_invite_with_options(
         )
     };
 
-    for sp_id in &opts.add_to_subpens {
-        if !state.subpen_commits().contains_key(sp_id) {
-            bail!(
-                "requested Sub-Pen {} is not active in pen '{}'",
-                sp_id.to_hex(),
-                rec.pen_slug
-            );
-        }
-    }
-
     let current_gmk = load_verified_pen_gmk(keychain, &state)?;
     let device_wrap = wrap_gmk(
         &current_gmk,
@@ -363,7 +350,6 @@ pub async fn commit_approve_invite_with_options(
             op: LogOp::IssueCertGrant(IssueCertGrantOp {
                 grant_id,
                 host_pubkey: approved_pk,
-                scope: CertGrantScope::RootPen,
                 expires_at_unix,
                 ns1_grant_sig,
             }),
@@ -389,39 +375,6 @@ pub async fn commit_approve_invite_with_options(
                 expires_at_unix,
             });
         }
-    }
-
-    // #4433 #2 + #4665 §4: NEVER inherit Sub-Pens implicitly; add ONLY explicitly confirmed IDs!
-    let mut added_to_subpens = Vec::new();
-    let mut seen_subpens = BTreeSet::new();
-    for &sp_id in &opts.add_to_subpens {
-        if !seen_subpens.insert(sp_id) {
-            continue;
-        }
-        let sp_entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: rec.group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id: sp_id,
-                device_pubkey: approved_pk,
-            }),
-        }
-        .sign(&sk_owner)?;
-        state.apply_entry(sp_entry.clone(), None)?;
-        store.persist_pending_op(&sp_entry)?;
-        client
-            .append_entry(&sk_owner, &rec.group_id, &sp_entry, None, &[])
-            .await?;
-        store.clear_pending_op(&rec.group_id, sp_entry.body.seq)?;
-        added_to_subpens.push(sp_id);
     }
 
     let auto_renew_enabled = auto_renew_record.is_some();
@@ -491,7 +444,6 @@ pub async fn commit_approve_invite_with_options(
         auto_cert_grant_seq,
         auto_cert_expires_at_unix,
         auto_renew_enabled,
-        added_to_subpens,
     })
 }
 

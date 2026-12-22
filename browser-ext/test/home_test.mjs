@@ -121,7 +121,7 @@ test("parsePenHash strictly validates pen slug hashes and rejects malformed inpu
   assert.equal(parsePenHash("#pen=javascript:alert(1)"), "");
 });
 
-test("home pre-selects #pen=<slug>, groups Main vs Sub-Pens, switches pens, and handles missing/disabled hash fail-closed", async () => {
+test("home pre-selects #pen=<slug>, groups shares by pen, switches pens, and handles missing/disabled hash fail-closed", async () => {
   const entries = [
     {
       pen: "alpha",
@@ -133,9 +133,9 @@ test("home pre-selects #pen=<slug>, groups Main vs Sub-Pens, switches pens, and 
       routeStatus: "active",
       shares: [
         { name: "photos", display_name: "Photos", url: "https://photos--alpha.p.hogpen.network/" },
-        { name: "docs", display_name: "Eng Docs", url: "https://docs--eng--alpha.p.hogpen.network/", subpen: "eng" },
-        { name: "metrics", display_name: "Ops Metrics", url: "https://metrics--ops--alpha.p.hogpen.network/", subpen: "ops" },
-        { name: "builds", display_name: "Eng Builds", url: "https://builds--eng--alpha.p.hogpen.network/", subpen: "eng" },
+        { name: "docs", display_name: "Docs", url: "https://docs--alpha.p.hogpen.network/" },
+        { name: "metrics", display_name: "Metrics", url: "https://metrics--alpha.p.hogpen.network/" },
+        { name: "builds", display_name: "Builds", url: "https://builds--alpha.p.hogpen.network/" },
       ],
     },
     {
@@ -182,7 +182,7 @@ test("home pre-selects #pen=<slug>, groups Main vs Sub-Pens, switches pens, and 
     },
   };
 
-  // 1. Opening with #pen=alpha pre-selects alpha and groups Main -> eng -> ops.
+  // 1. Opening with #pen=alpha pre-selects alpha and renders its shares directly.
   const { doc, byId, win } = makeFakeHomeDOM("#pen=alpha");
   const ctrl = createHomeController(doc, api, win);
   await ctrl.load();
@@ -201,26 +201,14 @@ test("home pre-selects #pen=<slug>, groups Main vs Sub-Pens, switches pens, and 
     "alpha.p.hogpen.network",
   );
 
-  const groupHeadings = collectMatching(sections[0], (e) => e.className === "subpen-heading");
-  assert.equal(groupHeadings.length, 3);
-  assert.equal(groupHeadings[0].textContent, "Main");
-  assert.equal(
-    collectMatching(groupHeadings[1], (e) => e.className === "subpen-badge")[0].textContent,
-    "eng",
-  );
-  assert.equal(
-    collectMatching(groupHeadings[2], (e) => e.className === "subpen-badge")[0].textContent,
-    "ops",
-  );
-
   const cards = collectMatching(byId.directory, (e) => e.className === "share-card");
   assert.deepEqual(
     cards.map((c) => c.href),
     [
       "https://photos--alpha.p.hogpen.network/",
-      "https://docs--eng--alpha.p.hogpen.network/",
-      "https://builds--eng--alpha.p.hogpen.network/",
-      "https://metrics--ops--alpha.p.hogpen.network/",
+      "https://docs--alpha.p.hogpen.network/",
+      "https://metrics--alpha.p.hogpen.network/",
+      "https://builds--alpha.p.hogpen.network/",
     ],
   );
   for (const card of cards) {
@@ -251,22 +239,18 @@ test("home pre-selects #pen=<slug>, groups Main vs Sub-Pens, switches pens, and 
   );
 });
 
-test("home search scales across 20 pens / 400 shares and filters by display_name, name, subpen, pen, and url", () => {
+test("home search scales across 20 pens / 400 shares and filters by display_name, name, pen, and url", () => {
   const entries = [];
   for (let p = 1; p <= 20; p++) {
     const pen = `pen${String(p).padStart(2, "0")}`;
     const shares = [];
     for (let s = 1; s <= 20; s++) {
       const slug = `app${String(s).padStart(2, "0")}`;
-      const subpen = s > 15 ? "ops" : s > 10 ? "eng" : undefined;
-      const url = subpen
-        ? `https://${slug}--${subpen}--${pen}.p.hogpen.network/`
-        : `https://${slug}--${pen}.p.hogpen.network/`;
+      const url = `https://${slug}--${pen}.p.hogpen.network/`;
       shares.push({
         name: slug,
         display_name: `Service ${p}-${s}`,
         url,
-        ...(subpen ? { subpen } : {}),
       });
     }
     entries.push({
@@ -290,12 +274,12 @@ test("home search scales across 20 pens / 400 shares and filters by display_name
   const byDisplay = groupAndFilterShares(entries, { query: "Service 17-12" });
   assert.equal(byDisplay.matchedShareCount, 1);
   assert.equal(byDisplay.penSections[0].pen, "pen17");
-  assert.equal(byDisplay.penSections[0].groups[0].label, "eng");
+  assert.equal(byDisplay.penSections[0].shares[0].name, "app12");
 
-  // Search by subpen across all 20 pens (5 ops shares per pen = 100 matches).
-  const bySubpen = groupAndFilterShares(entries, { query: "ops" });
-  assert.equal(bySubpen.matchedShareCount, 100);
-  assert.equal(bySubpen.penSections.length, 20);
+  // Search by share slug across all 20 pens (1 match per pen = 20 matches).
+  const byName = groupAndFilterShares(entries, { query: "app19" });
+  assert.equal(byName.matchedShareCount, 20);
+  assert.equal(byName.penSections.length, 20);
 
   // Search by pen slug (20 shares).
   const byPen = groupAndFilterShares(entries, { query: "pen03" });
@@ -304,7 +288,7 @@ test("home search scales across 20 pens / 400 shares and filters by display_name
 
   // Search by exact share URL.
   const byUrl = groupAndFilterShares(entries, {
-    query: "https://app19--ops--pen20.p.hogpen.network/",
+    query: "https://app19--pen20.p.hogpen.network/",
   });
   assert.equal(byUrl.matchedShareCount, 1);
 });
@@ -419,7 +403,7 @@ test("home hides all share cards and renders fail-closed notice for every blocki
       routeStatus: "active",
       shares: [
         { name: "photos", display_name: "Photos", url: "https://photos--myfarm.p.hogpen.network/" },
-        { name: "docs", display_name: "Docs", url: "https://docs--eng--myfarm.p.hogpen.network/", subpen: "eng" },
+        { name: "docs", display_name: "Docs", url: "https://docs--myfarm.p.hogpen.network/" },
       ],
     },
   ];

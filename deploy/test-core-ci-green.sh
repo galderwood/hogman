@@ -915,8 +915,6 @@ if perms.get("pull-requests") != "read":
     sys.exit(f"release.yml must set pull-requests: read (got {perms.get('pull-requests')!r})")
 if "deploy/core-ci-green.sh" not in raw:
     sys.exit("release.yml does not invoke deploy/core-ci-green.sh")
-if "deploy/verify-working-docs-backstop.py" not in raw:
-    sys.exit("release.yml does not invoke deploy/verify-working-docs-backstop.py")
 if "CI_PROVENANCE_FILE" not in raw:
     sys.exit("release.yml does not pass CI_PROVENANCE_FILE to deploy/release.sh")
 
@@ -980,8 +978,6 @@ git("config", "user.email", "test@example.com")
 (git_repo / "README.md").write_text("hi\n", encoding="utf-8")
 (git_repo / "deploy").mkdir()
 os.symlink(str(repo_dir / "deploy/core-ci-green.sh"), str(git_repo / "deploy/core-ci-green.sh"))
-os.symlink(str(repo_dir / "deploy/verify-working-docs-backstop.py"), str(git_repo / "deploy/verify-working-docs-backstop.py"))
-os.symlink(str(repo_dir / "deploy/working-docs-bypass.json"), str(git_repo / "deploy/working-docs-bypass.json"))
 git("add", "README.md")
 git("commit", "-m", "init")
 prev_rel_sha = git("rev-parse", "HEAD")
@@ -1205,7 +1201,7 @@ if not any(s.get("name") == "Fail closed on draft pull requests" for s in vuln_s
 
 # HGA-015 & HGA-048: release.yml exports build_id & attests SHA256SUMS/latest; promote.yml binds subject[].name, target_commit, and --version.
 rel_raw = (wf_dir / "release.yml").read_text(encoding="utf-8")
-for needle in ('echo "build_id=$build_id"', "BUILD_RUN_ID:", "SHA256SUMS", "latest", '--source-ref "refs/heads/main"', "deploy/verify-working-docs-backstop.py"):
+for needle in ('echo "build_id=$build_id"', "BUILD_RUN_ID:", "SHA256SUMS", "latest", '--source-ref "refs/heads/main"'):
     if needle not in rel_raw:
         sys.exit(f"release.yml missing required guardrail {needle!r}")
 

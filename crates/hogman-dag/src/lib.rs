@@ -12,6 +12,7 @@ pub mod door;
 pub mod invite;
 pub mod log;
 pub mod names;
+pub mod pobox;
 pub mod recovery;
 pub mod state;
 
@@ -186,25 +187,26 @@ pub use crate::acme_proof::{
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
-    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DeviceKeyPop, DirectorySnapshot,
-    DirectorySnapshotBody, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
+    AEAD_TAG_LEN, DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DeviceKeyPop,
+    DirectorySnapshot, DirectorySnapshotBody, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
     EncryptedDirectory, EntryHash, GameProtocol, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
     HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES,
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
-    HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
-    HybridKemPublicKey, KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
-    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile,
-    MlKem768EncapsulationKey, MlKem768KeyPair, PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg,
-    SignedDirectorySnapshot, SignedHostShares, WrapAlg, WrappedGmk, X25519PublicKey,
-    X25519SecretKey, compute_key_commit, compute_owner_ek_hash,
-    decrypt_directory, decrypt_directory_bytes, derive_host_shares_key, derive_pen_transport_key,
-    encrypt_and_sign_host_shares, encrypt_directory, encrypt_directory_bytes,
-    format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
-    normalize_and_validate_device_name, pad_to_buckets, propose_default_device_name_from_hostname,
-    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render, sign_device_pop,
-    unpad_from_buckets, unwrap_gmk, validate_directory_display_str, validate_mlkem_ek,
-    validate_relay_url, validate_x25519_public_key, verify_and_decrypt_host_shares,
-    verify_device_pop, wrap_gmk,
+    HOST_SHARES_VERSION_V1, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HostShareEntry,
+    HostShareKind, HostSharesPayload, HybridKemKeyPair, HybridKemPublicKey, HybridSealedBox,
+    KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES,
+    MAX_DIRECTORY_RELAY_URLS, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
+    PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedHostShares,
+    WrapAlg, WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit,
+    compute_owner_ek_hash, decrypt_directory, decrypt_directory_bytes, derive_host_shares_key,
+    derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
+    encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
+    is_safe_device_name_display, normalize_and_validate_device_name,
+    pad_to_buckets, propose_default_device_name_from_hostname,
+    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render,
+    sign_device_pop, unpad_from_buckets, unwrap_gmk, validate_directory_display_str,
+    validate_mlkem_ek, validate_relay_url, validate_x25519_public_key,
+    verify_and_decrypt_host_shares, verify_device_pop, wrap_gmk,
 };
 pub use crate::door::{
     CloseDoorPayload, DOOR_CLOSE_SIG_DOMAIN, DOOR_CODE_ALPHABET, DOOR_CODE_LEN,

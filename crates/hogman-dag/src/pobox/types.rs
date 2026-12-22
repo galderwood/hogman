@@ -1156,7 +1156,9 @@ impl CanonicalCbor for MailBody {
 /// and canonical CBOR serialization pre-allocates with `estimate_cbor_size` to avoid buffer
 /// reallocations that could leave partial `SecretDrop` fragments on freed heap slabs.
 /// Residual: `ciborium`'s internal streaming decoder scratch buffers are outside Rust ownership
-/// and cannot be zeroized by `hogman-dag`.
+/// and cannot be zeroized by `hogman-dag`, and `estimate_cbor_size`'s `_ => 1` fallback for
+/// non-exhaustive `ciborium::Value` variants only under-estimates exotic simple values never
+/// constructed by `SignedMailPayload`.
 ///
 /// `Debug` is manually redacted so `body` content is never formatted.
 #[derive(Clone, PartialEq, Eq)]

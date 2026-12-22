@@ -1122,6 +1122,7 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     device_pubkey: &Ed25519PublicKey,
     normalized_handle: String,
     device_name: String,
+    confirm_owner_handle: bool,
 ) -> anyhow::Result<Option<u64>> {
     if !state.active_devices().contains_key(device_pubkey)
         || hydrated.snapshot.members.contains_key(device_pubkey)
@@ -1137,12 +1138,23 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
         .members
         .get(owner_device_pubkey)
         .and_then(|m| normalize_member_handle(&m.handle).ok());
-    if owner_handle.as_deref() == Some(norm_handle.as_str()) {
-        bail!(
-            "refusing directory backfill: handle '{norm_handle}' collides with the owner's handle in pen '{pen_slug}'"
-        );
-    }
-    if active_handles.contains(&norm_handle) {
+    let is_owner_handle_collision = owner_handle.as_deref() == Some(norm_handle.as_str());
+    if is_owner_handle_collision {
+        if !confirm_owner_handle {
+            bail!(
+                "refusing directory backfill: handle '{norm_handle}' collides with the owner's handle in pen '{pen_slug}'"
+            );
+        }
+        if state
+            .active_devices()
+            .get(device_pubkey)
+            .is_some_and(|d| d.is_host)
+        {
+            bail!(
+                "refusing directory backfill: owner-handle device must not have host/server role in pen '{pen_slug}'"
+            );
+        }
+    } else if active_handles.contains(&norm_handle) {
         bail!(
             "refusing directory backfill: handle '{norm_handle}' is already taken in pen '{pen_slug}'"
         );
@@ -1364,6 +1376,10 @@ pub struct OwnerRequestsBatch {
 /// Resolves `authoritative_handle` strictly from `DirectorySnapshot.members[outer.sender_device_pubkey]`
 /// (never from `knock.handle`) and skips/counts envelopes that fail decryption, sender activity,
 /// or `wants_host == false`.
+///
+/// Envelopes that fail `DagError::Freshness` are intentionally left unacked so a local clock
+/// skewed behind cannot delete a valid `DeviceAddRequest`; they remain queued until their
+/// 7-day TTL and count against the owner-lane caps (3/sender, 20/pen).
 pub async fn list_pobox_owner_requests(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
@@ -2985,6 +3001,7 @@ pub(crate) mod tests {
             &missing_sk.public_key(),
             "owner".to_owned(),
             "spoof-owner".to_owned(),
+            false,
         )
         .await
         .unwrap_err();
@@ -3005,6 +3022,7 @@ pub(crate) mod tests {
             &missing_sk.public_key(),
             "alice".to_owned(),
             "spoof-alice".to_owned(),
+            false,
         )
         .await
         .unwrap_err();
@@ -3031,6 +3049,7 @@ pub(crate) mod tests {
             &missing_sk.public_key(),
             "charlie".to_owned(),
             "charlie-phone".to_owned(),
+            false,
         )
         .await
         .unwrap();

@@ -292,6 +292,8 @@ pub fn estimate_cbor_size(value: &Value) -> usize {
         }
         Value::Bool(_) | Value::Null => 1,
         Value::Float(_) => 9,
+        // `ciborium::Value` is `#[non_exhaustive]`; exotic simple values are rejected by
+        // domain decoders and fall back to a 1-byte estimate here.
         _ => 1,
     }
 }
@@ -305,8 +307,10 @@ fn serialize_raw_value(value: &Value) -> Result<Vec<u8>> {
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes.
 pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
-    let canon = canonicalize_value(value.clone(), false)?;
-    serialize_raw_value(&canon)
+    let mut canon = canonicalize_value(value.clone(), false)?;
+    let res = serialize_raw_value(&canon);
+    zeroize_cbor_value(&mut canon);
+    res
 }
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,

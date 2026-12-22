@@ -328,7 +328,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Box::pin(pobox::run_shout(&ctx, pen, pin, text)).await
         }
         Commands::Inbox(args) => match args.action {
-            None => Box::pin(pobox::run_inbox(&ctx, args.pen)).await,
+            None => Box::pin(pobox::run_inbox(&ctx, args.pen, args.reset_clock_guard)).await,
             Some(InboxCommand::ReadSecret {
                 msg_id,
                 out,

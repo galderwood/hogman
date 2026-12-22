@@ -355,8 +355,13 @@ pub(super) async fn handle_pobox_wake(
                                 match ops::load_verified_pen_gmk(&keychain, &state) {
                                     Ok(new_gmk) => {
                                         if let Err(err) = ops::pobox::sync_shouts_with_options(
-                                            &client, &store, &state, &new_gmk, &sk_device,
-                                            now_unix, true,
+                                            &client,
+                                            &store,
+                                            &state,
+                                            &new_gmk,
+                                            &sk_device,
+                                            now_unix,
+                                            &out.future_epoch_seqs,
                                         )
                                         .await
                                         {

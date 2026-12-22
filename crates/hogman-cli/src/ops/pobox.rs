@@ -12,6 +12,7 @@
 //!   require `sender_pubkey == state.pk_owner()` for pinned shouts, and never trial-decrypt
 //!   shouts across `gmk_epoch`.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -103,6 +104,10 @@ pub struct SyncShoutsOutcome {
     pub rejected: usize,
     pub shout_cursor: u64,
     pub needs_layer0_resync: bool,
+    /// Sequences observed with `env.gmk_epoch > expected_epoch` on this pass so a post-resync
+    /// retry only skips previously seen future-epoch rows (never an unseen rotation that lands
+    /// between the resync and the retry fetch).
+    pub future_epoch_seqs: BTreeSet<u64>,
 }
 
 /// Parses a 32-char lowercase/uppercase hex string into a 16-byte PO Box `msg_id`.
@@ -647,13 +652,22 @@ pub async fn sync_shouts(
     sk_device: &Ed25519SecretKey,
     now_unix: i64,
 ) -> anyhow::Result<SyncShoutsOutcome> {
-    sync_shouts_with_options(client, store, state, gmk, sk_device, now_unix, false).await
+    sync_shouts_with_options(
+        client,
+        store,
+        state,
+        gmk,
+        sk_device,
+        now_unix,
+        &BTreeSet::new(),
+    )
+    .await
 }
 
-/// Same as [`sync_shouts`], with `skip_future_epochs` controlling whether shouts with
-/// `env.gmk_epoch > state.gmk_epoch()` halt the cursor for a Layer-0 resync (`false`) or are
-/// skipped with a warning after a resync has already succeeded (`true`) so a bogus future-epoch
-/// row cannot permanently wedge the shout lane.
+/// Same as [`sync_shouts`], with `skip_future_seqs` listing the specific shout sequence numbers
+/// already observed with `env.gmk_epoch > state.gmk_epoch()` prior to a successful Layer-0 resync.
+/// Only those sequences are skipped so a bogus future-epoch row cannot permanently wedge the shout
+/// lane while any newly arriving unseen future-epoch row still triggers a halt/resync.
 pub async fn sync_shouts_with_options(
     client: &RegistryClient,
     store: &ClientStore,
@@ -661,7 +675,7 @@ pub async fn sync_shouts_with_options(
     gmk: &Gmk,
     sk_device: &Ed25519SecretKey,
     now_unix: i64,
-    skip_future_epochs: bool,
+    skip_future_seqs: &BTreeSet<u64>,
 ) -> anyhow::Result<SyncShoutsOutcome> {
     let group_id = state.group_id();
     let expected_epoch = state.gmk_epoch();
@@ -699,7 +713,7 @@ pub async fn sync_shouts_with_options(
         }
         if env.gmk_epoch > expected_epoch {
             outcome.skipped_epoch += 1;
-            if skip_future_epochs {
+            if skip_future_seqs.contains(&seq) {
                 tracing::warn!(
                     seq,
                     env_gmk_epoch = env.gmk_epoch,
@@ -709,6 +723,7 @@ pub async fn sync_shouts_with_options(
                 max_seq = max_seq.max(seq);
                 continue;
             }
+            outcome.future_epoch_seqs.insert(seq);
             outcome.needs_layer0_resync = true;
             break;
         }
@@ -2109,7 +2124,8 @@ mod tests {
             .unwrap();
         mock_state.lock().unwrap().shouts.push((2, valid_env));
 
-        // Initial pass (skip_future_epochs = false): stops at seq 1, cursor unchanged.
+        // Initial pass (empty skip set): stops at seq 1, cursor unchanged, records seq 1.
+        let empty = BTreeSet::new();
         let out1 = sync_shouts_with_options(
             &client,
             &pen.bob.store,
@@ -2117,7 +2133,7 @@ mod tests {
             &pen.gmk,
             &pen.bob.sk,
             now,
-            false,
+            &empty,
         )
         .await
         .unwrap();
@@ -2125,8 +2141,32 @@ mod tests {
         assert_eq!(out1.skipped_epoch, 1);
         assert_eq!(out1.accepted, 0);
         assert_eq!(out1.shout_cursor, 0);
+        assert_eq!(out1.future_epoch_seqs, BTreeSet::from([1]));
 
-        // Retry pass after Layer-0 resync (skip_future_epochs = true): skips seq 1, delivers seq 2.
+        // Append seq 3 (unseen future-epoch row arriving between resync and retry fetch).
+        let mut unseen_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x93; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch() + 1,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("unseen future rotation".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        unseen_payload.sign(&pen.alice.sk).unwrap();
+        let unseen_gmk = Gmk::from_bytes([0x55; 32]);
+        let unseen_env = seal_shout_mail(&unseen_gmk, &unseen_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((3, unseen_env));
+
+        // Retry pass scoped to out1.future_epoch_seqs: skips seq 1, delivers seq 2,
+        // and halts at unseen seq 3 instead of skipping it.
         let out2 = sync_shouts_with_options(
             &client,
             &pen.bob.store,
@@ -2134,14 +2174,15 @@ mod tests {
             &pen.gmk,
             &pen.bob.sk,
             now,
-            true,
+            &out1.future_epoch_seqs,
         )
         .await
         .unwrap();
-        assert!(!out2.needs_layer0_resync);
-        assert_eq!(out2.skipped_epoch, 1);
+        assert!(out2.needs_layer0_resync);
+        assert_eq!(out2.skipped_epoch, 2);
         assert_eq!(out2.accepted, 1);
         assert_eq!(out2.shout_cursor, 2);
+        assert_eq!(out2.future_epoch_seqs, BTreeSet::from([3]));
 
         let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
         assert_eq!(inbox.len(), 1);

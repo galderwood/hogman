@@ -576,6 +576,11 @@ pub struct InboxArgs {
     /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
     #[arg(long)]
     pub pen: Option<String>,
+
+    /// Hidden recovery flag: lower only the replay cache's `max_now_seen_unix` clock watermark
+    /// to current time after fixing a backward clock jump (preserving all replay entries/floors).
+    #[arg(long, hide = true)]
+    pub reset_clock_guard: bool,
 }
 
 #[derive(Debug, Subcommand)]

@@ -11,9 +11,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - "docs/ideas/**"
-      - "docs/planning/**"
   schedule:
     - cron: "41 6 * * *"
   workflow_dispatch:
@@ -63,7 +60,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                .github/workflows/*|.github/actions/*|deploy/check-workflows.py|deploy/verify-working-docs-backstop.py|deploy/test-working-docs-backstop.py|deploy/working-docs-bypass.json)
+                .github/workflows/*|.github/actions/*|deploy/check-workflows.py)
                   run_zizmor=true
                   ;;
               esac

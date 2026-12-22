@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.4]
+
 ### Added
 - **Pen deletion, delete cancellation, and member leave (`hogman-dag`, `hogman-cli`, `hogman-hostd`, `browser-ext`):**
   - Added Layer-0 authority ops `DeletePen`, `CancelDelete`, and `SelfRevokeDevice` (`PenLifecycleStatus::PendingDelete`) enforcing a 72-hour freeze window before purge and permanent slug retirement.

@@ -30,14 +30,7 @@ PY_HEREDOC_RE = re.compile(
     re.DOTALL,
 )
 GH_STATUS_SUCCESS_RE = re.compile(r"\bgh\s+run\s+list\b[^\n]*--status(?:=|\s+)success\b")
-WORKING_DOCS_PATHS_IGNORE = ["docs/ideas/**", "docs/planning/**"]
 REQUIRED_CHECK_WORKFLOWS = ("ci.yml", "security.yml")
-WORKING_DOCS_SAMPLE_PATHS = (
-    "docs/ideas/test.md",
-    "docs/ideas/sub/test.md",
-    "docs/planning/test.md",
-    "docs/planning/sub/test.md",
-)
 
 
 def load_yaml(path: Path) -> dict:
@@ -211,168 +204,16 @@ def trigger_targets_main(ev_name: str, ev_cfg) -> bool:
     return True
 
 
-def check_working_docs_paths_ignore(data: dict, path: Path, errors: list[str]) -> None:
-    """Enforce per-file working-docs paths-ignore policy on every workflow file."""
+def check_no_paths_ignore_on_required_workflows(data: dict, path: Path, errors: list[str]) -> None:
+    """Ensure required-check workflows never bypass CI via pull_request.paths-ignore."""
+    if path.name not in REQUIRED_CHECK_WORKFLOWS:
+        return
     on_block = get_on_block(data)
     if not isinstance(on_block, dict):
         return
-
-    for ev_name, ev_cfg in on_block.items():
-        if ev_name == "schedule":
-            if isinstance(ev_cfg, dict) and "paths-ignore" in ev_cfg:
-                errors.append(f"{path}: 'on.schedule' must never declare 'paths-ignore'")
-            elif isinstance(ev_cfg, list):
-                for item in ev_cfg:
-                    if isinstance(item, dict) and "paths-ignore" in item:
-                        errors.append(f"{path}: 'on.schedule' must never declare 'paths-ignore'")
-            continue
-        if ev_name == "workflow_dispatch":
-            if isinstance(ev_cfg, dict) and "paths-ignore" in ev_cfg:
-                errors.append(f"{path}: 'on.workflow_dispatch' must never declare 'paths-ignore'")
-            continue
-        if isinstance(ev_cfg, dict) and "paths-ignore" in ev_cfg:
-            if "paths" in ev_cfg:
-                errors.append(f"{path}: 'on.{ev_name}' cannot combine 'paths' and 'paths-ignore'")
-            pi = ev_cfg["paths-ignore"]
-            if pi != WORKING_DOCS_PATHS_IGNORE:
-                errors.append(
-                    f"{path}: 'on.{ev_name}.paths-ignore' must equal exactly "
-                    f"{WORKING_DOCS_PATHS_IGNORE!r} (got {pi!r})"
-                )
-
-
-def _workflow_invokes_backstop(data: dict) -> bool:
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict):
-        return False
-    for job in jobs.values():
-        if not isinstance(job, dict):
-            continue
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
-        for step in steps:
-            if not isinstance(step, dict):
-                continue
-            script = step.get("run")
-            if not isinstance(script, str):
-                continue
-            for line in script.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                if "verify-working-docs-backstop.py" in stripped:
-                    return True
-    return False
-
-
-def check_working_docs_workflow_set(parsed: dict[Path, dict], errors: list[str]) -> None:
-    """When checking the real workflow set (ci/security/release all present),
-    enforce complete zero-CI coverage for working docs and release backstop wiring.
-    """
-    by_name: dict[str, tuple[Path, dict]] = {p.name: (p, d) for p, d in parsed.items()}
-    sentinel = set(REQUIRED_CHECK_WORKFLOWS) | {"release.yml"}
-    if not sentinel.issubset(by_name.keys()):
-        return
-
-    # 1. Required-check workflows MUST declare exact pull_request.paths-ignore and no pull_request.paths.
-    for wf_name in REQUIRED_CHECK_WORKFLOWS:
-        wf_path, wf_data = by_name[wf_name]
-        on_block = get_on_block(wf_data)
-        if not isinstance(on_block, dict) or not isinstance(on_block.get("pull_request"), dict):
-            errors.append(
-                f"{wf_path}: required-check workflow must declare 'on.pull_request' mapping with "
-                f"paths-ignore == {WORKING_DOCS_PATHS_IGNORE!r}"
-            )
-            continue
-        pr_cfg = on_block["pull_request"]
-        if "paths" in pr_cfg:
-            errors.append(
-                f"{wf_path}: required-check workflow must not declare 'on.pull_request.paths' "
-                f"(use paths-ignore == {WORKING_DOCS_PATHS_IGNORE!r})"
-            )
-        if "paths-ignore" not in pr_cfg:
-            errors.append(
-                f"{wf_path}: required-check workflow is missing 'on.pull_request.paths-ignore' "
-                f"(must equal {WORKING_DOCS_PATHS_IGNORE!r})"
-            )
-        elif pr_cfg["paths-ignore"] != WORKING_DOCS_PATHS_IGNORE:
-            # Per-file check already reports the exact mismatch; keep invariant explicit.
-            pass
-
-    # 2. Every workflow trigger targeting 'main' via pull_request / pull_request_target / push
-    #    must exclude docs/ideas/** and docs/planning/** via exact paths-ignore OR non-matching paths:.
-    main_events = ("pull_request", "pull_request_target", "push")
-    for wf_path, wf_data in parsed.items():
-        on_block = get_on_block(wf_data)
-        if isinstance(on_block, str):
-            if on_block in main_events:
-                errors.append(
-                    f"{wf_path}: unfiltered 'on: {on_block}' targets 'main' without excluding working docs"
-                )
-            continue
-        if isinstance(on_block, list):
-            for item in on_block:
-                if isinstance(item, str) and item in main_events:
-                    errors.append(
-                        f"{wf_path}: unfiltered '{item}' in 'on' list targets 'main' without excluding working docs"
-                    )
-            continue
-        if not isinstance(on_block, dict):
-            continue
-
-        for ev_name in main_events:
-            if ev_name not in on_block:
-                continue
-            if wf_path.name in REQUIRED_CHECK_WORKFLOWS and ev_name == "pull_request":
-                continue
-            ev_cfg = on_block[ev_name]
-            if not trigger_targets_main(ev_name, ev_cfg):
-                continue
-            if not isinstance(ev_cfg, dict):
-                errors.append(
-                    f"{wf_path}: 'on.{ev_name}' targets 'main' without excluding working docs "
-                    f"(declare paths-ignore == {WORKING_DOCS_PATHS_IGNORE!r} or a non-working-docs 'paths' allowlist)"
-                )
-                continue
-            has_pi = "paths-ignore" in ev_cfg
-            has_p = "paths" in ev_cfg
-            if has_pi and not has_p:
-                continue
-            if has_p and not has_pi:
-                paths_val = ev_cfg["paths"]
-                if isinstance(paths_val, str):
-                    paths_val = [paths_val]
-                if (
-                    not isinstance(paths_val, list)
-                    or not paths_val
-                    or not all(isinstance(p, str) and p.strip() for p in paths_val)
-                ):
-                    errors.append(
-                        f"{wf_path}: 'on.{ev_name}.paths' must be a non-empty list of path globs"
-                    )
-                    continue
-                for sample in WORKING_DOCS_SAMPLE_PATHS:
-                    if gha_paths_allowlist_matches(paths_val, sample):
-                        errors.append(
-                            f"{wf_path}: 'on.{ev_name}.paths' matches working-docs path {sample!r}; "
-                            "working-docs changes must not trigger CI"
-                        )
-                        break
-                continue
-            if not has_pi and not has_p:
-                errors.append(
-                    f"{wf_path}: 'on.{ev_name}' targets 'main' with no working-docs exclusion; "
-                    f"declare paths-ignore == {WORKING_DOCS_PATHS_IGNORE!r} or a 'paths' allowlist excluding "
-                    "docs/ideas/** and docs/planning/**"
-                )
-
-    # 3. release.yml MUST invoke verify-working-docs-backstop.py in a run step.
-    rel_path, rel_data = by_name["release.yml"]
-    if not _workflow_invokes_backstop(rel_data):
-        errors.append(
-            f"{rel_path}: release workflow must invoke deploy/verify-working-docs-backstop.py"
-        )
+    pr_cfg = on_block.get("pull_request")
+    if isinstance(pr_cfg, dict) and ("paths-ignore" in pr_cfg or "paths" in pr_cfg):
+        errors.append(f"{path}: required-check workflow must not declare 'on.pull_request.paths(-ignore)'")
 
 
 def branch_pattern_matches_dev(pattern: str) -> bool:
@@ -462,7 +303,7 @@ def check_workflow_file(
     if parsed is not None:
         parsed[path] = data
     check_no_dev_pr_trigger(data, path, errors)
-    check_working_docs_paths_ignore(data, path, errors)
+    check_no_paths_ignore_on_required_workflows(data, path, errors)
     jobs = data.get("jobs")
     if not isinstance(jobs, dict):
         errors.append(f"{path}: missing 'jobs' mapping")
@@ -548,8 +389,6 @@ def main(argv: list[str]) -> int:
             total_steps += check_workflow_file(path, errors, parsed)
         except Exception as exc:
             errors.append(f"{path}: {exc}")
-
-    check_working_docs_workflow_set(parsed, errors)
 
     if errors:
         for err in errors:

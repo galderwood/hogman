@@ -39,8 +39,9 @@ pub use hybrid_kem::{
 };
 pub use hybrid_seal::{
     AEAD_TAG_LEN, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HybridSealedBox,
-    MAX_HYBRID_SEALED_BOX_BYTES, open_hybrid_raw, seal_hybrid_raw,
+    MAX_HYBRID_SEALED_BOX_BYTES,
 };
+pub(crate) use hybrid_seal::{open_hybrid_raw, seal_hybrid_raw};
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,
 };

@@ -222,8 +222,9 @@ fn wrapped_gmk_aad(
     wrap_alg: WrapAlg,
     target_pubkey: &Ed25519PublicKey,
 ) -> Vec<u8> {
-    let mut aad =
-        Vec::with_capacity(WRAPPED_GMK_AAD_DOMAIN.len() + GROUP_ID_LEN + 8 + 8 + 2 + ED25519_PK_LEN);
+    let mut aad = Vec::with_capacity(
+        WRAPPED_GMK_AAD_DOMAIN.len() + GROUP_ID_LEN + 8 + 8 + 2 + ED25519_PK_LEN,
+    );
     aad.extend_from_slice(WRAPPED_GMK_AAD_DOMAIN);
     aad.extend_from_slice(group_id.as_bytes());
     aad.extend_from_slice(&owner_epoch.to_be_bytes());
@@ -360,9 +361,7 @@ pub fn unwrap_gmk(
 
     let recipient_ek = recipient_kp.public_key()?;
     let ss_mlkem = recipient_kp.mlkem().decapsulate(&wrapped.ct_mlkem)?;
-    let ss_x25519 = recipient_kp
-        .x25519_secret()
-        .agree(&wrapped.eph_x25519_pk)?;
+    let ss_x25519 = recipient_kp.x25519_secret().agree(&wrapped.eph_x25519_pk)?;
 
     let kek = combine_hybrid_kem(
         &ss_mlkem,
@@ -416,4 +415,40 @@ pub fn unwrap_gmk(
     }
 
     Ok(gmk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ML_KEM_768_EK_LEN;
+
+    #[test]
+    fn combine_hybrid_kem_known_answer_vector() {
+        let ss_mlkem = [0x11u8; 32];
+        let ss_x25519 = [0x22u8; 32];
+        let ct_mlkem = [0x33u8; ML_KEM_768_CT_LEN];
+        let ek_mlkem = MlKem768EncapsulationKey([0x44u8; ML_KEM_768_EK_LEN]);
+        let eph_x25519_pk = X25519PublicKey([0x55u8; X25519_KEY_LEN]);
+        let ek_x25519 = X25519PublicKey([0x66u8; X25519_KEY_LEN]);
+        let group_id = GroupId([0x77u8; GROUP_ID_LEN]);
+        let owner_epoch = 0x0102_0304_0506_0708u64;
+        let gmk_epoch = 0x090A_0B0C_0D0E_0F10u64;
+        let wrap_alg = WrapAlg::X25519MlKem768;
+
+        let derived = combine_hybrid_kem(
+            &ss_mlkem,
+            &ss_x25519,
+            &ct_mlkem,
+            &ek_mlkem,
+            &eph_x25519_pk,
+            &ek_x25519,
+            &group_id,
+            owner_epoch,
+            gmk_epoch,
+            wrap_alg,
+        );
+
+        let expected_hex = "bea274e5f99720abf4ab38d89ff945cca90887b39361cce3ddc2e7be8a5c75c2";
+        assert_eq!(hex::encode(derived.as_ref()), expected_hex);
+    }
 }

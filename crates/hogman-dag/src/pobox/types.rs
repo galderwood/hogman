@@ -6,12 +6,13 @@ use std::collections::BTreeSet;
 use ciborium::Value;
 use data_encoding::BASE64URL_NOPAD;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
     cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
     expect_bool, expect_bytes, expect_fixed_bytes, expect_i64, expect_text, expect_u16, expect_u64,
+    zeroize_cbor_value,
 };
 use crate::crypto::{
     AEAD_TAG_LEN, DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash,
@@ -29,6 +30,9 @@ pub const POBOX_VERSION: u16 = 1;
 pub const POBOX_PAD_BUCKETS: &[usize] = &[
     4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056, 49152,
 ];
+
+/// Fixed 4 KiB bucket padding table for `#pen` shout payloads (max 16 KiB `TextMessage` -> `20480 B` bucket).
+pub const POBOX_SHOUT_PAD_BUCKETS: &[usize] = &[4096, 8192, 12288, 16384, 20480];
 
 /// Maximum UTF-8 byte length for `MailBody::TextMessage`.
 pub const MAX_TEXT_MESSAGE_BYTES: usize = 16 * 1024;
@@ -119,15 +123,81 @@ fn ensure_bounded_cbor(bytes: &[u8], max_bytes: usize, label: &str) -> Result<()
     Ok(())
 }
 
+/// 16-byte registry-invisible secret bound into door-drop AAD, zeroized automatically on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DoorSecret([u8; POBOX_ID_LEN]);
+
+impl DoorSecret {
+    /// Generates a fresh random 16-byte door secret using the OS CSPRNG.
+    pub fn generate() -> Result<Self> {
+        Ok(Self(crate::crypto::random_bytes()?))
+    }
+
+    /// Wraps a raw 16-byte door secret.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; POBOX_ID_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw 16-byte door secret material.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; POBOX_ID_LEN] {
+        &self.0
+    }
+}
+
+impl ConstantTimeEq for DoorSecret {
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        self.0.ct_eq(&other.0)
+    }
+}
+
+impl PartialEq for DoorSecret {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
+}
+
+impl Eq for DoorSecret {}
+
+impl std::fmt::Debug for DoorSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoorSecret").finish_non_exhaustive()
+    }
+}
+
 pub(crate) fn check_pobox_ciphertext_bucket(ciphertext_len: usize, label: &str) -> Result<()> {
+    check_ciphertext_in_buckets(
+        ciphertext_len,
+        POBOX_PAD_BUCKETS,
+        label,
+        "POBOX_PAD_BUCKETS",
+    )
+}
+
+pub(crate) fn check_shout_ciphertext_bucket(ciphertext_len: usize, label: &str) -> Result<()> {
+    check_ciphertext_in_buckets(
+        ciphertext_len,
+        POBOX_SHOUT_PAD_BUCKETS,
+        label,
+        "POBOX_SHOUT_PAD_BUCKETS",
+    )
+}
+
+fn check_ciphertext_in_buckets(
+    ciphertext_len: usize,
+    buckets: &[usize],
+    label: &str,
+    bucket_name: &str,
+) -> Result<()> {
     let pt_len = ciphertext_len.checked_sub(AEAD_TAG_LEN).ok_or_else(|| {
         DagError::Crypto(format!(
             "{label} ciphertext too short ({ciphertext_len} bytes, minimum {AEAD_TAG_LEN})"
         ))
     })?;
-    if !POBOX_PAD_BUCKETS.contains(&pt_len) {
+    if !buckets.contains(&pt_len) {
         return Err(DagError::Crypto(format!(
-            "{label} padded plaintext length {pt_len} is not an exact POBOX_PAD_BUCKETS member"
+            "{label} padded plaintext length {pt_len} is not an exact {bucket_name} member"
         )));
     }
     Ok(())
@@ -220,9 +290,14 @@ impl DoorOpenPayload {
         Ok(map.build())
     }
 
-    fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let body = encode_canonical_value_int_keys(&self.encode_body_map(false)?)?;
-        let mut msg = Vec::with_capacity(POBOX_DOOR_OPEN_DOMAIN.len() + body.len());
+    fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut body_map = self.encode_body_map(false)?;
+        let body_res = encode_canonical_value_int_keys(&body_map);
+        zeroize_cbor_value(&mut body_map);
+        let body = Zeroizing::new(body_res?);
+        let mut msg = Zeroizing::new(Vec::with_capacity(
+            POBOX_DOOR_OPEN_DOMAIN.len() + body.len(),
+        ));
         msg.extend_from_slice(POBOX_DOOR_OPEN_DOMAIN);
         msg.extend_from_slice(&body);
         Ok(msg)
@@ -363,16 +438,17 @@ impl DoorOpenPayload {
     /// `hgd1.<b64url(door_id)>.<b64url(derive_key(cbor))>.<b64url(door_secret)>`.
     ///
     /// `door_secret` is generated locally by the opener and must NEVER be sent to `hogman-registry`.
-    pub fn format_door_key(&self, door_secret: &[u8; POBOX_ID_LEN]) -> Result<String> {
+    pub fn format_door_key(&self, door_secret: &DoorSecret) -> Result<Zeroizing<String>> {
         self.verify()?;
         let cbor = self.to_canonical_cbor()?;
         let pin = blake3::derive_key(POBOX_DOOR_KEY_HASH_CONTEXT, &cbor);
-        Ok(format!(
+        let secret_b64 = Zeroizing::new(BASE64URL_NOPAD.encode(door_secret.as_bytes()));
+        Ok(Zeroizing::new(format!(
             "{POBOX_DOOR_KEY_PREFIX}{}.{}.{}",
             BASE64URL_NOPAD.encode(&self.door_id),
             BASE64URL_NOPAD.encode(&pin),
-            BASE64URL_NOPAD.encode(door_secret)
-        ))
+            secret_b64.as_str()
+        )))
     }
 }
 
@@ -464,10 +540,10 @@ impl CanonicalCbor for DoorOpenPayload {
 
 /// Parses a pasteable `hgd1.<door_id>.<payload_pin>.<door_secret>` door key into
 /// `(door_id, payload_pin, door_secret)`. Rejects unknown versions, non-canonical base64url,
-/// padding, whitespace, and legacy door code formats with no fallback.
-pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32], [u8; POBOX_ID_LEN])> {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix(POBOX_DOOR_KEY_PREFIX) else {
+/// padding, any leading/trailing/internal whitespace (ASCII or Unicode), and legacy door code
+/// formats with no fallback.
+pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32], DoorSecret)> {
+    let Some(rest) = raw.strip_prefix(POBOX_DOOR_KEY_PREFIX) else {
         return Err(DagError::InvalidInvite(
             "door key must start with 'hgd1.'".to_owned(),
         ));
@@ -494,19 +570,25 @@ pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32], [u8; P
     let hash_vec = BASE64URL_NOPAD
         .decode(hash_b64.as_bytes())
         .map_err(|_| DagError::InvalidInvite("invalid base64url payload pin".to_owned()))?;
-    let secret_vec = BASE64URL_NOPAD
-        .decode(secret_b64.as_bytes())
-        .map_err(|_| DagError::InvalidInvite("invalid base64url door_secret".to_owned()))?;
+    let secret_vec = Zeroizing::new(
+        BASE64URL_NOPAD
+            .decode(secret_b64.as_bytes())
+            .map_err(|_| DagError::InvalidInvite("invalid base64url door_secret".to_owned()))?,
+    );
     let door_id: [u8; POBOX_ID_LEN] = id_vec.try_into().map_err(|_| {
         DagError::InvalidInvite(format!("door_id must decode to {POBOX_ID_LEN} bytes"))
     })?;
     let payload_hash: [u8; 32] = hash_vec.try_into().map_err(|_| {
         DagError::InvalidInvite("door payload pin must decode to 32 bytes".to_owned())
     })?;
-    let door_secret: [u8; POBOX_ID_LEN] = secret_vec.try_into().map_err(|_| {
-        DagError::InvalidInvite(format!("door_secret must decode to {POBOX_ID_LEN} bytes"))
-    })?;
-    Ok((door_id, payload_hash, door_secret))
+    if secret_vec.len() != POBOX_ID_LEN {
+        return Err(DagError::InvalidInvite(format!(
+            "door_secret must decode to {POBOX_ID_LEN} bytes"
+        )));
+    }
+    let mut secret_arr = Zeroizing::new([0u8; POBOX_ID_LEN]);
+    secret_arr.copy_from_slice(&secret_vec);
+    Ok((door_id, payload_hash, DoorSecret::from_bytes(*secret_arr)))
 }
 
 /// Verifies `cbor` against `(expected_door_id, expected_pin)` in constant time using
@@ -578,12 +660,18 @@ impl KnockPayload {
 
     /// Canonical CBOR bytes of `self` excluding `sig` (used for signing and full-transcript SAS).
     pub fn canonical_cbor_without_sig(&self) -> Result<Vec<u8>> {
-        encode_canonical_value_int_keys(&self.encode_body_map(false)?)
+        let mut body_map = self.encode_body_map(false)?;
+        let res = encode_canonical_value_int_keys(&body_map);
+        zeroize_cbor_value(&mut body_map);
+        res
     }
 
-    fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let body = self.canonical_cbor_without_sig()?;
-        let mut msg = Vec::with_capacity(POBOX_KNOCK_DOMAIN.len() + body.len());
+    fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut body_map = self.encode_body_map(false)?;
+        let body_res = encode_canonical_value_int_keys(&body_map);
+        zeroize_cbor_value(&mut body_map);
+        let body = Zeroizing::new(body_res?);
+        let mut msg = Zeroizing::new(Vec::with_capacity(POBOX_KNOCK_DOMAIN.len() + body.len()));
         msg.extend_from_slice(POBOX_KNOCK_DOMAIN);
         msg.extend_from_slice(&body);
         Ok(msg)
@@ -756,7 +844,13 @@ impl CanonicalCbor for KnockPayload {
 
 /// Computes the un-grindable full-transcript 6-digit door SAS (`"XXX-XXX"`):
 /// `BLAKE3("hogman-door-sas-v1" || BLAKE3(door_open_payload_cbor) || BLAKE3(knock_without_sig_cbor))`.
-pub fn compute_door_sas(door_open_payload_cbor: &[u8], knock: &KnockPayload) -> Result<String> {
+///
+/// Enforces consistency between `door`, `door_open_payload_cbor`, and `knock` before hashing.
+pub fn compute_door_sas(
+    door: &DoorOpenPayload,
+    door_open_payload_cbor: &[u8],
+    knock: &KnockPayload,
+) -> Result<String> {
     if door_open_payload_cbor.is_empty() {
         return Err(DagError::InvalidInvite(
             "door_open_payload_cbor must not be empty for SAS computation".to_owned(),
@@ -767,10 +861,32 @@ pub fn compute_door_sas(door_open_payload_cbor: &[u8], knock: &KnockPayload) -> 
         MAX_DOOR_DROP_BYTES,
         "DoorOpenPayload",
     )?;
+    door.validate()?;
     knock.validate()?;
+    if !bool::from(knock.door_id.ct_eq(&door.door_id)) {
+        return Err(DagError::InvalidInvite(
+            "KnockPayload door_id does not match DoorOpenPayload".to_owned(),
+        ));
+    }
+    if knock.group_id != door.group_id {
+        return Err(DagError::InvalidInvite(
+            "KnockPayload group_id does not match DoorOpenPayload".to_owned(),
+        ));
+    }
+    if knock.opener_pubkey != door.opener_pubkey {
+        return Err(DagError::InvalidInvite(
+            "KnockPayload opener_pubkey does not match DoorOpenPayload".to_owned(),
+        ));
+    }
+    let canonical_door = door.to_canonical_cbor()?;
+    if !bool::from(canonical_door.as_slice().ct_eq(door_open_payload_cbor)) {
+        return Err(DagError::InvalidInvite(
+            "door_open_payload_cbor does not match canonical DoorOpenPayload".to_owned(),
+        ));
+    }
 
     let door_hash = blake3::hash(door_open_payload_cbor);
-    let knock_unsigned = knock.canonical_cbor_without_sig()?;
+    let knock_unsigned = Zeroizing::new(knock.canonical_cbor_without_sig()?);
     let knock_hash = blake3::hash(&knock_unsigned);
 
     let mut hasher = blake3::Hasher::new();
@@ -919,8 +1035,11 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes secret/agent buffers on drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, and agent buffers on drop.
+///
+/// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
+/// for `DeviceAddRequest`).
+#[derive(Clone, PartialEq, Eq)]
 pub enum MailBody {
     TextMessage(String),
     SecretDrop(Vec<u8>),
@@ -928,11 +1047,26 @@ pub enum MailBody {
     DeviceAddRequest(Box<DeviceAddBody>),
 }
 
+impl std::fmt::Debug for MailBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TextMessage(s) => write!(f, "TextMessage(len={})", s.len()),
+            Self::SecretDrop(b) => write!(f, "SecretDrop(len={})", b.len()),
+            Self::AgentResult(b) => write!(f, "AgentResult(len={})", b.len()),
+            Self::DeviceAddRequest(body) => f
+                .debug_struct("DeviceAddRequest")
+                .field("pk_device", &body.knock_payload.pk_device)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl Drop for MailBody {
     fn drop(&mut self) {
         match self {
+            Self::TextMessage(s) => s.zeroize(),
             Self::SecretDrop(b) | Self::AgentResult(b) => b.zeroize(),
-            Self::TextMessage(_) | Self::DeviceAddRequest(_) => {}
+            Self::DeviceAddRequest(_) => {}
         }
     }
 }
@@ -1018,7 +1152,13 @@ impl CanonicalCbor for MailBody {
 }
 
 /// Signed authenticated payload shared by Direct, Owner, and Shout lanes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop.
+/// Residual: `ciborium`'s internal streaming decoder scratch buffers are outside Rust ownership
+/// and cannot be zeroized by `hogman-dag`.
+///
+/// `Debug` is manually redacted so `body` content is never formatted.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignedMailPayload {
     pub version: u16,
     pub group_id: GroupId,
@@ -1028,6 +1168,20 @@ pub struct SignedMailPayload {
     pub scope: MailScope,
     pub body: MailBody,
     pub sig: Ed25519Signature,
+}
+
+impl std::fmt::Debug for SignedMailPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedMailPayload")
+            .field("version", &self.version)
+            .field("group_id", &self.group_id)
+            .field("msg_id", &self.msg_id)
+            .field("sent_at_unix", &self.sent_at_unix)
+            .field("sender_pubkey", &self.sender_pubkey)
+            .field("scope", &self.scope)
+            .field("body", &self.body)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignedMailPayload {
@@ -1046,9 +1200,12 @@ impl SignedMailPayload {
         Ok(map.build())
     }
 
-    fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let body = encode_canonical_value_int_keys(&self.encode_body_map(false)?)?;
-        let mut msg = Vec::with_capacity(POBOX_MAIL_DOMAIN.len() + body.len());
+    fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut body_map = self.encode_body_map(false)?;
+        let body_res = encode_canonical_value_int_keys(&body_map);
+        zeroize_cbor_value(&mut body_map);
+        let body = Zeroizing::new(body_res?);
+        let mut msg = Zeroizing::new(Vec::with_capacity(POBOX_MAIL_DOMAIN.len() + body.len()));
         msg.extend_from_slice(POBOX_MAIL_DOMAIN);
         msg.extend_from_slice(&body);
         Ok(msg)
@@ -1192,16 +1349,20 @@ impl CanonicalCbor for SignedMailPayload {
     }
 
     fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
+        let mut value = self.to_cbor_value()?;
+        let bytes_res = encode_canonical_value_int_keys(&value);
+        zeroize_cbor_value(&mut value);
+        let bytes = bytes_res?;
         ensure_bounded_cbor(&bytes, MAX_POBOX_ENVELOPE_BYTES, "SignedMailPayload")?;
         Ok(bytes)
     }
 
     fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "SignedMailPayload")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
+        let mut value = decode_canonical_value_int_keys(bytes)?;
+        let payload_res = Self::from_cbor_value(&value);
+        zeroize_cbor_value(&mut value);
+        payload_res
     }
 }
 
@@ -1364,7 +1525,7 @@ pub struct ShoutEnvelope {
 }
 
 impl ShoutEnvelope {
-    /// Validates `gmk_epoch >= 1`, outer sender key, and exact `POBOX_PAD_BUCKETS` length.
+    /// Validates `gmk_epoch >= 1`, outer sender key, and exact `POBOX_SHOUT_PAD_BUCKETS` length.
     pub fn validate(&self) -> Result<()> {
         if self.gmk_epoch == 0 {
             return Err(DagError::Crypto(
@@ -1372,7 +1533,7 @@ impl ShoutEnvelope {
             ));
         }
         self.sender_pubkey.validate()?;
-        check_pobox_ciphertext_bucket(self.ciphertext.len(), "ShoutEnvelope")
+        check_shout_ciphertext_bucket(self.ciphertext.len(), "ShoutEnvelope")
     }
 }
 

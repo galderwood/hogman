@@ -1,19 +1,24 @@
 //! Unit and adversarial tests for the Unified PO Box crypto primitives and wire types (Draft v5).
 
-use hogman_dag::cbor::CanonicalCbor;
+use ciborium::Value;
+use hogman_dag::cbor::{
+    CanonicalCbor, cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys,
+};
 use hogman_dag::pobox::{
-    DeviceAddBody, DirectEnvelope, DoorKind, DoorOpenPayload, KnockPayload, MAX_DOOR_DROP_BYTES,
-    MAX_POBOX_ENVELOPE_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES, MailBody, MailScope,
-    POBOX_CLOCK_SKEW_SECS, POBOX_DEFAULT_MAX_DROPS, POBOX_MAX_DROPS_LIMIT, POBOX_TTL_SECS,
-    POBOX_VERSION, ShoutEnvelope, SignedMailPayload, compute_door_sas, open_direct_mail,
-    open_door_drop, open_owner_mail, open_shout_mail, parse_door_key, seal_direct_mail,
-    seal_door_drop, seal_owner_mail, seal_shout_mail, verify_door_payload_bytes,
+    DeviceAddBody, DirectEnvelope, DoorKind, DoorOpenPayload, DoorSecret, KnockPayload,
+    MAX_DOOR_DROP_BYTES, MAX_POBOX_ENVELOPE_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES,
+    MailBody, MailScope, OwnerEnvelope, POBOX_CLOCK_SKEW_SECS, POBOX_DEFAULT_MAX_DROPS,
+    POBOX_MAX_DROPS_LIMIT, POBOX_SHOUT_PAD_BUCKETS, POBOX_TTL_SECS, POBOX_VERSION, ShoutEnvelope,
+    SignedMailPayload, compute_door_sas, open_direct_mail, open_door_drop, open_owner_mail,
+    open_shout_mail, parse_door_key, seal_direct_mail, seal_door_drop, seal_owner_mail,
+    seal_shout_mail, verify_door_payload_bytes,
 };
 use hogman_dag::{
-    Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId, HybridKemKeyPair, HybridSealedBox,
-    SigAlg, WrapAlg, X25519PublicKey, compute_owner_ek_hash, open_hybrid_raw, seal_hybrid_raw,
-    sign_device_pop,
+    AEAD_TAG_LEN, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId,
+    HybridKemKeyPair, HybridSealedBox, KeyCommit, SigAlg, WrapAlg, WrappedGmk, compute_key_commit,
+    compute_owner_ek_hash, sign_device_pop, unwrap_gmk,
 };
+use subtle::ConstantTimeEq;
 
 const NOW_UNIX: i64 = 1_760_000_000;
 
@@ -84,64 +89,12 @@ fn make_knock(
 }
 
 #[test]
-fn hybrid_seal_roundtrip_and_adversarial_failures() {
-    let kp = HybridKemKeyPair::generate().unwrap();
-    let ek = kp.public_key().unwrap();
-    let other_kp = HybridKemKeyPair::generate().unwrap();
-    let group_id = GroupId([0xAA; 32]);
-    let other_group = GroupId([0xBB; 32]);
-    let aad = b"test-aad-v1";
-    let pt = b"hello post-quantum hybrid seal";
-
-    let sealed = seal_hybrid_raw(&ek, &group_id, aad, pt).unwrap();
-    let cbor = sealed.to_canonical_cbor().unwrap();
-    let decoded = HybridSealedBox::from_canonical_cbor(&cbor).unwrap();
-    assert_eq!(
-        open_hybrid_raw(&kp, &group_id, aad, &decoded)
-            .unwrap()
-            .as_slice(),
-        pt
-    );
-
-    // Wrong keypair, wrong group_id, wrong AAD, tampered ciphertext must all fail closed.
-    assert!(open_hybrid_raw(&other_kp, &group_id, aad, &decoded).is_err());
-    assert!(open_hybrid_raw(&kp, &other_group, aad, &decoded).is_err());
-    assert!(open_hybrid_raw(&kp, &group_id, b"other-aad", &decoded).is_err());
-
-    let mut tampered = decoded.clone();
-    tampered.ciphertext[0] ^= 0x01;
-    assert!(open_hybrid_raw(&kp, &group_id, aad, &tampered).is_err());
-
-    // Small-order X25519 ephemeral public key must fail closed on open.
-    let mut small_order = decoded.clone();
-    small_order.eph_x25519_pk = X25519PublicKey([0u8; 32]);
-    assert!(open_hybrid_raw(&kp, &group_id, aad, &small_order).is_err());
-
-    // Small-order X25519 recipient public key (order 2 point [1, 0, ...]) must fail closed on seal.
-    let mut bad_ek = ek.clone();
-    let mut order2 = [0u8; 32];
-    order2[0] = 1;
-    bad_ek.ek_x25519 = X25519PublicKey(order2);
-    assert!(seal_hybrid_raw(&bad_ek, &group_id, aad, pt).is_err());
-
-    // Unimplemented reserved WrapAlg tier must fail closed on seal and decode.
-    let mut reserved_ek = ek;
-    reserved_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
-    assert!(seal_hybrid_raw(&reserved_ek, &group_id, aad, pt).is_err());
-
-    let mut reserved_box = decoded.clone();
-    reserved_box.wrap_alg = WrapAlg::ReservedHybridTier2;
-    assert!(reserved_box.validate().is_err());
-
-    // Undersized ciphertext (< 16 B Poly1305 tag) must fail closed on encode/decode.
-    let mut short_ct = decoded;
-    short_ct.ciphertext.truncate(15);
-    assert!(short_ct.to_canonical_cbor().is_err());
-
+fn oversized_cbor_rejected_pre_decode() {
     // Oversized raw CBOR must fail pre-decode bound check.
     let huge = vec![0u8; MAX_POBOX_ENVELOPE_BYTES + 1];
     assert!(HybridSealedBox::from_canonical_cbor(&huge).is_err());
     assert!(DirectEnvelope::from_canonical_cbor(&huge).is_err());
+    assert!(OwnerEnvelope::from_canonical_cbor(&huge).is_err());
     assert!(ShoutEnvelope::from_canonical_cbor(&huge).is_err());
     assert!(DoorOpenPayload::from_canonical_cbor(&vec![0u8; MAX_DOOR_DROP_BYTES + 1]).is_err());
     assert!(KnockPayload::from_canonical_cbor(&vec![0u8; MAX_DOOR_DROP_BYTES + 1]).is_err());
@@ -158,11 +111,27 @@ fn parse_door_key_rejects_malformed_inputs() {
     let giant = format!("hgd1.{}.{valid_hash}.{valid_secret}", "A".repeat(4096));
     let old_three_part = format!("hgd1.{valid_id}.{valid_hash}");
     let non_canonical_trailing = format!("hgd1.AAAAAAAAAAAAAAAAAAAAAB.{valid_hash}.{valid_secret}");
+    let lead_space = format!(" {valid}");
+    let trail_space = format!("{valid} ");
+    let lead_nl = format!("\n{valid}");
+    let trail_nl = format!("{valid}\n");
+    let lead_nbsp = format!("\u{00A0}{valid}");
+    let trail_nbsp = format!("{valid}\u{00A0}");
+    let lead_em = format!("\u{2003}{valid}");
+    let trail_em = format!("{valid}\u{2003}");
     for bad in [
         "",
         "hgd1_",
         old_three_part.as_str(),
         non_canonical_trailing.as_str(),
+        lead_space.as_str(),
+        trail_space.as_str(),
+        lead_nl.as_str(),
+        trail_nl.as_str(),
+        lead_nbsp.as_str(),
+        trail_nbsp.as_str(),
+        lead_em.as_str(),
+        trail_em.as_str(),
         "HGD1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
         "hgd1.AAAAAAAAAAAAAAAAAAAAAA=.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
         "hgd1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.",
@@ -198,7 +167,7 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
             .is_err()
     );
     let door_cbor = door.to_canonical_cbor().unwrap();
-    let door_secret = [0x7Eu8; 16];
+    let door_secret = DoorSecret::from_bytes([0x7Eu8; 16]);
     let key = door.format_door_key(&door_secret).unwrap();
     assert!(key.starts_with("hgd1."));
     let (parsed_id, parsed_pin, parsed_secret) = parse_door_key(&key).unwrap();
@@ -245,10 +214,21 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
     let opened = open_door_drop(&door, &door_secret, &door_kp, &sealed_drop).unwrap();
     assert_eq!(opened, knock);
 
-    // Wrong door_secret must fail closed (registry cannot forge drop without door_secret).
-    let mut wrong_secret = door_secret;
-    wrong_secret[0] ^= 0x01;
-    assert!(open_door_drop(&door, &wrong_secret, &door_kp, &sealed_drop).is_err());
+    // Wrong door_secret, wrong door_kp, and tampered ciphertext must all collapse to the exact same error.
+    let mut wrong_secret_bytes = *door_secret.as_bytes();
+    wrong_secret_bytes[0] ^= 0x01;
+    let wrong_secret = DoorSecret::from_bytes(wrong_secret_bytes);
+    let other_door_kp = HybridKemKeyPair::generate().unwrap();
+    let mut tampered_drop = sealed_drop.clone();
+    tampered_drop.ciphertext[0] ^= 0x01;
+
+    let err_wrong_secret =
+        open_door_drop(&door, &wrong_secret, &door_kp, &sealed_drop).unwrap_err();
+    let err_wrong_kp =
+        open_door_drop(&door, &door_secret, &other_door_kp, &sealed_drop).unwrap_err();
+    let err_tampered = open_door_drop(&door, &door_secret, &door_kp, &tampered_drop).unwrap_err();
+    assert_eq!(err_wrong_secret.to_string(), err_wrong_kp.to_string());
+    assert_eq!(err_wrong_secret.to_string(), err_tampered.to_string());
 
     // Non-4096 padded door drop must fail BEFORE KEM/AEAD.
     let mut bad_bucket = sealed_drop;
@@ -256,10 +236,10 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
     assert!(open_door_drop(&door, &door_secret, &door_kp, &bad_bucket).is_err());
 
     // Full-transcript SAS format & sensitivity to wants_host / device_name.
-    let sas = compute_door_sas(&door_cbor, &knock).unwrap();
+    let sas = compute_door_sas(&door, &door_cbor, &knock).unwrap();
     assert_eq!(sas.len(), 7);
     assert_eq!(sas.as_bytes()[3], b'-');
-    assert!(compute_door_sas(&[], &knock).is_err());
+    assert!(compute_door_sas(&door, &[], &knock).is_err());
     let (knock_personal, _) = make_knock(
         &door,
         &joiner_sk,
@@ -268,7 +248,7 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
         false,
         NOW_UNIX + 5,
     );
-    let sas_personal = compute_door_sas(&door_cbor, &knock_personal).unwrap();
+    let sas_personal = compute_door_sas(&door, &door_cbor, &knock_personal).unwrap();
     assert_ne!(sas, sas_personal);
 
     // Unimplemented SigAlg on KnockPayload must fail closed.
@@ -599,4 +579,360 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
     let mut unpinned = env;
     unpinned.pinned = false;
     assert!(open_shout_mail(&gmk, &group_id, 1, &unpinned, NOW_UNIX).is_err());
+}
+
+fn fixture_field(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\": \"");
+    let start = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing key {key} in fixture"))
+        + needle.len();
+    let rest = &json[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated value for {key} in fixture"));
+    rest[..end].to_owned()
+}
+
+fn fixture_bytes<const N: usize>(json: &str, key: &str) -> [u8; N] {
+    hex::decode(fixture_field(json, key))
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+fn load_fixture_kem_kp() -> HybridKemKeyPair {
+    let json = include_str!("fixtures/wrapped_gmk_v2_vector.json");
+    let wrap_alg = WrapAlg::from_u16(fixture_field(json, "wrap_alg").parse().unwrap()).unwrap();
+    let dk_mlkem = fixture_bytes(json, "mlkem_dk");
+    let ek_mlkem = fixture_bytes(json, "mlkem_ek");
+    let sk_x25519 = fixture_bytes(json, "x25519_seed");
+    let ek_x25519 = fixture_bytes(json, "x25519_ek");
+    HybridKemKeyPair::from_raw_parts(wrap_alg, dk_mlkem, ek_mlkem, sk_x25519, ek_x25519).unwrap()
+}
+
+#[test]
+fn wrapped_gmk_frozen_decrypt_vector() {
+    let json = include_str!("fixtures/wrapped_gmk_v2_vector.json");
+    let kp = load_fixture_kem_kp();
+    let group_id = GroupId(fixture_bytes(json, "group_id"));
+    let owner_epoch: u64 = fixture_field(json, "owner_epoch").parse().unwrap();
+    let gmk_epoch: u64 = fixture_field(json, "gmk_epoch").parse().unwrap();
+    let target_pubkey = Ed25519PublicKey(fixture_bytes(json, "target_pubkey"));
+    let wrapped_cbor = hex::decode(fixture_field(json, "wrapped_gmk_cbor")).unwrap();
+    let expected_gmk = Gmk::from_bytes(fixture_bytes(json, "expected_gmk"));
+    let expected_commit = KeyCommit(fixture_bytes(json, "expected_key_commit"));
+
+    let wrapped = WrappedGmk::from_canonical_cbor(&wrapped_cbor).unwrap();
+    let actual_gmk = unwrap_gmk(
+        &wrapped,
+        &kp,
+        &group_id,
+        owner_epoch,
+        gmk_epoch,
+        &target_pubkey,
+        &expected_commit,
+    )
+    .unwrap();
+    assert_eq!(actual_gmk, expected_gmk);
+    assert_eq!(
+        compute_key_commit(&group_id, owner_epoch, gmk_epoch, &actual_gmk),
+        expected_commit
+    );
+}
+
+#[test]
+fn redacted_debug_never_leaks_plaintext_or_secret() {
+    let secret = DoorSecret::from_bytes([0xAB; 16]);
+    let secret_dbg = format!("{secret:?}");
+    assert!(secret_dbg.contains("DoorSecret"));
+    assert!(!secret_dbg.contains("171")); // 0xAB
+    assert!(!secret_dbg.to_ascii_lowercase().contains("ab"));
+
+    let secret_body = MailBody::SecretDrop(b"TOPSECRET".to_vec());
+    let secret_body_dbg = format!("{secret_body:?}");
+    assert_eq!(secret_body_dbg, "SecretDrop(len=9)");
+    assert!(!secret_body_dbg.contains("TOPSECRET"));
+    assert!(!secret_body_dbg.contains("84")); // b'T'
+
+    let agent_body = MailBody::AgentResult(b"TOPSECRET".to_vec());
+    let agent_body_dbg = format!("{agent_body:?}");
+    assert_eq!(agent_body_dbg, "AgentResult(len=9)");
+    assert!(!agent_body_dbg.contains("TOPSECRET"));
+
+    let text_body = MailBody::TextMessage("TOPSECRET".to_owned());
+    let text_body_dbg = format!("{text_body:?}");
+    assert_eq!(text_body_dbg, "TextMessage(len=9)");
+    assert!(!text_body_dbg.contains("TOPSECRET"));
+
+    let sender_sk = Ed25519SecretKey::from_bytes([0x12; 32]);
+    let recip_sk = Ed25519SecretKey::from_bytes([0x34; 32]);
+    let payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id: GroupId([0x56; 32]),
+        msg_id: [0x78; 16],
+        sent_at_unix: NOW_UNIX,
+        sender_pubkey: sender_sk.public_key(),
+        scope: MailScope::Direct {
+            recipient_device_pubkey: recip_sk.public_key(),
+        },
+        body: MailBody::SecretDrop(b"TOPSECRET".to_vec()),
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    let payload_dbg = format!("{payload:?}");
+    assert!(payload_dbg.contains("SecretDrop(len=9)"));
+    assert!(!payload_dbg.contains("TOPSECRET"));
+}
+
+#[test]
+fn door_secret_generate_and_ct_eq() {
+    let a = DoorSecret::generate().unwrap();
+    let b = DoorSecret::generate().unwrap();
+    let a_copy = DoorSecret::from_bytes(*a.as_bytes());
+    assert!(bool::from(a.ct_eq(&a_copy)));
+    assert_eq!(a, a_copy);
+    assert!(!bool::from(a.ct_eq(&b)));
+    assert_ne!(a, b);
+}
+
+fn with_extra_key_99(cbor_bytes: &[u8]) -> Vec<u8> {
+    let mut val = decode_canonical_value_int_keys(cbor_bytes).unwrap();
+    let Value::Map(ref mut entries) = val else {
+        panic!("expected CBOR map");
+    };
+    entries.push((cbor_u64(99), Value::Bool(true)));
+    encode_canonical_value_int_keys(&val).unwrap()
+}
+
+#[test]
+fn unknown_key_99_rejected_on_all_wire_types() {
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let member_sk = Ed25519SecretKey::generate().unwrap();
+    let recip_sk = Ed25519SecretKey::generate().unwrap();
+    let recip_kp = HybridKemKeyPair::generate().unwrap();
+    let owner_kp = HybridKemKeyPair::generate().unwrap();
+    let owner_ek = owner_kp.public_key().unwrap();
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+    let new_dev_sk = Ed25519SecretKey::generate().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId([0x42; 32]);
+
+    let (door, _) = make_door(
+        group_id,
+        &owner_sk,
+        &member_sk,
+        DoorKind::AddOwnDevice,
+        1,
+        None,
+        Some(owner_ek_hash),
+        600,
+    );
+    assert!(
+        DoorOpenPayload::from_canonical_cbor(&with_extra_key_99(
+            &door.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+
+    let (knock, _) = make_knock(&door, &new_dev_sk, "bob", "bob-phone", false, NOW_UNIX + 5);
+    assert!(
+        KnockPayload::from_canonical_cbor(&with_extra_key_99(&knock.to_canonical_cbor().unwrap()))
+            .is_err()
+    );
+
+    let device_add = DeviceAddBody {
+        knock_payload: knock,
+    };
+    assert!(
+        DeviceAddBody::from_canonical_cbor(&with_extra_key_99(
+            &device_add.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+
+    let scope = MailScope::Direct {
+        recipient_device_pubkey: recip_sk.public_key(),
+    };
+    assert!(
+        MailScope::from_canonical_cbor(&with_extra_key_99(&scope.to_canonical_cbor().unwrap()))
+            .is_err()
+    );
+
+    let body = MailBody::TextMessage("hello".to_owned());
+    assert!(
+        MailBody::from_canonical_cbor(&with_extra_key_99(&body.to_canonical_cbor().unwrap()))
+            .is_err()
+    );
+
+    let mut direct_payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x11; 16],
+        sent_at_unix: NOW_UNIX,
+        sender_pubkey: member_sk.public_key(),
+        scope,
+        body,
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    direct_payload.sign(&member_sk).unwrap();
+    assert!(
+        SignedMailPayload::from_canonical_cbor(&with_extra_key_99(
+            &direct_payload.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+
+    let direct_env = seal_direct_mail(&recip_kp.public_key().unwrap(), &direct_payload).unwrap();
+    assert!(
+        DirectEnvelope::from_canonical_cbor(&with_extra_key_99(
+            &direct_env.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+    assert!(
+        HybridSealedBox::from_canonical_cbor(&with_extra_key_99(
+            &direct_env.sealed.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+
+    let mut owner_payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x22; 16],
+        sent_at_unix: NOW_UNIX + 5,
+        sender_pubkey: member_sk.public_key(),
+        scope: MailScope::Owner { owner_epoch: 1 },
+        body: MailBody::DeviceAddRequest(Box::new(device_add)),
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    owner_payload.sign(&member_sk).unwrap();
+    let owner_env = seal_owner_mail(&owner_ek, &owner_ek_hash, &owner_payload).unwrap();
+    assert!(
+        OwnerEnvelope::from_canonical_cbor(&with_extra_key_99(
+            &owner_env.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+
+    let mut shout_payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x33; 16],
+        sent_at_unix: NOW_UNIX,
+        sender_pubkey: owner_sk.public_key(),
+        scope: MailScope::Shout {
+            gmk_epoch: 1,
+            pinned: false,
+        },
+        body: MailBody::TextMessage("shout".to_owned()),
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    shout_payload.sign(&owner_sk).unwrap();
+    let shout_env = seal_shout_mail(&gmk, &shout_payload).unwrap();
+    assert!(
+        ShoutEnvelope::from_canonical_cbor(&with_extra_key_99(
+            &shout_env.to_canonical_cbor().unwrap()
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn compute_door_sas_known_answer_and_mismatch_rejection() {
+    let owner_sk = Ed25519SecretKey::from_bytes([0x01; 32]);
+    let joiner_sk = Ed25519SecretKey::from_bytes([0x02; 32]);
+    let group_id = GroupId([0x42; 32]);
+    let kem_kp = load_fixture_kem_kp();
+    let kem_ek = kem_kp.public_key().unwrap();
+
+    let mut door = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id: [0x11; 16],
+        group_id,
+        genesis_hash: EntryHash([0x22; 32]),
+        owner_epoch: 1,
+        pk_owner: owner_sk.public_key(),
+        genesis_pk_owner: None,
+        owner_ek_hash: None,
+        pen_slug: "homelab".to_owned(),
+        pen_apex: "p.hogpen.network".to_owned(),
+        relay_urls: vec!["https://relay.example/".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: owner_sk.public_key(),
+        door_ek: kem_ek.clone(),
+        opened_at_unix: NOW_UNIX,
+        expires_at_unix: NOW_UNIX + 600,
+        max_drops: POBOX_DEFAULT_MAX_DROPS,
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    door.sign(&owner_sk).unwrap();
+    let door_cbor = door.to_canonical_cbor().unwrap();
+
+    let device_pop = sign_device_pop(&joiner_sk, &group_id, &kem_ek).unwrap();
+    let mut knock = KnockPayload {
+        version: POBOX_VERSION,
+        door_id: door.door_id,
+        group_id,
+        opener_pubkey: door.opener_pubkey,
+        pk_device: joiner_sk.public_key(),
+        device_key_alg: SigAlg::Ed25519,
+        ek_device: kem_ek,
+        device_pop,
+        handle: "alice".to_owned(),
+        device_name: "alice-laptop".to_owned(),
+        wants_host: false,
+        sent_at_unix: NOW_UNIX + 5,
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    knock.sign(&joiner_sk).unwrap();
+
+    let sas = compute_door_sas(&door, &door_cbor, &knock).unwrap();
+    assert_eq!(sas, "482-189");
+
+    // Mismatched door_open_payload_cbor must fail.
+    let mut bad_cbor = door_cbor.clone();
+    *bad_cbor.last_mut().unwrap() ^= 0x01;
+    assert!(compute_door_sas(&door, &bad_cbor, &knock).is_err());
+
+    // Mismatched knock.door_id must fail.
+    let mut bad_knock = knock;
+    bad_knock.door_id[0] ^= 0x01;
+    assert!(compute_door_sas(&door, &door_cbor, &bad_knock).is_err());
+}
+
+#[test]
+fn shout_bucket_cap_max_text_and_reject_oversized_bucket() {
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId([0x61; 32]);
+
+    let mut max_shout = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x71; 16],
+        sent_at_unix: NOW_UNIX,
+        sender_pubkey: owner_sk.public_key(),
+        scope: MailScope::Shout {
+            gmk_epoch: 1,
+            pinned: true,
+        },
+        body: MailBody::TextMessage("x".repeat(MAX_TEXT_MESSAGE_BYTES)),
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    max_shout.sign(&owner_sk).unwrap();
+    let raw_len = max_shout.to_canonical_cbor().unwrap().len();
+    let env = seal_shout_mail(&gmk, &max_shout).unwrap();
+    let pt_len = env.ciphertext.len() - AEAD_TAG_LEN;
+    assert_eq!(raw_len, 16_564);
+    assert_eq!(pt_len, *POBOX_SHOUT_PAD_BUCKETS.last().unwrap());
+    assert_eq!(pt_len, 20_480);
+
+    let opened = open_shout_mail(&gmk, &group_id, 1, &env, NOW_UNIX).unwrap();
+    assert_eq!(opened, max_shout);
+
+    // 24576 + 16 ciphertext must be rejected by ShoutEnvelope::validate.
+    let mut oversized = env;
+    oversized.ciphertext.resize(24576 + AEAD_TAG_LEN, 0);
+    assert!(oversized.validate().is_err());
 }

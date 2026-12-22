@@ -194,7 +194,7 @@ fn derive_hybrid_seal_key(
 ///
 /// Validates `recipient_ek` (implemented `wrap_alg`, X25519 small-order, and FIPS 203
 /// ML-KEM modulus) before encapsulation so a malicious key cannot downgrade the hybrid.
-pub fn seal_hybrid_raw(
+pub(crate) fn seal_hybrid_raw(
     recipient_ek: &HybridKemPublicKey,
     group_id: &GroupId,
     aad: &[u8],
@@ -298,7 +298,7 @@ pub fn seal_hybrid_raw(
 ///
 /// Fails closed on unimplemented `wrap_alg`, `wrap_alg` mismatch, small-order
 /// `eph_x25519_pk`, out-of-bounds ciphertext, or AEAD tag mismatch.
-pub fn open_hybrid_raw(
+pub(crate) fn open_hybrid_raw(
     recipient_kp: &HybridKemKeyPair,
     group_id: &GroupId,
     aad: &[u8],
@@ -347,4 +347,65 @@ pub fn open_hybrid_raw(
         )
         .map_err(|_| DagError::Crypto("XChaCha20-Poly1305 open failed".to_owned()))?;
     Ok(Zeroizing::new(pt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_seal_roundtrip_and_adversarial_failures() {
+        let kp = HybridKemKeyPair::generate().unwrap();
+        let ek = kp.public_key().unwrap();
+        let other_kp = HybridKemKeyPair::generate().unwrap();
+        let group_id = GroupId([0xAA; 32]);
+        let other_group = GroupId([0xBB; 32]);
+        let aad = b"test-aad-v1";
+        let pt = b"hello post-quantum hybrid seal";
+
+        let sealed = seal_hybrid_raw(&ek, &group_id, aad, pt).unwrap();
+        let cbor = sealed.to_canonical_cbor().unwrap();
+        let decoded = HybridSealedBox::from_canonical_cbor(&cbor).unwrap();
+        assert_eq!(
+            open_hybrid_raw(&kp, &group_id, aad, &decoded)
+                .unwrap()
+                .as_slice(),
+            pt
+        );
+
+        // Wrong keypair, wrong group_id, wrong AAD, tampered ciphertext must all fail closed.
+        assert!(open_hybrid_raw(&other_kp, &group_id, aad, &decoded).is_err());
+        assert!(open_hybrid_raw(&kp, &other_group, aad, &decoded).is_err());
+        assert!(open_hybrid_raw(&kp, &group_id, b"other-aad", &decoded).is_err());
+
+        let mut tampered = decoded.clone();
+        tampered.ciphertext[0] ^= 0x01;
+        assert!(open_hybrid_raw(&kp, &group_id, aad, &tampered).is_err());
+
+        // Small-order X25519 ephemeral public key must fail closed on open.
+        let mut small_order = decoded.clone();
+        small_order.eph_x25519_pk = X25519PublicKey([0u8; 32]);
+        assert!(open_hybrid_raw(&kp, &group_id, aad, &small_order).is_err());
+
+        // Small-order X25519 recipient public key (order 2 point [1, 0, ...]) must fail closed on seal.
+        let mut bad_ek = ek.clone();
+        let mut order2 = [0u8; 32];
+        order2[0] = 1;
+        bad_ek.ek_x25519 = X25519PublicKey(order2);
+        assert!(seal_hybrid_raw(&bad_ek, &group_id, aad, pt).is_err());
+
+        // Unimplemented reserved WrapAlg tier must fail closed on seal and decode.
+        let mut reserved_ek = ek;
+        reserved_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
+        assert!(seal_hybrid_raw(&reserved_ek, &group_id, aad, pt).is_err());
+
+        let mut reserved_box = decoded.clone();
+        reserved_box.wrap_alg = WrapAlg::ReservedHybridTier2;
+        assert!(reserved_box.validate().is_err());
+
+        // Undersized ciphertext (< 16 B Poly1305 tag) must fail closed on encode/decode.
+        let mut short_ct = decoded;
+        short_ct.ciphertext.truncate(15);
+        assert!(short_ct.to_canonical_cbor().is_err());
+    }
 }

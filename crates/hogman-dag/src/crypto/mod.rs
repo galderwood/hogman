@@ -5,6 +5,7 @@
 mod directory;
 mod host_shares;
 mod hybrid_kem;
+mod hybrid_seal;
 mod keys;
 mod padding;
 mod signed_directory;
@@ -35,6 +36,10 @@ pub use host_shares::{
 pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, compute_owner_ek_hash,
     validate_mlkem_ek, validate_x25519_public_key,
+};
+pub use hybrid_seal::{
+    AEAD_TAG_LEN, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HybridSealedBox,
+    MAX_HYBRID_SEALED_BOX_BYTES, open_hybrid_raw, seal_hybrid_raw,
 };
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,

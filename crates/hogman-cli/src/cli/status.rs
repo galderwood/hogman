@@ -548,6 +548,14 @@ pub(super) fn run_status(
     default_sock: &Path,
     pen: Option<String>,
 ) -> anyhow::Result<()> {
+    if ctx.state_dir.join("pobox_doors.json").is_file()
+        && let (Ok(store), Ok(keychain)) = (
+            ClientStore::open(ctx.state_dir.clone()),
+            crate::state::LocalFileKeychain::open(ctx.state_dir.join("keys")),
+        )
+    {
+        let _ = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain);
+    }
     let report = build_status_report(&ctx.state_dir, &ctx.config, default_sock, pen.as_deref())?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

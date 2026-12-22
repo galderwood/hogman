@@ -114,7 +114,7 @@ Use `RuntimeDirectoryMode=0750` (not `0755` or `0770`) so `hogman-hostd` accepts
 
 ### 3. Configure `hostd.json`
 
-Enroll the host into your pen as a `SERVER` (`hogman join --server` and approve on the owner device), then configure the `unix_socket` upstream in `hostd.json` (`0600`, owned by `ops-hostd`):
+Enroll the host into your pen as a `SERVER` (`hogman open` on the owner device, `hogman knock <door-key> --server` on the host, and `hogman approve` on the owner device), then configure the `unix_socket` upstream in `hostd.json` (`0600`, owned by `ops-hostd`):
 
 ```json
 {

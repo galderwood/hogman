@@ -673,9 +673,26 @@ mod tests {
     }
 
     fn sample_sealed_box(group_id: &GroupId) -> hogman_dag::HybridSealedBox {
+        let sk_sender = Ed25519SecretKey::generate().unwrap();
+        let sk_recip = Ed25519SecretKey::generate().unwrap();
         let kp = HybridKemKeyPair::generate().unwrap();
         let ek = kp.public_key().unwrap();
-        hogman_dag::seal_hybrid_raw(&ek, group_id, b"aad", &[0u8; 4096]).unwrap()
+        let mut mail = hogman_dag::pobox::SignedMailPayload {
+            version: hogman_dag::pobox::POBOX_VERSION,
+            group_id: *group_id,
+            msg_id: [0x33; POBOX_ID_LEN],
+            sent_at_unix: 1_700_000_000,
+            sender_pubkey: sk_sender.public_key(),
+            scope: hogman_dag::pobox::MailScope::Direct {
+                recipient_device_pubkey: sk_recip.public_key(),
+            },
+            body: hogman_dag::pobox::MailBody::TextMessage("test".to_owned()),
+            sig: hogman_dag::Ed25519Signature([0u8; 64]),
+        };
+        mail.sign(&sk_sender).unwrap();
+        hogman_dag::pobox::seal_direct_mail(&ek, &mail)
+            .unwrap()
+            .sealed
     }
 
     #[test]

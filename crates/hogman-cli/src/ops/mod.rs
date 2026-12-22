@@ -50,6 +50,7 @@ pub use cert_status::{
     compute_retry_wait_minutes, default_cert_status_path, load_cert_status_file_optional,
     poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
+pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
     AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
     SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,

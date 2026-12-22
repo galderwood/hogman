@@ -238,23 +238,60 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Knock {
             door_key,
+            stdin,
             handle,
             device_name,
             server,
+            no_wait,
+            no_service,
+            no_browser_setup,
             registry,
         } => {
             let mut io = knock::StdApproveIo;
-            Box::pin(knock::run_pobox_knock(
+            let auto_service_enabled = service::is_auto_service_enabled(&ctx, no_service);
+            let (submitted, outcome) = Box::pin(knock::run_pobox_knock(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
-                &door_key,
+                door_key.as_deref(),
+                stdin,
                 handle.as_deref(),
                 device_name.as_deref(),
                 server,
+                no_wait,
+                auto_service_enabled,
                 registry,
                 None,
                 None,
+                &mut io,
+            ))
+            .await?;
+            if outcome != crate::ops::pobox_door::KnockWaitOutcome::DoorClosedOrExpired {
+                let install_hostd = submitted.wants_host
+                    && submitted.door_kind == hogman_dag::pobox::DoorKind::JoinPen;
+                service::maybe_auto_setup_after_enrollment(
+                    &ctx,
+                    false,
+                    no_service,
+                    no_browser_setup,
+                    true,
+                    install_hostd,
+                );
+            }
+            Ok(())
+        }
+        Commands::Close {
+            pen,
+            door_id_flag,
+            door_id_pos,
+        } => {
+            let mut io = knock::StdApproveIo;
+            Box::pin(knock::run_pobox_close(
+                &ctx.state_dir,
+                ctx.allow_insecure_http,
+                ctx.json,
+                pen.as_deref(),
+                door_id_flag.as_deref().or(door_id_pos.as_deref()),
                 &mut io,
             ))
             .await
@@ -292,9 +329,12 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Inbox(args) => match args.action {
             None => Box::pin(pobox::run_inbox(&ctx, args.pen)).await,
-            Some(InboxCommand::ReadSecret { msg_id, out, pen }) => {
-                Box::pin(pobox::run_inbox_read_secret(&ctx, pen, msg_id, out)).await
-            }
+            Some(InboxCommand::ReadSecret {
+                msg_id,
+                out,
+                pen,
+                force,
+            }) => Box::pin(pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force)).await,
         },
         Commands::Sync {
             group_id,

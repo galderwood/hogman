@@ -2345,7 +2345,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             })
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
-        let max_flags = if path == "hogman init" { 4 } else { 3 };
+        let max_flags = if matches!(path, "hogman init" | "hogman knock") {
+            4
+        } else {
+            3
+        };
         assert!(
             visible_opts.len() <= max_flags,
             "public command `{path}` has {} visible flags (max {max_flags}): {visible_opts:?}",

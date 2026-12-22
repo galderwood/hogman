@@ -181,7 +181,11 @@ pub enum Commands {
     /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.
     Knock {
         /// Strict `hgd1.<door_id>.<payload_pin>.<door_secret>` door key from `hogman open`.
-        door_key: String,
+        door_key: Option<String>,
+
+        /// Read the `hgd1.` door key from stdin (avoids shell history and argv exposure).
+        #[arg(long, conflicts_with = "door_key")]
+        stdin: bool,
 
         /// Member handle to request when joining a pen (prompted if omitted).
         #[arg(long)]
@@ -195,9 +199,36 @@ pub enum Commands {
         #[arg(long)]
         server: bool,
 
-        /// Registry base URL (defaults to `https://registry.hogman.network`).
+        /// Return immediately after submitting the knock without polling for approval.
+        #[arg(long, hide = true)]
+        no_wait: bool,
+
+        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
+        #[arg(long, hide = true)]
+        no_service: bool,
+
+        /// Skip automatic browser Native Messaging host registration.
+        #[arg(long, hide = true)]
+        no_browser_setup: bool,
+
+        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
         #[arg(long, hide = true)]
         registry: Option<Url>,
+    },
+
+    /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
+    Close {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// 32-hex `door_id` to close (flag form).
+        #[arg(long = "door-id", value_name = "DOOR_ID")]
+        door_id_flag: Option<String>,
+
+        /// 32-hex `door_id` to close (positional form).
+        #[arg(value_name = "DOOR_ID", conflicts_with = "door_id_flag")]
+        door_id_pos: Option<String>,
     },
 
     /// Approve pending PO Box `JoinPen` door drops and owner-lane `DeviceAddRequest`s.
@@ -561,6 +592,10 @@ pub enum InboxCommand {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
+
+        /// Overwrite an existing output file at `--out`.
+        #[arg(long)]
+        force: bool,
     },
 }
 

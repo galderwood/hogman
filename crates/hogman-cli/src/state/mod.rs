@@ -36,10 +36,11 @@ pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock}
 pub use pobox::{
     AgentResultMeta, InboxEntry, InboxKind, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
     POBOX_REPLAY_RETENTION_SECS, PoboxDoorIndexEntry, PoboxReplayCache, SealedSecretIndexEntry,
-    StoredDoorSecret, advance_shout_cursor, append_inbox_entries, consume_sealed_secret,
-    delete_door_secret, get_shout_cursor, list_agent_results, list_door_index, list_inbox_entries,
-    list_sealed_secrets, load_agent_result_bytes, load_door_secret, save_door_secret,
-    store_agent_result, store_sealed_secret, sweep_expired_door_keys, sweep_expired_sealed_secrets,
+    StoredDoorSecret, advance_shout_cursor, append_inbox_entries, delete_door_secret,
+    delete_sealed_secret, get_shout_cursor, list_agent_results, list_door_index,
+    list_inbox_entries, list_sealed_secrets, load_agent_result_bytes, load_door_secret,
+    read_sealed_secret, save_door_secret, store_agent_result, store_sealed_secret,
+    sweep_expired_door_keys, sweep_expired_sealed_secrets, wipe_pen_pobox_doors_locked,
 };
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{

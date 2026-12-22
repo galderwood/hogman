@@ -265,7 +265,7 @@ pub(super) async fn handle_pobox_wake(
     allow_insecure_http: bool,
     wake: PoboxWake,
 ) {
-    let store = match ClientStore::open(state_dir.to_path_buf()) {
+    let mut store = match ClientStore::open(state_dir.to_path_buf()) {
         Ok(s) => s,
         Err(err) => {
             warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed opening ClientStore");
@@ -279,14 +279,14 @@ pub(super) async fn handle_pobox_wake(
             return;
         }
     };
-    let state = match store.load_pen_authority_log_readonly(group_id) {
-        Ok(Some(st)) => st,
+    match store.load_pen_authority_log_readonly(group_id) {
+        Ok(Some(_)) => {}
         Ok(None) => return,
         Err(err) => {
             warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed loading authority log");
             return;
         }
-    };
+    }
     let master_seed = match ops::load_master_seed_readonly(&keychain) {
         Ok(s) => s,
         Err(err) => {
@@ -306,6 +306,18 @@ pub(super) async fn handle_pobox_wake(
         }
     };
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
+    // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error).
+    let (mut state, _meta) = match ops::sync_authority_state_from_registry(
+        &mut store, &client, &sk_device, group_id,
+    )
+    .await
+    {
+        Ok(synced) => synced,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed syncing Layer-0 state; failing closed");
+            return;
+        }
+    };
     let now_unix = ops::unix_now_secs();
     let bits = wake.bits();
 
@@ -329,11 +341,41 @@ pub(super) async fn handle_pobox_wake(
     if (bits & POBOX_WAKE_SHOUT) != 0 {
         match ops::load_verified_pen_gmk(&keychain, &state) {
             Ok(gmk) => {
-                if let Err(err) =
-                    ops::pobox::sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix)
-                        .await
+                match ops::pobox::sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix)
+                    .await
                 {
-                    warn!(group_id = %group_id.to_hex(), %err, "PO Box shout sync failed");
+                    Ok(out) if out.needs_layer0_resync => {
+                        match ops::sync_authority_state_from_registry(
+                            &mut store, &client, &sk_device, group_id,
+                        )
+                        .await
+                        {
+                            Ok((resynced_state, _meta)) => {
+                                state = resynced_state;
+                                match ops::load_verified_pen_gmk(&keychain, &state) {
+                                    Ok(new_gmk) => {
+                                        if let Err(err) = ops::pobox::sync_shouts(
+                                            &client, &store, &state, &new_gmk, &sk_device, now_unix,
+                                        )
+                                        .await
+                                        {
+                                            warn!(group_id = %group_id.to_hex(), %err, "PO Box shout retry sync failed after Layer-0 resync");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed reloading verified GMK after Layer-0 resync");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake Layer-0 resync failed for future-epoch shout");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(group_id = %group_id.to_hex(), %err, "PO Box shout sync failed");
+                    }
                 }
             }
             Err(err) => {
@@ -682,7 +724,7 @@ mod pobox_tests {
             door_id: [0x11; 16],
             group_id: gid,
             door_dk: vec![0xaa; 32],
-            door_secret: [0xbb; 16],
+            door_secret: hogman_dag::pobox::DoorSecret::from_bytes([0xbb; 16]),
             expires_at_unix: 100,
             door_open_payload_cbor: vec![1, 2],
         };
@@ -690,7 +732,7 @@ mod pobox_tests {
             door_id: [0x22; 16],
             group_id: gid,
             door_dk: vec![0xcc; 32],
-            door_secret: [0xdd; 16],
+            door_secret: hogman_dag::pobox::DoorSecret::from_bytes([0xdd; 16]),
             expires_at_unix: 500,
             door_open_payload_cbor: vec![3, 4],
         };

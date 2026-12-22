@@ -16,17 +16,19 @@ use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, derive_pen_transport_key};
 
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::pobox::{
-    SendDirectOutcome, SendShoutOutcome, consume_secret_drop_to_file, parse_msg_id_hex,
-    read_secret_drop_file, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
+    SendDirectOutcome, SendShoutOutcome, consume_secret_drop_to_file, load_or_hydrate_directory,
+    parse_msg_id_hex, read_secret_drop_file, send_direct_message, send_shout, sync_direct_inbox,
+    sync_shouts,
 };
+use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
     load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key,
-    load_verified_pen_gmk, resolve_pen, unix_now_secs,
+    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultMeta, ClientStore, InboxEntry, InboxKind, LocalFileKeychain, SealedSecretIndexEntry,
-    list_agent_results, list_inbox_entries, list_sealed_secrets,
+    list_agent_results, list_inbox_entries, list_sealed_secrets, sweep_expired_sealed_secrets,
 };
 
 use super::terminal::sanitize_cli_display;
@@ -159,25 +161,14 @@ pub(super) async fn run_msg(
         }
     };
 
-    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let state = store
-        .load_pen_authority_log_readonly(&rec.group_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pen '{}' has no local authority log; run 'hogman sync'",
-                rec.pen_slug
-            )
-        })?;
-    let dir = rec.directory.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "pen '{}' has no local directory; run 'hogman sync'",
-            rec.pen_slug
-        )
-    })?;
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
@@ -185,15 +176,13 @@ pub(super) async fn run_msg(
         rec.registry_url.clone(),
         ctx.allow_insecure_http,
     )?;
+    let (state, _meta) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
+    let dir =
+        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device).await?;
 
     let outcome = send_direct_message(
-        &client,
-        &sk_device,
-        &state,
-        dir,
-        &recipient,
-        body,
-        unix_now_secs(),
+        &client, &sk_device, &state, &dir, &recipient, body, now_unix,
     )
     .await?;
 
@@ -223,20 +212,14 @@ pub(super) async fn run_shout(
     pinned: bool,
     text: String,
 ) -> anyhow::Result<()> {
-    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let state = store
-        .load_pen_authority_log_readonly(&rec.group_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pen '{}' has no local authority log; run 'hogman sync'",
-                rec.pen_slug
-            )
-        })?;
-    let gmk = load_verified_pen_gmk(&keychain, &state)?;
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
     let sk_sender = if pinned {
         load_owner_secret_key(&keychain, rec.group_id)?
     } else {
@@ -248,17 +231,11 @@ pub(super) async fn run_shout(
         rec.registry_url.clone(),
         ctx.allow_insecure_http,
     )?;
+    let (state, _meta) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_sender, &rec.group_id).await?;
+    let gmk = load_verified_pen_gmk(&keychain, &state)?;
 
-    let outcome = send_shout(
-        &client,
-        &sk_sender,
-        &state,
-        &gmk,
-        &text,
-        pinned,
-        unix_now_secs(),
-    )
-    .await?;
+    let outcome = send_shout(&client, &sk_sender, &state, &gmk, &text, pinned, now_unix).await?;
 
     if ctx.json {
         let json = serde_json::json!({
@@ -277,32 +254,60 @@ pub(super) async fn run_shout(
 
 /// CLI entrypoint for `hogman inbox [--pen <pen>]`.
 pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
-    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
 
-    if let Some(state) = store.load_pen_authority_log_readonly(&rec.group_id)?
-        && let Ok(master_seed) = load_master_seed_readonly(&keychain)
-        && let Ok(client) = RegistryClient::for_state_dir(
-            store.root_dir(),
-            rec.registry_url.clone(),
-            ctx.allow_insecure_http,
-        )
+    let master_seed = load_master_seed_readonly(&keychain)?;
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    )?;
+    let (mut state, _meta) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
+
+    if let Ok(device_kp) = load_device_hybrid_kem(&keychain, rec.group_id)
+        && let Err(err) =
+            sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
     {
-        let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
-        if let Ok(device_kp) = load_device_hybrid_kem(&keychain, rec.group_id)
-            && let Err(err) =
-                sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
-        {
-            tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
-        }
-        if let Ok(gmk) = load_verified_pen_gmk(&keychain, &state)
-            && let Err(err) = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await
-        {
-            tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
+        tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
+    }
+    if let Ok(gmk) = load_verified_pen_gmk(&keychain, &state) {
+        match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
+            Ok(out) if out.needs_layer0_resync => {
+                let (resynced_state, _meta) = sync_authority_state_from_registry(
+                    &mut store,
+                    &client,
+                    &sk_device,
+                    &rec.group_id,
+                )
+                .await?;
+                state = resynced_state;
+                match load_verified_pen_gmk(&keychain, &state) {
+                    Ok(new_gmk) => {
+                        if let Err(err) =
+                            sync_shouts(&client, &store, &state, &new_gmk, &sk_device, now_unix)
+                                .await
+                        {
+                            tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading verified GMK after Layer-0 resync");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
+            }
         }
     }
 
@@ -333,29 +338,32 @@ pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::
     Ok(())
 }
 
-/// CLI entrypoint for `hogman inbox read-secret [--pen <pen>] <msg_id> --out <path>`.
+/// CLI entrypoint for `hogman inbox read-secret [--pen <pen>] [--force] <msg_id> --out <path>`.
 pub(super) async fn run_inbox_read_secret(
     ctx: &CliContext,
     pen: Option<String>,
     msg_id_hex: String,
     out_path: PathBuf,
+    force: bool,
 ) -> anyhow::Result<()> {
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
-    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let state = store
-        .load_pen_authority_log_readonly(&rec.group_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pen '{}' has no local authority log; run 'hogman sync'",
-                rec.pen_slug
-            )
-        })?;
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    )?;
+    let (state, _meta) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
     let device_kp = load_device_hybrid_kem(&keychain, rec.group_id)?;
 
     let bytes_written = consume_secret_drop_to_file(
@@ -365,7 +373,8 @@ pub(super) async fn run_inbox_read_secret(
         &device_kp,
         &msg_id,
         &out_path,
-        unix_now_secs(),
+        now_unix,
+        force,
     )?;
 
     if ctx.json {
@@ -416,6 +425,7 @@ mod tests {
             body_text: "hi \x1b]52;c;ZXZpbA==\x07 world \u{202e}spoof".to_owned(),
         }];
         let secrets = vec![SealedSecretIndexEntry {
+            sender_pubkey_hex: sender_hex.clone(),
             msg_id_hex: "aa".repeat(16),
             expires_at_unix: 1_750_604_800,
         }];

@@ -21,7 +21,7 @@ use crate::service::{
 use crate::state::{
     ClientStore, KeychainSlot, KeychainStore, PenClientRecord,
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
-    wipe_and_remove_private_file,
+    wipe_and_remove_private_file, wipe_pen_pobox_doors_locked,
 };
 
 /// Upper bound when reading `hostd.json` to inspect its `group_id` field (1 MiB).
@@ -941,6 +941,18 @@ pub fn wipe_pen_local_state(
             );
         }
 
+        // Securely wipe <state_dir>/pobox/<gid_hex>/ and remove the directory.
+        let pobox_dir = root_dir.join("pobox").join(&gid_hex);
+        let mut pobox_budget = MAX_WIPE_ENTRIES;
+        if wipe_dir_regular_files_and_remove(&pobox_dir, &mut pobox_budget) {
+            warn!(
+                path = %pobox_dir.display(),
+                group_id = %gid_hex,
+                max_entries = MAX_WIPE_ENTRIES,
+                "PO Box directory wipe stopped at entry budget; inspect and remove remaining files manually"
+            );
+        }
+
         // Securely wipe <state_dir>/logs/<gid_hex>.json and its optional .pin.json sidecar.
         let log_path = root_dir.join("logs").join(format!("{gid_hex}.json"));
         wipe_file_best_effort(&log_path);
@@ -971,6 +983,11 @@ pub fn wipe_pen_local_state(
             {
                 first_keychain_err = Some(err.into());
             }
+        }
+        if let Some(err) = wipe_pen_pobox_doors_locked(root_dir, keychain, &gid_hex)
+            && first_keychain_err.is_none()
+        {
+            first_keychain_err = Some(err);
         }
 
         // Clear default_pen in config.json if it matched this pen.

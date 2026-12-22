@@ -6,7 +6,8 @@
 //! - Never log message bodies, secret payloads, or raw `AgentResult` bytes.
 //! - Persist verified direct messages BEFORE committing replay state and BEFORE calling `/ack`.
 //! - Store `SecretDrop` strictly as sealed `DirectEnvelope` canonical CBOR (`0600`) with a
-//!   7-day local TTL; delete immediately upon `consume_secret_drop_to_file`.
+//!   7-day local TTL; verify and write to `--out` before zero-wiping and deleting in
+//!   `consume_secret_drop_to_file`.
 //! - Reject `DeviceAddRequest` on the direct lane, reject `SecretDrop`/`AgentResult` on shouts,
 //!   require `sender_pubkey == state.pk_owner()` for pinned shouts, and never trial-decrypt
 //!   shouts across `gmk_epoch`.
@@ -29,10 +30,25 @@ use hogman_dag::{
 
 use crate::registry_client::{PoboxDirectRejection, RegistryClient};
 use crate::state::{
-    ClientStore, InboxEntry, InboxKind, PoboxReplayCache, advance_shout_cursor,
-    append_inbox_entries, consume_sealed_secret, get_shout_cursor, store_agent_result,
-    store_sealed_secret, sweep_expired_sealed_secrets,
+    ClientStore, InboxEntry, InboxKind, KeychainStore, PoboxReplayCache, advance_shout_cursor,
+    append_inbox_entries, delete_sealed_secret, get_shout_cursor, read_sealed_secret,
+    store_agent_result, store_sealed_secret, sweep_expired_sealed_secrets,
 };
+
+/// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
+pub(crate) async fn load_or_hydrate_directory(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    state: &AuthorityState,
+    client_opt: Option<&RegistryClient>,
+    signer_sk: &Ed25519SecretKey,
+) -> anyhow::Result<DirectorySnapshot> {
+    Ok(
+        super::directory::load_or_hydrate_directory(store, keychain, state, client_opt, signer_sk)
+            .await?
+            .snapshot,
+    )
+}
 
 /// Maximum number of sealed direct envelopes sent per `POST /v2/pens/{group_id}/pobox/direct`.
 pub const MAX_DIRECT_SEND_BATCH: usize = 32;
@@ -86,6 +102,7 @@ pub struct SyncShoutsOutcome {
     pub duplicates: usize,
     pub rejected: usize,
     pub shout_cursor: u64,
+    pub needs_layer0_resync: bool,
 }
 
 /// Parses a 32-char lowercase/uppercase hex string into a 16-byte PO Box `msg_id`.
@@ -224,6 +241,92 @@ fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::R
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+/// Atomically writes `secret` to a brand-new `out_path` with `0600` permissions on Unix,
+/// failing closed if `out_path` already exists (no race or silent overwrite).
+fn write_secret_file_exclusive_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
+    match out_path.symlink_metadata() {
+        Ok(_) => bail!(
+            "refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+            out_path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed inspecting output path '{}'", out_path.display())
+            });
+        }
+    }
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        let suffix: [u8; 8] = random_bytes()?;
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("hogman-secret"),
+            hex::encode(suffix)
+        );
+        let tmp_path = parent.join(tmp_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let link_res = (|| -> anyhow::Result<()> {
+            let mut file = opts.open(&tmp_path).with_context(|| {
+                format!(
+                    "failed creating temporary output file '{}'",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(secret)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::hard_link(&tmp_path, out_path).with_context(|| {
+                format!(
+                    "failed linking secret file into place at '{}' (pass --force to overwrite if it already exists)",
+                    out_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&tmp_path);
+        link_res
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts.open(out_path).with_context(|| {
+            format!(
+                "refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+                out_path.display()
+            )
+        })?;
+        let res = (|| -> anyhow::Result<()> {
+            file.write_all(secret)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if res.is_err() {
+            let _ = std::fs::remove_file(out_path);
+        }
+        res
+    }
 }
 
 fn validate_direct_body(body: &MailBody) -> anyhow::Result<()> {
@@ -469,11 +572,12 @@ pub async fn sync_direct_inbox(
         }
 
         // Persist strictly BEFORE replay commit and BEFORE /ack.
+        let sender_pubkey_hex = payload.sender_pubkey.to_hex();
         match &payload.body {
             MailBody::TextMessage(text) => {
                 let entry = InboxEntry {
                     kind: InboxKind::DirectText,
-                    sender_pubkey_hex: payload.sender_pubkey.to_hex(),
+                    sender_pubkey_hex,
                     msg_id_hex: hex::encode(env.msg_id),
                     sent_at_unix: payload.sent_at_unix,
                     received_at_unix: now_unix,
@@ -485,14 +589,21 @@ pub async fn sync_direct_inbox(
             }
             MailBody::SecretDrop(_) => {
                 let expires_at_unix = payload.sent_at_unix.saturating_add(POBOX_TTL_SECS);
-                store_sealed_secret(store, &group_id, &env.msg_id, &raw_cbor, expires_at_unix)?;
+                store_sealed_secret(
+                    store,
+                    &group_id,
+                    &sender_pubkey_hex,
+                    &env.msg_id,
+                    &raw_cbor,
+                    expires_at_unix,
+                )?;
                 outcome.accepted_secrets += 1;
             }
             MailBody::AgentResult(bytes) => {
                 store_agent_result(
                     store,
                     &group_id,
-                    &sender_pk_bytes,
+                    &sender_pubkey_hex,
                     &env.msg_id,
                     payload.sent_at_unix,
                     now_unix,
@@ -563,10 +674,17 @@ pub async fn sync_shouts(
         };
 
         // Strictly no trial decryption across epochs.
-        if env.gmk_epoch != expected_epoch {
+        // Past epochs are stale and skipped; future epochs stop without advancing
+        // shout_cursor so the caller can re-sync Layer-0 and decrypt after catching up.
+        if env.gmk_epoch < expected_epoch {
             outcome.skipped_epoch += 1;
             max_seq = max_seq.max(seq);
             continue;
+        }
+        if env.gmk_epoch > expected_epoch {
+            outcome.needs_layer0_resync = true;
+            outcome.skipped_epoch += 1;
+            break;
         }
 
         let payload = match open_shout_mail(gmk, &group_id, expected_epoch, &env, now_unix) {
@@ -656,11 +774,13 @@ pub async fn sync_shouts(
     Ok(outcome)
 }
 
-/// Consumes (immediately zero-wipes and deletes) a sealed-at-rest `SecretDrop` envelope,
-/// opens it strictly into [`Zeroizing`] memory, and writes the raw secret bytes atomically
-/// with `0600` permissions to `out_path`.
+/// Reads, verifies, and writes a sealed-at-rest `SecretDrop` envelope to `out_path` (`0600`)
+/// inside [`Zeroizing`] memory, and zero-wipes/deletes the sealed copy ONLY after verification
+/// and write + sync succeed.
 ///
-/// Returns the written byte length and NEVER echoes plaintext to logs or stdout/stderr.
+/// When `force` is `false`, refuses to overwrite an existing `out_path` and preserves the sealed
+/// copy. Returns the written byte length and NEVER echoes plaintext to logs or stdout/stderr.
+#[allow(clippy::too_many_arguments)]
 pub fn consume_secret_drop_to_file(
     store: &ClientStore,
     state: &AuthorityState,
@@ -669,9 +789,10 @@ pub fn consume_secret_drop_to_file(
     msg_id: &[u8; POBOX_ID_LEN],
     out_path: &Path,
     now_unix: i64,
+    force: bool,
 ) -> anyhow::Result<usize> {
     let group_id = state.group_id();
-    let Some(sealed_cbor) = consume_sealed_secret(store, &group_id, msg_id)? else {
+    let Some((meta, sealed_cbor)) = read_sealed_secret(store, &group_id, msg_id)? else {
         bail!(
             "sealed secret {} not found (already consumed, expired, or never received)",
             hex::encode(msg_id)
@@ -686,13 +807,21 @@ pub fn consume_secret_drop_to_file(
     if !is_active_non_revoked_device(state, &payload.sender_pubkey) {
         bail!("refusing sealed secret from inactive or revoked sender");
     }
+    if payload.sender_pubkey.to_hex() != meta.sender_pubkey_hex {
+        bail!("sealed secret sender pubkey does not match index metadata");
+    }
 
     let secret_bytes: Zeroizing<Vec<u8>> = match &mut payload.body {
         MailBody::SecretDrop(bytes) => Zeroizing::new(std::mem::take(bytes)),
         _ => bail!("sealed secret envelope did not contain a MailBody::SecretDrop"),
     };
     let len = secret_bytes.len();
-    write_secret_file_atomic_private(out_path, &secret_bytes)?;
+    if force {
+        write_secret_file_atomic_private(out_path, &secret_bytes)?;
+    } else {
+        write_secret_file_exclusive_private(out_path, &secret_bytes)?;
+    }
+    delete_sealed_secret(store, &group_id, &meta.sender_pubkey_hex, msg_id)?;
     Ok(len)
 }
 
@@ -1347,7 +1476,10 @@ mod tests {
             .join("pobox")
             .join(gid.to_hex())
             .join("sealed_secrets")
-            .join(format!("{}.cbor", secrets[0].msg_id_hex));
+            .join(format!(
+                "{}_{}.cbor",
+                secrets[0].sender_pubkey_hex, secrets[0].msg_id_hex
+            ));
         let disk_bytes = fs::read(&sealed_path).unwrap();
         assert!(
             !disk_bytes
@@ -1361,16 +1493,56 @@ mod tests {
         assert_eq!(agents.len(), 1);
         let agent_msg_id = parse_msg_id_hex(&agents[0].msg_id_hex).unwrap();
         assert_eq!(
-            load_agent_result_bytes(&pen.bob.store, &gid, &agent_msg_id)
-                .unwrap()
-                .unwrap()
-                .as_slice(),
+            load_agent_result_bytes(
+                &pen.bob.store,
+                &gid,
+                &agents[0].sender_pubkey_hex,
+                &agent_msg_id
+            )
+            .unwrap()
+            .unwrap()
+            .as_slice(),
             agent_payload.as_slice()
         );
 
-        // Consume secret drop -> writes 0600 file and deletes sealed envelope from disk!
+        // Unwritable --out (directory path) fails AND preserves the sealed copy.
         let out_dir = TempDirGuard::new("secret-out");
+        assert!(
+            consume_secret_drop_to_file(
+                &pen.bob.store,
+                &pen.state,
+                &pen.bob.sk.public_key(),
+                &pen.bob.kp,
+                &secret_msg_id,
+                out_dir.path(),
+                now,
+                false,
+            )
+            .is_err()
+        );
+        assert!(sealed_path.exists());
+        assert_eq!(list_sealed_secrets(&pen.bob.store, &gid).unwrap().len(), 1);
+
+        // Existing --out without --force fails AND preserves both existing file and sealed copy.
         let out_path = out_dir.path().join("token.txt");
+        fs::write(&out_path, b"pre-existing-content").unwrap();
+        assert!(
+            consume_secret_drop_to_file(
+                &pen.bob.store,
+                &pen.state,
+                &pen.bob.sk.public_key(),
+                &pen.bob.kp,
+                &secret_msg_id,
+                &out_path,
+                now,
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&out_path).unwrap(), b"pre-existing-content");
+        assert!(sealed_path.exists());
+
+        // Existing --out WITH --force succeeds, overwrites with 0600, and wipes sealed copy.
         let written = consume_secret_drop_to_file(
             &pen.bob.store,
             &pen.state,
@@ -1379,6 +1551,7 @@ mod tests {
             &secret_msg_id,
             &out_path,
             now,
+            true,
         )
         .unwrap();
         assert_eq!(written, secret_plaintext.len());
@@ -1408,6 +1581,7 @@ mod tests {
                 &secret_msg_id,
                 &out_path,
                 now,
+                false,
             )
             .is_err()
         );
@@ -1725,6 +1899,134 @@ mod tests {
         // Nothing was ever sent.
         assert!(mock_state.lock().unwrap().direct_batches_seen.is_empty());
         assert!(mock_state.lock().unwrap().shouts.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shout_future_epoch_stops_cursor_and_decrypts_after_state_catches_up() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+
+        // Seq 1: current epoch shout (epoch 2).
+        send_shout(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.gmk,
+            "current epoch shout",
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Seq 2: future epoch shout (epoch 3) using a new GMK that bob hasn't synced yet.
+        let future_gmk = Gmk::generate().unwrap();
+        let mut future_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x88; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch() + 1,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("future epoch shout".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        future_payload.sign(&pen.alice.sk).unwrap();
+        let future_env = seal_shout_mail(&future_gmk, &future_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((2, future_env));
+
+        // First sync decrypts seq 1, hits future epoch at seq 2, sets needs_layer0_resync,
+        // and does NOT advance shout_cursor past seq 1.
+        let out1 = sync_shouts(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.accepted, 1);
+        assert_eq!(out1.skipped_epoch, 1);
+        assert!(out1.needs_layer0_resync);
+        assert_eq!(out1.shout_cursor, 1);
+
+        // Advance pen state to gmk_epoch 3 by revoking bob_laptop.
+        let mut state_v3 = pen.state.clone();
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state_v3.head_seq() + 1,
+            prev_hash: state_v3.head_hash(),
+            owner_epoch: state_v3.owner_epoch(),
+            recovery_epoch: state_v3.recovery_epoch(),
+            author: pen.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: pen._bob_laptop.sk.public_key(),
+                gmk_epoch: 3,
+                key_commit: compute_key_commit(&gid, state_v3.owner_epoch(), 3, &future_gmk),
+                recovery_wrap: wrap_gmk(
+                    &future_gmk,
+                    state_v3.ek_recovery(),
+                    &gid,
+                    state_v3.owner_epoch(),
+                    3,
+                    &state_v3.pk_recovery(),
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &future_gmk,
+                    &gid,
+                    state_v3.owner_epoch(),
+                    3,
+                    3,
+                    &pen.sk_owner.public_key(),
+                    &pen.dir,
+                )
+                .unwrap(),
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+            })),
+        }
+        .sign(&pen.sk_owner)
+        .unwrap();
+        state_v3.apply_entry(revoke, None).unwrap();
+
+        // Retry sync after state catches up -> decrypts seq 2 and advances cursor to 2.
+        let out2 = sync_shouts(
+            &client,
+            &pen.bob.store,
+            &state_v3,
+            &future_gmk,
+            &pen.bob.sk,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.accepted, 1);
+        assert_eq!(out2.skipped_epoch, 0);
+        assert!(!out2.needs_layer0_resync);
+        assert_eq!(out2.shout_cursor, 2);
+
+        let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].body_text, "current epoch shout");
+        assert_eq!(inbox[1].body_text, "future epoch shout");
 
         server.abort();
     }

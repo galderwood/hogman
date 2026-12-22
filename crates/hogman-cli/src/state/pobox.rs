@@ -16,7 +16,10 @@ use hogman_dag::cbor::{
     CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, decode_canonical_value_int_keys,
     encode_canonical_value_int_keys, expect_bytes, expect_fixed_bytes, expect_i64,
 };
-use hogman_dag::pobox::{MAX_AGENT_RESULT_BYTES, MAX_POBOX_ENVELOPE_BYTES, POBOX_ID_LEN};
+use hogman_dag::pobox::{
+    DoorSecret, MAX_AGENT_RESULT_BYTES, MAX_POBOX_ENVELOPE_BYTES, POBOX_CLOCK_SKEW_SECS,
+    POBOX_ID_LEN,
+};
 use hogman_dag::{GROUP_ID_LEN, GroupId};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -50,6 +53,15 @@ fn is_lower_hex_of_len(raw: &str, expected_len: usize) -> bool {
     raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn validate_sender_pubkey_hex(sender_pubkey_hex: &str) -> Result<()> {
+    if !is_lower_hex_of_len(sender_pubkey_hex, 64) {
+        return Err(CliError::Config(
+            "invalid sender_pubkey_hex: expected 64 lowercase hex chars".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn decode_lower_hex_fixed<const N: usize>(raw: &str, field: &str) -> Result<[u8; N]> {
     if !is_lower_hex_of_len(raw, N * 2) {
         return Err(CliError::Config(format!(
@@ -81,7 +93,7 @@ pub struct StoredDoorSecret {
     #[zeroize(skip)]
     pub group_id: GroupId,
     pub door_dk: Vec<u8>,
-    pub door_secret: [u8; POBOX_ID_LEN],
+    pub door_secret: DoorSecret,
     #[zeroize(skip)]
     pub expires_at_unix: i64,
     #[zeroize(skip)]
@@ -113,7 +125,7 @@ impl StoredDoorSecret {
         map.insert(1, cbor_bytes(self.door_id.as_slice()))
             .insert(2, cbor_bytes(self.group_id.as_bytes().as_slice()))
             .insert(3, cbor_bytes(self.door_dk.as_slice()))
-            .insert(4, cbor_bytes(self.door_secret.as_slice()))
+            .insert(4, cbor_bytes(self.door_secret.as_bytes().as_slice()))
             .insert(5, cbor_i64(self.expires_at_unix))
             .insert(6, cbor_bytes(self.door_open_payload_cbor.as_slice()));
         let encoded = encode_canonical_value_int_keys(&map.build())?;
@@ -127,7 +139,8 @@ impl StoredDoorSecret {
         let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(1)?)?;
         let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
         let door_dk = expect_bytes(r.take_required(3)?)?.to_vec();
-        let door_secret = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?;
+        let door_secret =
+            DoorSecret::from_bytes(expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?);
         let expires_at_unix = expect_i64(r.take_required(5)?)?;
         let door_open_payload_cbor = expect_bytes(r.take_required(6)?)?.to_vec();
         r.finish()?;
@@ -303,6 +316,65 @@ pub fn sweep_expired_door_keys(
     Ok(swept)
 }
 
+/// Deletes every `KeychainSlot::door_hybrid_kem(door_id)` matching `group_id_hex` without
+/// re-acquiring `.state.lock` (caller MUST hold exclusive `.state.lock`, e.g. inside
+/// `remove_pen_and_run_locked`). Attempts every matching slot even if one fails and rewrites
+/// (or removes if empty) `pobox_doors.json`.
+pub fn wipe_pen_pobox_doors_locked(
+    root_dir: &Path,
+    keychain: &dyn KeychainStore,
+    group_id_hex: &str,
+) -> Option<anyhow::Error> {
+    let doors = match read_doors_index_locked(root_dir) {
+        Ok(d) => d,
+        Err(err) => return Some(err.into()),
+    };
+    if doors.is_empty() {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(doors.len());
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut removed_any = false;
+    for entry in doors {
+        if entry.group_id_hex.eq_ignore_ascii_case(group_id_hex) {
+            match decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.door_id_hex, "door_id") {
+                Ok(door_id) => {
+                    match keychain.delete_secret(&KeychainSlot::door_hybrid_kem(door_id)) {
+                        Ok(()) => removed_any = true,
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.into());
+                            }
+                            kept.push(entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                    kept.push(entry);
+                }
+            }
+        } else {
+            kept.push(entry);
+        }
+    }
+    if removed_any {
+        let write_res = if kept.is_empty() {
+            wipe_and_remove_private_file(&doors_index_path(root_dir))
+        } else {
+            write_doors_index_locked(root_dir, &kept)
+        };
+        if let Err(err) = write_res
+            && first_err.is_none()
+        {
+            first_err = Some(err.into());
+        }
+    }
+    first_err
+}
+
 // ---------------------------------------------------------------------------
 // 2. Persisted 8-day anti-replay cache (S1, L5)
 // ---------------------------------------------------------------------------
@@ -314,15 +386,19 @@ struct PersistedReplayCache {
     entries: BTreeMap<String, BTreeMap<String, i64>>,
     #[serde(default)]
     min_accepted_sent_at: BTreeMap<String, i64>,
+    #[serde(default)]
+    max_now_seen_unix: i64,
 }
 
 /// Persisted per-pen anti-replay cache enforcing an 8-day retention window,
 /// per-sender cap (`MAX_REPLAY_PER_SENDER`), per-pen cap (`MAX_REPLAY_PER_PEN`),
-/// and monotonic `min_accepted_sent_at` eviction watermarks.
+/// monotonic `min_accepted_sent_at` eviction watermarks, and fail-closed backward
+/// clock-jump detection via `max_now_seen_unix`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PoboxReplayCache {
     entries: BTreeMap<[u8; 32], BTreeMap<[u8; POBOX_ID_LEN], i64>>,
     min_accepted_sent_at: BTreeMap<[u8; 32], i64>,
+    max_now_seen_unix: i64,
 }
 
 fn replay_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
@@ -387,6 +463,7 @@ impl PoboxReplayCache {
         Ok(Self {
             entries,
             min_accepted_sent_at,
+            max_now_seen_unix: persisted.max_now_seen_unix,
         })
     }
 
@@ -411,6 +488,7 @@ impl PoboxReplayCache {
             version: 1,
             entries,
             min_accepted_sent_at,
+            max_now_seen_unix: self.max_now_seen_unix,
         };
         let bytes = serde_json::to_vec(&persisted)
             .map_err(|err| CliError::Config(format!("failed serializing replay cache: {err}")))?;
@@ -433,7 +511,17 @@ impl PoboxReplayCache {
     }
 
     /// Prunes entries and eviction floors older than `now_unix - POBOX_REPLAY_RETENTION_SECS`.
-    pub fn prune(&mut self, now_unix: i64) {
+    ///
+    /// Fails closed without pruning if `now_unix` jumped backward past `POBOX_CLOCK_SKEW_SECS`
+    /// relative to `max_now_seen_unix`.
+    pub fn prune(&mut self, now_unix: i64) -> Result<()> {
+        if now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS) < self.max_now_seen_unix {
+            return Err(CliError::Config(format!(
+                "PO Box replay cache detected backward clock jump (now={now_unix}, max_seen={}); refusing to prune",
+                self.max_now_seen_unix
+            )));
+        }
+        self.max_now_seen_unix = self.max_now_seen_unix.max(now_unix);
         let cutoff = now_unix.saturating_sub(POBOX_REPLAY_RETENTION_SECS);
         self.entries.retain(|_, msgs| {
             msgs.retain(|_, &mut ts| ts >= cutoff);
@@ -441,6 +529,7 @@ impl PoboxReplayCache {
         });
         self.min_accepted_sent_at
             .retain(|_, &mut floor| floor >= cutoff);
+        Ok(())
     }
 
     /// Checks and records `(sender_pk, msg_id, sent_at_unix)` against the 8-day anti-replay
@@ -475,7 +564,7 @@ impl PoboxReplayCache {
         max_per_sender: usize,
         max_per_pen: usize,
     ) -> Result<bool> {
-        self.prune(now_unix);
+        self.prune(now_unix)?;
         let cutoff = now_unix.saturating_sub(POBOX_REPLAY_RETENTION_SECS);
         if sent_at_unix < cutoff {
             return Ok(false);
@@ -574,6 +663,7 @@ fn min_entry(msgs: &BTreeMap<[u8; POBOX_ID_LEN], i64>) -> Option<(i64, [u8; POBO
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedSecretIndexEntry {
+    pub sender_pubkey_hex: String,
     pub msg_id_hex: String,
     pub expires_at_unix: i64,
 }
@@ -596,9 +686,12 @@ fn sealed_secrets_index_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
 fn sealed_secret_file_path(
     root_dir: &Path,
     group_id: &GroupId,
+    sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
-) -> PathBuf {
-    sealed_secrets_dir(root_dir, group_id).join(format!("{}.cbor", hex::encode(msg_id)))
+) -> Result<PathBuf> {
+    validate_sender_pubkey_hex(sender_pubkey_hex)?;
+    Ok(sealed_secrets_dir(root_dir, group_id)
+        .join(format!("{sender_pubkey_hex}_{}.cbor", hex::encode(msg_id))))
 }
 
 fn read_sealed_index_locked(
@@ -633,14 +726,17 @@ fn write_sealed_index_locked(
 }
 
 /// Persists an accepted `SecretDrop` strictly as sealed `DirectEnvelope` canonical CBOR (`0600`)
-/// with a local TTL expiry (NO plaintext is ever written to disk).
+/// under a sender-scoped filename `<sender_pubkey_hex>_<msg_id_hex>.cbor` with a local TTL expiry
+/// (NO plaintext is ever written to disk).
 pub fn store_sealed_secret(
     store: &ClientStore,
     group_id: &GroupId,
+    sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
     envelope_cbor: &[u8],
     expires_at_unix: i64,
 ) -> Result<()> {
+    validate_sender_pubkey_hex(sender_pubkey_hex)?;
     if envelope_cbor.is_empty() || envelope_cbor.len() > MAX_POBOX_ENVELOPE_BYTES {
         return Err(CliError::Config(format!(
             "sealed secret envelope length {} out of bounds (1..={MAX_POBOX_ENVELOPE_BYTES})",
@@ -652,22 +748,22 @@ pub fn store_sealed_secret(
             "sealed secret expires_at_unix must be > 0".to_owned(),
         ));
     }
+    let path = sealed_secret_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
     ensure_private_dir(&sealed_secrets_dir(store.root_dir(), group_id))?;
-    atomic_write_private(
-        &sealed_secret_file_path(store.root_dir(), group_id, msg_id),
-        envelope_cbor,
-    )?;
+    atomic_write_private(&path, envelope_cbor)?;
     let mut items = read_sealed_index_locked(store.root_dir(), group_id)?;
     let msg_id_hex = hex::encode(msg_id);
-    items.retain(|e| e.msg_id_hex != msg_id_hex);
+    items.retain(|e| !(e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex));
     items.push(SealedSecretIndexEntry {
+        sender_pubkey_hex: sender_pubkey_hex.to_owned(),
         msg_id_hex,
         expires_at_unix,
     });
     items.sort_by(|a, b| {
         a.expires_at_unix
             .cmp(&b.expires_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
             .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
     });
     write_sealed_index_locked(store.root_dir(), group_id, &items)
@@ -682,27 +778,78 @@ pub fn list_sealed_secrets(
     read_sealed_index_locked(store.root_dir(), group_id)
 }
 
-/// Reads a sealed `SecretDrop` CBOR file, immediately zero-wipes and deletes it from disk,
-/// and returns its bytes wrapped in [`Zeroizing`].
-pub fn consume_sealed_secret(
+/// Reads a sealed `SecretDrop` CBOR file without deleting it.
+///
+/// Fails closed if multiple distinct senders share the same `msg_id`, printing their sender
+/// prefixes so the caller can disambiguate.
+pub fn read_sealed_secret(
     store: &ClientStore,
     group_id: &GroupId,
     msg_id: &[u8; POBOX_ID_LEN],
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
+) -> Result<Option<(SealedSecretIndexEntry, Zeroizing<Vec<u8>>)>> {
+    let _lock = acquire_state_lock_shared(store.root_dir())?;
+    let items = read_sealed_index_locked(store.root_dir(), group_id)?;
+    let msg_id_hex = hex::encode(msg_id);
+    let matches: Vec<SealedSecretIndexEntry> = items
+        .into_iter()
+        .filter(|e| e.msg_id_hex == msg_id_hex)
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [entry] => {
+            let path = sealed_secret_file_path(
+                store.root_dir(),
+                group_id,
+                &entry.sender_pubkey_hex,
+                msg_id,
+            )?;
+            let Some(data) = read_private_file_bounded_readonly(&path, MAX_POBOX_ENVELOPE_BYTES)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((entry.clone(), data)))
+        }
+        many => {
+            let prefixes: Vec<String> = many
+                .iter()
+                .map(|e| e.sender_pubkey_hex.chars().take(12).collect())
+                .collect();
+            Err(CliError::Config(format!(
+                "ambiguous sealed secret msg_id {msg_id_hex}: matches {} senders ({})",
+                many.len(),
+                prefixes.join(", ")
+            )))
+        }
+    }
+}
+
+/// Zero-wipes and deletes a sender-scoped sealed `SecretDrop` CBOR file and removes the matching
+/// `(sender_pubkey_hex, msg_id_hex)` entry from `index.json`.
+pub fn delete_sealed_secret(
+    store: &ClientStore,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+) -> Result<bool> {
+    let path = sealed_secret_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
-    let path = sealed_secret_file_path(store.root_dir(), group_id, msg_id);
-    let data = read_private_file_bounded_readonly(&path, MAX_POBOX_ENVELOPE_BYTES)?;
-    if data.is_some() {
+    let file_existed = match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if file_existed {
         wipe_and_remove_private_file(&path)?;
     }
     let mut items = read_sealed_index_locked(store.root_dir(), group_id)?;
     let msg_id_hex = hex::encode(msg_id);
     let before = items.len();
-    items.retain(|e| e.msg_id_hex != msg_id_hex);
-    if items.len() != before {
+    items.retain(|e| !(e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex));
+    let index_removed = items.len() != before;
+    if index_removed {
         write_sealed_index_locked(store.root_dir(), group_id, &items)?;
     }
-    Ok(data)
+    Ok(file_existed || index_removed)
 }
 
 /// Zero-wipes and deletes all sealed `SecretDrop` envelopes with `expires_at_unix <= now_unix`.
@@ -720,15 +867,15 @@ pub fn sweep_expired_sealed_secrets(
     let mut swept = 0usize;
     for entry in items {
         if entry.expires_at_unix <= now_unix {
-            if let Ok(msg_id) = decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.msg_id_hex, "msg_id")
-            {
-                wipe_and_remove_private_file(&sealed_secret_file_path(
-                    store.root_dir(),
-                    group_id,
-                    &msg_id,
-                ))?;
-                swept += 1;
-            }
+            let msg_id = decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.msg_id_hex, "msg_id")?;
+            let path = sealed_secret_file_path(
+                store.root_dir(),
+                group_id,
+                &entry.sender_pubkey_hex,
+                &msg_id,
+            )?;
+            wipe_and_remove_private_file(&path)?;
+            swept += 1;
         } else {
             kept.push(entry);
         }
@@ -902,9 +1049,12 @@ fn agent_results_index_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
 fn agent_result_file_path(
     root_dir: &Path,
     group_id: &GroupId,
+    sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
-) -> PathBuf {
-    agent_results_dir(root_dir, group_id).join(format!("{}.bin", hex::encode(msg_id)))
+) -> Result<PathBuf> {
+    validate_sender_pubkey_hex(sender_pubkey_hex)?;
+    Ok(agent_results_dir(root_dir, group_id)
+        .join(format!("{sender_pubkey_hex}_{}.bin", hex::encode(msg_id))))
 }
 
 fn read_agent_results_index_locked(
@@ -938,26 +1088,28 @@ fn write_agent_results_index_locked(
     atomic_write_private(&agent_results_index_path(root_dir, group_id), &bytes)
 }
 
-/// Persists raw `AgentResult` bytes in a separate `0600` file BEFORE calling `/ack`,
-/// deduplicated by `(sender_pubkey, msg_id)`. Never logs or renders raw bytes.
+/// Persists raw `AgentResult` bytes in a separate sender-scoped `0600` file
+/// (`<sender_pubkey_hex>_<msg_id_hex>.bin`) BEFORE calling `/ack`,
+/// deduplicated by `(sender_pubkey_hex, msg_id_hex)`. Never logs or renders raw bytes.
 pub fn store_agent_result(
     store: &ClientStore,
     group_id: &GroupId,
-    sender_pk: &[u8; 32],
+    sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
     sent_at_unix: i64,
     received_at_unix: i64,
     payload: &[u8],
 ) -> Result<bool> {
+    validate_sender_pubkey_hex(sender_pubkey_hex)?;
     if payload.len() > MAX_AGENT_RESULT_BYTES {
         return Err(CliError::Config(format!(
             "AgentResult payload ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES}",
             payload.len()
         )));
     }
+    let path = agent_result_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
     let mut items = read_agent_results_index_locked(store.root_dir(), group_id)?;
-    let sender_pubkey_hex = hex::encode(sender_pk);
     let msg_id_hex = hex::encode(msg_id);
     if items
         .iter()
@@ -966,12 +1118,9 @@ pub fn store_agent_result(
         return Ok(false);
     }
     ensure_private_dir(&agent_results_dir(store.root_dir(), group_id))?;
-    atomic_write_private(
-        &agent_result_file_path(store.root_dir(), group_id, msg_id),
-        payload,
-    )?;
+    atomic_write_private(&path, payload)?;
     items.push(AgentResultMeta {
-        sender_pubkey_hex,
+        sender_pubkey_hex: sender_pubkey_hex.to_owned(),
         msg_id_hex,
         sent_at_unix,
         received_at_unix,
@@ -987,17 +1136,16 @@ pub fn list_agent_results(store: &ClientStore, group_id: &GroupId) -> Result<Vec
     read_agent_results_index_locked(store.root_dir(), group_id)
 }
 
-/// Loads raw `AgentResult` bytes from its private `0600` file.
+/// Loads raw `AgentResult` bytes from its sender-scoped private `0600` file.
 pub fn load_agent_result_bytes(
     store: &ClientStore,
     group_id: &GroupId,
+    sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let path = agent_result_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
     let _lock = acquire_state_lock_shared(store.root_dir())?;
-    read_private_file_bounded_readonly(
-        &agent_result_file_path(store.root_dir(), group_id, msg_id),
-        MAX_AGENT_RESULT_BYTES,
-    )
+    read_private_file_bounded_readonly(&path, MAX_AGENT_RESULT_BYTES)
 }
 
 #[cfg(test)]
@@ -1038,7 +1186,7 @@ mod tests {
             door_id: [0x11; POBOX_ID_LEN],
             group_id: gid,
             door_dk: vec![0xaa; 64],
-            door_secret: [0xbb; POBOX_ID_LEN],
+            door_secret: DoorSecret::from_bytes([0xbb; POBOX_ID_LEN]),
             expires_at_unix: 1_000,
             door_open_payload_cbor: vec![0x01, 0x02, 0x03],
         };
@@ -1046,7 +1194,7 @@ mod tests {
             door_id: [0x22; POBOX_ID_LEN],
             group_id: gid,
             door_dk: vec![0xcc; 64],
-            door_secret: [0xdd; POBOX_ID_LEN],
+            door_secret: DoorSecret::from_bytes([0xdd; POBOX_ID_LEN]),
             expires_at_unix: 2_000,
             door_open_payload_cbor: vec![0x04, 0x05],
         };
@@ -1062,9 +1210,9 @@ mod tests {
         // Index file contains NO secrets and is 0600 on Unix.
         let index_path = doors_index_path(&dir);
         let index_text = fs::read_to_string(&index_path).unwrap();
-        assert!(!index_text.contains(&hex::encode(expired.door_secret)));
+        assert!(!index_text.contains(&hex::encode(expired.door_secret.as_bytes())));
         assert!(!index_text.contains(&hex::encode(&expired.door_dk)));
-        assert!(!index_text.contains(&hex::encode(live.door_secret)));
+        assert!(!index_text.contains(&hex::encode(live.door_secret.as_bytes())));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1147,8 +1295,47 @@ mod tests {
                 .unwrap()
         );
         // Advance past 8 days -> pruned
-        reloaded.prune(now + POBOX_REPLAY_RETENTION_SECS);
+        reloaded.prune(now + POBOX_REPLAY_RETENTION_SECS).unwrap();
         assert_eq!(reloaded.total_entries(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_cache_fails_closed_on_backward_clock_jump_without_wiping() {
+        let dir = temp_store_dir("replay-clock-jump");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender = [0x42; 32];
+        let real_now = 10_000_000i64;
+        let jumped_now = real_now + 10 * 86_400;
+
+        let mut cache = PoboxReplayCache::new();
+        assert!(
+            cache
+                .check_and_record(sender, msg_id_from_u64(1), real_now - 30, real_now)
+                .unwrap()
+        );
+        // Simulate a +10 day forward clock jump recorded on disk.
+        assert!(
+            cache
+                .check_and_record(sender, msg_id_from_u64(2), jumped_now - 10, jumped_now)
+                .unwrap()
+        );
+        cache.save(&store, &gid).unwrap();
+
+        // Reload after clock resets back to real_now -> must fail closed and preserve entries.
+        let mut reloaded = PoboxReplayCache::load(&store, &gid).unwrap();
+        assert_eq!(reloaded.max_now_seen_unix, jumped_now);
+        assert_eq!(reloaded.total_entries(), 1);
+        assert!(reloaded.prune(real_now).is_err());
+        assert!(
+            reloaded
+                .check_and_record(sender, msg_id_from_u64(3), real_now, real_now)
+                .is_err()
+        );
+        assert_eq!(reloaded.total_entries(), 1);
+        assert_eq!(reloaded.max_now_seen_unix, jumped_now);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1256,30 +1443,39 @@ mod tests {
     }
 
     #[test]
-    fn sealed_secret_store_deletes_on_consume_and_sweeps_ttl() {
+    fn sealed_secret_store_read_delete_and_sweeps_ttl() {
         let dir = temp_store_dir("sealed-secret");
         let store = ClientStore::open(dir.clone()).unwrap();
         let gid = GroupId::generate().unwrap();
+        let sender_hex = hex::encode([0x11; 32]);
         let msg_a = [0x0a; POBOX_ID_LEN];
         let msg_b = [0x0b; POBOX_ID_LEN];
         let sealed_a = vec![0xde; 128];
         let sealed_b = vec![0xad; 64];
 
-        store_sealed_secret(&store, &gid, &msg_a, &sealed_a, 1_000).unwrap();
-        store_sealed_secret(&store, &gid, &msg_b, &sealed_b, 5_000).unwrap();
+        store_sealed_secret(&store, &gid, &sender_hex, &msg_a, &sealed_a, 1_000).unwrap();
+        store_sealed_secret(&store, &gid, &sender_hex, &msg_b, &sealed_b, 5_000).unwrap();
         assert_eq!(list_sealed_secrets(&store, &gid).unwrap().len(), 2);
 
-        // Consume msg_a -> returns exact bytes and removes immediately.
-        let consumed = consume_sealed_secret(&store, &gid, &msg_a)
-            .unwrap()
-            .unwrap();
-        assert_eq!(consumed.as_slice(), sealed_a.as_slice());
+        // Read msg_a -> returns exact bytes and preserves sealed file.
+        let (meta_a, data_a) = read_sealed_secret(&store, &gid, &msg_a).unwrap().unwrap();
+        assert_eq!(meta_a.sender_pubkey_hex, sender_hex);
+        assert_eq!(data_a.as_slice(), sealed_a.as_slice());
         assert!(
-            consume_sealed_secret(&store, &gid, &msg_a)
+            sealed_secret_file_path(&dir, &gid, &sender_hex, &msg_a)
                 .unwrap()
-                .is_none()
+                .exists()
         );
-        assert!(!sealed_secret_file_path(&dir, &gid, &msg_a).exists());
+
+        // Explicit delete wipes msg_a and removes its index entry.
+        assert!(delete_sealed_secret(&store, &gid, &sender_hex, &msg_a).unwrap());
+        assert!(!delete_sealed_secret(&store, &gid, &sender_hex, &msg_a).unwrap());
+        assert!(read_sealed_secret(&store, &gid, &msg_a).unwrap().is_none());
+        assert!(
+            !sealed_secret_file_path(&dir, &gid, &sender_hex, &msg_a)
+                .unwrap()
+                .exists()
+        );
 
         // Sweep at t = 5_000 removes expired msg_b.
         assert_eq!(
@@ -1287,7 +1483,94 @@ mod tests {
             1
         );
         assert!(list_sealed_secrets(&store, &gid).unwrap().is_empty());
-        assert!(!sealed_secret_file_path(&dir, &gid, &msg_b).exists());
+        assert!(
+            !sealed_secret_file_path(&dir, &gid, &sender_hex, &msg_b)
+                .unwrap()
+                .exists()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_scoped_sealed_secrets_and_agent_results_do_not_collide() {
+        let dir = temp_store_dir("sender-scope");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_a = hex::encode([0xaa; 32]);
+        let sender_b = hex::encode([0xbb; 32]);
+        let shared_msg_id = [0x42; POBOX_ID_LEN];
+
+        // Path traversal / non-hex sender rejected cleanly.
+        assert!(
+            store_sealed_secret(&store, &gid, "../evil", &shared_msg_id, b"nope", 9_999).is_err()
+        );
+        assert!(
+            store_agent_result(&store, &gid, "../evil", &shared_msg_id, 1, 2, b"nope").is_err()
+        );
+
+        // Two distinct senders with the same msg_id do not overwrite each other's sealed secrets.
+        store_sealed_secret(
+            &store,
+            &gid,
+            &sender_a,
+            &shared_msg_id,
+            b"sealed-from-a",
+            9_999,
+        )
+        .unwrap();
+        store_sealed_secret(
+            &store,
+            &gid,
+            &sender_b,
+            &shared_msg_id,
+            b"sealed-from-b",
+            9_999,
+        )
+        .unwrap();
+        assert_eq!(list_sealed_secrets(&store, &gid).unwrap().len(), 2);
+        let path_a = sealed_secret_file_path(&dir, &gid, &sender_a, &shared_msg_id).unwrap();
+        let path_b = sealed_secret_file_path(&dir, &gid, &sender_b, &shared_msg_id).unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(fs::read(&path_a).unwrap(), b"sealed-from-a");
+        assert_eq!(fs::read(&path_b).unwrap(), b"sealed-from-b");
+
+        // read_sealed_secret fails closed when msg_id is ambiguous across two senders.
+        let ambig_err = read_sealed_secret(&store, &gid, &shared_msg_id)
+            .expect_err("ambiguous msg_id must fail closed");
+        let err_msg = ambig_err.to_string();
+        assert!(err_msg.contains(&sender_a[..12]));
+        assert!(err_msg.contains(&sender_b[..12]));
+
+        // Deleting sender_a leaves sender_b intact and unambiguous.
+        assert!(delete_sealed_secret(&store, &gid, &sender_a, &shared_msg_id).unwrap());
+        let (remaining_meta, remaining_data) = read_sealed_secret(&store, &gid, &shared_msg_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining_meta.sender_pubkey_hex, sender_b);
+        assert_eq!(remaining_data.as_slice(), b"sealed-from-b");
+
+        // Two distinct senders with the same msg_id do not overwrite each other's agent results.
+        assert!(
+            store_agent_result(&store, &gid, &sender_a, &shared_msg_id, 10, 11, b"out-a").unwrap()
+        );
+        assert!(
+            store_agent_result(&store, &gid, &sender_b, &shared_msg_id, 10, 11, b"out-b").unwrap()
+        );
+        assert_eq!(
+            load_agent_result_bytes(&store, &gid, &sender_a, &shared_msg_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"out-a"
+        );
+        assert_eq!(
+            load_agent_result_bytes(&store, &gid, &sender_b, &shared_msg_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"out-b"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1338,14 +1621,15 @@ mod tests {
         // AgentResult stored separately from text inbox
         let raw_payload = b"\x00\xffbinary-agent-output".to_vec();
         assert!(
-            store_agent_result(&store, &gid, &sender, &msg_id, 100, 101, &raw_payload).unwrap()
+            store_agent_result(&store, &gid, &sender_hex, &msg_id, 100, 101, &raw_payload).unwrap()
         );
         assert!(
-            !store_agent_result(&store, &gid, &sender, &msg_id, 100, 101, &raw_payload).unwrap()
+            !store_agent_result(&store, &gid, &sender_hex, &msg_id, 100, 101, &raw_payload)
+                .unwrap()
         );
         assert_eq!(list_agent_results(&store, &gid).unwrap().len(), 1);
         assert_eq!(
-            load_agent_result_bytes(&store, &gid, &msg_id)
+            load_agent_result_bytes(&store, &gid, &sender_hex, &msg_id)
                 .unwrap()
                 .unwrap()
                 .as_slice(),

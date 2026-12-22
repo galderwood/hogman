@@ -60,9 +60,9 @@ pub fn canonical_request_auth_message(
 
 pub(super) fn generate_nonce_hex() -> Result<String> {
     let mut nonce = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| RegistryClientError::Protocol("OS CSPRNG failed generating nonce".to_owned()))?;
+    SystemRandom::new().fill(&mut nonce).map_err(|_| {
+        RegistryClientError::Protocol("OS CSPRNG failed generating nonce".to_owned())
+    })?;
     Ok(hex::encode(nonce))
 }
 
@@ -73,25 +73,32 @@ pub(super) fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens from diagnostic or error text
-/// so invite secrets can never leak into stderr, logs, or surfaced errors (`#4369` #5).
+/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens and `hgd1.[A-Za-z0-9._-]+`
+/// PO Box door keys from diagnostic or error text so secrets can never leak into stderr, logs,
+/// or surfaced errors (`#4369` #5, `#112` S2).
 pub fn redact_invite_tokens(input: &str) -> String {
-    const PREFIX: &str = "hoginv_";
-    const REPLACEMENT: &str = "[REDACTED_INVITE_TOKEN]";
+    let redacted_invites =
+        redact_prefixed_tokens(input, "hoginv_", "[REDACTED_INVITE_TOKEN]", false);
+    redact_prefixed_tokens(&redacted_invites, "hgd1.", "[REDACTED_DOOR_KEY]", true)
+}
+
+fn redact_prefixed_tokens(input: &str, prefix: &str, replacement: &str, allow_dot: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find(PREFIX) {
+    while let Some(idx) = rest.find(prefix) {
         out.push_str(&rest[..idx]);
-        let after_prefix = &rest[idx + PREFIX.len()..];
+        let after_prefix = &rest[idx + prefix.len()..];
         let token_len = after_prefix
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || (allow_dot && *b == b'.')
+            })
             .count();
         if token_len > 0 {
-            out.push_str(REPLACEMENT);
+            out.push_str(replacement);
             rest = &after_prefix[token_len..];
         } else {
-            out.push_str(PREFIX);
+            out.push_str(prefix);
             rest = after_prefix;
         }
     }
@@ -137,11 +144,9 @@ pub(super) async fn read_bounded_response(
         )));
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| RegistryClientError::Transport(format!("failed reading response body: {err}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        RegistryClientError::Transport(format!("failed reading response body: {err}"))
+    })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(RegistryClientError::Protocol(format!(
                 "registry HTTP response body exceeded maximum {max_bytes} byte limit"
@@ -150,4 +155,39 @@ pub(super) async fn read_bounded_response(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_invite_tokens;
+
+    #[test]
+    fn redact_invite_tokens_redacts_invite_and_full_and_partial_door_keys() {
+        let full_door = "hgd1.0123456789abcdef0123456789abcdef.abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.secret_bytes-1234";
+        let invite = "hoginv_AbCdEf0123456789_-xyz";
+        let input = format!("error: bad invite {invite} and door {full_door}!");
+        let redacted = redact_invite_tokens(&input);
+        assert_eq!(
+            redacted,
+            "error: bad invite [REDACTED_INVITE_TOKEN] and door [REDACTED_DOOR_KEY]!"
+        );
+        assert!(!redacted.contains("AbCdEf"));
+        assert!(!redacted.contains("secret_bytes"));
+        assert!(!redacted.contains("0123456789abcdef"));
+
+        // Malformed / partial hgd1. tokens must also be redacted cleanly.
+        assert_eq!(
+            redact_invite_tokens("parse failed for hgd1.partial"),
+            "parse failed for [REDACTED_DOOR_KEY]"
+        );
+        assert_eq!(
+            redact_invite_tokens("bad hgd1.onlyid.onlypin and hgd1.a-b_c"),
+            "bad [REDACTED_DOOR_KEY] and [REDACTED_DOOR_KEY]"
+        );
+        // Plain prefix prose with no token payload stays readable.
+        assert_eq!(
+            redact_invite_tokens("expected prefix 'hgd1.'"),
+            "expected prefix 'hgd1.'"
+        );
+    }
 }

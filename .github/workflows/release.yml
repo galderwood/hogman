@@ -46,6 +46,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
       pull-requests: read
     outputs:
       tag: ${{ steps.gate.outputs.tag }}
@@ -57,7 +58,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Validate tag, main ancestry, Cargo version, and working-docs backstop
+      - name: Validate tag, main ancestry, Cargo version, and CI gate
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,6 +99,33 @@ jobs:
 
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release: GitHub Release '$tag' already exists on $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+
+          # Verify the tagged commit (or its verified merged-PR head when tagged on a
+          # main merge commit) has a completed, successful `ci (v2 gate)` check run
+          # (skipped, neutral, and cancelled conclusions do not count).
+          check_ci_gate_green() {
+            local sha="$1"
+            local n
+            n="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs?check_name=ci%20(v2%20gate)&per_page=100" \
+              --jq '[.check_runs[] | select(.status=="completed" and .conclusion=="success")] | length')"
+            [[ "$n" =~ ^[1-9][0-9]*$ ]]
+          }
+          if check_ci_gate_green "$full"; then
+            echo "release: verified green 'ci (v2 gate)' directly on ${full}"
+          elif pr_head="$(git rev-parse --verify "${full}^2" 2>/dev/null)"; then
+            matched_pr="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${full}/pulls" \
+              --jq --arg mc "$full" --arg ph "$pr_head" \
+              '[.[] | select(.base.ref=="main" and .merged_at != null and .merge_commit_sha==$mc and .head.sha==$ph)] | length')"
+            if [[ "$matched_pr" =~ ^[1-9][0-9]*$ ]] && check_ci_gate_green "$pr_head"; then
+              echo "release: verified green 'ci (v2 gate)' on merged PR head ${pr_head} (merge commit ${full})"
+            else
+              echo "release: ${full} (PR head ${pr_head}) has no verified successful 'ci (v2 gate)' check run" >&2
+              exit 1
+            fi
+          else
+            echo "release: ${full} has no successful 'ci (v2 gate)' check run" >&2
             exit 1
           fi
 

@@ -30,14 +30,7 @@ PY_HEREDOC_RE = re.compile(
     re.DOTALL,
 )
 GH_STATUS_SUCCESS_RE = re.compile(r"\bgh\s+run\s+list\b[^\n]*--status(?:=|\s+)success\b")
-WORKING_DOCS_PATHS_IGNORE = ["docs/ideas/**", "docs/planning/**"]
 REQUIRED_CHECK_WORKFLOWS = ("ci.yml", "security.yml")
-WORKING_DOCS_SAMPLE_PATHS = (
-    "docs/ideas/test.md",
-    "docs/ideas/sub/test.md",
-    "docs/planning/test.md",
-    "docs/planning/sub/test.md",
-)
 
 
 def load_yaml(path: Path) -> dict:

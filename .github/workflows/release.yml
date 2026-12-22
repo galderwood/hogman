@@ -105,19 +105,21 @@ jobs:
           # Verify the tagged commit (or its verified merged-PR head when tagged on a
           # main merge commit) has a completed, successful `ci (v2 gate)` check run
           # (skipped, neutral, and cancelled conclusions do not count).
+          [[ "$full" =~ ^[0-9a-f]{40}$ ]] || { echo "release: invalid commit sha '${full}'" >&2; exit 1; }
           check_ci_gate_green() {
             local sha="$1"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
             local n
             n="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs?check_name=ci%20(v2%20gate)&per_page=100" \
-              --jq '[.check_runs[] | select(.status=="completed" and .conclusion=="success")] | length')"
+              | jq '[.check_runs[] | select(.status=="completed" and .conclusion=="success")] | length')"
             [[ "$n" =~ ^[1-9][0-9]*$ ]]
           }
           if check_ci_gate_green "$full"; then
             echo "release: verified green 'ci (v2 gate)' directly on ${full}"
-          elif pr_head="$(git rev-parse --verify "${full}^2" 2>/dev/null)"; then
+          elif pr_head="$(git rev-parse --verify "${full}^2" 2>/dev/null)" && [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then
             matched_pr="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${full}/pulls" \
-              --jq --arg mc "$full" --arg ph "$pr_head" \
-              '[.[] | select(.base.ref=="main" and .merged_at != null and .merge_commit_sha==$mc and .head.sha==$ph)] | length')"
+              | jq --arg mc "$full" --arg ph "$pr_head" \
+                '[.[] | select(.base.ref=="main" and .merged_at != null and .merge_commit_sha==$mc and .head.sha==$ph)] | length')"
             if [[ "$matched_pr" =~ ^[1-9][0-9]*$ ]] && check_ci_gate_green "$pr_head"; then
               echo "release: verified green 'ci (v2 gate)' on merged PR head ${pr_head} (merge commit ${full})"
             else

@@ -1,5 +1,5 @@
 //! Wire types, canonical CBOR encodings, validation rules, door key formatting,
-//! and full-transcript SAS derivation for the Unified PO Box (Draft v4).
+//! and full-transcript SAS derivation for the Unified PO Box (Draft v5).
 
 use std::collections::BTreeSet;
 
@@ -58,23 +58,29 @@ pub const POBOX_CLOCK_SKEW_SECS: i64 = 120;
 pub const POBOX_DEFAULT_MAX_DROPS: u8 = 10;
 
 /// Hard upper bound on `DoorOpenPayload.max_drops`.
-pub const POBOX_MAX_DROPS_LIMIT: u8 = 32;
+pub const POBOX_MAX_DROPS_LIMIT: u8 = 10;
 
 /// Maximum number of relay hint URLs embedded in `DoorOpenPayload`.
 pub const POBOX_MAX_RELAY_URLS: usize = 8;
 
-/// Prefix for pasteable hash-pinned door keys (`hgd1.<door_id>.<blake3_hash>`).
+/// Prefix for pasteable hash-pinned door keys (`hgd1.<door_id>.<payload_pin>.<door_secret>`).
 /// Uses `.` because `BASE64URL_NOPAD` includes both `-` and `_`.
 pub const POBOX_DOOR_KEY_PREFIX: &str = "hgd1.";
 
-/// Length of a PO Box `door_id` or `msg_id` in bytes (128 bits).
+/// BLAKE3 `derive_key` context for pinning `DoorOpenPayload` canonical CBOR inside `hgd1.` door keys.
+pub const POBOX_DOOR_KEY_HASH_CONTEXT: &str = "hogman-pobox-door-key-v1";
+
+/// Length of a PO Box `door_id`, `door_secret`, or `msg_id` in bytes (128 bits).
 pub const POBOX_ID_LEN: usize = 16;
 
 /// Exact unpadded base64url character length of a 16-byte `door_id`.
 const DOOR_ID_B64_LEN: usize = 22;
 
-/// Exact unpadded base64url character length of a 32-byte BLAKE3 digest.
+/// Exact unpadded base64url character length of a 32-byte BLAKE3 derived pin.
 const DOOR_HASH_B64_LEN: usize = 43;
+
+/// Exact unpadded base64url character length of a 16-byte `door_secret`.
+const DOOR_SECRET_B64_LEN: usize = 22;
 
 /// Signature domain for `DoorOpenPayload`.
 pub const POBOX_DOOR_OPEN_DOMAIN: &[u8] = b"hogman-pobox-door-open-v1";
@@ -152,7 +158,7 @@ impl DoorKind {
     }
 }
 
-/// Signed metadata describing a temporary Public Drop Slot, hash-pinned inside `hgd1.<door_id>.<hash>`.
+/// Signed metadata describing a temporary Public Drop Slot, pinned inside `hgd1.<door_id>.<payload_pin>.<door_secret>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoorOpenPayload {
     pub version: u16,
@@ -353,15 +359,19 @@ impl DoorOpenPayload {
         self.opener_pubkey.verify_strict(&msg, &self.sig)
     }
 
-    /// Verifies `self` (rejecting unsigned/invalid doors) and formats `hgd1.<b64url(door_id)>.<b64url(BLAKE3(cbor))>`.
-    pub fn format_door_key(&self) -> Result<String> {
+    /// Verifies `self` (rejecting unsigned/invalid doors) and formats
+    /// `hgd1.<b64url(door_id)>.<b64url(derive_key(cbor))>.<b64url(door_secret)>`.
+    ///
+    /// `door_secret` is generated locally by the opener and must NEVER be sent to `hogman-registry`.
+    pub fn format_door_key(&self, door_secret: &[u8; POBOX_ID_LEN]) -> Result<String> {
         self.verify()?;
         let cbor = self.to_canonical_cbor()?;
-        let digest = blake3::hash(&cbor);
+        let pin = blake3::derive_key(POBOX_DOOR_KEY_HASH_CONTEXT, &cbor);
         Ok(format!(
-            "{POBOX_DOOR_KEY_PREFIX}{}.{}",
+            "{POBOX_DOOR_KEY_PREFIX}{}.{}.{}",
             BASE64URL_NOPAD.encode(&self.door_id),
-            BASE64URL_NOPAD.encode(digest.as_bytes())
+            BASE64URL_NOPAD.encode(&pin),
+            BASE64URL_NOPAD.encode(door_secret)
         ))
     }
 }
@@ -452,8 +462,10 @@ impl CanonicalCbor for DoorOpenPayload {
     }
 }
 
-/// Parses a pasteable `hgd1.<door_id>.<blake3_hash>` door key into `(door_id, payload_hash)`.
-pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32])> {
+/// Parses a pasteable `hgd1.<door_id>.<payload_pin>.<door_secret>` door key into
+/// `(door_id, payload_pin, door_secret)`. Rejects unknown versions, non-canonical base64url,
+/// padding, whitespace, and legacy door code formats with no fallback.
+pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32], [u8; POBOX_ID_LEN])> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix(POBOX_DOOR_KEY_PREFIX) else {
         return Err(DagError::InvalidInvite(
@@ -461,12 +473,17 @@ pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32])> {
         ));
     };
     let mut parts = rest.split('.');
-    let (Some(id_b64), Some(hash_b64), None) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(id_b64), Some(hash_b64), Some(secret_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err(DagError::InvalidInvite(
-            "door key must have format hgd1.<door_id>.<hash>".to_owned(),
+            "door key must have format hgd1.<door_id>.<payload_pin>.<door_secret>".to_owned(),
         ));
     };
-    if id_b64.len() != DOOR_ID_B64_LEN || hash_b64.len() != DOOR_HASH_B64_LEN {
+    if id_b64.len() != DOOR_ID_B64_LEN
+        || hash_b64.len() != DOOR_HASH_B64_LEN
+        || secret_b64.len() != DOOR_SECRET_B64_LEN
+    {
         return Err(DagError::InvalidInvite(
             "door key segment length is invalid".to_owned(),
         ));
@@ -476,28 +493,35 @@ pub fn parse_door_key(raw: &str) -> Result<([u8; POBOX_ID_LEN], [u8; 32])> {
         .map_err(|_| DagError::InvalidInvite("invalid base64url door_id".to_owned()))?;
     let hash_vec = BASE64URL_NOPAD
         .decode(hash_b64.as_bytes())
-        .map_err(|_| DagError::InvalidInvite("invalid base64url payload hash".to_owned()))?;
+        .map_err(|_| DagError::InvalidInvite("invalid base64url payload pin".to_owned()))?;
+    let secret_vec = BASE64URL_NOPAD
+        .decode(secret_b64.as_bytes())
+        .map_err(|_| DagError::InvalidInvite("invalid base64url door_secret".to_owned()))?;
     let door_id: [u8; POBOX_ID_LEN] = id_vec.try_into().map_err(|_| {
         DagError::InvalidInvite(format!("door_id must decode to {POBOX_ID_LEN} bytes"))
     })?;
     let payload_hash: [u8; 32] = hash_vec.try_into().map_err(|_| {
-        DagError::InvalidInvite("door payload hash must decode to 32 bytes".to_owned())
+        DagError::InvalidInvite("door payload pin must decode to 32 bytes".to_owned())
     })?;
-    Ok((door_id, payload_hash))
+    let door_secret: [u8; POBOX_ID_LEN] = secret_vec.try_into().map_err(|_| {
+        DagError::InvalidInvite(format!("door_secret must decode to {POBOX_ID_LEN} bytes"))
+    })?;
+    Ok((door_id, payload_hash, door_secret))
 }
 
-/// Verifies `cbor` against `(expected_door_id, expected_hash)` in constant time BEFORE
-/// decoding, then strictly verifies `DoorOpenPayload` invariants and signature.
+/// Verifies `cbor` against `(expected_door_id, expected_pin)` in constant time using
+/// domain-separated `BLAKE3::derive_key("hogman-pobox-door-key-v1", cbor)` BEFORE decoding,
+/// then strictly verifies `DoorOpenPayload` invariants and signature.
 pub fn verify_door_payload_bytes(
     cbor: &[u8],
     expected_door_id: &[u8; POBOX_ID_LEN],
     expected_hash: &[u8; 32],
 ) -> Result<DoorOpenPayload> {
     ensure_bounded_cbor(cbor, MAX_DOOR_DROP_BYTES, "DoorOpenPayload")?;
-    let actual_hash = blake3::hash(cbor);
-    if !bool::from(actual_hash.as_bytes().ct_eq(expected_hash)) {
+    let actual_hash = blake3::derive_key(POBOX_DOOR_KEY_HASH_CONTEXT, cbor);
+    if !bool::from(actual_hash.ct_eq(expected_hash)) {
         return Err(DagError::Crypto(
-            "DoorOpenPayload hash mismatch against pinned door key".to_owned(),
+            "DoorOpenPayload pin mismatch against door key".to_owned(),
         ));
     }
     let payload = DoorOpenPayload::from_canonical_cbor(cbor)?;
@@ -1073,8 +1097,7 @@ impl SignedMailPayload {
                     ));
                 }
             }
-            (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_))
-            | (MailScope::Shout { gmk_epoch, .. }, MailBody::AgentResult(_)) => {
+            (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_)) => {
                 if *gmk_epoch == 0 {
                     return Err(DagError::Crypto(
                         "Shout scope gmk_epoch must be >= 1".to_owned(),
@@ -1084,6 +1107,11 @@ impl SignedMailPayload {
             (MailScope::Shout { .. }, MailBody::SecretDrop(_)) => {
                 return Err(DagError::Unauthorized(
                     "SecretDrop is forbidden in #pen shouts (Direct only)".to_owned(),
+                ));
+            }
+            (MailScope::Shout { .. }, MailBody::AgentResult(_)) => {
+                return Err(DagError::Unauthorized(
+                    "AgentResult is forbidden in #pen shouts (Direct only)".to_owned(),
                 ));
             }
             (scope, body) => {

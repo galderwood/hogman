@@ -1,4 +1,4 @@
-//! Unit and adversarial tests for the Unified PO Box crypto primitives and wire types (Draft v4).
+//! Unit and adversarial tests for the Unified PO Box crypto primitives and wire types (Draft v5).
 
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::pobox::{
@@ -151,19 +151,25 @@ fn hybrid_seal_roundtrip_and_adversarial_failures() {
 fn parse_door_key_rejects_malformed_inputs() {
     let valid_id = "AAAAAAAAAAAAAAAAAAAAAA"; // 16 zero bytes
     let valid_hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32 zero bytes
-    let valid = format!("hgd1.{valid_id}.{valid_hash}");
+    let valid_secret = "BBBBBBBBBBBBBBBBBBBBBA"; // 16 bytes with zero trailing bits
+    let valid = format!("hgd1.{valid_id}.{valid_hash}.{valid_secret}");
     assert!(parse_door_key(&valid).is_ok());
 
-    let giant = format!("hgd1.{}.{}", "A".repeat(4096), valid_hash);
+    let giant = format!("hgd1.{}.{valid_hash}.{valid_secret}", "A".repeat(4096));
+    let old_three_part = format!("hgd1.{valid_id}.{valid_hash}");
+    let non_canonical_trailing = format!("hgd1.AAAAAAAAAAAAAAAAAAAAAB.{valid_hash}.{valid_secret}");
     for bad in [
         "",
         "hgd1_",
-        "HGD1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "hgd1.AAAAAAAAAAAAAAAAAAAAAA=.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "hgd1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.",
-        "hgd1.AAAAAAAAA AAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "hgd1.AAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "hgd1.éAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        old_three_part.as_str(),
+        non_canonical_trailing.as_str(),
+        "HGD1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+        "hgd1.AAAAAAAAAAAAAAAAAAAAAA=.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+        "hgd1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.",
+        "hgd1.AAAAAAAAA AAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+        "hgd1.AAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+        "hgd1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAA",
+        "hgd1.éAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
         giant.as_str(),
     ] {
         assert!(parse_door_key(bad).is_err(), "expected error for {bad:?}");
@@ -192,27 +198,33 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
             .is_err()
     );
     let door_cbor = door.to_canonical_cbor().unwrap();
-    let key = door.format_door_key().unwrap();
+    let door_secret = [0x7Eu8; 16];
+    let key = door.format_door_key(&door_secret).unwrap();
     assert!(key.starts_with("hgd1."));
-    let (parsed_id, parsed_hash) = parse_door_key(&key).unwrap();
+    let (parsed_id, parsed_pin, parsed_secret) = parse_door_key(&key).unwrap();
     assert_eq!(parsed_id, door.door_id);
+    assert_eq!(parsed_secret, door_secret);
+
+    // Undomained raw BLAKE3 hash must NOT match domain-separated payload_pin.
+    let raw_hash = *blake3::hash(&door_cbor).as_bytes();
+    assert!(verify_door_payload_bytes(&door_cbor, &parsed_id, &raw_hash).is_err());
 
     // Unsigned door must refuse to format a door key.
     let mut unsigned_door = door.clone();
     unsigned_door.sig = Ed25519Signature::from_bytes([0u8; 64]);
-    assert!(unsigned_door.format_door_key().is_err());
+    assert!(unsigned_door.format_door_key(&door_secret).is_err());
 
-    let verified_door = verify_door_payload_bytes(&door_cbor, &parsed_id, &parsed_hash).unwrap();
+    let verified_door = verify_door_payload_bytes(&door_cbor, &parsed_id, &parsed_pin).unwrap();
     assert_eq!(verified_door, door);
 
     // Tampered payload byte must fail constant-time hash check BEFORE decode.
     let mut tampered_cbor = door_cbor.clone();
     tampered_cbor[0] ^= 0x01;
-    assert!(verify_door_payload_bytes(&tampered_cbor, &parsed_id, &parsed_hash).is_err());
+    assert!(verify_door_payload_bytes(&tampered_cbor, &parsed_id, &parsed_pin).is_err());
 
     // Wrong door_id expectation must fail.
     let wrong_id = [0x99; 16];
-    assert!(verify_door_payload_bytes(&door_cbor, &wrong_id, &parsed_hash).is_err());
+    assert!(verify_door_payload_bytes(&door_cbor, &wrong_id, &parsed_pin).is_err());
 
     // Door drop roundtrip + 8 KiB wire ceiling check.
     let (knock, _) = make_knock(
@@ -223,20 +235,25 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
         true,
         NOW_UNIX + 5,
     );
-    let sealed_drop = seal_door_drop(&door, &knock).unwrap();
+    let sealed_drop = seal_door_drop(&door, &door_secret, &knock).unwrap();
     let drop_wire = sealed_drop.to_canonical_cbor().unwrap();
     assert!(
         drop_wire.len() <= MAX_DOOR_DROP_BYTES,
         "door drop wire {} bytes exceeded {MAX_DOOR_DROP_BYTES}",
         drop_wire.len()
     );
-    let opened = open_door_drop(&door, &door_kp, &sealed_drop).unwrap();
+    let opened = open_door_drop(&door, &door_secret, &door_kp, &sealed_drop).unwrap();
     assert_eq!(opened, knock);
+
+    // Wrong door_secret must fail closed (registry cannot forge drop without door_secret).
+    let mut wrong_secret = door_secret;
+    wrong_secret[0] ^= 0x01;
+    assert!(open_door_drop(&door, &wrong_secret, &door_kp, &sealed_drop).is_err());
 
     // Non-4096 padded door drop must fail BEFORE KEM/AEAD.
     let mut bad_bucket = sealed_drop;
     bad_bucket.ciphertext.resize(5000 + 16, 0);
-    assert!(open_door_drop(&door, &door_kp, &bad_bucket).is_err());
+    assert!(open_door_drop(&door, &door_secret, &door_kp, &bad_bucket).is_err());
 
     // Full-transcript SAS format & sensitivity to wants_host / device_name.
     let sas = compute_door_sas(&door_cbor, &knock).unwrap();
@@ -268,7 +285,7 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
         false,
         door.expires_at_unix + POBOX_CLOCK_SKEW_SECS + 1,
     );
-    assert!(seal_door_drop(&door, &late_knock).is_err());
+    assert!(seal_door_drop(&door, &door_secret, &late_knock).is_err());
 
     // DoorOpenPayload negative/zero timestamp, zero genesis_hash, duplicate relay URLs, epoch-1 genesis_pk_owner.
     let mut bad_ts = door.clone();
@@ -319,14 +336,15 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
         true,
         NOW_UNIX + 1,
     );
-    assert!(seal_door_drop(&member_door, &host_knock).is_err());
+    assert!(seal_door_drop(&member_door, &door_secret, &host_knock).is_err());
 
-    // TTL > 7d and max_drops > 32 must fail validation.
+    // TTL > 7d and max_drops > 10 (POBOX_MAX_DROPS_LIMIT) must fail validation.
     let mut bad_ttl = door.clone();
     bad_ttl.expires_at_unix = bad_ttl.opened_at_unix + POBOX_TTL_SECS + 1;
     assert!(bad_ttl.validate().is_err());
+    assert_eq!(POBOX_MAX_DROPS_LIMIT, 10);
     let mut bad_drops = door;
-    bad_drops.max_drops = POBOX_MAX_DROPS_LIMIT + 1;
+    bad_drops.max_drops = 11;
     assert!(bad_drops.validate().is_err());
 }
 
@@ -508,7 +526,7 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
     let next_gmk = Gmk::generate().unwrap();
     let group_id = GroupId([0x99; 32]);
 
-    // SecretDrop is strictly forbidden in #pen shouts.
+    // SecretDrop and AgentResult are strictly forbidden in #pen shouts.
     let bad_shout = SignedMailPayload {
         version: POBOX_VERSION,
         group_id,
@@ -523,6 +541,21 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     assert!(bad_shout.validate().is_err());
+
+    let bad_agent_shout = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x04; 16],
+        sent_at_unix: NOW_UNIX,
+        sender_pubkey: member_sk.public_key(),
+        scope: MailScope::Shout {
+            gmk_epoch: 1,
+            pinned: false,
+        },
+        body: MailBody::AgentResult(b"nope".to_vec()),
+        sig: Ed25519Signature::from_bytes([0u8; 64]),
+    };
+    assert!(bad_agent_shout.validate().is_err());
 
     // gmk_epoch == 0 must fail closed.
     let epoch0 = SignedMailPayload {

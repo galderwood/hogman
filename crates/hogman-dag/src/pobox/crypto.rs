@@ -22,13 +22,20 @@ use crate::crypto::{
 };
 use crate::{DagError, ED25519_PK_LEN, GMK_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
 
-fn door_drop_aad(door_id: &[u8; POBOX_ID_LEN], group_id: &GroupId, wrap_alg: WrapAlg) -> Vec<u8> {
-    let mut aad =
-        Vec::with_capacity(POBOX_DOOR_DROP_AAD_DOMAIN.len() + POBOX_ID_LEN + GROUP_ID_LEN + 2);
+fn door_drop_aad(
+    door_id: &[u8; POBOX_ID_LEN],
+    group_id: &GroupId,
+    wrap_alg: WrapAlg,
+    door_secret: &[u8; POBOX_ID_LEN],
+) -> Zeroizing<Vec<u8>> {
+    let mut aad = Zeroizing::new(Vec::with_capacity(
+        POBOX_DOOR_DROP_AAD_DOMAIN.len() + POBOX_ID_LEN + GROUP_ID_LEN + 2 + POBOX_ID_LEN,
+    ));
     aad.extend_from_slice(POBOX_DOOR_DROP_AAD_DOMAIN);
     aad.extend_from_slice(door_id);
     aad.extend_from_slice(group_id.as_bytes());
     aad.extend_from_slice(&wrap_alg.as_u16().to_be_bytes());
+    aad.extend_from_slice(door_secret);
     aad
 }
 
@@ -109,15 +116,24 @@ fn verify_device_add_knock_freshness(
     Ok(())
 }
 
-/// Seals a verified [`KnockPayload`] to `door.door_ek` in the `4096 B` bucket and
-/// enforces the `MAX_DOOR_DROP_BYTES` (`8 KiB`) serialized wire ceiling.
-pub fn seal_door_drop(door: &DoorOpenPayload, knock: &KnockPayload) -> Result<HybridSealedBox> {
+/// Seals a verified [`KnockPayload`] to `door.door_ek` in the `4096 B` bucket, binding the
+/// registry-invisible `door_secret` into AAD, and enforces `MAX_DOOR_DROP_BYTES` (`8 KiB`).
+pub fn seal_door_drop(
+    door: &DoorOpenPayload,
+    door_secret: &[u8; POBOX_ID_LEN],
+    knock: &KnockPayload,
+) -> Result<HybridSealedBox> {
     door.verify()?;
     knock.verify_for_door(door)?;
 
     let raw = Zeroizing::new(knock.to_canonical_cbor()?);
     let padded = Zeroizing::new(pad_to_buckets(&raw, &[DOOR_DROP_PAD_BUCKET])?);
-    let aad = door_drop_aad(&door.door_id, &door.group_id, door.door_ek.wrap_alg);
+    let aad = door_drop_aad(
+        &door.door_id,
+        &door.group_id,
+        door.door_ek.wrap_alg,
+        door_secret,
+    );
     let sealed = seal_hybrid_raw(&door.door_ek, &door.group_id, &aad, &padded)?;
 
     let wire_len = sealed.to_canonical_cbor()?.len();
@@ -129,12 +145,13 @@ pub fn seal_door_drop(door: &DoorOpenPayload, knock: &KnockPayload) -> Result<Hy
     Ok(sealed)
 }
 
-/// Opens and strictly verifies a door drop against `door` using `door_kp`.
+/// Opens and strictly verifies a door drop against `door`, `door_secret`, and `door_kp`.
 ///
 /// Validates `sealed` and exact `DOOR_DROP_PAD_BUCKET` ciphertext length BEFORE running
 /// ML-KEM decapsulation / AEAD decryption.
 pub fn open_door_drop(
     door: &DoorOpenPayload,
+    door_secret: &[u8; POBOX_ID_LEN],
     door_kp: &HybridKemKeyPair,
     sealed: &HybridSealedBox,
 ) -> Result<KnockPayload> {
@@ -150,7 +167,7 @@ pub fn open_door_drop(
             "door drop padded plaintext length {pt_len} must equal {DOOR_DROP_PAD_BUCKET}"
         )));
     }
-    let aad = door_drop_aad(&door.door_id, &door.group_id, sealed.wrap_alg);
+    let aad = door_drop_aad(&door.door_id, &door.group_id, sealed.wrap_alg, door_secret);
     let padded = open_hybrid_raw(door_kp, &door.group_id, &aad, sealed)?;
     let raw = Zeroizing::new(unpad_from_buckets(&padded, &[DOOR_DROP_PAD_BUCKET])?);
     let knock = KnockPayload::from_canonical_cbor(&raw)?;

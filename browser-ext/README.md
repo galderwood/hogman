@@ -10,7 +10,7 @@ Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIREC
 
 ## How it works
 
-1. `hogman init` / `hogman join` (or `hogman browser-setup`) installs a read-only per-user Native Messaging host (`hogman-native-host`, `network.hogman.browser`) and registers `network.hogman.browser.json` with zero `sudo`, alongside the per-user background daemon (`hogman service status|stop|uninstall`).
+1. `hogman init` / `hogman knock` (or `hogman browser-setup`) installs a read-only per-user Native Messaging host (`hogman-native-host`, `network.hogman.browser`) and registers `network.hogman.browser.json` with zero `sudo`, alongside the per-user background daemon (`hogman service status|stop|uninstall`).
 2. `hogman-native-host` verifies the browser caller origin against the compiled-in official extension allowlist before connecting to the `0600` owner-verified local daemon socket (`daemon.sock`).
 3. The extension receives read-only pen snapshots (`pen`, `apex`, loopback `127.0.0.1:<ephemeral>` port `1024-65535`, liveness, and verified HTTP(S) `shares`), validates every pen slug, port, and flattened share URL itself, builds its own fail-closed routing rules in memory (never downloading or evaluating remote PAC scripts), displays clickable inline share links in the popup (up to 6 per pen, with an overflow link), and provides a built-in full-tab Pen Home directory (`home.html`) with live search — strictly for pens enabled and active in that browser profile, with zero additional permissions.
 4. **Fail-closed everywhere:** in every controllable state (no host, zero pens, paused, disabled pen, or unknown pen), `p.hogpen.network` and `*.p.hogpen.network` route to `127.0.0.1:1` (never `DIRECT`), so pen hostnames never leak to public DNS.

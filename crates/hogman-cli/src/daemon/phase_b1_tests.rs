@@ -12,19 +12,25 @@ use url::Url;
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
-    GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
-    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_and_sign_host_shares, encrypt_directory, parse_invite_token, sign_device_pop, wrap_gmk,
+    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareEntry, HostShareKind,
+    HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION,
+    SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit,
+    derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
+    sign_acme_root_grant, sign_device_pop, wrap_gmk,
 };
+
+struct EnrollOutcome {
+    auto_cert_grant_id: Option<GrantId>,
+    auto_cert_expires_at_unix: Option<i64>,
+}
 
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    self, ApproveCommitOptions, PenTarget, commit_approve_invite_with_options, create_invite,
-    issue_cert_grant, load_or_init_master_seed, prepare_approve_invite, revoke_cert_grant,
-    store_device_hybrid_kem, store_pen_gmk, sync_pen_once, unix_now_secs, update_share_host_pin,
+    self, PenTarget, issue_cert_grant, load_or_init_master_seed, load_verified_pen_gmk,
+    revoke_cert_grant, store_device_hybrid_kem, store_pen_gmk, sync_pen_once, unix_now_secs,
+    update_share_host_pin,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -203,15 +209,17 @@ impl DaemonFixture {
         handle: &str,
         device_name: &str,
         is_server: bool,
-    ) -> (PathBuf, Ed25519SecretKey, ops::ApproveInviteOutcome) {
+    ) -> (PathBuf, Ed25519SecretKey, EnrollOutcome) {
         let dev_dir = self.root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
-        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 600, false, true)
-            .await
+        let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
+        let mut state = owner_store
+            .load_pen_authority_log(&self.group_id)
+            .unwrap()
             .unwrap();
-        let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
         let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
         let seed = load_or_init_master_seed(&dev_kc).unwrap();
@@ -219,35 +227,139 @@ impl DaemonFixture {
         let dev_kem = HybridKemKeyPair::generate().unwrap();
         store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
-        let meta = InviteSubmissionMeta::new(handle, device_name, is_server).unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
-            self.owner_sk.public_key(),
-            inv.invite_id,
-            &dev_sk,
-            SigAlg::Ed25519,
-            dev_ek,
-            &meta,
+        let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
+        let wrap = wrap_gmk(
+            &gmk,
+            &dev_ek,
+            &self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            &dev_sk.public_key(),
         )
         .unwrap();
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
+        let add = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: self.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: dev_ek,
+                device_pop: pop,
+                is_host: is_server,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&self.owner_sk)
+        .unwrap();
+        state.apply_entry(add.clone(), None).unwrap();
         client
-            .submit_invite(
+            .append_entry(&self.owner_sk, &self.group_id, &add, None, &[])
+            .await
+            .unwrap();
+        let mut auto_cert_grant_id = None;
+        let mut auto_cert_expires_at_unix = None;
+        if is_server {
+            let grant_id = GrantId::generate().unwrap();
+            let expires_at_unix = unix_now_secs() + 90 * 86_400;
+            let ns1_grant_sig = sign_acme_root_grant(
+                &self.owner_sk,
                 &self.group_id,
-                &inv.invite_id,
-                &secret.submit_token(),
-                &cbor,
+                state.owner_epoch(),
+                &grant_id,
+                &dev_sk.public_key(),
+                expires_at_unix,
+            );
+            let grant = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: self.owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: dev_sk.public_key(),
+                    expires_at_unix,
+                    ns1_grant_sig,
+                }),
+            }
+            .sign(&self.owner_sk)
+            .unwrap();
+            state.apply_entry(grant.clone(), None).unwrap();
+            client
+                .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
+                .await
+                .unwrap();
+            auto_cert_grant_id = Some(grant_id);
+            auto_cert_expires_at_unix = Some(expires_at_unix);
+        }
+        let mut dir = owner_rec.directory.clone().unwrap();
+        dir.members.insert(
+            dev_sk.public_key(),
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: device_name.to_owned(),
+            },
+        );
+        let dir_seq = owner_rec.directory_seq + 1;
+        let signed_dir = SignedDirectorySnapshot::sign(
+            &self.owner_sk,
+            self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            dir_seq,
+            &gmk,
+            &dir,
+        )
+        .unwrap();
+        client
+            .put_directory(
+                &self.group_id,
+                &self.owner_sk,
+                &signed_dir.to_canonical_cbor().unwrap(),
             )
             .await
+            .unwrap();
+        let new_auto_grant = auto_cert_grant_id
+            .zip(auto_cert_expires_at_unix)
+            .map(|(gid, exp)| AutoRenewGrantRecord {
+                grant_id: gid,
+                host_pubkey: dev_sk.public_key(),
+                scope: AutoRenewScope::RootPen,
+                ttl_days: 90,
+                last_renewed_at_unix: unix_now_secs(),
+                expires_at_unix: exp,
+            });
+        owner_store.save_pen_authority_log(&state).unwrap();
+        owner_store
+            .mutate_pen_atomic(&self.group_id, |r| {
+                r.record_verified_authority_head(&state);
+                r.directory = Some(dir);
+                r.directory_seq = dir_seq;
+                if let Some(g) = new_auto_grant.clone() {
+                    r.auto_renew_grants.push(g);
+                }
+                Ok(())
+            })
             .unwrap();
 
         let mut dev_store = ClientStore::open(dev_dir.clone()).unwrap();
         let mut dev_rec = PenClientRecord::new_joined_pin(
             self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
+            owner_rec.genesis_hash,
             self.owner_sk.public_key(),
             dev_sk.public_key(),
         );
@@ -255,31 +367,17 @@ impl DaemonFixture {
         dev_rec.pen_slug = "myfarm".to_owned();
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
-
-        let prepared = prepare_approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            &inv.invite_id.to_hex(),
-            None,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let outcome = commit_approve_invite_with_options(
-            &mut owner_store,
-            &owner_kc,
-            &prepared,
-            &ApproveCommitOptions::default(),
-            true,
-        )
-        .await
-        .unwrap();
         sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
             .await
             .unwrap();
-        (dev_dir, dev_sk, outcome)
+        (
+            dev_dir,
+            dev_sk,
+            EnrollOutcome {
+                auto_cert_grant_id,
+                auto_cert_expires_at_unix,
+            },
+        )
     }
 
     async fn shutdown(self) {
@@ -568,69 +666,10 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
 #[tokio::test]
 async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     let fx = DaemonFixture::setup().await;
-    let srv_dir = fx.root.join("srv-snap");
-    std::fs::create_dir_all(&srv_dir).unwrap();
-
-    // Enroll a --server host via standard ops (gets auto 90-day RootPen CertGrant).
-    let (inv_id, srv_pk) = {
-        let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 600, false, true)
-            .await
-            .unwrap();
-        let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
-        let srv_kc = LocalFileKeychain::open(srv_dir.join("keys")).unwrap();
-        let seed = load_or_init_master_seed(&srv_kc).unwrap();
-        let srv_sk = derive_pen_transport_key(&seed, &fx.group_id);
-        let srv_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&srv_kc, fx.group_id, &srv_kem).unwrap();
-        let srv_ek = srv_kem.public_key().unwrap();
-        let meta = InviteSubmissionMeta::new("srv1", "nas-snap", true).unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            fx.group_id,
-            owner_store.get_pen(&fx.group_id).unwrap().genesis_hash,
-            fx.owner_sk.public_key(),
-            inv.invite_id,
-            &srv_sk,
-            SigAlg::Ed25519,
-            srv_ek,
-            &meta,
-        )
-        .unwrap();
-        let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
-        let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
-        client
-            .submit_invite(&fx.group_id, &inv.invite_id, &secret.submit_token(), &cbor)
-            .await
-            .unwrap();
-        (inv.invite_id, srv_sk.public_key())
-    };
-
+    let (_srv_dir, srv_sk, _) = fx.enroll("srv-snap", "srv1", "nas-snap", true).await;
+    let srv_pk = srv_sk.public_key();
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
     let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let prepared = prepare_approve_invite(
-        &mut store,
-        &kc,
-        "myfarm",
-        &inv_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let _ = commit_approve_invite_with_options(
-        &mut store,
-        &kc,
-        &prepared,
-        &ApproveCommitOptions {
-            no_auto_renew: true,
-        },
-        true,
-    )
-    .await
-    .unwrap();
 
     // Verify collect_expiring_cert_grants warns when only <= 14d remains.
     let rec = store.get_pen(&fx.group_id).unwrap().clone();

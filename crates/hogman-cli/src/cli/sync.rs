@@ -11,7 +11,7 @@ use crate::ops::{SyncPenOutcome, sync_pen_once_with_hostd_init};
 use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
 
 use super::CliContext;
-use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::terminal::sanitize_cli_display;
 
 pub(super) async fn run_sync(

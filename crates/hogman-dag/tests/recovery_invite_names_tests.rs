@@ -4,12 +4,8 @@
 use hogman_dag::PROTOCOL_VERSION;
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
-    DirectorySnapshot, Ed25519SecretKey, EntryHash, Gmk, GroupId, HybridKemKeyPair, SigAlg,
-    WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
-};
-use hogman_dag::invite::{
-    InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, compute_submit_token_hash,
-    derive_bind_key, derive_submit_token, verify_submit_token,
+    DirectorySnapshot, Ed25519SecretKey, EntryHash, Gmk, HybridKemKeyPair, SigAlg, WrapAlg,
+    compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_dag::log::{GenesisOp, LogOp, UnsignedLogEntry};
 use hogman_dag::names::{
@@ -150,143 +146,6 @@ fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
             &enc_again,
         )
         .is_err()
-    );
-}
-
-#[test]
-fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
-    let group_id = GroupId::generate().unwrap();
-    let genesis_hash = EntryHash([0x42; 32]);
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let pk_owner = owner_sk.public_key();
-    let invite_id = InviteId::generate().unwrap();
-    let invite_secret = InviteSecret::generate().unwrap();
-
-    // Step 1: Owner registers BLAKE3(submit_token) on hogman-registry; keeps bind_key local.
-    let submit_token = derive_submit_token(&invite_secret);
-    let submit_token_hash = compute_submit_token_hash(&submit_token);
-    let bind_key = derive_bind_key(&invite_secret);
-    assert_ne!(submit_token.as_bytes(), bind_key.as_bytes());
-    assert_ne!(submit_token_hash.as_bytes(), submit_token.as_bytes());
-
-    // Registry verifies presented submit_token in constant time.
-    verify_submit_token(&submit_token, &submit_token_hash).unwrap();
-    let wrong_secret = InviteSecret::generate().unwrap();
-    assert!(verify_submit_token(&wrong_secret.submit_token(), &submit_token_hash).is_err());
-
-    // Step 2: Invitee posts InviteSubmission bound with bind_key + Ed25519 PoP
-    // pinning BOTH genesis_hash and pk_owner (#4322 #1) with encrypted metadata (#4391).
-    let invitee_sk = Ed25519SecretKey::generate().unwrap();
-    let invitee_kp = HybridKemKeyPair::generate().unwrap();
-    let invitee_ek = invitee_kp.public_key().unwrap();
-    let meta = InviteSubmissionMeta::new("alice", "Laptop", false).unwrap();
-    let submission = InviteSubmission::create(
-        &invite_secret,
-        group_id,
-        genesis_hash,
-        pk_owner,
-        invite_id,
-        &invitee_sk,
-        SigAlg::Ed25519,
-        invitee_ek,
-        &meta,
-    )
-    .expect("create submission");
-
-    let sub_cbor = submission.to_canonical_cbor().unwrap();
-    let decoded = InviteSubmission::from_canonical_cbor(&sub_cbor).unwrap();
-    decoded
-        .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-        .expect("honest submission verifies");
-    assert_eq!(
-        decoded
-            .verify_and_decrypt(
-                &invite_secret,
-                &group_id,
-                &genesis_hash,
-                &pk_owner,
-                &invite_id
-            )
-            .unwrap(),
-        meta
-    );
-
-    // MITM Attack 1: Compromised registry replaces invitee's keypair with attacker's keypair
-    // (attacker knows submit_token but NEVER knows bind_key!).
-    let attacker_sk = Ed25519SecretKey::generate().unwrap();
-    let attacker_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
-    let forged_submission = InviteSubmission::create(
-        &wrong_secret, // attacker guesses/fabricates secret since they don't have bind_key
-        group_id,
-        genesis_hash,
-        pk_owner,
-        invite_id,
-        &attacker_sk,
-        SigAlg::Ed25519,
-        attacker_ek.clone(),
-        &meta,
-    )
-    .unwrap();
-    assert!(
-        forged_submission
-            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-            .is_err()
-    );
-
-    // MITM Attack 2: Compromised registry substitutes only ek_x25519 or ek_mlkem while keeping
-    // original bind_mac & device_pubkey.
-    let mut swapped_ek = decoded.clone();
-    swapped_ek.device_ek = attacker_ek;
-    assert!(
-        swapped_ek
-            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-            .is_err()
-    );
-
-    // MITM Attack 3: Cross-invite replay or fake-pen swap (wrong invite_id, group_id, genesis_hash, or pk_owner).
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &genesis_hash,
-                &pk_owner,
-                &InviteId::generate().unwrap()
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &GroupId::generate().unwrap(),
-                &genesis_hash,
-                &pk_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &EntryHash([0x99; 32]),
-                &pk_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &genesis_hash,
-                &attacker_sk.public_key(),
-                &invite_id
-            )
-            .is_err()
     );
 }
 

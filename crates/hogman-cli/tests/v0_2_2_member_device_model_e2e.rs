@@ -15,24 +15,18 @@ use tokio::process::Command;
 
 use common::mock_registry::MockRegistry;
 
-use hogman_cli::cli::{
-    ApprovePromptIo, ServerCommand, execute_approve_with_options_io, execute_server_with_io,
-};
-use hogman_cli::ops::{
-    DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, create_device_add_invite,
-    format_short_device_fingerprint, load_owner_kem_keypair_opt, sync_pen_once,
-};
+use hogman_cli::cli::{ApprovePromptIo, ServerCommand, execute_server_with_io};
+use hogman_cli::ops::{format_short_device_fingerprint, load_owner_kem_keypair_opt, sync_pen_once};
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
 };
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair,
-    InviteSubmission, InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
-    SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
-    derive_invite_verify_code, derive_pen_transport_key, encrypt_directory, format_verify_code,
-    parse_invite_token, sign_device_pop, wrap_gmk,
+    EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp,
+    MemberProfile, PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+    compute_key_commit, compute_owner_ek_hash, derive_pen_transport_key, encrypt_directory,
+    sign_device_pop, wrap_gmk,
 };
 
 fn hogman_bin() -> &'static str {
@@ -134,47 +128,17 @@ async fn enroll_new_member(
     device_name: &str,
     is_server: bool,
 ) -> (Value, Ed25519PublicKey) {
-    let inv = run_hogman_json(
+    let (pk, _) = common::enroll_direct_for_e2e(
         owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", pen],
-        None,
+        member_dir,
+        pen,
+        reg_url,
+        handle,
+        device_name,
+        is_server,
+        false,
     )
     .await;
-    let tok = inv["invite_token_oob"].as_str().unwrap().to_owned();
-
-    let mut join_args = vec![
-        "--allow-insecure-http",
-        "--json",
-        "join",
-        "--stdin",
-        "--handle",
-        handle,
-        "--device-name",
-        device_name,
-        "--registry",
-        reg_url,
-    ];
-    if is_server {
-        join_args.push("--server");
-    }
-    let joined = run_hogman_json(member_dir, &join_args, Some(&format!("{tok}\n"))).await;
-    let code = joined["verify_code"].as_str().unwrap().to_owned();
-
-    let mut approve_args = vec![
-        "--allow-insecure-http",
-        "--json",
-        "approve",
-        "--pen",
-        pen,
-        &code,
-        "--yes",
-    ];
-    if is_server {
-        approve_args.push("--confirm-server");
-    }
-    let approved = run_hogman_json(owner_dir, &approve_args, None).await;
-    let pk =
-        Ed25519PublicKey::from_hex(approved["approved_device_pubkey"].as_str().unwrap()).unwrap();
 
     let _ = run_hogman_json(
         member_dir,
@@ -182,6 +146,12 @@ async fn enroll_new_member(
         None,
     )
     .await;
+    let approved = serde_json::json!({
+        "approved_device_pubkey": pk.to_hex(),
+        "handle": handle,
+        "device_name": device_name,
+        "is_host": is_server,
+    });
     (approved, pk)
 }
 
@@ -258,38 +228,6 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
     .await;
     let pre_rotate_seq = registry.authority_state(gid).unwrap().head_seq();
 
-    // Create a pre-RotateOwner device-add invite sealed to epoch 1's owner_ek.
-    let pre_rot_inv = run_hogman_json(
-        &alice_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "kempen",
-        ],
-        None,
-    )
-    .await;
-    let pre_rot_tok = pre_rot_inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let pre_rot_join = run_hogman_json(
-        &alice2_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "alice-phone",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!("{pre_rot_tok}\n")),
-    )
-    .await;
-    let pre_rot_code = pre_rot_join["verify_code"].as_str().unwrap().to_owned();
-
     // 2. `hogman recover` (`RotateOwner`) ALWAYS generates a fresh `owner_kem_new`, sets
     //    `RotateOwnerOp.owner_ek_hash = Some(...)`, rotates local `owner_kem_key` away from the
     //    old key, and publishes `DirectorySnapshot.owner_ek = Some(owner_ek_new)` (`#4680` §2)!
@@ -337,89 +275,8 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         Some(&rotated_owner_ek)
     );
 
-    // Pre-rotation epoch-1 device-add invite MUST NOT be approved after RotateOwner!
-    let (stale_app_ok, _, _) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "kempen",
-            &pre_rot_code,
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !stale_app_ok,
-        "epoch-1 device-add envelope must be rejected after RotateOwner to epoch 2"
-    );
-
-    // After Alice syncs to epoch 2, a NEW `hogman device add` sealed to `rotated_owner_ek` succeeds!
-    let _ = run_hogman_json(
-        &alice_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "kempen"],
-        None,
-    )
-    .await;
-    let post_rot_inv = run_hogman_json(
-        &alice_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "kempen",
-        ],
-        None,
-    )
-    .await;
-    let post_rot_tok = post_rot_inv["invite_token_oob"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let alice3_dir = tmp.join("alice3");
-    let post_rot_join = run_hogman_json(
-        &alice3_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "alice-tablet",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!("{post_rot_tok}\n")),
-    )
-    .await;
-    let post_rot_code = post_rot_join["verify_code"].as_str().unwrap().to_owned();
-    let post_rot_app = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "kempen",
-            &post_rot_code,
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(post_rot_app["handle"], "alice");
-    assert_eq!(post_rot_app["device_name"], "alice-tablet");
-    assert_eq!(post_rot_app["is_host"], false);
-
     // 3. Legacy pre-v0.2.2 pen (`owner_ek_hash: None`):
-    //    - Member `device add` MUST refuse fail-closed while `owner_ek_hash` is absent.
     //    - Owner `sync` auto-appends `CommitOwnerEk` and publishes `dir_seq + 1` with `owner_ek`.
-    //    - Tampered `DirectorySnapshot.owner_ek` mismatching Layer-0 `owner_ek_hash` MUST fail closed!
     let leg_owner_dir = tmp.join("legacy-owner");
     let leg_member_dir = tmp.join("legacy-member");
     std::fs::create_dir_all(&leg_owner_dir).unwrap();
@@ -586,29 +443,6 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         "legacy pen still has owner_ek_hash == None before Owner sync"
     );
 
-    // Member `hogman device add` MUST refuse fail-closed when owner_ek_hash is absent!
-    let (leg_dev_add_ok, _, leg_dev_add_err) = run_hogman(
-        &leg_member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "legpen",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !leg_dev_add_ok,
-        "device add MUST fail closed when owner_ek_hash is None"
-    );
-    assert!(
-        leg_dev_add_err.contains("owner_ek_hash") || leg_dev_add_err.contains("hogman sync"),
-        "expected upgrade hint, got: {leg_dev_add_err}"
-    );
-
     // Owner runs `hogman sync` -> auto-commits `CommitOwnerEk` and publishes `owner_ek`!
     let leg_sync = run_hogman_json(
         &leg_owner_dir,
@@ -629,98 +463,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         upgraded_hash
     );
 
-    // Tamper `DirectorySnapshot.owner_ek` to a mismatched key (signed by owner to simulate
-    // mismatched directory vs Layer-0 commit) -> member `device add` MUST refuse fail-closed!
-    let mut leg_owner_store_re = ClientStore::open(leg_owner_dir.clone()).unwrap();
-    let leg_rec_now = leg_owner_store_re.get_pen(&leg_gid).unwrap().clone();
-    let mut tampered_dir = leg_rec_now.directory.clone().unwrap();
-    let wrong_kem = HybridKemKeyPair::generate().unwrap();
-    tampered_dir.owner_ek = Some(wrong_kem.public_key().unwrap());
-    let next_bad_dir_seq = leg_rec_now.directory_seq + 1;
-    let bad_signed_dir = SignedDirectorySnapshot::sign(
-        &leg_sk_owner,
-        leg_gid,
-        1,
-        1,
-        next_bad_dir_seq,
-        &leg_gmk,
-        &tampered_dir,
-    )
-    .unwrap();
-    reg_client
-        .put_directory(
-            &leg_gid,
-            &leg_sk_owner,
-            &bad_signed_dir.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let (mismatch_ok, _, mismatch_err) = run_hogman(
-        &leg_member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "legpen",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !mismatch_ok,
-        "#4680 §2 [MUST]: device add MUST refuse fail-closed when DirectorySnapshot.owner_ek mismatches Layer-0 owner_ek_hash"
-    );
-    assert!(
-        mismatch_err.contains("mismatch") || mismatch_err.contains("owner_ek_hash"),
-        "expected mismatch diagnostic, got: {mismatch_err}"
-    );
-
-    // Restore valid `owner_ek` at `dir_seq + 1` -> member `device add` succeeds cleanly!
-    let mut fixed_dir = tampered_dir;
-    fixed_dir.owner_ek = Some(upgraded_owner_kem.public_key().unwrap());
-    let good_signed_dir = SignedDirectorySnapshot::sign(
-        &leg_sk_owner,
-        leg_gid,
-        1,
-        1,
-        next_bad_dir_seq + 1,
-        &leg_gmk,
-        &fixed_dir,
-    )
-    .unwrap();
-    reg_client
-        .put_directory(
-            &leg_gid,
-            &leg_sk_owner,
-            &good_signed_dir.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-    let ok_dev_add = run_hogman_json(
-        &leg_member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "legpen",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        ok_dev_add["invite_token_oob"]
-            .as_str()
-            .unwrap()
-            .starts_with("hoginv_")
-    );
-
-    // Silence unused mut warning on leg_owner_store_re.
-    let _ = leg_owner_store_re.reload();
+    let _ = &alice2_dir;
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -729,265 +472,6 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
 // ============================================================================
 // 2. Device-add adversarial checks: revoked requester, requested_server=true,
 //    per-member device-name collision (`#4675`), stolen-device prompt (`#4665`)
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_device_add_revoked_requester_server_flag_and_name_collision_refused() {
-    let tmp = make_temp_dir("devadd-guards");
-    let owner_dir = tmp.join("owner");
-    let alice1_dir = tmp.join("alice1");
-    let alice_dup_dir = tmp.join("alice-dup");
-    let charlie1_dir = tmp.join("charlie1");
-    let charlie2_dir = tmp.join("charlie2");
-
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-    let reg_client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
-
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "guardpen",
-            "--handle",
-            "owner",
-            "--device-name",
-            "owner-mac",
-            "--registry",
-            &reg_url,
-        ],
-        None,
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-    let gh = EntryHash::from_hex(init["genesis_hash"].as_str().unwrap()).unwrap();
-    let pk_owner = Ed25519PublicKey::from_hex(init["pk_owner"].as_str().unwrap()).unwrap();
-
-    let (_, _alice1_pk) = enroll_new_member(
-        &owner_dir,
-        &alice1_dir,
-        "guardpen",
-        &reg_url,
-        "alice",
-        "alice-laptop",
-        false,
-    )
-    .await;
-    let (_, charlie1_pk) = enroll_new_member(
-        &owner_dir,
-        &charlie1_dir,
-        "guardpen",
-        &reg_url,
-        "charlie",
-        "charlie-laptop",
-        false,
-    )
-    .await;
-
-    // 1. Per-member device-name collision (`#4675`): alice already has "alice-laptop"; a device-add
-    //    submission claiming "alice-laptop" MUST fail closed at `approve`!
-    let dup_inv = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "guardpen",
-        ],
-        None,
-    )
-    .await;
-    let dup_tok = dup_inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let dup_join = run_hogman_json(
-        &alice_dup_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "alice-laptop",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!("{dup_tok}\n")),
-    )
-    .await;
-    let dup_code = dup_join["verify_code"].as_str().unwrap().to_owned();
-    let (dup_app_ok, _, dup_app_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "guardpen",
-            &dup_code,
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !dup_app_ok,
-        "#4675: duplicate per-member device name MUST fail closed at approve"
-    );
-    assert!(
-        dup_app_err.contains("already has an active device named"),
-        "expected per-member device-name collision error, got: {dup_app_err}"
-    );
-
-    // 2. Forged Step-2 `InviteSubmissionMeta { requested_server: true }` on a device-add invite
-    //    MUST fail closed at `approve` (`#4665` §2 [MUST])!
-    let mut a1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let a1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-    let srv_forged_inv = create_device_add_invite(&mut a1_store, &a1_kc, "guardpen", 600, true)
-        .await
-        .unwrap();
-    let srv_secret = parse_invite_token(&srv_forged_inv.invite_token_oob).unwrap();
-    let srv_sk = Ed25519SecretKey::generate().unwrap();
-    let srv_kem = HybridKemKeyPair::generate().unwrap();
-    let forged_meta =
-        InviteSubmissionMeta::new(DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, "evil-nas", true)
-            .unwrap();
-    let forged_sub = InviteSubmission::create(
-        &srv_secret,
-        gid,
-        gh,
-        pk_owner,
-        srv_forged_inv.invite_id,
-        &srv_sk,
-        SigAlg::Ed25519,
-        srv_kem.public_key().unwrap(),
-        &forged_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &gid,
-            &srv_forged_inv.invite_id,
-            &srv_secret.submit_token(),
-            &forged_sub.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-    let forged_code = format_verify_code(derive_invite_verify_code(
-        &srv_secret.bind_key(),
-        &srv_sk.public_key(),
-        DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-        true,
-    ));
-    let (forged_srv_ok, _, forged_srv_err) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "guardpen",
-            "--invite-id",
-            &srv_forged_inv.invite_id.to_hex(),
-            &forged_code,
-            "--yes",
-            "--confirm-server",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !forged_srv_ok,
-        "#4665 §2 [MUST]: approve MUST reject requested_server=true on a device-add invite"
-    );
-    assert!(
-        forged_srv_err.contains("personal device") || forged_srv_err.contains("server"),
-        "expected server-rejection message, got: {forged_srv_err}"
-    );
-
-    // 3. Revoked requester device: charlie creates a device-add invite, charlie2 submits Step-2,
-    //    then Owner kicks charlie1 BEFORE approving -> `approve` MUST refuse fail-closed!
-    let c_inv = run_hogman_json(
-        &charlie1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "guardpen",
-        ],
-        None,
-    )
-    .await;
-    let c_tok = c_inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let c_inv_id = c_inv["invite_id"].as_str().unwrap().to_owned();
-    let c_join = run_hogman_json(
-        &charlie2_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "charlie-phone",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!("{c_tok}\n")),
-    )
-    .await;
-    let c_code = c_join["verify_code"].as_str().unwrap().to_owned();
-
-    // Kick charlie1 before approving charlie2!
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "kick",
-            "--pen",
-            "guardpen",
-            &charlie1_pk.to_hex(),
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-
-    let (revoked_req_ok, _, _) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "guardpen",
-            "--invite-id",
-            &c_inv_id,
-            &c_code,
-            "--yes",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !revoked_req_ok,
-        "#4665 §2: device-add invite from a revoked requester MUST be rejected at approve"
-    );
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-// ============================================================================
-// 3. Server enable/disable (with TTY multi-device picker + fingerprints),
-//    uniform `hogman share` hosting gate (`#4669`), sync notices (`#4665` §2–3),
-//    sync notices, and atomic `hogman kick --all`.
-//    and atomic `hogman kick <handle> --all` (`#4665` §5, `#4680` §4)
 // ============================================================================
 
 #[tokio::test]
@@ -1102,64 +586,17 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
         "unexpected member hosting gate error: {mem_share_err}"
     );
 
-    // 3. Alice adds `alice-phone` via `hogman device add`, Owner approves interactively!
-    let a2_inv = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "v22pen",
-        ],
-        None,
-    )
-    .await;
-    let a2_tok = a2_inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let a2_join = run_hogman_json(
-        &alice2_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "alice-phone",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!("{a2_tok}\n")),
-    )
-    .await;
-    let a2_code = a2_join["verify_code"].as_str().unwrap().to_owned();
-    let alice2_pk = Ed25519PublicKey::from_hex(a2_join["device_pubkey"].as_str().unwrap()).unwrap();
-
-    let mut approve_io = ScriptedPromptIo::new(&[&a2_code, "y"]);
-    execute_approve_with_options_io(
+    // 3. Enroll Alice's second device `alice-phone`.
+    let (_, alice2_pk) = enroll_new_member(
         &owner_dir,
-        true,
+        &alice2_dir,
+        "v22pen",
+        &reg_url,
+        "alice",
+        "alice-phone",
         false,
-        "v22pen".to_owned(),
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        false,
-        true,
-        &mut approve_io,
     )
-    .await
-    .expect("interactive device-add approve must succeed");
-    assert!(
-        approve_io.prompts.contains(
-            "alice's alice-laptop is requesting a NEW device \"alice-phone\". Confirm with alice directly before approving."
-        ),
-        "missing #4665 §2 stolen-device warning:\n{}",
-        approve_io.prompts
-    );
+    .await;
 
     // Sync alice2 so it has initial active state (`is_host == false`).
     let _ = run_hogman_json(
@@ -1344,50 +781,14 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
         None,
     )
     .await;
-    let a3_inv = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "v22pen",
-        ],
-        None,
-    )
-    .await;
-    let a3_join = run_hogman_json(
-        &alice3_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "alice-tablet",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!(
-            "{}\n",
-            a3_inv["invite_token_oob"].as_str().unwrap()
-        )),
-    )
-    .await;
-    let alice3_pk = Ed25519PublicKey::from_hex(a3_join["device_pubkey"].as_str().unwrap()).unwrap();
-    let _ = run_hogman_json(
+    let (_, alice3_pk) = enroll_new_member(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "v22pen",
-            a3_join["verify_code"].as_str().unwrap(),
-            "--yes",
-        ],
-        None,
+        &alice3_dir,
+        "v22pen",
+        &reg_url,
+        "alice",
+        "alice-tablet",
+        false,
     )
     .await;
 
@@ -1530,50 +931,15 @@ async fn e2e_server_disambiguation_edge_cases() {
         false,
     )
     .await;
-    let inv_a2 = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "edgepen",
-        ],
-        None,
-    )
-    .await;
-    let join_a2 = run_hogman_json(
-        &alice2_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--stdin",
-            "--device-name",
-            "workstation-2",
-            "--registry",
-            &reg_url,
-        ],
-        Some(&format!(
-            "{}\n",
-            inv_a2["invite_token_oob"].as_str().unwrap()
-        )),
-    )
-    .await;
-    let alice2_pk = Ed25519PublicKey::from_hex(join_a2["device_pubkey"].as_str().unwrap()).unwrap();
-    let _ = run_hogman_json(
+    let (alice2_pk, _) = common::enroll_direct_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "edgepen",
-            join_a2["verify_code"].as_str().unwrap(),
-            "--yes",
-        ],
-        None,
+        &alice2_dir,
+        "edgepen",
+        &reg_url,
+        "alice",
+        "workstation-2",
+        false,
+        false,
     )
     .await;
 

@@ -1,20 +1,17 @@
 //! Reusable Hogman V2 pen, membership, directory, sync, and `hostd` configuration
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `hogman vt100`.
 
-mod approve;
-mod approve_commit;
 mod cert_grants;
 mod cert_status;
-mod device_add;
 mod directory;
-pub mod door;
 mod host_shares;
 mod hostd_config;
-mod invite;
 mod local_shares_io;
 mod membership;
 mod pen_lifecycle;
 mod pen_wipe;
+pub mod pobox;
+pub mod pobox_door;
 mod recovery;
 mod resolve;
 mod server;
@@ -34,7 +31,7 @@ use anyhow::{Context, bail};
 use url::Url;
 
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, InviteId,
+    AuthorityState, DirectorySnapshot, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair,
     compute_key_commit, compute_owner_ek_hash,
 };
 
@@ -43,17 +40,9 @@ use crate::state::{
     decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, validate_control_plane_url,
 };
 
-pub use approve::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, ApproveCommitOptions, ApproveInviteOutcome,
-    LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON, PreparedApproveInvite,
-    list_verified_pending_approvals, prepare_approve_invite, prepare_approve_invite_with_options,
-};
-pub use approve_commit::{
-    approve_invite, commit_approve_invite, commit_approve_invite_with_options,
-};
 pub use cert_grants::{
-    IssueCertGrantOutcome, IssueGrantTargetPreview, RevokeCertGrantOutcome, issue_cert_grant,
-    prepare_issue_grant_target, revoke_cert_grant,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, IssueCertGrantOutcome, IssueGrantTargetPreview,
+    RevokeCertGrantOutcome, issue_cert_grant, prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -61,17 +50,11 @@ pub use cert_status::{
     compute_retry_wait_minutes, default_cert_status_path, load_cert_status_file_optional,
     poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use device_add::{
-    CreateDeviceAddOutcome, DEFAULT_DEVICE_ADD_TTL_SECS, DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-    create_device_add_invite,
-};
+pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
     AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
     SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,
     set_pen_relays,
-};
-pub(crate) use directory::{
-    HydratedDirectory, load_or_hydrate_directory, publish_directory_with_state,
 };
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
@@ -83,7 +66,6 @@ pub use hostd_config::{
     is_default_prod_registry, refresh_hostd_config_pen_slug_binding,
     strip_stale_hostd_config_pen_slug_binding,
 };
-pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
     signal_hostd_sighup,
@@ -151,15 +133,6 @@ pub fn resolve_pen<'a>(
     store
         .find_by_slug(pen_or_group_id)
         .ok_or_else(|| anyhow::anyhow!("pen '{pen_or_group_id}' not found in local state"))
-}
-
-/// Parses a 32-hex-char 16-byte [`InviteId`].
-pub fn parse_invite_id_hex(raw: &str) -> anyhow::Result<InviteId> {
-    let id_raw = hex::decode(raw).context("invalid hex invite_id")?;
-    let id_arr: [u8; 16] = id_raw
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invite_id must be 16 bytes (32 hex chars)"))?;
-    Ok(InviteId(id_arr))
 }
 
 /// Persists this pen's active cold non-syncable `sk_owner` signing key into `keychain`.

@@ -16,6 +16,9 @@ use super::resolve::{PenTarget, ResolveDeviceOpts, resolve_single_device};
 use super::sync::sync_owner_log_or_local;
 use super::{load_owner_secret_key, resolve_pen, unix_now_secs};
 
+/// Default TTL in days for automatically issued server `CertGrant` entries.
+pub const AUTO_SERVER_CERT_GRANT_TTL_DAYS: i64 = 90;
+
 /// Result of issuing a Layer-0 ACME `CertGrant`.
 #[derive(Debug, Clone, Serialize)]
 pub struct IssueCertGrantOutcome {

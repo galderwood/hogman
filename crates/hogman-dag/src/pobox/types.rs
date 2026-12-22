@@ -19,8 +19,7 @@ use crate::crypto::{
     GroupId, HybridKemPublicKey, HybridSealedBox, SigAlg, normalize_and_validate_device_name,
     validate_relay_url, verify_device_pop,
 };
-use crate::invite::normalize_member_handle;
-use crate::names::{validate_pen_apex, validate_pen_slug};
+use crate::names::{normalize_member_handle, validate_pen_apex, validate_pen_slug};
 use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
 
 /// PO Box wire schema version.
@@ -1153,9 +1152,13 @@ impl CanonicalCbor for MailBody {
 
 /// Signed authenticated payload shared by Direct, Owner, and Shout lanes.
 ///
-/// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop.
+/// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop,
+/// and canonical CBOR serialization pre-allocates with `estimate_cbor_size` to avoid buffer
+/// reallocations that could leave partial `SecretDrop` fragments on freed heap slabs.
 /// Residual: `ciborium`'s internal streaming decoder scratch buffers are outside Rust ownership
-/// and cannot be zeroized by `hogman-dag`.
+/// and cannot be zeroized by `hogman-dag`, and `estimate_cbor_size`'s `_ => 1` fallback for
+/// non-exhaustive `ciborium::Value` variants only under-estimates exotic simple values never
+/// constructed by `SignedMailPayload`.
 ///
 /// `Debug` is manually redacted so `body` content is never formatted.
 #[derive(Clone, PartialEq, Eq)]
@@ -1307,7 +1310,7 @@ impl SignedMailPayload {
         let min_ts = now_unix.saturating_sub(POBOX_TTL_SECS + POBOX_CLOCK_SKEW_SECS);
         let max_ts = now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS);
         if self.sent_at_unix < min_ts || self.sent_at_unix > max_ts {
-            return Err(DagError::Crypto(
+            return Err(DagError::Freshness(
                 "SignedMailPayload sent_at_unix outside allowed freshness window".to_owned(),
             ));
         }

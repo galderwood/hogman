@@ -434,9 +434,11 @@ pub fn open_owner_mail(
 /// Derives the `O(1)` `#pen` shout encryption key:
 /// `BLAKE3::derive_key("hogman-pobox-shout-v1", gmk || group_id || gmk_epoch_be)`.
 ///
-/// Epoch-key residual: shouts have per-`gmk_epoch` forward secrecy rather than
-/// per-message ratcheting. Compromising a past `GMK` decrypts archived shouts from that
-/// epoch, while rotating `GMK` isolates subsequent epochs.
+/// Known residuals:
+/// - A departing member (`SelfRevokeDevice` / `hogman leave`) retains `shout_key` until the next
+///   owner-signed `GMK` rotation.
+/// - A newly admitted member can read the entire current `GMK` epoch's shout backlog.
+/// - There is no forward secrecy (FS) or post-compromise security (PCS) within a `GMK` epoch.
 pub fn derive_shout_key(gmk: &Gmk, group_id: &GroupId, gmk_epoch: u64) -> Zeroizing<[u8; 32]> {
     let mut input = Zeroizing::new(Vec::with_capacity(GMK_LEN + GROUP_ID_LEN + 8));
     input.extend_from_slice(gmk.as_bytes());

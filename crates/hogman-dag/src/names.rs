@@ -299,6 +299,39 @@ impl ShareLabel {
     }
 }
 
+/// Maximum normalized member handle length in ASCII bytes.
+pub const MAX_MEMBER_HANDLE_LEN: usize = 32;
+
+/// Normalizes and validates a pen member handle:
+/// - Trims leading/trailing ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`)
+/// - Lowercases ASCII letters
+/// - Requires `1..=32` characters strictly in `[a-z0-9_-]` starting with `[a-z0-9]`
+/// - Rejects control chars, Unicode BiDi/line controls, internal spaces, and non-ASCII characters
+pub fn normalize_member_handle(raw: &str) -> Result<String> {
+    let norm = raw.trim_ascii().to_ascii_lowercase();
+    if norm.is_empty() || norm.len() > MAX_MEMBER_HANDLE_LEN {
+        return Err(DagError::InvalidName(format!(
+            "member handle must be 1..={MAX_MEMBER_HANDLE_LEN} ASCII characters, got {}",
+            norm.len()
+        )));
+    }
+    let bytes = norm.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(DagError::InvalidName(format!(
+            "member handle {norm:?} must start with [a-z0-9]"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(DagError::InvalidName(format!(
+            "member handle {norm:?} may contain only [a-z0-9_-]"
+        )));
+    }
+    Ok(norm)
+}
+
 impl fmt::Display for ShareLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.as_label())

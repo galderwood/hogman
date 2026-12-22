@@ -11,14 +11,13 @@
 use std::collections::BTreeSet;
 
 use hogman_dag::{
-    AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, DagError, DirectorySnapshot,
-    Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
-    GrantId, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission,
-    InviteSubmissionMeta, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
+    AcmeGrantCheck, AddDeviceOp, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey,
+    EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
+    HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
     PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, SigAlg, StrictV2Verifier, UnsignedLogEntry,
-    WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload, compute_bind_mac,
-    compute_key_commit, encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant,
-    sign_device_pop, verify_acme_owner_rotate, verify_acme_root_grant, wrap_gmk,
+    WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload, compute_key_commit,
+    encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant, sign_device_pop,
+    verify_acme_owner_rotate, verify_acme_root_grant, wrap_gmk,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
@@ -199,122 +198,8 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         panic!("seq 1 must be Genesis");
     }
 
-    // InviteSubmission pins genesis_hash & pk_owner inside CBOR, bind_mac, and invitee_pop.
-    let invite_secret = InviteSecret::generate().unwrap();
-    let bind_key = invite_secret.bind_key();
-    let invite_id = InviteId::generate().unwrap();
-    let sk_dev = Ed25519SecretKey::generate().unwrap();
-    let kem_dev = HybridKemKeyPair::generate().unwrap();
-    let dev_ek = kem_dev.public_key().unwrap();
-
-    let meta = InviteSubmissionMeta::new("bob", "Workstation", false).unwrap();
-
-    // Zero genesis_hash rejected at creation.
-    assert!(
-        InviteSubmission::create(
-            &invite_secret,
-            pen.group_id,
-            EntryHash::ZERO,
-            pk_owner,
-            invite_id,
-            &sk_dev,
-            SigAlg::Ed25519,
-            dev_ek.clone(),
-            &meta,
-        )
-        .is_err()
-    );
-
-    let sub = InviteSubmission::create(
-        &invite_secret,
-        pen.group_id,
-        pen.genesis_hash,
-        pk_owner,
-        invite_id,
-        &sk_dev,
-        SigAlg::Ed25519,
-        dev_ek.clone(),
-        &meta,
-    )
-    .unwrap();
-
-    // Canonical CBOR round-trip preserves genesis_hash and pk_owner.
-    let encoded = sub.to_canonical_cbor().unwrap();
-    let decoded = InviteSubmission::from_canonical_cbor(&encoded).unwrap();
-    assert_eq!(decoded, sub);
-    decoded
-        .verify(
-            &bind_key,
-            &pen.group_id,
-            &pen.genesis_hash,
-            &pk_owner,
-            &invite_id,
-        )
-        .unwrap();
-
-    // Swapping genesis_hash or pk_owner in expected values fails verification.
-    let fake_genesis = EntryHash([0xee; 32]);
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &pen.group_id,
-                &fake_genesis,
-                &pk_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &pen.group_id,
-                &pen.genesis_hash,
-                &other_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-
-    // compute_bind_mac commits directly to genesis_hash, pk_owner, and enc_meta.
-    let mac_real = compute_bind_mac(
-        &bind_key,
-        &pen.group_id,
-        &pen.genesis_hash,
-        &pk_owner,
-        &invite_id,
-        &sk_dev.public_key(),
-        &dev_ek,
-        &sub.enc_meta,
-    )
-    .unwrap();
-    let mac_fake_gen = compute_bind_mac(
-        &bind_key,
-        &pen.group_id,
-        &fake_genesis,
-        &pk_owner,
-        &invite_id,
-        &sk_dev.public_key(),
-        &dev_ek,
-        &sub.enc_meta,
-    )
-    .unwrap();
-    let mac_fake_owner = compute_bind_mac(
-        &bind_key,
-        &pen.group_id,
-        &pen.genesis_hash,
-        &other_owner,
-        &invite_id,
-        &sk_dev.public_key(),
-        &dev_ek,
-        &sub.enc_meta,
-    )
-    .unwrap();
-    assert_ne!(mac_real, mac_fake_gen);
-    assert_ne!(mac_real, mac_fake_owner);
-
     // AuthorityState::verify_genesis_pin verifies real pen and rejects fake pen with same group_id.
+    let fake_genesis = EntryHash([0xee; 32]);
     pen.state
         .verify_genesis_pin(&pen.genesis_hash, &pk_owner)
         .unwrap();

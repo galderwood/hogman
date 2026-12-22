@@ -1,14 +1,11 @@
 //! Request, response, verified entry, and error types for `hogman-registry`.
 
-use std::fmt;
-
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, InviteId, SignedHostShares,
-    SignedLogEntry, SignupAdmissionVoucher, WrappedGmk,
+    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedHostShares, SignedLogEntry,
+    SignupAdmissionVoucher, WrappedGmk,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Errors returned by [`super::RegistryClient`].
 #[derive(Debug, Error)]
@@ -101,69 +98,6 @@ pub(super) struct AppendEntryRequest<'a> {
     pub(super) wraps: &'a [WrapUpload],
 }
 
-/// Wire request body for `POST /v2/pens/{group_id}/invites`.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct RegisterInviteRequest {
-    pub(super) invite_id: String,
-    pub(super) submit_token_hash: String,
-    pub(super) ttl_secs: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) fetch_token_hash_hex: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) enc_bundle_cbor_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) sealed_device_add_envelope_cbor_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) submitted_device_pubkey_hex: Option<String>,
-}
-
-/// Pending member-initiated `device add` invite returned by `GET /v2/pens/{group_id}/invites`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDeviceAddInviteItem {
-    pub invite_id: InviteId,
-    pub requester_device_pubkey: Ed25519PublicKey,
-    pub sealed_device_add_envelope_cbor: Vec<u8>,
-    pub step2_submission_cbor: Option<Vec<u8>>,
-    pub expires_at_unix: i64,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct WirePendingDeviceAddInvite {
-    pub(super) invite_id: String,
-    pub(super) requester_device_pubkey: String,
-    pub(super) sealed_device_add_envelope_cbor_hex: String,
-    #[serde(default)]
-    pub(super) submission_cbor_hex: Option<String>,
-    pub(super) expires_at: i64,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct WireListPendingDeviceAddInvitesResponse {
-    pub(super) group_id: String,
-    #[serde(default)]
-    pub(super) invites: Vec<WirePendingDeviceAddInvite>,
-}
-
-/// Wire request body for `POST /v2/invites/{invite_id}/bundle`.
-#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
-pub(super) struct FetchInviteBundleRequest {
-    pub(super) fetch_token_hex: String,
-}
-
-impl fmt::Debug for FetchInviteBundleRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FetchInviteBundleRequest")
-            .field("fetch_token_hex", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Wire response body for `POST /v2/invites/{invite_id}/bundle`.
-#[derive(Debug, Deserialize)]
-pub(super) struct FetchInviteBundleResponse {
-    pub(super) enc_bundle_cbor_hex: String,
-}
-
 /// Success response returned by `POST /v2/pens` and `POST /v2/pens/{group_id}/entries`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitResponse {
@@ -183,14 +117,6 @@ pub type CreatePenResponse = CommitResponse;
 
 /// Success response returned by `POST /v2/pens/{group_id}/entries`.
 pub type AppendEntryResponse = CommitResponse;
-
-/// Success response returned by `POST /v2/pens/{group_id}/invites`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegisterInviteResponse {
-    pub ok: bool,
-    pub invite_id: String,
-    pub expires_at: i64,
-}
 
 /// Success response returned by `PUT /v2/pens/{group_id}/directory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,17 +173,6 @@ pub struct ListHostSharesResponse {
     pub group_id: GroupId,
     pub gmk_epoch: u64,
     pub hosts: Vec<StoredHostSharesItem>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct PendingInviteView {
-    #[allow(dead_code)]
-    pub(super) invite_id: String,
-    #[allow(dead_code)]
-    pub(super) expires_at: i64,
-    pub(super) submitted: bool,
-    #[serde(default)]
-    pub(super) submission_cbor_hex: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,16 +1,15 @@
 //! `clap` command-line interface definition and command execution for `hogman` V2.
 
 mod admission;
-mod approve;
 mod args;
 mod browser_setup;
 mod cli_handoff;
 mod device;
 mod grant;
-mod invite;
 mod kick;
-mod open;
+pub mod knock;
 mod pen;
+pub mod pobox;
 pub(crate) mod runtime;
 mod server;
 mod service;
@@ -39,18 +38,13 @@ pub use admission::{
     DEFAULT_SIGNUP_URL, admit_pen_via_signup, read_admission_voucher_file, read_claim_code_file,
     validate_pig_claim_code, validate_signup_url,
 };
-pub use approve::{
-    ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
-};
 pub use args::{
     BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand, HostdCommand,
-    MemberCommand, PenCommand, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
-};
-pub use invite::{
-    POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret, resolve_join_prompts_with_io,
-    resolve_join_prompts_with_proposal_io,
+    InboxArgs, InboxCommand, MemberCommand, PenCommand, ServerCommand, ServiceCommand, ShareArgs,
+    ShareCommand,
 };
 pub use kick::execute_kick_with_io;
+pub use knock::ApprovePromptIo;
 pub use pen::{
     B2_BACKUP_RETENTION_DISCLOSURE, CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING,
     execute_leave_pen_with_io, execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
@@ -226,81 +220,122 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Open {
             pen,
-            duration,
-            no_timeout,
-        } => Box::pin(open::run_open(&ctx, pen, duration, no_timeout)).await,
-        Commands::Status { pen } => status::run_status(&ctx, &default_sock, pen),
-        Commands::Invite {
-            pen,
-            ttl_secs,
-            offline,
-        } => Box::pin(invite::run_invite(&ctx, pen, ttl_secs, offline)).await,
-        Commands::Device { action } => Box::pin(device::run_device(&ctx, action)).await,
-        Commands::Server { action } => Box::pin(server::run_server(&ctx, action)).await,
-        Commands::Join {
-            invite_token,
+            ttl,
+            max_drops,
+        } => {
+            let mut io = knock::StdApproveIo;
+            Box::pin(knock::run_pobox_open(
+                &ctx.state_dir,
+                ctx.allow_insecure_http,
+                ctx.json,
+                pen.as_deref(),
+                ttl.as_deref(),
+                max_drops,
+                &mut io,
+            ))
+            .await
+            .map(|_| ())
+        }
+        Commands::Knock {
+            door_key,
+            stdin,
             handle,
             device_name,
             server,
-            stdin,
-            registry,
-            offline,
+            no_wait,
             no_service,
             no_browser_setup,
-            group_id,
-            genesis_hash,
-            pk_owner,
-            invite_id,
-            relays,
-            pen,
-            apex,
+            registry,
         } => {
-            Box::pin(invite::run_join(
-                &ctx,
-                invite::JoinCommandArgs {
-                    invite_token,
-                    handle,
-                    device_name,
-                    server,
-                    stdin,
-                    registry,
-                    offline,
+            let mut io = knock::StdApproveIo;
+            let auto_service_enabled = service::is_auto_service_enabled(&ctx, no_service);
+            let (submitted, outcome) = Box::pin(knock::run_pobox_knock(
+                &ctx.state_dir,
+                ctx.allow_insecure_http,
+                ctx.json,
+                door_key.as_deref(),
+                stdin,
+                handle.as_deref(),
+                device_name.as_deref(),
+                server,
+                no_wait,
+                auto_service_enabled,
+                registry,
+                None,
+                None,
+                &mut io,
+            ))
+            .await?;
+            if outcome != crate::ops::pobox_door::KnockWaitOutcome::DoorClosedOrExpired {
+                let install_hostd = submitted.wants_host
+                    && submitted.door_kind == hogman_dag::pobox::DoorKind::JoinPen;
+                service::maybe_auto_setup_after_enrollment(
+                    &ctx,
+                    false,
                     no_service,
                     no_browser_setup,
-                    group_id,
-                    genesis_hash,
-                    pk_owner,
-                    invite_id,
-                    relays,
-                    pen,
-                    apex,
-                },
+                    true,
+                    install_hostd,
+                );
+            }
+            Ok(())
+        }
+        Commands::Close {
+            pen,
+            door_id_flag,
+            door_id_pos,
+        } => {
+            let mut io = knock::StdApproveIo;
+            Box::pin(knock::run_pobox_close(
+                &ctx.state_dir,
+                ctx.allow_insecure_http,
+                ctx.json,
+                pen.as_deref(),
+                door_id_flag.as_deref().or(door_id_pos.as_deref()),
+                &mut io,
             ))
             .await
+            .map(|_| ())
         }
+        Commands::Status { pen } => status::run_status(&ctx, &default_sock, pen),
+        Commands::Device { action } => Box::pin(device::run_device(&ctx, action)).await,
+        Commands::Server { action } => Box::pin(server::run_server(&ctx, action)).await,
         Commands::Approve {
             pen,
-            verify_code,
-            invite_id,
-            device,
-            handle,
-            yes,
-            confirm_server,
+            door_id,
             no_auto_renew,
         } => {
-            Box::pin(approve::run_approve(
-                &ctx,
-                pen,
-                verify_code,
-                invite_id,
-                device,
-                handle,
-                yes,
-                confirm_server,
+            let mut io = knock::StdApproveIo;
+            Box::pin(knock::run_pobox_approve(
+                &ctx.state_dir,
+                ctx.allow_insecure_http,
+                ctx.json,
+                pen.as_deref(),
+                door_id.as_deref(),
                 no_auto_renew,
+                &mut io,
             ))
             .await
+            .map(|_| ())
         }
+        Commands::Msg {
+            recipient,
+            text,
+            pen,
+            secret_file,
+        } => Box::pin(pobox::run_msg(&ctx, pen, recipient, text, secret_file)).await,
+        Commands::Shout { text, pen, pin } => {
+            Box::pin(pobox::run_shout(&ctx, pen, pin, text)).await
+        }
+        Commands::Inbox(args) => match args.action {
+            None => Box::pin(pobox::run_inbox(&ctx, args.pen, args.reset_clock_guard)).await,
+            Some(InboxCommand::ReadSecret {
+                msg_id,
+                out,
+                pen,
+                force,
+            }) => Box::pin(pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force)).await,
+        },
         Commands::Sync {
             group_id,
             pen,
@@ -453,10 +488,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
-            let door = Box::new(crate::tui::door::LiveDoorController::new(
-                ctx.state_dir.clone(),
-                ctx.allow_insecure_http,
-            ));
+            let door = Box::new(crate::tui::app::NoopDoorController);
             Box::pin(crate::tui::app::run_terminal_with_door(
                 &ctx,
                 pen,

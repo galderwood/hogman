@@ -12,7 +12,6 @@
 
 pub mod app;
 pub mod commands;
-pub mod door;
 pub mod osc8;
 pub mod render;
 pub mod sanitize;
@@ -24,7 +23,6 @@ pub mod tracing_sink;
 mod tests;
 
 pub use app::{DoorController, DoorEvent, NoopDoorController};
-pub use door::LiveDoorController;
 pub use commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
     execute_pending_confirmation, execute_slash_command, parse_slash_command,

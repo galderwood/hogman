@@ -22,8 +22,10 @@ use hogman_cli::cli::{
 use hogman_cli::config::{load_config, save_config};
 use hogman_cli::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
+    StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
 };
 use hogman_dag::GroupId;
+use hogman_dag::pobox::DoorSecret;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -163,53 +165,21 @@ async fn enroll_member(
     handle: &str,
     device_name: &str,
 ) {
-    let inv = run_hogman_json(
-        owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            slug,
-            "--ttl-secs",
-            "3600",
-        ],
-        None,
-    )
-    .await;
-    let token = inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let join = run_hogman_json(
-        member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            reg_url,
-            "--handle",
-            handle,
-            "--device-name",
-            device_name,
-            "--no-service",
-            "--no-browser-setup",
-            "--stdin",
-        ],
-        Some(&format!("{token}\n")),
-    )
-    .await;
-    let verify_code = join["verify_code"].as_str().unwrap().to_owned();
     run_hogman_json(
         owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            slug,
-            &verify_code,
-            "--yes",
-        ],
+        &["--allow-insecure-http", "--json", "sync", "--pen", slug],
         None,
+    )
+    .await;
+    common::enroll_direct_for_e2e(
+        owner_dir,
+        member_dir,
+        slug,
+        reg_url,
+        handle,
+        device_name,
+        false,
+        false,
     )
     .await;
     run_hogman_json(
@@ -720,6 +690,61 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
 
     // Seed synthetic hostd artifacts tied to pen-beta so leaving pen-alpha MUST preserve them.
     let (hostd_json, hostd_key, acme_dir) = write_fake_hostd_artifacts(&member_dir, pen_b.group_id);
+    // Seed PO Box state + ephemeral door slots for both pens; leaving pen-alpha MUST wipe
+    // pen-alpha's PO Box directory and door slot while preserving pen-beta's door slot.
+    let pobox_a_dir = member_dir.join("pobox").join(&pen_a.group_id_hex);
+    std::fs::create_dir_all(pobox_a_dir.join("sealed_secrets")).unwrap();
+    std::fs::create_dir_all(pobox_a_dir.join("agent_results")).unwrap();
+    std::fs::write(pobox_a_dir.join("inbox.json"), b"{}").unwrap();
+    std::fs::write(pobox_a_dir.join("replay.json"), b"{}").unwrap();
+    let sender_hex = "ab".repeat(32);
+    let msg_hex = "cd".repeat(16);
+    std::fs::write(
+        pobox_a_dir
+            .join("sealed_secrets")
+            .join(format!("{sender_hex}_{msg_hex}.cbor")),
+        b"sealed",
+    )
+    .unwrap();
+    std::fs::write(
+        pobox_a_dir
+            .join("agent_results")
+            .join(format!("{sender_hex}_{msg_hex}.bin")),
+        b"agent",
+    )
+    .unwrap();
+    let door_a_id = [0xA1u8; 16];
+    let door_b_id = [0xB2u8; 16];
+    {
+        let st = ClientStore::open(member_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        save_door_secret(
+            &st,
+            &kc,
+            &StoredDoorSecret {
+                door_id: door_a_id,
+                group_id: pen_a.group_id,
+                door_dk: vec![0xaa; 32],
+                door_secret: DoorSecret::from_bytes([0x11; 16]),
+                expires_at_unix: 9_999_999_999,
+                door_open_payload_cbor: vec![1, 2],
+            },
+        )
+        .unwrap();
+        save_door_secret(
+            &st,
+            &kc,
+            &StoredDoorSecret {
+                door_id: door_b_id,
+                group_id: pen_b.group_id,
+                door_dk: vec![0xbb; 32],
+                door_secret: DoorSecret::from_bytes([0x22; 16]),
+                expires_at_unix: 9_999_999_999,
+                door_open_payload_cbor: vec![3, 4],
+            },
+        )
+        .unwrap();
+    }
     // Also populate pending owner slots on pen-alpha: a staged pending_owner_key MUST block
     // leave as defense-in-depth, and pending_owner_kem_key MUST be wiped once cleared.
     {
@@ -786,6 +811,25 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     assert_eq!(leave_a["wipe"]["remaining_pens"], 1);
 
     assert_all_six_pen_slots_wiped(&member_dir, pen_a.group_id);
+    assert!(
+        !pobox_a_dir.exists(),
+        "pen-alpha PO Box directory must be wiped"
+    );
+    {
+        let st = ClientStore::open_readonly(member_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        assert!(
+            load_door_secret(&kc, &door_a_id).unwrap().is_none(),
+            "pen-alpha door secret must be wiped"
+        );
+        assert!(
+            load_door_secret(&kc, &door_b_id).unwrap().is_some(),
+            "pen-beta door secret must survive"
+        );
+        let idx = list_door_index(&st).unwrap();
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx[0].door_id_hex, hex::encode(door_b_id));
+    }
     assert!(hostd_json.exists(), "pen-beta hostd.json must survive");
     assert!(hostd_key.exists(), "pen-beta hostd.key must survive");
     assert!(acme_dir.exists(), "pen-beta acme/ must survive");
@@ -823,6 +867,17 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     assert_eq!(leave_b["wipe"]["remaining_pens"], 0);
 
     assert_all_six_pen_slots_wiped(&member_dir, pen_b.group_id);
+    {
+        let kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        assert!(
+            load_door_secret(&kc, &door_b_id).unwrap().is_none(),
+            "pen-beta door secret must be wiped when leaving pen-beta"
+        );
+        assert!(
+            !member_dir.join("pobox_doors.json").exists(),
+            "pobox_doors.json must be removed once empty"
+        );
+    }
     assert!(!hostd_json.exists());
     assert!(!hostd_key.exists());
     assert!(!acme_dir.exists());
@@ -1701,57 +1756,26 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
     let reg_url = registry.url_str();
 
     let pen = init_pen(&owner_dir, &reg_url, "race-srv", "alice").await;
-    let inv = run_hogman_json(
+    common::enroll_direct_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            "race-srv",
-            "--ttl-secs",
-            "3600",
-        ],
-        None,
-    )
-    .await;
-    let token = inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let join = run_hogman_json(
         &server_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            &reg_url,
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-server",
-            "--server",
-            "--no-service",
-            "--no-browser-setup",
-            "--stdin",
-        ],
-        Some(&format!("{token}\n")),
+        "race-srv",
+        &reg_url,
+        "bob",
+        "bob-server",
+        true,
+        false,
     )
     .await;
-    let verify_code = join["verify_code"].as_str().unwrap().to_owned();
-    run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "race-srv",
-            &verify_code,
-            "--yes",
-            "--confirm-server",
-        ],
-        None,
-    )
-    .await;
+    {
+        let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
+        srv_store
+            .mutate_pen_atomic(&pen.group_id, |r| {
+                r.is_host = true;
+                Ok(())
+            })
+            .unwrap();
+    }
 
     // Stage real owner_key + owner_kem_key in server_dir's pending slots so a buggy
     // reconcile_staged_pending_owner_keys call would promote them.

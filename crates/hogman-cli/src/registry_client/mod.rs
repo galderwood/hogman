@@ -10,8 +10,7 @@
 //!   single-use hex nonce, and BLAKE3 body hash.
 
 mod client;
-mod doors;
-mod invites;
+mod pobox;
 mod types;
 mod wire;
 
@@ -21,15 +20,13 @@ mod tests;
 use std::time::Duration;
 
 pub use client::RegistryClient;
-pub use doors::{
-    DoorHeartbeatResponse, DoorKnockView, JoinerKnockStatus, OpenDoorResponse, PublicDoorInfo,
-    SubmitDoorKnockCommitResponse,
+pub use pobox::{
+    PoboxDirectBatchResponse, PoboxDirectRejection, PoboxOpenDoorResponse, RegistrySseEvent,
 };
 pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
-    ListHostSharesResponse, PendingDeviceAddInviteItem, PutHostSharesResponse,
-    RegisterInviteResponse, RegistryClientError, Result, StoredEntry, StoredHostSharesItem,
-    WrapUpload,
+    ListHostSharesResponse, PutHostSharesResponse, RegistryClientError, Result, StoredEntry,
+    StoredHostSharesItem, WrapUpload,
 };
 pub use wire::{canonical_request_auth_message, normalized_url_authority, redact_invite_tokens};
 

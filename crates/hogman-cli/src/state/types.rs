@@ -108,6 +108,9 @@ pub enum KeyKind {
     DeviceHybridKemKey,
     /// Per-pen 32-byte Group Metadata Key (`GMK`), stored `0600` in keychain and wiped on quarantine.
     PenGroupMetadataKey,
+    /// Ephemeral per-door hybrid `X25519 + ML-KEM-768` decapsulation keypair and
+    /// registry-invisible `door_secret`, wiped on close or startup sweep after expiry.
+    DoorHybridKem,
 }
 
 /// Exact serialized byte length of a persisted [`HybridKemKeyPair`]:
@@ -159,11 +162,13 @@ pub fn decode_hybrid_kem_keypair(bytes: &[u8]) -> Result<HybridKemKeyPair> {
     )?)
 }
 
-/// Keychain storage slot identifier scoping keys by kind and pen `GroupId`.
+/// Keychain storage slot identifier scoping keys by kind, pen `GroupId`, or PO Box `door_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeychainSlot {
     pub kind: KeyKind,
     pub group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_id: Option<[u8; 16]>,
 }
 
 impl KeychainSlot {
@@ -172,6 +177,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::OwnerSigningKey,
             group_id: Some(group_id),
+            door_id: None,
         }
     }
 
@@ -180,6 +186,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::PendingOwnerSigningKey,
             group_id: Some(group_id),
+            door_id: None,
         }
     }
 
@@ -189,6 +196,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::OwnerHybridKemKey,
             group_id: Some(group_id),
+            door_id: None,
         }
     }
 
@@ -197,6 +205,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::PendingOwnerHybridKemKey,
             group_id: Some(group_id),
+            door_id: None,
         }
     }
 
@@ -205,6 +214,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::DeviceTransportMasterSeed,
             group_id: None,
+            door_id: None,
         }
     }
 
@@ -213,6 +223,7 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::DeviceHybridKemKey,
             group_id: Some(group_id),
+            door_id: None,
         }
     }
 
@@ -221,6 +232,16 @@ impl KeychainSlot {
         Self {
             kind: KeyKind::PenGroupMetadataKey,
             group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Slot for an ephemeral PO Box public door's hybrid KEM keypair and local `door_secret`.
+    pub const fn door_hybrid_kem(door_id: [u8; 16]) -> Self {
+        Self {
+            kind: KeyKind::DoorHybridKem,
+            group_id: None,
+            door_id: Some(door_id),
         }
     }
 
@@ -234,10 +255,12 @@ impl KeychainSlot {
             KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
             KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
             KeyKind::PenGroupMetadataKey => "pen-gmk",
+            KeyKind::DoorHybridKem => "door-hybrid-kem",
         };
-        match self.group_id {
-            Some(gid) => format!("{prefix}-{}", gid.to_hex()),
-            None => prefix.to_string(),
+        match (self.group_id, self.door_id) {
+            (Some(gid), _) => format!("{prefix}-{}", gid.to_hex()),
+            (None, Some(did)) => format!("{prefix}-{}", hex::encode(did)),
+            (None, None) => prefix.to_string(),
         }
     }
 }

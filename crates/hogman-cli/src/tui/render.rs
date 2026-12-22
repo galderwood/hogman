@@ -165,7 +165,12 @@ fn render_top_bar(
     ];
 
     let is_owner = state.is_active_pen_owner();
-    let pending_count = state.snapshot.pending_approvals.len();
+    let pending_count = state
+        .active_pen
+        .as_deref()
+        .and_then(|slug| state.snapshot.pending_approvals_by_pen.get(slug))
+        .copied()
+        .unwrap_or(0);
     if is_owner && pending_count > 0 {
         line1_spans.push(Span::styled(
             format!(" · {pending_count} pending"),
@@ -229,11 +234,7 @@ fn build_pen_switcher_line<'a>(
                 .pending_approvals_by_pen
                 .get(&pen.pen_slug)
                 .copied()
-                .unwrap_or(if is_active {
-                    state.snapshot.pending_approvals.len()
-                } else {
-                    0
-                })
+                .unwrap_or(0)
         } else {
             0
         };
@@ -587,14 +588,6 @@ fn render_prompt_bar(
     }
 
     let (prompt_label, prompt_style) = match state.pending_confirm.as_ref() {
-        Some(PendingConfirmation::Approve {
-            require_server_word: true,
-            ..
-        }) => ("type SERVER> ", theme.err()),
-        Some(PendingConfirmation::Approve {
-            require_server_word: false,
-            ..
-        }) => ("approve [y/N]> ", theme.warn()),
         Some(PendingConfirmation::Kick { .. }) => ("kick [KICK/y/N]> ", theme.err()),
         Some(PendingConfirmation::DoorKnock { .. }) => {
             ("door [last 3 SAS / n=cancel]> ", theme.warn())

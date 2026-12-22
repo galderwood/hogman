@@ -20,7 +20,7 @@ use hogman_dag::{
 use crate::registry_client::RegistryClient;
 use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
 
-use super::approve::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
+use super::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::load_or_hydrate_directory;
 use super::membership::format_device_fingerprint;
 use super::sync::sync_authority_state_from_registry;

@@ -249,17 +249,68 @@ fn canonicalize_value_inner(value: Value, require_int_keys: bool, depth: usize) 
     }
 }
 
+fn cbor_arg_header_len(arg: u64) -> usize {
+    match arg {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+/// Computes the exact (for canonical values) or tight upper-bound RFC 8949 encoded byte length
+/// of `value` using saturating arithmetic, so serialization buffers can be pre-allocated without
+/// reallocations that could leave partial plaintext fragments on freed heap slabs.
+pub fn estimate_cbor_size(value: &Value) -> usize {
+    match value {
+        Value::Integer(int) => {
+            let v = i128::from(*int);
+            if v >= 0 {
+                u64::try_from(v).map_or(9, cbor_arg_header_len)
+            } else {
+                u64::try_from((-1i128).saturating_sub(v)).map_or(9, cbor_arg_header_len)
+            }
+        }
+        Value::Bytes(b) => cbor_arg_header_len(b.len() as u64).saturating_add(b.len()),
+        Value::Text(s) => cbor_arg_header_len(s.len() as u64).saturating_add(s.len()),
+        Value::Array(items) => items
+            .iter()
+            .fold(cbor_arg_header_len(items.len() as u64), |acc, item| {
+                acc.saturating_add(estimate_cbor_size(item))
+            }),
+        Value::Map(entries) => {
+            entries
+                .iter()
+                .fold(cbor_arg_header_len(entries.len() as u64), |acc, (k, v)| {
+                    acc.saturating_add(estimate_cbor_size(k))
+                        .saturating_add(estimate_cbor_size(v))
+                })
+        }
+        Value::Tag(tag, inner) => {
+            cbor_arg_header_len(*tag).saturating_add(estimate_cbor_size(inner))
+        }
+        Value::Bool(_) | Value::Null => 1,
+        Value::Float(_) => 9,
+        // `ciborium::Value` is `#[non_exhaustive]`; exotic simple values are rejected by
+        // domain decoders and fall back to a 1-byte estimate here.
+        _ => 1,
+    }
+}
+
 fn serialize_raw_value(value: &Value) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    ciborium::ser::into_writer(value, &mut buf)
+    let mut buf = Zeroizing::new(Vec::with_capacity(estimate_cbor_size(value)));
+    ciborium::ser::into_writer(value, &mut *buf)
         .map_err(|e| DagError::CanonicalCbor(format!("CBOR serialization failed: {e}")))?;
-    Ok(buf)
+    Ok(std::mem::take(&mut *buf))
 }
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes.
 pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
-    let canon = canonicalize_value(value.clone(), false)?;
-    serialize_raw_value(&canon)
+    let mut canon = canonicalize_value(value.clone(), false)?;
+    let res = serialize_raw_value(&canon);
+    zeroize_cbor_value(&mut canon);
+    res
 }
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
@@ -510,4 +561,68 @@ pub fn expect_array(value: &Value) -> Result<&[Value]> {
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| DagError::CanonicalCbor("expected CBOR array".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_cbor_size_matches_canonical_encoding() {
+        let samples = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            cbor_u64(0),
+            cbor_u64(23),
+            cbor_u64(24),
+            cbor_u64(0xff),
+            cbor_u64(0x100),
+            cbor_u64(0xffff),
+            cbor_u64(0x1_0000),
+            cbor_u64(u32::MAX as u64),
+            cbor_u64(u32::MAX as u64 + 1),
+            cbor_u64(u64::MAX),
+            cbor_i64(-1),
+            cbor_i64(-24),
+            cbor_i64(-25),
+            cbor_i64(-256),
+            cbor_i64(-257),
+            cbor_i64(-65536),
+            cbor_i64(-65537),
+            cbor_i64(i64::MIN),
+            cbor_bytes(vec![]),
+            cbor_bytes(vec![0xaa; 23]),
+            cbor_bytes(vec![0xbb; 24]),
+            cbor_bytes(vec![0xcc; 300]),
+            cbor_text(""),
+            cbor_text("hello world"),
+            cbor_text("x".repeat(40)),
+            Value::Array(vec![cbor_u64(1), cbor_text("abc"), cbor_bytes(vec![9; 30])]),
+            Value::Map(vec![
+                (cbor_u64(1), cbor_u64(100)),
+                (cbor_u64(2), cbor_bytes(vec![1; 44 * 1024])),
+                (
+                    cbor_u64(24),
+                    Value::Array(vec![Value::Bool(true), Value::Null]),
+                ),
+            ]),
+        ];
+
+        for v in samples {
+            let encoded = encode_canonical_value(&v).unwrap();
+            assert_eq!(estimate_cbor_size(&v), encoded.len(), "mismatch for {v:?}");
+        }
+
+        // Verify Tag and Float upper bounds against raw ciborium output.
+        let tagged = Value::Tag(42, Box::new(cbor_u64(7)));
+        let mut raw = Vec::new();
+        ciborium::ser::into_writer(&tagged, &mut raw).unwrap();
+        assert_eq!(estimate_cbor_size(&tagged), raw.len());
+
+        let float = Value::Float(1.5);
+        let mut raw_f = Vec::new();
+        ciborium::ser::into_writer(&float, &mut raw_f).unwrap();
+        assert!(estimate_cbor_size(&float) >= raw_f.len());
+    }
 }

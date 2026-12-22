@@ -185,7 +185,15 @@ pub(crate) fn format_concise_auto_setup_lines(info_lines: &[String]) -> Vec<Stri
     out
 }
 
-/// Guarded production entry point called after `hogman init` or `hogman join`.
+/// Returns `true` when post-enrollment auto-service setup is permitted for this invocation.
+pub(super) fn is_auto_service_enabled(ctx: &CliContext, no_service: bool) -> bool {
+    ctx.using_default_state_dir
+        && !no_service
+        && !env_var_truthy("HOGMAN_NO_SERVICE")
+        && ctx.config.auto_service_enabled()
+}
+
+/// Guarded production entry point called after `hogman init` or `hogman knock`.
 ///
 /// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
 /// is overridden, `--offline` or `--no-service` is passed, or `HOGMAN_NO_SERVICE=1` is set.

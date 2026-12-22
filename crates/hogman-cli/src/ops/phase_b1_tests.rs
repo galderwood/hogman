@@ -8,28 +8,40 @@ use std::path::PathBuf;
 use url::Url;
 
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareKind, HybridKemKeyPair, InviteSubmission,
-    InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
-    WrapAlg, compute_key_commit, encrypt_directory, parse_invite_token, sign_device_pop, wrap_gmk,
+    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind,
+    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
+    sign_device_pop, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    ApproveCommitOptions, DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, LocalIdentityHeaderConfig,
-    LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
-    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
-    TargetValidationPolicy, commit_approve_invite_with_options, create_device_add_invite,
-    create_invite, load_or_init_master_seed, parse_pen_target, prepare_approve_invite,
-    publish_host_share, remove_host_share, resolve_game_share, resolve_target_devices,
-    store_device_hybrid_kem, store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs,
-    validate_folder_target, validate_game_target, validate_web_target,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalIdentityHeaderConfig, LocalSetCookieGuardMode,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget, PublishHostShareRequest,
+    PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch, TargetValidationPolicy,
+    load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target, publish_host_share,
+    remove_host_share, resolve_game_share, resolve_target_devices, store_device_hybrid_kem,
+    store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs, validate_folder_target,
+    validate_game_target, validate_web_target,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
+    LocalFileKeychain, PenClientRecord,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ApproveCommitOptions {
+    no_auto_renew: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ApproveInviteOutcome {
+    auto_cert_grant_id: Option<GrantId>,
+    auto_renew_enabled: bool,
+}
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
@@ -207,20 +219,17 @@ impl LivePenFixture {
         is_server: bool,
         _for_handle: Option<&str>,
         opts: ApproveCommitOptions,
-    ) -> (
-        PathBuf,
-        hogman_dag::Ed25519PublicKey,
-        crate::ops::ApproveInviteOutcome,
-    ) {
+    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
-
-        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 600, false, true)
-            .await
+        let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
+        let mut state = owner_store
+            .load_pen_authority_log(&self.group_id)
+            .unwrap()
             .unwrap();
-        let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
         let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
         let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
@@ -229,36 +238,144 @@ impl LivePenFixture {
         let dev_kem = HybridKemKeyPair::generate().unwrap();
         store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
-
-        let meta = InviteSubmissionMeta::new(handle, device_name, is_server).unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
-            self.owner_sk.public_key(),
-            inv.invite_id,
-            &dev_sk,
-            SigAlg::Ed25519,
-            dev_ek,
-            &meta,
+        let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
+        let wrap = wrap_gmk(
+            &gmk,
+            &dev_ek,
+            &self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            &dev_pk,
         )
         .unwrap();
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
+        let add = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: self.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: dev_ek,
+                device_pop: pop,
+                is_host: is_server,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&self.owner_sk)
+        .unwrap();
+        state.apply_entry(add.clone(), None).unwrap();
         client
-            .submit_invite(
+            .append_entry(&self.owner_sk, &self.group_id, &add, None, &[])
+            .await
+            .unwrap();
+
+        let mut auto_cert_grant_id = None;
+        let mut auto_renew_enabled = false;
+        let mut new_auto_grant = None;
+        if is_server {
+            let now_unix = unix_now_secs();
+            let grant_id = GrantId::generate().unwrap();
+            let expires_at_unix =
+                now_unix.saturating_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
+            let ns1_grant_sig = sign_acme_root_grant(
+                &self.owner_sk,
                 &self.group_id,
-                &inv.invite_id,
-                &secret.submit_token(),
-                &cbor,
+                state.owner_epoch(),
+                &grant_id,
+                &dev_pk,
+                expires_at_unix,
+            );
+            let grant = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: self.owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: dev_pk,
+                    expires_at_unix,
+                    ns1_grant_sig,
+                }),
+            }
+            .sign(&self.owner_sk)
+            .unwrap();
+            state.apply_entry(grant.clone(), None).unwrap();
+            client
+                .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
+                .await
+                .unwrap();
+            auto_cert_grant_id = Some(grant_id);
+            if !opts.no_auto_renew {
+                auto_renew_enabled = true;
+                new_auto_grant = Some(AutoRenewGrantRecord {
+                    grant_id,
+                    host_pubkey: dev_pk,
+                    scope: AutoRenewScope::RootPen,
+                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
+                    last_renewed_at_unix: now_unix,
+                    expires_at_unix,
+                });
+            }
+        }
+
+        let mut dir = owner_rec.directory.clone().unwrap();
+        dir.members.insert(
+            dev_pk,
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: device_name.to_owned(),
+            },
+        );
+        let dir_seq = owner_rec.directory_seq + 1;
+        let signed_dir = hogman_dag::SignedDirectorySnapshot::sign(
+            &self.owner_sk,
+            self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            dir_seq,
+            &gmk,
+            &dir,
+        )
+        .unwrap();
+        client
+            .put_directory(
+                &self.group_id,
+                &self.owner_sk,
+                &signed_dir.to_canonical_cbor().unwrap(),
             )
             .await
+            .unwrap();
+        owner_store.save_pen_authority_log(&state).unwrap();
+        owner_store
+            .mutate_pen_atomic(&self.group_id, |r| {
+                r.record_verified_authority_head(&state);
+                r.directory = Some(dir);
+                r.directory_seq = dir_seq;
+                if let Some(g) = new_auto_grant.clone() {
+                    r.auto_renew_grants.push(g);
+                }
+                Ok(())
+            })
             .unwrap();
 
         let mut dev_store = ClientStore::open(dev_dir.clone()).unwrap();
         let mut dev_rec = PenClientRecord::new_joined_pin(
             self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
+            owner_rec.genesis_hash,
             self.owner_sk.public_key(),
             dev_pk,
         );
@@ -267,27 +384,18 @@ impl LivePenFixture {
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        let prepared = prepare_approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            &inv.invite_id.to_hex(),
-            None,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let outcome =
-            commit_approve_invite_with_options(&mut owner_store, &owner_kc, &prepared, &opts, true)
-                .await
-                .unwrap();
-
         sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
             .await
             .unwrap();
 
-        (dev_dir, dev_pk, outcome)
+        (
+            dev_dir,
+            dev_pk,
+            ApproveInviteOutcome {
+                auto_cert_grant_id,
+                auto_renew_enabled,
+            },
+        )
     }
 
     async fn shutdown(self) {
@@ -1256,94 +1364,29 @@ impl crate::cli::ApprovePromptIo for OpsScriptedIo {
 }
 
 impl LivePenFixture {
-    /// Adds a secondary device to an existing enrolled member via the real v0.2.2 `device add`
-    /// flow (`create_device_add_invite` -> `submit_invite` -> owner `approve`).
     async fn enroll_additional_device(
         &self,
         requester_dir: &std::path::Path,
         name: &str,
         device_name: &str,
-    ) -> (
-        PathBuf,
-        hogman_dag::Ed25519PublicKey,
-        crate::ops::ApproveInviteOutcome,
-    ) {
-        // Ensure requester is synced so it has the latest verified directory (`owner_ek`).
-        {
-            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
-            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
-            let _ = sync_pen_once(&mut req_store, &req_kc, "myfarm", None, false, true)
-                .await
-                .unwrap();
-        }
-        let dev_add_inv = {
-            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
-            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
-            create_device_add_invite(&mut req_store, &req_kc, "myfarm", 600, true)
-                .await
-                .unwrap()
-        };
-        let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
-        let dev_dir = self._root.join(name);
-        std::fs::create_dir_all(&dev_dir).unwrap();
-        let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
-        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
-        let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
-        let dev_pk = dev_sk.public_key();
-        let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
-        let meta =
-            InviteSubmissionMeta::new(DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, device_name, false)
-                .unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            self.group_id,
-            self.registry
-                .authority_state(self.group_id)
-                .unwrap()
-                .genesis_hash(),
-            self.owner_sk.public_key(),
-            dev_add_inv.invite_id,
-            &dev_sk,
-            SigAlg::Ed25519,
-            dev_kem.public_key().unwrap(),
-            &meta,
-        )
-        .unwrap();
-        RegistryClient::new(self.reg_url.clone(), true)
-            .unwrap()
-            .submit_invite(
-                &self.group_id,
-                &dev_add_inv.invite_id,
-                &secret.submit_token(),
-                &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
-        let prepared = prepare_approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            &dev_add_inv.invite_id.to_hex(),
-            None,
+    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
+        let req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
+        let req_rec = req_store.get_pen(&self.group_id).unwrap();
+        let handle = req_rec
+            .directory
+            .as_ref()
+            .and_then(|d| d.members.get(&req_rec.device_pubkey))
+            .map(|p| p.handle.clone())
+            .expect("requester handle in directory");
+        self.enroll_device(
+            name,
+            &handle,
+            device_name,
             false,
-            true,
+            None,
+            ApproveCommitOptions::default(),
         )
         .await
-        .unwrap();
-        let out = commit_approve_invite_with_options(
-            &mut owner_store,
-            &owner_kc,
-            &prepared,
-            &ApproveCommitOptions::default(),
-            true,
-        )
-        .await
-        .unwrap();
-        (dev_dir, dev_pk, out)
     }
 }
 
@@ -2049,170 +2092,6 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
             .is_none()
     );
     registry2.shutdown().await;
-}
-
-/// Lows:
-/// 1. `approve` for a member device-add invite includes `stolen_device_warning: Some(...)` while
-///    a standard invite leaves `stolen_device_warning: None`.
-/// 2. `verify_device_add_item` rejects envelopes with `expires_at_unix > now + MAX_INVITE_TTL_SECS`
-///    or `<= now`.
-#[tokio::test]
-async fn low_device_add_approve_includes_stolen_device_warning_and_enforces_expiry_ttl_cap() {
-    let fx = LivePenFixture::setup(false).await;
-    let (alice1_dir, alice1_pk, std_approve_out) = fx
-        .enroll_device(
-            "alice1",
-            "alice",
-            "alice-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    assert!(
-        std_approve_out.stolen_device_warning.is_none(),
-        "standard owner invite must not carry stolen_device_warning"
-    );
-
-    // Sync alice1 so it learns owner_ek and can initiate `device add`.
-    {
-        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-        let _ = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
-            .await
-            .unwrap();
-    }
-
-    // 1. Real device-add flow -> `commit_approve_invite_with_options` MUST set `stolen_device_warning`!
-    let dev_add_inv = {
-        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-        create_device_add_invite(&mut s1, &kc1, "myfarm", 600, true)
-            .await
-            .unwrap()
-    };
-    let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
-    let alice2_dir = fx._root.join("alice2-devadd");
-    std::fs::create_dir_all(&alice2_dir).unwrap();
-    let alice2_kc = LocalFileKeychain::open(alice2_dir.join("keys")).unwrap();
-    let alice2_seed = load_or_init_master_seed(&alice2_kc).unwrap();
-    let alice2_sk = hogman_dag::derive_pen_transport_key(&alice2_seed, &fx.group_id);
-    let alice2_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&alice2_kc, fx.group_id, &alice2_kem).unwrap();
-    let meta = InviteSubmissionMeta::new(
-        DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-        "alice-phone",
-        false,
-    )
-    .unwrap();
-    let sub = InviteSubmission::create(
-        &secret,
-        fx.group_id,
-        fx.registry
-            .authority_state(fx.group_id)
-            .unwrap()
-            .genesis_hash(),
-        fx.owner_sk.public_key(),
-        dev_add_inv.invite_id,
-        &alice2_sk,
-        SigAlg::Ed25519,
-        alice2_kem.public_key().unwrap(),
-        &meta,
-    )
-    .unwrap();
-    RegistryClient::new(fx.reg_url.clone(), true)
-        .unwrap()
-        .submit_invite(
-            &fx.group_id,
-            &dev_add_inv.invite_id,
-            &secret.submit_token(),
-            &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let prepared = prepare_approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        &dev_add_inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let approved = commit_approve_invite_with_options(
-        &mut owner_store,
-        &owner_kc,
-        &prepared,
-        &ApproveCommitOptions::default(),
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(
-        approved.stolen_device_warning.is_some(),
-        "device-add approve JSON outcome MUST include stolen_device_warning"
-    );
-
-    // 2. Envelope expiry cap (`expires_at_unix > now + MAX_INVITE_TTL_SECS`) rejected fail-closed!
-    let now = unix_now_secs();
-    let owner_kem = crate::ops::load_owner_kem_keypair(&owner_kc, fx.group_id).unwrap();
-    let owner_ek = owner_kem.public_key().unwrap();
-    let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_ek).unwrap();
-    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-    let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
-    let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &fx.group_id);
-    assert_eq!(alice1_sk.public_key(), alice1_pk);
-
-    let bad_secrets = hogman_dag::DeviceAddOwnerSecrets {
-        bind_key: *secret.bind_key().as_bytes(),
-        invite_meta_key: secret.meta_key(),
-    };
-    let oversized_env = hogman_dag::seal_device_add_envelope(
-        &bad_secrets,
-        &owner_ek,
-        &owner_ek_hash,
-        fx.group_id,
-        1,
-        dev_add_inv.invite_id,
-        &alice1_sk,
-        now + hogman_dag::MAX_INVITE_TTL_SECS + 3_600,
-    )
-    .unwrap();
-    let bad_item = crate::registry_client::PendingDeviceAddInviteItem {
-        invite_id: dev_add_inv.invite_id,
-        requester_device_pubkey: alice1_pk,
-        sealed_device_add_envelope_cbor: hogman_dag::CanonicalCbor::to_canonical_cbor(
-            &oversized_env,
-        )
-        .unwrap(),
-        step2_submission_cbor: Some(hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap()),
-        expires_at_unix: now + 600,
-    };
-    let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
-    let state = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    let dir = rec.directory.as_ref().unwrap();
-    let cap_err = match crate::ops::approve::verify_device_add_item(
-        &rec, &state, dir, &owner_kem, &bad_item, now,
-    ) {
-        Ok(_) => {
-            panic!("device-add envelope exceeding MAX_INVITE_TTL_SECS must be rejected fail-closed")
-        }
-        Err(err) => err,
-    };
-    assert!(
-        cap_err.to_string().contains("exceeds maximum TTL"),
-        "expected TTL cap error, got: {cap_err}"
-    );
-
-    fx.shutdown().await;
 }
 
 /// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
@@ -3491,19 +3370,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
 async fn low_v021_joiner_device_name_error_and_kick_all_fails_closed_on_missing_owner_handle() {
     use hogman_dag::{CanonicalCbor, SignedDirectorySnapshot};
 
-    // 1. Actionable v0.2.1 joiner submission device-name errors (invalid chars AND non-canonical case).
-    for bad_name in ["Alice's MacBook Pro", "My-Laptop"] {
-        let err = crate::ops::approve::validate_owner_ingested_device_name(bad_name)
-            .expect_err("non-v0.2.2 device name must fail closed");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("does not meet v0.2.2 naming rules (lowercase letters, digits, hyphens, max 32 chars)")
-                && msg.contains("ask them to upgrade Hogman or re-join with --device-name <name>"),
-            "expected actionable v0.2.1 joiner error for {bad_name:?}, got: {msg}"
-        );
-    }
-
-    // 2. `kick --all` MUST fail closed when owner's own handle is missing from the directory!
+    // 1. `kick --all` MUST fail closed when owner's own handle is missing from the directory!
     let fx = LivePenFixture::setup(false).await;
     let (a1_dir, _a1_pk, _) = fx
         .enroll_device(
@@ -4032,205 +3899,6 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         !rec_after_kick.notified_member_devices.contains(&alice2_pk),
         "Low 1: revoked device pubkey must be pruned from notified_member_devices"
     );
-
-    fx.shutdown().await;
-}
-
-/// Low 4 regression: legacy v0.2.1 invite submissions with non-canonical device names remain
-/// visible in `list_verified_pending_approvals` and interactive `hogman approve` with actionable
-/// upgrade guidance, while refusing approval via interactive mode, verify code, `--device`,
-/// `--invite-id`, and direct commit.
-#[tokio::test]
-async fn low4_legacy_v021_non_canonical_device_name_visible_in_pending_list_and_refused() {
-    use hogman_dag::{
-        CanonicalCbor, InviteSecret, InviteSubmission, InviteSubmissionMeta,
-        derive_invite_verify_code, format_verify_code,
-    };
-
-    let fx = LivePenFixture::setup(false).await;
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-
-    let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 3600, false, true)
-        .await
-        .unwrap();
-    let secret = InviteSecret::from_token_string(&inv.invite_token_oob).unwrap();
-
-    // Simulate a legacy v0.2.1 joiner submitting a non-canonical device_name ("Bob's MacBook Pro").
-    let bob_sk = Ed25519SecretKey::generate().unwrap();
-    let bob_pk = bob_sk.public_key();
-    let bob_kem = HybridKemKeyPair::generate().unwrap();
-    let bob_ek = bob_kem.public_key().unwrap();
-    let legacy_meta = InviteSubmissionMeta {
-        handle: "bob".to_owned(),
-        device_name: "Bob's MacBook Pro".to_owned(),
-        requested_server: false,
-    };
-    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
-    let submission = InviteSubmission::create(
-        &secret,
-        fx.group_id,
-        owner_rec.genesis_hash,
-        owner_rec.genesis_pk_owner,
-        inv.invite_id,
-        &bob_sk,
-        SigAlg::Ed25519,
-        bob_ek,
-        &legacy_meta,
-    )
-    .unwrap();
-    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
-    reg_client
-        .submit_invite(
-            &fx.group_id,
-            &inv.invite_id,
-            &secret.submit_token(),
-            &submission.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // 1. `list_verified_pending_approvals` MUST keep the submission visible with the exact reason!
-    let listed =
-        crate::ops::list_verified_pending_approvals(&mut owner_store, &owner_kc, "myfarm", true)
-            .await
-            .unwrap();
-    assert_eq!(
-        listed.len(),
-        1,
-        "Low 4: legacy v0.2.1 submission must not be silently dropped"
-    );
-    assert_eq!(listed[0].handle, "bob");
-    assert_eq!(listed[0].device_name, "Bob's MacBook Pro");
-    assert_eq!(
-        listed[0].unapprovable_reason.as_deref(),
-        Some(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON)
-    );
-
-    // 2. Direct `commit_approve_invite_with_options` MUST refuse to approve it!
-    let commit_err = crate::ops::commit_approve_invite_with_options(
-        &mut owner_store,
-        &owner_kc,
-        &listed[0],
-        &ApproveCommitOptions::default(),
-        true,
-    )
-    .await
-    .expect_err("Low 4: committing a non-approvable legacy submission must fail closed");
-    assert!(
-        commit_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected commit error: {commit_err}"
-    );
-
-    // 3. Interactive `hogman approve` listing MUST display the submission with actionable guidance
-    //    and refuse approval!
-    let mut interactive_io = OpsScriptedIo::new([]);
-    let interactive_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        true,
-        &mut interactive_io,
-    )
-    .await
-    .expect_err("Low 4: interactive approve with only legacy submission must refuse approval");
-    assert!(
-        interactive_io.output.contains("Bob's MacBook Pro")
-            && interactive_io
-                .output
-                .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "Low 4: interactive pending list must show legacy submission and guidance, got:\n{}",
-        interactive_io.output
-    );
-    assert!(
-        interactive_err.to_string().contains("no approvable"),
-        "unexpected interactive error: {interactive_err}"
-    );
-
-    // 4. Targeting by verify code, `--device`, or `--invite-id` MUST all refuse approval!
-    let code = derive_invite_verify_code(&secret.bind_key(), &bob_pk, "bob", false);
-    let mut code_io = OpsScriptedIo::new([]);
-    let code_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        Some(format_verify_code(code)),
-        None,
-        None,
-        None,
-        true,
-        false,
-        false,
-        &mut code_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by verify code must fail closed");
-    assert!(
-        code_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected code error: {code_err}"
-    );
-
-    let mut dev_io = OpsScriptedIo::new([]);
-    let dev_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        None,
-        None,
-        Some(bob_pk.to_hex()),
-        None,
-        true,
-        false,
-        false,
-        &mut dev_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by --device must fail closed");
-    assert!(
-        dev_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected --device error: {dev_err}"
-    );
-
-    let mut inv_io = OpsScriptedIo::new([]);
-    let inv_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        Some(format_verify_code(code)),
-        Some(inv.invite_id.to_hex()),
-        None,
-        None,
-        true,
-        false,
-        false,
-        &mut inv_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by --invite-id must fail closed");
-    assert!(
-        inv_err.to_string().contains("v0.2.2 naming rules"),
-        "unexpected --invite-id error: {inv_err}"
-    );
-
-    // Confirm Bob was NEVER added to Layer-0 active_devices.
-    let st_final = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(!st_final.active_devices().contains_key(&bob_pk));
 
     fx.shutdown().await;
 }

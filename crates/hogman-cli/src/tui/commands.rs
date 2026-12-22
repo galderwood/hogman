@@ -7,18 +7,16 @@
 
 use std::path::Path;
 
-use hogman_dag::{DOOR_DEFAULT_TTL_SECS, format_device_name_for_render, parse_door_duration};
+use hogman_dag::format_device_name_for_render;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::cli::render_status_plain;
 use crate::config::HogmanConfig;
 use crate::doctor::{CheckStatus, DoctorConfig, run_doctor};
+use crate::ops::pobox_door::{DEFAULT_POBOX_DOOR_TTL_SECS, parse_pobox_door_ttl};
 use crate::ops::{
-    ApproveCommitOptions, PenTarget, PreparedApproveInvite, PublishHostShareRequest,
-    ResolvedDeviceCandidate, ResolvedDeviceMatch, SAS_VERIFY_CODE_WARNING,
-    commit_approve_invite_with_options, kick_devices, list_verified_pending_approvals,
-    prepare_approve_invite_with_options, prepare_kick_targets_with_owner_info, publish_host_share,
-    remove_host_share, sync_pen_once,
+    PenTarget, PublishHostShareRequest, ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
+    prepare_kick_targets_with_owner_info, publish_host_share, remove_host_share, sync_pen_once,
 };
 use crate::service::ServiceEnv;
 use crate::state::{ClientStore, LocalFileKeychain};
@@ -75,7 +73,6 @@ pub enum SlashCommand {
 /// Evaluated response to an active [`PendingConfirmation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
-    Approve { confirmed: bool },
     Kick { confirmed: bool },
     DoorKnock { knock_id: String, approved: bool },
 }
@@ -421,9 +418,9 @@ fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
     let max_duration_secs = if no_timeout {
         None
     } else if let Some(ref raw) = duration {
-        Some(parse_door_duration(raw).map_err(|e| e.to_string())?)
+        Some(parse_pobox_door_ttl(Some(raw)).map_err(|e| e.to_string())? as u64)
     } else {
-        Some(DOOR_DEFAULT_TTL_SECS)
+        Some(DEFAULT_POBOX_DOOR_TTL_SECS as u64)
     };
     Ok(SlashCommand::Open { max_duration_secs })
 }
@@ -438,8 +435,6 @@ fn expected_sas_last_three(sas_code: &str) -> Option<String> {
 }
 
 /// Evaluates an operator's confirmation response strictly fail-closed:
-/// - `Approve { require_server_word: true }`: ONLY exact case-sensitive `"SERVER"` approves.
-/// - `Approve { require_server_word: false }`: `"y"` or `"yes"` (case-insensitive) approves.
 /// - `Kick`: exact `"KICK"`, or `"y"`/`"yes"` (case-insensitive), approves.
 /// - `DoorKnock`: ONLY the exact last 3 digits of `sas_code` approve (plain `y`/`yes` or wrong
 ///   digits never approve).
@@ -448,17 +443,6 @@ fn expected_sas_last_three(sas_code: &str) -> Option<String> {
 pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> ConfirmAction {
     let trimmed = raw_input.trim();
     match pending {
-        PendingConfirmation::Approve {
-            require_server_word,
-            ..
-        } => {
-            let confirmed = if *require_server_word {
-                trimmed == "SERVER"
-            } else {
-                trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
-            };
-            ConfirmAction::Approve { confirmed }
-        }
         PendingConfirmation::Kick { .. } => {
             let confirmed = trimmed == "KICK"
                 || trimmed.eq_ignore_ascii_case("y")
@@ -592,71 +576,6 @@ pub async fn execute_pending_confirmation(
     state.confirm_installed_at = None;
     let decision = evaluate_confirmation(&pending, raw_input);
     let outcome = match (pending, decision) {
-        (
-            PendingConfirmation::Approve { prepared, .. },
-            ConfirmAction::Approve { confirmed: true },
-        ) => {
-            let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-                Ok(s) => s,
-                Err(err) => {
-                    state.push_log(
-                        LogLevel::Error,
-                        format_safe_error("Failed opening store", err),
-                    );
-                    state.promote_queued_door_knock_at(std::time::Instant::now());
-                    return CommandOutcome::None;
-                }
-            };
-            let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-                Ok(k) => k,
-                Err(err) => {
-                    state.push_log(
-                        LogLevel::Error,
-                        format_safe_error("Failed opening keychain", err),
-                    );
-                    state.promote_queued_door_knock_at(std::time::Instant::now());
-                    return CommandOutcome::None;
-                }
-            };
-            state.in_flight_commit = Some("approve");
-            let commit_res = commit_approve_invite_with_options(
-                &mut store,
-                &keychain,
-                &prepared,
-                &ApproveCommitOptions::default(),
-                ctx.allow_insecure_http,
-            )
-            .await;
-            state.in_flight_commit = None;
-            match commit_res {
-                Ok(out) => {
-                    let role = if out.is_host { "SERVER" } else { "personal" };
-                    state.push_log(
-                        LogLevel::Ok,
-                        format!(
-                            "Approved '{}' device '{}' ({role}) in pen '{}' (seq={}, gmk_epoch={}).",
-                            sanitize_single_line(&out.handle),
-                            sanitize_single_line(&format_device_name_for_render(
-                                &out.device_name,
-                                &out.approved_device_pubkey
-                            )),
-                            sanitize_single_line(&out.pen_slug),
-                            out.entry_seq,
-                            out.gmk_epoch
-                        ),
-                    );
-                    CommandOutcome::RefreshSnapshot
-                }
-                Err(err) => {
-                    state.push_log(LogLevel::Error, format_safe_error("Approval failed", err));
-                    CommandOutcome::RefreshSnapshot
-                }
-            }
-        }
-        (PendingConfirmation::Approve { .. }, ConfirmAction::Approve { confirmed: false }) => {
-            state.push_log(LogLevel::Warn, "Approval canceled.");
-            CommandOutcome::None
-        }
         (
             PendingConfirmation::Kick {
                 pen_slug,
@@ -948,282 +867,25 @@ async fn execute_doctor(state: &mut TuiState, ctx: &CommandContext<'_>) -> Comma
     CommandOutcome::None
 }
 
-fn invite_id_prefix(invite_id_hex: &str) -> &str {
-    &invite_id_hex[..12.min(invite_id_hex.len())]
-}
-
-/// Formats one pending approval entry for `/approve list` matching the CLI listing format.
-///
-/// Security invariant: NEVER includes the 6-digit verify code in the output.
-pub fn format_pending_approval_list_line(item: &PreparedApproveInvite) -> String {
-    let role = if item.approved_is_host {
-        "SERVER"
-    } else {
-        "personal"
+async fn execute_approve_list(state: &mut TuiState, _ctx: &CommandContext<'_>) -> CommandOutcome {
+    let hint = match state.active_pen.as_deref() {
+        Some(slug) => format!(
+            "Run `hogman approve --pen {}` to review and approve pending PO Box requests.",
+            sanitize_single_line(slug)
+        ),
+        None => "Run `hogman approve` to review and approve pending PO Box requests.".to_owned(),
     };
-    let mut notes = String::new();
-    if item.is_door_vouched {
-        let req = item
-            .requester_device_name
-            .as_deref()
-            .map(sanitize_single_line)
-            .unwrap_or_else(|| "device".to_owned());
-        notes.push_str(&format!(" [DOOR-VOUCHED via {req}]"));
-    } else if item.is_device_add {
-        let req = item
-            .requester_device_name
-            .as_deref()
-            .map(sanitize_single_line)
-            .unwrap_or_else(|| "device".to_owned());
-        notes.push_str(&format!(" [DEVICE-ADD via {req}]"));
-    }
-    if item.handle_collision {
-        notes.push_str(" [HANDLE TAKEN]");
-    }
-    if item.device_name_collision {
-        notes.push_str(" [DEVICE NAME TAKEN]");
-    }
-    if let Some(ref reason) = item.unapprovable_reason {
-        notes.push_str(&format!(
-            " [NOT APPROVABLE: {}]",
-            sanitize_single_line(reason)
-        ));
-    }
-    let handle = sanitize_single_line(&item.handle);
-    let dev = sanitize_single_line(&format_device_name_for_render(
-        &item.device_name,
-        &item.submitter_device_pubkey,
-    ));
-    let invite_prefix = sanitize_single_line(invite_id_prefix(&item.invite_id_hex));
-    format!("  - handle={handle}{notes} | device={dev} | role={role} | invite={invite_prefix}")
-}
-
-/// Logs pending approval entries to `state` without revealing any 6-digit verify codes.
-pub fn log_pending_approval_list(state: &mut TuiState, items: &[PreparedApproveInvite]) {
-    state.push_log(
-        LogLevel::Info,
-        format!("Pending approvals ({}):", items.len()),
-    );
-    for item in items {
-        state.push_log(LogLevel::Warn, format_pending_approval_list_line(item));
-    }
-    state.push_log(LogLevel::Warn, format!("  {SAS_VERIFY_CODE_WARNING}"));
-}
-
-async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    match list_verified_pending_approvals(&mut store, &keychain, &pen_slug, ctx.allow_insecure_http)
-        .await
-    {
-        Ok(items) => {
-            if items.is_empty() {
-                state.push_log(
-                    LogLevel::Info,
-                    format!(
-                        "No pending approvals for pen '{}'.",
-                        sanitize_single_line(&pen_slug)
-                    ),
-                );
-            } else {
-                log_pending_approval_list(state, &items);
-            }
-            state.snapshot.pending_approvals = items;
-            state.snapshot.pending_approvals_warning = None;
-            CommandOutcome::None
-        }
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed listing pending approvals", err),
-            );
-            CommandOutcome::None
-        }
-    }
+    state.push_log(LogLevel::Info, hint);
+    CommandOutcome::None
 }
 
 async fn execute_approve_prepare(
     state: &mut TuiState,
     ctx: &CommandContext<'_>,
-    verify_code: &str,
-    allow_server: bool,
+    _verify_code: &str,
+    _allow_server: bool,
 ) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let pending_items = match list_verified_pending_approvals(
-        &mut store,
-        &keychain,
-        &pen_slug,
-        ctx.allow_insecure_http,
-    )
-    .await
-    {
-        Ok(items) => items,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed fetching pending approvals", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-
-    let target_code: u32 = match verify_code.parse() {
-        Ok(c) => c,
-        Err(_) => {
-            state.push_log(LogLevel::Error, "Invalid 6-digit verify code.");
-            return CommandOutcome::None;
-        }
-    };
-    let matches: Vec<_> = pending_items
-        .into_iter()
-        .filter(|it| !it.is_door_vouched && it.verify_code == target_code)
-        .collect();
-    if matches.is_empty() {
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "No pending approval matched verify code {}.",
-                sanitize_single_line(verify_code)
-            ),
-        );
-        return CommandOutcome::None;
-    }
-    if matches.len() > 1 {
-        state.push_log(
-            LogLevel::Error,
-            format!(
-                "Verify code {} matched {} submissions; use `hogman approve --invite-id <id>`.",
-                sanitize_single_line(verify_code),
-                matches.len()
-            ),
-        );
-        return CommandOutcome::None;
-    }
-    let matched = &matches[0];
-    if let Some(ref reason) = matched.unapprovable_reason {
-        state.push_log(LogLevel::Error, format_safe_error("Cannot approve", reason));
-        return CommandOutcome::None;
-    }
-    if matched.requested_server && !allow_server {
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "This request asks for SERVER privileges. Re-run `/approve {} --server` and confirm by typing SERVER.",
-                sanitize_single_line(verify_code)
-            ),
-        );
-        return CommandOutcome::None;
-    }
-
-    let prepared = match prepare_approve_invite_with_options(
-        &mut store,
-        &keychain,
-        &pen_slug,
-        &matched.invite_id_hex,
-        None,
-        false,
-        false,
-        ctx.allow_insecure_http,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Prepare approve failed", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-
-    let require_server_word = prepared.approved_is_host;
-    let role = if require_server_word {
-        "SERVER"
-    } else {
-        "personal"
-    };
-    let dev = sanitize_single_line(&format_device_name_for_render(
-        &prepared.device_name,
-        &prepared.submitter_device_pubkey,
-    ));
-    state.push_log(
-        LogLevel::Warn,
-        format!(
-            "Confirm approve: {} | handle={} | device={} | role={} | fp={}",
-            sanitize_single_line(&prepared.membership_label()),
-            sanitize_single_line(&prepared.handle),
-            dev,
-            role,
-            sanitize_single_line(&prepared.submitter_fingerprint)
-        ),
-    );
-    state.push_log(LogLevel::Warn, format!("  {SAS_VERIFY_CODE_WARNING}"));
-    if let Some(warning) = prepared.stolen_device_warning() {
-        state.push_log(
-            LogLevel::Warn,
-            format!("WARNING: {}", sanitize_single_line(&warning)),
-        );
-    }
-    if require_server_word {
-        state.push_log(
-            LogLevel::Warn,
-            "Type exact `SERVER` to confirm SERVER role approval, or anything else to cancel.",
-        );
-    } else {
-        state.push_log(
-            LogLevel::Info,
-            "Type `y` to confirm approval, or anything else to cancel.",
-        );
-    }
-    state.install_confirmation(PendingConfirmation::Approve {
-        prepared: Box::new(prepared),
-        require_server_word,
-    });
-    CommandOutcome::None
+    execute_approve_list(state, ctx).await
 }
 
 fn execute_share_list(state: &mut TuiState) {

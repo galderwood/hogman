@@ -5,8 +5,9 @@
 //! `event: host_shares`, or `event: resync`, this listener immediately wakes the per-pen
 //! reconciliation loop via [`tokio::sync::Notify`].
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -17,13 +18,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
 
-use hogman_dag::{Ed25519SecretKey, GroupId};
+use hogman_dag::{Ed25519SecretKey, GroupId, derive_pen_transport_key};
 
+use crate::ops;
 use crate::registry_client::{
-    HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP,
-    canonical_request_auth_message, normalized_url_authority,
+    HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RegistryClient,
+    RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
-use crate::state::validate_control_plane_url;
+use crate::state::{
+    ClientStore, LocalFileKeychain, sweep_expired_door_keys, validate_control_plane_url,
+};
 
 /// Hard upper bound on any single SSE line or event payload read from `/watch` (4 MiB).
 pub const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -179,10 +183,237 @@ pub(super) fn validate_sse_registry_url(
     Ok(())
 }
 
+const POBOX_WAKE_DIRECT: u8 = 0b01;
+const POBOX_WAKE_SHOUT: u8 = 0b10;
+
+/// PO Box lane wakeup classified from a signed SSE frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoboxWake {
+    Direct,
+    Shout,
+    Both,
+}
+
+impl PoboxWake {
+    const fn bits(self) -> u8 {
+        match self {
+            Self::Direct => POBOX_WAKE_DIRECT,
+            Self::Shout => POBOX_WAKE_SHOUT,
+            Self::Both => POBOX_WAKE_DIRECT | POBOX_WAKE_SHOUT,
+        }
+    }
+}
+
+/// Parses `pobox_direct`, `pobox_shout`, and `pobox_resync` SSE events and verifies
+/// `event.group_id == expected_group_id`. Returns `None` for non-messaging or mismatched events.
+pub(super) fn classify_pobox_wake(ev: &SseEvent, expected_group_id: &GroupId) -> Option<PoboxWake> {
+    let parsed = match RegistrySseEvent::parse(ev.event.as_deref(), &ev.data) {
+        Ok(Some(p)) => p,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(%err, "ignoring malformed PO Box SSE wake event");
+            return None;
+        }
+    };
+    if parsed.group_id() != *expected_group_id {
+        warn!(
+            expected = %expected_group_id.to_hex(),
+            actual = %parsed.group_id().to_hex(),
+            "ignoring PO Box SSE wake event with mismatched group_id"
+        );
+        return None;
+    }
+    match parsed {
+        RegistrySseEvent::PoboxDirect { .. } => Some(PoboxWake::Direct),
+        RegistrySseEvent::PoboxShout { .. } => Some(PoboxWake::Shout),
+        RegistrySseEvent::PoboxResync { .. } => Some(PoboxWake::Both),
+        RegistrySseEvent::PoboxDoorDrop { .. } | RegistrySseEvent::PoboxOwner { .. } => None,
+    }
+}
+
+/// Best-effort startup sweep deleting expired ephemeral `DoorHybridKem` keychain slots.
+/// Never panics or crashes the daemon on error.
+#[allow(dead_code)]
+pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, now_unix: i64) {
+    let store = match ClientStore::open(state_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(%err, "daemon startup door-key sweep: failed opening ClientStore");
+            return;
+        }
+    };
+    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+        Ok(kc) => kc,
+        Err(err) => {
+            warn!(%err, "daemon startup door-key sweep: failed opening LocalFileKeychain");
+            return;
+        }
+    };
+    match sweep_expired_door_keys(&store, &keychain, now_unix) {
+        Ok(0) => {}
+        Ok(swept) => debug!(swept, "daemon startup swept expired PO Box door keys"),
+        Err(err) => warn!(%err, "daemon startup door-key sweep failed"),
+    }
+}
+
+/// Best-effort handler for coalesced PO Box SSE wakeups (`pobox_direct`, `pobox_shout`,
+/// `pobox_resync`). Runs independently of Layer-0 sync and never stalls it.
+pub(super) async fn handle_pobox_wake(
+    state_dir: &std::path::Path,
+    group_id: &GroupId,
+    registry_url: &Url,
+    allow_insecure_http: bool,
+    wake: PoboxWake,
+) {
+    let store = match ClientStore::open(state_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed opening ClientStore");
+            return;
+        }
+    };
+    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+        Ok(kc) => kc,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed opening LocalFileKeychain");
+            return;
+        }
+    };
+    let state = match store.load_pen_authority_log_readonly(group_id) {
+        Ok(Some(st)) => st,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed loading authority log");
+            return;
+        }
+    };
+    let master_seed = match ops::load_master_seed_readonly(&keychain) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing master seed");
+            return;
+        }
+    };
+    let client = match RegistryClient::for_state_dir(
+        store.root_dir(),
+        registry_url.clone(),
+        allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed constructing RegistryClient");
+            return;
+        }
+    };
+    let sk_device = derive_pen_transport_key(&master_seed, group_id);
+    let now_unix = ops::unix_now_secs();
+    let bits = wake.bits();
+
+    if (bits & POBOX_WAKE_DIRECT) != 0 {
+        match ops::load_device_hybrid_kem(&keychain, *group_id) {
+            Ok(device_kp) => {
+                if let Err(err) = ops::pobox::sync_direct_inbox(
+                    &client, &store, &state, &sk_device, &device_kp, now_unix,
+                )
+                .await
+                {
+                    warn!(group_id = %group_id.to_hex(), %err, "PO Box direct inbox sync failed");
+                }
+            }
+            Err(err) => {
+                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing device hybrid KEM");
+            }
+        }
+    }
+
+    if (bits & POBOX_WAKE_SHOUT) != 0 {
+        match ops::load_verified_pen_gmk(&keychain, &state) {
+            Ok(gmk) => {
+                if let Err(err) =
+                    ops::pobox::sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix)
+                        .await
+                {
+                    warn!(group_id = %group_id.to_hex(), %err, "PO Box shout sync failed");
+                }
+            }
+            Err(err) => {
+                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing verified GMK");
+            }
+        }
+    }
+}
+
+fn spawn_pobox_wake_worker(
+    state_dir: PathBuf,
+    group_id: GroupId,
+    registry_url: Url,
+    allow_insecure_http: bool,
+    pending_bits: Arc<AtomicU8>,
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = notify.notified() => {}
+            }
+            loop {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let bits = pending_bits.swap(0, Ordering::AcqRel);
+                if bits == 0 {
+                    break;
+                }
+                let wake = match (
+                    (bits & POBOX_WAKE_DIRECT) != 0,
+                    (bits & POBOX_WAKE_SHOUT) != 0,
+                ) {
+                    (true, true) => PoboxWake::Both,
+                    (true, false) => PoboxWake::Direct,
+                    (false, true) => PoboxWake::Shout,
+                    (false, false) => continue,
+                };
+                handle_pobox_wake(
+                    &state_dir,
+                    &group_id,
+                    &registry_url,
+                    allow_insecure_http,
+                    wake,
+                )
+                .await;
+            }
+        }
+    })
+}
+
 /// Spawns a signed SSE `/v2/pens/{group_id}/watch?since_seq={head_seq}` background listener
 /// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
+#[cfg(test)]
 pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
+    spawn_pen_sse_watcher_inner(params, None)
+}
+
+/// Variant of [`spawn_pen_sse_watcher`] that also sweeps expired door keys on startup and
+/// dispatches coalesced `pobox_direct`, `pobox_shout`, and `pobox_resync` wakeups.
+pub(super) fn spawn_pen_sse_watcher_with_pobox(
+    params: PenSseWatchParams,
+    state_dir: PathBuf,
+) -> JoinHandle<()> {
+    spawn_pen_sse_watcher_inner(params, Some(state_dir))
+}
+
+fn spawn_pen_sse_watcher_inner(
+    params: PenSseWatchParams,
+    pobox_state_dir: Option<PathBuf>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(ref state_dir) = pobox_state_dir {
+            sweep_expired_door_keys_on_startup(state_dir, ops::unix_now_secs());
+        }
+
         if let Err(err) =
             validate_sse_registry_url(&params.registry_url, params.allow_insecure_http)
         {
@@ -216,6 +447,37 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
             Err(err) => {
                 warn!(%err, "failed creating HTTP client for daemon SSE watch");
                 return;
+            }
+        };
+
+        let pobox_bits = Arc::new(AtomicU8::new(0));
+        let pobox_notify = Arc::new(Notify::new());
+        let _pobox_worker = pobox_state_dir.as_ref().map(|state_dir| {
+            spawn_pobox_wake_worker(
+                state_dir.clone(),
+                params.group_id,
+                params.registry_url.clone(),
+                params.allow_insecure_http,
+                Arc::clone(&pobox_bits),
+                Arc::clone(&pobox_notify),
+                params.cancel.clone(),
+            )
+        });
+
+        let dispatch_event = |ev: &SseEvent| {
+            if should_wake_sync(ev) {
+                params.sync_notify.notify_one();
+            } else if let Some(wake) = classify_pobox_wake(ev, &params.group_id) {
+                if pobox_state_dir.is_some() {
+                    pobox_bits.fetch_or(wake.bits(), Ordering::Release);
+                    pobox_notify.notify_one();
+                } else {
+                    debug!(
+                        group_id = %params.group_id.to_hex(),
+                        ?wake,
+                        "received PO Box SSE wake without state_dir configured"
+                    );
+                }
             }
         };
 
@@ -274,9 +536,7 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
                             Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
                                 Ok(events) => {
                                     for ev in events {
-                                        if should_wake_sync(&ev) {
-                                            params.sync_notify.notify_one();
-                                        }
+                                        dispatch_event(&ev);
                                     }
                                 }
                                 Err(err) => {
@@ -287,9 +547,7 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
                             Ok(None) => {
                                 if let Ok(events) = parser.finish() {
                                     for ev in events {
-                                        if should_wake_sync(&ev) {
-                                            params.sync_notify.notify_one();
-                                        }
+                                        dispatch_event(&ev);
                                     }
                                 }
                                 // Clean EOF (e.g. server restart or auth change): nudge sync once.
@@ -358,4 +616,92 @@ fn build_signed_sse_request(
         .header(HEADER_TIMESTAMP, ts.to_string())
         .header(HEADER_NONCE, nonce_hex)
         .header(HEADER_SIGNATURE, hex::encode(sig.as_bytes())))
+}
+
+#[cfg(test)]
+mod pobox_tests {
+    use super::*;
+    use crate::state::{StoredDoorSecret, list_door_index, load_door_secret, save_door_secret};
+
+    #[test]
+    fn classify_pobox_wake_routes_messaging_events_and_checks_group_id() {
+        let gid = GroupId::generate().unwrap();
+        let other_gid = GroupId::generate().unwrap();
+        let data = serde_json::json!({ "group_id": gid.to_hex() }).to_string();
+        let other_data = serde_json::json!({ "group_id": other_gid.to_hex() }).to_string();
+
+        let mk = |name: &str, d: &str| SseEvent {
+            event: Some(name.to_owned()),
+            data: d.to_owned(),
+        };
+
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_direct", &data), &gid),
+            Some(PoboxWake::Direct)
+        );
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_shout", &data), &gid),
+            Some(PoboxWake::Shout)
+        );
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_resync", &data), &gid),
+            Some(PoboxWake::Both)
+        );
+        // Door drops and owner-lane events are handled separately, not by member inbox sync.
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_door_drop", &data), &gid),
+            None
+        );
+        assert_eq!(classify_pobox_wake(&mk("pobox_owner", &data), &gid), None);
+        // Mismatched group_id and malformed JSON are ignored fail-closed.
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_direct", &other_data), &gid),
+            None
+        );
+        assert_eq!(
+            classify_pobox_wake(&mk("pobox_shout", "not-json"), &gid),
+            None
+        );
+        // PO Box events must not spuriously trigger Layer-0 sync.
+        assert!(!should_wake_sync(&mk("pobox_direct", &data)));
+        assert!(!should_wake_sync(&mk("pobox_shout", &data)));
+        assert!(!should_wake_sync(&mk("pobox_resync", &data)));
+    }
+
+    #[test]
+    fn sweep_expired_door_keys_on_startup_clears_only_expired_slots() {
+        let mut rnd = [0u8; 6];
+        SystemRandom::new().fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("hm-daemon-sweep-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let gid = GroupId::generate().unwrap();
+
+        let expired = StoredDoorSecret {
+            door_id: [0x11; 16],
+            group_id: gid,
+            door_dk: vec![0xaa; 32],
+            door_secret: [0xbb; 16],
+            expires_at_unix: 100,
+            door_open_payload_cbor: vec![1, 2],
+        };
+        let live = StoredDoorSecret {
+            door_id: [0x22; 16],
+            group_id: gid,
+            door_dk: vec![0xcc; 32],
+            door_secret: [0xdd; 16],
+            expires_at_unix: 500,
+            door_open_payload_cbor: vec![3, 4],
+        };
+        save_door_secret(&store, &kc, &expired).unwrap();
+        save_door_secret(&store, &kc, &live).unwrap();
+
+        sweep_expired_door_keys_on_startup(&dir, 200);
+        assert!(load_door_secret(&kc, &expired.door_id).unwrap().is_none());
+        assert!(load_door_secret(&kc, &live.door_id).unwrap().is_some());
+        assert_eq!(list_door_index(&store).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

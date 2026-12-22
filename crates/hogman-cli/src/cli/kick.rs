@@ -16,7 +16,7 @@ use crate::ops::{
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
-use super::approve::{ApprovePromptIo, StdApproveIo};
+use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
 

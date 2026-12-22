@@ -141,6 +141,10 @@ impl DaemonRuntime {
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
         cleanup_retired_admin_files(&config.state_dir);
+        super::sync_loop::sweep_expired_door_keys_on_startup(
+            &config.state_dir,
+            ops::unix_now_secs(),
+        );
         let initial_snap = {
             let store = ClientStore::open(config.state_dir.clone())?;
             build_native_host_snapshot(&store, &HashMap::new())

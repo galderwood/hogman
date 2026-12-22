@@ -5,7 +5,6 @@
 //! - [`crate::cli::runtime::fetch_live_daemon_proxy_ports`]
 //! - [`build_status_report`]
 //! - [`service_status`] for `Daemon` and `Hostd` (when using the default state dir)
-//! - [`crate::ops::list_verified_pending_approvals`] (owner-only, non-fatal if offline/error)
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,9 +17,8 @@ use crate::cli::{PenStatusView, StatusReport, build_status_report};
 use crate::config::HogmanConfig;
 use crate::daemon::{AdminDashboardSnapshot, AdminPenView, build_admin_dashboard_snapshot};
 use crate::native_host::DaemonSnapshotSource;
-use crate::ops::{PreparedApproveInvite, list_verified_pending_approvals};
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::ClientStore;
 
 use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
@@ -81,12 +79,6 @@ pub struct ActiveDoorView {
 /// Interactive confirmation gate preventing accidental destructive or privileged actions.
 #[derive(Debug, Clone)]
 pub enum PendingConfirmation {
-    /// Confirming a pending invite / device-add approval.
-    /// Personal devices require `y`/`yes`; `SERVER` devices require exact `SERVER`.
-    Approve {
-        prepared: Box<PreparedApproveInvite>,
-        require_server_word: bool,
-    },
     /// Confirming device revocation (`RevokeDevice`). Requires `y`/`yes` or exact `KICK`.
     Kick {
         pen_slug: String,
@@ -118,7 +110,6 @@ pub struct TuiSnapshot {
     pub dashboard: AdminDashboardSnapshot,
     pub status: Option<StatusReport>,
     pub services: ServiceHealthSummary,
-    pub pending_approvals: Vec<PreparedApproveInvite>,
     pub pending_approvals_by_pen: BTreeMap<String, usize>,
     pub pending_approvals_warning: Option<String>,
     pub daemon_running: bool,
@@ -816,29 +807,7 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
         }
     }
     if state.is_active_pen_owner() {
-        for item in &state.snapshot.pending_approvals {
-            let handle = sanitize_single_line(&item.handle);
-            let device = sanitize_single_line(&item.device_name);
-            let role = if item.approved_is_host {
-                "SERVER"
-            } else {
-                "personal"
-            };
-            let prefix =
-                sanitize_single_line(&item.invite_id_hex[..12.min(item.invite_id_hex.len())]);
-            entries.push(AdminOverlayEntry {
-                key: format!("pending:{}:{}", item.pen_slug, item.invite_id_hex),
-                section: AdminOverlaySection::PendingApprovals,
-                tag: if item.approved_is_host {
-                    "[REQ!]"
-                } else {
-                    "[REQ]"
-                },
-                primary: format!("{handle} ({role})"),
-                secondary: Some(format!("{device} · invite={prefix}")),
-                command_template: "/approve ".to_owned(),
-            });
-        }
+        // Legacy 1-key invite approvals were removed; PO Box approvals run via `hogman approve`.
     }
     entries
 }
@@ -927,11 +896,11 @@ fn unix_now_secs() -> i64 {
 pub async fn load_tui_snapshot(
     state_dir: &Path,
     using_default_state_dir: bool,
-    allow_insecure_http: bool,
+    _allow_insecure_http: bool,
     config: &HogmanConfig,
-    active_pen_hint: Option<&str>,
-    include_remote_approvals: bool,
-    include_inactive_pens: bool,
+    _active_pen_hint: Option<&str>,
+    _include_remote_approvals: bool,
+    _include_inactive_pens: bool,
 ) -> TuiSnapshot {
     let sock_path = daemon_socket_path(state_dir, config);
     let status = build_status_report(state_dir, config, &sock_path, None).ok();
@@ -948,8 +917,7 @@ pub async fn load_tui_snapshot(
         ServiceHealthSummary::default()
     };
 
-    let mut pending_approvals = Vec::new();
-    let mut pending_approvals_by_pen = BTreeMap::new();
+    let pending_approvals_by_pen = BTreeMap::new();
     let mut pending_approvals_warning = None;
 
     let dashboard = match ClientStore::open(state_dir.to_path_buf()) {
@@ -957,68 +925,7 @@ pub async fn load_tui_snapshot(
             let source = create_daemon_snapshot_source(sock_path);
             let proxy_ports =
                 crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref()).await;
-            let snap = build_admin_dashboard_snapshot(&mut store, &proxy_ports);
-
-            if include_remote_approvals {
-                let target_slug = active_pen_hint
-                    .filter(|slug| snap.pens.iter().any(|p| p.pen_slug == *slug))
-                    .or_else(|| {
-                        status
-                            .as_ref()
-                            .and_then(|s| s.default_pen.as_deref())
-                            .filter(|slug| snap.pens.iter().any(|p| p.pen_slug == *slug))
-                    })
-                    .or_else(|| snap.pens.first().map(|p| p.pen_slug.as_str()));
-
-                let owned_slugs: Vec<String> = status
-                    .as_ref()
-                    .map(|s| {
-                        s.pens
-                            .iter()
-                            .filter(|p| p.is_owner)
-                            .map(|p| p.pen_slug.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if !owned_slugs.is_empty()
-                    && let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys"))
-                {
-                    let slugs_to_poll: Vec<String> = if include_inactive_pens {
-                        owned_slugs
-                    } else {
-                        owned_slugs
-                            .into_iter()
-                            .filter(|slug| target_slug == Some(slug.as_str()))
-                            .collect()
-                    };
-                    for slug in slugs_to_poll {
-                        match list_verified_pending_approvals(
-                            &mut store,
-                            &keychain,
-                            &slug,
-                            allow_insecure_http,
-                        )
-                        .await
-                        {
-                            Ok(items) => {
-                                pending_approvals_by_pen.insert(slug.clone(), items.len());
-                                if target_slug == Some(slug.as_str()) {
-                                    pending_approvals = items;
-                                }
-                            }
-                            Err(err) => {
-                                if target_slug == Some(slug.as_str()) {
-                                    pending_approvals_warning =
-                                        Some(sanitize_single_line(&err.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            snap
+            build_admin_dashboard_snapshot(&mut store, &proxy_ports)
         }
         Err(err) => {
             pending_approvals_warning = Some(sanitize_single_line(&err.to_string()));
@@ -1030,7 +937,6 @@ pub async fn load_tui_snapshot(
         dashboard,
         status,
         services,
-        pending_approvals,
         pending_approvals_by_pen,
         pending_approvals_warning,
         daemon_running,

@@ -22,6 +22,7 @@ aws-lc-rs = { workspace = true, features = ["unstable"] }
 axum.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+ciborium.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 dashmap.workspace = true

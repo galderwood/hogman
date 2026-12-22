@@ -19,7 +19,7 @@ use super::hostd_config::refresh_hostd_config_pen_slug_binding;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
-    parse_and_validate_relays, resolve_pen, unix_now_secs,
+    parse_and_validate_relays, resolve_pen,
 };
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
@@ -637,23 +637,6 @@ pub async fn rename_member(
             "member rename is an Owner-only operation (local sk_owner does not match active pk_owner for pen '{}')",
             rec.pen_slug
         );
-    }
-
-    // Reject if any open (unexpired) local pending invite targets `<old>`.
-    let now_unix = unix_now_secs();
-    for (_inv_id, inv_rec) in store.list_pending_invites(&rec.group_id)? {
-        let is_open = inv_rec.expires_at_unix == 0 || inv_rec.expires_at_unix > now_unix;
-        let targets_old = inv_rec
-            .pinned_handle
-            .as_deref()
-            .and_then(|h| normalize_member_handle(h).ok())
-            .as_deref()
-            == Some(old_norm.as_str());
-        if is_open && targets_old {
-            bail!(
-                "cannot rename '{old_norm}': an open pending invite targets '{old_norm}' (approve or wait for it to expire before renaming)"
-            );
-        }
     }
 
     let hydrated =

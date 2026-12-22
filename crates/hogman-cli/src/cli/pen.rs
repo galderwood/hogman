@@ -46,10 +46,10 @@ use super::admission::{
     read_regular_file_bounded, read_stdin_bounded, validate_pig_claim_code, validate_signup_email,
     validate_signup_url,
 };
-use super::approve::{ApprovePromptIo, StdApproveIo};
 use super::cli_handoff::{
     CLI_HANDOFF_DEFAULT_TIMEOUT, CliHandoffOutcome, run_cli_loopback_handoff,
 };
+use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::style;
 use super::terminal::{
     prompt_device_name_proposal_with_io, prompt_handle_with_default_io, prompt_pen_name_with_io,

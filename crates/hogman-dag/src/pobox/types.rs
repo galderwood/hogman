@@ -19,8 +19,7 @@ use crate::crypto::{
     GroupId, HybridKemPublicKey, HybridSealedBox, SigAlg, normalize_and_validate_device_name,
     validate_relay_url, verify_device_pop,
 };
-use crate::invite::normalize_member_handle;
-use crate::names::{validate_pen_apex, validate_pen_slug};
+use crate::names::{normalize_member_handle, validate_pen_apex, validate_pen_slug};
 use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
 
 /// PO Box wire schema version.

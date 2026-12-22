@@ -60,7 +60,7 @@ use hogman_acme::{HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop}
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, Layer0RevocationVerifier};
 use hogman_cli::ops::{self, InitHostdConfigRequest};
 use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain};
-use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_dag::GroupId;
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{AclScope, bootstrap_authority_log_from_registry};
 use hogman_hostd::config::{
@@ -855,60 +855,19 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     let group_id_hex = init_out["group_id"].as_str().unwrap().to_owned();
     let group_id = GroupId::from_hex(&group_id_hex).unwrap();
 
-    // Invite & join Host (`--server`) via 1-key `hoginv_` invite + 6-digit verify code.
-    let host_inv = run_hogman_json(
+    // Directly enroll Host (`--server`) with AddDevice + auto IssueCertGrant.
+    let (host_pk, _) = common::enroll_direct_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            TEST_PEN_SLUG,
-        ],
-        None,
-    )
-    .await;
-    let host_inv_token = host_inv["invite_token_oob"].as_str().unwrap().to_owned();
-    assert!(host_inv_token.starts_with("hoginv_"));
-
-    let host_join = run_hogman_json(
         &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            &reg_url_str,
-            "--handle",
-            "nas",
-            "--device-name",
-            "hostd-box",
-            "--server",
-            "--stdin",
-        ],
-        Some(&format!("{host_inv_token}\n")),
+        TEST_PEN_SLUG,
+        &reg_url_str,
+        "nas",
+        "hostd-box",
+        true,
+        false,
     )
     .await;
-    let host_pk_hex = host_join["device_pubkey"].as_str().unwrap().to_owned();
-    let host_verify_code = host_join["verify_code"].as_str().unwrap().to_owned();
-    let host_pk = Ed25519PublicKey::from_hex(&host_pk_hex).unwrap();
-
-    let approve_host = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            TEST_PEN_SLUG,
-            &host_verify_code,
-            "--yes",
-            "--confirm-server",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(approve_host["is_host"], true);
+    let host_pk_hex = host_pk.to_hex();
 
     let grant_out = run_hogman_json(
         &owner_dir,
@@ -1069,56 +1028,19 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
         vec![share_fqdn.clone()]
     );
 
-    // 4. Member joins -> approved -> starts `DaemonRuntime` (Unix socket).
-    let mem_inv = run_hogman_json(
+    // 4. Directly enroll Member -> starts `DaemonRuntime` (Unix socket).
+    let (member_pk, _) = common::enroll_direct_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            TEST_PEN_SLUG,
-        ],
-        None,
-    )
-    .await;
-    let mem_inv_token = mem_inv["invite_token_oob"].as_str().unwrap().to_owned();
-
-    let mem_join = run_hogman_json(
         &member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            &reg_url_str,
-            "--handle",
-            "bob",
-            "--device-name",
-            "member-desktop",
-            "--stdin",
-        ],
-        Some(&format!("{mem_inv_token}\n")),
+        TEST_PEN_SLUG,
+        &reg_url_str,
+        "bob",
+        "member-desktop",
+        false,
+        false,
     )
     .await;
-    let member_pk_hex = mem_join["device_pubkey"].as_str().unwrap().to_owned();
-    let mem_verify_code = mem_join["verify_code"].as_str().unwrap().to_owned();
-    let member_pk = Ed25519PublicKey::from_hex(&member_pk_hex).unwrap();
-
-    run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            TEST_PEN_SLUG,
-            &mem_verify_code,
-            "--yes",
-        ],
-        None,
-    )
-    .await;
+    let member_pk_hex = member_pk.to_hex();
 
     // Wait for hostd to learn about Member via live registry SSE watch.
     tokio::time::timeout(Duration::from_secs(5), async {

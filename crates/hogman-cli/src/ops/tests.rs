@@ -1246,7 +1246,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
 
 #[tokio::test]
 async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() {
-    use super::{collect_directory_relay_urls, create_invite, set_pen_relays, sync_pen_once};
+    use super::{collect_directory_relay_urls, set_pen_relays, sync_pen_once};
     use crate::cli::{Cli, run_cli};
     use crate::state::LocalFileKeychain;
     use clap::Parser;
@@ -1373,32 +1373,6 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
             .allowed_relay_urls
             .is_empty(),
         "DirectorySnapshot published by add_share must have allowed_relay_urls == []"
-    );
-
-    // Also verify `create_invite` with empty `owner_signed_relay_urls` does NOT leak unsigned registry relays!
-    let inv_unsigned = create_invite(&mut store, &keychain, "cleanfarm", 3600, false, true)
-        .await
-        .expect("create_invite succeeds");
-    let inv_secret = hogman_dag::parse_invite_token(&inv_unsigned.invite_token_oob).unwrap();
-    let fetch_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    let enc_bundle = fetch_client
-        .fetch_invite_bundle(&inv_secret.invite_id(), &inv_secret.fetch_token())
-        .await
-        .unwrap();
-    let dec_bundle = hogman_dag::decrypt_invite_bundle(
-        &inv_secret,
-        &inv_secret.invite_id(),
-        &enc_bundle,
-        super::unix_now_secs(),
-    )
-    .unwrap();
-    assert!(
-        dec_bundle.relay_urls.is_empty(),
-        "InviteBundle must NOT copy unsigned registry relays when owner_signed_relay_urls is empty"
-    );
-    assert!(
-        dec_bundle.has_verified_owner_signature(&inv_secret.invite_id()),
-        "owner-created InviteBundle carries verified pk_owner signature bound to invite_id"
     );
 
     // 3. `hogman pen set-relays` validates, signs, and publishes explicit HTTPS relays, and rejects >8 or invalid URLs!
@@ -1893,9 +1867,18 @@ fn hostd_default_acme_ns1_helpers_distinguish_prod_https_and_http_registries() {
 async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only() {
     use crate::cli::{Cli, run_cli};
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{approve_invite, create_invite, sync_pen_once_with_hostd_init};
+    use crate::ops::{
+        load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk,
+        store_device_hybrid_kem, sync_pen_once_with_hostd_init,
+    };
+    use crate::registry_client::RegistryClient;
     use crate::state::LocalFileKeychain;
     use clap::Parser;
+    use hogman_dag::{
+        AddDeviceOp, CanonicalCbor, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp,
+        MemberProfile, PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry,
+        derive_pen_transport_key, sign_acme_root_grant, sign_device_pop, wrap_gmk,
+    };
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.public_url().clone();
@@ -1934,79 +1917,150 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
     let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
 
-    // 2. Invite & enroll a SERVER (`--server`) and a PERSONAL client device.
-    let srv_inv = create_invite(&mut owner_store, &owner_kc, "autohost", 3600, false, true)
-        .await
-        .unwrap();
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            server_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &*srv_inv.invite_token_oob,
-            "--handle",
-            "nas",
-            "--device-name",
-            "nas-srv",
-            "--server",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("server join succeeds");
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "autohost",
-        &srv_inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("owner approves server");
-
-    let cli_inv = create_invite(&mut owner_store, &owner_kc, "autohost", 3600, false, true)
-        .await
-        .unwrap();
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            client_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &*cli_inv.invite_token_oob,
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-dev",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("client join succeeds");
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "autohost",
-        &cli_inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("owner approves client");
+    // 2. Enroll a SERVER (`is_host=true`) and a PERSONAL client device directly via Layer-0 `AddDevice`.
+    let mut enroll_direct =
+        async |dir: &std::path::Path, handle: &str, device_name: &str, is_host: bool| {
+            std::fs::create_dir_all(dir).unwrap();
+            let owner_rec = owner_store.find_by_slug("autohost").unwrap().clone();
+            let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
+            let mut state = owner_store
+                .load_pen_authority_log(&owner_rec.group_id)
+                .unwrap()
+                .unwrap();
+            let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+            let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+            let seed = load_or_init_master_seed(&kc).unwrap();
+            let sk_dev = derive_pen_transport_key(&seed, &owner_rec.group_id);
+            let kem = HybridKemKeyPair::generate().unwrap();
+            store_device_hybrid_kem(&kc, owner_rec.group_id, &kem).unwrap();
+            let ek = kem.public_key().unwrap();
+            let pop = sign_device_pop(&sk_dev, &owner_rec.group_id, &ek).unwrap();
+            let wrap = wrap_gmk(
+                &gmk,
+                &ek,
+                &owner_rec.group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &sk_dev.public_key(),
+            )
+            .unwrap();
+            let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+            let add = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: owner_rec.group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(hogman_dag::WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk_dev.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek,
+                    device_pop: pop,
+                    is_host,
+                    device_wrap: wrap,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(add.clone(), None).unwrap();
+            reg_client
+                .append_entry(&sk_owner, &owner_rec.group_id, &add, None, &[])
+                .await
+                .unwrap();
+            if is_host {
+                let grant_id = GrantId::generate().unwrap();
+                let expires_at_unix = super::unix_now_secs() + 90 * 86_400;
+                let ns1_grant_sig = sign_acme_root_grant(
+                    &sk_owner,
+                    &owner_rec.group_id,
+                    state.owner_epoch(),
+                    &grant_id,
+                    &sk_dev.public_key(),
+                    expires_at_unix,
+                );
+                let grant = UnsignedLogEntry {
+                    protocol_version: PROTOCOL_VERSION,
+                    group_id: owner_rec.group_id,
+                    seq: state.head_seq() + 1,
+                    prev_hash: state.head_hash(),
+                    owner_epoch: state.owner_epoch(),
+                    recovery_epoch: state.recovery_epoch(),
+                    author: sk_owner.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: None,
+                    op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                        grant_id,
+                        host_pubkey: sk_dev.public_key(),
+                        expires_at_unix,
+                        ns1_grant_sig,
+                    }),
+                }
+                .sign(&sk_owner)
+                .unwrap();
+                state.apply_entry(grant.clone(), None).unwrap();
+                reg_client
+                    .append_entry(&sk_owner, &owner_rec.group_id, &grant, None, &[])
+                    .await
+                    .unwrap();
+            }
+            let mut dir_snap = owner_rec.directory.clone().unwrap();
+            dir_snap.members.insert(
+                sk_dev.public_key(),
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: device_name.to_owned(),
+                },
+            );
+            let dir_seq = owner_rec.directory_seq + 1;
+            let signed_dir = SignedDirectorySnapshot::sign(
+                &sk_owner,
+                owner_rec.group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                dir_seq,
+                &gmk,
+                &dir_snap,
+            )
+            .unwrap();
+            reg_client
+                .put_directory(
+                    &owner_rec.group_id,
+                    &sk_owner,
+                    &signed_dir.to_canonical_cbor().unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut st = ClientStore::open(dir.to_path_buf()).unwrap();
+            let mut pin = crate::state::PenClientRecord::new_joined_pin(
+                owner_rec.group_id,
+                owner_rec.genesis_hash,
+                sk_owner.public_key(),
+                sk_dev.public_key(),
+            );
+            pin.registry_url = reg_url.clone();
+            pin.pen_slug = "autohost".to_owned();
+            pin.pen_apex = owner_rec.pen_apex.clone();
+            pin.is_host = is_host;
+            st.upsert_pen(pin).unwrap();
+            // Update owner_store cache for subsequent enrollments.
+            owner_store.save_pen_authority_log(&state).unwrap();
+            owner_store
+                .mutate_pen_atomic(&owner_rec.group_id, |r| {
+                    r.record_verified_authority_head(&state);
+                    r.directory = Some(dir_snap);
+                    r.directory_seq = dir_seq;
+                    Ok(())
+                })
+                .unwrap();
+        };
+    enroll_direct(&server_dir, "nas", "nas-srv", true).await;
+    enroll_direct(&client_dir, "bob", "bob-dev", false).await;
 
     // 3. Personal client sync MUST NOT auto-create hostd.json or hostd.key.
     let mut cli_store = ClientStore::open(client_dir.clone()).unwrap();

@@ -566,15 +566,15 @@ mod tests {
     use std::path::PathBuf;
 
     use hogman_dag::{
-        AddDeviceOp, AuthorityState, BindKey, DirectorySnapshot, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, InviteId, LogOp,
-        MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher,
-        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
-        sign_genesis_freshness_attestation, wrap_gmk,
+        AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, GrantId, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION,
+        ShareDefinition, SigAlg, SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg,
+        compute_key_commit, encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation,
+        wrap_gmk,
     };
     use url::Url;
 
-    use crate::state::{KeySyncPolicy, KeychainStore, LocalFileKeychain, PendingInviteRecord};
+    use crate::state::{KeySyncPolicy, KeychainStore, LocalFileKeychain};
 
     struct TempDirGuard(PathBuf);
 
@@ -776,22 +776,6 @@ mod tests {
         .unwrap();
         state.apply_entry(add_srv, None).unwrap();
 
-        // Populate sensitive local records: pending invite with bind_key + admission voucher!
-        let invite_id = InviteId::from_bytes([0xAB; 16]);
-        let bind_key = BindKey::from_bytes([0xCD; 32]);
-        store
-            .save_pending_invite(
-                &gid,
-                &invite_id,
-                &PendingInviteRecord {
-                    bind_key: bind_key.clone(),
-                    invite_meta_key: [0xEF; 32],
-                    pinned_handle: Some("carol".to_owned()),
-                    expires_at_unix: now + 3600,
-                },
-            )
-            .unwrap();
-
         // Inject hostile ANSI + BiDi sequences into the cached local directory to prove
         // `hogman status` sanitizes untrusted display names defensively at render time!
         let mut cached_dir = dir;
@@ -943,8 +927,6 @@ mod tests {
         let json = serde_json::to_string_pretty(&report).unwrap();
 
         let forbidden = [
-            invite_id.to_hex(),
-            hex::encode(bind_key.as_bytes()),
             hex::encode(sk_owner.as_bytes()),
             sk_owner.public_key().to_hex(),
             owner_dev.public_key().to_hex(),

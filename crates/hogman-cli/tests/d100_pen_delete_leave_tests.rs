@@ -163,53 +163,21 @@ async fn enroll_member(
     handle: &str,
     device_name: &str,
 ) {
-    let inv = run_hogman_json(
-        owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            slug,
-            "--ttl-secs",
-            "3600",
-        ],
-        None,
-    )
-    .await;
-    let token = inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let join = run_hogman_json(
-        member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            reg_url,
-            "--handle",
-            handle,
-            "--device-name",
-            device_name,
-            "--no-service",
-            "--no-browser-setup",
-            "--stdin",
-        ],
-        Some(&format!("{token}\n")),
-    )
-    .await;
-    let verify_code = join["verify_code"].as_str().unwrap().to_owned();
     run_hogman_json(
         owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            slug,
-            &verify_code,
-            "--yes",
-        ],
+        &["--allow-insecure-http", "--json", "sync", "--pen", slug],
         None,
+    )
+    .await;
+    common::enroll_direct_for_e2e(
+        owner_dir,
+        member_dir,
+        slug,
+        reg_url,
+        handle,
+        device_name,
+        false,
+        false,
     )
     .await;
     run_hogman_json(
@@ -1701,57 +1669,26 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
     let reg_url = registry.url_str();
 
     let pen = init_pen(&owner_dir, &reg_url, "race-srv", "alice").await;
-    let inv = run_hogman_json(
+    common::enroll_direct_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            "race-srv",
-            "--ttl-secs",
-            "3600",
-        ],
-        None,
-    )
-    .await;
-    let token = inv["invite_token_oob"].as_str().unwrap().to_owned();
-    let join = run_hogman_json(
         &server_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            "--registry",
-            &reg_url,
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-server",
-            "--server",
-            "--no-service",
-            "--no-browser-setup",
-            "--stdin",
-        ],
-        Some(&format!("{token}\n")),
+        "race-srv",
+        &reg_url,
+        "bob",
+        "bob-server",
+        true,
+        false,
     )
     .await;
-    let verify_code = join["verify_code"].as_str().unwrap().to_owned();
-    run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            "race-srv",
-            &verify_code,
-            "--yes",
-            "--confirm-server",
-        ],
-        None,
-    )
-    .await;
+    {
+        let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
+        srv_store
+            .mutate_pen_atomic(&pen.group_id, |r| {
+                r.is_host = true;
+                Ok(())
+            })
+            .unwrap();
+    }
 
     // Stage real owner_key + owner_kem_key in server_dir's pending slots so a buggy
     // reconcile_staged_pending_owner_keys call would promote them.

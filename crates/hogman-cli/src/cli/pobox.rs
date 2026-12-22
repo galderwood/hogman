@@ -1,0 +1,454 @@
+//! CLI command handlers for `hogman msg`, `hogman shout`, and `hogman inbox`.
+//!
+//! Security rules (Draft v5):
+//! - **Display rule (`S2`):** EVERY peer-controlled string (`body_text`, sender handle,
+//!   `pen_slug`, rejection reason) is rendered exclusively through [`sanitize_cli_display`],
+//!   visibly escaping OSC 52, ANSI escapes, BiDi overrides, and control characters without
+//!   deleting or silently truncating.
+//! - `SecretDrop` and `AgentResult` are shown strictly as metadata; plaintext secrets and raw
+//!   agent bytes are NEVER written to a TTY or logs.
+
+use std::path::PathBuf;
+
+use anyhow::bail;
+use hogman_dag::pobox::MailBody;
+use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, derive_pen_transport_key};
+
+use crate::config::resolve_effective_pen_arg;
+use crate::ops::pobox::{
+    SendDirectOutcome, SendShoutOutcome, consume_secret_drop_to_file, parse_msg_id_hex,
+    read_secret_drop_file, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
+};
+use crate::ops::{
+    load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key,
+    load_verified_pen_gmk, resolve_pen, unix_now_secs,
+};
+use crate::registry_client::RegistryClient;
+use crate::state::{
+    AgentResultMeta, ClientStore, InboxEntry, InboxKind, LocalFileKeychain, SealedSecretIndexEntry,
+    list_agent_results, list_inbox_entries, list_sealed_secrets,
+};
+
+use super::terminal::sanitize_cli_display;
+use super::{CliContext, note_implicit_pen};
+
+fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) -> String {
+    if let Some(d) = dir
+        && let Ok(pk) = Ed25519PublicKey::from_hex(sender_pk_hex)
+        && let Some(profile) = d.members.get(&pk)
+    {
+        return format!("@{}", sanitize_cli_display(&profile.handle));
+    }
+    let short = if sender_pk_hex.len() > 12 {
+        &sender_pk_hex[..12]
+    } else {
+        sender_pk_hex
+    };
+    sanitize_cli_display(short)
+}
+
+/// Formats a [`SendDirectOutcome`] for terminal output with all peer strings sanitized.
+pub fn format_send_direct_summary(recipient_handle: &str, outcome: &SendDirectOutcome) -> String {
+    let safe_recipient = sanitize_cli_display(recipient_handle);
+    let mut lines = vec![format!(
+        "sent to {safe_recipient}: {}/{} device(s) accepted",
+        outcome.accepted_msg_ids.len(),
+        outcome.target_devices.len()
+    )];
+    for rej in &outcome.rejected {
+        lines.push(format!(
+            "  rejected {} (msg {}): {}",
+            sanitize_cli_display(&rej.recipient_device_pubkey.to_hex()[..12]),
+            hex::encode(rej.msg_id),
+            sanitize_cli_display(&rej.reason)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Formats a [`SendShoutOutcome`] for terminal output with `pen_slug` sanitized.
+pub fn format_send_shout_summary(pen_slug: &str, outcome: &SendShoutOutcome) -> String {
+    let label = if outcome.pinned {
+        "pinned shout"
+    } else {
+        "shout"
+    };
+    format!(
+        "posted {label} #{} to {} (epoch {}, msg {})",
+        outcome.seq,
+        sanitize_cli_display(pen_slug),
+        outcome.gmk_epoch,
+        hex::encode(outcome.msg_id)
+    )
+}
+
+/// Renders inbox text messages, sealed-secret metadata, and agent-result metadata with every
+/// peer-controlled string passed exclusively through [`sanitize_cli_display`].
+///
+/// Never renders `SecretDrop` plaintext or raw `AgentResult` bytes.
+pub fn format_inbox_display(
+    pen_slug: &str,
+    entries: &[InboxEntry],
+    secrets: &[SealedSecretIndexEntry],
+    agent_results: &[AgentResultMeta],
+    dir: Option<&DirectorySnapshot>,
+) -> String {
+    let safe_pen = sanitize_cli_display(pen_slug);
+    if entries.is_empty() && secrets.is_empty() && agent_results.is_empty() {
+        return format!("inbox for {safe_pen} is empty");
+    }
+
+    let mut lines = vec![format!("inbox for {safe_pen}:")];
+    for entry in entries {
+        let sender = resolve_sender_label(&entry.sender_pubkey_hex, dir);
+        let tag = match entry.kind {
+            InboxKind::DirectText => "[dm]".to_owned(),
+            InboxKind::Shout => match entry.shout_seq {
+                Some(seq) => format!("[shout #{seq}]"),
+                None => "[shout]".to_owned(),
+            },
+            InboxKind::PinnedShout => match entry.shout_seq {
+                Some(seq) => format!("[pinned #{seq}]"),
+                None => "[pinned]".to_owned(),
+            },
+        };
+        let safe_body = sanitize_cli_display(&entry.body_text);
+        let safe_id = sanitize_cli_display(&entry.msg_id_hex);
+        lines.push(format!(
+            "  {tag} {sender} ({safe_id}, ts={}): {safe_body}",
+            entry.sent_at_unix
+        ));
+    }
+    for sec in secrets {
+        let safe_id = sanitize_cli_display(&sec.msg_id_hex);
+        lines.push(format!(
+            "  [sealed secret {safe_id} expires {} — run 'hogman inbox read-secret {safe_id} --out <path>']",
+            sec.expires_at_unix
+        ));
+    }
+    for ar in agent_results {
+        let safe_id = sanitize_cli_display(&ar.msg_id_hex);
+        let sender = resolve_sender_label(&ar.sender_pubkey_hex, dir);
+        lines.push(format!(
+            "  [agent result {safe_id} {} bytes from {sender}]",
+            ar.byte_len
+        ));
+    }
+    lines.join("\n")
+}
+
+/// CLI entrypoint for `hogman msg [--pen <pen>] <@handle> (<text> | --secret-file <path>)`.
+pub(super) async fn run_msg(
+    ctx: &CliContext,
+    pen: Option<String>,
+    recipient: String,
+    text: Option<String>,
+    secret_file: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let body = match (text, secret_file) {
+        (Some(msg), None) => MailBody::TextMessage(msg),
+        (None, Some(path)) => {
+            let mut secret = read_secret_drop_file(&path)?;
+            MailBody::SecretDrop(std::mem::take(&mut *secret))
+        }
+        (Some(_), Some(_)) => {
+            bail!("specify either message text or --secret-file, not both")
+        }
+        (None, None) => {
+            bail!("message text or --secret-file is required")
+        }
+    };
+
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let state = store
+        .load_pen_authority_log_readonly(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pen '{}' has no local authority log; run 'hogman sync'",
+                rec.pen_slug
+            )
+        })?;
+    let dir = rec.directory.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "pen '{}' has no local directory; run 'hogman sync'",
+            rec.pen_slug
+        )
+    })?;
+    let master_seed = load_master_seed_readonly(&keychain)?;
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    )?;
+
+    let outcome = send_direct_message(
+        &client,
+        &sk_device,
+        &state,
+        dir,
+        &recipient,
+        body,
+        unix_now_secs(),
+    )
+    .await?;
+
+    if ctx.json {
+        let json = serde_json::json!({
+            "pen": rec.pen_slug,
+            "recipient": recipient,
+            "target_devices": outcome.target_devices.len(),
+            "accepted": outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
+            "rejected": outcome.rejected.iter().map(|r| serde_json::json!({
+                "recipient_device_pubkey": r.recipient_device_pubkey.to_hex(),
+                "msg_id": hex::encode(r.msg_id),
+                "reason": r.reason,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+    } else {
+        println!("{}", format_send_direct_summary(&recipient, &outcome));
+    }
+    Ok(())
+}
+
+/// CLI entrypoint for `hogman shout [--pen <pen>] [--pin] <text>`.
+pub(super) async fn run_shout(
+    ctx: &CliContext,
+    pen: Option<String>,
+    pinned: bool,
+    text: String,
+) -> anyhow::Result<()> {
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let state = store
+        .load_pen_authority_log_readonly(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pen '{}' has no local authority log; run 'hogman sync'",
+                rec.pen_slug
+            )
+        })?;
+    let gmk = load_verified_pen_gmk(&keychain, &state)?;
+    let sk_sender = if pinned {
+        load_owner_secret_key(&keychain, rec.group_id)?
+    } else {
+        let master_seed = load_master_seed_readonly(&keychain)?;
+        derive_pen_transport_key(&master_seed, &rec.group_id)
+    };
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    )?;
+
+    let outcome = send_shout(
+        &client,
+        &sk_sender,
+        &state,
+        &gmk,
+        &text,
+        pinned,
+        unix_now_secs(),
+    )
+    .await?;
+
+    if ctx.json {
+        let json = serde_json::json!({
+            "pen": rec.pen_slug,
+            "msg_id": hex::encode(outcome.msg_id),
+            "gmk_epoch": outcome.gmk_epoch,
+            "pinned": outcome.pinned,
+            "seq": outcome.seq,
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+    } else {
+        println!("{}", format_send_shout_summary(&rec.pen_slug, &outcome));
+    }
+    Ok(())
+}
+
+/// CLI entrypoint for `hogman inbox [--pen <pen>]`.
+pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let now_unix = unix_now_secs();
+
+    if let Some(state) = store.load_pen_authority_log_readonly(&rec.group_id)?
+        && let Ok(master_seed) = load_master_seed_readonly(&keychain)
+        && let Ok(client) = RegistryClient::for_state_dir(
+            store.root_dir(),
+            rec.registry_url.clone(),
+            ctx.allow_insecure_http,
+        )
+    {
+        let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+        if let Ok(device_kp) = load_device_hybrid_kem(&keychain, rec.group_id)
+            && let Err(err) =
+                sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
+        {
+            tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
+        }
+        if let Ok(gmk) = load_verified_pen_gmk(&keychain, &state)
+            && let Err(err) = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await
+        {
+            tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
+        }
+    }
+
+    let entries = list_inbox_entries(&store, &rec.group_id)?;
+    let secrets = list_sealed_secrets(&store, &rec.group_id)?;
+    let agent_results = list_agent_results(&store, &rec.group_id)?;
+
+    if ctx.json {
+        let json = serde_json::json!({
+            "pen": rec.pen_slug,
+            "messages": entries,
+            "sealed_secrets": secrets,
+            "agent_results": agent_results,
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+    } else {
+        println!(
+            "{}",
+            format_inbox_display(
+                &rec.pen_slug,
+                &entries,
+                &secrets,
+                &agent_results,
+                rec.directory.as_ref(),
+            )
+        );
+    }
+    Ok(())
+}
+
+/// CLI entrypoint for `hogman inbox read-secret [--pen <pen>] <msg_id> --out <path>`.
+pub(super) async fn run_inbox_read_secret(
+    ctx: &CliContext,
+    pen: Option<String>,
+    msg_id_hex: String,
+    out_path: PathBuf,
+) -> anyhow::Result<()> {
+    let msg_id = parse_msg_id_hex(&msg_id_hex)?;
+    let store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let state = store
+        .load_pen_authority_log_readonly(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pen '{}' has no local authority log; run 'hogman sync'",
+                rec.pen_slug
+            )
+        })?;
+    let master_seed = load_master_seed_readonly(&keychain)?;
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let device_kp = load_device_hybrid_kem(&keychain, rec.group_id)?;
+
+    let bytes_written = consume_secret_drop_to_file(
+        &store,
+        &state,
+        &sk_device.public_key(),
+        &device_kp,
+        &msg_id,
+        &out_path,
+        unix_now_secs(),
+    )?;
+
+    if ctx.json {
+        let json = serde_json::json!({
+            "pen": rec.pen_slug,
+            "msg_id": hex::encode(msg_id),
+            "out_path": out_path.display().to_string(),
+            "bytes_written": bytes_written,
+            "deleted_from_inbox": true,
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+    } else {
+        println!(
+            "wrote {bytes_written} secret byte(s) to '{}' (mode 0600) and deleted sealed envelope {}",
+            out_path.display(),
+            hex::encode(msg_id)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_dag::{Ed25519SecretKey, MemberProfile};
+
+    #[test]
+    fn format_inbox_display_visibly_escapes_osc52_and_bidi_and_hides_raw_blobs() {
+        let sender_sk = Ed25519SecretKey::generate().unwrap();
+        let sender_hex = sender_sk.public_key().to_hex();
+        let mut dir = DirectorySnapshot::default();
+        dir.members.insert(
+            sender_sk.public_key(),
+            MemberProfile {
+                handle: "alice\u{202e}".to_owned(),
+                device_name: "laptop".to_owned(),
+            },
+        );
+
+        let entries = vec![InboxEntry {
+            kind: InboxKind::DirectText,
+            sender_pubkey_hex: sender_hex.clone(),
+            msg_id_hex: "01".repeat(16),
+            sent_at_unix: 1_750_000_000,
+            received_at_unix: 1_750_000_001,
+            shout_seq: None,
+            // OSC 52 clipboard injection + BiDi override
+            body_text: "hi \x1b]52;c;ZXZpbA==\x07 world \u{202e}spoof".to_owned(),
+        }];
+        let secrets = vec![SealedSecretIndexEntry {
+            msg_id_hex: "aa".repeat(16),
+            expires_at_unix: 1_750_604_800,
+        }];
+        let agent_results = vec![AgentResultMeta {
+            sender_pubkey_hex: sender_hex,
+            msg_id_hex: "bb".repeat(16),
+            sent_at_unix: 1_750_000_010,
+            received_at_unix: 1_750_000_011,
+            byte_len: 512,
+        }];
+
+        let rendered = format_inbox_display(
+            "pen\x1b[31m",
+            &entries,
+            &secrets,
+            &agent_results,
+            Some(&dir),
+        );
+
+        // Must NOT contain raw ESC, BEL, or BiDi override.
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert!(!rendered.contains('\u{202e}'));
+
+        // Must VISIBLY escape them (never silently delete!).
+        assert!(rendered.contains("\\u{1b}]52;c;ZXZpbA==\\u{7}"));
+        assert!(rendered.contains("\\u{202e}"));
+        assert!(rendered.contains("pen\\u{1b}[31m"));
+
+        // Must render SecretDrop and AgentResult strictly as metadata.
+        assert!(rendered.contains("[sealed secret "));
+        assert!(rendered.contains("hogman inbox read-secret "));
+        assert!(rendered.contains("[agent result "));
+        assert!(rendered.contains("512 bytes"));
+    }
+}

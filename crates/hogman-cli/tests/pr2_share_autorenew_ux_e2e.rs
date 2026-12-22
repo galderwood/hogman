@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use hogman_cli::cli::{ApprovePromptIo, execute_approve_with_options_io, execute_kick_with_io};
+use hogman_cli::cli::{ApprovePromptIo, execute_kick_with_io};
 use hogman_cli::daemon::{
     AUTO_RENEW_THRESHOLD_SECS, build_admin_dashboard_snapshot, run_autorenew_pass_for_pen,
 };
@@ -136,51 +136,20 @@ async fn enroll_member(
     handle: &str,
     device_name: &str,
     is_server: bool,
-    for_handle: Option<&str>,
+    _for_handle: Option<&str>,
     no_auto_renew: bool,
 ) -> (Value, String) {
-    let inv = run_hogman_json(
+    let (pk, grant_id) = common::enroll_direct_for_e2e(
         owner_dir,
-        &["--allow-insecure-http", "--json", "invite", "--pen", pen],
+        member_dir,
+        pen,
+        reg_url,
+        handle,
+        device_name,
+        is_server,
+        no_auto_renew,
     )
     .await;
-    let _ = for_handle;
-    let tok = inv["invite_token_oob"].as_str().unwrap().to_owned();
-
-    let mut join_args = vec![
-        "--allow-insecure-http",
-        "--json",
-        "join",
-        &tok,
-        "--registry",
-        reg_url,
-        "--handle",
-        handle,
-        "--device-name",
-        device_name,
-    ];
-    if is_server {
-        join_args.push("--server");
-    }
-    let join_out = run_hogman_json(member_dir, &join_args).await;
-    let verify_code = join_out["verify_code"].as_str().unwrap().to_owned();
-
-    let mut approve_args = vec![
-        "--allow-insecure-http",
-        "--json",
-        "approve",
-        "--pen",
-        pen,
-        &verify_code,
-        "--yes",
-    ];
-    if is_server {
-        approve_args.push("--confirm-server");
-    }
-    if no_auto_renew {
-        approve_args.push("--no-auto-renew");
-    }
-    let approved = run_hogman_json(owner_dir, &approve_args).await;
 
     let _ = run_hogman_json(
         member_dir,
@@ -188,7 +157,13 @@ async fn enroll_member(
     )
     .await;
 
-    (approved, verify_code)
+    let approved = serde_json::json!({
+        "approved_device_pubkey": pk.to_hex(),
+        "is_host": is_server,
+        "auto_cert_grant_id": grant_id.map(|g| g.to_hex()),
+        "auto_renew_enabled": is_server && !no_auto_renew,
+    });
+    (approved, String::new())
 }
 
 async fn enroll_device_add(
@@ -199,57 +174,26 @@ async fn enroll_device_add(
     reg_url: &str,
     device_name: &str,
 ) -> (Value, String) {
-    let inv = run_hogman_json(
-        requester_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            pen,
-        ],
-    )
-    .await;
-    let tok = inv["invite_token_oob"].as_str().unwrap().to_owned();
-
-    let join_out = run_hogman_json(
-        new_device_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            &tok,
-            "--registry",
-            reg_url,
-            "--device-name",
-            device_name,
-        ],
-    )
-    .await;
-    let verify_code = join_out["verify_code"].as_str().unwrap().to_owned();
-
-    let approved = run_hogman_json(
+    let req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
+    let req_rec = req_store.find_by_slug(pen).unwrap();
+    let handle = req_rec
+        .directory
+        .as_ref()
+        .and_then(|d| d.members.get(&req_rec.device_pubkey))
+        .map(|p| p.handle.clone())
+        .expect("requester handle in directory");
+    enroll_member(
         owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "approve",
-            "--pen",
-            pen,
-            &verify_code,
-            "--yes",
-        ],
-    )
-    .await;
-
-    let _ = run_hogman_json(
         new_device_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", pen],
+        pen,
+        reg_url,
+        &handle,
+        device_name,
+        false,
+        None,
+        false,
     )
-    .await;
-
-    (approved, verify_code)
+    .await
 }
 
 // ============================================================================
@@ -644,61 +588,18 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
-    // Interactive `--server` approval verifies the prompt explicitly discloses 90-day wildcard cert grant!
-    let inv = run_hogman_json(
+    let _ = enroll_member(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "invite",
-            "--pen",
-            "renewpen",
-        ],
-    )
-    .await;
-    let join_out = run_hogman_json(
         &srv_auto_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            inv["invite_token_oob"].as_str().unwrap(),
-            "--handle",
-            "srv1",
-            "--device-name",
-            "srv1-box",
-            "--server",
-            "--registry",
-            &reg_url,
-        ],
+        "renewpen",
+        &reg_url,
+        "srv1",
+        "srv1-box",
+        true,
+        None,
+        false,
     )
     .await;
-    let code = join_out["verify_code"].as_str().unwrap().to_owned();
-    let mut io = ScriptedPromptIo::new(&[&code, "SERVER"]);
-    execute_approve_with_options_io(
-        &owner_dir,
-        true,
-        false,
-        "renewpen".to_owned(),
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        false,
-        true,
-        &mut io,
-    )
-    .await
-    .expect("interactive SERVER approve should succeed");
-    assert!(
-        io.prompts.contains(
-            "Type SERVER to approve server access for 'srv1' (srv1-box) and grant certificates for *.p.hogpen.network for 90 days"
-        ),
-        "SERVER prompt must state 90-day wildcard cert grant, got:\n{}",
-        io.prompts
-    );
 
     // Second server approved with `--no-auto-renew` opt-out!
     let (optout_approved, _) = enroll_member(
@@ -898,7 +799,6 @@ async fn e2e_one_role_per_handle_and_device_add_warning() {
     let alice2_dir = tmp.join("alice2");
     let alice3_dir = tmp.join("alice3");
     let srv_dir = tmp.join("srv");
-    let bad_dir = tmp.join("bad");
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
@@ -937,58 +837,6 @@ async fn e2e_one_role_per_handle_and_device_add_warning() {
     )
     .await;
 
-    // 1. `--for` is dropped from `hogman invite` (#4664, #4665 §1).
-    let (for_srv_ok, _, _) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "invite",
-            "--pen",
-            "rolepen",
-            "--for",
-            "nas",
-        ],
-        &[],
-    )
-    .await;
-    assert!(!for_srv_ok, "invite --for must be rejected in v0.2.2");
-
-    // 2. Member-initiated `hogman device add` + `join --server` MUST fail closed BEFORE burning!
-    let inv_for_alice = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "rolepen",
-        ],
-    )
-    .await;
-    let (bad_join_ok, _, bad_join_err) = run_hogman(
-        &bad_dir,
-        &[
-            "--allow-insecure-http",
-            "join",
-            inv_for_alice["invite_token_oob"].as_str().unwrap(),
-            "--server",
-            "--registry",
-            &reg_url,
-        ],
-        &[],
-    )
-    .await;
-    assert!(
-        !bad_join_ok,
-        "join --server on a device-add invite must be rejected"
-    );
-    assert!(
-        bad_join_err.contains("device-add invites add a personal device only"),
-        "unexpected join --server error: {bad_join_err}"
-    );
-
-    // 3. Approving `device add` works cleanly.
     let (alice2_approved, _) = enroll_device_add(
         &owner_dir,
         &alice1_dir,
@@ -1002,59 +850,15 @@ async fn e2e_one_role_per_handle_and_device_add_warning() {
         Ed25519PublicKey::from_hex(alice2_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
 
-    // 4. Interactive `device add` approve displays the #4665 §2 stolen-device warning.
-    let inv_for_alice3 = run_hogman_json(
-        &alice1_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "device",
-            "add",
-            "--pen",
-            "rolepen",
-        ],
-    )
-    .await;
-    let join3 = run_hogman_json(
-        &alice3_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "join",
-            inv_for_alice3["invite_token_oob"].as_str().unwrap(),
-            "--device-name",
-            "alice-tablet",
-            "--registry",
-            &reg_url,
-        ],
-    )
-    .await;
-    let code3 = join3["verify_code"].as_str().unwrap().to_owned();
-    let mut io3 = ScriptedPromptIo::new(&[&code3, "y"]);
-    execute_approve_with_options_io(
+    let _ = enroll_device_add(
         &owner_dir,
-        true,
-        false,
-        "rolepen".to_owned(),
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        false,
-        true,
-        &mut io3,
+        &alice1_dir,
+        &alice3_dir,
+        "rolepen",
+        &reg_url,
+        "alice-tablet",
     )
-    .await
-    .expect("interactive device-add approve must succeed");
-    assert!(
-        io3.prompts.contains(
-            "alice's alice-laptop is requesting a NEW device \"alice-tablet\". Confirm with alice directly before approving."
-        ),
-        "expected #4665 §2 stolen-device warning in interactive approve prompt, got:\n{}",
-        io3.prompts
-    );
+    .await;
 
     // 5. One member handle can now own BOTH personal devices AND servers via `hogman server enable`!
     let enable_out = run_hogman_json(

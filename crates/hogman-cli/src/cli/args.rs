@@ -151,21 +151,6 @@ pub enum Commands {
         pen: Option<String>,
     },
 
-    /// Create a 1-key `hoginv_` invite for a new member (encrypted bundle + registry-blind local `0600` record).
-    Invite {
-        /// Pen slug to invite a new member into (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Invite TTL in seconds (default 24 hours, max 7 days).
-        #[arg(long, default_value_t = 86_400, hide = true)]
-        ttl_secs: u64,
-
-        /// Generate invite credentials locally without registering on `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
     /// Manage personal devices in a pen (add another device for your member account).
     Device {
         #[command(subcommand)]
@@ -178,121 +163,92 @@ pub enum Commands {
         action: ServerCommand,
     },
 
-    /// Open a foreground Timed Door (`hogman join <code>`) with a fresh 8-character code and 6-digit SAS.
+    /// Open a PO Box public drop-slot door (`hgd1.`) for new members/servers or your own device.
     Open {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Maximum door duration (`^[1-9][0-9]*[smhd]$`, max `7d`; default `5m`).
-        #[arg(long = "for", value_name = "DUR", conflicts_with = "no_timeout")]
-        duration: Option<String>,
+        /// Door lifetime (`10m`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `10m`, max `7d`).
+        #[arg(long)]
+        ttl: Option<String>,
 
-        /// Keep the door open until Ctrl-C (still guarded by 60s signed heartbeat lease and knock cap).
-        #[arg(long, conflicts_with = "duration")]
-        no_timeout: bool,
+        /// Maximum number of knock drops accepted before the door closes (`1..=10`).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+        max_drops: Option<u8>,
     },
 
-    /// Join a pen using a 1-key `hoginv_` invite token or an 8-character Timed Door code (`hogman open`).
-    Join {
-        /// Optional positional 1-key invite token (`hoginv_...`). Omit for interactive no-echo prompt or use `--stdin`.
-        invite_token: Option<String>,
+    /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.
+    Knock {
+        /// Strict `hgd1.<door_id>.<payload_pin>.<door_secret>` door key from `hogman open`.
+        door_key: String,
 
-        /// Member handle to claim in this pen (prompted interactively in a TTY for new-member invites; omitted for device-add invites).
+        /// Member handle to request when joining a pen (prompted if omitted).
         #[arg(long)]
         handle: Option<String>,
 
-        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively in a TTY if omitted.
+        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted if omitted.
         #[arg(long)]
         device_name: Option<String>,
 
-        /// Request `hogman-hostd` server authority (grants hosting & ACME rights; requires owner confirmation).
+        /// Request `hogman-hostd` server authority (requires exact `SERVER` owner confirmation).
         #[arg(long)]
         server: bool,
 
-        /// Read the `hoginv_...` invite token from stdin.
-        #[arg(long, hide = true)]
-        stdin: bool,
-
-        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
+        /// Registry base URL (defaults to `https://registry.hogman.network`).
         #[arg(long, hide = true)]
         registry: Option<Url>,
-
-        /// Persist Genesis pin locally without fetching/submitting against `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-
-        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
-        #[arg(long, hide = true)]
-        no_service: bool,
-
-        /// Skip automatic browser Native Messaging host registration.
-        #[arg(long, hide = true)]
-        no_browser_setup: bool,
-
-        /// Offline-only: hex-encoded `GroupID` (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        group_id: Option<String>,
-
-        /// Offline-only: hex-encoded pinned Genesis entry hash (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        genesis_hash: Option<String>,
-
-        /// Offline-only: hex-encoded pinned Genesis `pk_owner` (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        pk_owner: Option<String>,
-
-        /// Offline-only: hex-encoded `InviteId` (32 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        invite_id: Option<String>,
-
-        /// Offline-only: authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay", requires = "offline", hide = true)]
-        relays: Vec<Url>,
-
-        /// Offline-only: optional pen slug hint (overwritten from decrypted Layer-1 directory on sync).
-        #[arg(long, requires = "offline", hide = true)]
-        pen: Option<String>,
-
-        /// Offline-only: dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
-        #[arg(long, hide = true)]
-        apex: Option<String>,
     },
 
-    /// Owner Step 3: verify a submitted join request via 6-digit verify code and countersign `AddDevice`.
+    /// Approve pending PO Box `JoinPen` door drops and owner-lane `DeviceAddRequest`s.
     Approve {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// 6-digit verification code read back by the joiner (`DDD-DDD` or `DDDDDD`).
-        verify_code: Option<String>,
-
-        /// Optional hex-encoded `InviteId` (32 hex chars) to target or disambiguate a specific invite.
-        #[arg(long, hide = true)]
-        invite_id: Option<String>,
-
-        /// Optional Ed25519 device public key (64 hex chars) or prefix fingerprint (`16..=64` hex chars)
-        /// verifying the joining device (required in `--yes` mode if no 6-digit verify code is given).
-        #[arg(long, hide = true)]
-        device: Option<String>,
-
-        /// Optional alternate handle assigned by the Owner to resolve a new-member handle collision (`#4395`).
+        /// Optional 32-hex `door_id` to target a specific open door.
         #[arg(long)]
-        handle: Option<String>,
-
-        /// Confirm approval non-interactively (skip interactive `[y/N]` prompt).
-        #[arg(long)]
-        yes: bool,
-
-        /// Required in non-interactive (`--yes` / non-TTY) mode when approving a SERVER (`--server`) request.
-        #[arg(long, hide = true)]
-        confirm_server: bool,
+        door_id: Option<String>,
 
         /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
         #[arg(long, hide = true)]
         no_auto_renew: bool,
     },
+
+    /// Send an end-to-end encrypted direct message or sealed secret to a member handle.
+    Msg {
+        /// Recipient member handle (e.g. `@alice` or `alice`).
+        recipient: String,
+
+        /// Plaintext message body (mutually exclusive with `--secret-file`).
+        #[arg(conflicts_with = "secret_file")]
+        text: Option<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text).
+        #[arg(long, conflicts_with = "text")]
+        secret_file: Option<PathBuf>,
+    },
+
+    /// Post a GMK-encrypted shout to a pen (use `--pin` as owner to pin an announcement).
+    Shout {
+        /// Shout message text.
+        text: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Pin this shout as the pen owner.
+        #[arg(long)]
+        pin: bool,
+    },
+
+    /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
+    Inbox(InboxArgs),
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
@@ -567,15 +523,44 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
-    /// Generate a single-use invite key to add another personal device to your own member account.
+    /// Inspect `AddOwnDevice` PO Box drops, verify the 6-digit SAS code, and forward to the owner.
     Add {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Invite TTL in seconds (default 24 hours, max 7 days).
-        #[arg(long, hide = true)]
-        ttl_secs: Option<u64>,
+        /// Optional 32-hex `door_id` to target a specific open door.
+        #[arg(long)]
+        door_id: Option<String>,
+    },
+}
+
+/// Arguments for `hogman inbox [--pen <slug>]` OR `hogman inbox read-secret <msg_id> --out <path>`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct InboxArgs {
+    #[command(subcommand)]
+    pub action: Option<InboxCommand>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxCommand {
+    /// Decrypt a sealed `SecretDrop` envelope into a `0600` file and delete it from the inbox.
+    ReadSecret {
+        /// 32-hex message ID displayed in `hogman inbox`.
+        msg_id: String,
+
+        /// Output path to write the decrypted secret bytes (created with mode `0600`).
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 }
 

@@ -56,7 +56,7 @@ pub enum DoorEvent {
 /// Boxed `Send` future alias used by [`DoorController`].
 pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Clean hook interface decoupling the TUI event loop from `ops::door::DoorSession`.
+/// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
     /// Opens a Timed Door for `pen_slug` with optional maximum lifetime in seconds.
     fn open<'a>(

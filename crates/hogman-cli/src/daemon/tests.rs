@@ -1054,12 +1054,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
 #[tokio::test]
 async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watcher() {
-    use hogman_dag::{CanonicalCbor, InviteSubmission, InviteSubmissionMeta, parse_invite_token};
-
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{
-        approve_invite, create_invite, load_or_init_master_seed, store_device_hybrid_kem,
-    };
+    use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem};
     use crate::registry_client::RegistryClient;
     use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
 
@@ -1199,40 +1195,14 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", 3600, false, true)
-        .await
-        .expect("create invite");
-    let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
-
-    // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
+    // 3. Bob persists pending head_seq == 0 record + KEM key (awaiting owner approval).
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
     let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
     let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
     let bob_sk = hogman_dag::derive_pen_transport_key(&bob_master, &group_id);
     let bob_kem = HybridKemKeyPair::generate().unwrap();
     store_device_hybrid_kem(&bob_kc, group_id, &bob_kem).unwrap();
-    let bob_meta = InviteSubmissionMeta::new("bob", "bob-laptop", false).unwrap();
-    let bob_sub = InviteSubmission::create(
-        &inv_secret,
-        group_id,
-        state.genesis_hash(),
-        sk_owner.public_key(),
-        inv.invite_id,
-        &bob_sk,
-        SigAlg::Ed25519,
-        bob_kem.public_key().unwrap(),
-        &bob_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &group_id,
-            &inv.invite_id,
-            &inv_secret.submit_token(),
-            &bob_sub.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .expect("bob submit_invite");
+    let bob_ek = bob_kem.public_key().unwrap();
     let mut bob_rec = PenClientRecord::new_joined_pin(
         group_id,
         state.genesis_hash(),
@@ -1241,7 +1211,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     );
     bob_rec.registry_url = reg_url.clone();
     bob_rec.pen_slug = "pollerfarm".to_owned();
-    bob_rec.pending_invite_expires_at_unix = Some(inv.expires_at_unix);
+    bob_rec.pending_invite_expires_at_unix = Some(crate::ops::unix_now_secs() + 3600);
     bob_store.upsert_pen(bob_rec).unwrap();
 
     // 4. Start Bob's DaemonRuntime and IMMEDIATELY STOP the store watcher task so ONLY the
@@ -1277,20 +1247,43 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
         "pending-join poller must be running before approval"
     );
 
-    // 5. Owner approves Bob -> the pending-join poller ALONE (without any store-watcher tick)
+    // 5. Owner approves Bob via AddDevice -> the pending-join poller ALONE (without any store-watcher tick)
     //    MUST complete `refresh_from_store()` without self-aborting, start the proxy, and
     //    immediately publish an active snapshot!
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "pollerfarm",
-        &inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("owner approves bob");
+    let add_bob = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+            device_pubkey: bob_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: bob_ek.clone(),
+            device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(
+                &gmk,
+                &bob_ek,
+                &group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &bob_sk.public_key(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    reg_client
+        .append_entry(&sk_owner, &group_id, &add_bob, None, &[])
+        .await
+        .expect("owner appends add_bob");
 
     let proxy_addr = tokio::time::timeout(Duration::from_secs(10), async {
         loop {

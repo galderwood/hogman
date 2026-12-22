@@ -1,0 +1,1731 @@
+//! Unified PO Box member messaging operations (`msg`, `shout`, `inbox`, daemon pickup).
+//!
+//! Security contracts (Draft v5):
+//! - Never truncate oversize `TextMessage` (`> 16 KiB`), `SecretDrop` (`> 44 KiB`), or
+//!   `AgentResult` (`> 44 KiB`).
+//! - Never log message bodies, secret payloads, or raw `AgentResult` bytes.
+//! - Persist verified direct messages BEFORE committing replay state and BEFORE calling `/ack`.
+//! - Store `SecretDrop` strictly as sealed `DirectEnvelope` canonical CBOR (`0600`) with a
+//!   7-day local TTL; delete immediately upon `consume_secret_drop_to_file`.
+//! - Reject `DeviceAddRequest` on the direct lane, reject `SecretDrop`/`AgentResult` on shouts,
+//!   require `sender_pubkey == state.pk_owner()` for pinned shouts, and never trial-decrypt
+//!   shouts across `gmk_epoch`.
+
+use std::io::{Read, Write};
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use zeroize::Zeroizing;
+
+use hogman_dag::pobox::{
+    DirectEnvelope, MAX_AGENT_RESULT_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES,
+    MailBody, MailScope, POBOX_ID_LEN, POBOX_TTL_SECS, POBOX_VERSION, ShoutEnvelope,
+    SignedMailPayload, open_direct_mail, open_shout_mail, seal_direct_mail, seal_shout_mail,
+};
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
+    Ed25519Signature, Gmk, HybridKemKeyPair, HybridKemPublicKey, normalize_member_handle,
+};
+
+use crate::registry_client::{PoboxDirectRejection, RegistryClient};
+use crate::state::{
+    ClientStore, InboxEntry, InboxKind, PoboxReplayCache, advance_shout_cursor,
+    append_inbox_entries, consume_sealed_secret, get_shout_cursor, store_agent_result,
+    store_sealed_secret, sweep_expired_sealed_secrets,
+};
+
+/// Maximum number of sealed direct envelopes sent per `POST /v2/pens/{group_id}/pobox/direct`.
+pub const MAX_DIRECT_SEND_BATCH: usize = 32;
+
+/// Maximum number of message IDs acknowledged per `POST /v2/pens/{group_id}/pobox/direct/ack`.
+pub const MAX_DIRECT_ACK_BATCH: usize = 256;
+
+fn random_bytes<const N: usize>() -> anyhow::Result<[u8; N]> {
+    let mut out = [0u8; N];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut out)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating random bytes"))?;
+    Ok(out)
+}
+
+/// Outcome of fanning out a direct PO Box message to a member handle's active devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendDirectOutcome {
+    pub target_devices: Vec<Ed25519PublicKey>,
+    pub accepted_msg_ids: Vec<[u8; POBOX_ID_LEN]>,
+    pub rejected: Vec<PoboxDirectRejection>,
+}
+
+/// Outcome of posting a `GMK`-encrypted `#pen` shout (regular or owner-pinned).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendShoutOutcome {
+    pub msg_id: [u8; POBOX_ID_LEN],
+    pub gmk_epoch: u64,
+    pub pinned: bool,
+    pub seq: u64,
+}
+
+/// Summary counters returned by [`sync_direct_inbox`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncDirectOutcome {
+    pub fetched: usize,
+    pub accepted_text: usize,
+    pub accepted_secrets: usize,
+    pub accepted_agent_results: usize,
+    pub duplicates_acked: usize,
+    pub rejected: usize,
+    pub acked: u64,
+    pub swept_secrets: usize,
+}
+
+/// Summary counters returned by [`sync_shouts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncShoutsOutcome {
+    pub fetched: usize,
+    pub accepted: usize,
+    pub skipped_epoch: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub shout_cursor: u64,
+}
+
+/// Parses a 32-char lowercase/uppercase hex string into a 16-byte PO Box `msg_id`.
+pub fn parse_msg_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != POBOX_ID_LEN * 2 {
+        bail!(
+            "invalid msg_id '{trimmed}': expected {} hex characters",
+            POBOX_ID_LEN * 2
+        );
+    }
+    let decoded = hex::decode(trimmed).context("invalid hex msg_id")?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("msg_id must decode to {POBOX_ID_LEN} bytes"))
+}
+
+/// Resolves a member handle (with optional leading `@`) against verified
+/// [`DirectorySnapshot::members`] intersected with live `state.active_devices()`,
+/// explicitly excluding `state.revoked_pubkeys()`.
+pub fn resolve_recipient_devices(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    raw_handle: &str,
+) -> anyhow::Result<Vec<(Ed25519PublicKey, HybridKemPublicKey)>> {
+    let stripped = raw_handle.trim();
+    let stripped = stripped.strip_prefix('@').unwrap_or(stripped);
+    let norm = normalize_member_handle(stripped)?;
+
+    let mut targets: Vec<(Ed25519PublicKey, HybridKemPublicKey)> = dir
+        .members
+        .iter()
+        .filter(|(pk, profile)| {
+            normalize_member_handle(&profile.handle).ok().as_deref() == Some(norm.as_str())
+                && !state.revoked_pubkeys().contains(*pk)
+        })
+        .filter_map(|(pk, _)| {
+            let rec = state.active_devices().get(pk)?;
+            Some((*pk, rec.ek.clone()))
+        })
+        .collect();
+    targets.sort_by_key(|(pk, _)| *pk);
+
+    if targets.is_empty() {
+        bail!("no active non-revoked devices found for handle '@{norm}'");
+    }
+    Ok(targets)
+}
+
+/// Reads a `SecretDrop` source file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) directly into a
+/// [`Zeroizing`] buffer, rejecting files exceeding [`MAX_SECRET_DROP_BYTES`] without truncating.
+pub fn read_secret_drop_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed opening secret file '{}'", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!("refusing non-regular secret file '{}'", path.display());
+    }
+    if meta.len() > MAX_SECRET_DROP_BYTES as u64 {
+        bail!(
+            "secret file '{}' ({} bytes) exceeds maximum {MAX_SECRET_DROP_BYTES} bytes (never truncated)",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((MAX_SECRET_DROP_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading secret file '{}'", path.display()))?;
+    if buf.len() > MAX_SECRET_DROP_BYTES {
+        bail!(
+            "secret file '{}' exceeds maximum {MAX_SECRET_DROP_BYTES} bytes (never truncated)",
+            path.display()
+        );
+    }
+    Ok(buf)
+}
+
+/// Atomically writes `secret` to `out_path` with `0600` permissions on Unix (`create_new` sibling
+/// temp file + `fsync` + `rename`) without mutating parent directory permissions.
+fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
+    }
+    let suffix: [u8; 8] = random_bytes()?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hogman-secret"),
+        hex::encode(suffix)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut file = opts.open(&tmp_path).with_context(|| {
+            format!(
+                "failed creating temporary output file '{}'",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(secret)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, out_path).with_context(|| {
+            format!(
+                "failed moving secret file into place at '{}'",
+                out_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn validate_direct_body(body: &MailBody) -> anyhow::Result<()> {
+    match body {
+        MailBody::TextMessage(s) => {
+            if s.len() > MAX_TEXT_MESSAGE_BYTES {
+                bail!(
+                    "TextMessage length ({} bytes) exceeds maximum {MAX_TEXT_MESSAGE_BYTES} bytes (never truncated)",
+                    s.len()
+                );
+            }
+            Ok(())
+        }
+        MailBody::SecretDrop(b) => {
+            if b.len() > MAX_SECRET_DROP_BYTES {
+                bail!(
+                    "SecretDrop length ({} bytes) exceeds maximum {MAX_SECRET_DROP_BYTES} bytes (never truncated)",
+                    b.len()
+                );
+            }
+            Ok(())
+        }
+        MailBody::AgentResult(b) => {
+            if b.len() > MAX_AGENT_RESULT_BYTES {
+                bail!(
+                    "AgentResult length ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES} bytes (never truncated)",
+                    b.len()
+                );
+            }
+            Ok(())
+        }
+        MailBody::DeviceAddRequest(_) => {
+            bail!("DeviceAddRequest is forbidden on the direct mail lane")
+        }
+    }
+}
+
+fn is_active_non_revoked_device(state: &AuthorityState, pk: &Ed25519PublicKey) -> bool {
+    state.active_devices().contains_key(pk) && !state.revoked_pubkeys().contains(pk)
+}
+
+/// Seals and fans out a direct PO Box message (`TextMessage`, `SecretDrop`, or `AgentResult`)
+/// to every active non-revoked device belonging to `recipient_handle`, in batches of `<= 32`.
+///
+/// Partial success is returned explicitly in [`SendDirectOutcome`]. Never truncates oversize
+/// payloads and never logs message bodies or secrets.
+pub async fn send_direct_message(
+    client: &RegistryClient,
+    sk_sender: &Ed25519SecretKey,
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    recipient_handle: &str,
+    body: MailBody,
+    now_unix: i64,
+) -> anyhow::Result<SendDirectOutcome> {
+    validate_direct_body(&body)?;
+    let targets = resolve_recipient_devices(state, dir, recipient_handle)?;
+    let group_id = state.group_id();
+    let sender_pubkey = sk_sender.public_key();
+
+    let mut target_devices = Vec::with_capacity(targets.len());
+    let mut envelopes = Vec::with_capacity(targets.len());
+
+    for (recipient_pk, recipient_ek) in targets {
+        let msg_id: [u8; POBOX_ID_LEN] = random_bytes()?;
+        let mut payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id,
+            msg_id,
+            sent_at_unix: now_unix,
+            sender_pubkey,
+            scope: MailScope::Direct {
+                recipient_device_pubkey: recipient_pk,
+            },
+            body: body.clone(),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        payload.sign(sk_sender)?;
+        let env = seal_direct_mail(&recipient_ek, &payload)?;
+        envelopes.push(env.to_canonical_cbor()?);
+        target_devices.push(recipient_pk);
+    }
+    drop(body);
+
+    let mut accepted_msg_ids = Vec::new();
+    let mut rejected = Vec::new();
+    for chunk in envelopes.chunks(MAX_DIRECT_SEND_BATCH) {
+        let resp = client
+            .pobox_send_direct_batch(sk_sender, &group_id, chunk)
+            .await?;
+        accepted_msg_ids.extend(resp.accepted);
+        rejected.extend(resp.rejected);
+    }
+
+    Ok(SendDirectOutcome {
+        target_devices,
+        accepted_msg_ids,
+        rejected,
+    })
+}
+
+/// Seals and posts a `GMK`-encrypted `#pen` shout (`TextMessage` only) for `state.gmk_epoch()`.
+///
+/// When `pinned == true`, `sk_sender` must match `state.pk_owner()`. Otherwise `sk_sender`
+/// must belong to an active non-revoked device in `state`.
+pub async fn send_shout(
+    client: &RegistryClient,
+    sk_sender: &Ed25519SecretKey,
+    state: &AuthorityState,
+    gmk: &Gmk,
+    text: &str,
+    pinned: bool,
+    now_unix: i64,
+) -> anyhow::Result<SendShoutOutcome> {
+    if text.len() > MAX_TEXT_MESSAGE_BYTES {
+        bail!(
+            "TextMessage length ({} bytes) exceeds maximum {MAX_TEXT_MESSAGE_BYTES} bytes (never truncated)",
+            text.len()
+        );
+    }
+    let sender_pubkey = sk_sender.public_key();
+    if pinned {
+        if sender_pubkey != state.pk_owner() {
+            bail!("pinned shouts require the pen owner signing key matching pk_owner");
+        }
+    } else if !is_active_non_revoked_device(state, &sender_pubkey) {
+        bail!("sender device is not active or has been revoked in this pen");
+    }
+
+    let gmk_epoch = state.gmk_epoch();
+    if gmk_epoch == 0 {
+        bail!("cannot send shout: pen gmk_epoch must be >= 1");
+    }
+    let group_id = state.group_id();
+    let msg_id: [u8; POBOX_ID_LEN] = random_bytes()?;
+    let mut payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id,
+        sent_at_unix: now_unix,
+        sender_pubkey,
+        scope: MailScope::Shout { gmk_epoch, pinned },
+        body: MailBody::TextMessage(text.to_owned()),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(sk_sender)?;
+    let env = seal_shout_mail(gmk, &payload)?;
+    let seq = client.pobox_send_shout(sk_sender, &group_id, &env).await?;
+
+    Ok(SendShoutOutcome {
+        msg_id,
+        gmk_epoch,
+        pinned,
+        seq,
+    })
+}
+
+/// Executes the full Draft v5 direct-mail receive checklist, safe to call from both
+/// `hogman inbox` and the daemon SSE wakeup path (holds no locks across network `.await`):
+///
+/// 1. Decode `DirectEnvelope::from_canonical_cbor`.
+/// 2. Open and verify via `open_direct_mail` (CT unpad, strict sig, group/msg_id/sender/scope/freshness).
+/// 3. Enforce receiver lane-vs-body policy (`S3`): `TextMessage`, `SecretDrop`, `AgentResult` only.
+/// 4. Require sender in live `state.active_devices()` and NOT in `state.revoked_pubkeys()`.
+/// 5. Check persisted [`PoboxReplayCache`] (duplicates already persisted also ack to drain cleanly).
+/// 6. Persist BEFORE replay-cache commit and BEFORE `/ack`:
+///    - `TextMessage` -> `append_inbox_entries` (`InboxKind::DirectText`)
+///    - `SecretDrop` -> `store_sealed_secret` (sealed `DirectEnvelope` CBOR only, never plaintext)
+///    - `AgentResult` -> `store_agent_result` (isolated `0600` file, never rendered raw)
+/// 7. Acknowledge `msg_id`s in chunks of `<= 256` and sweep expired local sealed secrets.
+pub async fn sync_direct_inbox(
+    client: &RegistryClient,
+    store: &ClientStore,
+    state: &AuthorityState,
+    sk_device: &Ed25519SecretKey,
+    device_kp: &HybridKemKeyPair,
+    now_unix: i64,
+) -> anyhow::Result<SyncDirectOutcome> {
+    let group_id = state.group_id();
+    let my_device_pk = sk_device.public_key();
+    let raw_envelopes = client.pobox_list_direct(sk_device, &group_id).await?;
+
+    let mut outcome = SyncDirectOutcome {
+        fetched: raw_envelopes.len(),
+        ..Default::default()
+    };
+    let mut replay_shadow = PoboxReplayCache::load(store, &group_id)?;
+    let mut ack_ids: Vec<[u8; POBOX_ID_LEN]> = Vec::new();
+
+    for raw_cbor in raw_envelopes {
+        let env = match DirectEnvelope::from_canonical_cbor(&raw_cbor) {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(%err, "rejecting malformed direct PO Box envelope");
+                outcome.rejected += 1;
+                continue;
+            }
+        };
+
+        let payload = match open_direct_mail(device_kp, &group_id, &my_device_pk, &env, now_unix) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    msg_id = %hex::encode(env.msg_id),
+                    %err,
+                    "rejecting invalid direct PO Box envelope"
+                );
+                outcome.rejected += 1;
+                continue;
+            }
+        };
+
+        // Receiver lane-vs-body policy (S3): reject DeviceAddRequest on direct lane.
+        if matches!(payload.body, MailBody::DeviceAddRequest(_)) {
+            tracing::warn!(
+                msg_id = %hex::encode(env.msg_id),
+                "rejecting DeviceAddRequest delivered on direct PO Box lane"
+            );
+            outcome.rejected += 1;
+            continue;
+        }
+
+        if !is_active_non_revoked_device(state, &payload.sender_pubkey) {
+            tracing::warn!(
+                msg_id = %hex::encode(env.msg_id),
+                sender = %payload.sender_pubkey.to_hex(),
+                "rejecting direct PO Box message from inactive or revoked sender"
+            );
+            outcome.rejected += 1;
+            continue;
+        }
+
+        // Check anti-replay on a shadow copy first so persistence always happens BEFORE committing
+        // the replay entry (crash-safe: a failed write never turns a message into a silent dup).
+        let sender_pk_bytes = *payload.sender_pubkey.as_bytes();
+        let mut probe = replay_shadow.clone();
+        let is_new =
+            probe.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)?;
+        if !is_new {
+            outcome.duplicates_acked += 1;
+            ack_ids.push(env.msg_id);
+            continue;
+        }
+
+        // Persist strictly BEFORE replay commit and BEFORE /ack.
+        match &payload.body {
+            MailBody::TextMessage(text) => {
+                let entry = InboxEntry {
+                    kind: InboxKind::DirectText,
+                    sender_pubkey_hex: payload.sender_pubkey.to_hex(),
+                    msg_id_hex: hex::encode(env.msg_id),
+                    sent_at_unix: payload.sent_at_unix,
+                    received_at_unix: now_unix,
+                    shout_seq: None,
+                    body_text: text.clone(),
+                };
+                append_inbox_entries(store, &group_id, &[entry])?;
+                outcome.accepted_text += 1;
+            }
+            MailBody::SecretDrop(_) => {
+                let expires_at_unix = payload.sent_at_unix.saturating_add(POBOX_TTL_SECS);
+                store_sealed_secret(store, &group_id, &env.msg_id, &raw_cbor, expires_at_unix)?;
+                outcome.accepted_secrets += 1;
+            }
+            MailBody::AgentResult(bytes) => {
+                store_agent_result(
+                    store,
+                    &group_id,
+                    &sender_pk_bytes,
+                    &env.msg_id,
+                    payload.sent_at_unix,
+                    now_unix,
+                    bytes,
+                )?;
+                outcome.accepted_agent_results += 1;
+            }
+            MailBody::DeviceAddRequest(_) => unreachable!("rejected above"),
+        }
+
+        let _ = PoboxReplayCache::with_locked(store, &group_id, |cache| {
+            cache.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)
+        })?;
+        replay_shadow = probe;
+        ack_ids.push(env.msg_id);
+    }
+
+    for chunk in ack_ids.chunks(MAX_DIRECT_ACK_BATCH) {
+        outcome.acked += client.pobox_ack_direct(sk_device, &group_id, chunk).await?;
+    }
+
+    outcome.swept_secrets = sweep_expired_sealed_secrets(store, &group_id, now_unix)?;
+    Ok(outcome)
+}
+
+/// Executes the full Draft v5 `#pen` shout receive checklist:
+///
+/// 1. Fetch rows strictly after persisted `shout_cursor`.
+/// 2. Decode `ShoutEnvelope::from_canonical_cbor`.
+/// 3. Require `env.gmk_epoch == state.gmk_epoch()` (NO trial decryption across epochs).
+/// 4. Open via `open_shout_mail`.
+/// 5. Enforce receiver lane-vs-body policy (`S3`/`S5`): `TextMessage` ONLY.
+/// 6. If `pinned`, require `sender_pubkey == state.pk_owner()`; else active & non-revoked device.
+/// 7. Check persisted [`PoboxReplayCache`] (shadow-check -> persist -> commit).
+/// 8. Persist via `append_inbox_entries` and advance `shout_cursor` monotonically.
+pub async fn sync_shouts(
+    client: &RegistryClient,
+    store: &ClientStore,
+    state: &AuthorityState,
+    gmk: &Gmk,
+    sk_device: &Ed25519SecretKey,
+    now_unix: i64,
+) -> anyhow::Result<SyncShoutsOutcome> {
+    let group_id = state.group_id();
+    let expected_epoch = state.gmk_epoch();
+    let start_cursor = get_shout_cursor(store, &group_id)?;
+    let rows = client
+        .pobox_list_shouts(sk_device, &group_id, start_cursor)
+        .await?;
+
+    let mut outcome = SyncShoutsOutcome {
+        fetched: rows.len(),
+        shout_cursor: start_cursor,
+        ..Default::default()
+    };
+    let mut replay_shadow = PoboxReplayCache::load(store, &group_id)?;
+    let mut max_seq = start_cursor;
+
+    for (seq, raw_cbor) in rows {
+        let env = match ShoutEnvelope::from_canonical_cbor(&raw_cbor) {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(seq, %err, "rejecting malformed PO Box shout envelope");
+                outcome.rejected += 1;
+                max_seq = max_seq.max(seq);
+                continue;
+            }
+        };
+
+        // Strictly no trial decryption across epochs.
+        if env.gmk_epoch != expected_epoch {
+            outcome.skipped_epoch += 1;
+            max_seq = max_seq.max(seq);
+            continue;
+        }
+
+        let payload = match open_shout_mail(gmk, &group_id, expected_epoch, &env, now_unix) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    seq,
+                    msg_id = %hex::encode(env.msg_id),
+                    %err,
+                    "rejecting invalid PO Box shout envelope"
+                );
+                outcome.rejected += 1;
+                max_seq = max_seq.max(seq);
+                continue;
+            }
+        };
+
+        // Receiver lane-vs-body policy (S3/S5): TextMessage ONLY in shouts.
+        let MailBody::TextMessage(text) = &payload.body else {
+            tracing::warn!(
+                seq,
+                msg_id = %hex::encode(env.msg_id),
+                "rejecting non-TextMessage body delivered on shout lane"
+            );
+            outcome.rejected += 1;
+            max_seq = max_seq.max(seq);
+            continue;
+        };
+
+        if env.pinned {
+            if payload.sender_pubkey != state.pk_owner() {
+                tracing::warn!(
+                    seq,
+                    msg_id = %hex::encode(env.msg_id),
+                    "rejecting pinned shout not signed by pk_owner"
+                );
+                outcome.rejected += 1;
+                max_seq = max_seq.max(seq);
+                continue;
+            }
+        } else if !is_active_non_revoked_device(state, &payload.sender_pubkey) {
+            tracing::warn!(
+                seq,
+                msg_id = %hex::encode(env.msg_id),
+                sender = %payload.sender_pubkey.to_hex(),
+                "rejecting shout from inactive or revoked sender"
+            );
+            outcome.rejected += 1;
+            max_seq = max_seq.max(seq);
+            continue;
+        }
+
+        let sender_pk_bytes = *payload.sender_pubkey.as_bytes();
+        let mut probe = replay_shadow.clone();
+        let is_new =
+            probe.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)?;
+        if !is_new {
+            outcome.duplicates += 1;
+            max_seq = max_seq.max(seq);
+            continue;
+        }
+
+        let entry = InboxEntry {
+            kind: if env.pinned {
+                InboxKind::PinnedShout
+            } else {
+                InboxKind::Shout
+            },
+            sender_pubkey_hex: payload.sender_pubkey.to_hex(),
+            msg_id_hex: hex::encode(env.msg_id),
+            sent_at_unix: payload.sent_at_unix,
+            received_at_unix: now_unix,
+            shout_seq: Some(seq),
+            body_text: text.clone(),
+        };
+        append_inbox_entries(store, &group_id, &[entry])?;
+
+        let _ = PoboxReplayCache::with_locked(store, &group_id, |cache| {
+            cache.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)
+        })?;
+        replay_shadow = probe;
+        outcome.accepted += 1;
+        max_seq = max_seq.max(seq);
+    }
+
+    outcome.shout_cursor = advance_shout_cursor(store, &group_id, max_seq)?;
+    Ok(outcome)
+}
+
+/// Consumes (immediately zero-wipes and deletes) a sealed-at-rest `SecretDrop` envelope,
+/// opens it strictly into [`Zeroizing`] memory, and writes the raw secret bytes atomically
+/// with `0600` permissions to `out_path`.
+///
+/// Returns the written byte length and NEVER echoes plaintext to logs or stdout/stderr.
+pub fn consume_secret_drop_to_file(
+    store: &ClientStore,
+    state: &AuthorityState,
+    device_pk: &Ed25519PublicKey,
+    device_kp: &HybridKemKeyPair,
+    msg_id: &[u8; POBOX_ID_LEN],
+    out_path: &Path,
+    now_unix: i64,
+) -> anyhow::Result<usize> {
+    let group_id = state.group_id();
+    let Some(sealed_cbor) = consume_sealed_secret(store, &group_id, msg_id)? else {
+        bail!(
+            "sealed secret {} not found (already consumed, expired, or never received)",
+            hex::encode(msg_id)
+        );
+    };
+
+    let env = DirectEnvelope::from_canonical_cbor(&sealed_cbor)?;
+    if env.msg_id != *msg_id {
+        bail!("sealed secret envelope msg_id mismatch");
+    }
+    let mut payload = open_direct_mail(device_kp, &group_id, device_pk, &env, now_unix)?;
+    if !is_active_non_revoked_device(state, &payload.sender_pubkey) {
+        bail!("refusing sealed secret from inactive or revoked sender");
+    }
+
+    let secret_bytes: Zeroizing<Vec<u8>> = match &mut payload.body {
+        MailBody::SecretDrop(bytes) => Zeroizing::new(std::mem::take(bytes)),
+        _ => bail!("sealed secret envelope did not contain a MailBody::SecretDrop"),
+    };
+    let len = secret_bytes.len();
+    write_secret_file_atomic_private(out_path, &secret_bytes)?;
+    Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{Path as AxumPath, Query};
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use ciborium::Value;
+    use hogman_dag::cbor::{
+        CborMapBuilder, CborMapReader, cbor_bytes, cbor_u64, decode_canonical_value_int_keys,
+        encode_canonical_value_int_keys, expect_array, expect_bytes, expect_fixed_bytes,
+    };
+    use hogman_dag::pobox::{DoorKind, DoorOpenPayload, KnockPayload, POBOX_DEFAULT_MAX_DROPS};
+    use hogman_dag::{
+        AddDeviceOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, LogOp, MemberProfile,
+        PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        derive_pen_transport_key, encrypt_directory, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
+    };
+    use serde::Deserialize;
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::*;
+    use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
+    use crate::state::{
+        InMemoryKeychain, PenClientRecord, list_agent_results, list_inbox_entries,
+        list_sealed_secrets, load_agent_result_bytes,
+    };
+
+    const CONTENT_TYPE_CBOR: &str = "application/cbor";
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            hogman_net::ensure_crypto_provider();
+            let rnd: [u8; 6] = random_bytes().unwrap();
+            let dir = std::env::temp_dir().join(format!("hm-pobox-ops-{tag}-{}", hex::encode(rnd)));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type DirectQueueEntry = ([u8; POBOX_ID_LEN], Vec<u8>);
+
+    #[derive(Default)]
+    struct MockPoboxState {
+        direct_queues: std::collections::BTreeMap<String, Vec<DirectQueueEntry>>,
+        shouts: Vec<(u64, Vec<u8>)>,
+        next_shout_seq: u64,
+        last_acked: Vec<[u8; POBOX_ID_LEN]>,
+        direct_batches_seen: Vec<usize>,
+    }
+
+    fn cbor_resp(status: StatusCode, body: Vec<u8>) -> Response {
+        (
+            status,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(CONTENT_TYPE_CBOR),
+            )],
+            body,
+        )
+            .into_response()
+    }
+
+    async fn spawn_mock_pobox_server(
+        shared: Arc<Mutex<MockPoboxState>>,
+    ) -> (Url, tokio::task::JoinHandle<()>) {
+        #[derive(Deserialize)]
+        struct ShoutsQuery {
+            after_seq: Option<u64>,
+        }
+
+        let st1 = Arc::clone(&shared);
+        let st2 = Arc::clone(&shared);
+        let st3 = Arc::clone(&shared);
+        let st4 = Arc::clone(&shared);
+        let st5 = Arc::clone(&shared);
+
+        let app = Router::new()
+            .route(
+                "/v2/pens/{gid}/pobox/direct",
+                post(move |AxumPath(_gid): AxumPath<String>, body: Bytes| {
+                    let st = Arc::clone(&st1);
+                    async move {
+                        let val = decode_canonical_value_int_keys(&body).unwrap();
+                        let mut r = CborMapReader::new(&val).unwrap();
+                        let arr = expect_array(r.take_required(1).unwrap()).unwrap();
+                        r.finish().unwrap();
+
+                        let mut guard = st.lock().unwrap();
+                        guard.direct_batches_seen.push(arr.len());
+                        let mut accepted = Vec::new();
+                        for item in arr {
+                            let raw = expect_bytes(item).unwrap().to_vec();
+                            let env = DirectEnvelope::from_canonical_cbor(&raw).unwrap();
+                            guard
+                                .direct_queues
+                                .entry(env.recipient_device_pubkey.to_hex())
+                                .or_default()
+                                .push((env.msg_id, raw));
+                            accepted.push(cbor_bytes(env.msg_id.as_slice()));
+                        }
+                        let mut resp_map = CborMapBuilder::new();
+                        resp_map
+                            .insert(1, Value::Array(accepted))
+                            .insert(2, Value::Array(Vec::new()));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&resp_map.build()).unwrap(),
+                        )
+                    }
+                })
+                .get(
+                    move |AxumPath(_gid): AxumPath<String>, headers: axum::http::HeaderMap| {
+                        let st = Arc::clone(&st2);
+                        async move {
+                            let pk_hex = headers
+                                .get(crate::registry_client::HEADER_PUBKEY)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_owned();
+                            let guard = st.lock().unwrap();
+                            let items: Vec<Value> = guard
+                                .direct_queues
+                                .get(&pk_hex)
+                                .map(|q| {
+                                    q.iter().map(|(_, raw)| Value::Bytes(raw.clone())).collect()
+                                })
+                                .unwrap_or_default();
+                            let mut map = CborMapBuilder::new();
+                            map.insert(1, Value::Array(items));
+                            cbor_resp(
+                                StatusCode::OK,
+                                encode_canonical_value_int_keys(&map.build()).unwrap(),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/pens/{gid}/pobox/direct/ack",
+                post(
+                    move |AxumPath(_gid): AxumPath<String>,
+                          headers: axum::http::HeaderMap,
+                          body: Bytes| {
+                        let st = Arc::clone(&st3);
+                        async move {
+                            let pk_hex = headers
+                                .get(crate::registry_client::HEADER_PUBKEY)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_owned();
+                            let val = decode_canonical_value_int_keys(&body).unwrap();
+                            let mut r = CborMapReader::new(&val).unwrap();
+                            let arr = expect_array(r.take_required(1).unwrap()).unwrap();
+                            r.finish().unwrap();
+
+                            let mut ids = Vec::new();
+                            for item in arr {
+                                ids.push(expect_fixed_bytes::<POBOX_ID_LEN>(item).unwrap());
+                            }
+                            let mut guard = st.lock().unwrap();
+                            let mut acked = 0u64;
+                            if let Some(q) = guard.direct_queues.get_mut(&pk_hex) {
+                                let before = q.len();
+                                q.retain(|(id, _)| !ids.contains(id));
+                                acked = (before - q.len()) as u64;
+                            }
+                            guard.last_acked.extend(ids);
+                            let mut map = CborMapBuilder::new();
+                            map.insert(1, cbor_u64(acked));
+                            cbor_resp(
+                                StatusCode::OK,
+                                encode_canonical_value_int_keys(&map.build()).unwrap(),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/pens/{gid}/pobox/shouts",
+                post(move |AxumPath(_gid): AxumPath<String>, body: Bytes| {
+                    let st = Arc::clone(&st4);
+                    async move {
+                        let mut guard = st.lock().unwrap();
+                        guard.next_shout_seq += 1;
+                        let seq = guard.next_shout_seq;
+                        guard.shouts.push((seq, body.to_vec()));
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, cbor_u64(seq));
+                        cbor_resp(
+                            StatusCode::CREATED,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                })
+                .get(
+                    move |AxumPath(_gid): AxumPath<String>, Query(q): Query<ShoutsQuery>| {
+                        let st = Arc::clone(&st5);
+                        async move {
+                            let after = q.after_seq.unwrap_or(0);
+                            let guard = st.lock().unwrap();
+                            let rows: Vec<Value> = guard
+                                .shouts
+                                .iter()
+                                .filter(|(seq, _)| *seq > after)
+                                .map(|(seq, raw)| {
+                                    Value::Array(vec![cbor_u64(*seq), Value::Bytes(raw.clone())])
+                                })
+                                .collect();
+                            let mut map = CborMapBuilder::new();
+                            map.insert(1, Value::Array(rows));
+                            cbor_resp(
+                                StatusCode::OK,
+                                encode_canonical_value_int_keys(&map.build()).unwrap(),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (Url::parse(&format!("http://{addr}")).unwrap(), handle)
+    }
+
+    struct TestMember {
+        sk: Ed25519SecretKey,
+        kp: HybridKemKeyPair,
+        store: ClientStore,
+        _dir: TempDirGuard,
+    }
+
+    struct TestPen {
+        state: AuthorityState,
+        dir: DirectorySnapshot,
+        sk_owner: Ed25519SecretKey,
+        gmk: Gmk,
+        alice: TestMember,
+        bob: TestMember,
+        _bob_laptop: TestMember,
+        charlie_revoked_sk: Ed25519SecretKey,
+    }
+
+    fn build_test_pen(registry_url: Url, now_unix: i64) -> TestPen {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+
+        let mk_member = |tag: &str| {
+            let dir = TempDirGuard::new(tag);
+            let store = ClientStore::open(dir.path().to_path_buf()).unwrap();
+            let kc = InMemoryKeychain::new();
+            let seed = load_or_init_master_seed(&kc).unwrap();
+            let sk = derive_pen_transport_key(&seed, &group_id);
+            let kp = HybridKemKeyPair::generate().unwrap();
+            store_device_hybrid_kem(&kc, group_id, &kp).unwrap();
+            (sk, kp, store, dir)
+        };
+
+        let (alice_sk, alice_kp, mut alice_store, alice_dir) = mk_member("alice");
+        let (bob_sk, bob_kp, mut bob_store, bob_dir) = mk_member("bob");
+        let (bob2_sk, bob2_kp, mut bob2_store, bob2_dir) = mk_member("bob2");
+        let charlie_sk = Ed25519SecretKey::generate().unwrap();
+        let charlie_kp = HybridKemKeyPair::generate().unwrap();
+
+        let gmk1 = Gmk::generate().unwrap();
+        let gmk2 = Gmk::generate().unwrap();
+        let mut dir = DirectorySnapshot {
+            pen_name: "Test Pen".to_owned(),
+            pen_slug: "testpen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            alice_sk.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-box".to_owned(),
+            },
+        );
+        dir.members.insert(
+            bob_sk.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-phone".to_owned(),
+            },
+        );
+        dir.members.insert(
+            bob2_sk.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+            },
+        );
+        dir.members.insert(
+            charlie_sk.public_key(),
+            MemberProfile {
+                handle: "charlie".to_owned(),
+                device_name: "charlie-old".to_owned(),
+            },
+        );
+
+        let alice_ek = alice_kp.public_key().unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: alice_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: alice_ek.clone(),
+                initial_device_pop: sign_device_pop(&alice_sk, &group_id, &alice_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &alice_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &alice_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk1,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+                directory: encrypt_directory(
+                    &gmk1,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        for (seq, sk, kp) in [
+            (2u64, &bob_sk, &bob_kp),
+            (3u64, &bob2_sk, &bob2_kp),
+            (4u64, &charlie_sk, &charlie_kp),
+        ] {
+            let ek = kp.public_key().unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(sk, &group_id, &ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(&gmk1, &ek, &group_id, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(entry, None).unwrap();
+        }
+
+        // Revoke charlie so gmk_epoch advances to 2 and charlie is in revoked_pubkeys().
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 5,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: charlie_sk.public_key(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    1,
+                    2,
+                    2,
+                    &sk_owner.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(revoke, None).unwrap();
+
+        for (st, sk) in [
+            (&mut alice_store, &alice_sk),
+            (&mut bob_store, &bob_sk),
+            (&mut bob2_store, &bob2_sk),
+        ] {
+            let rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "testpen".to_owned(),
+                "p.hogpen.network".to_owned(),
+                sk.public_key(),
+                sk_owner.public_key(),
+                rec_bundle.pk_recovery,
+                state.owner_epoch(),
+                state.recovery_epoch(),
+                state.gmk_epoch(),
+                state.head_seq(),
+                state.head_hash(),
+                registry_url.clone(),
+                vec![],
+                Some(dir.clone()),
+            );
+            st.upsert_pen(rec).unwrap();
+            let kc = InMemoryKeychain::new();
+            store_pen_gmk(&kc, group_id, &gmk2).unwrap();
+        }
+
+        TestPen {
+            state,
+            dir,
+            sk_owner,
+            gmk: gmk2,
+            alice: TestMember {
+                sk: alice_sk,
+                kp: alice_kp,
+                store: alice_store,
+                _dir: alice_dir,
+            },
+            bob: TestMember {
+                sk: bob_sk,
+                kp: bob_kp,
+                store: bob_store,
+                _dir: bob_dir,
+            },
+            _bob_laptop: TestMember {
+                sk: bob2_sk,
+                kp: bob2_kp,
+                store: bob2_store,
+                _dir: bob2_dir,
+            },
+            charlie_revoked_sk: charlie_sk,
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_flow_text_sealed_secret_agent_result_replay_and_revoked() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+
+        // 1. Send TextMessage to "@bob" -> fans out to BOTH bob devices.
+        let text_out = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            "@BOB",
+            MailBody::TextMessage("hello bob".to_owned()),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text_out.target_devices.len(), 2);
+        assert_eq!(text_out.accepted_msg_ids.len(), 2);
+        assert!(text_out.rejected.is_empty());
+
+        // 2. Send SecretDrop to "bob" -> stored strictly sealed-at-rest!
+        let secret_plaintext = b"super-secret-api-token-value-12345";
+        let secret_out = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            "bob",
+            MailBody::SecretDrop(secret_plaintext.to_vec()),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret_out.accepted_msg_ids.len(), 2);
+
+        // 3. Send AgentResult to "bob" -> stored in isolated 0600 file.
+        let agent_payload = b"\x00\x01\xffraw-agent-output".to_vec();
+        let agent_out = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            "bob",
+            MailBody::AgentResult(agent_payload.clone()),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent_out.accepted_msg_ids.len(), 2);
+
+        // Capture a copy of bob's queue before sync to test replay rejection + clean drain later.
+        let replay_snapshot: Vec<([u8; POBOX_ID_LEN], Vec<u8>)> = mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .get(&pen.bob.sk.public_key().to_hex())
+            .unwrap()
+            .clone();
+
+        // Inject a message from revoked charlie directly into bob's queue.
+        let bob_ek = pen.bob.kp.public_key().unwrap();
+        let revoked_msg_id = [0x99; POBOX_ID_LEN];
+        let mut revoked_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: revoked_msg_id,
+            sent_at_unix: now,
+            sender_pubkey: pen.charlie_revoked_sk.public_key(),
+            scope: MailScope::Direct {
+                recipient_device_pubkey: pen.bob.sk.public_key(),
+            },
+            body: MailBody::TextMessage("spoof from revoked".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        revoked_payload.sign(&pen.charlie_revoked_sk).unwrap();
+        let revoked_env = seal_direct_mail(&bob_ek, &revoked_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .entry(pen.bob.sk.public_key().to_hex())
+            .or_default()
+            .push((revoked_msg_id, revoked_env));
+
+        // Bob syncs direct inbox.
+        let sync_out = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_out.fetched, 4);
+        assert_eq!(sync_out.accepted_text, 1);
+        assert_eq!(sync_out.accepted_secrets, 1);
+        assert_eq!(sync_out.accepted_agent_results, 1);
+        assert_eq!(sync_out.rejected, 1); // charlie revoked
+        assert_eq!(sync_out.acked, 3);
+
+        // Verify text inbox only has alice's text message (never revoked, never secret, never agent).
+        let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].body_text, "hello bob");
+        assert_eq!(inbox[0].kind, InboxKind::DirectText);
+
+        // Verify SecretDrop is stored strictly sealed-at-rest (NO plaintext on disk!).
+        let secrets = list_sealed_secrets(&pen.bob.store, &gid).unwrap();
+        assert_eq!(secrets.len(), 1);
+        let secret_msg_id = parse_msg_id_hex(&secrets[0].msg_id_hex).unwrap();
+        let sealed_path = pen
+            .bob
+            .store
+            .root_dir()
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("sealed_secrets")
+            .join(format!("{}.cbor", secrets[0].msg_id_hex));
+        let disk_bytes = fs::read(&sealed_path).unwrap();
+        assert!(
+            !disk_bytes
+                .windows(secret_plaintext.len())
+                .any(|w| w == secret_plaintext),
+            "SecretDrop plaintext must NEVER appear on disk"
+        );
+
+        // Verify AgentResult stored separately.
+        let agents = list_agent_results(&pen.bob.store, &gid).unwrap();
+        assert_eq!(agents.len(), 1);
+        let agent_msg_id = parse_msg_id_hex(&agents[0].msg_id_hex).unwrap();
+        assert_eq!(
+            load_agent_result_bytes(&pen.bob.store, &gid, &agent_msg_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            agent_payload.as_slice()
+        );
+
+        // Consume secret drop -> writes 0600 file and deletes sealed envelope from disk!
+        let out_dir = TempDirGuard::new("secret-out");
+        let out_path = out_dir.path().join("token.txt");
+        let written = consume_secret_drop_to_file(
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk.public_key(),
+            &pen.bob.kp,
+            &secret_msg_id,
+            &out_path,
+            now,
+        )
+        .unwrap();
+        assert_eq!(written, secret_plaintext.len());
+        assert_eq!(fs::read(&out_path).unwrap(), secret_plaintext);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&out_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(!sealed_path.exists());
+        assert!(
+            list_sealed_secrets(&pen.bob.store, &gid)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-consuming fails closed.
+        assert!(
+            consume_secret_drop_to_file(
+                &pen.bob.store,
+                &pen.state,
+                &pen.bob.sk.public_key(),
+                &pen.bob.kp,
+                &secret_msg_id,
+                &out_path,
+                now,
+            )
+            .is_err()
+        );
+
+        // Re-deliver duplicates -> rejected from re-persisting AND acked cleanly to drain queue.
+        mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .insert(pen.bob.sk.public_key().to_hex(), replay_snapshot);
+        let replay_out = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay_out.duplicates_acked, 3);
+        assert_eq!(replay_out.accepted_text, 0);
+        assert_eq!(replay_out.accepted_secrets, 0);
+        assert_eq!(replay_out.accepted_agent_results, 0);
+        assert_eq!(replay_out.acked, 3);
+        assert_eq!(list_inbox_entries(&pen.bob.store, &gid).unwrap().len(), 1);
+        assert!(
+            mock_state
+                .lock()
+                .unwrap()
+                .direct_queues
+                .get(&pen.bob.sk.public_key().to_hex())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Sending to revoked-only handle fails closed.
+        assert!(
+            send_direct_message(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.dir,
+                "@charlie",
+                MailBody::TextMessage("nope".to_owned()),
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        // DeviceAddRequest rejected on send AND on receive (if ever injected).
+        let door_kp = HybridKemKeyPair::generate().unwrap();
+        let mut door = DoorOpenPayload {
+            version: POBOX_VERSION,
+            door_id: [0x11; POBOX_ID_LEN],
+            group_id: gid,
+            genesis_hash: pen.state.genesis_hash(),
+            owner_epoch: 1,
+            pk_owner: pen.sk_owner.public_key(),
+            genesis_pk_owner: None,
+            owner_ek_hash: None,
+            pen_slug: "testpen".to_owned(),
+            pen_apex: "p.hogpen.network".to_owned(),
+            relay_urls: vec![],
+            door_kind: DoorKind::AddOwnDevice,
+            opener_pubkey: pen.alice.sk.public_key(),
+            door_ek: door_kp.public_key().unwrap(),
+            opened_at_unix: now - 10,
+            expires_at_unix: now + 3600,
+            max_drops: POBOX_DEFAULT_MAX_DROPS,
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        door.sign(&pen.alice.sk).unwrap();
+        let dev_sk = Ed25519SecretKey::generate().unwrap();
+        let dev_kp = HybridKemKeyPair::generate().unwrap();
+        let dev_ek = dev_kp.public_key().unwrap();
+        let mut knock = KnockPayload {
+            version: POBOX_VERSION,
+            door_id: door.door_id,
+            group_id: gid,
+            opener_pubkey: pen.alice.sk.public_key(),
+            pk_device: dev_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            ek_device: dev_ek.clone(),
+            device_pop: sign_device_pop(&dev_sk, &gid, &dev_ek).unwrap(),
+            handle: "alice".to_owned(),
+            device_name: "new-dev".to_owned(),
+            wants_host: false,
+            sent_at_unix: now,
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        knock.sign(&dev_sk).unwrap();
+        assert!(
+            send_direct_message(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.dir,
+                "bob",
+                MailBody::DeviceAddRequest(Box::new(hogman_dag::pobox::DeviceAddBody {
+                    knock_payload: knock,
+                })),
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shout_flow_epoch_skip_pinned_owner_and_non_text_rejection() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+
+        // 1. Regular shout by alice.
+        let s1 = send_shout(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.gmk,
+            "dinner at 6",
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.seq, 1);
+        assert!(!s1.pinned);
+
+        // 2. Non-owner attempting pinned shout fails closed.
+        assert!(
+            send_shout(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.gmk,
+                "fake pin",
+                true,
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Owner pinned shout succeeds.
+        let s2 = send_shout(
+            &client,
+            &pen.sk_owner,
+            &pen.state,
+            &pen.gmk,
+            "maintenance tonight",
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2.seq, 2);
+        assert!(s2.pinned);
+
+        // 4. Inject forged pinned shout signed by alice (NOT pk_owner).
+        let mut forged_pin = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x55; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch(),
+                pinned: true,
+            },
+            body: MailBody::TextMessage("forged pin".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        forged_pin.sign(&pen.alice.sk).unwrap();
+        let forged_env = seal_shout_mail(&pen.gmk, &forged_pin)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((3, forged_env));
+
+        // 5. Inject wrong-epoch shout (epoch 1, different GMK) -> must be skipped without trial decrypt.
+        let old_gmk = Gmk::generate().unwrap();
+        let mut old_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x66; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: 1,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("stale epoch".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        old_payload.sign(&pen.alice.sk).unwrap();
+        let old_env = seal_shout_mail(&old_gmk, &old_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        mock_state.lock().unwrap().shouts.push((4, old_env));
+
+        // 6. Verify AgentResult in shout is rejected at wire/crypto validation layer too.
+        let mut bad_body_shout = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: gid,
+            msg_id: [0x77; POBOX_ID_LEN],
+            sent_at_unix: now,
+            sender_pubkey: pen.alice.sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: pen.state.gmk_epoch(),
+                pinned: false,
+            },
+            body: MailBody::AgentResult(vec![1, 2, 3]),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        assert!(bad_body_shout.sign(&pen.alice.sk).is_err());
+
+        // Inject raw malformed CBOR row at seq=5 to verify rejected counter + cursor advance.
+        mock_state
+            .lock()
+            .unwrap()
+            .shouts
+            .push((5, vec![0xa1, 0x01, 0x02]));
+
+        let sync_out = sync_shouts(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_out.fetched, 5);
+        assert_eq!(sync_out.accepted, 2);
+        assert_eq!(sync_out.skipped_epoch, 1);
+        assert_eq!(sync_out.rejected, 2); // forged pin + malformed cbor
+        assert_eq!(sync_out.shout_cursor, 5);
+
+        let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].kind, InboxKind::Shout);
+        assert_eq!(inbox[0].body_text, "dinner at 6");
+        assert_eq!(inbox[1].kind, InboxKind::PinnedShout);
+        assert_eq!(inbox[1].body_text, "maintenance tonight");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversize_text_and_secret_drop_are_rejected_without_truncation() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+
+        let big_text = "x".repeat(MAX_TEXT_MESSAGE_BYTES + 1);
+        assert!(
+            send_direct_message(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.dir,
+                "bob",
+                MailBody::TextMessage(big_text.clone()),
+                now,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_shout(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.gmk,
+                &big_text,
+                false,
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        let big_secret = vec![0x42u8; MAX_SECRET_DROP_BYTES + 1];
+        assert!(
+            send_direct_message(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.dir,
+                "bob",
+                MailBody::SecretDrop(big_secret.clone()),
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        let dir = TempDirGuard::new("oversize-secret");
+        let path = dir.path().join("big.bin");
+        fs::write(&path, &big_secret).unwrap();
+        assert!(read_secret_drop_file(&path).is_err());
+
+        // Nothing was ever sent.
+        assert!(mock_state.lock().unwrap().direct_batches_seen.is_empty());
+        assert!(mock_state.lock().unwrap().shouts.is_empty());
+
+        server.abort();
+    }
+}

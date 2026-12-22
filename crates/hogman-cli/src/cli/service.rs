@@ -189,6 +189,7 @@ pub(crate) fn format_concise_auto_setup_lines(info_lines: &[String]) -> Vec<Stri
 ///
 /// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
 /// is overridden, `--offline` or `--no-service` is passed, or `HOGMAN_NO_SERVICE=1` is set.
+#[allow(dead_code)]
 pub(super) fn maybe_auto_setup_after_enrollment(
     ctx: &CliContext,
     offline: bool,

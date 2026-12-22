@@ -3,18 +3,13 @@
 # Draft PRs fail closed immediately in `ci (v2 gate)` without checking out or
 # burning runner minutes on heavy jobs. Ready PRs touching only docs, Markdown,
 # or changelog.d/ skip downstream build/test jobs (still running the fast
-# privacy/anonymity scan inside `changes`). Working-docs PRs under docs/ideas/
-# and docs/planning/ do not trigger CI at all (enforced by paths-ignore and the
-# release-time backstop in deploy/verify-working-docs-backstop.py).
+# privacy/anonymity scan inside `changes`).
 name: ci
 
 on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - "docs/ideas/**"
-      - "docs/planning/**"
   schedule:
     - cron: "11 7 * * *"
   workflow_dispatch:
@@ -141,11 +136,11 @@ jobs:
           set -euo pipefail
           deploy/changelog-fold.sh --check
           deploy/test-changelog-fold.sh
-      - name: Validate workflow policy and working-docs backstop
+      - name: Validate workflow policy and release CI gate
         run: |
           set -euo pipefail
           python3 -IB deploy/check-workflows.py .github/workflows
-          python3 -IB deploy/test-working-docs-backstop.py
+          bash deploy/test-release-ci-gate.sh
       - name: Test V2 installers and pinned key parity
         run: ./deploy/test-install.sh
 
@@ -289,12 +284,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
-          key: quint-npm-v1-${{ runner.os }}-${{ hashFiles('formal/penlock/package-lock.json') }}
+          key: quint-npm-v1-${{ runner.os }}-${{ hashFiles('formal/package-lock.json') }}
       - name: Verify Gate 5 Quint spec (formal/hogman_v2.qnt)
         run: |
           set -euo pipefail
-          (cd formal/penlock && npm ci --ignore-scripts --no-audit --no-fund --prefer-offline)
-          quint="formal/penlock/node_modules/.bin/quint"
+          (cd formal && npm ci --ignore-scripts --no-audit --no-fund --prefer-offline)
+          quint="formal/node_modules/.bin/quint"
           "$quint" typecheck formal/hogman_v2.qnt
           "$quint" test --backend typescript --seed 1 formal/hogman_v2.qnt
           "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=AllInvariants --verbosity=1 formal/hogman_v2.qnt

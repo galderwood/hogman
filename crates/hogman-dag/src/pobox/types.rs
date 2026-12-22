@@ -1152,7 +1152,9 @@ impl CanonicalCbor for MailBody {
 
 /// Signed authenticated payload shared by Direct, Owner, and Shout lanes.
 ///
-/// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop.
+/// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop,
+/// and canonical CBOR serialization pre-allocates with `estimate_cbor_size` to avoid buffer
+/// reallocations that could leave partial `SecretDrop` fragments on freed heap slabs.
 /// Residual: `ciborium`'s internal streaming decoder scratch buffers are outside Rust ownership
 /// and cannot be zeroized by `hogman-dag`.
 ///
@@ -1306,7 +1308,7 @@ impl SignedMailPayload {
         let min_ts = now_unix.saturating_sub(POBOX_TTL_SECS + POBOX_CLOCK_SKEW_SECS);
         let max_ts = now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS);
         if self.sent_at_unix < min_ts || self.sent_at_unix > max_ts {
-            return Err(DagError::Crypto(
+            return Err(DagError::Freshness(
                 "SignedMailPayload sent_at_unix outside allowed freshness window".to_owned(),
             ));
         }

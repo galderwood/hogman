@@ -636,6 +636,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                     &sk_owner,
                     &state,
                     &mut hydrated,
+                    &rec.device_pubkey,
                     &drop.knock.pk_device,
                     normalized_handle.clone(),
                     drop.knock.device_name.clone(),

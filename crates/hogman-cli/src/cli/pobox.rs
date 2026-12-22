@@ -18,7 +18,7 @@ use crate::config::resolve_effective_pen_arg;
 use crate::ops::pobox::{
     SendDirectOutcome, SendShoutOutcome, consume_secret_drop_to_file, load_or_hydrate_directory,
     parse_msg_id_hex, read_secret_drop_file, send_direct_message, send_shout, sync_direct_inbox,
-    sync_shouts,
+    sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
@@ -292,9 +292,10 @@ pub(super) async fn run_inbox(ctx: &CliContext, pen: Option<String>) -> anyhow::
                 state = resynced_state;
                 match load_verified_pen_gmk(&keychain, &state) {
                     Ok(new_gmk) => {
-                        if let Err(err) =
-                            sync_shouts(&client, &store, &state, &new_gmk, &sk_device, now_unix)
-                                .await
+                        if let Err(err) = sync_shouts_with_options(
+                            &client, &store, &state, &new_gmk, &sk_device, now_unix, true,
+                        )
+                        .await
                         {
                             tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
                         }

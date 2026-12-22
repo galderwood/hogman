@@ -517,7 +517,7 @@ impl PoboxReplayCache {
     pub fn prune(&mut self, now_unix: i64) -> Result<()> {
         if now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS) < self.max_now_seen_unix {
             return Err(CliError::Config(format!(
-                "PO Box replay cache detected backward clock jump (now={now_unix}, max_seen={}); refusing to prune",
+                "PO Box replay cache detected backward clock jump (now={now_unix}, max_seen={}); refusing to prune. Fix the system clock first; only if recovery is still needed afterward, delete <state_dir>/pobox/<group_id>/replay.json (warning: deleting it resets the 7-day local anti-replay watermark)",
                 self.max_now_seen_unix
             )));
         }
@@ -1328,7 +1328,12 @@ mod tests {
         let mut reloaded = PoboxReplayCache::load(&store, &gid).unwrap();
         assert_eq!(reloaded.max_now_seen_unix, jumped_now);
         assert_eq!(reloaded.total_entries(), 1);
-        assert!(reloaded.prune(real_now).is_err());
+        let err_msg = reloaded.prune(real_now).unwrap_err().to_string();
+        assert!(err_msg.contains("replay.json"), "unexpected msg: {err_msg}");
+        assert!(
+            err_msg.contains("7-day local anti-replay watermark"),
+            "unexpected msg: {err_msg}"
+        );
         assert!(
             reloaded
                 .check_and_record(sender, msg_id_from_u64(3), real_now, real_now)

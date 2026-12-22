@@ -1118,6 +1118,7 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     sk_owner: &Ed25519SecretKey,
     state: &AuthorityState,
     hydrated: &mut HydratedDirectory,
+    owner_device_pubkey: &Ed25519PublicKey,
     device_pubkey: &Ed25519PublicKey,
     normalized_handle: String,
     device_name: String,
@@ -1127,12 +1128,37 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     {
         return Ok(None);
     }
+    let norm_handle = normalize_member_handle(&normalized_handle)?;
+    let norm_device_name = normalize_and_validate_device_name(&device_name)?;
+    let pen_slug = &hydrated.snapshot.pen_slug;
+    let active_handles = collect_active_member_handles(&hydrated.snapshot, state);
+    let owner_handle = hydrated
+        .snapshot
+        .members
+        .get(owner_device_pubkey)
+        .and_then(|m| normalize_member_handle(&m.handle).ok());
+    if owner_handle.as_deref() == Some(norm_handle.as_str()) {
+        bail!(
+            "refusing directory backfill: handle '{norm_handle}' collides with the owner's handle in pen '{pen_slug}'"
+        );
+    }
+    if active_handles.contains(&norm_handle) {
+        bail!(
+            "refusing directory backfill: handle '{norm_handle}' is already taken in pen '{pen_slug}'"
+        );
+    }
+    if member_has_device_name_collision(state, &hydrated.snapshot, &norm_handle, &norm_device_name)
+    {
+        bail!(
+            "refusing directory backfill: member '{norm_handle}' already has an active device named '{norm_device_name}' in pen '{pen_slug}'"
+        );
+    }
     let mut dir = hydrated.snapshot.clone();
     dir.members.insert(
         *device_pubkey,
         MemberProfile {
-            handle: normalized_handle,
-            device_name,
+            handle: norm_handle,
+            device_name: norm_device_name,
         },
     );
     let pub_out = publish_directory_with_state(
@@ -1360,12 +1386,21 @@ pub async fn list_pobox_owner_requests(
             invalid_count += 1;
             continue;
         };
-        let Ok(payload) = open_owner_mail(&owner_kp, group_id, state.owner_epoch(), &env, now_unix)
-        else {
-            invalid_count += 1;
-            invalid_msg_ids.push(env.msg_id);
-            continue;
-        };
+        let payload =
+            match open_owner_mail(&owner_kp, group_id, state.owner_epoch(), &env, now_unix) {
+                Ok(p) => p,
+                Err(hogman_dag::DagError::Freshness(_)) => {
+                    // Leave freshness-failed envelopes unacked so a clock skewed >120 s behind
+                    // cannot permanently delete a valid DeviceAddRequest.
+                    invalid_count += 1;
+                    continue;
+                }
+                Err(_) => {
+                    invalid_count += 1;
+                    invalid_msg_ids.push(env.msg_id);
+                    continue;
+                }
+            };
         let MailBody::DeviceAddRequest(ref body) = payload.body else {
             invalid_count += 1;
             invalid_msg_ids.push(env.msg_id);
@@ -2765,5 +2800,247 @@ pub(crate) mod tests {
         let st = fx.mock.lock().unwrap();
         assert!(st.acked_owner_ids.contains(&bad_msg_id));
         assert!(st.owner_envelopes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_pobox_owner_requests_skips_ack_on_freshness_error_but_acks_rogue() {
+        let mut fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let owner_ek = fx.owner_kp.public_key().unwrap();
+        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+        let now = unix_now_secs();
+
+        // Envelope 1: valid member sender, but sent_at_unix = now + 300 (fails freshness).
+        let dev1_sk = Ed25519SecretKey::generate().unwrap();
+        let dev1_kp = HybridKemKeyPair::generate().unwrap();
+        let dev1_ek = dev1_kp.public_key().unwrap();
+        let mut future_knock = KnockPayload {
+            version: POBOX_VERSION,
+            door_id: [0x44; POBOX_ID_LEN],
+            group_id: fx.group_id,
+            opener_pubkey: fx.sk_member.public_key(),
+            pk_device: dev1_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            ek_device: dev1_ek.clone(),
+            device_pop: sign_device_pop(&dev1_sk, &fx.group_id, &dev1_ek).unwrap(),
+            handle: "alice".to_owned(),
+            device_name: "alice-future".to_owned(),
+            wants_host: false,
+            sent_at_unix: now + 300,
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        future_knock.sign(&dev1_sk).unwrap();
+        let future_msg_id = [0xd1; POBOX_ID_LEN];
+        let mut future_mail = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: fx.group_id,
+            msg_id: future_msg_id,
+            sent_at_unix: now + 300,
+            sender_pubkey: fx.sk_member.public_key(),
+            scope: MailScope::Owner { owner_epoch: 1 },
+            body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
+                knock_payload: future_knock,
+            })),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        future_mail.sign(&fx.sk_member).unwrap();
+        let future_env = seal_owner_mail(&owner_ek, &owner_ek_hash, &future_mail).unwrap();
+
+        // Envelope 2: unauthorized/rogue sender (must still be acked).
+        let rogue_sk = Ed25519SecretKey::generate().unwrap();
+        let dev2_sk = Ed25519SecretKey::generate().unwrap();
+        let dev2_kp = HybridKemKeyPair::generate().unwrap();
+        let dev2_ek = dev2_kp.public_key().unwrap();
+        let mut rogue_knock = KnockPayload {
+            version: POBOX_VERSION,
+            door_id: [0x45; POBOX_ID_LEN],
+            group_id: fx.group_id,
+            opener_pubkey: rogue_sk.public_key(),
+            pk_device: dev2_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            ek_device: dev2_ek.clone(),
+            device_pop: sign_device_pop(&dev2_sk, &fx.group_id, &dev2_ek).unwrap(),
+            handle: "alice".to_owned(),
+            device_name: "alice-rogue".to_owned(),
+            wants_host: false,
+            sent_at_unix: now,
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        rogue_knock.sign(&dev2_sk).unwrap();
+        let rogue_msg_id = [0xd2; POBOX_ID_LEN];
+        let mut rogue_mail = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: fx.group_id,
+            msg_id: rogue_msg_id,
+            sent_at_unix: now,
+            sender_pubkey: rogue_sk.public_key(),
+            scope: MailScope::Owner { owner_epoch: 1 },
+            body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
+                knock_payload: rogue_knock,
+            })),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        rogue_mail.sign(&rogue_sk).unwrap();
+        let rogue_env = seal_owner_mail(&owner_ek, &owner_ek_hash, &rogue_mail).unwrap();
+
+        {
+            let mut st = fx.mock.lock().unwrap();
+            st.owner_envelopes.push(future_env);
+            st.owner_envelopes.push(rogue_env);
+        }
+
+        let batch = list_pobox_owner_requests(
+            &mut fx.owner_store,
+            &fx.owner_kc,
+            &client,
+            &fx.sk_owner,
+            &fx.group_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.invalid_count, 2);
+        assert!(batch.requests.is_empty());
+
+        let st = fx.mock.lock().unwrap();
+        assert!(!st.acked_owner_ids.contains(&future_msg_id));
+        assert!(st.acked_owner_ids.contains(&rogue_msg_id));
+        assert_eq!(st.owner_envelopes.len(), 1);
+        assert_eq!(st.owner_envelopes[0].msg_id, future_msg_id);
+    }
+
+    #[tokio::test]
+    async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_handle() {
+        let mut fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let owner_device_pubkey = fx.owner_store.get_pen(&fx.group_id).unwrap().device_pubkey;
+
+        // Add a new device to Layer-0 without adding it to the directory snapshot.
+        let missing_sk = Ed25519SecretKey::generate().unwrap();
+        let missing_kp = HybridKemKeyPair::generate().unwrap();
+        let missing_ek = missing_kp.public_key().unwrap();
+        let missing_pop = sign_device_pop(&missing_sk, &fx.group_id, &missing_ek).unwrap();
+        let missing_wrap = wrap_gmk(
+            &fx.gmk,
+            &missing_ek,
+            &fx.group_id,
+            1,
+            1,
+            &missing_sk.public_key(),
+        )
+        .unwrap();
+        let mut state = fx
+            .owner_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        let add_missing = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(missing_wrap.wrap_alg),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: missing_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: missing_ek,
+                device_pop: missing_pop,
+                is_host: false,
+                device_wrap: missing_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        state.apply_entry(add_missing.clone(), None).unwrap();
+        fx.owner_store.save_pen_authority_log(&state).unwrap();
+        fx.mock
+            .lock()
+            .unwrap()
+            .entries
+            .push((add_missing.body.seq, add_missing));
+
+        let mut hydrated = load_or_hydrate_directory(
+            &fx.owner_store,
+            &fx.owner_kc,
+            &state,
+            Some(&client),
+            &fx.sk_owner,
+        )
+        .await
+        .unwrap();
+
+        // Owner handle collision refused.
+        let owner_err = backfill_join_drop_directory_if_missing(
+            &mut fx.owner_store,
+            &fx.owner_kc,
+            &client,
+            &fx.sk_owner,
+            &state,
+            &mut hydrated,
+            &owner_device_pubkey,
+            &missing_sk.public_key(),
+            "owner".to_owned(),
+            "spoof-owner".to_owned(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            owner_err.to_string().contains("collides with the owner"),
+            "unexpected error: {owner_err}"
+        );
+
+        // Active member handle collision refused.
+        let member_err = backfill_join_drop_directory_if_missing(
+            &mut fx.owner_store,
+            &fx.owner_kc,
+            &client,
+            &fx.sk_owner,
+            &state,
+            &mut hydrated,
+            &owner_device_pubkey,
+            &missing_sk.public_key(),
+            "alice".to_owned(),
+            "spoof-alice".to_owned(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            member_err.to_string().contains("already taken"),
+            "unexpected error: {member_err}"
+        );
+        assert!(
+            !hydrated
+                .snapshot
+                .members
+                .contains_key(&missing_sk.public_key())
+        );
+
+        // Distinct non-colliding handle succeeds.
+        let dir_seq = backfill_join_drop_directory_if_missing(
+            &mut fx.owner_store,
+            &fx.owner_kc,
+            &client,
+            &fx.sk_owner,
+            &state,
+            &mut hydrated,
+            &owner_device_pubkey,
+            &missing_sk.public_key(),
+            "charlie".to_owned(),
+            "charlie-phone".to_owned(),
+        )
+        .await
+        .unwrap();
+        assert!(dir_seq.is_some());
+        let inserted = hydrated
+            .snapshot
+            .members
+            .get(&missing_sk.public_key())
+            .unwrap();
+        assert_eq!(inserted.handle, "charlie");
+        assert_eq!(inserted.device_name, "charlie-phone");
     }
 }

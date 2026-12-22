@@ -87,7 +87,7 @@ pub fn generate_static_pac(entries: &[PacPenEntry], fail_closed_apex: bool) -> R
         // Static 1-line rule per pen: ES3-safe slice/indexOf check works across Safari,
         // Chrome, Firefox, Snap, Flatpak, and Windows WinHTTP.
         lines.push(format!(
-            "  if (host.length >= {min_host_len} && host.slice(-{suffix_len}) === \"{suffix}\" && host.slice(0, host.length - {apex_dot_len}).indexOf(\".\") === -1 && host.slice(0, host.length - {suffix_len}).indexOf(\"--\") === -1) return \"PROXY 127.0.0.1:{port}\";"
+            "  if (host.length >= {min_host_len} && host.slice(-{suffix_len}) === \"{suffix}\" && host.slice(0, host.length - {apex_dot_len}).indexOf(\".\") === -1 && host.slice(0, host.length - {suffix_len}).indexOf(\"--\") === -1 && host.charAt(0) !== \"-\" && host.charAt(host.length - {suffix_len} - 1) !== \"-\") return \"PROXY 127.0.0.1:{port}\";"
         ));
     }
 
@@ -160,11 +160,22 @@ mod tests {
         assert!(!pac.contains("; DIRECT"));
         assert!(pac.contains("--bar.pens.example"));
         assert!(pac.contains("PROXY 127.0.0.1:54321"));
+        assert!(pac.contains("host.charAt(0) !== \"-\""));
+        assert!(pac.contains("host.charAt(host.length - "));
 
         // Valid 2-label share routes to pen `bar`.
         assert_eq!(
             evaluate_pac_route(&entries, "app--bar.pens.example", true),
             "PROXY 127.0.0.1:54321"
+        );
+        // Leading/trailing hyphens on share prefix (e.g. `app---bar` or `-app--bar`) fail closed.
+        assert_eq!(
+            evaluate_pac_route(&entries, "app---bar.pens.example", true),
+            FAIL_CLOSED_PAC_PROXY
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "-app--bar.pens.example", true),
+            FAIL_CLOSED_PAC_PROXY
         );
         // Former 3-label hostnames are rejected (fail closed).
         assert_eq!(

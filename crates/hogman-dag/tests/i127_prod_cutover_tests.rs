@@ -1594,3 +1594,87 @@ fn slow_clock_device_can_apply_fresh_genesis_rotate_owner_and_rotate_recovery() 
     assert_eq!(cold.owner_epoch(), 2);
     assert_eq!(cold.recovery_epoch(), 2);
 }
+
+#[test]
+fn clean_post_subpen_wire_replays_and_legacy_subpen_keys_or_ops_fail_closed() {
+    use ciborium::Value;
+    use hogman_dag::cbor::encode_canonical_value_int_keys;
+
+    let int_key = |k: u64| Value::Integer(k.into());
+
+    let mut pen = TestPen::new();
+    let (host_sk, _add_host_entry) = pen.add_device(true);
+    let host_pk = host_sk.public_key();
+    pen.issue_root_grant(host_pk, GrantId([0x44; 16]));
+    let grant_seq = pen.state.head_seq();
+    let grant_entry = pen.state.entry(grant_seq).unwrap().clone();
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+
+    // Clean post-Sub-Pen IssueCertGrant + EmitCheckpoint + DirectorySnapshot round-trip and replay cleanly.
+    let grant_cbor = grant_entry.body.op.to_canonical_cbor().unwrap();
+    assert_eq!(
+        LogOp::from_canonical_cbor(&grant_cbor).unwrap(),
+        grant_entry.body.op
+    );
+    let cp_blob_cbor = cp_blob.to_canonical_cbor().unwrap();
+    assert_eq!(
+        CheckpointBlob::from_canonical_cbor(&cp_blob_cbor).unwrap(),
+        cp_blob
+    );
+    let dir = DirectorySnapshot::default();
+    let dir_cbor = dir.to_canonical_cbor().unwrap();
+    assert_eq!(
+        DirectorySnapshot::from_canonical_cbor(&dir_cbor).unwrap(),
+        dir
+    );
+
+    let replayed = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[pen.state.entry(1).unwrap().clone()],
+        Some(&cp_entry),
+        Some(&cp_blob),
+        &pen.genesis_hash,
+        &pen.genesis_pk_owner,
+        1,
+        &[],
+    )
+    .expect("clean post-Sub-Pen spine + checkpoint must replay");
+    assert_eq!(replayed.head_seq(), pen.state.head_seq());
+
+    // Legacy Sub-Pen key 3 (RootPen scope marker `{0: 0}`) on IssueCertGrant must fail closed.
+    let Value::Map(mut grant_map) = grant_entry.body.op.to_cbor_value().unwrap() else {
+        panic!("IssueCertGrant must encode as CBOR map");
+    };
+    grant_map.push((
+        int_key(3),
+        Value::Map(vec![(int_key(0), Value::Integer(0.into()))]),
+    ));
+    let legacy_grant_cbor = encode_canonical_value_int_keys(&Value::Map(grant_map)).unwrap();
+    assert!(matches!(
+        LogOp::from_canonical_cbor(&legacy_grant_cbor),
+        Err(DagError::CanonicalCbor(_))
+    ));
+
+    // Legacy Sub-Pen key 3 (`subpens: []`) on DirectorySnapshot must fail closed.
+    let Value::Map(mut dir_map) = dir.to_cbor_value().unwrap() else {
+        panic!("DirectorySnapshot must encode as CBOR map");
+    };
+    dir_map.push((int_key(3), Value::Array(Vec::new())));
+    let legacy_dir_cbor = encode_canonical_value_int_keys(&Value::Map(dir_map)).unwrap();
+    assert!(matches!(
+        DirectorySnapshot::from_canonical_cbor(&legacy_dir_cbor),
+        Err(DagError::CanonicalCbor(_))
+    ));
+
+    // Legacy Sub-Pen op discriminants 5..=8 must fail closed with DagError::CanonicalCbor.
+    for tag in 5u64..=8 {
+        let legacy_op_cbor = encode_canonical_value_int_keys(&Value::Map(vec![(
+            int_key(0),
+            Value::Integer(tag.into()),
+        )]))
+        .unwrap();
+        assert!(matches!(
+            LogOp::from_canonical_cbor(&legacy_op_cbor),
+            Err(DagError::CanonicalCbor(_))
+        ));
+    }
+}

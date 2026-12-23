@@ -729,5 +729,6 @@ fi
 say ""
 say "Next steps:"
 say "  Create a new pen:             hogman init --pen <name> --handle <you>"
-say "  Join an existing pen:         hogman join"
-say "  Join as an always-on server:  hogman join --server"
+say "  Join an existing pen:         hogman knock"
+say "  Join as an always-on server:  hogman knock --server"
+say "  (Joining prompts for a door key from 'hogman open'; owner confirms with 'hogman approve'.)"

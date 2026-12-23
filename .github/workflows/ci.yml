@@ -1,9 +1,11 @@
 # Hogman V2 continuous integration.
 #
 # Draft PRs fail closed immediately in `ci (v2 gate)` without checking out or
-# burning runner minutes on heavy jobs. Ready PRs touching only docs, Markdown,
-# or changelog.d/ skip downstream build/test jobs (still running the fast
-# privacy/anonymity scan inside `changes`).
+# burning runner minutes on heavy jobs. Ready PRs touching only docs (including
+# working docs under docs/ideas/ and docs/planning/), Markdown, or changelog.d/
+# skip all downstream build/test jobs via the `changes` classifier while still
+# running the fast privacy/anonymity scan. `on.pull_request.paths-ignore` is
+# intentionally forbidden by deploy/check-workflows.py on required-check workflows.
 name: ci
 
 on:

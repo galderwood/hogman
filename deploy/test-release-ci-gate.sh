@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Offline stubbed-gh unit test for .github/workflows/release.yml's CI gate
-# (4 cases: green direct, green via matched ^2 PR head, mismatched PR, skipped-only).
+# (8 cases: green direct, green via matched ^2 PR head, mismatched PR,
+# skipped-only, third-party app slug, missing/null app, wrong check name,
+# and third-party app on merged PR head).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,16 +60,22 @@ set -euo pipefail
 endpoint="$2"
 case "${STUB_CASE:-}" in
   direct_green)
-    echo '{"check_runs":[{"status":"completed","conclusion":"success"}]}' ;;
+    echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"github-actions"},"status":"completed","conclusion":"success"}]}' ;;
   direct_skipped)
-    echo '{"check_runs":[{"status":"completed","conclusion":"skipped"}]}' ;;
+    echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"github-actions"},"status":"completed","conclusion":"skipped"}]}' ;;
+  direct_third_party_app)
+    echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"third-party-app"},"status":"completed","conclusion":"success"},{"name":"ci (v2 gate)","app":{"slug":"github-actions"},"status":"completed","conclusion":"skipped"}]}' ;;
+  direct_missing_app)
+    echo '{"check_runs":[{"name":"ci (v2 gate)","status":"completed","conclusion":"success"},{"name":"ci (v2 gate)","app":null,"status":"completed","conclusion":"success"}]}' ;;
+  direct_wrong_name)
+    echo '{"check_runs":[{"name":"other-check","app":{"slug":"github-actions"},"status":"completed","conclusion":"success"}]}' ;;
   merge_green)
     if [[ "$endpoint" == *"/commits/${MERGE_SHA}/check-runs"* ]]; then
       echo '{"check_runs":[]}'
     elif [[ "$endpoint" == *"/commits/${MERGE_SHA}/pulls"* ]]; then
       printf '[{"base":{"ref":"main"},"merged_at":"2026-12-22T00:00:00Z","merge_commit_sha":"%s","head":{"sha":"%s"}}]\n' "$MERGE_SHA" "$PR_HEAD_SHA"
     elif [[ "$endpoint" == *"/commits/${PR_HEAD_SHA}/check-runs"* ]]; then
-      echo '{"check_runs":[{"status":"completed","conclusion":"success"}]}'
+      echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"github-actions"},"status":"completed","conclusion":"success"}]}'
     else
       echo '{}'
     fi ;;
@@ -77,7 +85,17 @@ case "${STUB_CASE:-}" in
     elif [[ "$endpoint" == *"/commits/${MERGE_SHA}/pulls"* ]]; then
       printf '[{"base":{"ref":"dev"},"merged_at":"2026-12-22T00:00:00Z","merge_commit_sha":"%s","head":{"sha":"%s"}}]\n' "$MERGE_SHA" "$PR_HEAD_SHA"
     elif [[ "$endpoint" == *"/commits/${PR_HEAD_SHA}/check-runs"* ]]; then
-      echo '{"check_runs":[{"status":"completed","conclusion":"success"}]}'
+      echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"github-actions"},"status":"completed","conclusion":"success"}]}'
+    else
+      echo '{}'
+    fi ;;
+  merge_third_party_app)
+    if [[ "$endpoint" == *"/commits/${MERGE_SHA}/check-runs"* ]]; then
+      echo '{"check_runs":[]}'
+    elif [[ "$endpoint" == *"/commits/${MERGE_SHA}/pulls"* ]]; then
+      printf '[{"base":{"ref":"main"},"merged_at":"2026-12-22T00:00:00Z","merge_commit_sha":"%s","head":{"sha":"%s"}}]\n' "$MERGE_SHA" "$PR_HEAD_SHA"
+    elif [[ "$endpoint" == *"/commits/${PR_HEAD_SHA}/check-runs"* ]]; then
+      echo '{"check_runs":[{"name":"ci (v2 gate)","app":{"slug":"third-party-app"},"status":"completed","conclusion":"success"}]}'
     else
       echo '{}'
     fi ;;
@@ -116,4 +134,24 @@ if run_case direct_skipped "$DIRECT_SHA" >/dev/null 2>&1; then
 fi
 ok "case 4: skipped-only check run fails closed"
 
-echo "PASS: all 4 release.yml CI gate tests passed"
+if run_case direct_third_party_app "$DIRECT_SHA" >/dev/null 2>&1; then
+  fail "case 5 (non-github-actions app.slug) should fail"
+fi
+ok "case 5: third-party app.slug check run fails closed"
+
+if run_case direct_missing_app "$DIRECT_SHA" >/dev/null 2>&1; then
+  fail "case 6 (missing/null app.slug) should fail"
+fi
+ok "case 6: missing/null app.slug check run fails closed"
+
+if run_case direct_wrong_name "$DIRECT_SHA" >/dev/null 2>&1; then
+  fail "case 7 (wrong check_run name) should fail"
+fi
+ok "case 7: wrong check_run name fails closed"
+
+if run_case merge_third_party_app "$MERGE_SHA" >/dev/null 2>&1; then
+  fail "case 8 (third-party app on merged PR head) should fail"
+fi
+ok "case 8: third-party app check run on merged PR head fails closed"
+
+echo "PASS: all 8 release.yml CI gate tests passed"

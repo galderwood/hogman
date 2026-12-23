@@ -104,14 +104,15 @@ jobs:
 
           # Verify the tagged commit (or its verified merged-PR head when tagged on a
           # main merge commit) has a completed, successful `ci (v2 gate)` check run
-          # (skipped, neutral, and cancelled conclusions do not count).
+          # emitted by GitHub Actions (app.slug == "github-actions"; skipped, neutral,
+          # cancelled, and third-party app check runs do not count).
           [[ "$full" =~ ^[0-9a-f]{40}$ ]] || { echo "release: invalid commit sha '${full}'" >&2; exit 1; }
           check_ci_gate_green() {
             local sha="$1"
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
             local n
             n="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs?check_name=ci%20(v2%20gate)&per_page=100" \
-              | jq '[.check_runs[] | select(.status=="completed" and .conclusion=="success")] | length')"
+              | jq '[.check_runs[] | select(.name=="ci (v2 gate)" and (.app.slug // "")=="github-actions" and .status=="completed" and .conclusion=="success")] | length')"
             [[ "$n" =~ ^[1-9][0-9]*$ ]]
           }
           if check_ci_gate_green "$full"; then

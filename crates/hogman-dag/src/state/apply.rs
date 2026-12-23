@@ -259,11 +259,7 @@ impl AuthorityState {
                 "cannot revoke the last active device in the pen".to_owned(),
             ));
         }
-        if op.directory.ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "RevokeDevice EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
-            ));
-        }
+        op.directory.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
         let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
         if op.gmk_epoch != expected_gmk_epoch {
@@ -330,11 +326,7 @@ impl AuthorityState {
         op.new_device_pubkey.validate()?;
         op.new_device_ek.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
-        if op.directory.ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "Relink EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
-            ));
-        }
+        op.directory.validate()?;
         self.ensure_unique_device_ek(&op.new_device_ek, None)?;
         verify_device_pop(
             &op.new_device_pubkey,
@@ -560,12 +552,7 @@ impl AuthorityState {
                 "RotateRecoveryKey enc_dk_recovery_new has invalid length".to_owned(),
             ));
         }
-        if op.directory.ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "RotateRecoveryKey EncryptedDirectory ciphertext shorter than Poly1305 tag"
-                    .to_owned(),
-            ));
-        }
+        op.directory.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
 
         let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;

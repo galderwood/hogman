@@ -322,12 +322,7 @@ impl AuthorityState {
                     }
                     op.pk_owner_new.validate()?;
                     op.recovery_wrap.eph_x25519_pk.validate()?;
-                    if op.directory.ciphertext.len() < 16 {
-                        return Err(DagError::Crypto(
-                            "spine RotateOwner EncryptedDirectory ciphertext shorter than Poly1305 tag"
-                                .to_owned(),
-                        ));
-                    }
+                    op.directory.validate()?;
                     let expected_ro_seq = checked_next(op.rollback_to_seq, "rollback_to_seq")?;
                     if op.rollback_to_seq < last_owner_rot_seq
                         || op.rollback_to_seq < last_rec_rot_seq
@@ -442,12 +437,7 @@ impl AuthorityState {
                                 .to_owned(),
                         ));
                     }
-                    if op.directory.ciphertext.len() < 16 {
-                        return Err(DagError::Crypto(
-                            "spine RotateRecoveryKey EncryptedDirectory ciphertext shorter than Poly1305 tag"
-                                .to_owned(),
-                        ));
-                    }
+                    op.directory.validate()?;
                     if op.gmk_epoch <= cur_max_seen_gmk_epoch {
                         return Err(DagError::InvalidLog(format!(
                             "spine RotateRecoveryKey gmk_epoch {} must exceed {}",

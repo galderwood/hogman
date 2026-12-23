@@ -95,11 +95,7 @@ impl AuthorityState {
                 "Genesis enc_dk_recovery has invalid ciphertext length".to_owned(),
             ));
         }
-        if g.directory.ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "Genesis EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
-            ));
-        }
+        g.directory.validate()?;
         g.initial_device_wrap.eph_x25519_pk.validate()?;
         g.recovery_wrap.eph_x25519_pk.validate()?;
 

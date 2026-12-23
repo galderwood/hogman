@@ -153,7 +153,8 @@ impl AuthorityState {
         let mut cur_max_seen_gmk = snap.checkpoint.as_ref().map_or(cur_gmk_epoch, |cp| {
             cp.blob.max_seen_gmk_epoch.max(cur_gmk_epoch)
         });
-        let mut cur_key_commit = self.key_commit_at_or_before(anchor_seq)?;
+        let mut cur_key_commit =
+            self.key_commit_at_or_before(anchor_seq, snap.checkpoint.as_deref())?;
 
         for s in anchor_seq.checked_add(1)?..=target_seq {
             let entry = self.entries.get(&s)?;
@@ -313,12 +314,76 @@ impl AuthorityState {
         Some(snap)
     }
 
-    fn key_commit_at_or_before(&self, seq: u64) -> Option<KeyCommit> {
-        for (&_s, entry) in self.entries.range(..=seq).rev() {
-            if let Some((_, kc, _)) = entry.body.op.recovery_wrap_info() {
-                return Some(*kc);
-            }
+    /// Builds the exact [`StateSnapshot`] at `cp.blob.seq` directly from a verified
+    /// [`ActiveCheckpoint`] and the pen's uncompacted spine entries before `cp.blob.seq`.
+    pub(super) fn snapshot_from_checkpoint(&self, cp: &Arc<ActiveCheckpoint>) -> StateSnapshot {
+        let cp_seq = cp.blob.seq;
+        let spine_seqs: Vec<u64> = self
+            .entries
+            .range(..cp_seq)
+            .filter_map(|(&s, e)| e.body.op.is_spine_op().then_some(s))
+            .collect();
+        build_checkpoint_snapshot(cp, spine_seqs)
+    }
+
+    fn key_commit_at_or_before(
+        &self,
+        seq: u64,
+        anchor_checkpoint: Option<&ActiveCheckpoint>,
+    ) -> Option<KeyCommit> {
+        let entry_candidate = self.entries.range(..=seq).rev().find_map(|(&s, entry)| {
+            entry
+                .body
+                .op
+                .recovery_wrap_info()
+                .map(|(_, kc, _)| (s, *kc))
+        });
+
+        let cp_candidate = anchor_checkpoint
+            .into_iter()
+            .chain(self.checkpoint.as_deref())
+            .chain(
+                self.anchor_checkpoint_seq
+                    .and_then(|anchor| self.snapshots.get(&anchor))
+                    .and_then(|s| s.checkpoint.as_deref()),
+            )
+            .filter(|cp| cp.blob.seq <= seq)
+            .max_by_key(|cp| cp.blob.seq)
+            .map(|cp| (cp.blob.seq, cp.blob.key_commit));
+
+        match (entry_candidate, cp_candidate) {
+            (Some((es, ekc)), Some((cs, ckc))) => Some(if cs > es { ckc } else { ekc }),
+            (Some((_, ekc)), None) => Some(ekc),
+            (None, Some((_, ckc))) => Some(ckc),
+            (None, None) => None,
         }
-        self.checkpoint.as_ref().map(|cp| cp.blob.key_commit)
+    }
+}
+
+/// Deterministically hydrates the [`StateSnapshot`] at `cp.blob.seq` from an
+/// [`ActiveCheckpoint`] and the sorted list of spine sequence numbers `< cp.blob.seq`.
+pub(super) fn build_checkpoint_snapshot(
+    cp: &Arc<ActiveCheckpoint>,
+    spine_seqs: Vec<u64>,
+) -> StateSnapshot {
+    let cp_seq = cp.blob.seq;
+    StateSnapshot {
+        active_devices: cp.blob.active_devices.clone(),
+        revoked_pubkeys: cp.blob.revoked_pubkeys.clone(),
+        grants: cp.blob.active_grants.clone(),
+        revoked_grants: cp.blob.revoked_grants.clone(),
+        min_sig_alg: cp.blob.min_sig_alg,
+        min_wrap_alg: cp.blob.min_wrap_alg,
+        snapshot_seq: cp_seq,
+        active_from_seq: cp_seq,
+        spine_seqs,
+        checkpoint: Some(Arc::clone(cp)),
+        last_spine_seq: cp.blob.last_spine_seq,
+        last_spine_hash: cp.blob.last_spine_hash,
+        prefix_chain_hash: next_prefix_chain_hash(&cp.blob.prefix_chain_hash, &cp.entry_hash),
+        owner_ek_hash: cp.blob.owner_ek_hash,
+        pending_delete: false,
+        pending_delete_seq: None,
+        pending_delete_requested_at_unix: None,
     }
 }

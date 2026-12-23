@@ -37,6 +37,29 @@ pub const MAX_FQDN_LEN: usize = 253;
 /// Exact reserved share slugs blocked on all pens.
 pub const RESERVED_EXACT_SHARE_SLUGS: &[&str] = &["home", "admin", "console", "_psl", "_dmarc"];
 
+/// Canonical reserved infrastructure and brand pen slugs shared across
+/// `hogman-registry` and `hogman-challenge-dns` (plus additive public-only
+/// slugs in `hogman-signup`).
+pub const RESERVED_PEN_SLUGS: &[&str] = &[
+    "home",
+    "ns",
+    "control",
+    "derp",
+    "api",
+    "gate",
+    "www",
+    "my",
+    "nodes",
+    "registrar",
+    "search",
+    "join",
+    "admin",
+    "_acme-challenge",
+    "hogman",
+    "hog",
+    "pen",
+];
+
 /// Unambiguous lowercase base32 alphabet (31 symbols, excluding `0`, `o`, `1`, `l`, `i`)
 /// used for auto-generated Free pen slugs and ephemeral Timed Door join codes.
 pub const FREE_BASE32_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -88,6 +111,20 @@ pub fn is_reserved_share_slug(slug: &str) -> bool {
     RESERVED_EXACT_SHARE_SLUGS.contains(&slug) || slug.starts_with("ns")
 }
 
+/// Returns `true` if `slug` is a reserved infrastructure or brand pen slug
+/// (exact match against [`RESERVED_PEN_SLUGS`], `admin-*` prefix, or `ns[0-9]*`).
+pub fn is_reserved_pen_slug(slug: &str) -> bool {
+    if RESERVED_PEN_SLUGS.contains(&slug) || slug.starts_with("admin-") {
+        return true;
+    }
+    if let Some(rest) = slug.strip_prefix("ns")
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
 /// Validates a share slug (`3..=20` bytes, lowercase RFC 1123, no `--`, not reserved).
 pub fn validate_share_slug(slug: &str) -> Result<()> {
     if is_reserved_share_slug(slug) {
@@ -101,6 +138,44 @@ pub fn validate_share_slug(slug: &str) -> Result<()> {
 /// Validates a pen slug (`3..=20` bytes, lowercase RFC 1123, no `--`).
 pub fn validate_pen_slug(slug: &str) -> Result<()> {
     validate_slug_common("pen", slug, MIN_PEN_LEN, MAX_PEN_LEN)
+}
+
+/// Validates a canonical lowercase V2 pen slug against tier rules shared across
+/// `hogman-registry`, `hogman-challenge-dns`, and `hogman-signup`:
+/// - Enforces strict pen slug grammar (`3..=20` bytes, lowercase RFC 1123, no `--`)
+/// - Rejects reserved infrastructure/brand slugs via [`is_reserved_pen_slug`]
+/// - For `"free"`, requires either an 8-character base32 random slug
+///   ([`is_v2_free_random_pen_slug`]) or a legacy `<base>-<4char>` slug
+///   ([`is_v2_free_suffixed_pen_slug`]) whose base prefix is also non-reserved
+/// - Accepts `"paid"`, `"personal"`, and `"work"` for non-reserved vanity slugs
+/// - Fails closed on any unknown tier string.
+pub fn validate_v2_pen_slug_for_tier(slug: &str, tier: &str) -> Result<()> {
+    validate_pen_slug(slug)?;
+    if is_reserved_pen_slug(slug) {
+        return Err(DagError::InvalidName(format!(
+            "pen slug {slug:?} is reserved"
+        )));
+    }
+    match tier {
+        "free" => {
+            let is_free_random = is_v2_free_random_pen_slug(slug);
+            let is_free_suffixed = is_v2_free_suffixed_pen_slug(slug)
+                && slug
+                    .rsplit_once('-')
+                    .is_some_and(|(base, _)| !is_reserved_pen_slug(base));
+            if !is_free_random && !is_free_suffixed {
+                return Err(DagError::InvalidName(
+                    "free pens require an 8-char random slug or legacy <name>-<4char> slug"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        "paid" | "personal" | "work" => Ok(()),
+        other => Err(DagError::InvalidName(format!(
+            "unsupported pen tier {other:?} (expected free, paid, personal, or work)"
+        ))),
+    }
 }
 
 fn validate_slug_common(

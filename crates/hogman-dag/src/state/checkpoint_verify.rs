@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use super::snapshots::build_checkpoint_snapshot;
 use super::{ActiveCheckpoint, AuthorityState, EntryVerifier, StateSnapshot};
 use crate::acme_proof::{
     FreshnessAttestation, KeyRotationProof, verify_acme_root_grant,
@@ -362,26 +363,8 @@ pub(super) fn validate_and_hydrate_checkpoint(
         .copied()
         .filter(|&s| s < cp_seq)
         .collect();
-    let cp_prefix_chain_hash = next_prefix_chain_hash(&blob.prefix_chain_hash, &cp_hash);
-    let cp_snap = StateSnapshot {
-        active_devices: blob.active_devices.clone(),
-        revoked_pubkeys: blob.revoked_pubkeys.clone(),
-        grants: blob.active_grants.clone(),
-        revoked_grants: blob.revoked_grants.clone(),
-        min_sig_alg: blob.min_sig_alg,
-        min_wrap_alg: blob.min_wrap_alg,
-        snapshot_seq: cp_seq,
-        active_from_seq: cp_seq,
-        spine_seqs: spine_seqs_before_cp,
-        checkpoint: Some(active_checkpoint.clone()),
-        last_spine_seq: spine.last_spine_seq,
-        last_spine_hash: spine.last_spine_hash,
-        prefix_chain_hash: cp_prefix_chain_hash,
-        owner_ek_hash: blob.owner_ek_hash,
-        pending_delete: false,
-        pending_delete_seq: None,
-        pending_delete_requested_at_unix: None,
-    };
+    let cp_snap = build_checkpoint_snapshot(&active_checkpoint, spine_seqs_before_cp);
+    let cp_prefix_chain_hash = cp_snap.prefix_chain_hash;
     spine.snapshots.insert(cp_seq, cp_snap);
 
     let mut state = AuthorityState {

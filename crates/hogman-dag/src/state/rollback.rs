@@ -1,6 +1,6 @@
 use super::{
-    AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier, SupersededRecord,
-    checked_next,
+    AuthorityState, EntryVerifier, EquivocationOutcome, StateSnapshot, StrictV2Verifier,
+    SupersededRecord, checked_next,
 };
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_embedded_freshness_attestation,
@@ -114,18 +114,7 @@ impl AuthorityState {
                 "cannot roll back to pending-delete snapshot at seq {rb_seq}"
             )));
         }
-        let deps_retained = snap.all_active_seqs_match(|s| {
-            self.is_seq_retained(s)
-                || (self
-                    .entries
-                    .get(&s)
-                    .is_some_and(|e| e.body.op.is_spine_op())
-                    && snap.checkpoint.as_ref().is_some_and(|cp| s < cp.blob.seq))
-        }) && snap
-            .checkpoint
-            .as_ref()
-            .is_none_or(|cp| self.is_seq_retained(cp.blob.seq));
-        if !deps_retained {
+        if !self.snapshot_deps_retained(&snap) {
             return Err(DagError::RollbackRejected(format!(
                 "reconstructibility guard rejected rollback_to_seq {rb_seq}: depends on expired/GC'd Checkpoint or history"
             )));
@@ -348,30 +337,37 @@ impl AuthorityState {
 
         // Active-epoch pk_owner equivocation -> FREEZE pen ONLY when BOTH the
         // existing committed entry at `target_seq` AND the incoming conflicting entry
-        // were authored by the active `pk_owner` in the active `owner_epoch` (`#4322 #8`).
+        // were authored by the active `pk_owner` in the active `owner_epoch` (`#4322 #8`),
+        // `target_seq` is still retained within the 30-day rollback window (`BUG-C`), and
+        // at least one reconstructible `RotateOwner` rollback target `<= target_seq` exists
+        // so freezing can never permanently brick the pen.
         if !self.frozen
             && target_epoch == self.owner_epoch
             && target_seq > self.last_owner_rot_seq
             && target_seq <= self.head_seq
+            && self.is_seq_retained(target_seq)
             && candidate.body.sig_alg >= self.min_sig_alg
             && let Some(existing) = self.entries.get(&target_seq)
             && existing.body.owner_epoch == self.owner_epoch
             && candidate.body.author == self.pk_owner
         {
             if existing.body.author == self.pk_owner {
-                self.frozen = true;
-                self.equiv_seq = Some(target_seq);
-                self.frozen_at_head_seq = Some(self.head_seq);
-                self.active_equiv_seen = true;
-                return Ok(EquivocationOutcome::Frozen {
-                    owner_epoch: self.owner_epoch,
+                if self.has_recoverable_rollback_target(target_seq) {
+                    self.frozen = true;
+                    self.equiv_seq = Some(target_seq);
+                    self.frozen_at_head_seq = Some(self.head_seq);
+                    self.active_equiv_seen = true;
+                    return Ok(EquivocationOutcome::Frozen {
+                        owner_epoch: self.owner_epoch,
+                        seq: target_seq,
+                    });
+                }
+            } else {
+                return Err(DagError::SequenceConflict {
+                    owner_epoch: target_epoch,
                     seq: target_seq,
                 });
             }
-            return Err(DagError::SequenceConflict {
-                owner_epoch: target_epoch,
-                seq: target_seq,
-            });
         }
 
         // Retired-epoch fork -> safely ignored without changing freeze state!
@@ -388,5 +384,52 @@ impl AuthorityState {
         Err(DagError::Unauthorized(format!(
             "rejected non-matching conflicting entry at seq {target_seq} epoch {target_epoch}"
         )))
+    }
+
+    fn snapshot_deps_retained(&self, snap: &StateSnapshot) -> bool {
+        snap.all_active_seqs_match(|s| {
+            self.is_seq_retained(s)
+                || (self
+                    .entries
+                    .get(&s)
+                    .is_some_and(|e| e.body.op.is_spine_op())
+                    && snap.checkpoint.as_ref().is_some_and(|cp| s < cp.blob.seq))
+        }) && snap
+            .checkpoint
+            .as_ref()
+            .is_none_or(|cp| self.is_seq_retained(cp.blob.seq))
+    }
+
+    fn is_rollback_target_eligible(&self, rb_seq: u64) -> bool {
+        let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
+        if rb_seq < min_floor || rb_seq > self.head_seq {
+            return false;
+        }
+        if !self.is_seq_retained(rb_seq) || !self.entry_hashes.contains_key(&rb_seq) {
+            return false;
+        }
+        let Some(snap) = self.reconstruct_snapshot_at(rb_seq) else {
+            return false;
+        };
+        !snap.pending_delete && self.snapshot_deps_retained(&snap)
+    }
+
+    fn has_recoverable_rollback_target(&self, equiv_seq: u64) -> bool {
+        let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
+        if equiv_seq < min_floor {
+            return false;
+        }
+        if self.is_rollback_target_eligible(equiv_seq) {
+            return true;
+        }
+        if equiv_seq > min_floor {
+            if self.is_rollback_target_eligible(equiv_seq - 1) {
+                return true;
+            }
+            if equiv_seq - 1 > min_floor && self.is_rollback_target_eligible(min_floor) {
+                return true;
+            }
+        }
+        false
     }
 }

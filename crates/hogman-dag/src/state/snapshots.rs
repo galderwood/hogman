@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{
@@ -52,22 +53,95 @@ impl AuthorityState {
         self.clock_day = self.clock_day.saturating_add(delta);
     }
 
-    /// Garbage-collects archived snapshots and superseded history older than
-    /// [`ROLLBACK_RETENTION_DAYS`] (30 days). NEVER prunes `active_seqs` or spine ops.
+    /// Restores the logical archival day for an already-archived non-active sequence
+    /// (e.g., from SQLite `superseded_at` during registry cold-start reload) so
+    /// [`Self::is_seq_retained`] reflects the true compaction timestamp rather than day 0.
+    /// Returns `true` if `seq` was present in `archived_at_day` and updated.
+    pub fn restore_archived_at_day(&mut self, seq: u64, archived_day: u64) -> bool {
+        if self.active_seqs.contains(&seq) {
+            return false;
+        }
+        if let Some(day) = self.archived_at_day.get_mut(&seq) {
+            *day = archived_day;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Garbage-collects archived snapshots, expired non-spine entries, and superseded
+    /// history older than [`ROLLBACK_RETENTION_DAYS`] (30 days). NEVER prunes
+    /// `active_seqs` or spine ops.
     pub fn gc_expired_archive(&mut self) {
-        let expired: Vec<u64> = self
+        let expired: BTreeSet<u64> = self
             .archived_at_day
             .iter()
             .filter(|&(&seq, &day)| {
                 !self.active_seqs.contains(&seq)
                     && self.clock_day.saturating_sub(day) > ROLLBACK_RETENTION_DAYS
+                    && !self
+                        .entries
+                        .get(&seq)
+                        .is_some_and(|e| e.body.op.is_spine_op())
             })
             .map(|(&seq, _)| seq)
             .collect();
+
+        // Advance `anchor_checkpoint_seq` to the earliest still-retained `EmitCheckpoint`
+        // with no retained non-spine entries before it, reconstructing and pinning its
+        // snapshot BEFORE pruning the expired prefix so subsequent rollbacks across
+        // `MAX_IN_MEMORY_SNAPSHOTS` evictions remain reconstructible.
+        let first_retained_non_spine: Option<(u64, bool)> =
+            self.entries.iter().find_map(|(&s, e)| {
+                let retained = !expired.contains(&s) && self.is_seq_retained(s);
+                (!e.body.op.is_spine_op() && retained)
+                    .then_some((s, matches!(e.body.op, LogOp::EmitCheckpoint(_))))
+            });
+
+        let mut pruned_entries = false;
+        if let Some((anchor_seq, true)) = first_retained_non_spine {
+            let to_prune: Vec<u64> = self
+                .entries
+                .range(..anchor_seq)
+                .filter_map(|(&s, e)| {
+                    let retained = !expired.contains(&s) && self.is_seq_retained(s);
+                    (!e.body.op.is_spine_op() && !retained).then_some(s)
+                })
+                .collect();
+            if !to_prune.is_empty() {
+                let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
+                if anchor_seq >= min_floor
+                    && !self.snapshots.contains_key(&anchor_seq)
+                    && let Some(snap) = self.reconstruct_snapshot_at(anchor_seq)
+                {
+                    self.snapshots.insert(anchor_seq, snap);
+                }
+                self.anchor_checkpoint_seq = Some(
+                    self.anchor_checkpoint_seq
+                        .map_or(anchor_seq, |prev| prev.max(anchor_seq)),
+                );
+                for seq in to_prune {
+                    self.archived_at_day.remove(&seq);
+                    self.snapshots.remove(&seq);
+                    self.entries.remove(&seq);
+                    if let Some(h) = self.entry_hashes.remove(&seq) {
+                        self.entry_hash_set.remove(&h);
+                    }
+                    self.entry_gmk_epochs.remove(&seq);
+                    self.entry_floors.remove(&seq);
+                }
+                pruned_entries = true;
+            }
+        }
+
         for seq in expired {
             self.archived_at_day.remove(&seq);
             self.snapshots.remove(&seq);
         }
+        if pruned_entries {
+            self.prune_excess_snapshots();
+        }
+
         let now = self.clock_day;
         self.superseded_retained
             .retain(|r| now.saturating_sub(r.superseded_day) <= ROLLBACK_RETENTION_DAYS);
@@ -108,9 +182,9 @@ impl AuthorityState {
     pub(super) fn prune_excess_snapshots(&mut self) {
         let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
         let active_cp_seq = self.checkpoint.as_ref().map(|cp| cp.blob.seq);
-        let retained_anchor_seq = self
-            .anchor_checkpoint_seq
-            .filter(|&seq| seq >= min_floor && self.is_seq_retained(seq));
+        // Keep the current checkpoint anchor pinned until `gc_expired_archive` advances
+        // it or `RotateOwner` clears it so evicted retained snapshots stay reconstructible.
+        let retained_anchor_seq = self.anchor_checkpoint_seq.filter(|&seq| seq >= min_floor);
 
         self.snapshots.retain(|&seq, _| {
             seq >= min_floor || Some(seq) == active_cp_seq || Some(seq) == retained_anchor_seq
@@ -132,7 +206,9 @@ impl AuthorityState {
         }
     }
 
-    pub(super) fn is_seq_retained(&self, seq: u64) -> bool {
+    /// Returns `true` iff `seq` is currently retained for rollback (either active in
+    /// `active_seqs` or archived within [`ROLLBACK_RETENTION_DAYS`]).
+    pub fn is_seq_retained(&self, seq: u64) -> bool {
         self.active_seqs.contains(&seq)
             || self
                 .archived_at_day

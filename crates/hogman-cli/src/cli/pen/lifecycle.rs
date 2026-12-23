@@ -87,7 +87,11 @@ fn format_delete_err_after_cancel(
     }
 }
 
-fn format_pen_delete_summary(summary: &PenDeleteSummary, cancel_subscription: bool) -> String {
+fn format_pen_delete_summary(
+    summary: &PenDeleteSummary,
+    cancel_subscription: bool,
+    interactive_prompt: bool,
+) -> String {
     let slug = sanitize_cli_display(&summary.pen_slug);
     let members_word = if summary.member_count == 1 {
         "member"
@@ -117,12 +121,17 @@ fn format_pen_delete_summary(summary: &PenDeleteSummary, cancel_subscription: bo
         Some(tier @ ("paid" | "work")) => {
             if cancel_subscription {
                 out.push_str(&format!("  Plan: {tier}\n"));
-            } else {
+                out.push_str(&format_paid_subscription_notice(&slug));
+            } else if interactive_prompt {
                 out.push_str(&format!(
                     "  Plan: {tier} — active Stripe subscriptions must be cancelled before deleting a paid pen.\n"
                 ));
+                out.push_str(&format_paid_subscription_notice(&slug));
+            } else {
+                out.push_str(&format!(
+                    "  Plan: {tier} — active Stripe subscriptions block deletion; pass --cancel-subscription to cancel the subscription immediately (no refund) and delete.\n"
+                ));
             }
-            out.push_str(&format_paid_subscription_notice(&slug));
         }
         Some(tier) => {
             out.push_str(&format!("  Plan: {}\n", sanitize_cli_display(tier)));
@@ -209,16 +218,18 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         bail!("non-interactive delete requires --confirm <pen-slug>");
     }
 
+    let interactive_prompt = interactive && opts.confirm.is_none();
     if !ctx.json {
-        let summary_text = format_pen_delete_summary(&summary, opts.cancel_subscription);
-        if interactive && opts.confirm.is_none() {
+        let summary_text =
+            format_pen_delete_summary(&summary, opts.cancel_subscription, interactive_prompt);
+        if interactive_prompt {
             io.write_prompt(&summary_text)?;
         } else {
             io.write_output(&summary_text)?;
         }
     }
 
-    if opts.confirm.is_none() && interactive {
+    if interactive_prompt {
         io.write_prompt(&format!(
             "Type '{slug}' to confirm deletion of pen '{slug}': "
         ))?;
@@ -268,8 +279,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         {
             Ok(out) => out,
             Err(err)
-                if interactive
-                    && opts.confirm.is_none()
+                if interactive_prompt
                     && err.downcast_ref::<ActiveSubscriptionBlocked>().is_some() =>
             {
                 io.write_prompt(&format!(

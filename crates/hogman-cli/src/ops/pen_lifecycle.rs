@@ -50,7 +50,15 @@ pub struct PenDeleteSummary {
     pub share_count: usize,
     pub plan_tier: Option<String>,
     pub head_seq: u64,
+    pub owner_epoch: u64,
     pub already_pending_delete: bool,
+}
+
+/// Returned when `hogman-registry` refuses `DeletePen` with `409 Conflict` (`active_subscription`).
+#[derive(Debug, thiserror::Error)]
+#[error("cannot delete pen '{pen_slug}': an active Stripe subscription is still running; re-run with `hogman pen delete {pen_slug} --cancel-subscription` (or cancel the subscription first)")]
+pub struct ActiveSubscriptionBlocked {
+    pub pen_slug: String,
 }
 
 /// Outcome returned after submitting or recording `DeletePen`.
@@ -313,6 +321,7 @@ pub async fn inspect_pen_for_delete(
         share_count,
         plan_tier,
         head_seq: state.head_seq(),
+        owner_epoch: state.owner_epoch(),
         already_pending_delete: false,
     })
 }
@@ -394,11 +403,10 @@ pub async fn execute_pen_delete(
             Err(err) => {
                 let _ = store.clear_pending_op(&rec.group_id, entry.body.seq);
                 if err.is_active_subscription_block() {
-                    bail!(
-                        "cannot delete pen '{}': an active Stripe subscription is still running; cancel the subscription first, then retry `hogman pen delete {}`",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    );
+                    return Err(ActiveSubscriptionBlocked {
+                        pen_slug: rec.pen_slug,
+                    }
+                    .into());
                 }
                 return Err(err.into());
             }

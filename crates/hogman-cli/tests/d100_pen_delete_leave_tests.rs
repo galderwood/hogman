@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::mock_registry::MockRegistry;
 use hogman_cli::cli::{
-    ApprovePromptIo, B2_BACKUP_RETENTION_DISCLOSURE, build_status_report,
+    ApprovePromptIo, B2_BACKUP_RETENTION_DISCLOSURE, PenDeleteCliOptions, build_status_report,
     execute_leave_pen_with_io, execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
+    owner_cancel_sub_payload,
 };
 use hogman_cli::config::{load_config, save_config};
 use hogman_cli::state::{
@@ -270,9 +271,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &member_dir,
         true,
         false,
-        "alpha".to_owned(),
-        Some("alpha".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: Some("alpha".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -289,9 +294,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &owner_dir,
         true,
         false,
-        "alpha".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -309,9 +318,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &owner_dir,
         true,
         false,
-        "alpha".to_owned(),
-        Some("wrong-slug".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: Some("wrong-slug".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -328,9 +341,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &owner_dir,
         true,
         false,
-        "alpha".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         true,
         &mut io,
     )
@@ -358,9 +375,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &owner_dir,
         true,
         false,
-        "alpha".to_owned(),
-        Some("alpha".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: Some("alpha".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -390,9 +411,13 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         &owner_dir,
         true,
         false,
-        "alpha".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "alpha".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         true,
         &mut io,
     )
@@ -485,9 +510,13 @@ async fn d100_pen_cancel_delete_owner_key_and_recovery_phrase() {
         &owner_dir,
         true,
         false,
-        "bravo".to_owned(),
-        Some("bravo".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "bravo".to_owned(),
+            confirm: Some("bravo".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -528,9 +557,13 @@ async fn d100_pen_cancel_delete_owner_key_and_recovery_phrase() {
         &owner_dir,
         true,
         false,
-        "bravo".to_owned(),
-        Some("bravo".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "bravo".to_owned(),
+            confirm: Some("bravo".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -1067,9 +1100,13 @@ async fn d100_oob_cancel_delete_does_not_wedge_local_sync() {
         &owner_a,
         true,
         false,
-        "delta".to_owned(),
-        Some("delta".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "delta".to_owned(),
+            confirm: Some("delta".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -1188,9 +1225,13 @@ async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
         &owner_dir,
         true,
         false,
-        "echo".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "echo".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         true,
         &mut io,
     )
@@ -1209,9 +1250,13 @@ async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
         &owner_dir,
         true,
         false,
-        "echo".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "echo".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         true,
         &mut io,
     )
@@ -1225,9 +1270,13 @@ async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
         &owner_dir,
         true,
         true,
-        "echo".to_owned(),
-        Some("echo".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "echo".to_owned(),
+            confirm: Some("echo".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -1243,9 +1292,13 @@ async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
         &owner_dir,
         true,
         true,
-        "echo".to_owned(),
-        Some("echo".to_owned()),
-        false,
+        PenDeleteCliOptions {
+            pen: "echo".to_owned(),
+            confirm: Some("echo".to_owned()),
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         false,
         &mut io,
     )
@@ -1263,9 +1316,13 @@ async fn d100_pen_delete_json_tty_cancel_and_cancel_flag_conflict() {
         &owner_dir,
         true,
         false,
-        "echo".to_owned(),
-        None,
-        false,
+        PenDeleteCliOptions {
+            pen: "echo".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: None,
+        },
         true,
         &mut io,
     )
@@ -1412,6 +1469,7 @@ async fn d100_leave_allows_retired_owner_key_and_warns_on_unsigned_403() {
     assert_all_six_pen_slots_wiped(&member2_dir, pen.group_id);
 
     server.abort();
+    let _ = server.await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -2091,5 +2149,273 @@ async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_afte
     );
 
     registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use hogman_dag::{Ed25519PublicKey, Ed25519Signature};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    #[derive(Clone)]
+    struct MockSignupState {
+        registry: Arc<MockRegistry>,
+        expected_gid: GroupId,
+        expected_pk: Ed25519PublicKey,
+        mode: Arc<Mutex<u16>>,
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn handle_cancel(
+        State(st): State<MockSignupState>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        st.calls.lock().unwrap().push(body.clone());
+        let mode = *st.mode.lock().unwrap();
+        if mode == 302 {
+            return (
+                StatusCode::FOUND,
+                Json(serde_json::json!({ "error": "redirect" })),
+            );
+        }
+        if mode == 403 {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "owner authentication failed" })),
+            );
+        }
+        if mode == 502 {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": "stripe unavailable" })),
+            );
+        }
+        let gid = body["group_id"].as_str().unwrap();
+        let owner_epoch = body["owner_epoch"].as_u64().unwrap();
+        let ts_unix = body["ts_unix"].as_i64().unwrap();
+        let nonce = body["nonce"].as_str().unwrap();
+        let sig_hex = body["signature_hex"].as_str().unwrap();
+        assert_eq!(gid, st.expected_gid.to_hex());
+        assert_eq!(owner_epoch, 1);
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
+        let payload = owner_cancel_sub_payload(gid, owner_epoch, ts_unix, nonce);
+        st.expected_pk
+            .verify_strict(payload.as_bytes(), &Ed25519Signature::from_bytes(sig_bytes))
+            .expect("cancel request signature must verify against pk_owner");
+        st.registry.set_pen_active_subscription(st.expected_gid, false);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "group_id": gid,
+                "subscription_id": "sub_cli_test_001",
+                "tier": "paused",
+            })),
+        )
+    }
+
+    let tmp = make_temp_dir("i141-cancel");
+    let owner_dir = tmp.join("owner");
+    let registry = Arc::new(MockRegistry::start().await);
+    let reg_url = registry.url_str();
+    let pen = init_pen(&owner_dir, &reg_url, "paidcancel", "alice").await;
+    registry.set_pen_plan_tier(pen.group_id, "paid");
+    registry.set_pen_active_subscription(pen.group_id, true);
+
+    let pk_owner = {
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        store.get_pen(&pen.group_id).unwrap().pk_owner
+    };
+
+    let mode = Arc::new(Mutex::new(200u16));
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let state = MockSignupState {
+        registry: registry.clone(),
+        expected_gid: pen.group_id,
+        expected_pk: pk_owner,
+        mode: mode.clone(),
+        calls: calls.clone(),
+    };
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signup_url = Url::parse(&format!("http://{}", ln.local_addr().unwrap())).unwrap();
+    let app = Router::new()
+        .route("/api/v2/cancel-subscription", post(handle_cancel))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+
+    // 1. --cancel-subscription + --offline fails closed before prompting.
+    let mut io = MockIo::new([]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "paidcancel".to_owned(),
+            confirm: Some("paidcancel".to_owned()),
+            offline: true,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("--cancel-subscription + --offline must fail");
+    assert!(err.to_string().contains("--offline"));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 2. Redirect (302), 403, and 502 fail closed leaving pen Active and GMK intact.
+    for fail_code in [302u16, 403, 502] {
+        *mode.lock().unwrap() = fail_code;
+        let mut io = MockIo::new([]);
+        let err = execute_pen_delete_with_io(
+            &owner_dir,
+            true,
+            false,
+            PenDeleteCliOptions {
+                pen: "paidcancel".to_owned(),
+                confirm: Some("paidcancel".to_owned()),
+                offline: false,
+                cancel_subscription: true,
+                signup_url: Some(signup_url.clone()),
+            },
+            false,
+            &mut io,
+        )
+        .await
+        .expect_err("failed cancel response must abort delete");
+        if fail_code == 302 {
+            assert!(err.to_string().contains("redirect"), "unexpected err: {err}");
+        } else {
+            assert!(err.to_string().contains(&fail_code.to_string()), "unexpected err: {err}");
+        }
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        assert!(matches!(
+            store.get_pen(&pen.group_id).unwrap().status,
+            PenLifecycleStatus::Active
+        ));
+    }
+
+    // 3. Interactive TTY 409 decline ("n\n") leaves pen Active without calling signup.
+    *mode.lock().unwrap() = 200;
+    calls.lock().unwrap().clear();
+    let mut io = MockIo::new([Some("paidcancel\n".to_owned()), Some("n\n".to_owned())]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "paidcancel".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: Some(signup_url.clone()),
+        },
+        true,
+        &mut io,
+    )
+    .await
+    .expect("declining subscription cancel must exit cleanly");
+    assert!(io.output.contains("Cancelled."));
+    assert!(io.prompts.contains("no prorated refund"));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 4. Interactive TTY 409 accept ("y\n") warns about immediate pause/no refund, cancels, and deletes.
+    let mut io = MockIo::new([Some("paidcancel\n".to_owned()), Some("y\n".to_owned())]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "paidcancel".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: Some(signup_url.clone()),
+        },
+        true,
+        &mut io,
+    )
+    .await
+    .expect("accepting subscription cancel must complete delete");
+    assert!(io.prompts.contains("pauses the pen immediately"));
+    assert!(io.prompts.contains("no prorated refund"));
+    assert!(io.output.contains("sub_cli_test_001"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    {
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        assert!(matches!(
+            store.get_pen(&pen.group_id).unwrap().status,
+            PenLifecycleStatus::PendingDelete { .. }
+        ));
+    }
+
+    // 5. Non-interactive --confirm --cancel-subscription --json on a second paid pen.
+    let pen2 = init_pen(&owner_dir, &reg_url, "paidjson", "alice").await;
+    registry.set_pen_plan_tier(pen2.group_id, "paid");
+    registry.set_pen_active_subscription(pen2.group_id, true);
+    server.abort();
+    let _ = server.await;
+
+    let pk_owner2 = {
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        store.get_pen(&pen2.group_id).unwrap().pk_owner
+    };
+    let calls2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let state2 = MockSignupState {
+        registry: registry.clone(),
+        expected_gid: pen2.group_id,
+        expected_pk: pk_owner2,
+        mode: Arc::new(Mutex::new(200)),
+        calls: calls2.clone(),
+    };
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signup_url2 = Url::parse(&format!("http://{}", ln2.local_addr().unwrap())).unwrap();
+    let app2 = Router::new()
+        .route("/api/v2/cancel-subscription", post(handle_cancel))
+        .with_state(state2);
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(ln2, app2).await;
+    });
+
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        PenDeleteCliOptions {
+            pen: "paidjson".to_owned(),
+            confirm: Some("paidjson".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url2),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect("--cancel-subscription --json must succeed");
+    let out_json: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(out_json["subscription_canceled"], true);
+    assert_eq!(out_json["subscription_id"], "sub_cli_test_001");
+    assert_eq!(calls2.lock().unwrap().len(), 1);
+
+    server2.abort();
+    let _ = server2.await;
+    Arc::try_unwrap(registry)
+        .unwrap_or_else(|_| panic!("expected sole MockRegistry owner"))
+        .shutdown()
+        .await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

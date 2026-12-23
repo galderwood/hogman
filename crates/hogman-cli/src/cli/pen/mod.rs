@@ -35,8 +35,8 @@ pub(crate) use self::init::should_use_color;
 pub(super) use self::init::{InitCommandArgs, run_init_with_verbosity};
 
 pub use self::lifecycle::{
-    B2_BACKUP_RETENTION_DISCLOSURE, execute_leave_pen_with_io, execute_pen_cancel_delete_with_io,
-    execute_pen_delete_with_io,
+    B2_BACKUP_RETENTION_DISCLOSURE, PenDeleteCliOptions, execute_leave_pen_with_io,
+    execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
 };
 pub(super) use self::lifecycle::run_leave;
 
@@ -288,11 +288,25 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
         PenCommand::Delete {
             pen,
             confirm,
+            cancel_subscription,
+            signup_url,
             offline,
         } => {
             let interactive = std::io::stdin().is_terminal() && !ctx.json;
             let mut std_io = StdApproveIo;
-            run_pen_delete_with_io(ctx, pen, confirm, offline, interactive, &mut std_io).await
+            run_pen_delete_with_io(
+                ctx,
+                PenDeleteCliOptions {
+                    pen,
+                    confirm,
+                    offline,
+                    cancel_subscription,
+                    signup_url,
+                },
+                interactive,
+                &mut std_io,
+            )
+            .await
         }
         PenCommand::CancelDelete {
             pen,

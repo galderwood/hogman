@@ -770,6 +770,14 @@ pub enum PenCommand {
         #[arg(long)]
         confirm: Option<String>,
 
+        /// Cancel an active paid Stripe subscription via the signup service before deleting the pen.
+        #[arg(long)]
+        cancel_subscription: bool,
+
+        /// Signup service base URL (strictly `https://` in release builds).
+        #[arg(long, hide = true)]
+        signup_url: Option<Url>,
+
         /// Record `DeletePen` locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,

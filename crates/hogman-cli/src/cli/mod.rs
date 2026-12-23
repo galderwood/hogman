@@ -35,8 +35,10 @@ use crate::ops::{
 };
 
 pub use admission::{
-    DEFAULT_SIGNUP_URL, admit_pen_via_signup, read_admission_voucher_file, read_claim_code_file,
-    validate_pig_claim_code, validate_signup_url,
+    CanceledSubscription, DEFAULT_SIGNUP_URL, OWNER_CANCEL_SUB_DOMAIN, admit_pen_via_signup,
+    cancel_subscription_via_signup_with_proxy, owner_cancel_sub_payload,
+    read_admission_voucher_file, read_claim_code_file, validate_pig_claim_code,
+    validate_signup_url,
 };
 pub use args::{
     BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand, HostdCommand,
@@ -47,8 +49,9 @@ pub use kick::execute_kick_with_io;
 pub use knock::ApprovePromptIo;
 pub use pen::{
     B2_BACKUP_RETENTION_DISCLOSURE, CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING,
-    execute_leave_pen_with_io, execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
-    resolve_init_prompts_with_io, resolve_init_prompts_with_proposal_io,
+    PenDeleteCliOptions, execute_leave_pen_with_io, execute_pen_cancel_delete_with_io,
+    execute_pen_delete_with_io, resolve_init_prompts_with_io,
+    resolve_init_prompts_with_proposal_io,
 };
 pub use runtime::run_native_host_multicall;
 #[cfg(test)]

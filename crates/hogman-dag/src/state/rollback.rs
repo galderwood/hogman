@@ -65,11 +65,7 @@ impl AuthorityState {
         }
         op.pk_owner_new.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
-        if op.directory.ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "RotateOwner EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
-            ));
-        }
+        op.directory.validate()?;
         verify_acme_owner_rotate(
             &self.pk_recovery,
             &self.group_id,
@@ -161,11 +157,14 @@ impl AuthorityState {
         )?;
 
         // Monotonic GMK epoch across rollback (Quint Edge Case #3).
-        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
-        if op.gmk_epoch != expected_gmk_epoch {
+        // Require strictly greater (`>`) rather than exact `+ 1` so replaying an active chain
+        // whose rolled-back GMK-rotating ops were superseded or GC'd succeeds identically to
+        // `cold_start.rs` and `invariants.rs`, while preserving overflow protection.
+        let min_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        if op.gmk_epoch < min_gmk_epoch {
             return Err(DagError::RollbackRejected(format!(
-                "RotateOwner gmk_epoch must be max_seen_gmk_epoch + 1 ({expected_gmk_epoch}), got {}",
-                op.gmk_epoch
+                "RotateOwner gmk_epoch {} must exceed max_seen_gmk_epoch ({})",
+                op.gmk_epoch, self.max_seen_gmk_epoch
             )));
         }
 
@@ -273,13 +272,14 @@ impl AuthorityState {
         self.checkpoint = snap.checkpoint;
         self.last_checkpoint_seq = self.checkpoint.as_ref().map(|cp| cp.blob.seq);
         self.last_checkpoint_hash = self.checkpoint.as_ref().map(|cp| cp.entry_hash);
-        if let Some(ref cp) = self.checkpoint {
-            // Re-pin the restored active checkpoint in `self.snapshots` if it had been evicted.
-            if !self.snapshots.contains_key(&cp.blob.seq)
-                && let Some(cp_snap) = self.reconstruct_snapshot_at(cp.blob.seq)
-            {
-                self.snapshots.insert(cp.blob.seq, cp_snap);
-            }
+        if let Some(ref cp) = self.checkpoint
+            && !self.snapshots.contains_key(&cp.blob.seq)
+        {
+            // Re-pin the restored active checkpoint directly from its verified
+            // `CheckpointBlob` so prior eviction (`< min_floor` or beyond
+            // `MAX_IN_MEMORY_SNAPSHOTS`) never violates `Inv3`.
+            let cp_snap = self.snapshot_from_checkpoint(cp);
+            self.snapshots.insert(cp.blob.seq, cp_snap);
         }
         if self
             .anchor_checkpoint_seq

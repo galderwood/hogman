@@ -6,6 +6,7 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::hybrid_kem::{HybridKemPublicKey, validate_mlkem_ek, validate_x25519_public_key};
+use super::hybrid_seal::AEAD_TAG_LEN;
 use super::types::{Ed25519PublicKey, GrantId, GroupId, SigAlg};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
@@ -34,6 +35,12 @@ pub const MAX_DIRECTORY_RELAY_URLS: usize = 8;
 
 /// Maximum UTF-8 byte length of a single owner-signed relay URL in a [`DirectorySnapshot`] (`L4`).
 pub const MAX_DIRECTORY_RELAY_URL_BYTES: usize = 256;
+
+/// Maximum permitted ciphertext length (in bytes, including the 16-byte Poly1305 tag)
+/// for an [`EncryptedDirectory`] carried inline in Layer-0 ops or out-of-log
+/// [`SignedDirectorySnapshot`] payloads (`256 KiB`, matching the registry directory
+/// body cap while blocking multi-megabyte blob smuggling in Layer-0 entries).
+pub const MAX_DIRECTORY_CIPHERTEXT_BYTES: usize = 256 * 1024;
 
 /// Strictly validates a single owner-signed relay URL (`L4`):
 /// - non-empty and `<= 256` bytes, printable ASCII without whitespace or control characters
@@ -740,8 +747,31 @@ pub struct EncryptedDirectory {
     pub ciphertext: Vec<u8>,
 }
 
+impl EncryptedDirectory {
+    /// Strictly validates ciphertext bounds (`AEAD_TAG_LEN..=MAX_DIRECTORY_CIPHERTEXT_BYTES`),
+    /// failing closed without truncation on undersized or oversized payloads.
+    pub fn validate(&self) -> Result<()> {
+        validate_directory_ciphertext_len(self.ciphertext.len())
+    }
+}
+
+fn validate_directory_ciphertext_len(len: usize) -> Result<()> {
+    if len < AEAD_TAG_LEN {
+        return Err(DagError::Crypto(
+            "EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
+        ));
+    }
+    if len > MAX_DIRECTORY_CIPHERTEXT_BYTES {
+        return Err(DagError::Crypto(format!(
+            "EncryptedDirectory ciphertext length {len} exceeds maximum {MAX_DIRECTORY_CIPHERTEXT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 impl CanonicalCbor for EncryptedDirectory {
     fn to_cbor_value(&self) -> Result<Value> {
+        self.validate()?;
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_bytes(self.nonce.as_slice()))
             .insert(1, cbor_bytes(self.ciphertext.as_slice()));
@@ -751,14 +781,13 @@ impl CanonicalCbor for EncryptedDirectory {
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
         let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(0)?)?;
-        let ciphertext = expect_bytes(r.take_required(1)?)?.to_vec();
+        let ct = expect_bytes(r.take_required(1)?)?;
         r.finish()?;
-        if ciphertext.len() < 16 {
-            return Err(DagError::Crypto(
-                "EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
-            ));
-        }
-        Ok(Self { nonce, ciphertext })
+        validate_directory_ciphertext_len(ct.len())?;
+        Ok(Self {
+            nonce,
+            ciphertext: ct.to_vec(),
+        })
     }
 }
 
@@ -791,6 +820,11 @@ pub fn encrypt_directory_bytes(
     author_pubkey: &Ed25519PublicKey,
     plaintext: &[u8],
 ) -> Result<EncryptedDirectory> {
+    let ciphertext_len = plaintext
+        .len()
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or_else(|| DagError::Crypto("directory plaintext length overflow".to_owned()))?;
+    validate_directory_ciphertext_len(ciphertext_len)?;
     let nonce: [u8; XCHACHA20_NONCE_LEN] = random_bytes()?;
     let aad = directory_aad(group_id, owner_epoch, gmk_epoch, seq, author_pubkey);
     let cipher = XChaCha20Poly1305::new_from_slice(gmk.as_bytes())
@@ -817,6 +851,7 @@ pub fn decrypt_directory_bytes(
     author_pubkey: &Ed25519PublicKey,
     encrypted: &EncryptedDirectory,
 ) -> Result<Vec<u8>> {
+    encrypted.validate()?;
     let aad = directory_aad(group_id, owner_epoch, gmk_epoch, seq, author_pubkey);
     let cipher = XChaCha20Poly1305::new_from_slice(gmk.as_bytes())
         .map_err(|_| DagError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;

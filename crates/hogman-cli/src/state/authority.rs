@@ -172,23 +172,6 @@ impl PenClientRecord {
             min_att_owner_epoch,
             min_att_recovery_epoch,
         )?;
-        if let Some(ref pin) = self.pending_invite_owner_pin {
-            if state.owner_epoch() < pin.owner_epoch {
-                return Err(CliError::Config(format!(
-                    "authority state owner_epoch {} is below owner-signed invite pin owner_epoch {}",
-                    state.owner_epoch(),
-                    pin.owner_epoch
-                )));
-            }
-            if state.owner_epoch() == pin.owner_epoch && state.pk_owner() != pin.active_pk_owner {
-                return Err(CliError::Config(format!(
-                    "authority state active pk_owner {} at owner_epoch {} does not match owner-signed invite active_pk_owner {} (possible forged or retired-owner invite)",
-                    state.pk_owner().to_hex(),
-                    pin.owner_epoch,
-                    pin.active_pk_owner.to_hex()
-                )));
-            }
-        }
         if let Some(pin_min_sig) = self.min_sig_alg
             && state.min_sig_alg() < pin_min_sig
         {

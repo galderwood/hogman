@@ -20,7 +20,8 @@ mod tests;
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
     MAX_CERT_STATUS_ERROR_CHARS, MAX_CERT_STATUS_FILE_BYTES, ShareCertStatus,
-    classify_acme_error_for_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
+    classify_acme_error_for_cert_status, load_cert_status_file, load_cert_status_file_optional,
+    sanitize_cert_status_error, sanitize_rate_limit_scope, save_cert_status_file,
 };
 
 pub use hostd::{

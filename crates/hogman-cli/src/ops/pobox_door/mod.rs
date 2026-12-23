@@ -1,0 +1,418 @@
+//! Unified PO Box onboarding operations (`open`, `knock`, `device add`, `approve`) — Draft v5.
+//!
+//! Security invariants:
+//! - Never logs `hgd1.` door keys, `door_secret`, or raw secret material.
+//! - Uses strict `hgd1.<door_id>.<payload_pin>.<door_secret>` parsing with no legacy fallback.
+//! - Binds `door_secret` inside `door_drop_aad` via `hogman_dag::pobox::{seal_door_drop, open_door_drop}`.
+//! - Enforces constant-time typed 6-digit full-transcript SAS matching (`verify_typed_sas`)
+//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards (`#5005`).
+//! - Never closes a door or deletes local `DoorHybridKem` state on `device add` until
+//!   `pobox_send_owner` succeeds.
+//! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`
+//!   on owner-lane `DeviceAddRequest` approvals (never `knock.handle`) and always rejects `wants_host`.
+//! - Persists crash-recovery directory backfill or `AddDevice` + `PUT /directory` strictly
+//!   BEFORE calling `pobox_ack_owner`.
+
+mod approve;
+mod knock;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use hogman_dag::crypto::random_bytes;
+use hogman_dag::pobox::{
+    DoorKind, DoorOpenPayload, DoorSecret, POBOX_DEFAULT_MAX_DROPS, POBOX_ID_LEN,
+    POBOX_MAX_DROPS_LIMIT, POBOX_TTL_SECS, POBOX_VERSION,
+};
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, Ed25519Signature, GroupId,
+    HybridKemKeyPair, HybridKemPublicKey, compute_owner_ek_hash, derive_pen_transport_key,
+    validate_relay_url,
+};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use crate::registry_client::RegistryClient;
+use crate::state::{
+    ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
+    encode_hybrid_kem_keypair, save_door_secret, sweep_expired_door_keys,
+};
+
+use super::directory::load_or_hydrate_directory;
+use super::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
+use super::{
+    collect_directory_relay_urls, load_or_init_master_seed, load_owner_secret_key_opt,
+    load_verified_pen_gmk, resolve_pen, unix_now_secs,
+};
+
+pub(crate) use approve::backfill_join_drop_directory_if_missing;
+pub use approve::{
+    ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PoboxApprovedDevice,
+    VerifiedOwnerDeviceAdd, approve_pobox_join_drop, approve_pobox_owner_requests,
+    forward_device_add_to_owner, list_pobox_owner_requests, process_pobox_owner_request,
+};
+pub use knock::{
+    DoorDropsBatch, KnockWaitOutcome, SubmittedKnock, VerifiedPoboxDrop,
+    fetch_and_verify_door_drops, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
+    submit_pobox_knock,
+};
+
+/// Default PO Box public door lifetime (10 minutes).
+pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 600;
+
+/// Default interactive wait duration for `hogman knock` approval polling (2 minutes).
+pub const DEFAULT_KNOCK_WAIT_DURATION: Duration = Duration::from_secs(120);
+
+/// Default polling interval for `hogman knock` pickup checks.
+pub const DEFAULT_KNOCK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Default interval between door liveness `GET` rechecks while `hogman knock` polls pickup.
+pub const DEFAULT_DOOR_LIVENESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Message displayed when `hogman knock` times out before approval completes (auto-service enabled).
+pub const KNOCK_WAIT_TIMEOUT_MSG: &str = "waiting for approval — daemon will finish automatically";
+
+/// Message displayed when `hogman knock` times out and automatic background service setup is disabled.
+pub const KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG: &str =
+    "waiting for approval — run 'hogman sync' once approved";
+
+// ---------------------------------------------------------------------------
+// Startup sweep & duration parsing
+// ---------------------------------------------------------------------------
+
+/// Sweeps all expired ephemeral `DoorHybridKem` keychain slots indexed in `pobox_doors.json`
+/// using the current wall-clock timestamp.
+pub fn sweep_expired_doors(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+) -> anyhow::Result<usize> {
+    Ok(sweep_expired_door_keys(store, keychain, unix_now_secs())?)
+}
+
+/// Parses a PO Box door TTL (default `600s`; supports presets `10m`, `24h`, `7d`, `<N>s/m/h/d`,
+/// or bare integer seconds) and enforces `1..=POBOX_TTL_SECS`.
+pub fn parse_pobox_door_ttl(raw: Option<&str>) -> anyhow::Result<i64> {
+    let secs = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_POBOX_DOOR_TTL_SECS,
+        Some("10m") => 600,
+        Some("24h") => 86_400,
+        Some("7d") => POBOX_TTL_SECS,
+        Some(s) => {
+            let (digits, mult) = if let Some(n) = s.strip_suffix('s') {
+                (n, 1i64)
+            } else if let Some(n) = s.strip_suffix('m') {
+                (n, 60i64)
+            } else if let Some(n) = s.strip_suffix('h') {
+                (n, 3_600i64)
+            } else if let Some(n) = s.strip_suffix('d') {
+                (n, 86_400i64)
+            } else {
+                (s, 1i64)
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid door duration '{s}' (expected 10m, 24h, 7d, or <N>[s|m|h|d])");
+            }
+            let val: i64 = digits
+                .parse()
+                .with_context(|| format!("invalid door duration '{s}'"))?;
+            val.checked_mul(mult)
+                .ok_or_else(|| anyhow::anyhow!("door duration '{s}' overflow"))?
+        }
+    };
+    if !(1..=POBOX_TTL_SECS).contains(&secs) {
+        bail!("door duration {secs}s must be in 1..={POBOX_TTL_SECS}s (max 7 days)");
+    }
+    Ok(secs)
+}
+
+/// Validates `max_drops` strictly against `1..=POBOX_MAX_DROPS_LIMIT`.
+pub fn validate_max_drops(max_drops: u8) -> anyhow::Result<u8> {
+    if max_drops == 0 || max_drops > POBOX_MAX_DROPS_LIMIT {
+        bail!("max_drops {max_drops} must be in 1..={POBOX_MAX_DROPS_LIMIT}");
+    }
+    Ok(max_drops)
+}
+
+// ---------------------------------------------------------------------------
+// Constant-time typed SAS verification
+// ---------------------------------------------------------------------------
+
+fn parse_six_ascii_digits(raw: &str) -> Option<[u8; 6]> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() == 6 && bytes.iter().all(u8::is_ascii_digit) {
+        let mut out = [0u8; 6];
+        out.copy_from_slice(bytes);
+        return Some(out);
+    }
+    if bytes.len() == 7
+        && bytes[3] == b'-'
+        && bytes[..3].iter().all(u8::is_ascii_digit)
+        && bytes[4..].iter().all(u8::is_ascii_digit)
+    {
+        return Some([bytes[0], bytes[1], bytes[2], bytes[4], bytes[5], bytes[6]]);
+    }
+    None
+}
+
+/// Compares a user-typed 6-digit SAS code against `expected_sas` in constant time.
+///
+/// Accepts strictly `"123-456"` or `"123456"` (with optional leading/trailing whitespace).
+/// Rejects empty strings, wrong digits, extra characters, or malformed separators.
+pub fn verify_typed_sas(expected_sas: &str, typed: &str) -> bool {
+    let (Some(exp), Some(got)) = (
+        parse_six_ascii_digits(expected_sas),
+        parse_six_ascii_digits(typed),
+    ) else {
+        return false;
+    };
+    bool::from(exp.ct_eq(&got))
+}
+
+// ---------------------------------------------------------------------------
+// Open Door (JoinPen for owner, AddOwnDevice for active member)
+// ---------------------------------------------------------------------------
+
+/// Result of opening a PO Box public drop-slot door.
+///
+/// `door_key` and `qr_text` are wrapped in [`Zeroizing`] and redacted in [`fmt::Debug`].
+#[derive(Clone)]
+pub struct OpenedPoboxDoor {
+    pub door_id: [u8; POBOX_ID_LEN],
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub pen_apex: String,
+    pub door_kind: DoorKind,
+    pub door_key: Zeroizing<String>,
+    /// Raw QR-encodable door-key payload string (no QR rendering crate is added).
+    pub qr_text: Zeroizing<String>,
+    pub expires_at_unix: i64,
+    pub max_drops: u8,
+}
+
+impl fmt::Debug for OpenedPoboxDoor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedPoboxDoor")
+            .field("door_id", &hex::encode(self.door_id))
+            .field("group_id", &self.group_id)
+            .field("pen_slug", &self.pen_slug)
+            .field("pen_apex", &self.pen_apex)
+            .field("door_kind", &self.door_kind)
+            .field("door_key", &"<redacted>")
+            .field("qr_text", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("max_drops", &self.max_drops)
+            .finish()
+    }
+}
+
+/// Opens a PO Box public drop-slot door (`JoinPen` for active owner, `AddOwnDevice` for active
+/// member device), persists its ephemeral `DoorHybridKem` state locally, and rolls back the local
+/// secret immediately if uploading the door to `hogman-registry` fails.
+pub async fn open_pobox_door(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_or_group_id: &str,
+    ttl_secs: i64,
+    max_drops: u8,
+    allow_insecure_http: bool,
+) -> anyhow::Result<OpenedPoboxDoor> {
+    if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
+        bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
+    }
+    let max_drops = validate_max_drops(max_drops)?;
+    let rec = resolve_pen(store, pen_or_group_id)?.clone();
+    let client = RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        allow_insecure_http,
+    )?;
+    open_pobox_door_with_client(store, keychain, &client, &rec, ttl_secs, max_drops).await
+}
+
+/// Same as [`open_pobox_door`] using an explicit [`RegistryClient`] and [`PenClientRecord`].
+pub async fn open_pobox_door_with_client(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    rec: &PenClientRecord,
+    ttl_secs: i64,
+    max_drops: u8,
+) -> anyhow::Result<OpenedPoboxDoor> {
+    if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
+        bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
+    }
+    let max_drops = validate_max_drops(max_drops)?;
+
+    let master_seed = load_or_init_master_seed(keychain)?;
+    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let owner_sk_opt = load_owner_secret_key_opt(keychain, rec.group_id)?;
+    let sync_sk = owner_sk_opt.as_ref().unwrap_or(&sk_transport);
+
+    let (state, _) =
+        sync_authority_state_from_registry(store, client, sync_sk, &rec.group_id).await?;
+    if state.is_frozen() {
+        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen '{}' is pending deletion; cancel deletion before opening a door",
+            rec.pen_slug
+        );
+    }
+
+    if load_verified_pen_gmk(keychain, &state).is_err() {
+        let _ =
+            load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
+    }
+
+    let (door_kind, opener_sk) = match owner_sk_opt {
+        Some(sk_o) if sk_o.public_key() == state.pk_owner() => (DoorKind::JoinPen, sk_o),
+        _ => {
+            if !state
+                .active_devices()
+                .contains_key(&sk_transport.public_key())
+            {
+                bail!(
+                    "this device is not an active member of pen '{}'",
+                    rec.pen_slug
+                );
+            }
+            (DoorKind::AddOwnDevice, sk_transport)
+        }
+    };
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), &opener_sk).await?;
+
+    if door_kind == DoorKind::AddOwnDevice {
+        verify_directory_owner_ek(&state, &hydrated.snapshot, &rec.pen_slug)?;
+    }
+
+    // Copy ONLY owner-authenticated relay URLs (never unsigned registry hints).
+    let relay_urls = if !rec.owner_signed_relay_urls.is_empty() {
+        collect_directory_relay_urls(&rec.owner_signed_relay_urls)?
+    } else {
+        hydrated
+            .snapshot
+            .allowed_relay_urls
+            .iter()
+            .filter(|u| validate_relay_url(u).is_ok())
+            .cloned()
+            .collect()
+    };
+
+    let door_id: [u8; POBOX_ID_LEN] = random_bytes()?;
+    let door_secret = DoorSecret::generate()?;
+    let door_kp = HybridKemKeyPair::generate()?;
+    let now_unix = unix_now_secs();
+    let expires_at_unix = now_unix
+        .checked_add(ttl_secs)
+        .ok_or_else(|| anyhow::anyhow!("door expires_at_unix overflow"))?;
+
+    let genesis_pk_owner = (state.owner_epoch() > 1
+        && state.genesis_pk_owner() != state.pk_owner())
+    .then_some(state.genesis_pk_owner());
+
+    let mut payload = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id,
+        group_id: rec.group_id,
+        genesis_hash: state.genesis_hash(),
+        owner_epoch: state.owner_epoch(),
+        pk_owner: state.pk_owner(),
+        genesis_pk_owner,
+        owner_ek_hash: state.owner_ek_hash().copied(),
+        pen_slug: rec.pen_slug.clone(),
+        pen_apex: rec.pen_apex.clone(),
+        relay_urls,
+        door_kind,
+        opener_pubkey: opener_sk.public_key(),
+        door_ek: door_kp.public_key()?,
+        opened_at_unix: now_unix,
+        expires_at_unix,
+        max_drops,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(&opener_sk)?;
+
+    let door_open_payload_cbor = payload.to_canonical_cbor()?;
+    let door_key = payload.format_door_key(&door_secret)?;
+    let qr_text = door_key.clone();
+
+    let encoded_door_dk = encode_hybrid_kem_keypair(&door_kp)?;
+    let stored = StoredDoorSecret {
+        door_id,
+        group_id: rec.group_id,
+        door_dk: encoded_door_dk.to_vec(),
+        door_secret,
+        expires_at_unix,
+        door_open_payload_cbor,
+    };
+    save_door_secret(store, keychain, &stored)?;
+
+    if let Err(err) = client
+        .pobox_open_door(&opener_sk, &rec.group_id, &payload)
+        .await
+    {
+        let _ = delete_door_secret(store, keychain, &door_id);
+        return Err(err.into());
+    }
+
+    Ok(OpenedPoboxDoor {
+        door_id,
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug.clone(),
+        pen_apex: rec.pen_apex.clone(),
+        door_kind,
+        door_key,
+        qr_text,
+        expires_at_unix,
+        max_drops,
+    })
+}
+
+/// Closes a PO Box public door on the registry and ALWAYS deletes its local ephemeral door secret.
+///
+/// Returns `Ok(true)` if the remote door existed and was closed (`204`), `Ok(false)` if it was
+/// already closed or expired (`404`), and propagates non-404 remote errors after wiping the local
+/// door secret.
+pub async fn close_pobox_door(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_opener: &Ed25519SecretKey,
+    group_id: &GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+) -> anyhow::Result<bool> {
+    let remote_res = client.pobox_close_door(sk_opener, group_id, door_id).await;
+    delete_door_secret(store, keychain, door_id)?;
+    Ok(remote_res?)
+}
+
+/// Convenience helper returning `POBOX_DEFAULT_MAX_DROPS` (`10`) when caller omits `max_drops`.
+pub fn default_max_drops() -> u8 {
+    POBOX_DEFAULT_MAX_DROPS
+}
+
+/// Verifies that `dir.owner_ek` matches the Layer-0 `owner_ek_hash` commitment in constant time.
+pub(super) fn verify_directory_owner_ek<'a>(
+    state: &'a AuthorityState,
+    dir: &'a DirectorySnapshot,
+    pen_slug: &str,
+) -> anyhow::Result<(&'a HybridKemPublicKey, &'a [u8; 32])> {
+    let Some(expected_ek_hash) = state.owner_ek_hash() else {
+        bail!("pen '{pen_slug}' has not committed an owner encryption key yet");
+    };
+    let Some(ref dir_ek) = dir.owner_ek else {
+        bail!("pen '{pen_slug}' directory is missing owner_ek");
+    };
+    let actual = compute_owner_ek_hash(dir_ek)?;
+    if !bool::from(actual.ct_eq(expected_ek_hash)) {
+        bail!("directory owner_ek does not match Layer-0 owner_ek_hash commitment");
+    }
+    Ok((dir_ek, expected_ek_hash))
+}

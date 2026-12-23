@@ -71,7 +71,7 @@ pub use local_shares_io::{
     signal_hostd_sighup,
 };
 pub use membership::{
-    KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
+    KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,
     prepare_kick_targets_with_owner_info,
 };
 pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
@@ -82,8 +82,7 @@ pub use pen_lifecycle::{
 };
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
-    RecoverRotateOwnerOutcome, mint_and_store_freshness_attestation,
-    mint_freshness_attestation_for_state, recover_rotate_owner,
+    RecoverRotateOwnerOutcome, mint_freshness_attestation_for_state, recover_rotate_owner,
     sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{

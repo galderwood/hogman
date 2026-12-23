@@ -19,17 +19,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
-/// Unmaps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their canonical IPv4 form.
-#[inline]
-pub fn unmap_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-    }
-}
+pub use hogman_net::target_validation::unmap_ip;
 
 /// Returns the current process's effective Unix UID using zero `unsafe` code,
 /// cached in a process-wide [`OnceLock`].

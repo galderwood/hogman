@@ -1,7 +1,5 @@
 //! CLI handler for `hogman update [--check-only] [--version <tag>] [--releases-base-url <url>]`.
 
-use std::path::Path;
-
 use anyhow::Context;
 use serde::Serialize;
 use url::Url;
@@ -117,29 +115,6 @@ fn restart_updated_services_with_env<R: CommandRunner>(
     }
 
     results
-}
-
-/// Restarts running per-user `daemon`/`hostd` services whose binaries were replaced during
-/// `hogman update`. Never restarts stopped or uninstalled services, and treats any restart
-/// error as a non-fatal warning so a completed binary swap never exits non-zero.
-#[allow(dead_code)]
-pub(crate) fn restart_updated_services<R: CommandRunner>(
-    state_dir: &Path,
-    using_default_state_dir: bool,
-    daemon_updated: bool,
-    hostd_updated: bool,
-    runner: &R,
-) -> Vec<ServiceRestartResult> {
-    let svc_env = ServiceEnv::from_system(state_dir.to_path_buf());
-    restart_updated_services_with_env(
-        &svc_env,
-        using_default_state_dir,
-        env_var_truthy("HOGMAN_NO_SERVICE"),
-        false,
-        daemon_updated,
-        hostd_updated,
-        runner,
-    )
 }
 
 pub(super) async fn run_update(
@@ -279,7 +254,7 @@ pub(super) async fn run_update(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     use crate::service::{CmdOutput, ServicePlatform};

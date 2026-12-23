@@ -291,7 +291,6 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         prev_is_host_in_lock.set(updated_rec.is_host);
                         prev_head_seq_in_lock.set(updated_rec.head_seq);
                         let prev_dir_in_lock = updated_rec.directory.clone();
-                        let pending_invite_pin = updated_rec.pending_invite_owner_pin.clone();
                         if save_registry {
                             updated_rec.registry_url = target_registry;
                         }
@@ -299,28 +298,10 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         let same_gmk_or_first_sync =
                             prev_gmk_epoch == 0 || prev_gmk_epoch == state.gmk_epoch();
                         let prev_pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
-                            updated_rec.directory_seq.max(
-                                pending_invite_pin
-                                    .as_ref()
-                                    .filter(|pin| state.owner_epoch() == pin.owner_epoch)
-                                    .map_or(0, |pin| pin.owner_dir_seq),
-                            )
+                            updated_rec.directory_seq
                         } else {
                             0
                         };
-                        let came_from_owner_invite_with_dir_seq = pending_invite_pin
-                            .as_ref()
-                            .is_some_and(|pin| pin.owner_dir_seq > 0);
-                        // R2-1: If a joiner's InviteBundle was signed by a now-retired owner epoch
-                        // (`state.owner_epoch() > pin.owner_epoch`), do not accept those retired-epoch
-                        // invite relays as active owner-signed relays in the new epoch.
-                        if pending_invite_pin
-                            .as_ref()
-                            .is_some_and(|pin| state.owner_epoch() > pin.owner_epoch)
-                        {
-                            updated_rec.owner_signed_relay_urls.clear();
-                            updated_rec.allowed_relay_urls.clear();
-                        }
 
                         let (effective_dir, effective_dir_seq, effective_from_signed_dir) =
                             if same_owner_epoch
@@ -331,13 +312,12 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             } else {
                                 (resolved_dir, new_dir_seq, from_signed_directory)
                             };
-                        // R2-1 + #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
+                        // #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
                         // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
                         // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
                         // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
                         // missing/unsigned directory (404). Within the same epoch, only a signed directory
-                        // strictly advancing `dir_seq` (or establishing `dir_seq > 0` when not from an
-                        // owner-signed invite with `owner_dir_seq > 0`) may explicitly clear relays.
+                        // strictly advancing `dir_seq` may explicitly clear relays.
                         let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
                         let can_clear_owner_relays = effective_from_signed_dir
                             && effective_dir.is_some()
@@ -345,10 +325,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             && (owner_epoch_advanced
                                 || (same_owner_epoch
                                     && same_gmk_or_first_sync
-                                    && ((prev_pinned_dir_seq > 0
-                                        && effective_dir_seq > prev_pinned_dir_seq)
-                                        || (prev_pinned_dir_seq == 0
-                                            && !came_from_owner_invite_with_dir_seq))));
+                                    && effective_dir_seq > prev_pinned_dir_seq));
 
                         updated_rec.record_verified_authority_head(&state);
                         updated_rec.owner_epoch = state.owner_epoch();
@@ -361,7 +338,6 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
                         updated_rec.directory_seq = effective_dir_seq;
                         updated_rec.pending_invite_expires_at_unix = None;
-                        updated_rec.pending_invite_owner_pin = None;
                         updated_rec.status = PenLifecycleStatus::Active;
 
                         if state.owner_epoch() > prev_owner_epoch {

@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use crate::acl::AclController;
 use crate::config::{
     AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig, ShareScope, UpstreamTarget,
-    classify_acme_error_for_cert_status,
+    classify_acme_error_for_cert_status, load_cert_status_file_optional, save_cert_status_file,
 };
 use crate::http_proxy::ShareCertResolver;
 use crate::{HostdError, Result};
@@ -1167,7 +1167,7 @@ struct CertStatusTracker {
 
 impl CertStatusTracker {
     fn load_or_new(path: PathBuf) -> Self {
-        let file = match CertStatusFile::load_from_file_optional(&path) {
+        let file = match load_cert_status_file_optional(&path) {
             Ok(Some(existing)) => existing,
             Ok(None) => CertStatusFile::new(),
             Err(err) => {
@@ -1220,7 +1220,7 @@ impl CertStatusTracker {
     }
 
     fn flush(&self) {
-        if let Err(err) = self.file.save_to_file(&self.path) {
+        if let Err(err) = save_cert_status_file(&self.file, &self.path) {
             warn!(
                 path = %self.path.display(),
                 %err,

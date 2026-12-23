@@ -74,7 +74,6 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         directory_seq: 0,
         is_host: false,
         pending_invite_expires_at_unix: None,
-        pending_invite_owner_pin: None,
         host_shares_pins: std::collections::BTreeMap::new(),
         cached_host_shares: std::collections::BTreeMap::new(),
         local_host_shares_seq: 0,

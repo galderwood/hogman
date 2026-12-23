@@ -84,7 +84,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         .map(|rec| (rec.pen_slug.clone(), rec.group_id.to_hex()))
         .collect();
     if pen_selectors.is_empty() {
-        bail!("no local pens found; run 'hogman init' or 'hogman join' first");
+        bail!("no local pens found; run 'hogman init' or 'hogman knock' first");
     }
     pen_selectors.sort();
 
@@ -374,7 +374,9 @@ fn resolve_sync_selector(
         (Some(gid_hex), Some(slug)) => {
             let gid = GroupId::from_hex(gid_hex)?;
             let by_gid = store.get_pen(&gid).ok_or_else(|| {
-                anyhow::anyhow!("unpinned pen {gid_hex}; run `hogman init` or `hogman join` first")
+                anyhow::anyhow!(
+                    "unpinned pen {gid_hex}; run `hogman init` or `hogman knock` first"
+                )
             })?;
             if by_gid.pen_slug != slug {
                 bail!(
@@ -386,6 +388,6 @@ fn resolve_sync_selector(
         }
         (Some(gid_hex), None) => Ok(gid_hex.to_owned()),
         (None, Some(slug)) => Ok(slug.to_owned()),
-        (None, None) => bail!("no local pens found; run 'hogman init' or 'hogman join' first"),
+        (None, None) => bail!("no local pens found; run 'hogman init' or 'hogman knock' first"),
     }
 }

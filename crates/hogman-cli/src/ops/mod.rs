@@ -109,9 +109,10 @@ pub use share_target_validation::{
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, decrypt_latest_directory,
-    fetch_pen_sync_network, is_canonical_cbor_error, log_sync_pending_notices_warn,
-    map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
-    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_hostd_init,
+    fetch_pen_sync_network, is_canonical_cbor_error, load_or_unwrap_verified_pen_gmk,
+    log_sync_pending_notices_warn, map_canonical_cbor_upgrade_error, prepare_pen_sync,
+    sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
+    sync_pen_once_with_hostd_init,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {

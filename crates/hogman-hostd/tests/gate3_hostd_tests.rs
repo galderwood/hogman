@@ -4046,7 +4046,7 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
     );
     assert!(
         personal_err.to_string().contains("is_host=false")
-            && personal_err.to_string().contains("hogman join --server"),
+            && personal_err.to_string().contains("hogman knock --server"),
         "error must explain server enrollment clearly: {personal_err}"
     );
 

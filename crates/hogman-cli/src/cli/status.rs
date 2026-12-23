@@ -435,7 +435,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
     out.push_str(&format!("Daemon:      {daemon_label}\n"));
 
     if report.pens.is_empty() {
-        out.push_str("\nNo pens configured locally. Run `hogman init` or `hogman join`.\n");
+        out.push_str("\nNo pens configured locally. Run `hogman init` or `hogman knock`.\n");
         return out;
     }
 

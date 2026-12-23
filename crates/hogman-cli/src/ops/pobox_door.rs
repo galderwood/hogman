@@ -50,7 +50,7 @@ use super::directory::{
     HydratedDirectory, load_or_hydrate_directory, publish_directory_with_state,
 };
 use super::membership::format_device_fingerprint;
-use super::sync::sync_authority_state_from_registry;
+use super::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
 use super::{
     collect_directory_relay_urls, load_or_init_master_seed, load_owner_kem_keypair,
     load_owner_secret_key_opt, load_verified_pen_gmk, parse_and_validate_relays, resolve_pen,
@@ -267,6 +267,11 @@ pub async fn open_pobox_door_with_client(
             "pen '{}' is pending deletion; cancel deletion before opening a door",
             rec.pen_slug
         );
+    }
+
+    if load_verified_pen_gmk(keychain, &state).is_err() {
+        let _ =
+            load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
     }
 
     let (door_kind, opener_sk) = match owner_sk_opt {
@@ -1055,6 +1060,8 @@ pub async fn forward_device_add_to_owner(
         );
     }
 
+    let _gmk =
+        load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_member).await?;
     let (owner_ek, expected_owner_ek_hash) =

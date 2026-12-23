@@ -191,10 +191,19 @@ impl Layer0RevocationVerifier {
                 && let Some(inner) = weak.upgrade()
             {
                 // Do not call endpoint_mgr.deactivate_pen synchronously here because
-                // ManagedPenEndpoint's revocation monitor closes the endpoint itself
+                // ManagedPenEndpoint's revocation monitor closes its own endpoint
                 // immediately upon receiving RevocationAction::ShutdownEndpoint.
+                // `teardown_pen(..., false, false)` bumps `pen_teardown_gen` and removes
+                // any live RunningPen without touching `reconcile_lock` (100% deadlock-free).
                 inner.teardown_pen(&self.group_id, false, false).await;
                 inner.publish_snapshots().await;
+                // Also deactivate any replacement endpoint asynchronously after this monitor
+                // yields in case `start_pen_runtime` raced revocation verification.
+                let bg_inner = Arc::clone(&inner);
+                let bg_gid = self.group_id;
+                tokio::spawn(async move {
+                    bg_inner.deactivate_endpoint_if_inactive(&bg_gid).await;
+                });
             }
             RevocationAction::ShutdownEndpoint
         } else {

@@ -79,7 +79,7 @@ pub fn resolve_effective_pen_arg(
 
     if active_slugs.is_empty() {
         bail!(
-            "no active pens found locally; run `hogman init` or `hogman join` first, or pass --pen <slug>"
+            "no active pens found locally; run `hogman init` or `hogman knock` first, or pass --pen <slug>"
         );
     }
 

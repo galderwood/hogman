@@ -446,6 +446,7 @@ fn apply_verified_state_progress_to_record(
         rec.pk_recovery = state.pk_recovery();
         rec.gmk_epoch = state.gmk_epoch();
         rec.record_verified_authority_head(state);
+        rec.directory = None;
         rec.directory_seq = 0;
         rec.pen_slug_binding = None;
         rec.reset_host_shares_for_new_epoch();
@@ -455,6 +456,7 @@ fn apply_verified_state_progress_to_record(
         if observed_epoch > rec.owner_epoch {
             rec.owner_epoch = observed_epoch;
             rec.pk_owner = state.pk_owner();
+            rec.directory = None;
             rec.directory_seq = 0;
             rec.pen_slug_binding = None;
             rec.reset_host_shares_for_new_epoch();
@@ -471,6 +473,7 @@ fn apply_verified_state_progress_to_record(
                     || rec.freshness_attestation.is_none()))
         {
             if state.gmk_epoch() != rec.gmk_epoch {
+                rec.directory = None;
                 rec.directory_seq = 0;
                 rec.reset_host_shares_for_new_epoch();
             }
@@ -594,7 +597,8 @@ impl ClientStore {
     /// checkpoint returned by `hogman-registry`, enforcing
     /// `AuthorityState::from_spine_and_checkpoint_with_pin` against the locally pinned
     /// `(genesis_hash, genesis_pk_owner, min_owner_epoch)` BEFORE accepting any entries
-    /// (`#4322 #1`, `#4324 #3`), and monotonically bumping `min_owner_epoch` on higher epochs.
+    /// (`#4322 #1`, `#4324 #3`), and atomically persisting `logs/<group_id>.json` before
+    /// advancing `client_state.json` pins.
     pub fn verify_and_load_cold_start_spine(
         &mut self,
         group_id: &GroupId,
@@ -633,14 +637,16 @@ impl ClientStore {
             .get(group_id)
             .expect("checked present")
             .verify_authority_state(&state)?;
-        self.record_verified_state_progress(&state)?;
+        // Persist `logs/<group_id>.json` atomically before advancing `client_state.json` pins
+        // so subsequent `load_pen_authority_log*` calls never observe pins ahead of the log.
+        self.save_pen_authority_log(&state)?;
         Ok(state)
     }
 
     /// Replays a contiguous list of synced Layer-0 entries from `hogman-registry`, enforcing
     /// `verify_genesis_and_epoch_pin` against the pinned `(genesis_hash, genesis_pk_owner,
-    /// min_owner_epoch)` BEFORE accepting any entries (`#4322 #1`, `#4324 #3`) and
-    /// monotonically bumping `min_owner_epoch` on higher epochs.
+    /// min_owner_epoch)` BEFORE accepting any entries (`#4322 #1`, `#4324 #3`), and atomically
+    /// persisting `logs/<group_id>.json` before advancing `client_state.json` pins.
     pub fn verify_and_sync_entries(
         &mut self,
         group_id: &GroupId,
@@ -674,7 +680,9 @@ impl ClientStore {
             .get(group_id)
             .expect("checked present")
             .verify_authority_state(&state)?;
-        self.record_verified_state_progress(&state)?;
+        // Persist `logs/<group_id>.json` atomically before advancing `client_state.json` pins
+        // so subsequent `load_pen_authority_log*` calls never observe pins ahead of the log.
+        self.save_pen_authority_log(&state)?;
         Ok(state)
     }
 

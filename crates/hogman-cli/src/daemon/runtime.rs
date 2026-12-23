@@ -50,6 +50,17 @@ pub(crate) struct DaemonInner {
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) endpoint_mgr: Arc<PenEndpointManager>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
+    /// Monotonic per-pen teardown generation fence serializing `start_pen_runtime` against
+    /// concurrent `teardown_pen` / Layer-0 revocation / local removal without blocking the
+    /// endpoint revocation monitor on `reconcile_lock`.
+    ///
+    /// Acyclic lock order (strictly deadlock-free, including inside `revocation.rs`):
+    ///   - `reconcile_lock` -> `store_lock`
+    ///   - `reconcile_lock` -> `active_pens` -> `pen_teardown_gen` (sync leaf, never held across `.await`)
+    ///   - `reconcile_lock` -> `endpoint_mgr` per-pen lock
+    ///   - `teardown_pen` NEVER acquires `reconcile_lock` or `store_lock`, and only calls
+    ///     `endpoint_mgr.deactivate_pen` AFTER releasing `active_pens` + `pen_teardown_gen`.
+    pub(super) pen_teardown_gen: std::sync::Mutex<HashMap<GroupId, u64>>,
     pub(super) pending_join_tasks: std::sync::Mutex<HashMap<GroupId, JoinHandle<()>>>,
     pub(super) store_watcher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
@@ -165,6 +176,7 @@ impl DaemonRuntime {
             reconcile_lock: Mutex::new(()),
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             active_pens: Mutex::new(HashMap::new()),
+            pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
             pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
             store_watcher_task: Mutex::new(None),
             direct_hints: RwLock::new(direct_hints),
@@ -343,8 +355,9 @@ impl DaemonRuntime {
                 .get_pen(group_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
+            // `verify_and_sync_entries` atomically persists `logs/<group_id>.json` before
+            // advancing `client_state.json` pins.
             let state = store.verify_and_sync_entries(group_id, entries)?;
-            store.save_pen_authority_log(&state)?;
             evaluate_local_state_transition(
                 &mut store,
                 &keychain,

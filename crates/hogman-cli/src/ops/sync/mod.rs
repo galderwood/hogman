@@ -30,7 +30,8 @@ pub use apply::apply_pen_sync_result;
 pub use fetch::fetch_pen_sync_network;
 pub use super::sync_reconstruct::{
     NEWER_FORMAT_UPGRADE_MSG, decrypt_latest_directory, is_canonical_cbor_error,
-    map_canonical_cbor_upgrade_error, sync_authority_state_from_registry, sync_owner_log_or_local,
+    load_or_unwrap_verified_pen_gmk, map_canonical_cbor_upgrade_error,
+    sync_authority_state_from_registry, sync_owner_log_or_local,
 };
 use super::{
     load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key, load_pen_gmk,

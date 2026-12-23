@@ -2320,3 +2320,227 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
     daemon.shutdown_shared().await;
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_error() {
+    use crate::ops::{load_or_init_master_seed, store_pen_gmk};
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use hogman_dag::derive_pen_transport_key;
+
+    hogman_net::ensure_crypto_provider();
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-cli1-routes-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&keychain).unwrap();
+
+    let state = sample_genesis_state();
+    let gid = state.group_id();
+    let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+    let gmk = Gmk::generate().unwrap();
+    store_pen_gmk(&keychain, gid, &gmk).unwrap();
+
+    let host_pk = *state.active_devices().keys().next().unwrap();
+    let mut dir = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        ..Default::default()
+    };
+    dir.shares.insert(
+        "photos--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "photos".to_owned(),
+            display_name: "Photos".to_owned(),
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    let rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        sk_transport.public_key(),
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("http://127.0.0.1:9").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.sync_interval = Duration::from_secs(60);
+    cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    let daemon = Arc::new(
+        super::DaemonRuntime::start(cfg)
+            .await
+            .expect("start daemon with valid authority log"),
+    );
+
+    let live_authority_counts = || async {
+        daemon
+            .inner
+            .active_pens
+            .lock()
+            .await
+            .get(&gid)
+            .map(|p| {
+                let routes = p.routes.read().unwrap();
+                (routes.active_hosts.len(), routes.recent_gossip_cbor.len())
+            })
+            .unwrap_or((0, 0))
+    };
+    assert_eq!(
+        live_authority_counts().await,
+        (1, 1),
+        "initial live route table must contain active host and verified gossip"
+    );
+
+    // Corrupt logs/<gid>.json to trigger an unexpected load_pen_authority_log error.
+    let log_path = store.authority_log_path(&gid);
+    std::fs::write(&log_path, b"{corrupt json").unwrap();
+
+    daemon
+        .refresh_from_store()
+        .await
+        .expect("refresh_from_store succeeds");
+    assert_eq!(
+        live_authority_counts().await,
+        (1, 1),
+        "unexpected authority log read error must preserve existing live routes instead of silently wiping to empty"
+    );
+
+    daemon.shutdown_shared().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadlock() {
+    use crate::ops::{load_or_init_master_seed, store_pen_gmk};
+    use crate::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord};
+    use hogman_dag::derive_pen_transport_key;
+
+    hogman_net::ensure_crypto_provider();
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-cli3-teardown-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&keychain).unwrap();
+
+    let state = sample_genesis_state();
+    let gid = state.group_id();
+    let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+    let gmk = Gmk::generate().unwrap();
+    store_pen_gmk(&keychain, gid, &gmk).unwrap();
+
+    let rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "racepen".to_owned(),
+        "pens.example".to_owned(),
+        sk_transport.public_key(),
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("http://127.0.0.1:9").unwrap(),
+        Vec::new(),
+        Some(DirectorySnapshot {
+            pen_name: "Race Pen".to_owned(),
+            pen_slug: "racepen".to_owned(),
+            ..Default::default()
+        }),
+    );
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.sync_interval = Duration::from_secs(60);
+    cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    let daemon = Arc::new(
+        super::DaemonRuntime::start(cfg)
+            .await
+            .expect("start daemon"),
+    );
+    if let Some(watcher) = daemon.inner.store_watcher_task.lock().await.take() {
+        watcher.abort();
+    }
+    assert!(daemon.pen_proxy_addr(&gid).await.is_some());
+    assert!(daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_some());
+
+    // 1. Deadlock-freedom check: simulate revocation monitor calling `teardown_pen(&gid, false, false)`
+    //    while `reconcile_lock` is ALREADY held (must complete promptly without deadlocking).
+    {
+        let _reconcile_guard = daemon.inner.reconcile_lock.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            daemon.inner.teardown_pen(&gid, false, false),
+        )
+        .await
+        .expect("teardown_pen(..., false, false) must NEVER deadlock against reconcile_lock");
+    }
+    daemon.inner.deactivate_endpoint_if_inactive(&gid).await;
+    assert!(daemon.pen_proxy_addr(&gid).await.is_none());
+    assert!(daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_none());
+
+    // 2. Race `refresh_from_store()` (starting the pen) against quarantine + `teardown_pen`
+    //    repeatedly and verify a revoked pen NEVER survives in `active_pens` or `endpoint_mgr`.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let d_refresh = Arc::clone(&daemon);
+    let b1 = Arc::clone(&barrier);
+    let t_refresh = tokio::spawn(async move {
+        b1.wait().await;
+        d_refresh.refresh_from_store().await.expect("refresh")
+    });
+
+    let d_revoke = Arc::clone(&daemon);
+    let b2 = Arc::clone(&barrier);
+    let state_dir_rev = state_dir.clone();
+    let t_revoke = tokio::spawn(async move {
+        b2.wait().await;
+        {
+            let _guard = d_revoke.inner.store_lock.lock().await;
+            let mut s = ClientStore::open(state_dir_rev.clone()).unwrap();
+            let kc = LocalFileKeychain::open(state_dir_rev.join("keys")).unwrap();
+            kc.delete_secret(&KeychainSlot::pen_gmk(gid)).unwrap();
+            s.quarantine_pen(&gid, "revoked during startup race", Some(2))
+                .unwrap();
+        }
+        d_revoke.inner.teardown_pen(&gid, true, false).await;
+    });
+
+    t_refresh.await.expect("join refresh");
+    t_revoke.await.expect("join revoke");
+
+    assert!(
+        daemon.pen_proxy_addr(&gid).await.is_none(),
+        "revoked pen MUST NOT remain in active_pens after startup/teardown race"
+    );
+    assert!(
+        daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_none(),
+        "revoked pen MUST NOT leave an active endpoint in PenEndpointManager"
+    );
+
+    daemon.shutdown_shared().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

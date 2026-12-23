@@ -484,6 +484,8 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                                 }
                             }
                             updated_rec.directory = Some(dir.clone());
+                        } else if !same_owner_epoch || !same_gmk_or_first_sync {
+                            updated_rec.directory = None;
                         }
                         apply_fetched_host_shares_and_pins(
                             &state,

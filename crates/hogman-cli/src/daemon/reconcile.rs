@@ -35,6 +35,7 @@ struct PenSnapshotFromDisk {
     has_gmk: bool,
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
+    authority_log_error: bool,
     master_seed: Option<[u8; 32]>,
 }
 
@@ -82,20 +83,30 @@ impl DaemonInner {
                 let now_unix = ops::unix_now_secs();
                 for rec in records {
                     let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                    let authority_opt = store.load_pen_authority_log(&rec.group_id).ok().flatten();
-                    let authority_routes = authority_opt
-                        .as_ref()
-                        .map(VerifiedAuthorityRoutes::from_authority_state)
-                        .unwrap_or_default();
-                    let resolved_shares = authority_opt
-                        .as_ref()
-                        .map(|st| ops::resolve_effective_pen_shares(st, &rec, now_unix))
-                        .unwrap_or_default();
+                    let (authority_routes, resolved_shares, authority_log_error) =
+                        match store.load_pen_authority_log(&rec.group_id) {
+                            Ok(Some(st)) => (
+                                VerifiedAuthorityRoutes::from_authority_state(&st),
+                                ops::resolve_effective_pen_shares(&st, &rec, now_unix),
+                                false,
+                            ),
+                            Ok(None) => (VerifiedAuthorityRoutes::default(), Vec::new(), false),
+                            Err(err) => {
+                                warn!(
+                                    group_id = %rec.group_id.to_hex(),
+                                    pen = %rec.pen_slug,
+                                    %err,
+                                    "failed loading persisted authority log during daemon reconcile; preserving existing live routes"
+                                );
+                                (VerifiedAuthorityRoutes::default(), Vec::new(), true)
+                            }
+                        };
                     out.push(PenSnapshotFromDisk {
                         rec,
                         has_gmk,
                         authority_routes,
                         resolved_shares,
+                        authority_log_error,
                         master_seed,
                     });
                 }
@@ -171,15 +182,17 @@ impl DaemonInner {
                         true
                     } else {
                         running.head_seq.store(item.rec.head_seq, Ordering::Release);
-                        running
-                            .routes
-                            .write()
-                            .expect("route table lock poisoned")
-                            .update(
-                                item.resolved_shares.clone(),
-                                item.rec.allowed_relay_urls.clone(),
-                                item.authority_routes.clone(),
-                            );
+                        if !item.authority_log_error {
+                            running
+                                .routes
+                                .write()
+                                .expect("route table lock poisoned")
+                                .update(
+                                    item.resolved_shares.clone(),
+                                    item.rec.allowed_relay_urls.clone(),
+                                    item.authority_routes.clone(),
+                                );
+                        }
                         let relays_changed = running.allowed_relays != item.rec.allowed_relay_urls
                             && !item.rec.allowed_relay_urls.is_empty();
                         if relays_changed {
@@ -228,6 +241,45 @@ impl DaemonInner {
         Ok(())
     }
 
+    pub(super) fn current_teardown_gen(&self, group_id: &GroupId) -> u64 {
+        self.pen_teardown_gen
+            .lock()
+            .expect("pen_teardown_gen lock poisoned")
+            .get(group_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn is_pen_eligible_to_run(&self, group_id: &GroupId) -> bool {
+        let _guard = self.store_lock.lock().await;
+        let Ok(store) = ClientStore::open(self.config.state_dir.clone()) else {
+            return false;
+        };
+        let Some(rec) = store.get_pen(group_id) else {
+            return false;
+        };
+        if !matches!(rec.status, PenLifecycleStatus::Active) || rec.head_seq == 0 {
+            return false;
+        }
+        let Ok(keychain) = LocalFileKeychain::open(self.config.state_dir.join("keys")) else {
+            return false;
+        };
+        ops::load_pen_gmk(&keychain, *group_id)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Best-effort asynchronous endpoint deactivation invoked after `Layer0RevocationVerifier`
+    /// returns `ShutdownEndpoint` so a replacement endpoint bound concurrently during revocation
+    /// verification cannot linger if `active_pens` no longer contains `group_id`.
+    pub(super) async fn deactivate_endpoint_if_inactive(&self, group_id: &GroupId) {
+        let is_active = self.active_pens.lock().await.contains_key(group_id);
+        if !is_active {
+            let _ = self.endpoint_mgr.deactivate_pen(group_id.as_bytes()).await;
+        }
+    }
+
     async fn start_pen_runtime(
         self: &Arc<Self>,
         rec: &PenClientRecord,
@@ -237,6 +289,15 @@ impl DaemonInner {
     ) -> anyhow::Result<()> {
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
+        }
+        let proxy_cfg = BlindProxyConfig::new(rec.pen_slug.clone(), rec.pen_apex.clone())?;
+
+        // Snapshot the per-pen teardown generation BEFORE verifying disk eligibility and
+        // activating the endpoint so any concurrent teardown/revocation/removal that races
+        // startup is guaranteed to abort insertion into `active_pens` and close the endpoint.
+        let start_gen = self.current_teardown_gen(&rec.group_id);
+        if self.cancel.is_cancelled() || !self.is_pen_eligible_to_run(&rec.group_id).await {
+            return Ok(());
         }
 
         let mut ep_cfg = PenEndpointConfig::new(
@@ -254,6 +315,14 @@ impl DaemonInner {
         )));
 
         let endpoint = self.endpoint_mgr.activate_pen(ep_cfg).await?;
+        if self.cancel.is_cancelled() || self.current_teardown_gen(&rec.group_id) != start_gen {
+            let _ = self
+                .endpoint_mgr
+                .deactivate_pen(rec.group_id.as_bytes())
+                .await;
+            return Ok(());
+        }
+
         let hints = self
             .direct_hints
             .read()
@@ -272,11 +341,16 @@ impl DaemonInner {
             IrohPenTunnelDialer::new(endpoint, Arc::clone(&resolver) as _)
                 .with_gossip_provider(resolver.gossip_provider()),
         );
-        let proxy = BlindConnectProxy::start(
-            BlindProxyConfig::new(rec.pen_slug.clone(), rec.pen_apex.clone())?,
-            dialer,
-        )
-        .await?;
+        let proxy = match BlindConnectProxy::start(proxy_cfg, dialer).await {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = self
+                    .endpoint_mgr
+                    .deactivate_pen(rec.group_id.as_bytes())
+                    .await;
+                return Err(err.into());
+            }
+        };
 
         let pen_cancel = self.cancel.child_token();
         let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
@@ -317,13 +391,7 @@ impl DaemonInner {
             pen_cancel.clone(),
         );
 
-        info!(
-            pen = %rec.pen_slug,
-            apex = %rec.pen_apex,
-            proxy_addr = %proxy.local_addr(),
-            "started live pen BlindConnectProxy + iroh endpoint"
-        );
-
+        let proxy_addr = proxy.local_addr();
         let running = RunningPen {
             pen_slug: rec.pen_slug.clone(),
             pen_apex: rec.pen_apex.clone(),
@@ -335,11 +403,39 @@ impl DaemonInner {
             sse_task,
             sync_task,
         };
-        if self.cancel.is_cancelled() {
-            teardown_running_pen(running, false).await;
+        let mut pending_running = Some(running);
+        let mut displaced = None;
+        let raced_teardown;
+        {
+            let mut pens = self.active_pens.lock().await;
+            raced_teardown = self.current_teardown_gen(&rec.group_id) != start_gen;
+            if !self.cancel.is_cancelled() && !raced_teardown {
+                displaced = pens.insert(
+                    rec.group_id,
+                    pending_running.take().expect("just set Some"),
+                );
+            }
+        }
+        if let Some(aborted) = pending_running {
+            if raced_teardown {
+                warn!(
+                    group_id = %rec.group_id.to_hex(),
+                    "aborted pen runtime startup because a concurrent teardown/revocation occurred during activation"
+                );
+            }
+            teardown_running_pen(aborted, false).await;
+            let _ = self
+                .endpoint_mgr
+                .deactivate_pen(rec.group_id.as_bytes())
+                .await;
             return Ok(());
         }
-        let displaced = self.active_pens.lock().await.insert(rec.group_id, running);
+        info!(
+            pen = %rec.pen_slug,
+            apex = %rec.pen_apex,
+            %proxy_addr,
+            "started live pen BlindConnectProxy + iroh endpoint"
+        );
         if let Some(prev) = displaced {
             warn!(
                 group_id = %rec.group_id.to_hex(),
@@ -616,7 +712,21 @@ impl DaemonInner {
         deactivate_endpoint: bool,
         from_sync_task: bool,
     ) {
-        let removed = self.active_pens.lock().await.remove(group_id);
+        // Atomically advance the per-pen teardown generation fence while removing any active
+        // RunningPen so a concurrent `start_pen_runtime` cannot commit after teardown begins.
+        // Never acquires `reconcile_lock` or `store_lock` (deadlock-free from revocation monitor).
+        let removed = {
+            let mut pens = self.active_pens.lock().await;
+            {
+                let mut gens = self
+                    .pen_teardown_gen
+                    .lock()
+                    .expect("pen_teardown_gen lock poisoned");
+                let entry = gens.entry(*group_id).or_insert(0);
+                *entry = entry.wrapping_add(1);
+            }
+            pens.remove(group_id)
+        };
         if let Some(running) = removed {
             teardown_running_pen(running, from_sync_task).await;
         }

@@ -4,12 +4,14 @@
 use anyhow::bail;
 
 use hogman_dag::{
-    AuthorityState, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, Gmk,
-    GroupId, LogOp, SignedLogEntry, WrappedGmk, decrypt_directory,
+    AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, LogOp, SignedLogEntry, WrappedGmk,
+    decrypt_directory, unwrap_gmk,
 };
 
+use crate::ops::{load_device_hybrid_kem, load_verified_pen_gmk, store_pen_gmk};
 use crate::registry_client::{EntriesMeta, RegistryClient, StoredEntry};
-use crate::state::{ClientStore, PenClientRecord};
+use crate::state::{ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus};
 
 /// User-facing upgrade message returned whenever syncing or decoding a pen fails with
 /// `DagError::CanonicalCbor` (for example, an unknown newer Layer-0 op or field, `#4680` §1).
@@ -263,6 +265,120 @@ fn reconstruct_and_persist_entries(
         })?;
         reconstruct_from_cp(store, cp_idx)
     }
+}
+
+/// Fetches (or extracts inline from `state`) `device_pubkey`'s [`WrappedGmk`] for
+/// `(state.owner_epoch(), state.gmk_epoch())` and unwraps it against `state.key_commit()`.
+///
+/// Returns `(gmk, wrapped_gmk_cbor_bytes)`.
+pub(crate) async fn fetch_and_unwrap_device_gmk(
+    client: &RegistryClient,
+    sk_transport: &Ed25519SecretKey,
+    kem_kp: &HybridKemKeyPair,
+    state: &AuthorityState,
+    device_pubkey: &Ed25519PublicKey,
+) -> anyhow::Result<(Gmk, usize)> {
+    let group_id = state.group_id();
+    let wrapped = match client
+        .fetch_device_wrap(
+            sk_transport,
+            &group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            device_pubkey,
+        )
+        .await?
+    {
+        Some(w) => w,
+        None => find_inline_wrap_for_device(state, device_pubkey).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no WrappedGmk found for device {} at owner_epoch={}, gmk_epoch={}",
+                device_pubkey.to_hex(),
+                state.owner_epoch(),
+                state.gmk_epoch()
+            )
+        })?,
+    };
+    let wrapped_gmk_bytes = wrapped.to_canonical_cbor()?.len();
+    let gmk = unwrap_gmk(
+        &wrapped,
+        kem_kp,
+        &group_id,
+        state.owner_epoch(),
+        state.gmk_epoch(),
+        device_pubkey,
+        &state.key_commit(),
+    )?;
+    Ok((gmk, wrapped_gmk_bytes))
+}
+
+/// Loads the locally persisted `GMK` matching `state.key_commit()` if already current, or fetches
+/// and unwraps this device's rotated `WrappedGmk` for `(state.owner_epoch(), state.gmk_epoch())`
+/// and persists it into `keychain` under `store`'s exclusive pen lock.
+///
+/// Fails closed if this device is revoked, inactive, or the pen is frozen / pending deletion.
+pub async fn load_or_unwrap_verified_pen_gmk(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_transport: &Ed25519SecretKey,
+    state: &AuthorityState,
+) -> anyhow::Result<Gmk> {
+    if let Ok(gmk) = load_verified_pen_gmk(keychain, state) {
+        return Ok(gmk);
+    }
+    let group_id = state.group_id();
+    let device_pubkey = sk_transport.public_key();
+    if state.revoked_pubkeys().contains(&device_pubkey) {
+        bail!(
+            "device {} is revoked in pen {} authority log; refusing to unwrap GMK",
+            device_pubkey.to_hex(),
+            group_id.to_hex()
+        );
+    }
+    if state.is_frozen() {
+        bail!(
+            "pen {} is frozen pending RotateOwner; refusing to unwrap GMK",
+            group_id.to_hex()
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen {} is pending deletion; refusing to unwrap GMK",
+            group_id.to_hex()
+        );
+    }
+    if !state.active_devices().contains_key(&device_pubkey) {
+        bail!(
+            "device {} is not active in pen {} authority log (seq={})",
+            device_pubkey.to_hex(),
+            group_id.to_hex(),
+            state.head_seq()
+        );
+    }
+    let kem_kp = load_device_hybrid_kem(keychain, group_id)?;
+    let (gmk, _) =
+        fetch_and_unwrap_device_gmk(client, sk_transport, &kem_kp, state, &device_pubkey).await?;
+    let gmk_for_store = gmk.clone();
+    store.mutate_pen_with_locked_post_commit(
+        &group_id,
+        None,
+        |rec| {
+            rec.verify_authority_state(state)?;
+            if !matches!(rec.status, PenLifecycleStatus::Active) {
+                return Err(crate::CliError::Config(format!(
+                    "pen {} is not active; refusing to persist unwrapped GMK",
+                    group_id.to_hex()
+                )));
+            }
+            Ok(())
+        },
+        |_rec, _root_dir| {
+            store_pen_gmk(keychain, group_id, &gmk_for_store)
+                .map_err(|e| crate::CliError::Config(e.to_string()))
+        },
+    )?;
+    Ok(gmk)
 }
 
 pub(super) fn find_inline_wrap_for_device(

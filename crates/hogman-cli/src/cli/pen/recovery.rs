@@ -1,7 +1,7 @@
 //! Recovery phrase callout formatting, guarded emission, phrase file reading, and `recover`.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
@@ -11,7 +11,10 @@ use hogman_dag::{Ed25519PublicKey, RecoveryPhrase};
 
 use crate::cli::CliContext;
 use crate::cli::admission::{read_regular_file_bounded, read_stdin_bounded};
-use crate::cli::terminal::sanitize_cli_display;
+use crate::cli::terminal::{
+    MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
+    sanitize_cli_display,
+};
 use crate::ops::recover_rotate_owner;
 use crate::state::{ClientStore, LocalFileKeychain, format_reactivated_devices_warning};
 
@@ -162,11 +165,7 @@ pub(in crate::cli) async fn run_recover(
         revoked_devices.insert(pk);
     }
 
-    eprintln!("Enter 24-word BIP-39 recovery phrase on stdin:");
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let phrase = RecoveryPhrase::parse(line.trim())?;
-    line.zeroize();
+    let phrase = read_recovery_phrase_from_stdin().await?;
 
     let out = recover_rotate_owner(
         &mut store,
@@ -234,4 +233,94 @@ pub(super) fn read_recovery_phrase_from_file(path: &Path) -> anyhow::Result<Reco
         .map_err(|_| anyhow::anyhow!("recovery phrase is not valid UTF-8"))?;
     let phrase = RecoveryPhrase::parse(text.trim())?;
     Ok(phrase)
+}
+
+/// Parses a 24-word BIP-39 recovery phrase from `line`, zeroizing the `Zeroizing<String>`
+/// buffer immediately on both success and parse error.
+fn parse_recovery_phrase_zeroizing(line: &mut Zeroizing<String>) -> anyhow::Result<RecoveryPhrase> {
+    let parsed = RecoveryPhrase::parse(line.trim());
+    line.zeroize();
+    Ok(parsed?)
+}
+
+/// Reads and parses a 24-word BIP-39 recovery phrase from a bounded `BufRead` stream
+/// (`<= MAX_SECRET_LINE_BYTES`), rejecting oversized inputs without truncating and zeroizing
+/// the raw buffer unconditionally on both success and parse error.
+pub(crate) fn read_recovery_phrase_from_reader<R: BufRead>(
+    reader: R,
+) -> anyhow::Result<RecoveryPhrase> {
+    let mut line = read_bounded_secret_line(reader, MAX_SECRET_LINE_BYTES)?;
+    parse_recovery_phrase_zeroizing(&mut line)
+}
+
+async fn read_recovery_phrase_from_stdin() -> anyhow::Result<RecoveryPhrase> {
+    if std::io::stdin().is_terminal() {
+        let mut line = read_secret_line_no_echo_with_fallback(
+            "Enter 24-word BIP-39 recovery phrase: ",
+            "pipe the recovery phrase via stdin instead",
+        )
+        .await?;
+        parse_recovery_phrase_zeroizing(&mut line)
+    } else {
+        read_recovery_phrase_from_reader(std::io::stdin().lock())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn read_recovery_phrase_from_reader_accepts_valid_phrase() {
+        let generated = RecoveryPhrase::generate().expect("generate valid 24-word phrase");
+        let expected = generated.to_phrase_string();
+        let input = format!("  {}  \r\nignored-second-line\n", &*expected);
+        let parsed = read_recovery_phrase_from_reader(Cursor::new(input.as_bytes()))
+            .expect("valid recovery phrase must parse");
+        assert_eq!(*parsed.to_phrase_string(), *expected);
+    }
+
+    #[test]
+    fn read_recovery_phrase_from_reader_rejects_oversized_without_truncating() {
+        let oversized_nl = format!("{}\n", "a".repeat(MAX_SECRET_LINE_BYTES as usize));
+        let err = read_recovery_phrase_from_reader(Cursor::new(oversized_nl.as_bytes()))
+            .expect_err("newline-terminated input exceeding MAX_SECRET_LINE_BYTES must fail");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+
+        let oversized_raw = "b".repeat(MAX_SECRET_LINE_BYTES as usize + 128);
+        let err2 = read_recovery_phrase_from_reader(Cursor::new(oversized_raw.as_bytes()))
+            .expect_err("unterminated input exceeding MAX_SECRET_LINE_BYTES must fail");
+        assert!(
+            err2.to_string().contains("exceeds"),
+            "unexpected error: {err2}"
+        );
+    }
+
+    #[test]
+    fn parse_recovery_phrase_zeroizes_buffer_on_parse_error_and_success() {
+        let mut bad = Zeroizing::new("not a valid bip39 recovery phrase".to_owned());
+        assert!(
+            parse_recovery_phrase_zeroizing(&mut bad).is_err(),
+            "invalid recovery phrase must fail closed"
+        );
+        assert!(
+            bad.is_empty(),
+            "Zeroizing buffer must be cleared/zeroized even when RecoveryPhrase::parse errors"
+        );
+
+        let valid = RecoveryPhrase::generate().expect("generate phrase");
+        let expected = valid.to_phrase_string();
+        let mut good = Zeroizing::new((*expected).clone());
+        let parsed = parse_recovery_phrase_zeroizing(&mut good).expect("valid phrase must parse");
+        assert_eq!(*parsed.to_phrase_string(), *expected);
+        assert!(
+            good.is_empty(),
+            "Zeroizing buffer must be cleared/zeroized after successful parse"
+        );
+    }
 }

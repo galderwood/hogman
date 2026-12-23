@@ -22,8 +22,9 @@ use crate::ops::pobox::{
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key,
-    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
+    load_device_hybrid_kem, load_master_seed_readonly, load_or_unwrap_verified_pen_gmk,
+    load_owner_secret_key, load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry,
+    unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -180,6 +181,8 @@ pub(super) async fn run_msg(
     )?;
     let (state, _meta) =
         sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
+    let _gmk =
+        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await?;
     let dir =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device).await?;
 
@@ -235,7 +238,15 @@ pub(super) async fn run_shout(
     )?;
     let (state, _meta) =
         sync_authority_state_from_registry(&mut store, &client, &sk_sender, &rec.group_id).await?;
-    let gmk = load_verified_pen_gmk(&keychain, &state)?;
+    let gmk = match load_verified_pen_gmk(&keychain, &state) {
+        Ok(gmk) => gmk,
+        Err(_) => {
+            let master_seed = load_master_seed_readonly(&keychain)?;
+            let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+            load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
+                .await?
+        }
+    };
 
     let outcome = send_shout(&client, &sk_sender, &state, &gmk, &text, pinned, now_unix).await?;
 
@@ -313,8 +324,9 @@ pub(super) async fn run_inbox(
     {
         tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
     }
-    if let Ok(gmk) = load_verified_pen_gmk(&keychain, &state) {
-        match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
+    match load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
+    {
+        Ok(gmk) => match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
             Ok(out) if out.needs_layer0_resync => {
                 let (resynced_state, _meta) = sync_authority_state_from_registry(
                     &mut store,
@@ -324,7 +336,15 @@ pub(super) async fn run_inbox(
                 )
                 .await?;
                 state = resynced_state;
-                match load_verified_pen_gmk(&keychain, &state) {
+                match load_or_unwrap_verified_pen_gmk(
+                    &mut store,
+                    &keychain,
+                    &client,
+                    &sk_device,
+                    &state,
+                )
+                .await
+                {
                     Ok(new_gmk) => {
                         if let Err(err) = sync_shouts_with_options(
                             &client,
@@ -341,7 +361,7 @@ pub(super) async fn run_inbox(
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading verified GMK after Layer-0 resync");
+                        tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading/unwrapping verified GMK after Layer-0 resync");
                     }
                 }
             }
@@ -349,12 +369,20 @@ pub(super) async fn run_inbox(
             Err(err) => {
                 tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
             }
+        },
+        Err(err) => {
+            tracing::warn!(pen = %rec.pen_slug, %err, "failed loading/unwrapping verified GMK; skipping shout sync");
         }
     }
 
     let entries = list_inbox_entries(&store, &rec.group_id)?;
     let secrets = list_sealed_secrets(&store, &rec.group_id)?;
     let agent_results = list_agent_results(&store, &rec.group_id)?;
+    let display_dir =
+        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
+            .await
+            .ok()
+            .or_else(|| store.get_pen(&rec.group_id).and_then(|r| r.directory.clone()));
 
     if ctx.json {
         let json = serde_json::json!({
@@ -372,7 +400,7 @@ pub(super) async fn run_inbox(
                 &entries,
                 &secrets,
                 &agent_results,
-                rec.directory.as_ref(),
+                display_dir.as_ref(),
             )
         );
     }

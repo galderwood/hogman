@@ -339,7 +339,11 @@ pub(super) async fn handle_pobox_wake(
     }
 
     if (bits & POBOX_WAKE_SHOUT) != 0 {
-        match ops::load_verified_pen_gmk(&keychain, &state) {
+        match ops::load_or_unwrap_verified_pen_gmk(
+            &mut store, &keychain, &client, &sk_device, &state,
+        )
+        .await
+        {
             Ok(gmk) => {
                 match ops::pobox::sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix)
                     .await
@@ -352,7 +356,11 @@ pub(super) async fn handle_pobox_wake(
                         {
                             Ok((resynced_state, _meta)) => {
                                 state = resynced_state;
-                                match ops::load_verified_pen_gmk(&keychain, &state) {
+                                match ops::load_or_unwrap_verified_pen_gmk(
+                                    &mut store, &keychain, &client, &sk_device, &state,
+                                )
+                                .await
+                                {
                                     Ok(new_gmk) => {
                                         if let Err(err) = ops::pobox::sync_shouts_with_options(
                                             &client,
@@ -369,7 +377,7 @@ pub(super) async fn handle_pobox_wake(
                                         }
                                     }
                                     Err(err) => {
-                                        warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed reloading verified GMK after Layer-0 resync");
+                                        warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed reloading/unwrapping verified GMK after Layer-0 resync");
                                     }
                                 }
                             }
@@ -385,7 +393,7 @@ pub(super) async fn handle_pobox_wake(
                 }
             }
             Err(err) => {
-                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing verified GMK");
+                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing/unwrappable verified GMK");
             }
         }
     }
@@ -751,5 +759,596 @@ mod pobox_tests {
         assert_eq!(list_door_index(&store).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cli2_pobox_wake_unwraps_rotated_gmk_decrypts_epoch2_shout_and_clears_stale_directory()
+    {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, Query};
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use ciborium::Value;
+        use hogman_dag::cbor::{CborMapBuilder, cbor_u64, encode_canonical_value_int_keys};
+        use hogman_dag::pobox::{MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_shout_mail};
+        use hogman_dag::{
+            AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519Signature,
+            EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp,
+            MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, SignedDirectorySnapshot,
+            UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+            sign_genesis_freshness_attestation, wrap_gmk,
+        };
+        use serde::Deserialize;
+        use tokio::net::TcpListener;
+
+        use crate::state::{PenClientRecord, list_inbox_entries};
+
+        hogman_net::ensure_crypto_provider();
+        let mut rnd = [0u8; 6];
+        SystemRandom::new().fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("hm-cli2-pobox-rot-{}", hex::encode(rnd)));
+        let bob_dir = root.join("bob");
+        std::fs::create_dir_all(&bob_dir).unwrap();
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+
+        // Bob's local keys persisted in bob_dir/keys.
+        let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+        let bob_seed = ops::load_or_init_master_seed(&bob_kc).unwrap();
+        let bob_sk = derive_pen_transport_key(&bob_seed, &group_id);
+        let bob_pk = bob_sk.public_key();
+        let bob_kem = HybridKemKeyPair::generate().unwrap();
+        ops::store_device_hybrid_kem(&bob_kc, group_id, &bob_kem).unwrap();
+        let bob_ek = bob_kem.public_key().unwrap();
+
+        // Charlie (will be kicked to rotate GMK 1 -> 2).
+        let charlie_sk = Ed25519SecretKey::generate().unwrap();
+        let charlie_kem = HybridKemKeyPair::generate().unwrap();
+        let charlie_ek = charlie_kem.public_key().unwrap();
+
+        let gmk1 = Gmk::generate().unwrap();
+        let mut dir_epoch1 = DirectorySnapshot {
+            pen_name: "Epoch One".to_owned(),
+            pen_slug: "rotpen".to_owned(),
+            ..Default::default()
+        };
+        dir_epoch1.members.insert(
+            owner_dev_sk.public_key(),
+            MemberProfile {
+                handle: "old-owner".to_owned(),
+                device_name: "owner-box".to_owned(),
+            },
+        );
+        dir_epoch1.members.insert(
+            bob_pk,
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+            },
+        );
+        dir_epoch1.members.insert(
+            charlie_sk.public_key(),
+            MemberProfile {
+                handle: "charlie".to_owned(),
+                device_name: "charlie-phone".to_owned(),
+            },
+        );
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: owner_dev_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_dev_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek)
+                    .unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &owner_dev_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &owner_dev_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk1,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+                directory: encrypt_directory(
+                    &gmk1,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &owner_sk.public_key(),
+                    &dir_epoch1,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    ops::unix_now_secs() - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+
+        let mut st = AuthorityState::from_genesis(genesis.clone()).unwrap();
+        let add_bob = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: st.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: bob_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: bob_ek.clone(),
+                device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk1, &bob_ek, &group_id, 1, 1, &bob_pk).unwrap(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        st.apply_entry(add_bob.clone(), None).unwrap();
+
+        let add_charlie = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 3,
+            prev_hash: st.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: charlie_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: charlie_ek.clone(),
+                device_pop: sign_device_pop(&charlie_sk, &group_id, &charlie_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(
+                    &gmk1,
+                    &charlie_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &charlie_sk.public_key(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        st.apply_entry(add_charlie.clone(), None).unwrap();
+        let st_epoch1 = st.clone();
+
+        // Owner rotates GMK 1 -> 2 by revoking Charlie and publishing epoch-2 directory + shout.
+        let gmk2 = Gmk::generate().unwrap();
+        let mut dir_epoch2 = DirectorySnapshot {
+            pen_name: "Epoch Two".to_owned(),
+            pen_slug: "rotpen".to_owned(),
+            ..Default::default()
+        };
+        dir_epoch2.members.insert(
+            owner_dev_sk.public_key(),
+            MemberProfile {
+                handle: "fresh-owner".to_owned(),
+                device_name: "owner-box".to_owned(),
+            },
+        );
+        dir_epoch2.members.insert(
+            bob_pk,
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+            },
+        );
+        let revoke_charlie = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 4,
+            prev_hash: st.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: charlie_sk.public_key(),
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    1,
+                    2,
+                    4,
+                    &owner_sk.public_key(),
+                    &dir_epoch2,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        st.apply_entry(revoke_charlie.clone(), None).unwrap();
+        let st_epoch2 = st;
+
+        let bob_wrap_epoch2 = wrap_gmk(&gmk2, &bob_ek, &group_id, 1, 2, &bob_pk)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        let signed_dir_epoch2 = SignedDirectorySnapshot::sign(
+            &owner_sk,
+            group_id,
+            1,
+            2,
+            1,
+            &gmk2,
+            &dir_epoch2,
+        )
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+
+        let now_unix = ops::unix_now_secs();
+        let mut shout_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id,
+            msg_id: [0x55; 16],
+            sent_at_unix: now_unix,
+            sender_pubkey: owner_dev_sk.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: 2,
+                pinned: false,
+            },
+            body: MailBody::TextMessage("epoch-2 shout arrived".to_owned()),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        shout_payload.sign(&owner_dev_sk).unwrap();
+        let shout_env = seal_shout_mail(&gmk2, &shout_payload).unwrap();
+        let shout_cbor = shout_env.to_canonical_cbor().unwrap();
+
+        // Build a mock server simulating:
+        // - First GET /entries serves epoch 1 (seq 1..=3) while GET /pobox/shouts ALREADY serves
+        //   the epoch-2 shout, exercising `needs_layer0_resync`!
+        // - Second GET /entries serves epoch 2 (seq 1..=4), GET /wraps/1/2/<bob> serves Bob's
+        //   epoch-2 WrappedGmk, and GET /directory serves epoch-2 SignedDirectorySnapshot.
+        struct MockState {
+            entries_calls: usize,
+            epoch1_entries_json: Vec<u8>,
+            epoch2_entries_json: Vec<u8>,
+            wraps: HashMap<(u64, u64, String), Vec<u8>>,
+            directory_cbor: Option<Vec<u8>>,
+            shouts: Vec<(u64, Vec<u8>)>,
+        }
+
+        let encode_entries_json =
+            |st_ref: &AuthorityState, entries: &[hogman_dag::SignedLogEntry]| -> Vec<u8> {
+                let items: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "seq": e.body.seq,
+                            "entry_hash": e.entry_hash().unwrap().to_hex(),
+                            "owner_epoch": e.body.owner_epoch,
+                            "is_spine": e.body.op.is_spine_op(),
+                            "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+                        })
+                    })
+                    .collect();
+                serde_json::to_vec(&serde_json::json!({
+                    "group_id": group_id.to_hex(),
+                    "head_seq": st_ref.head_seq(),
+                    "head_hash": st_ref.head_hash().to_hex(),
+                    "owner_epoch": st_ref.owner_epoch(),
+                    "recovery_epoch": st_ref.recovery_epoch(),
+                    "gmk_epoch": st_ref.gmk_epoch(),
+                    "frozen": st_ref.is_frozen(),
+                    "plan_tier": "free",
+                    "pinned_relay_url": "",
+                    "allowed_relay_urls": [],
+                    "entries": items,
+                    "has_more": false,
+                    "next_since_seq": st_ref.head_seq(),
+                }))
+                .unwrap()
+            };
+
+        let mut wraps = HashMap::new();
+        wraps.insert((1, 2, bob_pk.to_hex()), bob_wrap_epoch2);
+        let mock_state = Arc::new(Mutex::new(MockState {
+            entries_calls: 0,
+            epoch1_entries_json: encode_entries_json(
+                &st_epoch1,
+                &[genesis.clone(), add_bob.clone(), add_charlie.clone()],
+            ),
+            epoch2_entries_json: encode_entries_json(
+                &st_epoch2,
+                &[genesis, add_bob, add_charlie, revoke_charlie],
+            ),
+            wraps,
+            directory_cbor: Some(signed_dir_epoch2),
+            shouts: vec![(1, shout_cbor)],
+        }));
+
+        #[derive(Deserialize)]
+        struct ShoutsQuery {
+            after_seq: Option<u64>,
+        }
+
+        let s1 = Arc::clone(&mock_state);
+        let s2 = Arc::clone(&mock_state);
+        let s3 = Arc::clone(&mock_state);
+        let s4 = Arc::clone(&mock_state);
+        let app = Router::new()
+            .route(
+                "/v2/pens/{gid}/entries",
+                get(move |AxumPath(_gid): AxumPath<String>| {
+                    let st = Arc::clone(&s1);
+                    async move {
+                        let mut g = st.lock().unwrap();
+                        g.entries_calls += 1;
+                        let body = if g.entries_calls == 1 {
+                            g.epoch1_entries_json.clone()
+                        } else {
+                            g.epoch2_entries_json.clone()
+                        };
+                        (
+                            StatusCode::OK,
+                            [(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            )],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v2/pens/{gid}/wraps/{oe}/{ge}/{pk}",
+                get(
+                    move |AxumPath((_gid, oe, ge, pk)): AxumPath<(String, u64, u64, String)>| {
+                        let st = Arc::clone(&s2);
+                        async move {
+                            let g = st.lock().unwrap();
+                            match g.wraps.get(&(oe, ge, pk)) {
+                                Some(raw) => (
+                                    StatusCode::OK,
+                                    [(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("application/cbor"),
+                                    )],
+                                    Bytes::from(raw.clone()),
+                                )
+                                    .into_response(),
+                                None => StatusCode::NOT_FOUND.into_response(),
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/pens/{gid}/directory",
+                get(move |AxumPath(_gid): AxumPath<String>| {
+                    let st = Arc::clone(&s3);
+                    async move {
+                        let g = st.lock().unwrap();
+                        match &g.directory_cbor {
+                            Some(raw) => (
+                                StatusCode::OK,
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("application/cbor"),
+                                )],
+                                Bytes::from(raw.clone()),
+                            )
+                                .into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v2/pens/{gid}/pobox/shouts",
+                get(
+                    move |AxumPath(_gid): AxumPath<String>, Query(q): Query<ShoutsQuery>| {
+                        let st = Arc::clone(&s4);
+                        async move {
+                            let after = q.after_seq.unwrap_or(0);
+                            let g = st.lock().unwrap();
+                            let rows: Vec<Value> = g
+                                .shouts
+                                .iter()
+                                .filter(|(seq, _)| *seq > after)
+                                .map(|(seq, raw)| {
+                                    Value::Array(vec![cbor_u64(*seq), Value::Bytes(raw.clone())])
+                                })
+                                .collect();
+                            let mut map = CborMapBuilder::new();
+                            map.insert(1, Value::Array(rows));
+                            let bytes = encode_canonical_value_int_keys(&map.build()).unwrap();
+                            (
+                                StatusCode::OK,
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("application/cbor"),
+                                )],
+                                bytes,
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let reg_url = Url::parse(&format!("http://{addr}")).unwrap();
+
+        // Seed Bob synced at gmk_epoch=1 with stale epoch-1 directory cached locally and gmk_1 in keychain.
+        let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+        ops::store_pen_gmk(&bob_kc, group_id, &gmk1).unwrap();
+        let mut bob_rec = PenClientRecord::new_active(
+            group_id,
+            st_epoch1.genesis_hash(),
+            "rotpen".to_owned(),
+            "pens.example".to_owned(),
+            bob_pk,
+            owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            st_epoch1.head_seq(),
+            st_epoch1.head_hash(),
+            reg_url.clone(),
+            Vec::new(),
+            Some(dir_epoch1.clone()),
+        );
+        bob_rec.directory_seq = 1;
+        bob_store.upsert_pen(bob_rec).unwrap();
+        bob_store.save_pen_authority_log(&st_epoch1).unwrap();
+
+        // Run PO Box wake (shout): first pass sees epoch-2 shout -> triggers needs_layer0_resync ->
+        // syncs Layer-0 to seq=4/gmk_epoch=2, unwraps gmk_2, and decrypts the epoch-2 shout!
+        handle_pobox_wake(&bob_dir, &group_id, &reg_url, true, PoboxWake::Shout).await;
+
+        // 1. Bob's keychain now holds gmk_2 matching st_epoch2.key_commit().
+        let unwrapped_gmk = ops::load_verified_pen_gmk(&bob_kc, &st_epoch2)
+            .expect("PO Box wake must unwrap and persist rotated gmk_2");
+        assert_eq!(unwrapped_gmk.as_bytes(), gmk2.as_bytes());
+
+        // 2. Bob's inbox decrypted the epoch-2 shout.
+        let bob_store_after = ClientStore::open(bob_dir.clone()).unwrap();
+        let inbox = list_inbox_entries(&bob_store_after, &group_id).unwrap();
+        assert_eq!(inbox.len(), 1, "epoch-2 shout must be decrypted into inbox");
+        assert_eq!(inbox[0].body_text, "epoch-2 shout arrived");
+
+        // 3. CLI-1 + CLI-2: Authority log persisted at seq=4 AND stale epoch-1 directory was cleared!
+        let persisted_log = bob_store_after
+            .load_pen_authority_log_readonly(&group_id)
+            .expect("persisted authority log must remain readable without rollback error")
+            .expect("persisted authority log present");
+        assert_eq!(persisted_log.head_seq(), 4);
+        assert_eq!(persisted_log.gmk_epoch(), 2);
+        let rec_after = bob_store_after.get_pen(&group_id).unwrap();
+        assert_eq!(rec_after.gmk_epoch, 2);
+        assert!(
+            rec_after.directory.is_none(),
+            "stale epoch-1 rec.directory MUST be cleared when gmk_epoch advances 1 -> 2"
+        );
+        assert_eq!(rec_after.directory_seq, 0);
+
+        // 4. Hydrating directory from registry returns epoch-2 directory (never stale epoch-1).
+        let client = RegistryClient::new(reg_url.clone(), true).unwrap();
+        let hydrated_reg = ops::pobox::load_or_hydrate_directory(
+            &bob_store_after,
+            &bob_kc,
+            &persisted_log,
+            Some(&client),
+            &bob_sk,
+        )
+        .await
+        .expect("hydrate epoch-2 directory from registry");
+        assert_eq!(hydrated_reg.pen_name, "Epoch Two");
+        assert_eq!(
+            hydrated_reg
+                .members
+                .get(&owner_dev_sk.public_key())
+                .map(|m| m.handle.as_str()),
+            Some("fresh-owner")
+        );
+        assert!(
+            !hydrated_reg.members.contains_key(&charlie_sk.public_key()),
+            "revoked member must not reappear from stale epoch-1 directory"
+        );
+
+        // 5. Even if GET /directory returns 404, Bob decrypts inline epoch-2 directory instead
+        //    of reading any stale epoch-1 directory.
+        mock_state.lock().unwrap().directory_cbor = None;
+        let hydrated_inline = ops::pobox::load_or_hydrate_directory(
+            &bob_store_after,
+            &bob_kc,
+            &persisted_log,
+            Some(&client),
+            &bob_sk,
+        )
+        .await
+        .expect("hydrate inline epoch-2 directory on 404");
+        assert_eq!(hydrated_inline.pen_name, "Epoch Two");
+        assert!(
+            !hydrated_inline
+                .members
+                .contains_key(&charlie_sk.public_key())
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

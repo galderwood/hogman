@@ -396,6 +396,19 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         err.to_string().contains("subscription") || err.to_string().contains("409"),
         "unexpected active_subscription error: {err}"
     );
+    assert!(
+        !io.output.contains("Continuing cancels")
+            && !io.output.contains("Paid subscription notice:"),
+        "non-interactive --confirm without --cancel-subscription must not claim continuing cancels:\n{}",
+        io.output
+    );
+    assert!(
+        io.output.contains(
+            "  Plan: paid — active Stripe subscriptions block deletion; pass --cancel-subscription to cancel the subscription immediately (no refund) and delete.\n"
+        ),
+        "non-interactive --confirm without --cancel-subscription must mention --cancel-subscription:\n{}",
+        io.output
+    );
     {
         let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
         let rec = store.get_pen(&pen.group_id).unwrap();
@@ -2440,34 +2453,45 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     use tokio::net::TcpListener;
     use url::Url;
 
+    #[derive(Clone, Copy)]
+    enum StubMode {
+        Ok,
+        NotFoundNoActiveSub,
+        NotFoundUnknownPen,
+        NotFoundPlainText,
+    }
+
     #[derive(Clone)]
     struct StubSignupState {
-        mode: Arc<Mutex<u16>>,
+        mode: Arc<Mutex<StubMode>>,
         calls: Arc<Mutex<usize>>,
     }
 
     async fn handle_cancel(
         State(st): State<StubSignupState>,
         Json(body): Json<Value>,
-    ) -> (StatusCode, Json<Value>) {
+    ) -> (StatusCode, String) {
         *st.calls.lock().unwrap() += 1;
         match *st.mode.lock().unwrap() {
-            404 => (
+            StubMode::NotFoundNoActiveSub => (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "no active subscription" })),
+                serde_json::json!({ "error": "no active Stripe subscription found for this pen" })
+                    .to_string(),
             ),
-            200 => (
+            StubMode::NotFoundUnknownPen => (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "unknown pen" }).to_string(),
+            ),
+            StubMode::NotFoundPlainText => (StatusCode::NOT_FOUND, "404 page not found".to_owned()),
+            StubMode::Ok => (
                 StatusCode::OK,
-                Json(serde_json::json!({
+                serde_json::json!({
                     "ok": true,
                     "group_id": body["group_id"].as_str().unwrap(),
                     "subscription_id": "sub_cli_retry_001",
                     "tier": "paused",
-                })),
-            ),
-            other => (
-                StatusCode::from_u16(other).unwrap(),
-                Json(serde_json::json!({ "error": "unexpected" })),
+                })
+                .to_string(),
             ),
         }
     }
@@ -2477,7 +2501,7 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
 
-    let mode = Arc::new(Mutex::new(404u16));
+    let mode = Arc::new(Mutex::new(StubMode::NotFoundNoActiveSub));
     let calls = Arc::new(Mutex::new(0usize));
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let signup_url = Url::parse(&format!("http://{}", ln.local_addr().unwrap())).unwrap();
@@ -2518,6 +2542,43 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
         io.prompts
     );
     assert_eq!(*calls.lock().unwrap(), 0);
+
+    // 1b. Non-interactive (and TTY) --confirm without --cancel-subscription shows factual
+    //     blocking note instead of "Continuing cancels..." notice.
+    for is_tty in [false, true] {
+        let mut io = MockIo::new([]);
+        let err = execute_pen_delete_with_io(
+            &owner_dir,
+            true,
+            false,
+            PenDeleteCliOptions {
+                pen: "worknotice".to_owned(),
+                confirm: Some("worknotice".to_owned()),
+                offline: false,
+                cancel_subscription: false,
+                signup_url: Some(signup_url.clone()),
+            },
+            is_tty,
+            &mut io,
+        )
+        .await
+        .expect_err("--confirm without --cancel-subscription must refuse active subscription");
+        assert!(err.to_string().contains("subscription") || err.to_string().contains("409"));
+        assert!(
+            !io.output.contains("Continuing cancels")
+                && !io.output.contains("Paid subscription notice:"),
+            "interactive={is_tty} --confirm without --cancel-subscription must not print Continuing cancels:\n{}",
+            io.output
+        );
+        assert!(
+            io.output.contains(
+                "  Plan: work — active Stripe subscriptions block deletion; pass --cancel-subscription to cancel the subscription immediately (no refund) and delete.\n"
+            ),
+            "interactive={is_tty} summary must mention --cancel-subscription:\n{}",
+            io.output
+        );
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
 
     // 2. --cancel-subscription on a free pen skips calling signup completely and deletes cleanly.
     let free_pen = init_pen(&owner_dir, &reg_url, "freeskip", "alice").await;
@@ -2571,11 +2632,93 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     assert!(paused_out["subscription_id"].is_null());
     assert_eq!(*calls.lock().unwrap(), 0);
 
-    // 4. --cancel-subscription when signup returns 404 skips cleanly and deletes when no active sub blocks.
+    // 4a. Generic plain-text 404 (wrong --signup-url) and unrelated JSON 404 ("unknown pen")
+    //     MUST fail closed without treating them as "no active subscription".
     let gone_sub_pen = init_pen(&owner_dir, &reg_url, "paid404ok", "alice").await;
     registry.set_pen_plan_tier(gone_sub_pen.group_id, "paid");
     registry.set_pen_active_subscription(gone_sub_pen.group_id, false);
-    *mode.lock().unwrap() = 404;
+
+    for (stub_mode, expect_substr, label) in [
+        (
+            StubMode::NotFoundPlainText,
+            "non-JSON response body",
+            "plain-text 404",
+        ),
+        (
+            StubMode::NotFoundUnknownPen,
+            "unknown pen",
+            "unrelated JSON 404",
+        ),
+    ] {
+        *mode.lock().unwrap() = stub_mode;
+        *calls.lock().unwrap() = 0;
+        let mut io = MockIo::new([]);
+        let err = execute_pen_delete_with_io(
+            &owner_dir,
+            true,
+            false,
+            PenDeleteCliOptions {
+                pen: "paid404ok".to_owned(),
+                confirm: Some("paid404ok".to_owned()),
+                offline: false,
+                cancel_subscription: true,
+                signup_url: Some(signup_url.clone()),
+            },
+            false,
+            &mut io,
+        )
+        .await
+        .expect_err(&format!("{label} must fail closed"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HTTP 404") && msg.contains(expect_substr),
+            "{label} unexpected error: {msg}"
+        );
+        assert_eq!(*calls.lock().unwrap(), 1);
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        assert!(matches!(
+            store.get_pen(&gone_sub_pen.group_id).unwrap().status,
+            PenLifecycleStatus::Active
+        ));
+    }
+
+    // Wrong base path on --signup-url (route does not exist -> Axum default 404) also fails closed.
+    {
+        let wrong_signup_url =
+            Url::parse(&format!("{}/wrong-prefix", signup_url.as_str().trim_end_matches('/')))
+                .unwrap();
+        let mut io = MockIo::new([]);
+        let err = execute_pen_delete_with_io(
+            &owner_dir,
+            true,
+            false,
+            PenDeleteCliOptions {
+                pen: "paid404ok".to_owned(),
+                confirm: Some("paid404ok".to_owned()),
+                offline: false,
+                cancel_subscription: true,
+                signup_url: Some(wrong_signup_url),
+            },
+            false,
+            &mut io,
+        )
+        .await
+        .expect_err("wrong --signup-url 404 must fail closed");
+        assert!(
+            err.to_string().contains("HTTP 404"),
+            "unexpected wrong-URL error: {err}"
+        );
+        let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
+        assert!(matches!(
+            store.get_pen(&gone_sub_pen.group_id).unwrap().status,
+            PenLifecycleStatus::Active
+        ));
+    }
+
+    // 4b. --cancel-subscription when signup returns exact "no active Stripe subscription found for this pen"
+    //     404 skips cleanly and deletes when no active sub blocks.
+    *mode.lock().unwrap() = StubMode::NotFoundNoActiveSub;
+    *calls.lock().unwrap() = 0;
     let mut io = MockIo::new([]);
     execute_pen_delete_with_io(
         &owner_dir,
@@ -2592,13 +2735,13 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
         &mut io,
     )
     .await
-    .expect("404 from cancel-subscription must proceed cleanly when no active sub blocks delete");
+    .expect("exact no-active-subscription 404 must proceed cleanly when no active sub blocks delete");
     let out_404: Value = serde_json::from_str(&io.output).unwrap();
     assert_eq!(out_404["subscription_canceled"], false);
     assert!(out_404["subscription_id"].is_null());
     assert_eq!(*calls.lock().unwrap(), 1);
 
-    // 5. If signup returns 404 while registry still reports active subscription, DeletePen still fails closed with 409.
+    // 5. If signup returns no-active-subscription 404 while registry still reports active subscription, DeletePen still fails closed with 409.
     *calls.lock().unwrap() = 0;
     let mut io = MockIo::new([]);
     let err = execute_pen_delete_with_io(
@@ -2619,6 +2762,12 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     .expect_err("registry 409 must still block delete after signup 404");
     assert_eq!(*calls.lock().unwrap(), 1);
     assert!(
+        io.output.contains("Paid subscription notice:")
+            && io.output.contains("Continuing cancels your yearly Stripe subscription immediately"),
+        "non-interactive --confirm --cancel-subscription must still show Paid subscription notice:\n{}",
+        io.output
+    );
+    assert!(
         err.to_string().contains("409") || err.to_string().contains("subscription"),
         "unexpected error: {err}"
     );
@@ -2628,7 +2777,7 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     );
 
     // 6. Retry hint is emitted when cancel returns 200 but DeletePen fails (active_subscription left true).
-    *mode.lock().unwrap() = 200;
+    *mode.lock().unwrap() = StubMode::Ok;
     *calls.lock().unwrap() = 0;
     let mut io = MockIo::new([]);
     let err = execute_pen_delete_with_io(

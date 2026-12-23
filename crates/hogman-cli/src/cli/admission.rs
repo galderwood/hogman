@@ -583,13 +583,16 @@ pub async fn admit_pen_via_signup_with_proxy(
 
 /// Cancels an active paid Stripe subscription via `POST <signup-url>/api/v2/cancel-subscription`,
 /// authenticating with the pen's active `sk_owner` over `OWNER_CANCEL_SUB_DOMAIN`.
+///
+/// Returns `Ok(None)` when the endpoint responds with HTTP `404 Not Found` (no active subscription
+/// to cancel); all other non-success statuses and redirects fail closed.
 pub async fn cancel_subscription_via_signup_with_proxy(
     signup_url: &Url,
     sk_owner: &Ed25519SecretKey,
     group_id: &GroupId,
     owner_epoch: u64,
     proxy: Option<&Url>,
-) -> anyhow::Result<CanceledSubscription> {
+) -> anyhow::Result<Option<CanceledSubscription>> {
     hogman_net::ensure_crypto_provider();
     validate_signup_url(signup_url)?;
     if owner_epoch < 1 {
@@ -659,6 +662,10 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         body.extend_from_slice(&chunk);
     }
 
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+
     if !status.is_success() {
         let parsed_err = serde_json::from_slice::<SignupErrorResponse>(&body).ok();
         let detail = parsed_err
@@ -685,11 +692,11 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         bail!("subscription cancellation endpoint returned invalid or mismatched confirmation");
     }
 
-    Ok(CanceledSubscription {
+    Ok(Some(CanceledSubscription {
         group_id: parsed.group_id.to_ascii_lowercase(),
         subscription_id: sub_id,
         tier: parsed.tier,
-    })
+    }))
 }
 
 #[cfg(test)]

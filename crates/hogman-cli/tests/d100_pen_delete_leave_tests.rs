@@ -364,6 +364,11 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         io.prompts
     );
     assert!(
+        io.prompts.contains("  Paid subscription notice:\n    Continuing cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.\n    If you cancel deletion within 72 hours (`hogman pen cancel-delete alpha`), your pen will stay paused until you start a new subscription.\n    To stop auto-renewal without deleting your pen (keeping it active through your paid year), cancel via Stripe billing instead of running `hogman pen delete`.\n"),
+        "summary must contain exact Paid subscription notice:\n{}",
+        io.prompts
+    );
+    assert!(
         io.prompts.contains("28 days") && io.prompts.contains("Backblaze B2"),
         "summary must include 28-day B2 retention disclosure:\n{}",
         io.prompts
@@ -2328,10 +2333,10 @@ async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
     .await
     .expect("declining subscription cancel must exit cleanly");
     assert!(io.output.contains("Cancelled."));
-    assert!(io.prompts.contains("no prorated refund"));
+    assert!(io.prompts.contains("no refund for unused time"));
     assert!(calls.lock().unwrap().is_empty());
 
-    // 4. Interactive TTY 409 accept ("y\n") warns about immediate pause/no refund, cancels, and deletes.
+    // 4. Interactive TTY 409 accept ("y\n") warns about immediate cancel/no refund, cancels, and deletes.
     let mut io = MockIo::new([Some("paidcancel\n".to_owned()), Some("y\n".to_owned())]);
     execute_pen_delete_with_io(
         &owner_dir,
@@ -2349,8 +2354,12 @@ async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
     )
     .await
     .expect("accepting subscription cancel must complete delete");
-    assert!(io.prompts.contains("pauses the pen immediately"));
-    assert!(io.prompts.contains("no prorated refund"));
+    assert!(
+        io.prompts
+            .contains("cancels your yearly Stripe subscription immediately")
+    );
+    assert!(io.prompts.contains("no refund for unused time"));
+    assert!(io.prompts.contains("stops hosted sync/relay right away"));
     assert!(io.output.contains("sub_cli_test_001"));
     assert_eq!(calls.lock().unwrap().len(), 1);
     {
@@ -2417,5 +2426,270 @@ async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
         .unwrap_or_else(|_| panic!("expected sole MockRegistry owner"))
         .shutdown()
         .await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    #[derive(Clone)]
+    struct StubSignupState {
+        mode: Arc<Mutex<u16>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    async fn handle_cancel(
+        State(st): State<StubSignupState>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        *st.calls.lock().unwrap() += 1;
+        match *st.mode.lock().unwrap() {
+            404 => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no active subscription" })),
+            ),
+            200 => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "group_id": body["group_id"].as_str().unwrap(),
+                    "subscription_id": "sub_cli_retry_001",
+                    "tier": "paused",
+                })),
+            ),
+            other => (
+                StatusCode::from_u16(other).unwrap(),
+                Json(serde_json::json!({ "error": "unexpected" })),
+            ),
+        }
+    }
+
+    let tmp = make_temp_dir("i141-polish");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    let mode = Arc::new(Mutex::new(404u16));
+    let calls = Arc::new(Mutex::new(0usize));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signup_url = Url::parse(&format!("http://{}", ln.local_addr().unwrap())).unwrap();
+    let app = Router::new()
+        .route("/api/v2/cancel-subscription", post(handle_cancel))
+        .with_state(StubSignupState {
+            mode: mode.clone(),
+            calls: calls.clone(),
+        });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+
+    // 1. Work tier summary renders exact 3-line Paid subscription notice (with --cancel-subscription).
+    let work_pen = init_pen(&owner_dir, &reg_url, "worknotice", "alice").await;
+    registry.set_pen_plan_tier(work_pen.group_id, "work");
+    registry.set_pen_active_subscription(work_pen.group_id, true);
+    let mut io = MockIo::new([Some("wrong\n".to_owned())]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "worknotice".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        true,
+        &mut io,
+    )
+    .await
+    .expect("mismatched confirmation cancels cleanly");
+    assert!(
+        io.prompts.contains("  Paid subscription notice:\n    Continuing cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.\n    If you cancel deletion within 72 hours (`hogman pen cancel-delete worknotice`), your pen will stay paused until you start a new subscription.\n    To stop auto-renewal without deleting your pen (keeping it active through your paid year), cancel via Stripe billing instead of running `hogman pen delete`.\n"),
+        "work summary with --cancel-subscription must include exact Paid subscription notice:\n{}",
+        io.prompts
+    );
+    assert_eq!(*calls.lock().unwrap(), 0);
+
+    // 2. --cancel-subscription on a free pen skips calling signup completely and deletes cleanly.
+    let free_pen = init_pen(&owner_dir, &reg_url, "freeskip", "alice").await;
+    registry.set_pen_plan_tier(free_pen.group_id, "free");
+    registry.set_pen_active_subscription(free_pen.group_id, false);
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        PenDeleteCliOptions {
+            pen: "freeskip".to_owned(),
+            confirm: Some("freeskip".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect("--cancel-subscription on free pen must succeed without calling signup");
+    let free_out: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(free_out["subscription_canceled"], false);
+    assert!(free_out["subscription_id"].is_null());
+    assert_eq!(*calls.lock().unwrap(), 0);
+
+    // 3. --cancel-subscription on a paused pen skips calling signup completely and deletes cleanly.
+    let paused_pen = init_pen(&owner_dir, &reg_url, "pausedskip", "alice").await;
+    registry.set_pen_plan_tier(paused_pen.group_id, "paused");
+    registry.set_pen_active_subscription(paused_pen.group_id, false);
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        PenDeleteCliOptions {
+            pen: "pausedskip".to_owned(),
+            confirm: Some("pausedskip".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect("--cancel-subscription on paused pen must succeed without calling signup");
+    let paused_out: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(paused_out["subscription_canceled"], false);
+    assert!(paused_out["subscription_id"].is_null());
+    assert_eq!(*calls.lock().unwrap(), 0);
+
+    // 4. --cancel-subscription when signup returns 404 skips cleanly and deletes when no active sub blocks.
+    let gone_sub_pen = init_pen(&owner_dir, &reg_url, "paid404ok", "alice").await;
+    registry.set_pen_plan_tier(gone_sub_pen.group_id, "paid");
+    registry.set_pen_active_subscription(gone_sub_pen.group_id, false);
+    *mode.lock().unwrap() = 404;
+    let mut io = MockIo::new([]);
+    execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        true,
+        PenDeleteCliOptions {
+            pen: "paid404ok".to_owned(),
+            confirm: Some("paid404ok".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect("404 from cancel-subscription must proceed cleanly when no active sub blocks delete");
+    let out_404: Value = serde_json::from_str(&io.output).unwrap();
+    assert_eq!(out_404["subscription_canceled"], false);
+    assert!(out_404["subscription_id"].is_null());
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // 5. If signup returns 404 while registry still reports active subscription, DeletePen still fails closed with 409.
+    *calls.lock().unwrap() = 0;
+    let mut io = MockIo::new([]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "worknotice".to_owned(),
+            confirm: Some("worknotice".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("registry 409 must still block delete after signup 404");
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert!(
+        err.to_string().contains("409") || err.to_string().contains("subscription"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !err.to_string().contains("was cancelled"),
+        "404 must not emit cancelled retry hint: {err}"
+    );
+
+    // 6. Retry hint is emitted when cancel returns 200 but DeletePen fails (active_subscription left true).
+    *mode.lock().unwrap() = 200;
+    *calls.lock().unwrap() = 0;
+    let mut io = MockIo::new([]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "worknotice".to_owned(),
+            confirm: Some("worknotice".to_owned()),
+            offline: false,
+            cancel_subscription: true,
+            signup_url: Some(signup_url.clone()),
+        },
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("delete failure after successful cancel must error with retry hint");
+    assert_eq!(*calls.lock().unwrap(), 1);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Stripe subscription sub_cli_retry_001 was cancelled (plan tier -> paused), but pen deletion failed:"),
+        "missing cancel context in error: {msg}"
+    );
+    assert!(
+        msg.contains("Re-run `hogman pen delete worknotice` to finish deleting the pen."),
+        "missing retry hint in error: {msg}"
+    );
+
+    // 7. Same retry hint on interactive 409 [y/N] accept path.
+    *calls.lock().unwrap() = 0;
+    let mut io = MockIo::new([Some("worknotice\n".to_owned()), Some("y\n".to_owned())]);
+    let err = execute_pen_delete_with_io(
+        &owner_dir,
+        true,
+        false,
+        PenDeleteCliOptions {
+            pen: "worknotice".to_owned(),
+            confirm: None,
+            offline: false,
+            cancel_subscription: false,
+            signup_url: Some(signup_url),
+        },
+        true,
+        &mut io,
+    )
+    .await
+    .expect_err("interactive 409 cancel-then-delete failure must error with retry hint");
+    assert_eq!(*calls.lock().unwrap(), 1);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Stripe subscription sub_cli_retry_001 was cancelled (plan tier -> paused), but pen deletion failed:"),
+        "missing cancel context in interactive error: {msg}"
+    );
+    assert!(
+        msg.contains("Re-run `hogman pen delete worknotice` to finish deleting the pen."),
+        "missing retry hint in interactive error: {msg}"
+    );
+
+    server.abort();
+    let _ = server.await;
+    registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -58,6 +58,35 @@ pub struct PenDeleteCliOptions {
     pub signup_url: Option<Url>,
 }
 
+fn format_paid_subscription_notice(slug: &str) -> String {
+    [
+        "  Paid subscription notice:".to_owned(),
+        "    Continuing cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.".to_owned(),
+        format!(
+            "    If you cancel deletion within 72 hours (`hogman pen cancel-delete {slug}`), your pen will stay paused until you start a new subscription."
+        ),
+        "    To stop auto-renewal without deleting your pen (keeping it active through your paid year), cancel via Stripe billing instead of running `hogman pen delete`.".to_owned(),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+fn format_delete_err_after_cancel(
+    err: anyhow::Error,
+    canceled_sub: Option<&CanceledSubscription>,
+    slug: &str,
+) -> anyhow::Error {
+    if let Some(c) = canceled_sub {
+        anyhow::anyhow!(
+            "Stripe subscription {} was cancelled (plan tier -> {}), but pen deletion failed: {err}\nRe-run `hogman pen delete {slug}` to finish deleting the pen.",
+            sanitize_cli_display(&c.subscription_id),
+            sanitize_cli_display(&c.tier),
+        )
+    } else {
+        err
+    }
+}
+
 fn format_pen_delete_summary(summary: &PenDeleteSummary, cancel_subscription: bool) -> String {
     let slug = sanitize_cli_display(&summary.pen_slug);
     let members_word = if summary.member_count == 1 {
@@ -87,14 +116,13 @@ fn format_pen_delete_summary(summary: &PenDeleteSummary, cancel_subscription: bo
     match summary.plan_tier.as_deref() {
         Some(tier @ ("paid" | "work")) => {
             if cancel_subscription {
-                out.push_str(&format!(
-                    "  Plan: {tier} — cancelling your Stripe subscription stops billing and pauses this pen immediately with no prorated refund (for pen deletion only).\n"
-                ));
+                out.push_str(&format!("  Plan: {tier}\n"));
             } else {
                 out.push_str(&format!(
                     "  Plan: {tier} — active Stripe subscriptions must be cancelled before deleting a paid pen.\n"
                 ));
             }
+            out.push_str(&format_paid_subscription_notice(&slug));
         }
         Some(tier) => {
             out.push_str(&format!("  Plan: {}\n", sanitize_cli_display(tier)));
@@ -207,17 +235,18 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
 
     let mut canceled_sub: Option<CanceledSubscription> = None;
     let out = if opts.cancel_subscription {
-        let sk_owner = load_owner_secret_key(&keychain, summary.group_id)?;
-        let proxy = ctx.config.validated_proxy_url()?;
-        let res = cancel_subscription_via_signup_with_proxy(
-            &effective_signup_url,
-            &sk_owner,
-            &summary.group_id,
-            summary.owner_epoch,
-            proxy.as_ref(),
-        )
-        .await?;
-        canceled_sub = Some(res);
+        if !matches!(summary.plan_tier.as_deref(), Some("free" | "paused")) {
+            let sk_owner = load_owner_secret_key(&keychain, summary.group_id)?;
+            let proxy = ctx.config.validated_proxy_url()?;
+            canceled_sub = cancel_subscription_via_signup_with_proxy(
+                &effective_signup_url,
+                &sk_owner,
+                &summary.group_id,
+                summary.owner_epoch,
+                proxy.as_ref(),
+            )
+            .await?;
+        }
         execute_pen_delete(
             &mut store,
             &keychain,
@@ -225,7 +254,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
             opts.offline,
             ctx.allow_insecure_http,
         )
-        .await?
+        .await
+        .map_err(|err| format_delete_err_after_cancel(err, canceled_sub.as_ref(), &slug))?
     } else {
         match execute_pen_delete(
             &mut store,
@@ -243,7 +273,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     && err.downcast_ref::<ActiveSubscriptionBlocked>().is_some() =>
             {
                 io.write_prompt(&format!(
-                    "Pen '{slug}' has an active Stripe subscription. Cancelling it now stops billing and pauses the pen immediately with no prorated refund so deletion can proceed. Cancel subscription and delete '{slug}'? [y/N]: "
+                    "Pen '{slug}' has an active Stripe subscription.\nCancelling now cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.\nCancel subscription and delete '{slug}'? [y/N]: "
                 ))?;
                 let Some(raw) = io.read_line()? else {
                     io.write_output("Cancelled.\n")?;
@@ -256,7 +286,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                 validate_signup_url(&effective_signup_url)?;
                 let sk_owner = load_owner_secret_key(&keychain, summary.group_id)?;
                 let proxy = ctx.config.validated_proxy_url()?;
-                let res = cancel_subscription_via_signup_with_proxy(
+                canceled_sub = cancel_subscription_via_signup_with_proxy(
                     &effective_signup_url,
                     &sk_owner,
                     &summary.group_id,
@@ -264,7 +294,6 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     proxy.as_ref(),
                 )
                 .await?;
-                canceled_sub = Some(res);
                 execute_pen_delete(
                     &mut store,
                     &keychain,
@@ -272,7 +301,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     opts.offline,
                     ctx.allow_insecure_http,
                 )
-                .await?
+                .await
+                .map_err(|err| format_delete_err_after_cancel(err, canceled_sub.as_ref(), &slug))?
             }
             Err(err) => return Err(err),
         }

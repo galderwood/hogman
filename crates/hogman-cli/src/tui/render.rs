@@ -361,7 +361,7 @@ fn render_messages_pane(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
     let mut lines = vec![Line::from(Span::styled("No rooms yet", theme.dim()))];
     if inner.height >= 2 {
         lines.push(Line::from(Span::styled(
-            "Chat arrives in v0.2.4 PR 2",
+            "Use hogman msg / shout",
             theme.dim(),
         )));
     }

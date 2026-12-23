@@ -3,13 +3,11 @@
 //! Hogman V2 share hostnames use flattened single-label FQDNs under a dedicated
 //! `<pen-apex>` domain:
 //!
-//! - Root pen share: `<share>--<pen>.<pen-apex>`
-//! - Sub-pen share:  `<share>--<subpen>--<pen>.<pen-apex>`
+//! - Pen share: `<share>--<pen>.<pen-apex>`
 //!
 //! Grammar constraints:
 //! - Every slug matches `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with NO `--` inside any slug.
 //! - `3 <= share.len() <= 20`
-//! - `1 <= subpen.len() <= 19` (when present)
 //! - `3 <= pen.len() <= 20`
 //! - Total leftmost DNS label `<= 63` octets and total FQDN `<= 253` octets.
 //! - Reserved share slugs (`home`, `admin`, `console`, `ns*`, `_psl`, `_dmarc`) are rejected.
@@ -30,10 +28,6 @@ pub use hogman_dag::DEFAULT_PEN_APEX;
 pub const MIN_SHARE_LEN: usize = 3;
 /// Maximum length of a share slug.
 pub const MAX_SHARE_LEN: usize = 20;
-/// Minimum length of a sub-pen slug.
-pub const MIN_SUBPEN_LEN: usize = 1;
-/// Maximum length of a sub-pen slug.
-pub const MAX_SUBPEN_LEN: usize = 19;
 /// Minimum length of a pen slug.
 pub const MIN_PEN_LEN: usize = 3;
 /// Maximum length of a pen slug.
@@ -70,7 +64,7 @@ pub enum FqdnError {
     #[error("FQDN {0:?} exceeds 253 bytes")]
     FqdnTooLong(String),
 
-    #[error("share label {0:?} must have 2 (<share>--<pen>) or 3 (<share>--<subpen>--<pen>) parts")]
+    #[error("share label {0:?} must have 2 (<share>--<pen>) parts")]
     InvalidPartCount(String),
 
     #[error("share slug {0:?} is reserved")]
@@ -93,14 +87,12 @@ pub struct ShareFqdn {
     fqdn: String,
     label: String,
     share: String,
-    subpen: Option<String>,
     pen: String,
     pen_apex: String,
 }
 
 impl ShareFqdn {
-    /// Parses and strictly validates `<share>--<pen>.<pen-apex>` or
-    /// `<share>--<subpen>--<pen>.<pen-apex>`.
+    /// Parses and strictly validates `<share>--<pen>.<pen-apex>`.
     pub fn parse(fqdn: &str, pen_apex: &str) -> Result<Self, FqdnError> {
         validate_pen_apex(pen_apex)?;
 
@@ -110,7 +102,9 @@ impl ShareFqdn {
         if fqdn.is_empty()
             || fqdn.ends_with('.')
             || fqdn.starts_with('.')
-            || fqdn.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace())
+            || fqdn
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace())
         {
             return Err(FqdnError::NonCanonical(fqdn.to_owned()));
         }
@@ -137,16 +131,12 @@ impl ShareFqdn {
         }
 
         let parts: Vec<&str> = label.split("--").collect();
-        let (share, subpen, pen) = match parts.as_slice() {
-            [share, pen] => (*share, None, *pen),
-            [share, subpen, pen] => (*share, Some(*subpen), *pen),
+        let (share, pen) = match parts.as_slice() {
+            [share, pen] => (*share, *pen),
             _ => return Err(FqdnError::InvalidPartCount(label.to_owned())),
         };
 
         validate_share_slug(share)?;
-        if let Some(sp) = subpen {
-            validate_subpen_slug(sp)?;
-        }
         validate_pen_slug(pen)?;
 
         debug_assert!(
@@ -158,30 +148,18 @@ impl ShareFqdn {
             fqdn: fqdn.to_owned(),
             label: label.to_owned(),
             share: share.to_owned(),
-            subpen: subpen.map(str::to_owned),
             pen: pen.to_owned(),
             pen_apex: pen_apex.to_owned(),
         })
     }
 
     /// Constructs and validates a `ShareFqdn` from individual slug components.
-    pub fn from_parts(
-        share: &str,
-        subpen: Option<&str>,
-        pen: &str,
-        pen_apex: &str,
-    ) -> Result<Self, FqdnError> {
+    pub fn from_parts(share: &str, pen: &str, pen_apex: &str) -> Result<Self, FqdnError> {
         validate_pen_apex(pen_apex)?;
         validate_share_slug(share)?;
-        if let Some(sp) = subpen {
-            validate_subpen_slug(sp)?;
-        }
         validate_pen_slug(pen)?;
 
-        let label = match subpen {
-            Some(sp) => format!("{share}--{sp}--{pen}"),
-            None => format!("{share}--{pen}"),
-        };
+        let label = format!("{share}--{pen}");
         if label.len() > MAX_DNS_LABEL_LEN {
             return Err(FqdnError::InvalidLabelLength(label));
         }
@@ -207,7 +185,7 @@ impl ShareFqdn {
         &self.fqdn
     }
 
-    /// Returns the leftmost single DNS label (`<share>--<pen>` or `<share>--<subpen>--<pen>`).
+    /// Returns the leftmost single DNS label (`<share>--<pen>`).
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -215,11 +193,6 @@ impl ShareFqdn {
     /// Returns the share slug.
     pub fn share(&self) -> &str {
         &self.share
-    }
-
-    /// Returns the optional sub-pen slug.
-    pub fn subpen(&self) -> Option<&str> {
-        self.subpen.as_deref()
     }
 
     /// Returns the pen slug.
@@ -296,11 +269,6 @@ pub fn validate_share_slug(slug: &str) -> Result<(), FqdnError> {
         return Err(FqdnError::ReservedShareSlug(slug.to_owned()));
     }
     validate_slug_common("share", slug, MIN_SHARE_LEN, MAX_SHARE_LEN)
-}
-
-/// Validates a sub-pen slug.
-pub fn validate_subpen_slug(slug: &str) -> Result<(), FqdnError> {
-    validate_slug_common("subpen", slug, MIN_SUBPEN_LEN, MAX_SUBPEN_LEN)
 }
 
 /// Validates a pen slug.
@@ -403,10 +371,9 @@ mod tests {
     const APEX: &str = "hogmanpens.example";
 
     #[test]
-    fn valid_two_part_and_three_part_fqdns() {
+    fn valid_two_part_fqdns() {
         let two = ShareFqdn::parse("photos--my-pen.hogmanpens.example", APEX).unwrap();
         assert_eq!(two.share(), "photos");
-        assert_eq!(two.subpen(), None);
         assert_eq!(two.pen(), "my-pen");
         assert_eq!(two.label(), "photos--my-pen");
         assert_eq!(
@@ -414,26 +381,24 @@ mod tests {
             "_acme-challenge.photos--my-pen.hogmanpens.example"
         );
 
-        let three = ShareFqdn::parse("plex--media--family-pen.hogmanpens.example", APEX).unwrap();
-        assert_eq!(three.share(), "plex");
-        assert_eq!(three.subpen(), Some("media"));
-        assert_eq!(three.pen(), "family-pen");
-        assert_eq!(three.label(), "plex--media--family-pen");
-
-        // Minimum lengths: share=3, subpen=1, pen=3
-        let min = ShareFqdn::parse("app--a--pen.hogmanpens.example", APEX).unwrap();
+        // Minimum lengths: share=3, pen=3
+        let min = ShareFqdn::parse("app--pen.hogmanpens.example", APEX).unwrap();
         assert_eq!(min.share(), "app");
-        assert_eq!(min.subpen(), Some("a"));
         assert_eq!(min.pen(), "pen");
         assert_ne!(&min.label().as_bytes()[2..4], b"--");
 
-        // Maximum lengths: share=20, subpen=19, pen=20 => 20 + 2 + 19 + 2 + 20 = 63
+        // Maximum lengths: share=20, pen=20 => 20 + 2 + 20 = 42
         let s20 = "a".repeat(20);
-        let sp19 = "b".repeat(19);
         let p20 = "c".repeat(20);
-        let max = ShareFqdn::from_parts(&s20, Some(&sp19), &p20, APEX).unwrap();
-        assert_eq!(max.label().len(), 63);
+        let max = ShareFqdn::from_parts(&s20, &p20, APEX).unwrap();
+        assert_eq!(max.label().len(), 42);
         assert_ne!(&max.label().as_bytes()[2..4], b"--");
+
+        // Legacy 3-part FQDN rejected
+        assert!(matches!(
+            ShareFqdn::parse("plex--media--family-pen.hogmanpens.example", APEX),
+            Err(FqdnError::InvalidPartCount(_))
+        ));
     }
 
     #[test]
@@ -456,22 +421,22 @@ mod tests {
 
     #[test]
     fn rejects_double_hyphen_inside_slugs_and_extra_parts() {
-        // Double hyphen inside share or pen creates >3 parts or leading/trailing hyphens
+        // Double hyphen inside share or pen creates >2 parts or leading/trailing hyphens
         assert!(matches!(
-            ShareFqdn::from_parts("my--app", None, "pen", APEX),
+            ShareFqdn::from_parts("my--app", "pen", APEX),
             Err(FqdnError::InvalidSlug { kind: "share", .. })
         ));
         assert!(matches!(
-            ShareFqdn::from_parts("app", Some("sub--1"), "pen", APEX),
-            Err(FqdnError::InvalidSlug { kind: "subpen", .. })
-        ));
-        assert!(matches!(
-            ShareFqdn::from_parts("app", None, "my--pen", APEX),
+            ShareFqdn::from_parts("app", "my--pen", APEX),
             Err(FqdnError::InvalidSlug { kind: "pen", .. })
         ));
-        // 4 parts in parsed FQDN
+        // 3 and 4 parts in parsed FQDN
         assert!(matches!(
-            ShareFqdn::parse("app--sub--extra--pen.hogmanpens.example", APEX),
+            ShareFqdn::parse("app--extra--pen.hogmanpens.example", APEX),
+            Err(FqdnError::InvalidPartCount(_))
+        ));
+        assert!(matches!(
+            ShareFqdn::parse("app--a--extra--pen.hogmanpens.example", APEX),
             Err(FqdnError::InvalidPartCount(_))
         ));
         // Triple hyphen -> leading hyphen in next part
@@ -485,21 +450,22 @@ mod tests {
     fn rejects_overlength_labels_and_slugs() {
         let s21 = "a".repeat(21);
         assert!(matches!(
-            ShareFqdn::from_parts(&s21, None, "pen", APEX),
+            ShareFqdn::from_parts(&s21, "pen", APEX),
             Err(FqdnError::InvalidSlug { kind: "share", .. })
-        ));
-        let sp20 = "b".repeat(20);
-        assert!(matches!(
-            ShareFqdn::from_parts("app", Some(&sp20), "pen", APEX),
-            Err(FqdnError::InvalidSlug { kind: "subpen", .. })
         ));
         let p21 = "c".repeat(21);
         assert!(matches!(
-            ShareFqdn::from_parts("app", None, &p21, APEX),
+            ShareFqdn::from_parts("app", &p21, APEX),
             Err(FqdnError::InvalidSlug { kind: "pen", .. })
         ));
 
-        let label64 = format!("{}--{}--{}.{}", "a".repeat(20), "b".repeat(20), "c".repeat(20), APEX);
+        let label64 = format!(
+            "{}--{}--{}.{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(20),
+            APEX
+        );
         assert!(matches!(
             ShareFqdn::parse(&label64, APEX),
             Err(FqdnError::InvalidLabelLength(_))
@@ -508,7 +474,9 @@ mod tests {
 
     #[test]
     fn rejects_reserved_share_slugs() {
-        for reserved in ["home", "admin", "console", "ns1", "ns2", "nsfoo", "_psl", "_dmarc"] {
+        for reserved in [
+            "home", "admin", "console", "ns1", "ns2", "nsfoo", "_psl", "_dmarc",
+        ] {
             let fqdn = format!("{reserved}--mypen.{APEX}");
             assert!(
                 matches!(
@@ -551,24 +519,30 @@ mod tests {
     #[test]
     fn single_san_validation_enforces_exact_match() {
         let expected = ShareFqdn::parse("app--pen.hogmanpens.example", APEX).unwrap();
-        assert!(validate_single_san(&expected, &["app--pen.hogmanpens.example".into()], false).is_ok());
+        assert!(
+            validate_single_san(&expected, &["app--pen.hogmanpens.example".into()], false).is_ok()
+        );
 
         // Multi-SAN rejected
-        assert!(validate_single_san(
-            &expected,
-            &[
-                "app--pen.hogmanpens.example".into(),
-                "other--pen.hogmanpens.example".into()
-            ],
-            false
-        )
-        .is_err());
+        assert!(
+            validate_single_san(
+                &expected,
+                &[
+                    "app--pen.hogmanpens.example".into(),
+                    "other--pen.hogmanpens.example".into()
+                ],
+                false
+            )
+            .is_err()
+        );
 
         // Wildcard SAN rejected
         assert!(validate_single_san(&expected, &["*.hogmanpens.example".into()], false).is_err());
 
         // Non-DNS SAN rejected
-        assert!(validate_single_san(&expected, &["app--pen.hogmanpens.example".into()], true).is_err());
+        assert!(
+            validate_single_san(&expected, &["app--pen.hogmanpens.example".into()], true).is_err()
+        );
 
         // Empty SAN rejected
         assert!(validate_single_san(&expected, &[], false).is_err());
@@ -581,31 +555,23 @@ mod tests {
 
         let root = ShareFqdn::parse("share--pen.p.hogpen.network", DEFAULT_PEN_APEX).unwrap();
         assert_eq!(root.share(), "share");
-        assert_eq!(root.subpen(), None);
         assert_eq!(root.pen(), "pen");
         assert_eq!(root.pen_apex(), "p.hogpen.network");
         assert_eq!(
             root.challenge_fqdn(),
             "_acme-challenge.share--pen.p.hogpen.network"
         );
-
-        let sub =
-            ShareFqdn::parse("share--subpen--pen.p.hogpen.network", DEFAULT_PEN_APEX).unwrap();
-        assert_eq!(sub.share(), "share");
-        assert_eq!(sub.subpen(), Some("subpen"));
-        assert_eq!(sub.pen(), "pen");
         assert_eq!(
             ShareFqdn::parse_challenge_fqdn(
-                "_acme-challenge.share--subpen--pen.p.hogpen.network",
+                "_acme-challenge.share--pen.p.hogpen.network",
                 DEFAULT_PEN_APEX
             )
             .unwrap(),
-            sub
+            root
         );
 
-        let rebuilt =
-            ShareFqdn::from_parts("share", Some("subpen"), "pen", DEFAULT_PEN_APEX).unwrap();
-        assert_eq!(rebuilt.as_str(), "share--subpen--pen.p.hogpen.network");
+        let rebuilt = ShareFqdn::from_parts("share", "pen", DEFAULT_PEN_APEX).unwrap();
+        assert_eq!(rebuilt.as_str(), "share--pen.p.hogpen.network");
         assert!(validate_single_san(&rebuilt, &[rebuilt.as_str().into()], false).is_ok());
 
         // Reject any `.` before `.p.hogpen.network` and reject parent/sibling domains.

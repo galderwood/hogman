@@ -28,7 +28,7 @@ use super::autorenew::run_autorenew_pass_for_pen;
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
-use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher};
+use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher_with_pobox};
 
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
@@ -266,7 +266,6 @@ impl DaemonInner {
             rec.allowed_relay_urls.clone(),
             authority_routes,
             hints,
-            Some(rec.device_pubkey),
         )));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
         let dialer = Arc::new(
@@ -287,18 +286,21 @@ impl DaemonInner {
             &self.config.state_dir,
             self.config.allow_insecure_http,
         ) {
-            Ok(sse_proxy) => Some(spawn_pen_sse_watcher(PenSseWatchParams {
-                group_id: rec.group_id,
-                registry_url: rec.registry_url.clone(),
-                proxy: sse_proxy,
-                sk_transport,
-                head_seq: Arc::clone(&head_seq),
-                sync_notify: Arc::clone(&sync_notify),
-                allow_insecure_http: self.config.allow_insecure_http,
-                initial_backoff: self.config.sse_initial_backoff,
-                max_backoff: self.config.sse_max_backoff,
-                cancel: pen_cancel.clone(),
-            })),
+            Ok(sse_proxy) => Some(spawn_pen_sse_watcher_with_pobox(
+                PenSseWatchParams {
+                    group_id: rec.group_id,
+                    registry_url: rec.registry_url.clone(),
+                    proxy: sse_proxy,
+                    sk_transport,
+                    head_seq: Arc::clone(&head_seq),
+                    sync_notify: Arc::clone(&sync_notify),
+                    allow_insecure_http: self.config.allow_insecure_http,
+                    initial_backoff: self.config.sse_initial_backoff,
+                    max_backoff: self.config.sse_max_backoff,
+                    cancel: pen_cancel.clone(),
+                },
+                self.config.state_dir.clone(),
+            )),
             Err(err) => {
                 tracing::error!(
                     group_id = %rec.group_id.to_hex(),

@@ -144,26 +144,11 @@ pub enum Commands {
         signup_url: Option<Url>,
     },
 
-    /// Show local read-only status of joined pens, members, devices, and Sub-Pens (zero network calls).
+    /// Show local read-only status of joined pens, members, and devices (zero network calls).
     Status {
         /// Filter status output to a specific pen slug.
         #[arg(long)]
         pen: Option<String>,
-    },
-
-    /// Create a 1-key `hoginv_` invite for a new member (encrypted bundle + registry-blind local `0600` record).
-    Invite {
-        /// Pen slug to invite a new member into (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Invite TTL in seconds (default 24 hours, max 7 days).
-        #[arg(long, default_value_t = 86_400, hide = true)]
-        ttl_secs: u64,
-
-        /// Generate invite credentials locally without registering on `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
     },
 
     /// Manage personal devices in a pen (add another device for your member account).
@@ -178,49 +163,45 @@ pub enum Commands {
         action: ServerCommand,
     },
 
-    /// Open a foreground Timed Door (`hogman join <code>`) with a fresh 8-character code and 6-digit SAS.
+    /// Open a PO Box public drop-slot door (`hgd1.`) for new members/servers or your own device.
     Open {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Maximum door duration (`^[1-9][0-9]*[smhd]$`, max `7d`; default `5m`).
-        #[arg(long = "for", value_name = "DUR", conflicts_with = "no_timeout")]
-        duration: Option<String>,
+        /// Door lifetime (`10m`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `10m`, max `7d`).
+        #[arg(long)]
+        ttl: Option<String>,
 
-        /// Keep the door open until Ctrl-C (still guarded by 60s signed heartbeat lease and knock cap).
-        #[arg(long, conflicts_with = "duration")]
-        no_timeout: bool,
+        /// Maximum number of knock drops accepted before the door closes (`1..=10`).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+        max_drops: Option<u8>,
     },
 
-    /// Join a pen using a 1-key `hoginv_` invite token or an 8-character Timed Door code (`hogman open`).
-    Join {
-        /// Optional positional 1-key invite token (`hoginv_...`). Omit for interactive no-echo prompt or use `--stdin`.
-        invite_token: Option<String>,
+    /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.
+    Knock {
+        /// Strict `hgd1.<door_id>.<payload_pin>.<door_secret>` door key from `hogman open`.
+        door_key: Option<String>,
 
-        /// Member handle to claim in this pen (prompted interactively in a TTY for new-member invites; omitted for device-add invites).
+        /// Read the `hgd1.` door key from stdin (avoids shell history and argv exposure).
+        #[arg(long, conflicts_with = "door_key")]
+        stdin: bool,
+
+        /// Member handle to request when joining a pen (prompted if omitted).
         #[arg(long)]
         handle: Option<String>,
 
-        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively in a TTY if omitted.
+        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted if omitted.
         #[arg(long)]
         device_name: Option<String>,
 
-        /// Request `hogman-hostd` server authority (grants hosting & ACME rights; requires owner confirmation).
+        /// Request `hogman-hostd` server authority (requires exact `SERVER` owner confirmation).
         #[arg(long)]
         server: bool,
 
-        /// Read the `hoginv_...` invite token from stdin.
+        /// Return immediately after submitting the knock without polling for approval.
         #[arg(long, hide = true)]
-        stdin: bool,
-
-        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
-        #[arg(long, hide = true)]
-        registry: Option<Url>,
-
-        /// Persist Genesis pin locally without fetching/submitting against `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
+        no_wait: bool,
 
         /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
         #[arg(long, hide = true)]
@@ -230,74 +211,75 @@ pub enum Commands {
         #[arg(long, hide = true)]
         no_browser_setup: bool,
 
-        /// Offline-only: hex-encoded `GroupID` (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        group_id: Option<String>,
-
-        /// Offline-only: hex-encoded pinned Genesis entry hash (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        genesis_hash: Option<String>,
-
-        /// Offline-only: hex-encoded pinned Genesis `pk_owner` (64 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        pk_owner: Option<String>,
-
-        /// Offline-only: hex-encoded `InviteId` (32 hex chars).
-        #[arg(long, requires = "offline", hide = true)]
-        invite_id: Option<String>,
-
-        /// Offline-only: authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay", requires = "offline", hide = true)]
-        relays: Vec<Url>,
-
-        /// Offline-only: optional pen slug hint (overwritten from decrypted Layer-1 directory on sync).
-        #[arg(long, requires = "offline", hide = true)]
-        pen: Option<String>,
-
-        /// Offline-only: dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
+        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
         #[arg(long, hide = true)]
-        apex: Option<String>,
+        registry: Option<Url>,
     },
 
-    /// Owner Step 3: verify a submitted join request via 6-digit verify code and countersign `AddDevice`.
+    /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
+    Close {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// 32-hex `door_id` to close (flag form).
+        #[arg(long = "door-id", value_name = "DOOR_ID")]
+        door_id_flag: Option<String>,
+
+        /// 32-hex `door_id` to close (positional form).
+        #[arg(value_name = "DOOR_ID", conflicts_with = "door_id_flag")]
+        door_id_pos: Option<String>,
+    },
+
+    /// Approve pending PO Box `JoinPen` door drops and owner-lane `DeviceAddRequest`s.
     Approve {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// 6-digit verification code read back by the joiner (`DDD-DDD` or `DDDDDD`).
-        verify_code: Option<String>,
-
-        /// Optional hex-encoded `InviteId` (32 hex chars) to target or disambiguate a specific invite.
-        #[arg(long, hide = true)]
-        invite_id: Option<String>,
-
-        /// Optional Ed25519 device public key (64 hex chars) or prefix fingerprint (`16..=64` hex chars)
-        /// verifying the joining device (required in `--yes` mode if no 6-digit verify code is given).
-        #[arg(long, hide = true)]
-        device: Option<String>,
-
-        /// Optional alternate handle assigned by the Owner to resolve a new-member handle collision (`#4395`).
+        /// Optional 32-hex `door_id` to target a specific open door.
         #[arg(long)]
-        handle: Option<String>,
-
-        /// Confirm approval non-interactively (skip interactive `[y/N]` prompt).
-        #[arg(long)]
-        yes: bool,
-
-        /// Required in non-interactive (`--yes` / non-TTY) mode when approving a SERVER (`--server`) request.
-        #[arg(long, hide = true)]
-        confirm_server: bool,
+        door_id: Option<String>,
 
         /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
         #[arg(long, hide = true)]
         no_auto_renew: bool,
-
-        /// Explicit comma-separated Sub-Pen slug(s) to enroll an additional member device into
-        /// (Sub-Pen membership is NEVER inherited implicitly).
-        #[arg(long, hide = true)]
-        add_to_subpens: Option<String>,
     },
+
+    /// Send an end-to-end encrypted direct message or sealed secret to a member handle.
+    Msg {
+        /// Recipient member handle (e.g. `@alice` or `alice`).
+        recipient: String,
+
+        /// Plaintext message body (mutually exclusive with `--secret-file`).
+        #[arg(conflicts_with = "secret_file")]
+        text: Option<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text).
+        #[arg(long, conflicts_with = "text")]
+        secret_file: Option<PathBuf>,
+    },
+
+    /// Post a GMK-encrypted shout to a pen (use `--pin` as owner to pin an announcement).
+    Shout {
+        /// Shout message text.
+        text: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Pin this shout as the pen owner.
+        #[arg(long)]
+        pin: bool,
+    },
+
+    /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
+    Inbox(InboxArgs),
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
@@ -318,20 +300,16 @@ pub enum Commands {
         save_registry: bool,
     },
 
-    /// Issue a Layer-0 ACME `CertGrant` (Root-Pen or Sub-Pen scope) with zero-CBOR `ns1` attestation.
+    /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
     #[command(hide = true)]
     IssueGrant {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: String,
 
         /// Target active host (`<handle|machine|64-hex>`).
         #[arg(long)]
         server: String,
-
-        /// Optional hex-encoded 32-byte Sub-Pen `scope_salt` override (auto-loaded from verified local directory when omitted).
-        #[arg(long, hide = true)]
-        scope_salt: Option<String>,
 
         /// Grant validity duration in days (`1..=90`, default 90).
         #[arg(long, default_value_t = 90, hide = true)]
@@ -394,12 +372,6 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Manage Sub-Pens and Sub-Pen membership (`<pen>/<subpen>`).
-    Subpen {
-        #[command(subcommand)]
-        action: SubpenCommand,
-    },
-
     /// Publish a local web/folder/game share (`hogman share <name> <target>`) or list shares (`hogman share list`).
     Share(ShareArgs),
 
@@ -408,7 +380,7 @@ pub enum Commands {
         /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
         name: String,
 
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: Option<String>,
 
@@ -582,15 +554,53 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
-    /// Generate a single-use invite key to add another personal device to your own member account.
+    /// Inspect `AddOwnDevice` PO Box drops, verify the 6-digit SAS code, and forward to the owner.
     Add {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Invite TTL in seconds (default 24 hours, max 7 days).
-        #[arg(long, hide = true)]
-        ttl_secs: Option<u64>,
+        /// Optional 32-hex `door_id` to target a specific open door.
+        #[arg(long)]
+        door_id: Option<String>,
+    },
+}
+
+/// Arguments for `hogman inbox [--pen <slug>]` OR `hogman inbox read-secret <msg_id> --out <path>`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct InboxArgs {
+    #[command(subcommand)]
+    pub action: Option<InboxCommand>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Hidden recovery flag: lower only the replay cache's `max_now_seen_unix` clock watermark
+    /// to current time after fixing a backward clock jump (preserving all replay entries/floors).
+    #[arg(long, hide = true)]
+    pub reset_clock_guard: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxCommand {
+    /// Decrypt a sealed `SecretDrop` envelope into a `0600` file and delete it from the inbox.
+    ReadSecret {
+        /// 32-hex message ID displayed in `hogman inbox`.
+        msg_id: String,
+
+        /// Output path to write the decrypted secret bytes (created with mode `0600`).
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Overwrite an existing output file at `--out`.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -661,7 +671,7 @@ pub struct ShareArgs {
     /// `<ip>:<port>` / `localhost:<port>` with `--game`).
     pub target: Option<String>,
 
-    /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+    /// Pen target (`<pen>`).
     #[arg(long)]
     pub pen: Option<String>,
 
@@ -760,6 +770,14 @@ pub enum PenCommand {
         #[arg(long)]
         confirm: Option<String>,
 
+        /// Cancel an active paid Stripe subscription via the signup service before deleting the pen.
+        #[arg(long)]
+        cancel_subscription: bool,
+
+        /// Signup service base URL (strictly `https://` in release builds).
+        #[arg(long, hide = true)]
+        signup_url: Option<Url>,
+
         /// Record `DeletePen` locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
@@ -823,99 +841,15 @@ pub struct PenRegisterArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum SubpenCommand {
-    /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen (`<pen>/<subpen>`).
-    #[command(hide = true)]
-    Commit {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-    },
-
-    /// Create a Sub-Pen on Layer-0 (`GrantSubPenAdmin` with salted `dns_scope_commit`).
-    Create {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Optional active device granted `SubPenAdmin` (`<handle|machine|64-hex>`, defaults to this device).
-        #[arg(long)]
-        admin: Option<String>,
-
-        /// Record Sub-Pen creation locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Add a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
-    /// (`<pen>/<subpen> --server <device>`) to a Sub-Pen.
-    Add {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Member handle whose personal devices should be added to the Sub-Pen (never adds servers).
-        #[arg(conflicts_with_all = ["handle_flag", "server"])]
-        handle: Option<String>,
-
-        /// Member handle (legacy flag form).
-        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
-        handle_flag: Option<String>,
-
-        /// Active server device (`<device-name|64-hex>`) to authorize for Sub-Pen hosting + 90-day Sub-Pen CertGrant.
-        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
-        server: Option<String>,
-
-        /// Do not record local `0600` automatic `CertGrant` renewal for an added `--server`.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
-
-        /// Skip interactive `[y/N]` confirmation prompt.
-        #[arg(long)]
-        yes: bool,
-
-        /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Remove a member's personal devices (`<pen>/<subpen> <handle>`) or a specific server
-    /// (`<pen>/<subpen> --server <device>`) from a Sub-Pen (revokes Sub-Pen `CertGrant`s).
-    Remove {
-        /// Target `<pen>/<subpen>`.
-        target: String,
-
-        /// Member handle whose personal devices should be removed from the Sub-Pen.
-        #[arg(conflicts_with_all = ["handle_flag", "server"])]
-        handle: Option<String>,
-
-        /// Member handle (legacy flag form).
-        #[arg(long = "handle", hide = true, conflicts_with_all = ["handle", "server"])]
-        handle_flag: Option<String>,
-
-        /// Active server device (`<device-name|64-hex>`) to remove from the Sub-Pen (revokes Sub-Pen CertGrants).
-        #[arg(long, conflicts_with_all = ["handle", "handle_flag"])]
-        server: Option<String>,
-
-        /// Skip interactive `[y/N]` confirmation prompt.
-        #[arg(long)]
-        yes: bool,
-
-        /// Record locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
     #[command(hide = true)]
     Url {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: String,
         #[arg(long)]
         share: String,
-        #[arg(long)]
-        subpen: Option<String>,
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
     },
@@ -949,9 +883,6 @@ pub enum ShareCommand {
         /// Optional human-readable display name (defaults to `--share`).
         #[arg(long)]
         display_name: Option<String>,
-        /// Optional Sub-Pen slug for Sub-Pen-scoped shares.
-        #[arg(long)]
-        subpen: Option<String>,
         /// Optional associated Layer-0 ACME `CertGrant` ID (32 hex chars).
         #[arg(long)]
         grant_id: Option<String>,
@@ -969,9 +900,6 @@ pub enum ShareCommand {
         /// Share slug.
         #[arg(long)]
         share: String,
-        /// Optional Sub-Pen slug if removing a Sub-Pen-scoped share.
-        #[arg(long)]
-        subpen: Option<String>,
         /// Persist updated directory locally without PUTting to `hogman-registry`.
         #[arg(long)]
         offline: bool,
@@ -979,7 +907,7 @@ pub enum ShareCommand {
 
     /// List verified shares in a pen (with live HTTPS certificate status when available).
     List {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`, or 64-hex `GroupID`).
+        /// Pen target (`<pen>` or 64-hex `GroupID`).
         #[arg(long)]
         pen: Option<String>,
     },
@@ -1027,7 +955,7 @@ pub enum HostdCommand {
 pub enum GameCommand {
     /// Connect a local loopback TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
     Connect {
-        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
+        /// Pen target (`<pen>`).
         #[arg(long)]
         pen: Option<String>,
 

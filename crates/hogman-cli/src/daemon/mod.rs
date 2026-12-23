@@ -41,8 +41,7 @@ pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
 pub use snapshots::{
     AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
-    AdminPenView, AdminShareView, AdminSubPenView, build_admin_dashboard_snapshot,
-    build_native_host_snapshot,
+    AdminPenView, AdminShareView, build_admin_dashboard_snapshot, build_native_host_snapshot,
 };
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
 

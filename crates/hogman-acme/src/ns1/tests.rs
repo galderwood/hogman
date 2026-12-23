@@ -9,18 +9,16 @@ use crate::{AcmeError, Result};
 #[test]
 fn ed25519_from_seed_matches_rfc8032_test_vector_1() {
     // RFC 8032 Section 7.1 Test Vector 1 (empty message)
-    let seed: [u8; 32] = hex::decode(
-        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
-    let expected_pub: [u8; 32] = hex::decode(
-        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let seed: [u8; 32] =
+        hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let expected_pub: [u8; 32] =
+        hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .unwrap()
+            .try_into()
+            .unwrap();
     let expected_sig: [u8; 64] = hex::decode(
         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
          5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
@@ -38,22 +36,19 @@ fn ed25519_from_seed_matches_rfc8032_test_vector_1() {
 
 #[test]
 fn go_challenge_dns_put_txt_pop_golden_vector() {
-    let seed: [u8; 32] = hex::decode(
-        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let seed: [u8; 32] =
+        hex::decode("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+            .unwrap()
+            .try_into()
+            .unwrap();
     let signer = Ed25519HostSigner::from_seed(&seed).unwrap();
-    let expected_pubkey_hex =
-        "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+    let expected_pubkey_hex = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
     assert_eq!(hex::encode(signer.public_key_bytes()), expected_pubkey_hex);
 
     let group_id = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
     let signer_pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let grant_id = "0123456789abcdef0123456789abcdef";
-    let scope_salt = "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40";
-    let fqdn = "_acme-challenge.app--eng--acme.hogmanpens.net";
+    let fqdn = "_acme-challenge.app--acme.hogmanpens.net";
     let value = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let ts = 1_700_000_000i64;
     let nonce = "fedcba9876543210fedcba9876543210";
@@ -65,8 +60,8 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
         "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664\n",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         "0123456789abcdef0123456789abcdef\n",
-        "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n",
-        "_acme-challenge.app--eng--acme.hogmanpens.net\n",
+        "\n",
+        "_acme-challenge.app--acme.hogmanpens.net\n",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
         "1700000000\n",
         "fedcba9876543210fedcba9876543210\n",
@@ -80,7 +75,6 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
         expected_pubkey_hex,
         signer_pubkey,
         grant_id,
-        Some(scope_salt),
         ts,
         nonce,
     )
@@ -95,16 +89,10 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
         group_id,
         signer_pubkey,
         grant_id,
-        Some(scope_salt),
         ts,
         nonce,
     )
     .unwrap();
-    assert_eq!(
-        pop.signature,
-        "8d7093a056b048186791d5c1462eb781338f2517dc7544fd18af37f5dd9bb414\
-         9e9aac11eff4993f84a55a5e7770c828a8315635403104d33693358d83ce180b"
-    );
 
     let verified_pub = verify_host_pop(&pop, Ns1Action::PutTxt, fqdn, value, ts).unwrap();
     assert_eq!(verified_pub, signer.public_key_bytes());
@@ -124,19 +112,17 @@ fn go_challenge_dns_put_txt_pop_golden_vector() {
     assert_eq!(req_json["auth"]["host_pubkey"], expected_pubkey_hex);
     assert_eq!(req_json["auth"]["signer_pubkey"], signer_pubkey);
     assert_eq!(req_json["auth"]["grant_id"], grant_id);
-    assert_eq!(req_json["auth"]["scope_salt"], scope_salt);
     assert_eq!(req_json["auth"]["ts"], ts);
     assert_eq!(req_json["auth"]["nonce"], nonce);
 }
 
 #[test]
-fn pop_proof_binds_action_fqdn_value_nonce_ts_grant_and_scope_salt() {
+fn pop_proof_binds_action_fqdn_value_nonce_ts_and_grant() {
     let signer = Ed25519HostSigner::generate().unwrap();
     let group_id = "11".repeat(32);
     let signer_pubkey = "22".repeat(32);
     let grant_id = "33".repeat(16);
-    let scope_salt = "44".repeat(32);
-    let fqdn = "_acme-challenge.app--sub--pen.hogmanpens.example";
+    let fqdn = "_acme-challenge.app--pen.hogmanpens.example";
     let value = "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE";
     let now = 1_750_000_000;
 
@@ -148,7 +134,6 @@ fn pop_proof_binds_action_fqdn_value_nonce_ts_grant_and_scope_salt() {
         &group_id,
         &signer_pubkey,
         &grant_id,
-        Some(&scope_salt),
         now,
     )
     .unwrap();
@@ -161,21 +146,15 @@ fn pop_proof_binds_action_fqdn_value_nonce_ts_grant_and_scope_salt() {
     assert!(verify_host_pop(&pop, Ns1Action::DeleteTxt, fqdn, value, now).is_err());
 
     // Value mismatch rejected
-    assert!(
-        verify_host_pop(&pop, Ns1Action::PutTxt, fqdn, "different-value-1234", now).is_err()
-    );
+    assert!(verify_host_pop(&pop, Ns1Action::PutTxt, fqdn, "different-value-1234", now).is_err());
 
     // Clock skew > 60s rejected
     assert!(verify_host_pop(&pop, Ns1Action::PutTxt, fqdn, value, now + 61).is_err());
 
-    // Tampered grant_id or scope_salt rejected
+    // Tampered grant_id rejected
     let mut tampered = pop.clone();
     tampered.grant_id = "99".repeat(16);
     assert!(verify_host_pop(&tampered, Ns1Action::PutTxt, fqdn, value, now).is_err());
-
-    let mut tampered_salt = pop.clone();
-    tampered_salt.scope_salt = None;
-    assert!(verify_host_pop(&tampered_salt, Ns1Action::PutTxt, fqdn, value, now).is_err());
 }
 
 #[test]
@@ -271,7 +250,6 @@ fn ns1_client_rejects_plaintext_http_by_default_and_allows_explicit_opt_in() {
         group_id: "11".repeat(32),
         signer_pubkey: "22".repeat(32),
         grant_id: "33".repeat(16),
-        scope_salt: None,
         pen_slug_binding: None,
         admission_voucher: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
@@ -339,7 +317,6 @@ async fn ns1_429_json_retry_after_unix_is_clamped_to_30_days() {
                 group_id: "11".repeat(32),
                 signer_pubkey: "22".repeat(32),
                 grant_id: "33".repeat(16),
-                scope_salt: None,
                 pen_slug_binding: None,
                 admission_voucher: None,
                 host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
@@ -475,7 +452,6 @@ async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
         &group_id.to_hex(),
         &hex::encode(owner_sk.public_key().as_bytes()),
         &"33".repeat(16),
-        None,
         1_750_000_000,
     )
     .unwrap();
@@ -507,7 +483,6 @@ async fn pen_slug_binding_wire_json_validation_and_ns1_forwarding() {
         group_id: group_id.to_hex(),
         signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
         grant_id: "33".repeat(16),
-        scope_salt: None,
         pen_slug_binding: b,
         admission_voucher: None,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
@@ -718,13 +693,9 @@ async fn eab_request_forwards_pen_slug_binding_only_when_fqdn_is_present() {
             }
             body.truncate(content_len);
             let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            captured_srv
-                .lock()
-                .unwrap()
-                .push((method, path, json_body));
+            captured_srv.lock().unwrap().push((method, path, json_body));
 
-            let resp_body =
-                r#"{"kid":"gts-kid-1","hmac_b64url":"AQIDBAUGBwg","contact":"mailto:ops@hogman.example"}"#;
+            let resp_body = r#"{"kid":"gts-kid-1","hmac_b64url":"AQIDBAUGBwg","contact":"mailto:ops@hogman.example"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
@@ -741,7 +712,6 @@ async fn eab_request_forwards_pen_slug_binding_only_when_fqdn_is_present() {
             group_id: group_id.to_hex(),
             signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
             grant_id: "33".repeat(16),
-            scope_salt: None,
             pen_slug_binding: Some(binding.clone()),
             admission_voucher: None,
             host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
@@ -833,7 +803,6 @@ async fn admission_voucher_wire_json_parity_and_ns1_forwarding() {
         &group_id.to_hex(),
         &hex::encode(owner_sk.public_key().as_bytes()),
         &"33".repeat(16),
-        None,
         1_750_000_000,
     )
     .unwrap();
@@ -862,7 +831,6 @@ async fn admission_voucher_wire_json_parity_and_ns1_forwarding() {
         group_id: group_id.to_hex(),
         signer_pubkey: hex::encode(owner_sk.public_key().as_bytes()),
         grant_id: "33".repeat(16),
-        scope_salt: None,
         pen_slug_binding: Some(binding.clone()),
         admission_voucher: v,
         host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,

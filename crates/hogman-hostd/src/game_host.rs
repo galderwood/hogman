@@ -9,7 +9,7 @@
 //! - Immediately spawns `hogman_net::game::watch_direct_only` so any direct-path
 //!   loss or relay fallback immediately closes the `ALPN_GAME` connection.
 //! - Registers pre-ACL per-`(peer, scope)` `CancellationToken` AND connection handle
-//!   with [`AclController`], enforcing Root-Pen and Sub-Pen membership before forwarding
+//!   with [`AclController`], enforcing pen membership before forwarding
 //!   any TCP stream or UDP datagram.
 //! - Bridges TCP bi-streams and 6-byte framed UDP datagrams (`UdpFragmenter` /
 //!   `UdpReassembler`) strictly to locally configured game ports validated by `ssrf`.

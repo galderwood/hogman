@@ -1,20 +1,16 @@
 //! Tests for 24-word BIP-39 offline recovery, 2-step MITM-proof invites,
-//! V2 URL grammar validation, and exact `dns_scope_commit` test vector parity.
+//! and strict V2 URL grammar validation.
 
 use hogman_dag::PROTOCOL_VERSION;
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
-    DirectorySnapshot, Ed25519SecretKey, EntryHash, Gmk, GroupId, HybridKemKeyPair, ScopeSalt,
-    SigAlg, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
-};
-use hogman_dag::invite::{
-    InviteId, InviteSecret, InviteSubmission, InviteSubmissionMeta, compute_submit_token_hash,
-    derive_bind_key, derive_submit_token, verify_submit_token,
+    DirectorySnapshot, Ed25519SecretKey, EntryHash, Gmk, HybridKemKeyPair, SigAlg, WrapAlg,
+    compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_dag::log::{GenesisOp, LogOp, UnsignedLogEntry};
 use hogman_dag::names::{
-    DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
-    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
+    DEFAULT_PEN_APEX, ShareLabel, is_reserved_share_slug, validate_pen_apex, validate_pen_slug,
+    validate_share_slug,
 };
 use hogman_dag::recovery::{
     GeneratedRecoveryBundle, RecoveryPhrase, decrypt_recovery_dk, encrypt_recovery_dk,
@@ -154,189 +150,49 @@ fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
 }
 
 #[test]
-fn two_step_invite_submit_token_bind_key_and_mitm_rejection() {
-    let group_id = GroupId::generate().unwrap();
-    let genesis_hash = EntryHash([0x42; 32]);
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let pk_owner = owner_sk.public_key();
-    let invite_id = InviteId::generate().unwrap();
-    let invite_secret = InviteSecret::generate().unwrap();
-
-    // Step 1: Owner registers BLAKE3(submit_token) on hogman-registry; keeps bind_key local.
-    let submit_token = derive_submit_token(&invite_secret);
-    let submit_token_hash = compute_submit_token_hash(&submit_token);
-    let bind_key = derive_bind_key(&invite_secret);
-    assert_ne!(submit_token.as_bytes(), bind_key.as_bytes());
-    assert_ne!(submit_token_hash.as_bytes(), submit_token.as_bytes());
-
-    // Registry verifies presented submit_token in constant time.
-    verify_submit_token(&submit_token, &submit_token_hash).unwrap();
-    let wrong_secret = InviteSecret::generate().unwrap();
-    assert!(verify_submit_token(&wrong_secret.submit_token(), &submit_token_hash).is_err());
-
-    // Step 2: Invitee posts InviteSubmission bound with bind_key + Ed25519 PoP
-    // pinning BOTH genesis_hash and pk_owner (#4322 #1) with encrypted metadata (#4391).
-    let invitee_sk = Ed25519SecretKey::generate().unwrap();
-    let invitee_kp = HybridKemKeyPair::generate().unwrap();
-    let invitee_ek = invitee_kp.public_key().unwrap();
-    let meta = InviteSubmissionMeta::new("alice", "Laptop", false).unwrap();
-    let submission = InviteSubmission::create(
-        &invite_secret,
-        group_id,
-        genesis_hash,
-        pk_owner,
-        invite_id,
-        &invitee_sk,
-        SigAlg::Ed25519,
-        invitee_ek,
-        &meta,
-    )
-    .expect("create submission");
-
-    let sub_cbor = submission.to_canonical_cbor().unwrap();
-    let decoded = InviteSubmission::from_canonical_cbor(&sub_cbor).unwrap();
-    decoded
-        .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-        .expect("honest submission verifies");
-    assert_eq!(
-        decoded
-            .verify_and_decrypt(
-                &invite_secret,
-                &group_id,
-                &genesis_hash,
-                &pk_owner,
-                &invite_id
-            )
-            .unwrap(),
-        meta
-    );
-
-    // MITM Attack 1: Compromised registry replaces invitee's keypair with attacker's keypair
-    // (attacker knows submit_token but NEVER knows bind_key!).
-    let attacker_sk = Ed25519SecretKey::generate().unwrap();
-    let attacker_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
-    let forged_submission = InviteSubmission::create(
-        &wrong_secret, // attacker guesses/fabricates secret since they don't have bind_key
-        group_id,
-        genesis_hash,
-        pk_owner,
-        invite_id,
-        &attacker_sk,
-        SigAlg::Ed25519,
-        attacker_ek.clone(),
-        &meta,
-    )
-    .unwrap();
-    assert!(
-        forged_submission
-            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-            .is_err()
-    );
-
-    // MITM Attack 2: Compromised registry substitutes only ek_x25519 or ek_mlkem while keeping
-    // original bind_mac & device_pubkey.
-    let mut swapped_ek = decoded.clone();
-    swapped_ek.device_ek = attacker_ek;
-    assert!(
-        swapped_ek
-            .verify(&bind_key, &group_id, &genesis_hash, &pk_owner, &invite_id)
-            .is_err()
-    );
-
-    // MITM Attack 3: Cross-invite replay or fake-pen swap (wrong invite_id, group_id, genesis_hash, or pk_owner).
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &genesis_hash,
-                &pk_owner,
-                &InviteId::generate().unwrap()
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &GroupId::generate().unwrap(),
-                &genesis_hash,
-                &pk_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &EntryHash([0x99; 32]),
-                &pk_owner,
-                &invite_id
-            )
-            .is_err()
-    );
-    assert!(
-        decoded
-            .verify(
-                &bind_key,
-                &group_id,
-                &genesis_hash,
-                &attacker_sk.public_key(),
-                &invite_id
-            )
-            .is_err()
-    );
-}
-
-#[test]
-fn url_grammar_validation_and_dns_scope_commit_test_vector() {
-    // Valid root & Sub-Pen labels (including max 63-byte label: 20 + 2 + 19 + 2 + 20 = 63).
-    let root = ShareLabel::parse("app1--pen1").expect("valid root label");
+fn url_grammar_validation_enforces_two_label_share_names() {
+    // Valid 2-label share names (<share>--<pen>).
+    let root = ShareLabel::parse("app1--pen1").expect("valid share label");
     assert_eq!(root.share(), "app1");
-    assert_eq!(root.subpen(), None);
     assert_eq!(root.pen(), "pen1");
     assert_eq!(
         root.to_fqdn("pens.example").unwrap(),
         "app1--pen1.pens.example"
     );
 
-    let sub = ShareLabel::parse("app1--a--pen1").expect("1-char subpen allowed");
-    assert_eq!(sub.subpen(), Some("a"));
-
-    let max_label = format!("{}--{}--{}", "a".repeat(20), "b".repeat(19), "c".repeat(20));
-    assert_eq!(max_label.len(), 63);
-    let parsed_max = ShareLabel::parse(&max_label).expect("max 63-byte label allowed");
+    let max_label = format!("{}--{}", "a".repeat(20), "c".repeat(20));
+    assert_eq!(max_label.len(), 42);
+    let parsed_max = ShareLabel::parse(&max_label).expect("max 42-byte 2-label name allowed");
     assert_eq!(parsed_max.as_label(), max_label);
 
     let parsed_fqdn =
-        ShareLabel::parse_fqdn("media--family--homelab.pens.example", "pens.example").unwrap();
+        ShareLabel::parse_fqdn("media--homelab.pens.example", "pens.example").unwrap();
     assert_eq!(parsed_fqdn.share(), "media");
-    assert_eq!(parsed_fqdn.subpen(), Some("family"));
     assert_eq!(parsed_fqdn.pen(), "homelab");
 
-    // Invalid labels & slugs
+    // Invalid labels & slugs (including legacy 3-label Sub-Pen form).
     let invalid_labels = [
-        "ab--pen1",             // share len < 3 (would place `--` at positions 3-4 / R-LDH!)
-        "xn--pen1",             // Punycode prefix (also share len < 3)
-        "app1--ab",             // pen len < 3
-        "x--y--pen1--extra",    // 4 parts
-        "singlelabel",          // 1 part
-        "a.b--pen1",            // dot in label
-        "*.app1--pen1",         // wildcard
-        "App1--pen1",           // uppercase
-        "-app--pen1",           // leading hyphen
-        "app---pen1",           // double dash / trailing hyphen
-        "home--pen1",           // reserved share
-        "admin--pen1",          // reserved share
-        "console--pen1",        // reserved share
-        "ns1--pen1",            // reserved ns*
-        "ns99--pen1",           // reserved ns*
-        "_psl--pen1",           // reserved _psl
-        "_dmarc--pen1",         // reserved _dmarc
-        "app1----pen1",         // empty subpen
-        "app1--sub--pen--more", // too many segments
+        "ab--pen1",               // share len < 3 (would place `--` at positions 3-4 / R-LDH!)
+        "xn--pen1",               // Punycode prefix (also share len < 3)
+        "app1--ab",               // pen len < 3
+        "app1--a--pen1",          // 3-label Sub-Pen form removed
+        "media--family--homelab", // 3-label Sub-Pen form removed
+        "x--y--pen1--extra",      // 4 parts
+        "singlelabel",            // 1 part
+        "a.b--pen1",              // dot in label
+        "*.app1--pen1",           // wildcard
+        "App1--pen1",             // uppercase
+        "-app--pen1",             // leading hyphen
+        "app---pen1",             // double dash / trailing hyphen
+        "home--pen1",             // reserved share
+        "admin--pen1",            // reserved share
+        "console--pen1",          // reserved share
+        "ns1--pen1",              // reserved ns*
+        "ns99--pen1",             // reserved ns*
+        "_psl--pen1",             // reserved _psl
+        "_dmarc--pen1",           // reserved _dmarc
+        "app1----pen1",           // empty middle segment
+        "app1--sub--pen--more",   // too many segments
     ];
     for bad in invalid_labels {
         assert!(
@@ -355,32 +211,7 @@ fn url_grammar_validation_and_dns_scope_commit_test_vector() {
     assert!(!is_reserved_share_slug("app1"));
 
     assert!(validate_share_slug(&"a".repeat(21)).is_err());
-    assert!(validate_subpen_slug(&"b".repeat(20)).is_err());
     assert!(validate_pen_slug(&"c".repeat(21)).is_err());
-    assert!(validate_subpen_slug("a--b").is_err());
-
-    // Exact deterministic dns_scope_commit golden test vector matching Go `ns1` (`v2_grammar.go`) byte-for-byte:
-    //   BLAKE3("hogman-v2-dns-scope" || group_id[32] || "eng" || scope_salt[32])
-    let group_id =
-        GroupId::from_hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-            .unwrap();
-    let scope_salt =
-        ScopeSalt::from_hex("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
-            .unwrap();
-    let commit = compute_dns_scope_commit(&group_id, "eng", &scope_salt).unwrap();
-    const EXPECTED_DNS_SCOPE_COMMIT_HEX: &str =
-        "cebad8f162a885146750764da1b4f0536f5d41bd3d142cddc32c4b59c4e914b5";
-    assert_eq!(commit.to_hex(), EXPECTED_DNS_SCOPE_COMMIT_HEX);
-
-    // Cross-pen and cross-Sub-Pen commitments must differ.
-    let other_pen_commit =
-        compute_dns_scope_commit(&GroupId([0x12u8; 32]), "eng", &scope_salt).unwrap();
-    let other_subpen_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
-    let other_salt_commit =
-        compute_dns_scope_commit(&group_id, "eng", &ScopeSalt([0x23u8; 32])).unwrap();
-    assert_ne!(commit, other_pen_commit);
-    assert_ne!(commit, other_subpen_commit);
-    assert_ne!(commit, other_salt_commit);
 }
 
 #[test]
@@ -389,27 +220,17 @@ fn production_default_pen_apex_p_hogpen_network_validates_strictly() {
     validate_pen_apex(DEFAULT_PEN_APEX).expect("multi-label p.hogpen.network valid");
 
     let root = ShareLabel::parse_fqdn("share--pen.p.hogpen.network", DEFAULT_PEN_APEX)
-        .expect("root share on p.hogpen.network");
+        .expect("share on p.hogpen.network");
     assert_eq!(root.share(), "share");
-    assert_eq!(root.subpen(), None);
     assert_eq!(root.pen(), "pen");
     assert_eq!(
         root.to_fqdn(DEFAULT_PEN_APEX).unwrap(),
         "share--pen.p.hogpen.network"
     );
 
-    let sub = ShareLabel::parse_fqdn("share--subpen--pen.p.hogpen.network", DEFAULT_PEN_APEX)
-        .expect("subpen share on p.hogpen.network");
-    assert_eq!(sub.share(), "share");
-    assert_eq!(sub.subpen(), Some("subpen"));
-    assert_eq!(sub.pen(), "pen");
-    assert_eq!(
-        sub.to_fqdn(DEFAULT_PEN_APEX).unwrap(),
-        "share--subpen--pen.p.hogpen.network"
-    );
-
-    // Reject multi-label prefixes before `.p.hogpen.network`, parent domain, and bare apex.
+    // Reject 3-label FQDN, multi-label prefixes before `.p.hogpen.network`, parent domain, and bare apex.
     for bad in [
+        "share--extra--pen.p.hogpen.network",
         "a.share--pen.p.hogpen.network",
         "share--pen.sub.p.hogpen.network",
         "share--pen.hogpen.network",

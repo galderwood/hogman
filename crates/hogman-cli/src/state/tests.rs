@@ -6,7 +6,7 @@ use url::Url;
 use hogman_dag::{
     AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
     EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
-    HybridKemKeyPair, InviteId, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, RelinkOp,
+    HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, RelinkOp,
     RevokeDeviceOp, SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit,
     derive_pen_transport_key, encrypt_directory, encrypt_recovery_dk, sign_device_pop, wrap_gmk,
 };
@@ -989,11 +989,11 @@ fn recover_rollback_identifies_and_surfaces_reactivated_devices() {
 }
 
 #[test]
-fn hybrid_kem_gmk_and_pending_invite_bind_key_roundtrip_and_wipe() {
-    use hogman_dag::{InviteSecret, unwrap_gmk};
+fn hybrid_kem_gmk_roundtrip_and_wipe() {
+    use hogman_dag::unwrap_gmk;
 
     let dir = temp_dir("kem-bind-gmk");
-    let store = ClientStore::open(dir.clone()).expect("open store");
+    let _store = ClientStore::open(dir.clone()).expect("open store");
     let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
     let gid = GroupId::generate().expect("gid");
     let dev_sk = Ed25519SecretKey::generate().expect("dev");
@@ -1054,60 +1054,6 @@ fn hybrid_kem_gmk_and_pending_invite_bind_key_roundtrip_and_wipe() {
     );
     kc.delete_secret(&gmk_slot).expect("wipe gmk");
     assert!(kc.load_secret(&gmk_slot).expect("after wipe").is_none());
-
-    // Pending invite 0600 record save/load/list/delete (never stores invite_secret/fetch_token/submit_token).
-    let inv_secret = InviteSecret::generate().expect("secret");
-    let inv_id = inv_secret.invite_id();
-    let bind_key = inv_secret.bind_key();
-    let meta_key = inv_secret.meta_key();
-    let pending_rec = PendingInviteRecord::new(
-        bind_key.clone(),
-        meta_key,
-        Some("alice".to_owned()),
-        1_900_000_000,
-    )
-    .expect("pending record");
-    store
-        .save_pending_invite(&gid, &inv_id, &pending_rec)
-        .expect("save pending invite");
-    let raw_json = std::fs::read_to_string(store.pending_invite_record_path(&gid, &inv_id))
-        .expect("read pending json");
-    assert!(!raw_json.contains("invite_secret"));
-    assert!(!raw_json.contains("fetch_token"));
-    assert!(!raw_json.contains("submit_token"));
-    assert!(!raw_json.contains(&inv_secret.to_token_string()));
-
-    let loaded = store
-        .load_pending_invite(&gid, &inv_id)
-        .expect("load pending invite")
-        .expect("present");
-    assert_eq!(loaded.bind_key.as_bytes(), bind_key.as_bytes());
-    assert_eq!(loaded.invite_meta_key, meta_key);
-    assert_eq!(loaded.pinned_handle.as_deref(), Some("alice"));
-    assert_eq!(loaded.expires_at_unix, 1_900_000_000);
-
-    let listed = store
-        .list_pending_invites(&gid)
-        .expect("list pending invites");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0, inv_id);
-    assert_eq!(listed[0].1.pinned_handle.as_deref(), Some("alice"));
-
-    store
-        .delete_pending_invite(&gid, &inv_id)
-        .expect("delete pending invite");
-    assert!(
-        store
-            .load_pending_invite(&gid, &inv_id)
-            .expect("after delete")
-            .is_none()
-    );
-    assert!(
-        store
-            .list_pending_invites(&gid)
-            .expect("empty after delete")
-            .is_empty()
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1490,78 +1436,21 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
 }
 
 #[test]
-fn pending_invite_record_and_wipe_enforce_nofollow_mode_and_size_bounds() {
+fn keychain_delete_secret_enforces_nofollow() {
     let dir = temp_dir("l5-nofollow");
-    let store = ClientStore::open(dir.clone()).expect("open store");
     #[cfg(unix)]
     let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
+    #[cfg(unix)]
     let gid = GroupId::generate().expect("gid");
-    let inv_id = InviteId::generate().expect("inv");
-    let inv_path = store.pending_invite_record_path(&gid, &inv_id);
-
-    // 1. Oversized pending invite file (> 4096 bytes) fails closed via bounded .take(4097).
-    atomic_write_private(&inv_path, &[b'a'; 5000]).unwrap();
-    let err_big = store
-        .load_pending_invite(&gid, &inv_id)
-        .expect_err("oversized pending invite must fail closed");
-    assert!(
-        err_big.to_string().contains("exceeds maximum 4096 bytes"),
-        "got: {err_big}"
-    );
-
-    // 2. Corrupt JSON fails closed.
-    atomic_write_private(&inv_path, b"{not json").unwrap();
-    assert!(store.load_pending_invite(&gid, &inv_id).is_err());
-
-    // Clean up normal file via hardened wipe.
-    store.delete_pending_invite(&gid, &inv_id).unwrap();
-    assert!(!inv_path.exists());
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
-        // 3. Overly permissive mode (0644) fails closed.
-        let secret = hogman_dag::InviteSecret::generate().expect("secret");
-        let rec =
-            PendingInviteRecord::new(secret.bind_key(), secret.meta_key(), None, 1_900_000_000)
-                .expect("pending record");
-        store.save_pending_invite(&gid, &inv_id, &rec).unwrap();
-        std::fs::set_permissions(&inv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err_mode = store
-            .load_pending_invite(&gid, &inv_id)
-            .expect_err("0644 pending invite must fail closed");
-        assert!(
-            err_mode.to_string().contains("permissive mode"),
-            "got: {err_mode}"
-        );
-        std::fs::set_permissions(&inv_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        store.delete_pending_invite(&gid, &inv_id).unwrap();
-
-        // 4. Symlink pointing to a valid 0600 victim file fails closed on BOTH
-        //    load_pending_invite AND delete_pending_invite without
-        //    overwriting or removing the victim!
         let victim = dir.join("victim.dat");
         let victim_bytes = [0x42u8; 32];
         atomic_write_private(&victim, &victim_bytes).unwrap();
-        symlink(&victim, &inv_path).unwrap();
 
-        assert!(
-            store.load_pending_invite(&gid, &inv_id).is_err(),
-            "symlink pending invite must fail closed via O_NOFOLLOW"
-        );
-        assert!(
-            store.delete_pending_invite(&gid, &inv_id).is_err(),
-            "wipe_and_remove_private_file must refuse symlink via O_NOFOLLOW"
-        );
-        assert_eq!(
-            std::fs::read(&victim).unwrap(),
-            victim_bytes,
-            "victim file behind symlink MUST NOT be wiped or modified"
-        );
-        std::fs::remove_file(&inv_path).unwrap();
-
-        // 5. Same O_NOFOLLOW guarantee for LocalFileKeychain::delete_secret.
         let slot = KeychainSlot::pen_gmk(gid);
         let slot_path = kc.slot_path(&slot);
         symlink(&victim, &slot_path).unwrap();
@@ -1575,12 +1464,6 @@ fn pending_invite_record_and_wipe_enforce_nofollow_mode_and_size_bounds() {
             "victim behind keychain symlink MUST NOT be wiped"
         );
         std::fs::remove_file(&slot_path).unwrap();
-
-        // 6. Directory placed at pending invite path fails closed on both load and delete.
-        std::fs::create_dir(&inv_path).unwrap();
-        assert!(store.load_pending_invite(&gid, &inv_id).is_err());
-        assert!(store.delete_pending_invite(&gid, &inv_id).is_err());
-        std::fs::remove_dir(&inv_path).unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1947,7 +1830,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     // and increments local_host_shares_seq.
     let app_entry = HostShareEntry {
         slug: "app".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: Some("App".to_owned()),
         game_proto: None,
@@ -2926,8 +2808,8 @@ fn b1_b2_cli_record_verifies_embedded_freshness_advances_high_water_mark_and_rej
 #[test]
 fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_floors() {
     use hogman_dag::{
-        AddDeviceOp, CertGrantScope, CheckpointBlob, EntryVerifier, GrantId, IssueCertGrantOp,
-        RaiseAlgFloorOp, RevokeDeviceOp, RevokeGrantOp, sign_acme_root_grant,
+        AddDeviceOp, CheckpointBlob, EntryVerifier, GrantId, IssueCertGrantOp, RaiseAlgFloorOp,
+        RevokeDeviceOp, RevokeGrantOp, sign_acme_root_grant,
     };
 
     struct PermissiveVerifier;
@@ -3109,7 +2991,6 @@ fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_flo
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: host.public_key(),
-            scope: CertGrantScope::RootPen,
             expires_at_unix: exp,
             ns1_grant_sig: sign_acme_root_grant(
                 &owner,

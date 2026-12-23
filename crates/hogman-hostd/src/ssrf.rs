@@ -19,7 +19,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use hogman_dag::{Ed25519PublicKey, SubPenId};
+use hogman_dag::Ed25519PublicKey;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
@@ -50,7 +50,6 @@ pub struct UpstreamPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IdentityScope {
     RootPen,
-    SubPen(SubPenId),
 }
 
 /// Opt-in configuration for injecting authenticated `X-Hogman-*` identity headers
@@ -283,7 +282,9 @@ pub async fn resolve_and_dial_tcp(
 ) -> Result<(TcpStream, SocketAddr)> {
     validate_upstream_hostname(host)?;
     if port == 0 {
-        return Err(HostdError::Ssrf("upstream port must be non-zero".to_owned()));
+        return Err(HostdError::Ssrf(
+            "upstream port must be non-zero".to_owned(),
+        ));
     }
 
     let unbracketed = host
@@ -298,7 +299,9 @@ pub async fn resolve_and_dial_tcp(
         let iter = tokio::time::timeout(timeout, tokio::net::lookup_host((unbracketed, port)))
             .await
             .map_err(|_| HostdError::Upstream(format!("DNS lookup timed out for '{host}'")))?
-            .map_err(|err| HostdError::Upstream(format!("DNS lookup failed for '{host}': {err}")))?;
+            .map_err(|err| {
+                HostdError::Upstream(format!("DNS lookup failed for '{host}': {err}"))
+            })?;
         iter.collect()
     };
 
@@ -448,10 +451,9 @@ pub fn sanitize_and_inject_identity_headers(
     }
 
     let scope_str = match scope {
-        IdentityScope::RootPen => "root".to_owned(),
-        IdentityScope::SubPen(subpen_id) => format!("subpen:{}", hex::encode(subpen_id.as_bytes())),
+        IdentityScope::RootPen => "root",
     };
-    if let Ok(val) = HeaderValue::from_str(&scope_str) {
+    if let Ok(val) = HeaderValue::from_str(scope_str) {
         headers.insert(HeaderName::from_static("x-hogman-scope"), val);
     }
 
@@ -487,7 +489,12 @@ mod tests {
         assert!(validate_upstream_ip("::1".parse().unwrap(), &default_policy).is_ok());
 
         // RFC 1918 & IPv6 ULA LAN addresses blocked by default, allowed ONLY with opt-in.
-        for raw in ["192.168.1.50", "10.0.0.5", "172.16.0.9", "fd12:3456:789a::1"] {
+        for raw in [
+            "192.168.1.50",
+            "10.0.0.5",
+            "172.16.0.9",
+            "fd12:3456:789a::1",
+        ] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(
                 validate_upstream_ip(ip, &default_policy).is_err(),
@@ -535,7 +542,12 @@ mod tests {
         }
 
         // Public IPs blocked by default, allowed ONLY with explicit opt-in.
-        for raw in ["1.1.1.1", "93.184.216.34", "::ffff:8.8.8.8", "2606:4700:4700::1111"] {
+        for raw in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+        ] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(
                 validate_upstream_ip(ip, &default_policy).is_err(),
@@ -608,8 +620,8 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut headers,
             &peer,
-            IdentityScope::SubPen(SubPenId([0x42; 16])),
-            "app--ops--mypen.pens.example",
+            IdentityScope::RootPen,
+            "app--mypen.pens.example",
             &IdentityHeaderConfig { enabled: true },
         );
         assert!(headers.get("x_hogman_user").is_none());
@@ -618,13 +630,10 @@ mod tests {
             headers.get("x-hogman-peer-id").unwrap(),
             hex::encode([0xAB; 32]).as_str()
         );
-        assert_eq!(
-            headers.get("x-hogman-scope").unwrap(),
-            format!("subpen:{}", hex::encode([0x42; 16])).as_str()
-        );
+        assert_eq!(headers.get("x-hogman-scope").unwrap(), "root");
         assert_eq!(
             headers.get("x-hogman-share").unwrap(),
-            "app--ops--mypen.pens.example"
+            "app--mypen.pens.example"
         );
         assert_eq!(headers.get("x-custom-app").unwrap(), "keep-me");
     }

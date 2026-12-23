@@ -163,15 +163,6 @@ input[type="checkbox"]:disabled {
   white-space: nowrap;
   font-weight: 500;
 }
-.share-subpen {
-  flex-shrink: 0;
-  padding: 1px 5px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  background: #e4e4e7;
-  color: #52525b;
-}
 .share-more-link {
   display: inline-block;
   margin-top: 2px;
@@ -232,6 +223,5 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   .pen-zone-link:hover { color: #93c5fd; }
   .share-link { background: #27272a; border-color: #3f3f46; color: #93c5fd; }
   .share-link:hover { background: #3f3f46; }
-  .share-subpen { background: #3f3f46; color: #d4d4d8; }
   .share-omitted-notice { background: #27272a; border-color: #3f3f46; color: #a1a1aa; }
 }

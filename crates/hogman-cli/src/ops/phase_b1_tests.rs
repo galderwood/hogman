@@ -1,39 +1,47 @@
 //! Unit tests for PR 2 Phase B1 `ops` features:
-//! - `<pen>` / `<pen>/<subpen>` target parsing & Layer-0 device/handle/machine resolution
+//! - `<pen>` target parsing & Layer-0 device/handle/machine resolution
 //! - `LocalSharesFile` JSON parity with `hogman-hostd` + SSRF/D-92/symlink validation
-//! - 1-command `publish_host_share` / `remove_host_share` + sync + `resolve_game_share`
-//! - `subpen_add_handle` & `subpen_remove_handle` (server auto-grant + revoke-all-grants)
-//! - No implicit Sub-Pen inheritance on `--for` additional device approvals (`#4433` #2).
+//! - 1-command `publish_host_share` / `remove_host_share` + sync + `resolve_game_share`.
 
 use std::path::PathBuf;
 
 use url::Url;
 
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareKind, HybridKemKeyPair, InviteSubmission,
-    InviteSubmissionMeta, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
-    WrapAlg, compute_key_commit, encrypt_directory, parse_invite_token, sign_device_pop, wrap_gmk,
+    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind,
+    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
+    sign_device_pop, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    ApproveCommitOptions, DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, LocalIdentityHeaderConfig,
-    LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
-    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
-    SubpenTargetSelector, TargetValidationPolicy, commit_approve_invite_with_options,
-    create_device_add_invite, create_invite, create_subpen, issue_cert_grant,
-    load_or_init_master_seed, parse_pen_target, prepare_approve_invite, publish_host_share,
-    remove_host_share, resolve_game_share, resolve_target_devices, revoke_cert_grant,
-    store_device_hybrid_kem, store_owner_kem_keypair, store_pen_gmk, subpen_add_target,
-    subpen_remove_target, sync_pen_once, unix_now_secs, validate_folder_target,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalIdentityHeaderConfig, LocalSetCookieGuardMode,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget, PublishHostShareRequest,
+    PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch, TargetValidationPolicy,
+    load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target, publish_host_share,
+    remove_host_share, resolve_game_share, resolve_target_devices, store_device_hybrid_kem,
+    store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs, validate_folder_target,
     validate_game_target, validate_web_target,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
+    LocalFileKeychain, PenClientRecord,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ApproveCommitOptions {
+    no_auto_renew: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ApproveInviteOutcome {
+    auto_cert_grant_id: Option<GrantId>,
+    auto_renew_enabled: bool,
+}
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
@@ -211,20 +219,17 @@ impl LivePenFixture {
         is_server: bool,
         _for_handle: Option<&str>,
         opts: ApproveCommitOptions,
-    ) -> (
-        PathBuf,
-        hogman_dag::Ed25519PublicKey,
-        crate::ops::ApproveInviteOutcome,
-    ) {
+    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
         let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
-
-        let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 600, false, true)
-            .await
+        let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
+        let mut state = owner_store
+            .load_pen_authority_log(&self.group_id)
+            .unwrap()
             .unwrap();
-        let secret = parse_invite_token(&inv.invite_token_oob).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
         let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
         let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
@@ -233,36 +238,144 @@ impl LivePenFixture {
         let dev_kem = HybridKemKeyPair::generate().unwrap();
         store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
-
-        let meta = InviteSubmissionMeta::new(handle, device_name, is_server).unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
-            self.owner_sk.public_key(),
-            inv.invite_id,
-            &dev_sk,
-            SigAlg::Ed25519,
-            dev_ek,
-            &meta,
+        let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
+        let wrap = wrap_gmk(
+            &gmk,
+            &dev_ek,
+            &self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            &dev_pk,
         )
         .unwrap();
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
+        let add = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: self.owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: dev_ek,
+                device_pop: pop,
+                is_host: is_server,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&self.owner_sk)
+        .unwrap();
+        state.apply_entry(add.clone(), None).unwrap();
         client
-            .submit_invite(
+            .append_entry(&self.owner_sk, &self.group_id, &add, None, &[])
+            .await
+            .unwrap();
+
+        let mut auto_cert_grant_id = None;
+        let mut auto_renew_enabled = false;
+        let mut new_auto_grant = None;
+        if is_server {
+            let now_unix = unix_now_secs();
+            let grant_id = GrantId::generate().unwrap();
+            let expires_at_unix =
+                now_unix.saturating_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
+            let ns1_grant_sig = sign_acme_root_grant(
+                &self.owner_sk,
                 &self.group_id,
-                &inv.invite_id,
-                &secret.submit_token(),
-                &cbor,
+                state.owner_epoch(),
+                &grant_id,
+                &dev_pk,
+                expires_at_unix,
+            );
+            let grant = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: self.owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: dev_pk,
+                    expires_at_unix,
+                    ns1_grant_sig,
+                }),
+            }
+            .sign(&self.owner_sk)
+            .unwrap();
+            state.apply_entry(grant.clone(), None).unwrap();
+            client
+                .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
+                .await
+                .unwrap();
+            auto_cert_grant_id = Some(grant_id);
+            if !opts.no_auto_renew {
+                auto_renew_enabled = true;
+                new_auto_grant = Some(AutoRenewGrantRecord {
+                    grant_id,
+                    host_pubkey: dev_pk,
+                    scope: AutoRenewScope::RootPen,
+                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
+                    last_renewed_at_unix: now_unix,
+                    expires_at_unix,
+                });
+            }
+        }
+
+        let mut dir = owner_rec.directory.clone().unwrap();
+        dir.members.insert(
+            dev_pk,
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: device_name.to_owned(),
+            },
+        );
+        let dir_seq = owner_rec.directory_seq + 1;
+        let signed_dir = hogman_dag::SignedDirectorySnapshot::sign(
+            &self.owner_sk,
+            self.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            dir_seq,
+            &gmk,
+            &dir,
+        )
+        .unwrap();
+        client
+            .put_directory(
+                &self.group_id,
+                &self.owner_sk,
+                &signed_dir.to_canonical_cbor().unwrap(),
             )
             .await
+            .unwrap();
+        owner_store.save_pen_authority_log(&state).unwrap();
+        owner_store
+            .mutate_pen_atomic(&self.group_id, |r| {
+                r.record_verified_authority_head(&state);
+                r.directory = Some(dir);
+                r.directory_seq = dir_seq;
+                if let Some(g) = new_auto_grant.clone() {
+                    r.auto_renew_grants.push(g);
+                }
+                Ok(())
+            })
             .unwrap();
 
         let mut dev_store = ClientStore::open(dev_dir.clone()).unwrap();
         let mut dev_rec = PenClientRecord::new_joined_pin(
             self.group_id,
-            owner_store.get_pen(&self.group_id).unwrap().genesis_hash,
+            owner_rec.genesis_hash,
             self.owner_sk.public_key(),
             dev_pk,
         );
@@ -271,27 +384,18 @@ impl LivePenFixture {
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        let prepared = prepare_approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            &inv.invite_id.to_hex(),
-            None,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let outcome =
-            commit_approve_invite_with_options(&mut owner_store, &owner_kc, &prepared, &opts, true)
-                .await
-                .unwrap();
-
         sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
             .await
             .unwrap();
 
-        (dev_dir, dev_pk, outcome)
+        (
+            dev_dir,
+            dev_pk,
+            ApproveInviteOutcome {
+                auto_cert_grant_id,
+                auto_renew_enabled,
+            },
+        )
     }
 
     async fn shutdown(self) {
@@ -301,19 +405,11 @@ impl LivePenFixture {
 }
 
 #[test]
-fn parse_pen_target_validates_root_subpen_and_rejects_malformed() {
+fn parse_pen_target_validates_pen_and_rejects_malformed() {
     assert_eq!(
         parse_pen_target("myfarm").unwrap(),
         PenTarget {
             pen_slug: "myfarm".to_owned(),
-            subpen_slug: None,
-        }
-    );
-    assert_eq!(
-        parse_pen_target("myfarm/dev").unwrap(),
-        PenTarget {
-            pen_slug: "myfarm".to_owned(),
-            subpen_slug: Some("dev".to_owned()),
         }
     );
     for bad in [
@@ -321,11 +417,11 @@ fn parse_pen_target_validates_root_subpen_and_rejects_malformed() {
         " ",
         "myfarm/",
         "/dev",
+        "myfarm/dev",
         "myfarm/dev/extra",
         "myfarm/dev ",
         " myfarm",
         "MYFARM",
-        "myfarm/DEV",
     ] {
         assert!(
             parse_pen_target(bad).is_err(),
@@ -559,9 +655,6 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
             LocalShareSpec {
                 slug: "plex".to_owned(),
                 fqdn: Some("plex--myfarm.pens.example".to_owned()),
-                subpen_slug: None,
-                subpen_id: None,
-                scope_salt: None,
                 kind: LocalShareKind::Web,
                 upstream_url: Some("http://127.0.0.1:32400/".to_owned()),
                 upstream_host: None,
@@ -580,9 +673,6 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
             LocalShareSpec {
                 slug: "files".to_owned(),
                 fqdn: Some("files--myfarm.pens.example".to_owned()),
-                subpen_slug: None,
-                subpen_id: None,
-                scope_salt: None,
                 kind: LocalShareKind::Folder,
                 upstream_url: None,
                 upstream_host: None,
@@ -601,9 +691,6 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
             LocalShareSpec {
                 slug: "mc".to_owned(),
                 fqdn: Some("mc--myfarm.pens.example".to_owned()),
-                subpen_slug: None,
-                subpen_id: None,
-                scope_salt: None,
                 kind: LocalShareKind::Game,
                 upstream_url: None,
                 upstream_host: None,
@@ -856,299 +943,6 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         .is_err()
     );
 
-    fx.shutdown().await;
-}
-
-#[tokio::test]
-async fn subpen_add_remove_handles_and_for_invite_no_implicit_subpen_inheritance() {
-    let fx = LivePenFixture::setup(false).await;
-    let (alice1_dir, alice1_pk, _) = fx
-        .enroll_device(
-            "alice1",
-            "alice",
-            "alice-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (_srv_dir, srv_pk, _) = fx
-        .enroll_device(
-            "srv",
-            "nas",
-            "nas-1",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        "dev",
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let target = parse_pen_target("myfarm/dev").unwrap();
-
-    // 1. Add personal handle `alice` -> added to Sub-Pen `dev`, 0 CertGrants issued.
-    let add_alice = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::MemberHandle("alice"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add_alice.added_devices, vec![alice1_pk]);
-    assert!(add_alice.issued_grants.is_empty());
-
-    // 2. #4665 §4: Enroll second device for `alice` via member-initiated `device add` WITHOUT
-    //    explicitly confirming Sub-Pen -> MUST NOT implicitly inherit existing Sub-Pens!
-    let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-    sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
-
-    let enroll_alice_device_add = |dev_name: &'static str, opts: ApproveCommitOptions| {
-        let alice1_dir = alice1_dir.clone();
-        let root_dir = fx._root.clone();
-        let owner_dir = fx.owner_dir.clone();
-        let group_id = fx.group_id;
-        let owner_pk = fx.owner_sk.public_key();
-        let reg_url = fx.reg_url.clone();
-        async move {
-            let mut a1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-            let a1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-            let dev_inv = create_device_add_invite(&mut a1_store, &a1_kc, "myfarm", 600, true)
-                .await
-                .unwrap();
-            let secret = parse_invite_token(&dev_inv.invite_token_oob).unwrap();
-            let dev_dir = root_dir.join(dev_name);
-            std::fs::create_dir_all(&dev_dir).unwrap();
-            let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
-            let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
-            let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &group_id);
-            let dev_pk = dev_sk.public_key();
-            let dev_kem = HybridKemKeyPair::generate().unwrap();
-            store_device_hybrid_kem(&dev_kc, group_id, &dev_kem).unwrap();
-            let dev_ek = dev_kem.public_key().unwrap();
-            let meta = InviteSubmissionMeta::new(
-                DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-                dev_name,
-                false,
-            )
-            .unwrap();
-            let mut o_store = ClientStore::open(owner_dir.clone()).unwrap();
-            let o_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-            let sub = InviteSubmission::create(
-                &secret,
-                group_id,
-                o_store.get_pen(&group_id).unwrap().genesis_hash,
-                owner_pk,
-                dev_inv.invite_id,
-                &dev_sk,
-                SigAlg::Ed25519,
-                dev_ek,
-                &meta,
-            )
-            .unwrap();
-            let client = RegistryClient::new(reg_url, true).unwrap();
-            let cbor = hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap();
-            client
-                .submit_invite(&group_id, &dev_inv.invite_id, &secret.submit_token(), &cbor)
-                .await
-                .unwrap();
-            let prepared = prepare_approve_invite(
-                &mut o_store,
-                &o_kc,
-                "myfarm",
-                &dev_inv.invite_id.to_hex(),
-                None,
-                false,
-                true,
-            )
-            .await
-            .unwrap();
-            let out =
-                commit_approve_invite_with_options(&mut o_store, &o_kc, &prepared, &opts, true)
-                    .await
-                    .unwrap();
-            (dev_pk, out)
-        }
-    };
-
-    let (alice2_pk, _) = enroll_alice_device_add(
-        "alice-phone",
-        ApproveCommitOptions {
-            add_to_subpens: Vec::new(),
-            no_auto_renew: false,
-        },
-    )
-    .await;
-    let state_after_a2 = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !state_after_a2
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&alice2_pk)),
-        "#4665 §4: device-add device MUST NOT implicitly inherit existing Sub-Pens"
-    );
-
-    // Enroll third device for `alice` WITH explicit confirmation of `sp.subpen_id`!
-    let (alice3_pk, out_a3) = enroll_alice_device_add(
-        "alice-tablet",
-        ApproveCommitOptions {
-            add_to_subpens: vec![sp.subpen_id],
-            no_auto_renew: false,
-        },
-    )
-    .await;
-    assert_eq!(out_a3.added_to_subpens, vec![sp.subpen_id]);
-    let state_after_a3 = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        state_after_a3
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&alice3_pk))
-    );
-
-    // 3. Add server `nas-1` explicitly via `--server` to `myfarm/dev` -> adds member + chains 90-day Sub-Pen CertGrant + auto-renew!
-    let add_nas = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add_nas.added_devices, vec![srv_pk]);
-    assert_eq!(add_nas.issued_grants.len(), 1);
-    assert!(add_nas.auto_renew_enabled);
-    let sp_grant_id = add_nas.issued_grants[0];
-
-    // Also issue an extra manual Sub-Pen grant via handle resolution (auto-loading scope_salt! Opt-in auto_renew=true).
-    let extra_grant = issue_cert_grant(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        "nas",
-        None,
-        30,
-        true,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(extra_grant.host_pubkey, srv_pk);
-    assert!(extra_grant.auto_renew_enabled);
-
-    // 4. Remove server `nas-1` via `--server` from `myfarm/dev` -> atomically revokes ALL active Sub-Pen grants + removes member + clears auto-renew!
-    let rm_nas = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rm_nas.removed_devices, vec![srv_pk]);
-    assert_eq!(rm_nas.revoked_grants.len(), 2);
-    assert!(rm_nas.revoked_grants.contains(&sp_grant_id));
-    assert!(rm_nas.revoked_grants.contains(&extra_grant.grant_id));
-
-    let state_after_rm = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !state_after_rm
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&srv_pk))
-    );
-    assert!(
-        !state_after_rm
-            .effective_active_grants()
-            .any(|(id, _)| *id == sp_grant_id),
-        "SubPenRemoveMember must invalidate sp_grant_id"
-    );
-    assert!(
-        !state_after_rm
-            .effective_active_grants()
-            .any(|(id, _)| *id == extra_grant.grant_id),
-        "SubPenRemoveMember must invalidate extra_grant"
-    );
-
-    // Owner's RootPen auto-renew for `nas` stays intact, while Sub-Pen auto-renew records are cleared!
-    let rec = owner_store.get_pen(&fx.group_id).unwrap();
-    assert!(
-        rec.auto_renew_grants
-            .iter()
-            .all(|g| matches!(g.scope, crate::state::AutoRenewScope::RootPen))
-    );
-
-    // 5. Revoke RootPen grant via `revoke_cert_grant` -> clears remaining RootPen auto-renew record!
-    let root_gid = rec.auto_renew_grants[0].grant_id;
-    let rev_out = revoke_cert_grant(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        &root_gid.to_hex(),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rev_out.grant_id, root_gid);
-    assert!(
-        owner_store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .is_empty()
-    );
-
-    // 6. Remove personal handle `alice` from `myfarm/dev` -> removes both member devices (alice1 & alice3).
-    let rm_alice = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::MemberHandle("alice"),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rm_alice.removed_devices.len(), 2);
-    assert!(rm_alice.removed_devices.contains(&alice1_pk));
-    assert!(rm_alice.removed_devices.contains(&alice3_pk));
-
-    let _ = fx.owner_dev_pk;
-    let _ = &fx.gmk;
     fx.shutdown().await;
 }
 
@@ -1538,255 +1332,6 @@ fn signal_hostd_sighup_requires_live_flock_and_refuses_stale_recycled_pid() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[tokio::test]
-async fn subpen_remove_handle_is_idempotent_after_grant_revocation_and_reports_partial_failure() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    let fx = LivePenFixture::setup(false).await;
-    let (_srv_dir, srv_pk, _) = fx
-        .enroll_device(
-            "srv",
-            "nas",
-            "nas-1",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        "ops",
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let target = parse_pen_target("myfarm/ops").unwrap();
-
-    // 1. Add server `nas-1` via `--server` to `myfarm/ops` -> becomes member + gets 90d Sub-Pen CertGrant + auto-renew.
-    let added = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(added.added_devices, vec![srv_pk]);
-    assert_eq!(added.issued_grants.len(), 1);
-    let first_grant_id = added.issued_grants[0];
-
-    // Manually revoke the server's Sub-Pen grant BEFORE calling `subpen_remove_target`!
-    let _ = revoke_cert_grant(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        &first_grant_id.to_hex(),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-
-    // Re-running `subpen_remove_target` when 0 active Sub-Pen grants remain MUST succeed cleanly
-    // and still complete `SubPenRemoveMember`!
-    let rm_idempotent = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        true,
-    )
-    .await
-    .expect("subpen_remove_target must succeed idempotently when grants are already revoked");
-    assert!(rm_idempotent.revoked_grants.is_empty());
-    assert_eq!(rm_idempotent.removed_devices, vec![srv_pk]);
-    let state_after_idem = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !state_after_idem
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&srv_pk)),
-        "SubPenRemoveMember must complete cleanly when grant was already revoked"
-    );
-
-    // 2. Re-add `nas-1` to `myfarm/ops`, then simulate transient 503 on the single atomic
-    //    `SubPenRemoveMember` POST and prove retry atomically removes membership + revokes grant!
-    let re_added = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(re_added.issued_grants.len(), 1);
-    let second_grant_id = re_added.issued_grants[0];
-
-    let upstream_addr = fx.reg_url.socket_addrs(|| Some(80)).unwrap()[0];
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let post_count = Arc::new(AtomicUsize::new(0));
-    let post_count_srv = Arc::clone(&post_count);
-    let proxy_task = tokio::spawn(async move {
-        while let Ok((mut client_sock, _)) = proxy_listener.accept().await {
-            let counter = Arc::clone(&post_count_srv);
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp_buf = [0u8; 4096];
-                let header_end = loop {
-                    let n = match client_sock.read(&mut tmp_buf).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => n,
-                    };
-                    buf.extend_from_slice(&tmp_buf[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                let is_post = headers_str.starts_with("POST ");
-                let content_len: usize = headers_str
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        if k.eq_ignore_ascii_case("content-length") {
-                            v.trim().parse().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                while buf.len() < header_end + content_len {
-                    let n = match client_sock.read(&mut tmp_buf).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => n,
-                    };
-                    buf.extend_from_slice(&tmp_buf[..n]);
-                }
-
-                if is_post && counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\nConnection: close\r\n\r\ninjected failure\n";
-                    let _ = client_sock.write_all(resp.as_bytes()).await;
-                    let _ = client_sock.shutdown().await;
-                    return;
-                }
-
-                let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
-                    return;
-                };
-                let rewritten_headers =
-                    headers_str.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
-                let _ = upstream.write_all(rewritten_headers.as_bytes()).await;
-                let _ = upstream.write_all(&buf[header_end..]).await;
-                let _ = tokio::io::copy(&mut upstream, &mut client_sock).await;
-                let _ = client_sock.shutdown().await;
-            });
-        }
-    });
-
-    let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
-    owner_store
-        .mutate_pen_atomic(&fx.group_id, |r| {
-            r.registry_url = proxy_url;
-            Ok(())
-        })
-        .unwrap();
-
-    let _transient_err = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        true,
-    )
-    .await
-    .expect_err("injected 503 on SubPenRemoveMember must fail cleanly");
-
-    // Neither membership nor grant should be partially altered on failure!
-    let state_after_fail = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !state_after_fail.revoked_grants().contains(&second_grant_id),
-        "failed atomic SubPenRemoveMember must not leave partially revoked grants"
-    );
-    assert!(
-        state_after_fail
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&srv_pk)),
-        "member must still be present after SubPenRemoveMember failed"
-    );
-
-    owner_store
-        .mutate_pen_atomic(&fx.group_id, |r| {
-            r.registry_url = fx.reg_url.clone();
-            Ok(())
-        })
-        .unwrap();
-    let rm_retry = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-1"),
-        false,
-        true,
-    )
-    .await
-    .expect("re-running subpen_remove_target after transient failure must complete cleanly");
-    assert_eq!(rm_retry.revoked_grants, vec![second_grant_id]);
-    assert_eq!(rm_retry.removed_devices, vec![srv_pk]);
-    let state_final = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !state_final
-            .effective_active_grants()
-            .any(|(id, _)| *id == second_grant_id),
-        "SubPenRemoveMember must invalidate second_grant_id"
-    );
-    assert!(
-        !state_final
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&srv_pk))
-    );
-    assert!(
-        !owner_store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .iter()
-            .any(|g| g.grant_id == second_grant_id)
-    );
-
-    proxy_task.abort();
-    fx.shutdown().await;
-}
-
 /// Simple scripted IO helper for testing CLI `sync` and `kick` formatting/prompts inside ops tests.
 struct OpsScriptedIo {
     answers: std::collections::VecDeque<String>,
@@ -1819,94 +1364,29 @@ impl crate::cli::ApprovePromptIo for OpsScriptedIo {
 }
 
 impl LivePenFixture {
-    /// Adds a secondary device to an existing enrolled member via the real v0.2.2 `device add`
-    /// flow (`create_device_add_invite` -> `submit_invite` -> owner `approve`).
     async fn enroll_additional_device(
         &self,
         requester_dir: &std::path::Path,
         name: &str,
         device_name: &str,
-    ) -> (
-        PathBuf,
-        hogman_dag::Ed25519PublicKey,
-        crate::ops::ApproveInviteOutcome,
-    ) {
-        // Ensure requester is synced so it has the latest verified directory (`owner_ek`).
-        {
-            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
-            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
-            let _ = sync_pen_once(&mut req_store, &req_kc, "myfarm", None, false, true)
-                .await
-                .unwrap();
-        }
-        let dev_add_inv = {
-            let mut req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
-            let req_kc = LocalFileKeychain::open(requester_dir.join("keys")).unwrap();
-            create_device_add_invite(&mut req_store, &req_kc, "myfarm", 600, true)
-                .await
-                .unwrap()
-        };
-        let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
-        let dev_dir = self._root.join(name);
-        std::fs::create_dir_all(&dev_dir).unwrap();
-        let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
-        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
-        let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
-        let dev_pk = dev_sk.public_key();
-        let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
-        let meta =
-            InviteSubmissionMeta::new(DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER, device_name, false)
-                .unwrap();
-        let sub = InviteSubmission::create(
-            &secret,
-            self.group_id,
-            self.registry
-                .authority_state(self.group_id)
-                .unwrap()
-                .genesis_hash(),
-            self.owner_sk.public_key(),
-            dev_add_inv.invite_id,
-            &dev_sk,
-            SigAlg::Ed25519,
-            dev_kem.public_key().unwrap(),
-            &meta,
-        )
-        .unwrap();
-        RegistryClient::new(self.reg_url.clone(), true)
-            .unwrap()
-            .submit_invite(
-                &self.group_id,
-                &dev_add_inv.invite_id,
-                &secret.submit_token(),
-                &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
-        let prepared = prepare_approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            "myfarm",
-            &dev_add_inv.invite_id.to_hex(),
-            None,
+    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
+        let req_store = ClientStore::open(requester_dir.to_path_buf()).unwrap();
+        let req_rec = req_store.get_pen(&self.group_id).unwrap();
+        let handle = req_rec
+            .directory
+            .as_ref()
+            .and_then(|d| d.members.get(&req_rec.device_pubkey))
+            .map(|p| p.handle.clone())
+            .expect("requester handle in directory");
+        self.enroll_device(
+            name,
+            &handle,
+            device_name,
             false,
-            true,
+            None,
+            ApproveCommitOptions::default(),
         )
         .await
-        .unwrap();
-        let out = commit_approve_invite_with_options(
-            &mut owner_store,
-            &owner_kc,
-            &prepared,
-            &ApproveCommitOptions::default(),
-            true,
-        )
-        .await
-        .unwrap();
-        (dev_dir, dev_pk, out)
     }
 }
 
@@ -2168,123 +1648,6 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
     let st_end = fx.registry.authority_state(fx.group_id).unwrap();
     assert!(st_end.active_devices().contains_key(&fx.owner_dev_pk));
     assert!(!st_end.active_devices().contains_key(&owner2_pk));
-
-    fx.shutdown().await;
-}
-
-/// S2: `subpen remove <pen/subpen> <handle>` MUST remove BOTH personal AND server devices of
-/// `<handle>` currently in `subpen_members[subpen_id]`, invalidate the server's Sub-Pen CertGrant,
-/// and clear matching `auto_renew_grants` (while `subpen add <pen/subpen> <handle>` stays personal-only).
-#[tokio::test]
-async fn s2_subpen_remove_handle_removes_both_personal_and_server_devices_and_invalidates_grants() {
-    let fx = LivePenFixture::setup(false).await;
-    let (laptop_dir, laptop_pk, _) = fx
-        .enroll_device(
-            "alice-laptop",
-            "alice",
-            "alice-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (_nas_dir, nas_pk, _) = fx
-        .enroll_additional_device(&laptop_dir, "alice-nas", "alice-nas")
-        .await;
-
-    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-
-    // Promote alice-nas to server.
-    let _ = crate::ops::server_enable(&mut store, &kc, "myfarm", nas_pk, false, true)
-        .await
-        .unwrap();
-    let sp = create_subpen(&mut store, &kc, "myfarm", "media", None, false, true)
-        .await
-        .unwrap();
-    let target = PenTarget {
-        pen_slug: "myfarm".to_owned(),
-        subpen_slug: Some("media".to_owned()),
-    };
-
-    // 1. `subpen add myfarm/media alice` MUST add ONLY personal laptop (zero CertGrants!).
-    let add_alice = subpen_add_target(
-        &mut store,
-        &kc,
-        &target,
-        SubpenTargetSelector::MemberHandle("alice"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add_alice.added_devices, vec![laptop_pk]);
-    assert!(add_alice.issued_grants.is_empty());
-
-    // 2. Explicitly add alice's NAS server to `myfarm/media` (issues Sub-Pen CertGrant + auto-renew).
-    let add_nas = subpen_add_target(
-        &mut store,
-        &kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("alice-nas"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add_nas.added_devices, vec![nas_pk]);
-    assert_eq!(add_nas.issued_grants.len(), 1);
-    let nas_sp_grant_id = add_nas.issued_grants[0];
-
-    // 3. S2: `subpen remove myfarm/media alice` MUST remove BOTH laptop AND NAS from subpen_members,
-    //    invalidate NAS's Sub-Pen CertGrant, and clear NAS's Sub-Pen auto-renew entry!
-    let rm_alice = subpen_remove_target(
-        &mut store,
-        &kc,
-        &target,
-        SubpenTargetSelector::MemberHandle("alice"),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(rm_alice.removed_devices.contains(&laptop_pk));
-    assert!(rm_alice.removed_devices.contains(&nas_pk));
-    assert_eq!(rm_alice.removed_devices.len(), 2);
-    assert!(rm_alice.revoked_grants.contains(&nas_sp_grant_id));
-
-    let st_after = fx.registry.authority_state(fx.group_id).unwrap();
-    let members = st_after.subpen_members().get(&sp.subpen_id);
-    assert!(!members.is_some_and(|s| s.contains(&laptop_pk)));
-    assert!(!members.is_some_and(|s| s.contains(&nas_pk)));
-    assert!(
-        st_after.active_grants().get(&nas_sp_grant_id).is_none(),
-        "N2/S2: removing member handle from Sub-Pen must explicitly remove NAS's Sub-Pen CertGrant from active_grants"
-    );
-    assert!(
-        st_after.revoked_grants().contains(&nas_sp_grant_id),
-        "N2/S2: removing member handle from Sub-Pen must permanently record NAS's Sub-Pen CertGrant in revoked_grants"
-    );
-    assert!(
-        st_after.acme_grant_proof_bundle(&nas_sp_grant_id).is_err(),
-        "N2/S2: revoked Sub-Pen CertGrant must fail acme_grant_proof_bundle"
-    );
-    assert!(
-        !st_after
-            .effective_active_grants()
-            .any(|(id, _)| *id == nas_sp_grant_id)
-    );
-    assert!(
-        !store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .iter()
-            .any(|g| g.grant_id == nas_sp_grant_id),
-        "S2: Sub-Pen auto_renew_grants for alice's NAS must be cleared"
-    );
 
     fx.shutdown().await;
 }
@@ -2731,170 +2094,6 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
     registry2.shutdown().await;
 }
 
-/// Lows:
-/// 1. `approve` for a member device-add invite includes `stolen_device_warning: Some(...)` while
-///    a standard invite leaves `stolen_device_warning: None`.
-/// 2. `verify_device_add_item` rejects envelopes with `expires_at_unix > now + MAX_INVITE_TTL_SECS`
-///    or `<= now`.
-#[tokio::test]
-async fn low_device_add_approve_includes_stolen_device_warning_and_enforces_expiry_ttl_cap() {
-    let fx = LivePenFixture::setup(false).await;
-    let (alice1_dir, alice1_pk, std_approve_out) = fx
-        .enroll_device(
-            "alice1",
-            "alice",
-            "alice-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    assert!(
-        std_approve_out.stolen_device_warning.is_none(),
-        "standard owner invite must not carry stolen_device_warning"
-    );
-
-    // Sync alice1 so it learns owner_ek and can initiate `device add`.
-    {
-        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-        let _ = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
-            .await
-            .unwrap();
-    }
-
-    // 1. Real device-add flow -> `commit_approve_invite_with_options` MUST set `stolen_device_warning`!
-    let dev_add_inv = {
-        let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-        create_device_add_invite(&mut s1, &kc1, "myfarm", 600, true)
-            .await
-            .unwrap()
-    };
-    let secret = parse_invite_token(&dev_add_inv.invite_token_oob).unwrap();
-    let alice2_dir = fx._root.join("alice2-devadd");
-    std::fs::create_dir_all(&alice2_dir).unwrap();
-    let alice2_kc = LocalFileKeychain::open(alice2_dir.join("keys")).unwrap();
-    let alice2_seed = load_or_init_master_seed(&alice2_kc).unwrap();
-    let alice2_sk = hogman_dag::derive_pen_transport_key(&alice2_seed, &fx.group_id);
-    let alice2_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&alice2_kc, fx.group_id, &alice2_kem).unwrap();
-    let meta = InviteSubmissionMeta::new(
-        DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-        "alice-phone",
-        false,
-    )
-    .unwrap();
-    let sub = InviteSubmission::create(
-        &secret,
-        fx.group_id,
-        fx.registry
-            .authority_state(fx.group_id)
-            .unwrap()
-            .genesis_hash(),
-        fx.owner_sk.public_key(),
-        dev_add_inv.invite_id,
-        &alice2_sk,
-        SigAlg::Ed25519,
-        alice2_kem.public_key().unwrap(),
-        &meta,
-    )
-    .unwrap();
-    RegistryClient::new(fx.reg_url.clone(), true)
-        .unwrap()
-        .submit_invite(
-            &fx.group_id,
-            &dev_add_inv.invite_id,
-            &secret.submit_token(),
-            &hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let prepared = prepare_approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        &dev_add_inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let approved = commit_approve_invite_with_options(
-        &mut owner_store,
-        &owner_kc,
-        &prepared,
-        &ApproveCommitOptions::default(),
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(
-        approved.stolen_device_warning.is_some(),
-        "device-add approve JSON outcome MUST include stolen_device_warning"
-    );
-
-    // 2. Envelope expiry cap (`expires_at_unix > now + MAX_INVITE_TTL_SECS`) rejected fail-closed!
-    let now = unix_now_secs();
-    let owner_kem = crate::ops::load_owner_kem_keypair(&owner_kc, fx.group_id).unwrap();
-    let owner_ek = owner_kem.public_key().unwrap();
-    let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_ek).unwrap();
-    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
-    let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
-    let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &fx.group_id);
-    assert_eq!(alice1_sk.public_key(), alice1_pk);
-
-    let bad_secrets = hogman_dag::DeviceAddOwnerSecrets {
-        bind_key: *secret.bind_key().as_bytes(),
-        invite_meta_key: secret.meta_key(),
-    };
-    let oversized_env = hogman_dag::seal_device_add_envelope(
-        &bad_secrets,
-        &owner_ek,
-        &owner_ek_hash,
-        fx.group_id,
-        1,
-        dev_add_inv.invite_id,
-        &alice1_sk,
-        now + hogman_dag::MAX_INVITE_TTL_SECS + 3_600,
-    )
-    .unwrap();
-    let bad_item = crate::registry_client::PendingDeviceAddInviteItem {
-        invite_id: dev_add_inv.invite_id,
-        requester_device_pubkey: alice1_pk,
-        sealed_device_add_envelope_cbor: hogman_dag::CanonicalCbor::to_canonical_cbor(
-            &oversized_env,
-        )
-        .unwrap(),
-        step2_submission_cbor: Some(hogman_dag::CanonicalCbor::to_canonical_cbor(&sub).unwrap()),
-        expires_at_unix: now + 600,
-    };
-    let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
-    let state = owner_store
-        .load_pen_authority_log(&fx.group_id)
-        .unwrap()
-        .unwrap();
-    let dir = rec.directory.as_ref().unwrap();
-    let cap_err = match crate::ops::approve::verify_device_add_item(
-        &rec, &state, dir, &owner_kem, &bad_item, now,
-    ) {
-        Ok(_) => {
-            panic!("device-add envelope exceeding MAX_INVITE_TTL_SECS must be rejected fail-closed")
-        }
-        Err(err) => err,
-    };
-    assert!(
-        cap_err.to_string().contains("exceeds maximum TTL"),
-        "expected TTL cap error, got: {cap_err}"
-    );
-
-    fx.shutdown().await;
-}
-
 /// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
 /// BEFORE POSTing `RotateOwner`, leaves active keys untouched if POST fails, and promotes + clears
 /// pending slots only on accept!
@@ -3223,143 +2422,6 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
             .as_deref(),
         Some("otherpen")
     );
-
-    fx.shutdown().await;
-}
-
-/// N2 regression: `subpen add --server -> subpen remove -> subpen add --server` MUST emit an
-/// explicit `LogOp::RevokeGrant` on removal so the OLD `grant_id` permanently fails
-/// `acme_grant_proof_bundle` even after the server is re-added to the Sub-Pen (for BOTH
-/// `--server <device>` AND `<handle>` removal paths).
-#[tokio::test]
-async fn n2_subpen_remove_explicitly_revokes_grants_preventing_reactivation_on_readd() {
-    let fx = LivePenFixture::setup(false).await;
-    let (_srv_dir, srv_pk, _) = fx
-        .enroll_device(
-            "nas",
-            "alice",
-            "nas-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        "media",
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let target = PenTarget {
-        pen_slug: "myfarm".to_owned(),
-        subpen_slug: Some("media".to_owned()),
-    };
-
-    // 1. Add server -> capture `old_grant_id`, verify `acme_grant_proof_bundle` succeeds.
-    let add1 = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-box"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add1.issued_grants.len(), 1);
-    let old_grant_id = add1.issued_grants[0];
-    let st_add1 = fx.registry.authority_state(fx.group_id).unwrap();
-    st_add1
-        .acme_grant_proof_bundle(&old_grant_id)
-        .expect("freshly issued Sub-Pen grant must produce valid ACME proof bundle");
-
-    // 2. Remove via `--server` -> explicit RevokeGrant permanently revokes `old_grant_id`!
-    let rm1 = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-box"),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rm1.removed_devices, vec![srv_pk]);
-    assert_eq!(rm1.revoked_grants, vec![old_grant_id]);
-    let st_rm1 = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(st_rm1.revoked_grants().contains(&old_grant_id));
-    assert!(st_rm1.active_grants().get(&old_grant_id).is_none());
-    assert!(st_rm1.acme_grant_proof_bundle(&old_grant_id).is_err());
-
-    // 3. Re-add the exact same server -> OLD `old_grant_id` MUST STILL fail `acme_grant_proof_bundle`!
-    let add2 = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-box"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add2.issued_grants.len(), 1);
-    let second_grant_id = add2.issued_grants[0];
-    assert_ne!(old_grant_id, second_grant_id);
-    let st_add2 = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(
-        st_add2.acme_grant_proof_bundle(&old_grant_id).is_err(),
-        "N2: old Sub-Pen grant MUST stay permanently invalid after server is re-added"
-    );
-    st_add2
-        .acme_grant_proof_bundle(&second_grant_id)
-        .expect("new Sub-Pen grant must produce valid ACME proof bundle");
-
-    // 4. Remove via `<handle>` -> re-add server -> `second_grant_id` ALSO permanently fails!
-    let rm2 = subpen_remove_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::MemberHandle("alice"),
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rm2.removed_devices, vec![srv_pk]);
-    assert_eq!(rm2.revoked_grants, vec![second_grant_id]);
-
-    let add3 = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-box"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    let third_grant_id = add3.issued_grants[0];
-    let st_add3 = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(st_add3.acme_grant_proof_bundle(&old_grant_id).is_err());
-    assert!(
-        st_add3.acme_grant_proof_bundle(&second_grant_id).is_err(),
-        "N2: handle-removed Sub-Pen grant MUST stay permanently invalid after re-add"
-    );
-    st_add3
-        .acme_grant_proof_bundle(&third_grant_id)
-        .expect("third Sub-Pen grant must be valid");
-    let _ = sp;
 
     fx.shutdown().await;
 }
@@ -4308,19 +3370,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
 async fn low_v021_joiner_device_name_error_and_kick_all_fails_closed_on_missing_owner_handle() {
     use hogman_dag::{CanonicalCbor, SignedDirectorySnapshot};
 
-    // 1. Actionable v0.2.1 joiner submission device-name errors (invalid chars AND non-canonical case).
-    for bad_name in ["Alice's MacBook Pro", "My-Laptop"] {
-        let err = crate::ops::approve::validate_owner_ingested_device_name(bad_name)
-            .expect_err("non-v0.2.2 device name must fail closed");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("does not meet v0.2.2 naming rules (lowercase letters, digits, hyphens, max 32 chars)")
-                && msg.contains("ask them to upgrade Hogman or re-join with --device-name <name>"),
-            "expected actionable v0.2.1 joiner error for {bad_name:?}, got: {msg}"
-        );
-    }
-
-    // 2. `kick --all` MUST fail closed when owner's own handle is missing from the directory!
+    // 1. `kick --all` MUST fail closed when owner's own handle is missing from the directory!
     let fx = LivePenFixture::setup(false).await;
     let (a1_dir, _a1_pk, _) = fx
         .enroll_device(
@@ -4849,332 +3899,6 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         !rec_after_kick.notified_member_devices.contains(&alice2_pk),
         "Low 1: revoked device pubkey must be pruned from notified_member_devices"
     );
-
-    fx.shutdown().await;
-}
-
-/// Low 3 regression: `subpen add --server` scans raw `state.active_grants()` and explicitly
-/// revokes any stray raw `(host, subpen)` grant (e.g. v0.2.1 pattern on a non-member host) before
-/// adding membership and issuing a fresh grant so re-add never revives a stale raw grant.
-#[tokio::test]
-async fn low3_subpen_add_server_revokes_stray_raw_subpen_grants_before_readd() {
-    use hogman_dag::{CertGrantScope, GrantId, IssueCertGrantOp, sign_acme_subpen_grant};
-
-    let fx = LivePenFixture::setup(false).await;
-    let (_srv_dir, srv_pk, _) = fx
-        .enroll_device(
-            "nas1",
-            "ops",
-            "nas-legacy",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-    let sp = create_subpen(
-        &mut owner_store,
-        &owner_kc,
-        "myfarm",
-        "ops",
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-
-    // Simulate a stray raw Sub-Pen CertGrant on non-member host `nas-legacy` (v0.2.1 pattern).
-    let st_before = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(
-        !st_before
-            .subpen_members()
-            .get(&sp.subpen_id)
-            .is_some_and(|s| s.contains(&srv_pk)),
-        "host must not yet be a member of Sub-Pen 'ops'"
-    );
-    let stray_grant_id = GrantId::generate().unwrap();
-    let stray_expires = unix_now_secs() + 90 * 86_400;
-    let stray_sig = sign_acme_subpen_grant(
-        &fx.owner_sk,
-        &fx.group_id,
-        st_before.owner_epoch(),
-        &stray_grant_id,
-        &srv_pk,
-        &sp.dns_scope_commit,
-        stray_expires,
-    );
-    let stray_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: fx.group_id,
-        seq: st_before.head_seq() + 1,
-        prev_hash: st_before.head_hash(),
-        owner_epoch: st_before.owner_epoch(),
-        recovery_epoch: st_before.recovery_epoch(),
-        author: fx.owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: stray_grant_id,
-            host_pubkey: srv_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: sp.subpen_id,
-                dns_scope_commit: sp.dns_scope_commit,
-            },
-            expires_at_unix: stray_expires,
-            ns1_grant_sig: stray_sig,
-        }),
-    }
-    .sign(&fx.owner_sk)
-    .unwrap();
-    RegistryClient::new(fx.reg_url.clone(), true)
-        .unwrap()
-        .append_entry(&fx.owner_sk, &fx.group_id, &stray_entry, None, &[])
-        .await
-        .unwrap();
-
-    let st_with_stray = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(
-        st_with_stray.active_grants().contains_key(&stray_grant_id),
-        "stray raw Sub-Pen grant must exist in raw active_grants before subpen add"
-    );
-
-    // Run `subpen add --server` -> MUST explicitly revoke `stray_grant_id` and issue a fresh grant!
-    let target = parse_pen_target("myfarm/ops").unwrap();
-    let add_out = subpen_add_target(
-        &mut owner_store,
-        &owner_kc,
-        &target,
-        SubpenTargetSelector::ServerDevice("nas-legacy"),
-        false,
-        false,
-        true,
-    )
-    .await
-    .expect("subpen add --server must succeed while revoking stray raw grant");
-    assert_eq!(add_out.added_devices, vec![srv_pk]);
-    assert_eq!(add_out.issued_grants.len(), 1);
-    let new_grant_id = add_out.issued_grants[0];
-    assert_ne!(new_grant_id, stray_grant_id);
-
-    let st_after = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(
-        st_after.revoked_grants().contains(&stray_grant_id),
-        "Low 3: stray raw grant MUST be explicitly revoked in Layer-0"
-    );
-    assert!(
-        !st_after.active_grants().contains_key(&stray_grant_id),
-        "Low 3: stray raw grant MUST be removed from active_grants"
-    );
-    assert!(
-        st_after.acme_grant_proof_bundle(&stray_grant_id).is_err(),
-        "Low 3: stray raw grant MUST NOT produce a valid ACME proof bundle"
-    );
-    st_after
-        .acme_grant_proof_bundle(&new_grant_id)
-        .expect("Low 3: newly issued Sub-Pen grant must be active and valid");
-
-    fx.shutdown().await;
-}
-
-/// Low 4 regression: legacy v0.2.1 invite submissions with non-canonical device names remain
-/// visible in `list_verified_pending_approvals` and interactive `hogman approve` with actionable
-/// upgrade guidance, while refusing approval via interactive mode, verify code, `--device`,
-/// `--invite-id`, and direct commit.
-#[tokio::test]
-async fn low4_legacy_v021_non_canonical_device_name_visible_in_pending_list_and_refused() {
-    use hogman_dag::{
-        CanonicalCbor, InviteSecret, InviteSubmission, InviteSubmissionMeta,
-        derive_invite_verify_code, format_verify_code,
-    };
-
-    let fx = LivePenFixture::setup(false).await;
-    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
-
-    let inv = create_invite(&mut owner_store, &owner_kc, "myfarm", 3600, false, true)
-        .await
-        .unwrap();
-    let secret = InviteSecret::from_token_string(&inv.invite_token_oob).unwrap();
-
-    // Simulate a legacy v0.2.1 joiner submitting a non-canonical device_name ("Bob's MacBook Pro").
-    let bob_sk = Ed25519SecretKey::generate().unwrap();
-    let bob_pk = bob_sk.public_key();
-    let bob_kem = HybridKemKeyPair::generate().unwrap();
-    let bob_ek = bob_kem.public_key().unwrap();
-    let legacy_meta = InviteSubmissionMeta {
-        handle: "bob".to_owned(),
-        device_name: "Bob's MacBook Pro".to_owned(),
-        requested_server: false,
-    };
-    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
-    let submission = InviteSubmission::create(
-        &secret,
-        fx.group_id,
-        owner_rec.genesis_hash,
-        owner_rec.genesis_pk_owner,
-        inv.invite_id,
-        &bob_sk,
-        SigAlg::Ed25519,
-        bob_ek,
-        &legacy_meta,
-    )
-    .unwrap();
-    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
-    reg_client
-        .submit_invite(
-            &fx.group_id,
-            &inv.invite_id,
-            &secret.submit_token(),
-            &submission.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // 1. `list_verified_pending_approvals` MUST keep the submission visible with the exact reason!
-    let listed =
-        crate::ops::list_verified_pending_approvals(&mut owner_store, &owner_kc, "myfarm", true)
-            .await
-            .unwrap();
-    assert_eq!(
-        listed.len(),
-        1,
-        "Low 4: legacy v0.2.1 submission must not be silently dropped"
-    );
-    assert_eq!(listed[0].handle, "bob");
-    assert_eq!(listed[0].device_name, "Bob's MacBook Pro");
-    assert_eq!(
-        listed[0].unapprovable_reason.as_deref(),
-        Some(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON)
-    );
-
-    // 2. Direct `commit_approve_invite_with_options` MUST refuse to approve it!
-    let commit_err = crate::ops::commit_approve_invite_with_options(
-        &mut owner_store,
-        &owner_kc,
-        &listed[0],
-        &ApproveCommitOptions::default(),
-        true,
-    )
-    .await
-    .expect_err("Low 4: committing a non-approvable legacy submission must fail closed");
-    assert!(
-        commit_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected commit error: {commit_err}"
-    );
-
-    // 3. Interactive `hogman approve` listing MUST display the submission with actionable guidance
-    //    and refuse approval!
-    let mut interactive_io = OpsScriptedIo::new([]);
-    let interactive_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        true,
-        &mut interactive_io,
-    )
-    .await
-    .expect_err("Low 4: interactive approve with only legacy submission must refuse approval");
-    assert!(
-        interactive_io.output.contains("Bob's MacBook Pro")
-            && interactive_io
-                .output
-                .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "Low 4: interactive pending list must show legacy submission and guidance, got:\n{}",
-        interactive_io.output
-    );
-    assert!(
-        interactive_err.to_string().contains("no approvable"),
-        "unexpected interactive error: {interactive_err}"
-    );
-
-    // 4. Targeting by verify code, `--device`, or `--invite-id` MUST all refuse approval!
-    let code = derive_invite_verify_code(&secret.bind_key(), &bob_pk, "bob", false);
-    let mut code_io = OpsScriptedIo::new([]);
-    let code_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        Some(format_verify_code(code)),
-        None,
-        None,
-        None,
-        true,
-        false,
-        false,
-        &mut code_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by verify code must fail closed");
-    assert!(
-        code_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected code error: {code_err}"
-    );
-
-    let mut dev_io = OpsScriptedIo::new([]);
-    let dev_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        None,
-        None,
-        Some(bob_pk.to_hex()),
-        None,
-        true,
-        false,
-        false,
-        &mut dev_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by --device must fail closed");
-    assert!(
-        dev_err
-            .to_string()
-            .contains(crate::ops::LEGACY_DEVICE_NAME_UNAPPROVABLE_REASON),
-        "unexpected --device error: {dev_err}"
-    );
-
-    let mut inv_io = OpsScriptedIo::new([]);
-    let inv_err = crate::cli::execute_approve_with_io(
-        &fx.owner_dir,
-        true,
-        false,
-        "myfarm".to_owned(),
-        Some(format_verify_code(code)),
-        Some(inv.invite_id.to_hex()),
-        None,
-        None,
-        true,
-        false,
-        false,
-        &mut inv_io,
-    )
-    .await
-    .expect_err("Low 4: targeting legacy submission by --invite-id must fail closed");
-    assert!(
-        inv_err.to_string().contains("v0.2.2 naming rules"),
-        "unexpected --invite-id error: {inv_err}"
-    );
-
-    // Confirm Bob was NEVER added to Layer-0 active_devices.
-    let st_final = fx.registry.authority_state(fx.group_id).unwrap();
-    assert!(!st_final.active_devices().contains_key(&bob_pk));
 
     fx.shutdown().await;
 }

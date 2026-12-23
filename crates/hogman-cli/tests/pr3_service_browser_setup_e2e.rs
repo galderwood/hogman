@@ -6,12 +6,8 @@
 //!   and `.v2` manifest origins BEFORE touching the daemon socket or stdout.
 //! - Pure V2 `hogman browser-setup` + `hogman service` post-enrollment auto-setup and
 //!   non-fatal fallbacks in isolated `TempDir`s (never touching host `~/Library` or `~/.config`).
-//! - `hogman join` hardcoded compiled-in official Chrome Web Store & Firefox Add-ons hints
-//!   (personal device only; omitted on `hogman join --server`).
 
 #![forbid(unsafe_code)]
-
-mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,18 +15,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use common::mock_registry::MockRegistry;
 use hogman_cli::browser_setup::{
     BrowserPlatform, BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup,
 };
 use hogman_cli::cli::run_post_enrollment_setup;
 use hogman_cli::native_host::{
     AllowedOrigins, NativeHostSnapshot, NativePenEntry, OFFICIAL_CHROME_EXTENSION_IDS,
-    OFFICIAL_CHROME_WEB_STORE_URL, OFFICIAL_FIREFOX_ADDONS_URL, OFFICIAL_FIREFOX_EXTENSION_IDS,
-    read_native_frame, write_native_frame,
+    OFFICIAL_FIREFOX_EXTENSION_IDS, read_native_frame, write_native_frame,
 };
 use hogman_cli::service::{CmdOutput, CommandRunner, ServiceEnv, ServicePlatform};
 
@@ -211,21 +204,28 @@ async fn multicall_hogman_native_host_symlink_enforces_official_origins_and_serv
         .expect("timeout waiting for native-host Firefox reply")
         .expect("read frame")
         .expect("some frame");
-    let ff_decoded: NativeHostSnapshot = serde_json::from_slice(&ff_reply).expect("decode snapshot");
+    let ff_decoded: NativeHostSnapshot =
+        serde_json::from_slice(&ff_reply).expect("decode snapshot");
     assert_eq!(ff_decoded, expected_snap);
     drop(ff_stdin);
     let ff_status = tokio::time::timeout(Duration::from_secs(5), ff_child.wait())
         .await
         .expect("timeout waiting for Firefox child exit")
         .expect("wait");
-    assert!(ff_status.success(), "Firefox native-host exited with {ff_status}");
+    assert!(
+        ff_status.success(),
+        "Firefox native-host exited with {ff_status}"
+    );
 
     // 3. Unauthorized origins MUST fail closed immediately with non-zero exit & zero stdout!
     let bad_invocations: Vec<Vec<String>> = vec![
         vec![],
         vec!["chrome-extension://*/".to_owned()],
         vec!["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_owned()],
-        vec![format!("chrome-extension://{}", OFFICIAL_CHROME_EXTENSION_IDS[0])],
+        vec![format!(
+            "chrome-extension://{}",
+            OFFICIAL_CHROME_EXTENSION_IDS[0]
+        )],
         vec![format!(
             "chrome-extension://{}/extra",
             OFFICIAL_CHROME_EXTENSION_IDS[0]
@@ -306,142 +306,6 @@ async fn multicall_hogman_native_host_symlink_enforces_official_origins_and_serv
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[tokio::test]
-async fn hogman_join_prints_hardcoded_official_extension_store_urls_for_personal_devices_only() {
-    let tmp = make_temp_dir("join-hint");
-    let owner_dir = tmp.join("owner");
-    let personal_dir = tmp.join("personal");
-    let server_dir = tmp.join("server");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-
-    // 1. Owner initializes pen and mints two invites.
-    let init_out = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &owner_dir)
-        .args([
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "homelab",
-            "--handle",
-            "alice",
-            "--registry",
-            &reg_url,
-        ])
-        .output()
-        .await
-        .expect("run hogman init");
-    assert!(
-        init_out.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&init_out.stderr)
-    );
-
-    let inv1_out = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &owner_dir)
-        .args(["--allow-insecure-http", "--json", "invite", "--pen", "homelab"])
-        .output()
-        .await
-        .expect("run invite 1");
-    assert!(inv1_out.status.success());
-    let inv1_json: Value = serde_json::from_slice(&inv1_out.stdout).unwrap();
-    let tok1 = inv1_json["invite_token_oob"].as_str().unwrap().to_owned();
-
-    let inv2_out = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &owner_dir)
-        .args(["--allow-insecure-http", "--json", "invite", "--pen", "homelab"])
-        .output()
-        .await
-        .expect("run invite 2");
-    assert!(inv2_out.status.success());
-    let inv2_json: Value = serde_json::from_slice(&inv2_out.stdout).unwrap();
-    let tok2 = inv2_json["invite_token_oob"].as_str().unwrap().to_owned();
-
-    // 2. Personal `hogman join` prints ONLY hardcoded official Chrome & Firefox store URLs.
-    let mut join_personal = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &personal_dir)
-        .args([
-            "--allow-insecure-http",
-            "join",
-            "--handle",
-            "bob",
-            "--stdin",
-            "--registry",
-            &reg_url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn personal join");
-    join_personal
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{tok1}\n").as_bytes())
-        .await
-        .unwrap();
-    let personal_out = join_personal.wait_with_output().await.unwrap();
-    assert!(
-        personal_out.status.success(),
-        "personal join failed: {}",
-        String::from_utf8_lossy(&personal_out.stderr)
-    );
-    let personal_stdout = String::from_utf8_lossy(&personal_out.stdout);
-    assert!(
-        personal_stdout.contains(OFFICIAL_CHROME_WEB_STORE_URL),
-        "personal join must print official Chrome Web Store URL:\n{personal_stdout}"
-    );
-    assert!(
-        personal_stdout.contains(OFFICIAL_FIREFOX_ADDONS_URL),
-        "personal join must print official Firefox Add-ons URL:\n{personal_stdout}"
-    );
-
-    // 3. Server `hogman join --server` MUST NOT print browser extension install hints.
-    let mut join_server = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &server_dir)
-        .args([
-            "--allow-insecure-http",
-            "join",
-            "--handle",
-            "nas",
-            "--server",
-            "--stdin",
-            "--registry",
-            &reg_url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server join");
-    join_server
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{tok2}\n").as_bytes())
-        .await
-        .unwrap();
-    let server_out = join_server.wait_with_output().await.unwrap();
-    assert!(
-        server_out.status.success(),
-        "server join failed: {}",
-        String::from_utf8_lossy(&server_out.stderr)
-    );
-    let server_stdout = String::from_utf8_lossy(&server_out.stdout);
-    assert!(
-        !server_stdout.contains(OFFICIAL_CHROME_WEB_STORE_URL),
-        "server join must not print Chrome extension store URL:\n{server_stdout}"
-    );
-    assert!(
-        !server_stdout.contains(OFFICIAL_FIREFOX_ADDONS_URL),
-        "server join must not print Firefox extension store URL:\n{server_stdout}"
-    );
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
 #[test]
 fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() {
     let tmp = make_temp_dir("auto-setup");
@@ -503,7 +367,8 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
         personal
             .info_lines
             .iter()
-            .any(|l| l.contains("network.hogman.daemon") && l.contains("hogman service status|stop|uninstall"))
+            .any(|l| l.contains("network.hogman.daemon")
+                && l.contains("hogman service status|stop|uninstall"))
     );
     assert!(
         personal

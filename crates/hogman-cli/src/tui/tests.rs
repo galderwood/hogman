@@ -7,11 +7,10 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 
-use hogman_dag::{Ed25519PublicKey, GroupId, InviteId};
+use hogman_dag::Ed25519PublicKey;
 
 use crate::cli::{PenStatusView, StatusReport};
 use crate::daemon::{AdminDashboardSnapshot, AdminMemberView, AdminPenView, AdminShareView};
-use crate::ops::{PreparedApproveInvite, SAS_VERIFY_CODE_WARNING};
 
 use super::app::{
     DoorController, DoorEvent, DoorFuture, check_tui_panicked, drain_door_events_at,
@@ -19,8 +18,7 @@ use super::app::{
 };
 use super::commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
-    format_in_flight_interrupt_warning, log_pending_approval_list, parse_slash_command,
-    tokenize_args,
+    format_in_flight_interrupt_warning, parse_slash_command, tokenize_args,
 };
 use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
@@ -68,7 +66,6 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
                 owner_epoch: 1,
                 gmk_epoch: 2,
                 members: Vec::new(),
-                subpens: Vec::new(),
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
@@ -127,25 +124,21 @@ fn sample_populated_state() -> TuiState {
                         is_host: true,
                     },
                 ],
-                subpens: Vec::new(),
                 shares: vec![
                     AdminShareView {
                         share_slug: "photos".to_owned(),
-                        subpen_slug: None,
                         fqdn: "photos--homepen.p.example.net".to_owned(),
                         display_name: "Family Photos".to_owned(),
                         cert_status: Some("ready".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "wiki".to_owned(),
-                        subpen_slug: Some("team".to_owned()),
-                        fqdn: "wiki--team--homepen.p.example.net".to_owned(),
+                        fqdn: "wiki--homepen.p.example.net".to_owned(),
                         display_name: "Wiki".to_owned(),
                         cert_status: Some("minting".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "mc".to_owned(),
-                        subpen_slug: None,
                         fqdn: "mc--homepen.p.example.net".to_owned(),
                         display_name: "Minecraft".to_owned(),
                         cert_status: None,
@@ -158,43 +151,11 @@ fn sample_populated_state() -> TuiState {
         },
         daemon_running: true,
         status: Some(sample_status_report(&[("homepen", true)])),
-        pending_approvals: vec![sample_prepared_approve(false)],
         ..TuiSnapshot::default()
     };
     let mut state = TuiState::new(Some("homepen".to_owned()), snapshot);
     state.push_log(LogLevel::Ok, "Synced 'homepen': seq=12.");
     state
-}
-
-fn sample_prepared_approve(requested_server: bool) -> PreparedApproveInvite {
-    let pk = Ed25519PublicKey([0x11; 32]);
-    PreparedApproveInvite {
-        group_id: GroupId::from_bytes([0x22; 32]),
-        pen_slug: "homepen".to_owned(),
-        pen_apex: "p.example.net".to_owned(),
-        invite_id: InviteId([0x33; 16]),
-        invite_id_hex: hex::encode([0x33; 16]),
-        submitter_device_pubkey: pk,
-        submitter_fingerprint: "1111-1111-1111-1111".to_owned(),
-        submitted_handle: "carol".to_owned(),
-        handle: "carol".to_owned(),
-        device_name: "phone".to_owned(),
-        requested_server,
-        approved_is_host: requested_server,
-        pinned_handle: None,
-        is_additional_device: false,
-        is_device_add: false,
-        is_door_vouched: false,
-        requester_device_pubkey: None,
-        requester_device_name: None,
-        verify_code: 123_456,
-        verify_code_formatted: "123-456".to_owned(),
-        handle_collision: false,
-        device_name_collision: false,
-        active_handles: Default::default(),
-        existing_handle_subpens: Vec::new(),
-        unapprovable_reason: None,
-    }
 }
 
 #[test]
@@ -269,21 +230,19 @@ fn parse_slash_commands_and_quotes() {
     );
     assert_eq!(
         parse_slash_command(
-            "/share app 127.0.0.1:8080 --display-name \"My App\" --subpen team --allow-dir-listing"
+            "/share app 127.0.0.1:8080 --display-name \"My App\" --allow-dir-listing"
         ),
         Ok(SlashCommand::SharePublish {
             slug: "app".to_owned(),
             target: "127.0.0.1:8080".to_owned(),
             display_name: Some("My App".to_owned()),
-            subpen: Some("team".to_owned()),
             allow_dir_listing: true,
         })
     );
     assert_eq!(
-        parse_slash_command("/unshare app --subpen team"),
+        parse_slash_command("/unshare app"),
         Ok(SlashCommand::Unshare {
             slug: "app".to_owned(),
-            subpen: Some("team".to_owned()),
         })
     );
     assert_eq!(
@@ -316,37 +275,7 @@ fn parse_slash_commands_and_quotes() {
 }
 
 #[test]
-fn confirmation_gate_requires_exact_server_word() {
-    let member_pending = PendingConfirmation::Approve {
-        prepared: Box::new(sample_prepared_approve(false)),
-        require_server_word: false,
-    };
-    assert_eq!(
-        evaluate_confirmation(&member_pending, "y"),
-        ConfirmAction::Approve { confirmed: true }
-    );
-    assert_eq!(
-        evaluate_confirmation(&member_pending, "n"),
-        ConfirmAction::Approve { confirmed: false }
-    );
-
-    let server_pending = PendingConfirmation::Approve {
-        prepared: Box::new(sample_prepared_approve(true)),
-        require_server_word: true,
-    };
-    assert_eq!(
-        evaluate_confirmation(&server_pending, "y"),
-        ConfirmAction::Approve { confirmed: false }
-    );
-    assert_eq!(
-        evaluate_confirmation(&server_pending, "server"),
-        ConfirmAction::Approve { confirmed: false }
-    );
-    assert_eq!(
-        evaluate_confirmation(&server_pending, "SERVER"),
-        ConfirmAction::Approve { confirmed: true }
-    );
-
+fn confirmation_gate_checks_kick_confirmation() {
     let kick_pending = PendingConfirmation::Kick {
         pen_slug: "homepen".to_owned(),
         target_summary: "alice / phone".to_owned(),
@@ -381,9 +310,8 @@ fn render_empty_populated_door_and_tiny_sizes_without_panic() {
     let pop_text = buffer_text(&term_pop);
     assert!(pop_text.contains("Home Pen"));
     assert!(pop_text.contains("1 server · 3 shares"));
-    assert!(pop_text.contains("1 pending"));
     assert!(pop_text.contains("Messages"));
-    assert!(pop_text.contains("Chat arrives in v0.2.4 PR 2"));
+    assert!(pop_text.contains("Use hogman msg / shout"));
     assert!(pop_text.contains("Running"));
     assert!(pop_text.contains("Terminal"));
     assert!(pop_text.contains("[TLS]"));
@@ -474,10 +402,8 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields() {
                     device_pubkey_hex: "aa".repeat(32),
                     is_host: true,
                 }],
-                subpens: Vec::new(),
                 shares: vec![AdminShareView {
                     share_slug: "app".to_owned(),
-                    subpen_slug: None,
                     fqdn: "app--homepen.p.example.net".to_owned(),
                     display_name: bomb.to_owned(),
                     cert_status: Some("ready".to_owned()),
@@ -519,7 +445,6 @@ fn sample_multi_pen_state() -> TuiState {
         head_seq: 1,
         proxy_port: None,
         members: Vec::new(),
-        subpens: Vec::new(),
         shares: Vec::new(),
         expiring_cert_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
@@ -587,37 +512,6 @@ fn render_escapes_zero_width_char_in_device_name() {
     assert!(!rendered.contains('\u{200b}'));
 }
 
-#[test]
-fn approve_list_never_prints_verify_code_and_includes_warning() {
-    let mut state = sample_populated_state();
-    let mut pending = sample_prepared_approve(false);
-    pending.verify_code = 957_115;
-    pending.verify_code_formatted = "957-115".to_owned();
-    log_pending_approval_list(&mut state, &[pending]);
-
-    let joined: String = state
-        .log_lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !joined.contains("957-115"),
-        "formatted verify code leaked in /approve list:\n{joined}"
-    );
-    assert!(
-        !joined.contains("957115"),
-        "compact verify code leaked in /approve list:\n{joined}"
-    );
-    assert!(
-        joined.contains(SAS_VERIFY_CODE_WARNING),
-        "missing SAS_VERIFY_CODE_WARNING in /approve list:\n{joined}"
-    );
-    assert!(joined.contains("carol"));
-    assert!(joined.contains("phone"));
-    assert!(joined.contains("invite="));
-}
-
 #[derive(Debug, Default)]
 struct QueueDoorController {
     events: VecDeque<DoorEvent>,
@@ -678,21 +572,22 @@ fn sample_door_view(pending_sas: Option<PendingDoorKnockView>) -> ActiveDoorView
 }
 
 #[test]
-fn door_knock_queues_behind_approve_and_promotes_on_clear() {
+fn door_knock_queues_behind_kick_and_promotes_on_clear() {
     let t0 = Instant::now();
     let mut state = sample_populated_state();
     state.insert_char('y');
     state.install_confirmation_at(
-        PendingConfirmation::Approve {
-            prepared: Box::new(sample_prepared_approve(false)),
-            require_server_word: false,
+        PendingConfirmation::Kick {
+            pen_slug: "homepen".to_owned(),
+            target_summary: "alice / laptop".to_owned(),
+            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
         },
         t0,
     );
     // Input cleared on install.
     assert!(state.input.is_empty());
 
-    // Incoming knock while Approve is active MUST NOT overwrite Approve.
+    // Incoming knock while Kick is active MUST NOT overwrite Kick.
     state.insert_char('y');
     let mut door = QueueDoorController::default();
     door.events
@@ -703,12 +598,12 @@ fn door_knock_queues_behind_approve_and_promotes_on_clear() {
 
     assert!(matches!(
         state.pending_confirm,
-        Some(PendingConfirmation::Approve { .. })
+        Some(PendingConfirmation::Kick { .. })
     ));
     assert_eq!(state.queued_door_knocks.len(), 1);
     assert_eq!(state.input, "y");
 
-    // Once Approve clears, queued knock installs automatically and clears input.
+    // Once Kick clears, queued knock installs automatically and clears input.
     let t1 = t0 + Duration::from_secs(1);
     state.clear_confirmation_at(t1);
     assert!(matches!(
@@ -721,7 +616,7 @@ fn door_knock_queues_behind_approve_and_promotes_on_clear() {
 }
 
 #[test]
-fn door_updated_none_clears_stale_knock_without_touching_approve_or_kick() {
+fn door_updated_none_clears_stale_knock_without_touching_kick() {
     let t0 = Instant::now();
 
     // 1. Stale DoorKnock is cleared on Updated(None).
@@ -743,12 +638,13 @@ fn door_updated_none_clears_stale_knock_without_touching_approve_or_kick() {
     drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
     assert!(state.pending_confirm.is_none());
 
-    // 2. Active Approve is NOT cleared on Updated(None), but stale queued knock is pruned.
+    // 2. Active Kick is NOT cleared on Updated(None), and stale queued knock is pruned.
     let mut state = sample_populated_state();
     state.install_confirmation_at(
-        PendingConfirmation::Approve {
-            prepared: Box::new(sample_prepared_approve(false)),
-            require_server_word: false,
+        PendingConfirmation::Kick {
+            pen_slug: "homepen".to_owned(),
+            target_summary: "alice / laptop".to_owned(),
+            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
         },
         t0,
     );
@@ -761,28 +657,9 @@ fn door_updated_none_clears_stale_knock_without_touching_approve_or_kick() {
     drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
     assert!(matches!(
         state.pending_confirm,
-        Some(PendingConfirmation::Approve { .. })
-    ));
-    assert!(state.queued_door_knocks.is_empty());
-
-    // 3. Active Kick is NOT cleared on Updated(None).
-    let mut state = sample_populated_state();
-    state.install_confirmation_at(
-        PendingConfirmation::Kick {
-            pen_slug: "homepen".to_owned(),
-            target_summary: "alice / laptop".to_owned(),
-            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
-        },
-        t0,
-    );
-    let mut door = QueueDoorController::default();
-    door.events
-        .push_back(DoorEvent::Updated(sample_door_view(None)));
-    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
-    assert!(matches!(
-        state.pending_confirm,
         Some(PendingConfirmation::Kick { .. })
     ));
+    assert!(state.queued_door_knocks.is_empty());
 }
 
 #[tokio::test]
@@ -884,9 +761,10 @@ fn bracketed_paste_blocks_confirm_rejects_multiline_and_sanitizes_single_line() 
     // 1. Blocked completely during active confirmation.
     let mut state = sample_populated_state();
     state.install_confirmation_at(
-        PendingConfirmation::Approve {
-            prepared: Box::new(sample_prepared_approve(false)),
-            require_server_word: false,
+        PendingConfirmation::Kick {
+            pen_slug: "homepen".to_owned(),
+            target_summary: "alice / laptop".to_owned(),
+            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
         },
         t0,
     );
@@ -1235,11 +1113,9 @@ fn osc8_omitted_when_truncated_or_occluded_and_zero_esc_in_buffer() {
 }
 
 #[test]
-fn admin_overlay_renders_sections_without_verify_code_and_hides_pending_from_non_owner() {
+fn admin_overlay_renders_sections_and_hides_pending_from_non_owner() {
     let theme = Theme::amber();
     let mut owner_state = sample_populated_state();
-    owner_state.snapshot.pending_approvals[0].verify_code = 957_115;
-    owner_state.snapshot.pending_approvals[0].verify_code_formatted = "957-115".to_owned();
     owner_state.open_admin_overlay();
 
     let term_owner = render_to_terminal(100, 30, &owner_state, &theme);
@@ -1247,9 +1123,6 @@ fn admin_overlay_renders_sections_without_verify_code_and_hides_pending_from_non
     assert!(owner_text.contains("Members & Devices"));
     assert!(owner_text.contains("Servers & Shares"));
     assert!(owner_text.contains("Pending Approvals"));
-    assert!(owner_text.contains("carol"));
-    assert!(!owner_text.contains("957-115"));
-    assert!(!owner_text.contains("957115"));
 
     // Non-owner does not see Pending Approvals section or pending badge in top bar.
     let mut member_state = sample_populated_state();
@@ -1412,7 +1285,6 @@ async fn overlay_enter_fill_debounces_immediate_submit_and_rejects_oversize_temp
     let mut state = sample_populated_state();
     state.snapshot.dashboard.pens[0].shares = vec![AdminShareView {
         share_slug: "immich".to_owned(),
-        subpen_slug: None,
         fqdn: "immich--homepen.p.example.net".to_owned(),
         display_name: "Immich".to_owned(),
         cert_status: Some("ready".to_owned()),
@@ -1491,14 +1363,12 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
 
     let share_a = AdminShareView {
         share_slug: "alpha".to_owned(),
-        subpen_slug: None,
         fqdn: "alpha--homepen.p.example.net".to_owned(),
         display_name: "Alpha".to_owned(),
         cert_status: Some("ready".to_owned()),
     };
     let share_b = AdminShareView {
         share_slug: "beta".to_owned(),
-        subpen_slug: None,
         fqdn: "beta--homepen.p.example.net".to_owned(),
         display_name: "Beta".to_owned(),
         cert_status: Some("ready".to_owned()),

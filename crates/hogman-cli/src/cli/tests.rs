@@ -1,14 +1,133 @@
 use clap::Parser;
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, InviteId, InviteSecret, LogOp,
-    PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
-    sign_device_pop, wrap_gmk,
+    AddDeviceOp, CanonicalCbor, EntryHash, GenesisOp, HybridKemKeyPair, LogOp, MemberProfile,
+    PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+    derive_pen_transport_key, sign_device_pop, wrap_gmk,
 };
 
 use crate::state::ClientStore;
 
 use super::*;
+
+async fn enroll_direct_for_cli_test(
+    owner_dir: &std::path::Path,
+    member_dir: &std::path::Path,
+    slug: &str,
+    reg_url: &url::Url,
+    handle: &str,
+    device_name: &str,
+) {
+    use crate::ops::{
+        load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk,
+        store_device_hybrid_kem,
+    };
+    use crate::registry_client::RegistryClient;
+    use crate::state::LocalFileKeychain;
+
+    std::fs::create_dir_all(member_dir).unwrap();
+    let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
+    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_rec = owner_store.find_by_slug(slug).unwrap().clone();
+    let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
+    let mut state = owner_store
+        .load_pen_authority_log(&owner_rec.group_id)
+        .unwrap()
+        .unwrap();
+    let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+
+    let mem_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let mem_seed = load_or_init_master_seed(&mem_kc).unwrap();
+    let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
+    let mem_kem = HybridKemKeyPair::generate().unwrap();
+    store_device_hybrid_kem(&mem_kc, owner_rec.group_id, &mem_kem).unwrap();
+    let mem_ek = mem_kem.public_key().unwrap();
+    let add = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: owner_rec.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: mem_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: mem_ek.clone(),
+            device_pop: sign_device_pop(&mem_sk, &owner_rec.group_id, &mem_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(
+                &gmk,
+                &mem_ek,
+                &owner_rec.group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &mem_sk.public_key(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(add.clone(), None).unwrap();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    reg_client
+        .append_entry(&sk_owner, &owner_rec.group_id, &add, None, &[])
+        .await
+        .unwrap();
+
+    let mut dir = owner_rec.directory.clone().unwrap();
+    dir.members.insert(
+        mem_sk.public_key(),
+        MemberProfile {
+            handle: handle.to_owned(),
+            device_name: device_name.to_owned(),
+        },
+    );
+    let dir_seq = owner_rec.directory_seq + 1;
+    let signed_dir = SignedDirectorySnapshot::sign(
+        &sk_owner,
+        owner_rec.group_id,
+        state.owner_epoch(),
+        state.gmk_epoch(),
+        dir_seq,
+        &gmk,
+        &dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &owner_rec.group_id,
+            &sk_owner,
+            &signed_dir.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    owner_store.save_pen_authority_log(&state).unwrap();
+    owner_store
+        .mutate_pen_atomic(&owner_rec.group_id, |r| {
+            r.record_verified_authority_head(&state);
+            r.directory = Some(dir);
+            r.directory_seq = dir_seq;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut mem_store = ClientStore::open(member_dir.to_path_buf()).unwrap();
+    let mut mem_rec = crate::state::PenClientRecord::new_joined_pin(
+        owner_rec.group_id,
+        owner_rec.genesis_hash,
+        sk_owner.public_key(),
+        mem_sk.public_key(),
+    );
+    mem_rec.registry_url = reg_url.clone();
+    mem_rec.pen_slug = slug.to_owned();
+    mem_rec.pen_apex = owner_rec.pen_apex.clone();
+    mem_store.upsert_pen(mem_rec).unwrap();
+}
 
 #[test]
 fn clap_parses_all_v2_subcommands() {
@@ -28,34 +147,32 @@ fn clap_parses_all_v2_subcommands() {
             "--no-service",
             "--no-browser-setup",
         ],
-        vec!["hogman", "invite", "--pen", "myfarm"],
-        vec!["hogman", "invite", "--pen", "myfarm", "--offline"],
+        vec!["hogman", "open", "--pen", "myfarm"],
+        vec![
+            "hogman",
+            "open",
+            "--pen",
+            "myfarm",
+            "--ttl",
+            "24h",
+            "--max-drops",
+            "10",
+        ],
         vec!["hogman", "device", "add", "--pen", "myfarm"],
+        vec![
+            "hogman",
+            "device",
+            "add",
+            "--pen",
+            "myfarm",
+            "--door-id",
+            "00000000000000000000000000000000",
+        ],
         vec![
             "hogman", "server", "enable", "alice", "macbook", "--pen", "myfarm",
         ],
         vec![
             "hogman", "server", "disable", "alice", "macbook", "--pen", "myfarm",
-        ],
-        vec!["hogman", "subpen", "add", "myfarm/dev", "alice", "--yes"],
-        vec![
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "--server",
-            "nas-1",
-            "--yes",
-        ],
-        vec!["hogman", "subpen", "remove", "myfarm/dev", "alice", "--yes"],
-        vec![
-            "hogman",
-            "subpen",
-            "remove",
-            "myfarm/dev",
-            "--server",
-            "nas-1",
-            "--yes",
         ],
         vec!["hogman", "pen", "relays", "myfarm"],
         vec!["hogman", "pen", "relays", "myfarm", "--json"],
@@ -77,62 +194,53 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "join",
-            "--handle",
-            "bob",
-            "--server",
-            "--stdin",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-        vec![
-            "hogman",
-            "join",
-            "--group-id",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            "--genesis-hash",
-            "1111111111111111111111111111111111111111111111111111111111111111",
-            "--pk-owner",
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "--invite-id",
-            "00000000000000000000000000000000",
-            "--registry",
-            "https://registry.example.net",
-            "--relay",
-            "https://relay.example.net",
-            "--pen",
-            "myfarm",
-            "--apex",
-            "p.hogpen.network",
+            "knock",
+            "hgd1.aaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccc",
             "--handle",
             "bob",
             "--device-name",
             "nas-box",
             "--server",
-            "--stdin",
-            "--offline",
+            "--registry",
+            "https://registry.example.net",
         ],
         vec![
             "hogman",
             "approve",
             "--pen",
             "myfarm",
-            "482-917",
-            "--handle",
-            "bob2",
-            "--yes",
-            "--confirm-server",
-        ],
-        vec![
-            "hogman",
-            "approve",
-            "--pen",
-            "myfarm",
-            "--invite-id",
+            "--door-id",
             "00000000000000000000000000000000",
-            "--device",
-            "0123456789abcdef",
-            "--yes",
+            "--no-auto-renew",
+        ],
+        vec!["hogman", "msg", "@alice", "hello", "--pen", "myfarm"],
+        vec![
+            "hogman",
+            "msg",
+            "alice",
+            "--secret-file",
+            "/tmp/secret.bin",
+            "--pen",
+            "myfarm",
+        ],
+        vec![
+            "hogman",
+            "shout",
+            "maintenance at 5",
+            "--pen",
+            "myfarm",
+            "--pin",
+        ],
+        vec!["hogman", "inbox", "--pen", "myfarm"],
+        vec![
+            "hogman",
+            "inbox",
+            "read-secret",
+            "00000000000000000000000000000000",
+            "--out",
+            "/tmp/out.bin",
+            "--pen",
+            "myfarm",
         ],
         vec![
             "hogman",
@@ -172,12 +280,10 @@ fn clap_parses_all_v2_subcommands() {
             "hogman",
             "issue-grant",
             "--pen",
-            "myfarm/dev",
+            "myfarm",
             "--server",
             "nas",
             "--auto-renew",
-            "--scope-salt",
-            "3333333333333333333333333333333333333333333333333333333333333333",
         ],
         vec![
             "hogman",
@@ -196,34 +302,6 @@ fn clap_parses_all_v2_subcommands() {
             "--device",
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--confirm",
-        ],
-        vec!["hogman", "subpen", "commit", "myfarm/dev"],
-        vec![
-            "hogman",
-            "subpen",
-            "create",
-            "myfarm/dev",
-            "--admin",
-            "alice",
-        ],
-        vec![
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "--handle",
-            "nas",
-            "--no-auto-renew",
-            "--yes",
-        ],
-        vec![
-            "hogman",
-            "subpen",
-            "remove",
-            "myfarm/dev",
-            "--handle",
-            "nas",
-            "--yes",
         ],
         vec![
             "hogman",
@@ -286,18 +364,6 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
         vec![
             "hogman",
-            "approve",
-            "--pen",
-            "homelab",
-            "123-456",
-            "--yes",
-            "--confirm-server",
-            "--no-auto-renew",
-            "--add-to-subpens",
-            "family,dev",
-        ],
-        vec![
-            "hogman",
             "share",
             "add",
             "--pen",
@@ -308,8 +374,6 @@ fn clap_parses_all_v2_subcommands() {
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--display-name",
             "Family Photos",
-            "--subpen",
-            "dev",
             "--grant-id",
             "00000000000000000000000000000000",
             "--offline",
@@ -322,8 +386,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--share",
             "photos",
-            "--subpen",
-            "dev",
             "--offline",
         ],
         vec!["hogman", "share", "list", "--pen", "myfarm"],
@@ -722,166 +784,6 @@ async fn init_refuses_http_by_default_and_pins_deterministic_group_id_and_genesi
 }
 
 #[test]
-fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
-    let mut r = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r)
-        .expect("rng");
-    let dir = std::env::temp_dir().join(format!("hogman-cli-join-pin-{}", hex::encode(r)));
-
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let dev_sk = Ed25519SecretKey::generate().unwrap();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let gmk1 = Gmk::generate().unwrap();
-    let make_genesis = |gmk: &Gmk| {
-        UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_sk.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: dev_sk.public_key(),
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: dev_ek.clone(),
-                initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
-                initial_device_is_host: false,
-                initial_device_wrap: wrap_gmk(gmk, &dev_ek, &group_id, 1, 1, &dev_sk.public_key())
-                    .unwrap(),
-                recovery_wrap: wrap_gmk(
-                    gmk,
-                    &rec_bundle.ek_recovery,
-                    &group_id,
-                    1,
-                    1,
-                    &rec_bundle.pk_recovery,
-                )
-                .unwrap(),
-                key_commit: compute_key_commit(&group_id, 1, 1, gmk),
-                directory: encrypt_directory(
-                    gmk,
-                    &group_id,
-                    1,
-                    1,
-                    1,
-                    &owner_sk.public_key(),
-                    &DirectorySnapshot::default(),
-                )
-                .unwrap(),
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs() as i64
-                        - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap()
-    };
-
-    let real_state = AuthorityState::from_genesis(make_genesis(&gmk1)).unwrap();
-    let real_genesis_hash = real_state.genesis_hash();
-    let invite_id = InviteId::generate().unwrap();
-    let invite_secret = InviteSecret::generate().unwrap();
-
-    let join_out = execute_join_with_secret(
-        &dir,
-        &group_id.to_hex(),
-        &real_genesis_hash.to_hex(),
-        &owner_sk.public_key().to_hex(),
-        &hex::encode(invite_id.as_bytes()),
-        &invite_secret,
-        "bob",
-        Some("bob-laptop"),
-        false,
-    )
-    .expect("hogman join must succeed and persist Genesis pin");
-    assert_eq!(join_out["min_owner_epoch"], 1);
-    assert_eq!(join_out["registry_synced"], false);
-    assert_eq!(join_out["handle"], "bob");
-    assert_eq!(join_out["device_name"], "bob-laptop");
-    assert_eq!(join_out["requested_server"], false);
-    assert!(join_out["verify_code"].as_str().unwrap().contains('-'));
-    assert!(
-        join_out.get("bind_mac").is_none(),
-        "join stdout MUST NOT emit bind_mac"
-    );
-    assert!(
-        join_out.get("submit_token").is_none(),
-        "execute_join_with_secret JSON MUST NOT leak submit_token"
-    );
-
-    // Verify ClientStore immediately holds the pinned PenClientRecord!
-    let mut store = ClientStore::open(dir.clone()).unwrap();
-    let pinned = store
-        .get_pen(&group_id)
-        .expect("hogman join must immediately persist PenClientRecord pin");
-    assert_eq!(pinned.genesis_hash, real_genesis_hash);
-    assert_eq!(pinned.genesis_pk_owner, owner_sk.public_key());
-    assert_eq!(pinned.min_owner_epoch, 1);
-
-    // Matching Genesis saves and reloads cleanly under the join pin.
-    store
-        .save_pen_authority_log(&real_state)
-        .expect("matching Genesis log passes join pin");
-    let reloaded = store
-        .load_pen_authority_log(&group_id)
-        .expect("load_pen_authority_log passes matching Genesis")
-        .expect("log file exists");
-    assert_eq!(reloaded.genesis_hash(), real_genesis_hash);
-
-    // Swapped Genesis with different genesis_hash under same group_id MUST fail closed!
-    let alt_gmk = Gmk::generate().unwrap();
-    let alt_state = AuthorityState::from_genesis(make_genesis(&alt_gmk)).unwrap();
-    assert_ne!(alt_state.genesis_hash(), real_genesis_hash);
-    assert!(
-        store.save_pen_authority_log(&alt_state).is_err(),
-        "swapped Genesis MUST be rejected by join pin"
-    );
-
-    // Overwriting disk log with swapped Genesis MUST fail closed on load_pen_authority_log!
-    let tampered_log = serde_json::json!({
-        "entries_cbor_hex": [hex::encode(alt_state.entry(1).unwrap().to_canonical_cbor().unwrap())],
-        "checkpoints_cbor_hex": {},
-    });
-    std::fs::write(
-        dir.join("logs").join(format!("{}.json", group_id.to_hex())),
-        serde_json::to_vec(&tampered_log).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        store.load_pen_authority_log(&group_id).is_err(),
-        "tampered disk log violating join pin MUST fail load_pen_authority_log closed"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
     use super::terminal::sanitize_cli_display;
 
@@ -896,299 +798,6 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
     assert_eq!(
         sanitize_cli_display("My Clean Share 01"),
         "My Clean Share 01"
-    );
-}
-
-#[test]
-fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
-    use crate::ops::PreparedApproveInvite;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
-    use std::collections::BTreeSet;
-
-    let make_cand = |code: u32, handle: &str| {
-        let inv_id = InviteId::generate().unwrap();
-        let pk = Ed25519SecretKey::generate().unwrap().public_key();
-        PreparedApproveInvite {
-            group_id: GroupId::generate().unwrap(),
-            pen_slug: "myfarm".to_owned(),
-            pen_apex: "pens.example".to_owned(),
-            invite_id: inv_id,
-            invite_id_hex: inv_id.to_hex(),
-            submitter_device_pubkey: pk,
-            submitter_fingerprint: "AAAA-BBBB-CCCC-DDDD".to_owned(),
-            submitted_handle: handle.to_owned(),
-            handle: handle.to_owned(),
-            device_name: "laptop".to_owned(),
-            requested_server: false,
-            approved_is_host: false,
-            pinned_handle: None,
-            is_additional_device: false,
-            is_device_add: false,
-            is_door_vouched: false,
-            requester_device_pubkey: None,
-            requester_device_name: None,
-            verify_code: code,
-            verify_code_formatted: hogman_dag::format_verify_code(code),
-            handle_collision: false,
-            device_name_collision: false,
-            active_handles: BTreeSet::new(),
-            existing_handle_subpens: Vec::new(),
-            unapprovable_reason: None,
-        }
-    };
-
-    // 0 matches -> fail closed.
-    let err_none =
-        super::approve::match_candidate_by_verify_code(vec![make_cand(123_456, "bob")], "999-999")
-            .expect_err("missing verify code must fail closed");
-    assert!(err_none.to_string().contains("no pending invite"));
-
-    // 1 match (with or without hyphen) -> succeeds.
-    let ok =
-        super::approve::match_candidate_by_verify_code(vec![make_cand(482_917, "bob")], "482917")
-            .expect("unique verify code must match");
-    assert_eq!(ok.handle, "bob");
-
-    // >1 matches sharing the same 6-digit code -> fail closed requiring --invite-id!
-    let err_dup = super::approve::match_candidate_by_verify_code(
-        vec![make_cand(482_917, "bob"), make_cand(482_917, "charlie")],
-        "482-917",
-    )
-    .expect_err("ambiguous duplicate 6-digit verify code MUST fail closed");
-    assert!(
-        err_dup
-            .to_string()
-            .contains("multiple pending invites match code 482-917; disambiguate with --invite-id"),
-        "unexpected duplicate-code error: {err_dup}"
-    );
-}
-
-#[test]
-fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation() {
-    use crate::ops::PreparedApproveInvite;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
-    use std::collections::{BTreeSet, VecDeque};
-    use std::io;
-
-    struct ScriptedIo {
-        inputs: VecDeque<String>,
-        prompts: String,
-        outputs: String,
-    }
-
-    impl ScriptedIo {
-        fn new(lines: &[&str]) -> Self {
-            Self {
-                inputs: lines.iter().map(|s| format!("{s}\n")).collect(),
-                prompts: String::new(),
-                outputs: String::new(),
-            }
-        }
-    }
-
-    impl ApprovePromptIo for ScriptedIo {
-        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
-            self.prompts.push_str(text);
-            Ok(())
-        }
-
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(self.inputs.pop_front())
-        }
-
-        fn write_output(&mut self, text: &str) -> io::Result<()> {
-            self.outputs.push_str(text);
-            Ok(())
-        }
-    }
-
-    let make_cand = |code: u32, handle: &str, device_name: &str, is_server: bool| {
-        let inv_id = InviteId::generate().unwrap();
-        let pk = Ed25519SecretKey::generate().unwrap().public_key();
-        PreparedApproveInvite {
-            group_id: GroupId::generate().unwrap(),
-            pen_slug: "myfarm".to_owned(),
-            pen_apex: "pens.example".to_owned(),
-            invite_id: inv_id,
-            invite_id_hex: inv_id.to_hex(),
-            submitter_device_pubkey: pk,
-            submitter_fingerprint: "AAAA-BBBB-CCCC-DDDD".to_owned(),
-            submitted_handle: handle.to_owned(),
-            handle: handle.to_owned(),
-            device_name: device_name.to_owned(),
-            requested_server: is_server,
-            approved_is_host: is_server,
-            pinned_handle: None,
-            is_additional_device: false,
-            is_device_add: false,
-            is_door_vouched: false,
-            requester_device_pubkey: None,
-            requester_device_name: None,
-            verify_code: code,
-            verify_code_formatted: hogman_dag::format_verify_code(code),
-            handle_collision: false,
-            device_name_collision: false,
-            active_handles: BTreeSet::new(),
-            existing_handle_subpens: Vec::new(),
-            unapprovable_reason: None,
-        }
-    };
-
-    // 1. Pending list MUST NOT print verify code and MUST require typing the matching 6-digit code.
-    let personal = make_cand(731_904, "bob", "bob-laptop", false);
-    let server = make_cand(482_917, "ops", "nas-1", true);
-
-    let mut wrong_io = ScriptedIo::new(&["111-111"]);
-    let wrong_err = super::approve::select_candidate_interactive_io(
-        "myfarm",
-        vec![personal.clone(), server.clone()],
-        &mut wrong_io,
-    )
-    .expect_err("wrong 6-digit verify code must fail closed");
-    assert!(wrong_err.to_string().contains("no pending invite"));
-    assert!(!wrong_err.to_string().contains("731-904"));
-    assert!(!wrong_err.to_string().contains("482-917"));
-    assert!(
-        !wrong_io.prompts.contains("731-904")
-            && !wrong_io.prompts.contains("731904")
-            && !wrong_io.prompts.contains("482-917")
-            && !wrong_io.prompts.contains("482917"),
-        "interactive pending list MUST NEVER leak expected 6-digit verify codes:\n{}",
-        wrong_io.prompts
-    );
-    assert!(wrong_io.prompts.contains("role=personal"));
-    assert!(wrong_io.prompts.contains("role=SERVER"));
-    assert!(wrong_io.prompts.contains(VERIFY_CODE_PROMPT));
-    assert!(wrong_io.prompts.contains(&personal.invite_id_hex[..12]));
-    assert!(wrong_io.prompts.contains(&server.invite_id_hex[..12]));
-
-    // Entering matching code selects the exact candidate without ever printing it first.
-    let mut match_io = ScriptedIo::new(&["482-917"]);
-    let chosen = super::approve::select_candidate_interactive_io(
-        "myfarm",
-        vec![personal.clone(), server.clone()],
-        &mut match_io,
-    )
-    .expect("matching 6-digit verify code must select server candidate");
-    assert_eq!(chosen.handle, "ops");
-    assert!(chosen.approved_is_host);
-    assert!(!match_io.prompts.contains("482-917"));
-
-    // 2. --invite-id interactive path ALSO hides expected code and strictly checks entered code.
-    let mut wrong_id_io = ScriptedIo::new(&["000-000"]);
-    let wrong_id_err =
-        super::approve::verify_selected_code_interactive_io(&server, &mut wrong_id_io)
-            .expect_err("mismatched code for --invite-id must fail closed");
-    assert!(
-        !wrong_id_err.to_string().contains("482-917") && !wrong_id_io.prompts.contains("482-917"),
-        "mismatch error and prompt must never reveal expected code"
-    );
-    let mut right_id_io = ScriptedIo::new(&["482917"]);
-    super::approve::verify_selected_code_interactive_io(&server, &mut right_id_io)
-        .expect("matching code for --invite-id must pass");
-
-    // 3. SERVER confirmation MUST refuse "y", "yes", "server", "", EOF; ONLY exact "SERVER" approves!
-    for rejected in ["y", "yes", "YES", "server", "Server", "no", ""] {
-        let mut io = ScriptedIo::new(&[rejected]);
-        assert!(
-            super::approve::confirm_approval_interactive_io(&server, &mut io).is_err(),
-            "interactive SERVER confirmation MUST refuse {rejected:?}"
-        );
-        assert!(
-            io.prompts
-                .contains("Type SERVER to approve server access for 'ops' (nas-1) and grant certificates for *.pens.example for 90 days"),
-            "unexpected SERVER prompt: {}",
-            io.prompts
-        );
-    }
-    let mut eof_io = ScriptedIo::new(&[]);
-    assert!(super::approve::confirm_approval_interactive_io(&server, &mut eof_io).is_err());
-
-    let mut exact_srv_io = ScriptedIo::new(&["SERVER"]);
-    super::approve::confirm_approval_interactive_io(&server, &mut exact_srv_io)
-        .expect("typing exact SERVER must approve server access");
-
-    // 4. Personal device confirmation accepts y/yes and rejects n/empty.
-    for ok_ans in ["y", "yes", "Y", "YES"] {
-        let mut io = ScriptedIo::new(&[ok_ans]);
-        super::approve::confirm_approval_interactive_io(&personal, &mut io)
-            .expect("personal approval should accept y/yes");
-    }
-    for no_ans in ["n", "no", ""] {
-        let mut io = ScriptedIo::new(&[no_ans]);
-        assert!(super::approve::confirm_approval_interactive_io(&personal, &mut io).is_err());
-    }
-}
-
-#[test]
-fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
-    use crate::ops::PreparedApproveInvite;
-    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
-    use std::collections::BTreeSet;
-
-    // Reject < 16 chars, > 64 chars, and any non-hex characters (including hyphens/spaces).
-    for bad in [
-        "",
-        "0123456789abcde",
-        "0123456789abcdefg",
-        "0123-4567-89ab-cdef",
-        "zzzzzzzzzzzzzzzz",
-        &"a".repeat(65),
-    ] {
-        assert!(
-            super::approve::parse_device_selector(bad).is_err(),
-            "M1: invalid --device selector {bad:?} must fail closed"
-        );
-    }
-
-    let pk = Ed25519SecretKey::generate().unwrap().public_key();
-    let other_pk = Ed25519SecretKey::generate().unwrap().public_key();
-    let pk_hex = pk.to_hex();
-    let prefix_16_upper = pk_hex[..16].to_ascii_uppercase();
-
-    assert_eq!(
-        super::approve::parse_device_selector(&prefix_16_upper).unwrap(),
-        pk_hex[..16]
-    );
-    assert_eq!(
-        super::approve::parse_device_selector(&pk_hex.to_ascii_uppercase()).unwrap(),
-        pk_hex
-    );
-
-    let inv_id = InviteId::generate().unwrap();
-    let cand = PreparedApproveInvite {
-        group_id: GroupId::generate().unwrap(),
-        pen_slug: "myfarm".to_owned(),
-        pen_apex: "pens.example".to_owned(),
-        invite_id: inv_id,
-        invite_id_hex: inv_id.to_hex(),
-        submitter_device_pubkey: pk,
-        submitter_fingerprint: crate::ops::format_device_fingerprint(&pk),
-        submitted_handle: "bob".to_owned(),
-        handle: "bob".to_owned(),
-        device_name: "laptop".to_owned(),
-        requested_server: false,
-        approved_is_host: false,
-        pinned_handle: None,
-        is_additional_device: false,
-        is_device_add: false,
-        is_door_vouched: false,
-        requester_device_pubkey: None,
-        requester_device_name: None,
-        verify_code: 123_456,
-        verify_code_formatted: "123-456".to_owned(),
-        handle_collision: false,
-        device_name_collision: false,
-        active_handles: BTreeSet::new(),
-        existing_handle_subpens: Vec::new(),
-        unapprovable_reason: None,
-    };
-
-    super::approve::verify_device_matches(&cand, &pk_hex).expect("full 64-hex must match");
-    super::approve::verify_device_matches(&cand, &pk_hex[..16]).expect("16-hex prefix must match");
-    assert!(
-        super::approve::verify_device_matches(&cand, &other_pk.to_hex()).is_err(),
-        "wrong pubkey must fail closed"
     );
 }
 
@@ -1248,1268 +857,6 @@ async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_
         restored.load(Ordering::SeqCst),
         "L1: NoEchoGuard Drop MUST run on Ctrl-C interrupt before returning"
     );
-}
-
-#[tokio::test]
-async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
-    use hogman_dag::{
-        InviteBundle, compute_submit_token_hash, encrypt_invite_bundle, hash_fetch_token,
-    };
-    use url::Url;
-
-    use crate::mock_registry::MockRegistry;
-    use crate::registry_client::RegistryClient;
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-b3-join-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&work).unwrap();
-
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    // 1. Initialize an owner pen with an owner-signed relay URL.
-    let owner_dir = work.join("owner");
-    let init_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        owner_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "init",
-        "--pen",
-        "trustpen",
-        "--handle",
-        "alice",
-        "--device-name",
-        "alice-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--relay",
-        "https://owner-relay.hogman.example",
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(init_cli).await.expect("owner init succeeds");
-
-    let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_rec = owner_store.find_by_slug("trustpen").unwrap().clone();
-    let owner_kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-    let sk_owner = crate::ops::load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    let now = crate::ops::unix_now_secs();
-
-    // 2. Owner-signed invite (`bundle.sign_by_owner(&sk_owner)`) -> joiner MUST pin `owner_signed_relay_urls`!
-    let owner_inv = crate::ops::create_invite(
-        &mut ClientStore::open(owner_dir.clone()).unwrap(),
-        &owner_kc,
-        "trustpen",
-        3600,
-        false,
-        true,
-    )
-    .await
-    .expect("create owner-signed invite");
-    let owner_join_dir = work.join("joiner-owner-inv");
-    let join_owner_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        owner_join_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "join",
-        &*owner_inv.invite_token_oob,
-        "--handle",
-        "bob",
-        "--device-name",
-        "bob-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(join_owner_cli)
-        .await
-        .expect("join with owner-signed invite succeeds");
-    let joiner_owner_store = ClientStore::open(owner_join_dir).unwrap();
-    let joiner_owner_rec = joiner_owner_store.get_pen(&owner_rec.group_id).unwrap();
-    assert_eq!(
-        joiner_owner_rec.owner_signed_relay_urls,
-        vec![Url::parse("https://owner-relay.hogman.example").unwrap()],
-        "owner-signed InviteBundle relay_urls MUST be stored in owner_signed_relay_urls"
-    );
-
-    // 3. Non-owner invite (signed by a non-owner / Sub-Pen Admin key != pk_owner) -> MUST NOT pin `owner_signed_relay_urls`!
-    let non_owner_sk = Ed25519SecretKey::generate().unwrap();
-    let non_owner_secret = InviteSecret::generate().unwrap();
-    let non_owner_id = non_owner_secret.invite_id();
-    let mut non_owner_bundle = InviteBundle {
-        group_id: owner_rec.group_id,
-        genesis_hash: owner_rec.genesis_hash,
-        pk_owner: owner_rec.genesis_pk_owner,
-        pen_slug: owner_rec.pen_slug.clone(),
-        pen_apex: owner_rec.pen_apex.clone(),
-        expires_at_unix: now + 3600,
-        registry_url: Some(reg_url.to_string()),
-        relay_urls: vec!["https://subpen-admin-relay.hogman.example".to_owned()],
-        pinned_handle: None,
-        owner_sig: None,
-        owner_epoch: 1,
-        owner_dir_seq: 0,
-        active_pk_owner: Some(owner_rec.genesis_pk_owner),
-        is_device_add: false,
-        requester_device_pubkey: None,
-        requester_sig: None,
-    };
-    let non_owner_msg = non_owner_bundle.owner_signing_bytes(&non_owner_id).unwrap();
-    non_owner_bundle.owner_sig = Some(non_owner_sk.sign(&non_owner_msg));
-    assert!(
-        !non_owner_bundle.has_verified_owner_signature(&non_owner_id),
-        "signature from non-owner key MUST NOT verify as pk_owner"
-    );
-    let enc_non_owner =
-        encrypt_invite_bundle(&non_owner_secret, &non_owner_id, &non_owner_bundle, now).unwrap();
-    let fth = hash_fetch_token(&non_owner_secret.fetch_token());
-    let sth = compute_submit_token_hash(&non_owner_secret.submit_token());
-    reg_client
-        .register_invite(
-            &sk_owner,
-            &owner_rec.group_id,
-            &non_owner_id,
-            &sth,
-            3600,
-            Some((&fth, &enc_non_owner)),
-        )
-        .await
-        .unwrap();
-
-    let non_owner_join_dir = work.join("joiner-non-owner-inv");
-    let join_non_owner_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        non_owner_join_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "join",
-        &non_owner_secret.to_token_string(),
-        "--handle",
-        "carol",
-        "--device-name",
-        "carol-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(join_non_owner_cli)
-        .await
-        .expect("join with non-owner invite succeeds");
-    let joiner_non_owner_store = ClientStore::open(non_owner_join_dir).unwrap();
-    let joiner_non_owner_rec = joiner_non_owner_store.get_pen(&owner_rec.group_id).unwrap();
-    assert!(
-        joiner_non_owner_rec.owner_signed_relay_urls.is_empty(),
-        "non-owner InviteBundle relay_urls MUST NOT be stored in owner_signed_relay_urls"
-    );
-    assert_eq!(
-        joiner_non_owner_rec.allowed_relay_urls,
-        vec![Url::parse("https://subpen-admin-relay.hogman.example").unwrap()],
-        "non-owner invite relay_urls remain advisory only until owner-signed DirectorySnapshot syncs"
-    );
-
-    // 4. Unsigned InviteBundle (`owner_sig: None`) ALSO MUST NOT pin `owner_signed_relay_urls`!
-    let unsigned_secret = InviteSecret::generate().unwrap();
-    let unsigned_id = unsigned_secret.invite_id();
-    let unsigned_bundle = InviteBundle {
-        group_id: owner_rec.group_id,
-        genesis_hash: owner_rec.genesis_hash,
-        pk_owner: owner_rec.genesis_pk_owner,
-        pen_slug: owner_rec.pen_slug.clone(),
-        pen_apex: owner_rec.pen_apex.clone(),
-        expires_at_unix: now + 3600,
-        registry_url: Some(reg_url.to_string()),
-        relay_urls: vec!["https://unsigned-bundle-relay.hogman.example".to_owned()],
-        pinned_handle: None,
-        owner_sig: None,
-        owner_epoch: 1,
-        owner_dir_seq: 0,
-        active_pk_owner: Some(owner_rec.genesis_pk_owner),
-        is_device_add: false,
-        requester_device_pubkey: None,
-        requester_sig: None,
-    };
-    let enc_unsigned =
-        encrypt_invite_bundle(&unsigned_secret, &unsigned_id, &unsigned_bundle, now).unwrap();
-    let fth2 = hash_fetch_token(&unsigned_secret.fetch_token());
-    let sth2 = compute_submit_token_hash(&unsigned_secret.submit_token());
-    reg_client
-        .register_invite(
-            &sk_owner,
-            &owner_rec.group_id,
-            &unsigned_id,
-            &sth2,
-            3600,
-            Some((&fth2, &enc_unsigned)),
-        )
-        .await
-        .unwrap();
-
-    let unsigned_join_dir = work.join("joiner-unsigned-inv");
-    let join_unsigned_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        unsigned_join_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "join",
-        &unsigned_secret.to_token_string(),
-        "--handle",
-        "dave",
-        "--device-name",
-        "dave-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(join_unsigned_cli)
-        .await
-        .expect("join with unsigned invite succeeds");
-    let joiner_unsigned_store = ClientStore::open(unsigned_join_dir).unwrap();
-    let joiner_unsigned_rec = joiner_unsigned_store.get_pen(&owner_rec.group_id).unwrap();
-    assert!(
-        joiner_unsigned_rec.owner_signed_relay_urls.is_empty(),
-        "unsigned InviteBundle relay_urls MUST NOT be stored in owner_signed_relay_urls"
-    );
-
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-#[tokio::test]
-async fn r2_1_fresh_joiner_rejects_directory_rollback_and_rewrapped_invite_id() {
-    use hogman_dag::{
-        CanonicalCbor, DirectorySnapshot, SignedDirectorySnapshot, compute_submit_token_hash,
-        decrypt_invite_bundle, encrypt_invite_bundle, hash_fetch_token, parse_invite_token,
-    };
-    use url::Url;
-
-    use crate::mock_registry::MockRegistry;
-    use crate::ops::{approve_invite, create_invite, load_owner_secret_key, sync_pen_once};
-    use crate::registry_client::RegistryClient;
-    use crate::state::LocalFileKeychain;
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-r2-1-rollback-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&work).unwrap();
-
-    let registry =
-        MockRegistry::start_with_relays(vec!["https://rogue-relay.hogman.example".to_owned()])
-            .await;
-    let reg_url = registry.public_url().clone();
-
-    // 1. Owner creates pen with owner-signed relay URL.
-    let owner_dir = work.join("owner");
-    let init_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        owner_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "init",
-        "--pen",
-        "r2pen",
-        "--handle",
-        "alice",
-        "--device-name",
-        "alice-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--relay",
-        "https://owner-relay.hogman.example",
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(init_cli).await.expect("owner init succeeds");
-
-    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-    let owner_rec = owner_store.find_by_slug("r2pen").unwrap().clone();
-    let gid = owner_rec.group_id;
-    let sk_owner = load_owner_secret_key(&owner_kc, gid).unwrap();
-    let gmk = crate::ops::load_pen_gmk(&owner_kc, gid)
-        .unwrap()
-        .expect("owner GMK");
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-
-    // Build an older signed directory snapshot at dir_seq=3 with empty allowed_relay_urls,
-    // and publish a newer owner-signed directory snapshot at dir_seq=5 with owner relay.
-    let mut snap_empty = owner_rec.directory.clone().unwrap_or(DirectorySnapshot {
-        pen_name: "r2pen".to_owned(),
-        pen_slug: "r2pen".to_owned(),
-        ..Default::default()
-    });
-    snap_empty.allowed_relay_urls.clear();
-    let old_dir_seq3 = SignedDirectorySnapshot::sign(&sk_owner, gid, 1, 1, 3, &gmk, &snap_empty)
-        .unwrap()
-        .to_canonical_cbor()
-        .unwrap();
-    let eq_dir_seq5_empty =
-        SignedDirectorySnapshot::sign(&sk_owner, gid, 1, 1, 5, &gmk, &snap_empty)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-    let newer_dir_seq6_empty =
-        SignedDirectorySnapshot::sign(&sk_owner, gid, 1, 1, 6, &gmk, &snap_empty)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-    let mut snap_with_relay = snap_empty.clone();
-    snap_with_relay.allowed_relay_urls = vec!["https://owner-relay.hogman.example".to_owned()];
-    let dir_seq5_relay =
-        SignedDirectorySnapshot::sign(&sk_owner, gid, 1, 1, 5, &gmk, &snap_with_relay)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-    reg_client
-        .put_directory(&gid, &sk_owner, &dir_seq5_relay)
-        .await
-        .expect("publish dir_seq=5 with owner relay");
-    sync_pen_once(&mut owner_store, &owner_kc, "r2pen", None, false, true)
-        .await
-        .expect("owner syncs to dir_seq=5");
-    assert_eq!(owner_store.get_pen(&gid).unwrap().directory_seq, 5);
-
-    // 2. Owner creates invite at (owner_epoch=1, dir_seq=5).
-    let inv = create_invite(&mut owner_store, &owner_kc, "r2pen", 3600, false, true)
-        .await
-        .expect("create invite at dir_seq=5");
-    let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
-    let inv_id = inv_secret.invite_id();
-    let enc_bundle = reg_client
-        .fetch_invite_bundle(&inv_id, &inv_secret.fetch_token())
-        .await
-        .unwrap();
-    let now = crate::ops::unix_now_secs();
-    let dec_bundle = decrypt_invite_bundle(&inv_secret, &inv_id, &enc_bundle, now).unwrap();
-    assert_eq!(dec_bundle.owner_epoch, 1);
-    assert_eq!(dec_bundle.owner_dir_seq, 5);
-    assert!(dec_bundle.has_verified_owner_signature(&inv_id));
-
-    // 3. Re-wrapping the signed InviteBundle under a different invite_id MUST fail owner_sig verification
-    //    and MUST NOT pin owner_signed_relay_urls or pending_invite_owner_pin on join!
-    let rewrapped_secret = InviteSecret::generate().unwrap();
-    let rewrapped_id = rewrapped_secret.invite_id();
-    assert!(
-        dec_bundle
-            .verify_owner_signature(&sk_owner.public_key(), &rewrapped_id)
-            .is_err(),
-        "re-wrapped InviteBundle MUST fail verify_owner_signature under a different invite_id"
-    );
-    let enc_rewrapped =
-        encrypt_invite_bundle(&rewrapped_secret, &rewrapped_id, &dec_bundle, now).unwrap();
-    let rw_fth = hash_fetch_token(&rewrapped_secret.fetch_token());
-    let rw_sth = compute_submit_token_hash(&rewrapped_secret.submit_token());
-    reg_client
-        .register_invite(
-            &sk_owner,
-            &gid,
-            &rewrapped_id,
-            &rw_sth,
-            3600,
-            Some((&rw_fth, &enc_rewrapped)),
-        )
-        .await
-        .unwrap();
-    let rewrapped_join_dir = work.join("joiner-rewrapped");
-    let join_rw_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        rewrapped_join_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "join",
-        &rewrapped_secret.to_token_string(),
-        "--handle",
-        "mallory",
-        "--device-name",
-        "mallory-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(join_rw_cli)
-        .await
-        .expect("join with re-wrapped bundle runs with advisory relays only");
-    let rw_rec = ClientStore::open(rewrapped_join_dir)
-        .unwrap()
-        .get_pen(&gid)
-        .unwrap()
-        .clone();
-    assert!(
-        rw_rec.owner_signed_relay_urls.is_empty(),
-        "re-wrapped InviteBundle MUST NOT pin owner_signed_relay_urls"
-    );
-    assert!(
-        rw_rec.pending_invite_owner_pin.is_none(),
-        "re-wrapped InviteBundle MUST NOT record pending_invite_owner_pin"
-    );
-
-    // 4. Legitimate fresh joiner joins with the dir_seq=5 owner-signed invite.
-    let joiner_dir = work.join("joiner-bob");
-    let join_bob_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        joiner_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "join",
-        &*inv.invite_token_oob,
-        "--handle",
-        "bob",
-        "--device-name",
-        "bob-dev",
-        "--registry",
-        reg_url.as_str(),
-        "--no-service",
-        "--no-browser-setup",
-    ])
-    .unwrap();
-    run_cli(join_bob_cli)
-        .await
-        .expect("bob joins with owner-signed invite");
-
-    let expected_owner_relay = vec![Url::parse("https://owner-relay.hogman.example").unwrap()];
-    let mut joiner_store = ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = LocalFileKeychain::open(joiner_dir.join("keys")).unwrap();
-    let joiner_rec_pre = joiner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(joiner_rec_pre.owner_epoch, 1);
-    assert_eq!(joiner_rec_pre.min_owner_epoch, 1);
-    assert_eq!(joiner_rec_pre.directory_seq, 5);
-    assert_eq!(joiner_rec_pre.owner_signed_relay_urls, expected_owner_relay);
-    assert_eq!(
-        joiner_rec_pre
-            .pending_invite_owner_pin
-            .as_ref()
-            .map(|p| p.owner_dir_seq),
-        Some(5)
-    );
-
-    // Owner approves bob so bob is active in Layer-0 and has a WrappedGmk.
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "r2pen",
-        &inv_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("owner approves bob");
-
-    // 5. Rogue registry serves an older signed directory snapshot (dir_seq=3, relays=[])!
-    //    Fresh joiner's sync MUST fail closed and MUST NOT clear owner_signed_relay_urls!
-    registry.force_directory_snapshot(&gid, Some((1, 1, 3, old_dir_seq3.clone())));
-    let rollback_err = sync_pen_once(&mut joiner_store, &joiner_kc, "r2pen", None, false, true)
-        .await
-        .expect_err("rogue registry serving dir_seq=3 < owner_dir_seq=5 MUST fail closed");
-    assert!(
-        rollback_err.to_string().contains("directory rollback"),
-        "expected directory rollback error, got: {rollback_err:#}"
-    );
-    let after_rollback = joiner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(
-        after_rollback.owner_signed_relay_urls, expected_owner_relay,
-        "failed rollback sync MUST NOT clear joiner's owner_signed_relay_urls"
-    );
-    assert_eq!(after_rollback.directory_seq, 5);
-
-    // 6. Rogue registry tries 404 on first sync to reset directory_seq to 0 -> MUST preserve
-    //    both owner_signed_relay_urls AND directory_seq=5 so a subsequent dir_seq=3 STILL fails!
-    registry.force_directory_snapshot(&gid, None);
-    let sync_404 = sync_pen_once(&mut joiner_store, &joiner_kc, "r2pen", None, false, true)
-        .await
-        .expect("sync with 404 directory succeeds while keeping pins");
-    assert_eq!(
-        sync_404.allowed_relay_urls,
-        vec!["https://owner-relay.hogman.example".to_owned()]
-    );
-    let after_404 = joiner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(after_404.owner_signed_relay_urls, expected_owner_relay);
-    assert_eq!(after_404.directory_seq, 5);
-
-    registry.force_directory_snapshot(&gid, Some((1, 1, 3, old_dir_seq3)));
-    assert!(
-        sync_pen_once(&mut joiner_store, &joiner_kc, "r2pen", None, false, true)
-            .await
-            .is_err(),
-        "second sync with rolled-back dir_seq=3 after 404 MUST still fail closed"
-    );
-
-    // 7. Rogue registry serves dir_seq=5 (<= prev_pinned_dir_seq=5) with relays=[] -> MUST NOT clear!
-    registry.force_directory_snapshot(&gid, Some((1, 1, 5, eq_dir_seq5_empty)));
-    let sync_eq = sync_pen_once(&mut joiner_store, &joiner_kc, "r2pen", None, false, true)
-        .await
-        .expect("sync at equal dir_seq=5 succeeds without clearing owner relays");
-    assert_eq!(
-        sync_eq.allowed_relay_urls,
-        vec!["https://owner-relay.hogman.example".to_owned()]
-    );
-    assert_eq!(
-        joiner_store.get_pen(&gid).unwrap().owner_signed_relay_urls,
-        expected_owner_relay
-    );
-
-    // 8. Owner genuinely publishes dir_seq=6 > 5 with relays=[] -> clears owner_signed_relay_urls cleanly!
-    registry.force_directory_snapshot(&gid, Some((1, 1, 6, newer_dir_seq6_empty)));
-    let _sync_clear = sync_pen_once(&mut joiner_store, &joiner_kc, "r2pen", None, false, true)
-        .await
-        .expect("sync at strictly newer dir_seq=6 with [] clears owner relays");
-    assert!(
-        joiner_store
-            .get_pen(&gid)
-            .unwrap()
-            .owner_signed_relay_urls
-            .is_empty(),
-        "strictly newer same-epoch dir_seq=6 > 5 with [] MUST clear owner_signed_relay_urls"
-    );
-
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-#[tokio::test]
-async fn r2_1_post_rotate_owner_epoch2_rejects_retired_genesis_owner_sig_and_preserves_member_relays()
- {
-    use hogman_dag::{
-        AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, LogOp,
-        PROTOCOL_VERSION, RotateOwnerOp, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry,
-        WrapAlg, compute_key_commit, compute_submit_token_hash, encrypt_directory,
-        encrypt_invite_bundle, hash_fetch_token, sign_acme_owner_rotate, sign_device_pop,
-        sign_epoch_freshness_attestation, sign_genesis_freshness_attestation, wrap_gmk,
-    };
-    use url::Url;
-
-    use crate::mock_registry::MockRegistry;
-    use crate::ops::{load_device_hybrid_kem, sync_pen_once};
-    use crate::registry_client::{RegistryClient, WrapUpload};
-    use crate::state::{LocalFileKeychain, PenClientRecord};
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-r2-1-epoch2-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&work).unwrap();
-
-    let registry =
-        MockRegistry::start_with_relays(vec!["https://fallback-relay.hogman.example".to_owned()])
-            .await;
-    let reg_url = registry.public_url().clone();
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-
-    // 1. Build a pen that starts in epoch 1 (owner1), then rotates via RotateOwner to epoch 2 (owner2).
-    let owner1 = Ed25519SecretKey::generate().unwrap();
-    let owner2 = Ed25519SecretKey::generate().unwrap();
-    let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner1.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let now = crate::ops::unix_now_secs();
-
-    // Existing member device enrolled at Genesis (epoch 1) with owner-signed relays.
-    let member_dir = work.join("existing-member");
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
-    let member_seed = super::load_or_init_master_seed(&member_kc).unwrap();
-    let member_sk = hogman_dag::derive_pen_transport_key(&member_seed, &gid);
-    let member_kem = HybridKemKeyPair::generate().unwrap();
-    let member_ek = member_kem.public_key().unwrap();
-    super::store_device_hybrid_kem(&member_kc, gid, &member_kem).unwrap();
-
-    let gmk1 = Gmk::generate().unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner1.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner1.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rb.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rb.ek_recovery.clone(),
-            enc_dk_recovery: rb.enc_dk_recovery.clone(),
-            initial_device_pubkey: member_sk.public_key(),
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: member_ek.clone(),
-            initial_device_pop: sign_device_pop(&member_sk, &gid, &member_ek).unwrap(),
-            initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(&gmk1, &member_ek, &gid, 1, 1, &member_sk.public_key())
-                .unwrap(),
-            recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
-            key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
-            directory: encrypt_directory(
-                &gmk1,
-                &gid,
-                1,
-                1,
-                1,
-                &owner1.public_key(),
-                &DirectorySnapshot {
-                    pen_name: "Rot Pen".to_owned(),
-                    pen_slug: "rotpen".to_owned(),
-                    allowed_relay_urls: vec!["https://member-pinned.hogman.example".to_owned()],
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: sign_genesis_freshness_attestation(
-                &rb.sk_recovery,
-                gid,
-                now - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&owner1)
-    .unwrap();
-    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
-    reg_client
-        .create_pen(&owner1, &genesis, &[], None)
-        .await
-        .expect("register genesis");
-
-    // Persist member's epoch-1 synced state BEFORE RotateOwner.
-    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let mut member_rec = PenClientRecord::new_active(
-        gid,
-        state.genesis_hash(),
-        "rotpen".to_owned(),
-        "p.hogpen.network".to_owned(),
-        member_sk.public_key(),
-        owner1.public_key(),
-        rb.pk_recovery,
-        1,
-        1,
-        1,
-        1,
-        state.head_hash(),
-        reg_url.clone(),
-        vec![Url::parse("https://member-pinned.hogman.example").unwrap()],
-        None,
-    );
-    member_rec.owner_signed_relay_urls =
-        vec![Url::parse("https://member-pinned.hogman.example").unwrap()];
-    member_store.upsert_pen(member_rec).unwrap();
-
-    // RotateOwner (1 -> 2) with gmk2 and a new wrap for member_ek!
-    let gmk2 = Gmk::generate().unwrap();
-    let rot_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 2,
-        prev_hash: state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: rb.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner2.public_key(),
-            pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
-            revoked_device_pubkeys: std::collections::BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: compute_key_commit(&gid, 2, 2, &gmk2),
-            recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &gid, 2, 2, &rb.pk_recovery).unwrap(),
-            directory: encrypt_directory(
-                &gmk2,
-                &gid,
-                2,
-                2,
-                2,
-                &owner2.public_key(),
-                &DirectorySnapshot {
-                    pen_name: "Rot Pen".to_owned(),
-                    pen_slug: "rotpen".to_owned(),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            ns1_rotate_sig: sign_acme_owner_rotate(&rb.sk_recovery, &gid, 2, &owner2.public_key()),
-            freshness_attestation: sign_epoch_freshness_attestation(
-                &rb.sk_recovery,
-                gid,
-                2,
-                1,
-                1,
-                *state.head_hash().as_bytes(),
-                now - 30,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&rb.sk_recovery)
-    .unwrap();
-    state.apply_entry(rot_entry.clone(), None).unwrap();
-    let member_wrap_ep2 = wrap_gmk(&gmk2, &member_ek, &gid, 2, 2, &member_sk.public_key()).unwrap();
-    let member_wrap_upload =
-        WrapUpload::from_wrapped_gmk(2, 2, &member_sk.public_key(), &member_wrap_ep2).unwrap();
-    reg_client
-        .append_entry(
-            &rb.sk_recovery,
-            &gid,
-            &rot_entry,
-            None,
-            &[member_wrap_upload],
-        )
-        .await
-        .expect("append RotateOwner(2)");
-
-    // 2a. Before owner2 publishes any epoch-2 SignedDirectorySnapshot (GET /directory = 404),
-    //     an existing member syncing across RotateOwner (1 -> 2) MUST preserve its pinned relays
-    //     so a rogue registry hiding GET /directory cannot clear owner_signed_relay_urls.
-    let member_dir_no_dir = work.join("existing-member-no-dir");
-    let mut member_store_no_dir = ClientStore::open(member_dir_no_dir.clone()).unwrap();
-    member_store_no_dir
-        .upsert_pen(member_store.get_pen(&gid).unwrap().clone())
-        .unwrap();
-    sync_pen_once(
-        &mut member_store_no_dir,
-        &member_kc,
-        "rotpen",
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("existing member syncs to epoch 2 without published epoch-2 directory");
-    assert_eq!(
-        member_store_no_dir
-            .get_pen(&gid)
-            .unwrap()
-            .owner_signed_relay_urls,
-        vec![Url::parse("https://member-pinned.hogman.example").unwrap()],
-        "missing epoch-2 directory (404) MUST NOT clear existing member's owner_signed_relay_urls"
-    );
-
-    // 2b. Publish an epoch-2 signed directory with empty allowed_relay_urls at dir_seq=1:
-    //     because it is cryptographically signed by the new epoch-2 pk_owner, an epoch-1 member
-    //     syncing across epoch 1 -> 2 treats it as authoritative and clears retired epoch-1 pins (#4487).
-    let ep2_empty_dir = SignedDirectorySnapshot::sign(
-        &owner2,
-        gid,
-        2,
-        2,
-        1,
-        &gmk2,
-        &DirectorySnapshot {
-            pen_name: "Rot Pen".to_owned(),
-            pen_slug: "rotpen".to_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
-    reg_client
-        .put_directory(&gid, &owner2, &ep2_empty_dir)
-        .await
-        .expect("put epoch-2 empty directory");
-
-    sync_pen_once(&mut member_store, &member_kc, "rotpen", None, false, true)
-        .await
-        .expect("existing member syncs to epoch 2 with authoritative epoch-2 empty directory");
-    let member_after = member_store.get_pen(&gid).unwrap();
-    assert_eq!(member_after.owner_epoch, 2);
-    assert!(
-        member_after.owner_signed_relay_urls.is_empty(),
-        "verified epoch-2 SignedDirectorySnapshot with [] MUST clear retired epoch-1 owner_signed_relay_urls"
-    );
-
-    // 3. Retired epoch-1 genesis key (owner1) bundle is NOT accepted as owner-signed against
-    //    epoch-2 state! Both direct verify_owner_signature(&owner2.pk) AND join+sync discard its
-    //    retired-epoch relay claim.
-    let retired_inv_secret = InviteSecret::generate().unwrap();
-    let retired_inv_id = retired_inv_secret.invite_id();
-    let mut retired_bundle = InviteBundle {
-        group_id: gid,
-        genesis_hash: state.genesis_hash(),
-        pk_owner: owner1.public_key(),
-        pen_slug: "rotpen".to_owned(),
-        pen_apex: "p.hogpen.network".to_owned(),
-        expires_at_unix: now + 3600,
-        registry_url: Some(reg_url.to_string()),
-        relay_urls: vec!["https://retired-owner1-relay.hogman.example".to_owned()],
-        pinned_handle: None,
-        owner_sig: None,
-        owner_epoch: 1,
-        owner_dir_seq: 1,
-        active_pk_owner: Some(owner1.public_key()),
-        is_device_add: false,
-        requester_device_pubkey: None,
-        requester_sig: None,
-    };
-    retired_bundle
-        .sign_by_owner(&owner1, &retired_inv_id)
-        .expect("owner1 signs epoch-1 bundle");
-    assert!(
-        retired_bundle
-            .verify_owner_signature(&owner2.public_key(), &retired_inv_id)
-            .is_err(),
-        "retired epoch-1 genesis pk_owner bundle MUST NOT verify against active epoch-2 pk_owner"
-    );
-    let enc_retired =
-        encrypt_invite_bundle(&retired_inv_secret, &retired_inv_id, &retired_bundle, now).unwrap();
-    reg_client
-        .register_invite(
-            &owner2,
-            &gid,
-            &retired_inv_id,
-            &compute_submit_token_hash(&retired_inv_secret.submit_token()),
-            3600,
-            Some((
-                &hash_fetch_token(&retired_inv_secret.fetch_token()),
-                &enc_retired,
-            )),
-        )
-        .await
-        .unwrap();
-
-    let retired_joiner_dir = work.join("joiner-retired-inv");
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            retired_joiner_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &retired_inv_secret.to_token_string(),
-            "--handle",
-            "carol",
-            "--device-name",
-            "carol-dev",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("join with retired epoch-1 invite");
-
-    let mut retired_joiner_store = ClientStore::open(retired_joiner_dir.clone()).unwrap();
-    let retired_joiner_kc = LocalFileKeychain::open(retired_joiner_dir.join("keys")).unwrap();
-    let carol_pk = retired_joiner_store.get_pen(&gid).unwrap().device_pubkey;
-    let carol_ek = load_device_hybrid_kem(&retired_joiner_kc, gid)
-        .unwrap()
-        .public_key()
-        .unwrap();
-    let carol_seed = super::load_or_init_master_seed(&retired_joiner_kc).unwrap();
-    let carol_sk = hogman_dag::derive_pen_transport_key(&carol_seed, &gid);
-
-    // Owner2 approves carol in epoch 2.
-    let add_carol = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 3,
-        prev_hash: state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: owner2.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: carol_pk,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: carol_ek.clone(),
-            device_pop: sign_device_pop(&carol_sk, &gid, &carol_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk2, &carol_ek, &gid, 2, 2, &carol_pk).unwrap(),
-        })),
-    }
-    .sign(&owner2)
-    .unwrap();
-    state.apply_entry(add_carol.clone(), None).unwrap();
-    reg_client
-        .append_entry(&owner2, &gid, &add_carol, None, &[])
-        .await
-        .expect("append AddDevice(carol) in epoch 2");
-
-    sync_pen_once(
-        &mut retired_joiner_store,
-        &retired_joiner_kc,
-        "rotpen",
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("carol syncs to epoch 2");
-    let carol_after = retired_joiner_store.get_pen(&gid).unwrap();
-    assert_eq!(carol_after.owner_epoch, 2);
-    assert!(
-        carol_after.owner_signed_relay_urls.is_empty(),
-        "retired epoch-1 genesis owner invite relays MUST NOT be kept as owner_signed_relay_urls in epoch 2"
-    );
-    assert!(
-        !carol_after
-            .allowed_relay_urls
-            .iter()
-            .any(|u| u.as_str().contains("retired-owner1-relay")),
-        "retired epoch-1 relay MUST NOT linger in allowed_relay_urls after syncing to epoch 2"
-    );
-
-    // 4. Forged epoch-2 bundle claiming owner_epoch=2 signed by an attacker key MUST fail closed
-    //    on first sync when cross-checked against epoch-2 AuthorityState.pk_owner!
-    let attacker_sk = Ed25519SecretKey::generate().unwrap();
-    let forged_secret = InviteSecret::generate().unwrap();
-    let forged_id = forged_secret.invite_id();
-    let mut forged_bundle = InviteBundle {
-        group_id: gid,
-        genesis_hash: state.genesis_hash(),
-        pk_owner: owner1.public_key(),
-        pen_slug: "rotpen".to_owned(),
-        pen_apex: "p.hogpen.network".to_owned(),
-        expires_at_unix: now + 3600,
-        registry_url: Some(reg_url.to_string()),
-        relay_urls: vec!["https://attacker-relay.hogman.example".to_owned()],
-        pinned_handle: None,
-        owner_sig: None,
-        owner_epoch: 2,
-        owner_dir_seq: 1,
-        active_pk_owner: Some(attacker_sk.public_key()),
-        is_device_add: false,
-        requester_device_pubkey: None,
-        requester_sig: None,
-    };
-    forged_bundle
-        .sign_by_owner(&attacker_sk, &forged_id)
-        .expect("attacker self-signs forged active_pk_owner");
-    let enc_forged =
-        encrypt_invite_bundle(&forged_secret, &forged_id, &forged_bundle, now).unwrap();
-    reg_client
-        .register_invite(
-            &owner2,
-            &gid,
-            &forged_id,
-            &compute_submit_token_hash(&forged_secret.submit_token()),
-            3600,
-            Some((&hash_fetch_token(&forged_secret.fetch_token()), &enc_forged)),
-        )
-        .await
-        .unwrap();
-
-    let forged_joiner_dir = work.join("joiner-forged-ep2");
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            forged_joiner_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &forged_secret.to_token_string(),
-            "--handle",
-            "dave",
-            "--device-name",
-            "dave-dev",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("dave joins with forged epoch-2 invite");
-    let mut forged_joiner_store = ClientStore::open(forged_joiner_dir.clone()).unwrap();
-    let forged_joiner_kc = LocalFileKeychain::open(forged_joiner_dir.join("keys")).unwrap();
-    let dave_pk = forged_joiner_store.get_pen(&gid).unwrap().device_pubkey;
-    let dave_ek = load_device_hybrid_kem(&forged_joiner_kc, gid)
-        .unwrap()
-        .public_key()
-        .unwrap();
-    let dave_seed = super::load_or_init_master_seed(&forged_joiner_kc).unwrap();
-    let dave_sk = hogman_dag::derive_pen_transport_key(&dave_seed, &gid);
-    let add_dave = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 4,
-        prev_hash: state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: owner2.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: dave_pk,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: dave_ek.clone(),
-            device_pop: sign_device_pop(&dave_sk, &gid, &dave_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk2, &dave_ek, &gid, 2, 2, &dave_pk).unwrap(),
-        })),
-    }
-    .sign(&owner2)
-    .unwrap();
-    state.apply_entry(add_dave.clone(), None).unwrap();
-    reg_client
-        .append_entry(&owner2, &gid, &add_dave, None, &[])
-        .await
-        .expect("append AddDevice(dave)");
-
-    let forged_err = sync_pen_once(
-        &mut forged_joiner_store,
-        &forged_joiner_kc,
-        "rotpen",
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect_err("forged epoch-2 active_pk_owner invite MUST fail closed on first sync");
-    assert!(
-        forged_err.to_string().contains("active_pk_owner"),
-        "expected active_pk_owner mismatch error, got: {forged_err:#}"
-    );
-
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-#[tokio::test]
-async fn cutover_4487_unsigned_invite_caps_min_owner_epoch_to_one() {
-    use hogman_dag::{
-        AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
-        GenesisOp, Gmk, HybridKemKeyPair, InviteBundle, LogOp, PROTOCOL_VERSION, SigAlg,
-        UnsignedLogEntry, WrapAlg, compute_key_commit, compute_submit_token_hash,
-        encrypt_directory, encrypt_invite_bundle, hash_fetch_token, sign_device_pop,
-        sign_genesis_freshness_attestation, wrap_gmk,
-    };
-
-    use crate::mock_registry::MockRegistry;
-    use crate::ops::{load_device_hybrid_kem, sync_pen_once};
-    use crate::registry_client::RegistryClient;
-    use crate::state::LocalFileKeychain;
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-4487-unsigned-inv-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&work).unwrap();
-
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let now = crate::ops::unix_now_secs();
-    let owner_dev = Ed25519SecretKey::generate().unwrap();
-    let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-    let owner_dev_ek = owner_dev_kem.public_key().unwrap();
-    let gmk = Gmk::generate().unwrap();
-
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rb.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rb.ek_recovery.clone(),
-            enc_dk_recovery: rb.enc_dk_recovery.clone(),
-            initial_device_pubkey: owner_dev.public_key(),
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: owner_dev_ek.clone(),
-            initial_device_pop: sign_device_pop(&owner_dev, &gid, &owner_dev_ek).unwrap(),
-            initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(&gmk, &owner_dev_ek, &gid, 1, 1, &owner_dev.public_key())
-                .unwrap(),
-            recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery).unwrap(),
-            key_commit: compute_key_commit(&gid, 1, 1, &gmk),
-            directory: encrypt_directory(
-                &gmk,
-                &gid,
-                1,
-                1,
-                1,
-                &owner_sk.public_key(),
-                &DirectorySnapshot {
-                    pen_name: "Unsigned Invite Pen".to_owned(),
-                    pen_slug: "uinvpen".to_owned(),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: sign_genesis_freshness_attestation(
-                &rb.sk_recovery,
-                gid,
-                now - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
-    reg_client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .expect("register epoch-1 pen");
-
-    // Craft an UNSIGNED InviteBundle with inflated untrusted owner_epoch = 999_999.
-    let inv_secret = InviteSecret::generate().unwrap();
-    let inv_id = inv_secret.invite_id();
-    let inflated_unsigned_bundle = InviteBundle {
-        group_id: gid,
-        genesis_hash: state.genesis_hash(),
-        pk_owner: owner_sk.public_key(),
-        pen_slug: "uinvpen".to_owned(),
-        pen_apex: "p.hogpen.network".to_owned(),
-        expires_at_unix: now + 3600,
-        registry_url: Some(reg_url.to_string()),
-        relay_urls: Vec::new(),
-        pinned_handle: None,
-        owner_sig: None,
-        owner_epoch: 999_999,
-        owner_dir_seq: 42,
-        active_pk_owner: Some(Ed25519SecretKey::generate().unwrap().public_key()),
-        is_device_add: false,
-        requester_device_pubkey: None,
-        requester_sig: None,
-    };
-    assert!(!inflated_unsigned_bundle.has_verified_owner_signature(&inv_id));
-
-    let enc = encrypt_invite_bundle(&inv_secret, &inv_id, &inflated_unsigned_bundle, now).unwrap();
-    reg_client
-        .register_invite(
-            &owner_sk,
-            &gid,
-            &inv_id,
-            &compute_submit_token_hash(&inv_secret.submit_token()),
-            3600,
-            Some((&hash_fetch_token(&inv_secret.fetch_token()), &enc)),
-        )
-        .await
-        .unwrap();
-
-    let joiner_dir = work.join("joiner");
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            joiner_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &inv_secret.to_token_string(),
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-dev",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("join with unsigned inflated bundle succeeds without self-bricking");
-
-    let mut joiner_store = ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_rec = joiner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(
-        joiner_rec.min_owner_epoch, 1,
-        "unsigned InviteBundle MUST cap min_owner_epoch to 1"
-    );
-    assert_eq!(
-        joiner_rec.owner_epoch, 1,
-        "unsigned InviteBundle MUST cap owner_epoch to 1"
-    );
-    assert_eq!(
-        joiner_rec.max_attestation_owner_epoch, 1,
-        "unsigned InviteBundle MUST cap max_attestation_owner_epoch to 1"
-    );
-    assert_eq!(
-        joiner_rec.pk_owner,
-        owner_sk.public_key(),
-        "unsigned InviteBundle MUST ignore unauthenticated active_pk_owner"
-    );
-    assert!(joiner_rec.pending_invite_owner_pin.is_none());
-
-    // Approve joiner in epoch 1 and verify sync succeeds cleanly (not self-bricked!).
-    let joiner_kc = LocalFileKeychain::open(joiner_dir.join("keys")).unwrap();
-    let joiner_seed = super::load_or_init_master_seed(&joiner_kc).unwrap();
-    let joiner_sk = hogman_dag::derive_pen_transport_key(&joiner_seed, &gid);
-    let joiner_ek = load_device_hybrid_kem(&joiner_kc, gid)
-        .unwrap()
-        .public_key()
-        .unwrap();
-    let add_bob = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: gid,
-        seq: 2,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: joiner_rec.device_pubkey,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: joiner_ek.clone(),
-            device_pop: sign_device_pop(&joiner_sk, &gid, &joiner_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk, &joiner_ek, &gid, 1, 1, &joiner_rec.device_pubkey).unwrap(),
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(add_bob.clone(), None).unwrap();
-    reg_client
-        .append_entry(&owner_sk, &gid, &add_bob, None, &[])
-        .await
-        .expect("append AddDevice(bob) in epoch 1");
-
-    let synced = sync_pen_once(&mut joiner_store, &joiner_kc, "uinvpen", None, false, true)
-        .await
-        .expect("joiner MUST sync cleanly at epoch 1 instead of self-bricking at 999999");
-    assert_eq!(synced.owner_epoch, 1);
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -2738,7 +1085,6 @@ async fn l2_online_init_and_pen_register_require_admission_input_unless_dev_mode
 #[tokio::test]
 async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{approve_invite, create_invite};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -2788,43 +1134,7 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
         .await
         .expect("owner init succeeds");
 
-        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-        let inv = create_invite(&mut owner_store, &owner_kc, slug, 3600, false, true)
-            .await
-            .unwrap();
-        run_cli(
-            Cli::try_parse_from([
-                "hogman",
-                "--state-dir",
-                client_dir.to_str().unwrap(),
-                "--allow-insecure-http",
-                "join",
-                &*inv.invite_token_oob,
-                "--handle",
-                "bob",
-                "--device-name",
-                "bob-dev",
-                "--registry",
-                reg_url.as_str(),
-                "--no-service",
-                "--no-browser-setup",
-            ])
-            .unwrap(),
-        )
-        .await
-        .expect("client join succeeds");
-        approve_invite(
-            &mut owner_store,
-            &owner_kc,
-            slug,
-            &inv.invite_id.to_hex(),
-            None,
-            false,
-            true,
-        )
-        .await
-        .expect("owner approve succeeds");
+        enroll_direct_for_cli_test(&owner_dir, &client_dir, slug, &reg_url, "bob", "bob-dev").await;
     }
 
     // Both pens start unsynced (head_seq == 0).
@@ -3453,7 +1763,7 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
 #[tokio::test]
 async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() {
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{approve_invite, create_invite, rename_member, sync_pen_once};
+    use crate::ops::{rename_member, sync_pen_once};
     use crate::state::LocalFileKeychain;
 
     let mut rnd = [0u8; 8];
@@ -3493,83 +1803,31 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
     let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
 
-    // 2. Enroll bob's FIRST device and SECOND device (via member-initiated `device add`).
-    let inv1 = create_invite(&mut owner_store, &owner_kc, "renamepen", 3600, false, true)
-        .await
-        .unwrap();
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            bob1_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &*inv1.invite_token_oob,
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-laptop",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
+    // 2. Enroll bob's FIRST device and SECOND device directly via Layer-0 `AddDevice`.
+    enroll_direct_for_cli_test(
+        &owner_dir,
+        &bob1_dir,
         "renamepen",
-        &inv1.invite_id.to_hex(),
-        None,
-        false,
-        true,
+        &reg_url,
+        "bob",
+        "bob-laptop",
     )
-    .await
-    .unwrap();
-
+    .await;
     let mut bob1_store = ClientStore::open(bob1_dir.clone()).unwrap();
     let bob1_kc = LocalFileKeychain::open(bob1_dir.join("keys")).unwrap();
     sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
         .await
         .unwrap();
 
-    let inv2 =
-        crate::ops::create_device_add_invite(&mut bob1_store, &bob1_kc, "renamepen", 3600, true)
-            .await
-            .unwrap();
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            bob2_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &*inv2.invite_token_oob,
-            "--device-name",
-            "bob-phone",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
+    enroll_direct_for_cli_test(
+        &owner_dir,
+        &bob2_dir,
         "renamepen",
-        &inv2.invite_id.to_hex(),
-        None,
-        false,
-        true,
+        &reg_url,
+        "bob",
+        "bob-phone",
     )
-    .await
-    .unwrap();
+    .await;
 
     // Verify non-owner rename is rejected!
     assert!(
@@ -3644,44 +1902,6 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
         .is_err(),
         "collision with existing active handle must fail"
     );
-
-    // 4. Open legacy local pending invite pinned to `bob` MUST still block rename!
-    let gid = owner_store.find_by_slug("renamepen").unwrap().group_id;
-    let open_inv_secret = hogman_dag::InviteSecret::generate().unwrap();
-    let open_inv_id = open_inv_secret.invite_id();
-    owner_store
-        .save_pending_invite(
-            &gid,
-            &open_inv_id,
-            &crate::state::PendingInviteRecord::new(
-                open_inv_secret.bind_key(),
-                open_inv_secret.meta_key(),
-                Some("bob".to_owned()),
-                crate::ops::unix_now_secs() + 3600,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let pending_err = rename_member(
-        &mut owner_store,
-        &owner_kc,
-        "renamepen",
-        "bob",
-        "robert",
-        false,
-        true,
-    )
-    .await
-    .expect_err("open pending invite targeting bob must block rename");
-    assert!(
-        pending_err.to_string().contains("pending invite"),
-        "{pending_err}"
-    );
-
-    // Remove that pending invite record so rename can proceed cleanly.
-    owner_store
-        .delete_pending_invite(&gid, &open_inv_id)
-        .unwrap();
 
     // 5. Rename `bob` -> `robert` via CLI (`hogman member rename bob robert`, resolving sole pen implicitly!).
     let dir_seq_before = owner_store.find_by_slug("renamepen").unwrap().directory_seq;
@@ -4013,54 +2233,6 @@ async fn phase2b_simplified_init_claim_code_and_interactive_device_name_prompts(
         );
     }
 
-    // 6. Interactive TTY `resolve_join_prompts_with_io`: prompts handle (for unpinned) + Device name with hint.
-    let mut join_io = ScriptedIo::new(&["bob", "bob-desk"]);
-    let (jh, jdn) = resolve_join_prompts_with_io(
-        false,
-        None,
-        false,
-        None,
-        None,
-        &cfg_with_dn,
-        true,
-        &mut join_io,
-    )
-    .unwrap();
-    assert_eq!((jh.as_str(), jdn.as_str()), ("bob", "bob-desk"));
-    assert!(
-        join_io.prompts.contains("Your handle:"),
-        "{}",
-        join_io.prompts
-    );
-    assert!(
-        join_io.prompts.contains("Device name [studio-mac]:"),
-        "{}",
-        join_io.prompts
-    );
-    assert!(join_io.prompts.contains(DEVICE_NAME_VISIBILITY_HINT));
-
-    // Device-add invite skips handle prompt and uses Enter for default device name!
-    let mut join_dev_add_io = ScriptedIo::new(&[""]);
-    let (ph, pdn) = resolve_join_prompts_with_io(
-        true,
-        None,
-        false,
-        None,
-        None,
-        &cfg_with_dn,
-        true,
-        &mut join_dev_add_io,
-    )
-    .unwrap();
-    assert_eq!(
-        (ph.as_str(), pdn.as_str()),
-        (
-            crate::ops::DEVICE_ADD_SUBMISSION_HANDLE_PLACEHOLDER,
-            "studio-mac"
-        )
-    );
-    assert!(!join_dev_add_io.prompts.contains("Your handle:"));
-
     server_task.abort();
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -4087,7 +2259,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         );
     }
 
-    // Check hidden subcommands under `pen`, `subpen`, `share`.
+    // Check hidden subcommands under `pen`, `share`.
     let pen_help = root
         .find_subcommand_mut("pen")
         .unwrap()
@@ -4124,6 +2296,10 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         delete_help.contains("--confirm"),
         "pen delete must expose --confirm:\n{delete_help}"
     );
+    assert!(
+        delete_help.contains("--cancel-subscription"),
+        "pen delete must expose --cancel-subscription:\n{delete_help}"
+    );
     let cancel_delete_help = root
         .find_subcommand_mut("pen")
         .unwrap()
@@ -4143,16 +2319,6 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     assert!(
         leave_help.contains("--yes") && leave_help.contains("-y"),
         "leave must expose -y/--yes:\n{leave_help}"
-    );
-
-    let subpen_help = root
-        .find_subcommand_mut("subpen")
-        .unwrap()
-        .render_help()
-        .to_string();
-    assert!(
-        !subpen_help.contains("  commit"),
-        "subpen commit must be hidden:\n{subpen_help}"
     );
 
     let share_help = root
@@ -4183,7 +2349,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             })
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
-        let max_flags = if path == "hogman init" { 4 } else { 3 };
+        let max_flags = if matches!(path, "hogman init" | "hogman knock") {
+            4
+        } else {
+            3
+        };
         assert!(
             visible_opts.len() <= max_flags,
             "public command `{path}` has {} visible flags (max {max_flags}): {visible_opts:?}",
@@ -4273,7 +2443,6 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
         Json, Router,
         routing::{get, post},
     };
-    use hogman_dag::{InviteSecret, compute_submit_token_hash};
 
     use crate::ops::{NEWER_FORMAT_UPGRADE_MSG, is_canonical_cbor_error, sync_pen_once};
     use crate::state::LocalFileKeychain;
@@ -4341,8 +2510,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let work = std::env::temp_dir().join(format!("hm-cli-2b-cbor-{}", hex::encode(rnd)));
     let owner_dir = work.join("owner");
-    let joiner_dir = work.join("joiner");
-
+    let _joiner_dir = work.join("joiner");
     // 1. Sync boundary: offline init pen pointing at mock future-format registry, then `sync_pen_once`.
     run_cli(
         Cli::try_parse_from([
@@ -4380,39 +2548,6 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     assert!(
         is_canonical_cbor_error(&sync_err),
         "underlying DagError::CanonicalCbor cause MUST be preserved in error chain: {sync_err:?}"
-    );
-
-    // 2. Join boundary: fetching future-format `EncryptedInviteBundle` CBOR fails with upgrade message!
-    let secret = InviteSecret::generate().unwrap();
-    let _ = compute_submit_token_hash(&secret.submit_token());
-    let join_err = run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            joiner_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "join",
-            &secret.to_token_string(),
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-dev",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect_err("future CBOR InviteBundle on join MUST fail with upgrade message");
-    assert!(
-        join_err.to_string().contains(NEWER_FORMAT_UPGRADE_MSG),
-        "expected upgrade message at join boundary, got: {join_err}"
-    );
-    assert!(
-        join_err.to_string().contains("canonical CBOR"),
-        "underlying canonical CBOR cause MUST be preserved (redacted) at join boundary: {join_err:?}"
     );
 
     server_task.abort();
@@ -4540,72 +2675,10 @@ fn s5_s6_forbidden_display_chars_and_zero_truncation_hostname_proposals() {
         "TTY init prompt must display full untruncated hostname proposal, got:\n{}",
         tty_init_io.prompts
     );
-
-    // 2c. Non-TTY `join` fails closed on `TooLong` and `Empty`!
-    let mut non_tty_join_io = ProposalScriptedIo::new([]);
-    let join_long_err = resolve_join_prompts_with_proposal_io(
-        false,
-        None,
-        false,
-        Some("bob"),
-        None,
-        &proposal,
-        false,
-        &mut non_tty_join_io,
-    )
-    .expect_err("non-TTY join must fail closed on >32-char hostname");
-    assert!(
-        join_long_err.to_string().contains(full_slug)
-            && join_long_err.to_string().contains("--device-name"),
-        "non-TTY join error must show full proposal and --device-name, got: {join_long_err}"
-    );
-    let join_empty_err = resolve_join_prompts_with_proposal_io(
-        false,
-        None,
-        false,
-        Some("bob"),
-        None,
-        &DefaultDeviceNameProposal::Empty,
-        false,
-        &mut non_tty_join_io,
-    )
-    .expect_err("non-TTY join must fail closed on Empty hostname proposal");
-    assert!(join_empty_err.to_string().contains("--device-name"));
-
-    // 2d. TTY `join` refuses empty Enter on `TooLong` & `Empty` and accepts valid name!
-    let mut tty_join_empty_io = ProposalScriptedIo::new([""]);
-    let tty_join_empty_err = resolve_join_prompts_with_proposal_io(
-        false,
-        None,
-        false,
-        Some("bob"),
-        None,
-        &proposal,
-        true,
-        &mut tty_join_empty_io,
-    )
-    .expect_err("TTY join must refuse empty Enter when hostname exceeds 32 chars");
-    assert!(tty_join_empty_err.to_string().contains(full_slug));
-
-    let mut tty_join_io = ProposalScriptedIo::new(["bob-work"]);
-    let (j_handle, j_dev) = resolve_join_prompts_with_proposal_io(
-        false,
-        None,
-        false,
-        Some("bob"),
-        None,
-        &proposal,
-        true,
-        &mut tty_join_io,
-    )
-    .expect("TTY join must succeed once valid <=32-char device name is entered");
-    assert_eq!(j_handle, "bob");
-    assert_eq!(j_dev, "bob-work");
-    assert!(tty_join_io.prompts.contains(full_slug));
 }
 
 #[tokio::test]
-async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_log() {
+async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     use crate::state::KeychainStore;
     use url::Url;
 
@@ -4617,98 +2690,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     std::fs::create_dir_all(&owner_dir).unwrap();
     std::fs::create_dir_all(&joiner_dir).unwrap();
 
-    // 1. Offline `join`: invalid `--group-id`, invalid/all-zero `--genesis-hash`, invalid `--pk-owner`.
-    let valid_token = hogman_dag::InviteSecret::generate()
-        .unwrap()
-        .to_token_string();
-    let valid_gid = "11".repeat(32);
-    let valid_hash = "22".repeat(32);
-    let valid_pk = hogman_dag::Ed25519SecretKey::generate()
-        .unwrap()
-        .public_key()
-        .to_hex();
-    let zero_hash = "00".repeat(32);
-
-    let bad_join_cases: &[(&str, &str, &str, &str, &str)] = &[
-        (
-            "not-hex-gid",
-            &valid_hash,
-            &valid_pk,
-            "invalid --group-id",
-            "GroupId",
-        ),
-        (
-            &valid_gid,
-            "zz-bad-hash",
-            &valid_pk,
-            "invalid --genesis-hash",
-            "EntryHash",
-        ),
-        (
-            &valid_gid,
-            &zero_hash,
-            &valid_pk,
-            "all-zero --genesis-hash",
-            "--genesis-hash must be a non-zero",
-        ),
-        (
-            &valid_gid,
-            &valid_hash,
-            "short-pk",
-            "invalid --pk-owner",
-            "Ed25519PublicKey",
-        ),
-    ];
-    for (gid, gh, pk, label, expected_substr) in bad_join_cases {
-        let err = run_cli(
-            Cli::try_parse_from([
-                "hogman",
-                "--json",
-                "--state-dir",
-                joiner_dir.to_str().unwrap(),
-                "join",
-                &valid_token,
-                "--offline",
-                "--group-id",
-                gid,
-                "--genesis-hash",
-                gh,
-                "--pk-owner",
-                pk,
-                "--handle",
-                "bob",
-                "--device-name",
-                "bob-laptop",
-                "--no-service",
-                "--no-browser-setup",
-            ])
-            .unwrap(),
-        )
-        .await
-        .expect_err(&format!("S12: offline join with {label} must fail closed"));
-        assert!(
-            err.to_string().contains(expected_substr),
-            "S12: offline join with {label} expected error containing {expected_substr:?}, got: {err}"
-        );
-    }
-
-    // 2. Hidden `--scope-salt` negative tests:
-    // 2a. `subpen` must NOT accept `--scope-salt` at all.
-    assert!(
-        Cli::try_parse_from([
-            "hogman",
-            "subpen",
-            "add",
-            "myfarm/dev",
-            "alice",
-            "--scope-salt",
-            &"aa".repeat(32),
-        ])
-        .is_err(),
-        "S12: subpen must reject misplaced --scope-salt"
-    );
-
-    // Initialize an offline pen + offline subpen to test `issue-grant --scope-salt` fail-closed.
+    // Initialize an offline pen so we have a valid pen fixture.
     run_cli(
         Cli::try_parse_from([
             "hogman",
@@ -4731,7 +2713,6 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
     .await
     .unwrap();
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
     let rec = store.find_by_slug("s12pen").unwrap().clone();
     // Default `hogman init` (without `--client-only`) already marks the owner device as a host.
     {
@@ -4746,76 +2727,6 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_scope_salt_and_authority_l
             "default hogman init must set is_host = true on founding device"
         );
     }
-    let _sp = crate::ops::create_subpen(&mut store, &kc, "s12pen", "dev", None, true, false)
-        .await
-        .unwrap();
-
-    // 2b. Misplaced `--scope-salt` on Root-Pen `issue-grant` must fail closed.
-    let misplaced_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: None,
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("aa".repeat(32)),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: misplaced --scope-salt on Root-Pen issue-grant must fail closed");
-    assert!(
-        misplaced_salt_err.to_string().contains("--scope-salt"),
-        "expected --scope-salt error, got: {misplaced_salt_err}"
-    );
-
-    // 2c. Invalid hex `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
-    let invalid_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: Some("dev".to_owned()),
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("not-valid-64-hex".to_owned()),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: invalid --scope-salt hex on Sub-Pen issue-grant must fail closed");
-    assert!(
-        invalid_salt_err.to_string().contains("ScopeSalt")
-            || invalid_salt_err.to_string().contains("invalid hex"),
-        "expected ScopeSalt/hex parse error for invalid --scope-salt, got: {invalid_salt_err}"
-    );
-
-    // 2d. Mismatched (wrong) `--scope-salt` on Sub-Pen `issue-grant` must fail closed.
-    let wrong_salt_err = crate::ops::issue_cert_grant(
-        &mut store,
-        &kc,
-        &crate::ops::PenTarget {
-            pen_slug: "s12pen".to_owned(),
-            subpen_slug: Some("dev".to_owned()),
-        },
-        &rec.device_pubkey.to_hex(),
-        Some("ff".repeat(32)),
-        30,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect_err("S12: wrong --scope-salt on Sub-Pen issue-grant must fail closed");
-    assert!(
-        wrong_salt_err.to_string().contains("no active Sub-Pen"),
-        "expected unmatched scope_salt error, got: {wrong_salt_err}"
-    );
 
     // 3. Hidden `--authority-log` on `recover`: missing, malformed JSON, and symlinked file MUST fail closed!
     // Create a local pen with a known RecoveryPhrase so `recover_rotate_owner` passes recovery-key

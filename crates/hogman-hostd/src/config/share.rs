@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use hogman_acme::ShareFqdn;
-use hogman_dag::{ScopeSalt, SubPenId};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -58,16 +57,6 @@ impl GameProtocol {
 pub enum ShareScope {
     /// Accessible to all active, non-revoked members of the pen (`<share>--<pen>.<apex>`).
     RootPen,
-    /// Accessible ONLY to active members of `subpen_id` (`<share>--<subpen>--<pen>.<apex>`).
-    SubPen {
-        /// 16-byte opaque Layer-0 `SubPenId` encoded as 32 hex chars in JSON.
-        subpen_id: SubPenId,
-        /// Local human slug matching the middle label of `<share>--<subpen>--<pen>.<apex>`.
-        subpen_slug: String,
-        /// Optional 32-byte Sub-Pen `dns_scope_commit` salt required for Sub-Pen ACME issuance.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scope_salt: Option<ScopeSalt>,
-    },
 }
 
 /// How `hostd` handles an upstream `Set-Cookie` header whose `Domain=` is wider
@@ -159,7 +148,7 @@ pub enum UpstreamTarget {
 /// Complete local configuration for one share hosted by `hogman-hostd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareConfig {
-    /// Canonical lowercase V2 FQDN (`<share>--<pen>.<apex>` or `<share>--<subpen>--<pen>.<apex>`).
+    /// Canonical lowercase V2 FQDN (`<share>--<pen>.<apex>`).
     pub fqdn: String,
     /// Authority scope enforced by `AclController` before dispatching any stream/request.
     pub scope: ShareScope,
@@ -179,30 +168,6 @@ impl ShareConfig {
         let parsed = ShareFqdn::parse(&self.fqdn, pen_apex).map_err(|err| {
             HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn))
         })?;
-
-        match (&self.scope, parsed.subpen()) {
-            (ShareScope::RootPen, None) => {}
-            (ShareScope::RootPen, Some(sp)) => {
-                return Err(HostdError::Config(format!(
-                    "share {:?} has sub-pen slug {sp:?} in FQDN but scope is RootPen",
-                    self.fqdn
-                )));
-            }
-            (ShareScope::SubPen { subpen_slug, .. }, Some(fqdn_sp)) => {
-                if subpen_slug != fqdn_sp {
-                    return Err(HostdError::Config(format!(
-                        "share {:?} FQDN sub-pen slug {fqdn_sp:?} does not match configured subpen_slug {subpen_slug:?}",
-                        self.fqdn
-                    )));
-                }
-            }
-            (ShareScope::SubPen { .. }, None) => {
-                return Err(HostdError::Config(format!(
-                    "share {:?} is configured with SubPen scope but FQDN has no sub-pen label",
-                    self.fqdn
-                )));
-            }
-        }
 
         validate_upstream_target(&self.target, policy)?;
         Ok(parsed)

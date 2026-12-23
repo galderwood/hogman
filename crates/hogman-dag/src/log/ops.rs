@@ -3,21 +3,17 @@ use std::collections::BTreeSet;
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use super::records::CertGrantScope;
 use crate::acme_proof::FreshnessAttestation;
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
     expect_array, expect_bool, expect_fixed_bytes, expect_i64, expect_u16, expect_u64,
 };
 use crate::crypto::{
-    DeviceKeyPop, DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EncryptedDirectory,
-    EntryHash, GrantId, GroupId, HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
-    WrappedGmk,
+    DeviceKeyPop, Ed25519PublicKey, Ed25519Signature, EncryptedDirectory, EntryHash, GrantId,
+    GroupId, HybridKemPublicKey, KeyCommit, SigAlg, WrapAlg, WrappedGmk,
 };
 use crate::recovery::EncryptedRecoveryDk;
-use crate::{
-    DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_DOMAIN, Result, SUBPEN_ID_LEN,
-};
+use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_DOMAIN, Result};
 
 /// Maximum number of extra devices permitted in `RevokeDeviceOp.additional_device_pubkeys` (`#4680`).
 pub const MAX_ADDITIONAL_REVOKE_DEVICES: usize = 64;
@@ -135,50 +131,17 @@ pub struct RelinkOp {
     pub directory: EncryptedDirectory,
 }
 
-/// `GrantSubPenAdmin` operation payload (Owner-only; binds opaque `subpen_id` to
-/// salted `dns_scope_commit` and carries a mandatory zero-CBOR `ns1` delegation signature).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantSubPenAdminOp {
-    pub subpen_id: SubPenId,
-    pub device_pubkey: Ed25519PublicKey,
-    pub dns_scope_commit: DnsScopeCommit,
-    pub ns1_delegation_sig: Ed25519Signature,
-}
-
-/// `RevokeSubPenAdmin` operation payload (Owner-only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevokeSubPenAdminOp {
-    pub subpen_id: SubPenId,
-    pub device_pubkey: Ed25519PublicKey,
-}
-
-/// `SubPenAddMember` operation payload (Owner or active `SubPenAdmin` of `subpen_id`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubPenAddMemberOp {
-    pub subpen_id: SubPenId,
-    pub device_pubkey: Ed25519PublicKey,
-}
-
-/// `SubPenRemoveMember` operation payload (Owner or active `SubPenAdmin` of `subpen_id`;
-/// blocked if `device_pubkey` is an active `SubPenAdmin` of `subpen_id`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubPenRemoveMemberOp {
-    pub subpen_id: SubPenId,
-    pub device_pubkey: Ed25519PublicKey,
-}
-
-/// `IssueCertGrant` operation payload (RootPen = Owner-only; SubPen = Owner or SubPenAdmin;
-/// carries mandatory positive `expires_at_unix` and zero-CBOR `ns1` grant attestation signature).
+/// `IssueCertGrant` operation payload (Owner-only; carries mandatory positive
+/// `expires_at_unix` and zero-CBOR `ns1` grant attestation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCertGrantOp {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
-    pub scope: CertGrantScope,
     pub expires_at_unix: i64,
     pub ns1_grant_sig: Ed25519Signature,
 }
 
-/// `RevokeGrant` operation payload (Owner or authorized `SubPenAdmin`).
+/// `RevokeGrant` operation payload (Owner-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeGrantOp {
     pub grant_id: GrantId,
@@ -288,7 +251,7 @@ pub struct SelfRevokeDeviceOp {
     pub device_pubkey: Ed25519PublicKey,
 }
 
-/// All 19 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
+/// All 15 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LogOp {
@@ -296,10 +259,6 @@ pub enum LogOp {
     AddDevice(Box<AddDeviceOp>),
     RevokeDevice(Box<RevokeDeviceOp>),
     Relink(Box<RelinkOp>),
-    GrantSubPenAdmin(GrantSubPenAdminOp),
-    RevokeSubPenAdmin(RevokeSubPenAdminOp),
-    SubPenAddMember(SubPenAddMemberOp),
-    SubPenRemoveMember(SubPenRemoveMemberOp),
     IssueCertGrant(IssueCertGrantOp),
     RevokeGrant(RevokeGrantOp),
     EmitCheckpoint(EmitCheckpointOp),
@@ -342,10 +301,6 @@ impl LogOp {
             Self::AddDevice(_) => "AddDevice",
             Self::RevokeDevice(_) => "RevokeDevice",
             Self::Relink(_) => "Relink",
-            Self::GrantSubPenAdmin(_) => "GrantSubPenAdmin",
-            Self::RevokeSubPenAdmin(_) => "RevokeSubPenAdmin",
-            Self::SubPenAddMember(_) => "SubPenAddMember",
-            Self::SubPenRemoveMember(_) => "SubPenRemoveMember",
             Self::IssueCertGrant(_) => "IssueCertGrant",
             Self::RevokeGrant(_) => "RevokeGrant",
             Self::EmitCheckpoint(_) => "EmitCheckpoint",
@@ -455,33 +410,10 @@ impl CanonicalCbor for LogOp {
                     .insert(9, r.recovery_wrap.to_cbor_value()?)
                     .insert(10, r.directory.to_cbor_value()?);
             }
-            Self::GrantSubPenAdmin(g) => {
-                map.insert(0, cbor_u64(5))
-                    .insert(1, cbor_bytes(g.subpen_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(g.device_pubkey.as_bytes().as_slice()))
-                    .insert(3, cbor_bytes(g.dns_scope_commit.as_bytes().as_slice()))
-                    .insert(4, cbor_bytes(g.ns1_delegation_sig.as_bytes().as_slice()));
-            }
-            Self::RevokeSubPenAdmin(r) => {
-                map.insert(0, cbor_u64(6))
-                    .insert(1, cbor_bytes(r.subpen_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(r.device_pubkey.as_bytes().as_slice()));
-            }
-            Self::SubPenAddMember(a) => {
-                map.insert(0, cbor_u64(7))
-                    .insert(1, cbor_bytes(a.subpen_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(a.device_pubkey.as_bytes().as_slice()));
-            }
-            Self::SubPenRemoveMember(r) => {
-                map.insert(0, cbor_u64(8))
-                    .insert(1, cbor_bytes(r.subpen_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(r.device_pubkey.as_bytes().as_slice()));
-            }
             Self::IssueCertGrant(i) => {
                 map.insert(0, cbor_u64(9))
                     .insert(1, cbor_bytes(i.grant_id.as_bytes().as_slice()))
                     .insert(2, cbor_bytes(i.host_pubkey.as_bytes().as_slice()))
-                    .insert(3, i.scope.to_cbor_value()?)
                     .insert(4, cbor_i64(i.expires_at_unix))
                     .insert(5, cbor_bytes(i.ns1_grant_sig.as_bytes().as_slice()));
             }
@@ -710,34 +642,6 @@ impl CanonicalCbor for LogOp {
                 };
                 Self::Relink(Box::new(op))
             }
-            5 => Self::GrantSubPenAdmin(GrantSubPenAdminOp {
-                subpen_id: SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?),
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(2)?,
-                )?),
-                dns_scope_commit: DnsScopeCommit(expect_fixed_bytes::<32>(r.take_required(3)?)?),
-                ns1_delegation_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                    r.take_required(4)?,
-                )?),
-            }),
-            6 => Self::RevokeSubPenAdmin(RevokeSubPenAdminOp {
-                subpen_id: SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?),
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(2)?,
-                )?),
-            }),
-            7 => Self::SubPenAddMember(SubPenAddMemberOp {
-                subpen_id: SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?),
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(2)?,
-                )?),
-            }),
-            8 => Self::SubPenRemoveMember(SubPenRemoveMemberOp {
-                subpen_id: SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(r.take_required(1)?)?),
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(2)?,
-                )?),
-            }),
             9 => {
                 let expires_at_unix = expect_i64(r.take_required(4)?)?;
                 if expires_at_unix <= 0 {
@@ -750,7 +654,6 @@ impl CanonicalCbor for LogOp {
                     host_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
                         r.take_required(2)?,
                     )?),
-                    scope: CertGrantScope::from_cbor_value(r.take_required(3)?)?,
                     expires_at_unix,
                     ns1_grant_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
                         r.take_required(5)?,

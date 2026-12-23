@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use hogman_dag::{AuthorityState, DagError, Gmk, GroupId, SubPenId};
+use hogman_dag::{AuthorityState, DagError, Gmk, GroupId};
 use hogman_net::endpoint::PenEndpointConfig;
 use tracing::info;
 use zeroize::Zeroize;
@@ -55,8 +55,6 @@ pub(super) struct ScopeState {
     pub(super) scope_id: String,
     pub(super) pen_id: GroupId,
     pub(super) pen_slug: String,
-    pub(super) subpen_id: Option<SubPenId>,
-    pub(super) subpen_slug: Option<String>,
     pub(super) pen_apex: String,
     pub(super) policy: ScopeProxyPolicy,
     pub(super) dialer: Arc<dyn ScopeUpstreamDialer>,
@@ -237,23 +235,17 @@ impl RuntimeInner {
         }
     }
 
-    /// Quarantines a scope on remote-kick (`RevokeDevice(self)`) or Sub-Pen kick
-    /// (`SubPenRemoveMember`).
+    /// Quarantines a scope's pen on remote-kick (`RevokeDevice(self)`).
     ///
-    /// - If `scope_id` is a Root-Pen scope (`subpen_slug == None`), quarantines the
-    ///   entire pen and all child Sub-Pen scopes belonging to that pen.
-    /// - If `scope_id` is a Sub-Pen scope (`subpen_slug == Some(_)`), quarantines
-    ///   that Sub-Pen scope (and also deactivates the pen endpoint & zeros pen `GMK`
-    ///   if no other active scopes remain for the pen).
-    /// - Always preserves the pen's identity keypair and `pk_recovery` pin until
-    ///   explicit user deletion via [`Self::delete_pen_identity`].
+    /// Always preserves the pen's identity keypair and `pk_recovery` pin until
+    /// explicit user deletion via [`Self::delete_pen_identity`].
     pub(super) async fn on_revoked(
         &self,
         scope_id: &str,
         reason: String,
     ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let (pen_id, is_root_pen_scope) = {
+        let pen_id = {
             let guard = self
                 .state
                 .lock()
@@ -261,20 +253,16 @@ impl RuntimeInner {
             let Some(scope) = guard.scopes.get(scope_id) else {
                 return Err(MobileError::ScopeNotFound(scope_id.to_owned()));
             };
-            (scope.pen_id, scope.subpen_slug.is_none())
+            scope.pen_id
         };
 
-        if is_root_pen_scope {
-            self.on_revoked_pen_locked(pen_id, reason).await
-        } else {
-            self.on_revoked_subpen_locked(scope_id, reason).await
-        }
+        self.on_revoked_pen_locked(pen_id, reason).await
     }
 
-    /// Quarantines an entire pen (root scope + all Sub-Pen scopes, or even when
-    /// no root scope or no active scopes exist), tearing down all loopback proxies
-    /// and the `iroh` endpoint, explicitly zeroizing `GMK`, preserving the pen
-    /// identity keypair & `pk_recovery` pin, and returning quarantine events to emit.
+    /// Quarantines an entire pen (even when no active scopes exist),
+    /// tearing down all loopback proxies and the `iroh` endpoint, explicitly
+    /// zeroizing `GMK`, preserving the pen identity keypair & `pk_recovery` pin,
+    /// and returning quarantine events to emit.
     pub(super) async fn on_revoked_pen(
         &self,
         pen_id: GroupId,
@@ -291,8 +279,6 @@ impl RuntimeInner {
     ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
         struct AffectedScope {
             scope_id: String,
-            subpen_id: Option<SubPenId>,
-            scope_kind: String,
             proxy: Option<BlindConnectProxy>,
         }
 
@@ -328,12 +314,6 @@ impl RuntimeInner {
                 scope.quarantine_reason = Some(reason.clone());
                 affected.push(AffectedScope {
                     scope_id: scope.scope_id.clone(),
-                    subpen_id: scope.subpen_id,
-                    scope_kind: if scope.subpen_slug.is_some() {
-                        "subpen".to_owned()
-                    } else {
-                        "pen".to_owned()
-                    },
                     proxy: scope.proxy.take(),
                 });
             }
@@ -348,32 +328,26 @@ impl RuntimeInner {
 
         let mut quarantined_scopes = Vec::with_capacity(affected.len());
         let mut events = Vec::with_capacity(affected.len() + 1);
-        let mut had_root_pen_event = false;
         for item in affected {
             if let Some(proxy) = item.proxy {
                 proxy.shutdown().await;
-            }
-            if item.scope_kind == "pen" {
-                had_root_pen_event = true;
             }
             quarantined_scopes.push(item.scope_id.clone());
             events.push(MobileEvent::ScopeQuarantined {
                 scope_id: item.scope_id,
                 pen_id,
-                subpen_id: item.subpen_id,
-                scope_kind: item.scope_kind,
+                scope_kind: "pen".to_owned(),
                 purge_webview_data: true,
                 identity_preserved: true,
                 reason: reason.clone(),
             });
         }
-        // When quarantining a pen with zero active scopes or only Sub-Pen scopes,
-        // also emit a pen-level quarantine event so native hosts purge root pen caches.
-        if !had_root_pen_event {
+        // When quarantining a pen with zero active scopes,
+        // also emit a pen-level quarantine event so native hosts purge pen caches.
+        if quarantined_scopes.is_empty() {
             events.push(MobileEvent::ScopeQuarantined {
                 scope_id: pen_slug,
                 pen_id,
-                subpen_id: None,
                 scope_kind: "pen".to_owned(),
                 purge_webview_data: true,
                 identity_preserved: true,
@@ -392,95 +366,6 @@ impl RuntimeInner {
             QuarantineReport {
                 pen_id,
                 quarantined_scopes,
-                gmk_zeroized,
-                identity_preserved: true,
-                pk_recovery,
-                reason,
-            },
-            events,
-        ))
-    }
-
-    async fn on_revoked_subpen_locked(
-        &self,
-        scope_id: &str,
-        reason: String,
-    ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
-        let (pen_id, subpen_id, proxy, pk_recovery, gmk_zeroized, deactivate_pen) = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(scope) = guard.scopes.get_mut(scope_id) else {
-                return Err(MobileError::ScopeNotFound(scope_id.to_owned()));
-            };
-            let pen_id = scope.pen_id;
-            let subpen_id = scope.subpen_id;
-            let mut gmk_zeroized = false;
-            if let Some(mut gmk) = scope.gmk.take() {
-                gmk.zeroize();
-                gmk_zeroized = true;
-            }
-            scope.quarantined = true;
-            scope.quarantine_reason = Some(reason.clone());
-            let proxy = scope.proxy.take();
-
-            let mut deactivate_pen = false;
-            if let Some(pen) = guard.pens.get_mut(&pen_id) {
-                pen.active_scopes.remove(scope_id);
-                if pen.active_scopes.is_empty() {
-                    if let Some(mut gmk) = pen.gmk.take() {
-                        gmk.zeroize();
-                        gmk_zeroized = true;
-                    }
-                    pen.clear_endpoint_config();
-                    deactivate_pen = true;
-                }
-            }
-
-            let pk_recovery = guard
-                .identities
-                .get(&pen_id)
-                .ok_or(MobileError::PenNotFound(pen_id))?
-                .pk_recovery;
-
-            (
-                pen_id,
-                subpen_id,
-                proxy,
-                pk_recovery,
-                gmk_zeroized,
-                deactivate_pen,
-            )
-        };
-
-        if let Some(p) = proxy {
-            p.shutdown().await;
-        }
-        if deactivate_pen {
-            let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
-        }
-
-        let events = vec![MobileEvent::ScopeQuarantined {
-            scope_id: scope_id.to_owned(),
-            pen_id,
-            subpen_id,
-            scope_kind: "subpen".to_owned(),
-            purge_webview_data: true,
-            identity_preserved: true,
-            reason: reason.clone(),
-        }];
-
-        info!(
-            scope_id = %scope_id,
-            %pen_id,
-            "sub-pen scope quarantined; loopback closed and identity + pk_recovery preserved"
-        );
-
-        Ok((
-            QuarantineReport {
-                pen_id,
-                quarantined_scopes: vec![scope_id.to_owned()],
                 gmk_zeroized,
                 identity_preserved: true,
                 pk_recovery,
@@ -626,8 +511,6 @@ impl RuntimeInner {
                 scope_id: s.scope_id.clone(),
                 pen_id: s.pen_id,
                 pen_slug: s.pen_slug.clone(),
-                subpen_id: s.subpen_id,
-                subpen_slug: s.subpen_slug.clone(),
                 pen_apex: s.pen_apex.clone(),
                 bound_port: s.bound_port,
                 listener_running: s.proxy.is_some(),

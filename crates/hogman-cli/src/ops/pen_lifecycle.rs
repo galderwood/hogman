@@ -50,7 +50,15 @@ pub struct PenDeleteSummary {
     pub share_count: usize,
     pub plan_tier: Option<String>,
     pub head_seq: u64,
+    pub owner_epoch: u64,
     pub already_pending_delete: bool,
+}
+
+/// Returned when `hogman-registry` refuses `DeletePen` with `409 Conflict` (`active_subscription`).
+#[derive(Debug, thiserror::Error)]
+#[error("cannot delete pen '{pen_slug}': an active Stripe subscription is still running; re-run with `hogman pen delete {pen_slug} --cancel-subscription` (or cancel the subscription first)")]
+pub struct ActiveSubscriptionBlocked {
+    pub pen_slug: String,
 }
 
 /// Outcome returned after submitting or recording `DeletePen`.
@@ -110,24 +118,18 @@ fn count_members_and_shares(
     let mut share_keys: BTreeSet<String> = BTreeSet::new();
     if let Some(ref dir) = rec.directory {
         for def in dir.shares.values() {
-            let sp_slug = def
-                .subpen_id
-                .and_then(|id| dir.subpens.get(&id).map(|sp| sp.slug.as_str()));
-            share_keys.insert(canonical_share_scope_key(sp_slug, &def.share_slug));
+            share_keys.insert(canonical_share_scope_key(&def.share_slug));
         }
     }
     for shares in rec.cached_host_shares.values() {
         for entry in shares {
-            share_keys.insert(canonical_share_scope_key(
-                entry.subpen_slug.as_deref(),
-                &entry.slug,
-            ));
+            share_keys.insert(canonical_share_scope_key(&entry.slug));
         }
     }
     let local_shares_path = default_shares_file_path(store.root_dir(), &rec.group_id);
     if let Ok(Some(local_shares)) = load_local_shares_file_optional(&local_shares_path) {
         for s in local_shares.shares {
-            share_keys.insert(canonical_share_scope_key(s.subpen_slug.as_deref(), &s.slug));
+            share_keys.insert(canonical_share_scope_key(&s.slug));
         }
     }
 
@@ -319,6 +321,7 @@ pub async fn inspect_pen_for_delete(
         share_count,
         plan_tier,
         head_seq: state.head_seq(),
+        owner_epoch: state.owner_epoch(),
         already_pending_delete: false,
     })
 }
@@ -400,11 +403,10 @@ pub async fn execute_pen_delete(
             Err(err) => {
                 let _ = store.clear_pending_op(&rec.group_id, entry.body.seq);
                 if err.is_active_subscription_block() {
-                    bail!(
-                        "cannot delete pen '{}': an active Stripe subscription is still running; cancel the subscription first, then retry `hogman pen delete {}`",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    );
+                    return Err(ActiveSubscriptionBlocked {
+                        pen_slug: rec.pen_slug,
+                    }
+                    .into());
                 }
                 return Err(err.into());
             }

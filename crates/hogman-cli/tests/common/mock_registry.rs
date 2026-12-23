@@ -22,12 +22,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use futures_util::stream::{self, Stream};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature,
-    EncryptedInviteBundle, EntryHash, EquivocationOutcome, FetchToken, FetchTokenHash, GroupId,
-    HOST_SHARES_MAX_BYTES, INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, LogOp,
-    RevocationAck, SealedDeviceAddEnvelope, SignedDirectorySnapshot, SignedHostShares,
-    SignedLogEntry, SignupAdmissionVoucher, StrictV2Verifier, SubmitToken, SubmitTokenHash,
-    WrapBlobKey, WrappedGmk, hash_fetch_token, verify_submit_token,
+    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature, EntryHash,
+    EquivocationOutcome, GroupId, HOST_SHARES_MAX_BYTES, LogOp, RevocationAck,
+    SignedDirectorySnapshot, SignedHostShares, SignedLogEntry, SignupAdmissionVoucher,
+    StrictV2Verifier, WrapBlobKey, WrappedGmk,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -154,25 +152,9 @@ struct MockPen {
     watch_auth_tx: watch::Sender<u64>,
 }
 
-#[derive(Debug, Clone)]
-struct MockInvite {
-    group_id: GroupId,
-    invite_id: InviteId,
-    submit_token_hash: SubmitTokenHash,
-    fetch_token_hash: Option<FetchTokenHash>,
-    enc_bundle_cbor: Option<Vec<u8>>,
-    requester_device_pubkey: Option<Ed25519PublicKey>,
-    sealed_device_add_envelope_cbor: Option<Vec<u8>>,
-    step2_submission_cbor: Option<Vec<u8>>,
-    submitted_device_pubkey: Option<Ed25519PublicKey>,
-    consumed: bool,
-    expires_at: i64,
-}
-
 struct MockStoreInner {
     fleet_relay_urls: Vec<String>,
     pens: HashMap<GroupId, MockPen>,
-    invites: HashMap<InviteId, MockInvite>,
     active_subscription_pens: HashSet<GroupId>,
     faults: MockFaults,
 }
@@ -210,7 +192,6 @@ impl MockRegistry {
         let inner = Arc::new(Mutex::new(MockStoreInner {
             fleet_relay_urls,
             pens: HashMap::new(),
-            invites: HashMap::new(),
             active_subscription_pens: HashSet::new(),
             faults: MockFaults::default(),
         }));
@@ -381,16 +362,6 @@ impl MockRegistry {
         ))
     }
 
-    /// Returns `true` if `invite_id` currently stores an encrypted bundle or fetch token hash.
-    pub fn invite_has_stored_bundle(&self, invite_id: &InviteId) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .invites
-            .get(invite_id)
-            .is_some_and(|i| i.enc_bundle_cbor.is_some() || i.fetch_token_hash.is_some())
-    }
-
     /// Returns the number of stored `SignedHostShares` blobs currently held for `group_id`.
     pub fn count_host_shares(&self, group_id: GroupId) -> usize {
         self.inner
@@ -448,26 +419,6 @@ fn build_router(state: AppState) -> Router {
             "/v2/pens/{group_id}/revocation-acks",
             get(handle_list_revocation_acks).post(handle_put_revocation_ack),
         )
-        .route(
-            "/v2/invites/{invite_id}/bundle",
-            post(handle_fetch_invite_bundle),
-        )
-        .route(
-            "/v2/pens/{group_id}/invites",
-            post(handle_register_invite).get(handle_list_invites),
-        )
-        .route(
-            "/v2/pens/{group_id}/invites/{invite_id}",
-            get(handle_get_invite),
-        )
-        .route(
-            "/v2/pens/{group_id}/invites/{invite_id}/submission",
-            get(handle_get_invite),
-        )
-        .route(
-            "/v2/pens/{group_id}/invites/{invite_id}/submit",
-            post(handle_submit_invite),
-        )
         .route("/v2/pens/{group_id}/watch", get(handle_watch_sse))
         .with_state(state)
 }
@@ -523,31 +474,8 @@ struct SinceSeqQuery {
 }
 
 #[derive(Debug, Deserialize)]
-struct RegisterInviteRequest {
-    invite_id: String,
-    submit_token_hash: String,
-    ttl_secs: u64,
-    #[serde(default)]
-    fetch_token_hash_hex: Option<String>,
-    #[serde(default)]
-    enc_bundle_cbor_hex: Option<String>,
-    #[serde(default)]
-    sealed_device_add_envelope_cbor_hex: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FetchInviteBundleRequest {
-    fetch_token_hex: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct JsonRevocationAckBody {
     ack_cbor_hex: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonInviteSubmitBody {
-    submission_cbor_hex: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,32 +662,6 @@ fn verify_request_auth(
         .verify_strict(msg.as_bytes(), &sig)
         .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid request proof signature"))?;
     Ok(pubkey)
-}
-
-fn extract_submit_token(headers: &HeaderMap) -> Result<SubmitToken, Response> {
-    let raw = if let Some(v) = headers.get(HEADER_SUBMIT_TOKEN) {
-        v.to_str()
-            .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid submit token header"))?
-    } else if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        let s = auth
-            .to_str()
-            .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid Authorization header"))?;
-        let mut parts = s.split_ascii_whitespace();
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(scheme), Some(tok), None) if scheme.eq_ignore_ascii_case("bearer") => tok,
-            _ => {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid Authorization header",
-                ));
-            }
-        }
-    } else {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "missing submit_token"));
-    };
-    let bytes = decode_hex_fixed::<32>(raw, "submit_token")
-        .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid submit_token hex"))?;
-    Ok(SubmitToken::from_bytes(bytes))
 }
 
 fn extract_cbor_or_json<T, F>(headers: &HeaderMap, body: &[u8], f: F) -> Result<Vec<u8>, Response>
@@ -1245,13 +1147,11 @@ async fn handle_append_entry(
     pen.active_entries.insert(new_seq, stored);
 
     // Extract inline wrap on AddDevice + store all uploaded wraps.
-    let mut added_device_pk = None;
-    if let LogOp::AddDevice(ref add) = entry.body.op {
-        if let Ok(wrap_bytes) = add.device_wrap.to_canonical_cbor() {
-            let key = staged.wrap_blob_key_for(add.device_pubkey);
-            pen.wraps.insert(key, wrap_bytes);
-        }
-        added_device_pk = Some(add.device_pubkey);
+    if let LogOp::AddDevice(ref add) = entry.body.op
+        && let Ok(wrap_bytes) = add.device_wrap.to_canonical_cbor()
+    {
+        let key = staged.wrap_blob_key_for(add.device_pubkey);
+        pen.wraps.insert(key, wrap_bytes);
     }
     for (k, v) in extra_wraps {
         pen.wraps.insert(k, v);
@@ -1277,8 +1177,6 @@ async fn handle_append_entry(
     {
         pen.host_shares.remove(&op.device_pubkey);
     }
-    let mut clear_pen_invites = false;
-    let mut self_revoked_pk: Option<Ed25519PublicKey> = None;
     if let LogOp::DeletePen(ref op) = entry.body.op {
         pen.delete_at_unix = Some(
             op.requested_at_unix
@@ -1286,12 +1184,10 @@ async fn handle_append_entry(
         );
         pen.directory = None;
         pen.host_shares.clear();
-        clear_pen_invites = true;
     } else if matches!(entry.body.op, LogOp::CancelDelete(_)) {
         pen.delete_at_unix = None;
     } else if let LogOp::SelfRevokeDevice(ref op) = entry.body.op {
         pen.host_shares.remove(&op.device_pubkey);
-        self_revoked_pk = Some(op.device_pubkey);
     }
 
     let auth_changed = staged.active_devices().len() != prev_active_len
@@ -1315,26 +1211,6 @@ async fn handle_append_entry(
     }
 
     let resp_json = commit_response_json(&pen.state, entry_hash, &fleet);
-
-    // Consume pending invite matching the newly added device_pubkey (clears encrypted bundle).
-    if let Some(dev_pk) = added_device_pk {
-        for inv in guard.invites.values_mut() {
-            if inv.group_id == group_id && inv.submitted_device_pubkey == Some(dev_pk) {
-                inv.enc_bundle_cbor = None;
-                inv.fetch_token_hash = None;
-                inv.consumed = true;
-            }
-        }
-    }
-    if clear_pen_invites {
-        guard.invites.retain(|_, inv| inv.group_id != group_id);
-    } else if let Some(revoked_pk) = self_revoked_pk {
-        guard.invites.retain(|_, inv| {
-            !(inv.group_id == group_id
-                && (inv.requester_device_pubkey == Some(revoked_pk)
-                    || inv.submitted_device_pubkey == Some(revoked_pk)))
-        });
-    }
 
     json_resp(StatusCode::CREATED, resp_json)
 }
@@ -1873,431 +1749,6 @@ async fn handle_get_host_shares(
             gmk_epoch: current_gmk_epoch,
             hosts,
         },
-    )
-}
-
-async fn handle_register_invite(
-    State(st): State<AppState>,
-    Path(group_id_hex): Path<String>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
-        Ok(b) => GroupId(b),
-        Err(r) => return r,
-    };
-    let caller = match verify_request_auth(&headers, &Method::POST, &uri, &body) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let req: RegisterInviteRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
-    };
-    let invite_id = match decode_hex_fixed::<16>(&req.invite_id, "invite_id") {
-        Ok(b) => InviteId(b),
-        Err(r) => return r,
-    };
-    let submit_token_hash =
-        match decode_hex_fixed::<32>(&req.submit_token_hash, "submit_token_hash") {
-            Ok(b) => SubmitTokenHash(b),
-            Err(r) => return r,
-        };
-    if req.ttl_secs == 0 || req.ttl_secs > MAX_INVITE_TTL_SECS {
-        return err_resp(StatusCode::BAD_REQUEST, "invite ttl_secs out of bounds");
-    }
-
-    let (fetch_token_hash, enc_bundle_cbor) =
-        match (&req.fetch_token_hash_hex, &req.enc_bundle_cbor_hex) {
-            (None, None) => (None, None),
-            (Some(_), None) | (None, Some(_)) => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "fetch_token_hash_hex and enc_bundle_cbor_hex must be provided together",
-                );
-            }
-            (Some(fth_hex), Some(bundle_hex)) => {
-                let fth = match decode_hex_fixed::<32>(fth_hex, "fetch_token_hash_hex") {
-                    Ok(b) => FetchTokenHash::from_bytes(b),
-                    Err(r) => return r,
-                };
-                if bundle_hex.len() > INVITE_BUNDLE_MAX_BYTES * 2 {
-                    return err_resp(StatusCode::BAD_REQUEST, "enc_bundle_cbor exceeds max size");
-                }
-                let raw = match hex::decode(bundle_hex) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return err_resp(
-                            StatusCode::BAD_REQUEST,
-                            format!("invalid enc_bundle_cbor_hex: {e}"),
-                        );
-                    }
-                };
-                if raw.len() > INVITE_BUNDLE_MAX_BYTES {
-                    return err_resp(StatusCode::BAD_REQUEST, "enc_bundle_cbor exceeds max size");
-                }
-                if let Err(e) = EncryptedInviteBundle::from_canonical_cbor(&raw) {
-                    return err_resp(StatusCode::BAD_REQUEST, e.to_string());
-                }
-                (Some(fth), Some(raw))
-            }
-        };
-
-    let parsed_device_add: Option<(SealedDeviceAddEnvelope, Vec<u8>)> = match &req
-        .sealed_device_add_envelope_cbor_hex
-    {
-        Some(env_hex) => {
-            if fetch_token_hash.is_none() || enc_bundle_cbor.is_none() {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "device-add invites must include fetch_token_hash_hex and enc_bundle_cbor_hex",
-                );
-            }
-            if env_hex.len() > 8192 * 2 {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "sealed_device_add_envelope_cbor exceeds max size",
-                );
-            }
-            let raw = match hex::decode(env_hex) {
-                Ok(b) => b,
-                Err(e) => {
-                    return err_resp(
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid sealed_device_add_envelope_cbor_hex: {e}"),
-                    );
-                }
-            };
-            let env = match SealedDeviceAddEnvelope::from_canonical_cbor(&raw) {
-                Ok(e) => e,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
-            };
-            if let Err(e) = env.verify_device_add_envelope_sig() {
-                return err_resp(StatusCode::BAD_REQUEST, e.to_string());
-            }
-            if env.group_id != group_id
-                || env.invite_id != invite_id
-                || env.requester_device_pubkey != caller
-            {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "SealedDeviceAddEnvelope group_id, invite_id, or requester_device_pubkey mismatch",
-                );
-            }
-            Some((env, raw))
-        }
-        None => None,
-    };
-
-    let mut guard = st.inner.lock().unwrap();
-    let Some(pen) = guard.pens.get(&group_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "pen not found");
-    };
-    let role = CallerRole::inspect(&pen.state, &caller);
-    let (requester_device_pubkey, sealed_device_add_envelope_cbor) = if let Some((env, raw)) =
-        parsed_device_add
-    {
-        if !role.is_active_device || pen.state.revoked_pubkeys().contains(&caller) || role.is_frozen
-        {
-            return err_resp(
-                StatusCode::FORBIDDEN,
-                "only active non-revoked pen devices may register device-add invites",
-            );
-        }
-        if env.owner_epoch != pen.state.owner_epoch() {
-            return err_resp(
-                StatusCode::CONFLICT,
-                "SealedDeviceAddEnvelope owner_epoch does not match current pen owner_epoch",
-            );
-        }
-        if pen.state.owner_ek_hash() != Some(&env.owner_ek_hash) {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "SealedDeviceAddEnvelope owner_ek_hash does not match Layer-0 owner_ek_hash",
-            );
-        }
-        (Some(caller), Some(raw))
-    } else {
-        if !role.is_owner || role.is_frozen {
-            return err_resp(
-                StatusCode::FORBIDDEN,
-                "only active pk_owner may register invites",
-            );
-        }
-        (None, None)
-    };
-    if guard.invites.contains_key(&invite_id) {
-        return err_resp(StatusCode::CONFLICT, "invite_id already exists");
-    }
-    let expires_at = unix_now_secs().saturating_add(req.ttl_secs as i64);
-    guard.invites.insert(
-        invite_id,
-        MockInvite {
-            group_id,
-            invite_id,
-            submit_token_hash,
-            fetch_token_hash,
-            enc_bundle_cbor,
-            requester_device_pubkey,
-            sealed_device_add_envelope_cbor,
-            step2_submission_cbor: None,
-            submitted_device_pubkey: None,
-            consumed: false,
-            expires_at,
-        },
-    );
-    json_resp(
-        StatusCode::CREATED,
-        serde_json::json!({
-            "ok": true,
-            "invite_id": req.invite_id,
-            "expires_at": expires_at,
-        }),
-    )
-}
-
-async fn handle_list_invites(
-    State(st): State<AppState>,
-    Path(group_id_hex): Path<String>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
-        Ok(b) => GroupId(b),
-        Err(r) => return r,
-    };
-    let caller = match verify_request_auth(&headers, &Method::GET, &uri, &[]) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-
-    let guard = st.inner.lock().unwrap();
-    let Some(pen) = guard.pens.get(&group_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "pen not found");
-    };
-    let role = CallerRole::inspect(&pen.state, &caller);
-    if !role.is_owner || role.is_frozen {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "only active pk_owner may list pending device-add invites",
-        );
-    }
-
-    let now = unix_now_secs();
-    let mut items: Vec<&MockInvite> = guard
-        .invites
-        .values()
-        .filter(|inv| {
-            inv.group_id == group_id
-                && !inv.consumed
-                && now < inv.expires_at
-                && inv.sealed_device_add_envelope_cbor.is_some()
-                && inv.requester_device_pubkey.is_some()
-        })
-        .collect();
-    items.sort_by_key(|inv| inv.invite_id);
-
-    let wire: Vec<serde_json::Value> = items
-        .into_iter()
-        .map(|inv| {
-            serde_json::json!({
-                "invite_id": hex::encode(inv.invite_id.as_bytes()),
-                "requester_device_pubkey": inv.requester_device_pubkey.expect("checked").to_hex(),
-                "sealed_device_add_envelope_cbor_hex": hex::encode(
-                    inv.sealed_device_add_envelope_cbor.as_ref().expect("checked")
-                ),
-                "expires_at": inv.expires_at,
-                "submitted": inv.step2_submission_cbor.is_some(),
-                "submission_cbor_hex": inv.step2_submission_cbor.as_ref().map(hex::encode),
-            })
-        })
-        .collect();
-
-    json_resp(
-        StatusCode::OK,
-        serde_json::json!({
-            "group_id": group_id.to_hex(),
-            "invites": wire,
-        }),
-    )
-}
-
-fn uniform_bundle_not_found() -> Response {
-    err_resp(StatusCode::NOT_FOUND, "invite bundle not found")
-}
-
-async fn handle_fetch_invite_bundle(
-    State(st): State<AppState>,
-    Path(invite_id_hex): Path<String>,
-    body: Bytes,
-) -> Response {
-    let req: FetchInviteBundleRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
-    };
-    let token_bytes = match decode_hex_fixed::<32>(&req.fetch_token_hex, "fetch_token_hex") {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    let Ok(iid_bytes) = decode_hex_fixed::<16>(&invite_id_hex, "invite_id") else {
-        return uniform_bundle_not_found();
-    };
-    let invite_id = InviteId(iid_bytes);
-    let fetch_token = FetchToken::from_bytes(token_bytes);
-    let now = unix_now_secs();
-
-    let guard = st.inner.lock().unwrap();
-    let Some(inv) = guard.invites.get(&invite_id) else {
-        return uniform_bundle_not_found();
-    };
-    if inv.consumed || now >= inv.expires_at {
-        return uniform_bundle_not_found();
-    }
-    let Some(pen) = guard.pens.get(&inv.group_id) else {
-        return uniform_bundle_not_found();
-    };
-    if pen.state.is_frozen() || pen.state.is_pending_delete() {
-        return uniform_bundle_not_found();
-    }
-    let (Some(ref stored_hash), Some(bundle)) = (inv.fetch_token_hash, &inv.enc_bundle_cbor) else {
-        return uniform_bundle_not_found();
-    };
-    // Constant-time fetch_token verification; strictly read-only (never mutates invite).
-    if !hash_fetch_token(&fetch_token).ct_eq(stored_hash) {
-        return uniform_bundle_not_found();
-    }
-    json_resp(
-        StatusCode::OK,
-        serde_json::json!({ "enc_bundle_cbor_hex": hex::encode(bundle) }),
-    )
-}
-
-async fn handle_submit_invite(
-    State(st): State<AppState>,
-    Path((group_id_hex, invite_id_hex)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
-        Ok(b) => GroupId(b),
-        Err(r) => return r,
-    };
-    let invite_id = match decode_hex_fixed::<16>(&invite_id_hex, "invite_id") {
-        Ok(b) => InviteId(b),
-        Err(r) => return r,
-    };
-    let submit_token = match extract_submit_token(&headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let cbor_bytes = match extract_cbor_or_json::<JsonInviteSubmitBody, _>(&headers, &body, |j| {
-        j.submission_cbor_hex
-    }) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    let submission = match InviteSubmission::from_canonical_cbor(&cbor_bytes) {
-        Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    if submission.group_id != group_id || submission.invite_id != invite_id {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "InviteSubmission group_id or invite_id mismatch",
-        );
-    }
-    if let Err(e) = submission.verify_public_pops() {
-        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
-    }
-    let canonical_cbor = match submission.to_canonical_cbor() {
-        Ok(b) => b,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-
-    let mut guard = st.inner.lock().unwrap();
-    let Some(pen) = guard.pens.get(&group_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "pen not found");
-    };
-    if pen.state.is_frozen() || pen.state.is_pending_delete() {
-        return err_resp(StatusCode::LOCKED, "pen is frozen or pending deletion");
-    }
-    if let Err(e) = pen
-        .state
-        .verify_genesis_pin(&submission.genesis_hash, &submission.pk_owner)
-    {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            format!("InviteSubmission genesis pin verification failed: {e}"),
-        );
-    }
-    let Some(inv) = guard.invites.get_mut(&invite_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "invite not found");
-    };
-    if inv.group_id != group_id {
-        return err_resp(StatusCode::NOT_FOUND, "invite not found");
-    }
-    if unix_now_secs() >= inv.expires_at {
-        return err_resp(StatusCode::UNAUTHORIZED, "invite has expired");
-    }
-    if verify_submit_token(&submit_token, &inv.submit_token_hash).is_err() {
-        return err_resp(StatusCode::UNAUTHORIZED, "invalid invite submit_token");
-    }
-    if inv.step2_submission_cbor.is_some() || inv.consumed {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "invite submission already recorded; single-use invite token may have leaked",
-        );
-    }
-    inv.step2_submission_cbor = Some(canonical_cbor);
-    inv.submitted_device_pubkey = Some(submission.device_pubkey);
-    json_resp(StatusCode::OK, serde_json::json!({ "ok": true }))
-}
-
-async fn handle_get_invite(
-    State(st): State<AppState>,
-    Path((group_id_hex, invite_id_hex)): Path<(String, String)>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
-        Ok(b) => GroupId(b),
-        Err(r) => return r,
-    };
-    let invite_id = match decode_hex_fixed::<16>(&invite_id_hex, "invite_id") {
-        Ok(b) => InviteId(b),
-        Err(r) => return r,
-    };
-    let caller = match verify_request_auth(&headers, &Method::GET, &uri, &[]) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-
-    let guard = st.inner.lock().unwrap();
-    let Some(pen) = guard.pens.get(&group_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "pen not found");
-    };
-    let role = CallerRole::inspect(&pen.state, &caller);
-    if !role.is_owner || role.is_frozen {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "only active pk_owner may inspect pending invites",
-        );
-    }
-    let Some(inv) = guard.invites.get(&invite_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "invite not found");
-    };
-    if inv.group_id != group_id {
-        return err_resp(StatusCode::NOT_FOUND, "invite not found");
-    }
-    json_resp(
-        StatusCode::OK,
-        serde_json::json!({
-            "invite_id": hex::encode(inv.invite_id.as_bytes()),
-            "expires_at": inv.expires_at,
-            "submitted": inv.step2_submission_cbor.is_some(),
-            "submission_cbor_hex": inv.step2_submission_cbor.as_ref().map(hex::encode),
-        }),
     )
 }
 

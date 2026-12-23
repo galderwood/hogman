@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use common::mock_registry::MockRegistry;
 use hogman_cli::ops::load_or_init_master_seed;
 use hogman_cli::state::{ClientStore, LocalFileKeychain};
-use hogman_dag::{CertGrantScope, LogOp, RecoveryPhrase, derive_pen_transport_key};
+use hogman_dag::{LogOp, RecoveryPhrase, derive_pen_transport_key};
 
 const PHRASE_HEADER: &str = "Write down your 24-word offline recovery phrase (shown ONCE):";
 
@@ -192,7 +192,6 @@ async fn default_hosting_init_creates_seq2_grant_hostd_files_and_prints_phrase_o
         .as_secs() as i64;
     match &entry2.body.op {
         LogOp::IssueCertGrant(grant) => {
-            assert_eq!(grant.scope, CertGrantScope::RootPen);
             assert_eq!(grant.host_pubkey, rec.device_pubkey);
             let remaining = grant.expires_at_unix - now;
             assert!(

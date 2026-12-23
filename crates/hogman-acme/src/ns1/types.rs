@@ -159,7 +159,7 @@ pub trait Dns01Client: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
     /// Requests one Google Trust Services EAB credential from `ns1` (`POST /v1/eab`).
-    /// Passing `Some("_acme-challenge.<fqdn>")` scopes the request to that share's pen/sub-pen grant.
+    /// Passing `Some("_acme-challenge.<fqdn>")` scopes the request to that share's pen grant.
     fn request_gts_eab<'a>(
         &'a self,
         challenge_fqdn: Option<&'a str>,

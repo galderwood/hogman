@@ -1,0 +1,22 @@
+//! `hogman doctor` diagnostics: relay V3 / corporate proxy preflight, local daemon
+//! socket ownership checks, Safari iCloud Private Relay conflict detection on macOS,
+//! and local pen quarantine/equivocation inspection.
+
+mod checks;
+mod network;
+mod probes;
+mod state;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use self::checks::run_doctor;
+pub use self::network::collect_active_pen_relays;
+pub use self::probes::{
+    PrivateRelayObservation, PrivateRelayProbe, SystemPrivateRelayProbe,
+    parse_macos_private_relay_output,
+};
+pub use self::types::{
+    CheckStatus, DOCTOR_PREFLIGHT_TIMEOUT, DoctorCheck, DoctorConfig, DoctorReport,
+};

@@ -11,10 +11,10 @@ use hogman_dag::cbor::{
 use hogman_dag::crypto::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, DirectorySnapshotBody, Ed25519PublicKey,
     Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId, HybridKemKeyPair, KeyCommit,
-    MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair, ScopeSalt, ShareDefinition,
-    SignedDirectorySnapshot, SubPenId, SubPenProfile, WrapAlg, X25519PublicKey, compute_key_commit,
-    decrypt_directory, derive_pen_transport_key, encrypt_directory, sign_device_pop, unwrap_gmk,
-    validate_mlkem_ek, validate_x25519_public_key, verify_device_pop, wrap_gmk,
+    MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair, ShareDefinition,
+    SignedDirectorySnapshot, WrapAlg, X25519PublicKey, compute_key_commit, decrypt_directory,
+    derive_pen_transport_key, encrypt_directory, sign_device_pop, unwrap_gmk, validate_mlkem_ek,
+    validate_x25519_public_key, verify_device_pop, wrap_gmk,
 };
 use hogman_dag::log::{RevocationAck, RevocationAckBody, WrapBlobKey};
 use hogman_dag::{DagError, ML_KEM_768_EK_LEN};
@@ -486,7 +486,6 @@ fn directory_encryption_device_pop_and_revocation_ack() {
     let host_pk = host_sk.public_key();
     let gmk = Gmk::generate().unwrap();
 
-    let subpen_id = SubPenId::generate().unwrap();
     let mut members = BTreeMap::new();
     members.insert(
         author_pk,
@@ -495,22 +494,12 @@ fn directory_encryption_device_pop_and_revocation_ack() {
             device_name: "laptop".to_owned(),
         },
     );
-    let mut subpens = BTreeMap::new();
-    subpens.insert(
-        subpen_id,
-        SubPenProfile {
-            name: "Family Media".to_owned(),
-            slug: "family".to_owned(),
-            scope_salt: ScopeSalt::generate().unwrap(),
-        },
-    );
     let mut shares = BTreeMap::new();
     shares.insert(
         "media".to_owned(),
         ShareDefinition {
             share_slug: "media".to_owned(),
             display_name: "Media Server".to_owned(),
-            subpen_id: Some(subpen_id),
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -519,7 +508,6 @@ fn directory_encryption_device_pop_and_revocation_ack() {
         pen_name: "Home Lab".to_owned(),
         pen_slug: "homelab".to_owned(),
         members,
-        subpens,
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
@@ -598,7 +586,6 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
         ShareDefinition {
             share_slug: "photos".to_owned(),
             display_name: "Photos".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -607,7 +594,6 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
         pen_name: "My Farm".to_owned(),
         pen_slug: "myfarm".to_owned(),
         members: BTreeMap::new(),
-        subpens: BTreeMap::new(),
         shares,
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
@@ -761,7 +747,6 @@ fn directory_display_str_validation_and_decrypt_reject_control_bidi_and_overlong
         ShareDefinition {
             share_slug: "app".to_owned(),
             display_name: "Evil\x1b[2K\rSpoof\u{202e}".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },

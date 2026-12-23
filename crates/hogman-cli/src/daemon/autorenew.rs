@@ -1,5 +1,5 @@
-//! Owner and `SubPenAdmin` local-only `0600` automatic `CertGrant` renewal (`#4416`, `#4433` #4)
-//! and `<= 14d` expiry warning discovery for Admin UI snapshots and `hogman doctor`.
+//! Owner local-only `0600` automatic `CertGrant` renewal and `<= 14d` expiry warning discovery
+//! for Admin UI snapshots and `hogman doctor`.
 //!
 //! Guardrails enforced fail-closed on EVERY renewal:
 //! 1. Reads ONLY local `0600` `rec.auto_renew_grants` (NEVER populated from registry or Admin UI).
@@ -7,8 +7,7 @@
 //!    grant; `2d 8h` for a `7d` grant — never immediately due on the first tick).
 //! 3. Syncs & re-verifies Layer-0 `AuthorityState` before signing (and re-checks under `store_lock`
 //!    per `C5`): pen active & not frozen/quarantined, `state.is_host_active`, grant still active
-//!    and unrevoked, exact scope & `dns_scope_commit` match, and signer still holds authority
-//!    (`pk_owner` for `RootPen`; `pk_owner` or active `SubPenAdmin` for exact `subpen_id`).
+//!    and unrevoked, and local key is active `pk_owner`.
 //! 4. Issues an IDENTICAL narrow `IssueCertGrantOp` preserving the original `ttl_days` (`1..=90`)
 //!    (never widens scope, never adds a host, never widens a short TTL to 90 days).
 //! 5. Prunes revoked/demoted/unauthorized tracked grants instead of renewing.
@@ -21,9 +20,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use hogman_dag::{
-    AuthorityState, CertGrantScope, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp,
-    PROTOCOL_VERSION, SigAlg, SubPenId, UnsignedLogEntry, compute_dns_scope_commit,
-    derive_pen_transport_key, sign_acme_root_grant, sign_acme_subpen_grant,
+    AuthorityState, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION,
+    SigAlg, UnsignedLogEntry, sign_acme_root_grant,
 };
 
 use crate::ops;
@@ -79,54 +77,25 @@ pub fn collect_expiring_cert_grants(
         return Vec::new();
     }
 
-    let mut best_by_scope: BTreeMap<(Ed25519PublicKey, Option<SubPenId>), (GrantId, i64)> =
-        BTreeMap::new();
+    let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
     for (_, grant) in state.effective_active_grants() {
-        let sp_opt = match &grant.scope {
-            CertGrantScope::RootPen => None,
-            CertGrantScope::SubPen {
-                subpen_id,
-                dns_scope_commit,
-            } => {
-                if !state
-                    .subpen_commits()
-                    .get(subpen_id)
-                    .is_some_and(|expected| expected.ct_eq(dns_scope_commit))
-                {
-                    continue;
-                }
-                Some(*subpen_id)
-            }
-        };
-        let key = (grant.host_pubkey, sp_opt);
-        match best_by_scope.get(&key) {
+        let key = grant.host_pubkey;
+        match best_by_host.get(&key) {
             Some(&(_, prev_exp)) if prev_exp >= grant.expires_at_unix => {}
             _ => {
-                best_by_scope.insert(key, (grant.grant_id, grant.expires_at_unix));
+                best_by_host.insert(key, (grant.grant_id, grant.expires_at_unix));
             }
         }
     }
 
     let mut out = Vec::new();
-    for ((host_pubkey, sp_opt), (grant_id, expires_at_unix)) in best_by_scope {
+    for (host_pubkey, (grant_id, expires_at_unix)) in best_by_host {
         let remaining_secs = expires_at_unix.saturating_sub(now_unix);
         if remaining_secs <= EXPIRING_GRANT_WARN_THRESHOLD_SECS {
-            let scope_label = match sp_opt {
-                None => "root".to_owned(),
-                Some(sp_id) => {
-                    let slug = rec
-                        .directory
-                        .as_ref()
-                        .and_then(|d| d.subpens.get(&sp_id))
-                        .map(|p| p.slug.clone())
-                        .unwrap_or_else(|| sp_id.to_hex()[..12].to_owned());
-                    format!("subpen:{slug}")
-                }
-            };
             out.push(ExpiringCertGrantInfo {
                 grant_id,
                 host_pubkey,
-                scope_label,
+                scope_label: "root".to_owned(),
                 expires_at_unix,
                 remaining_secs,
             });
@@ -201,69 +170,12 @@ pub(super) fn evaluate_candidate_under_lock(
     let owner_sk_opt = ops::load_owner_secret_key(keychain, rec.group_id)
         .ok()
         .filter(|sk| sk.public_key() == state.pk_owner());
-    let master_seed = ops::load_master_seed_readonly(keychain)?;
-    let device_sk = derive_pen_transport_key(&master_seed, &rec.group_id);
-
-    let (expected_scope, scope_label, signer_sk) = match &cand.scope {
-        AutoRenewScope::RootPen => {
-            if !matches!(live_grant.scope, CertGrantScope::RootPen) {
-                return Ok(CandidateDecision::Prune {
-                    reason: "grant scope mismatch against Layer-0 RootPen",
-                });
-            }
-            let Some(sk_owner) = owner_sk_opt else {
-                return Ok(CandidateDecision::Prune {
-                    reason: "local key is no longer active pk_owner for RootPen renewal",
-                });
-            };
-            (CertGrantScope::RootPen, "root".to_owned(), sk_owner)
-        }
-        AutoRenewScope::SubPen {
-            subpen_id,
-            subpen_slug,
-            scope_salt,
-        } => {
-            let Ok(commit) = compute_dns_scope_commit(&rec.group_id, subpen_slug, scope_salt)
-            else {
-                return Ok(CandidateDecision::Prune {
-                    reason: "failed computing Sub-Pen dns_scope_commit",
-                });
-            };
-            let scope_matches = matches!(
-                live_grant.scope,
-                CertGrantScope::SubPen {
-                    subpen_id: g_sp,
-                    dns_scope_commit: g_commit,
-                } if g_sp == *subpen_id && g_commit.ct_eq(&commit)
-            );
-            let commit_active = state
-                .subpen_commits()
-                .get(subpen_id)
-                .is_some_and(|c| c.ct_eq(&commit));
-            if !scope_matches || !commit_active {
-                return Ok(CandidateDecision::Prune {
-                    reason: "Sub-Pen commitment or grant scope no longer active in Layer-0",
-                });
-            }
-            let signer = if let Some(sk_owner) = owner_sk_opt {
-                sk_owner
-            } else if state.is_subpen_admin_active(&device_sk.public_key(), subpen_id) {
-                device_sk
-            } else {
-                return Ok(CandidateDecision::Prune {
-                    reason: "local key is no longer active pk_owner or SubPenAdmin for this Sub-Pen",
-                });
-            };
-            (
-                CertGrantScope::SubPen {
-                    subpen_id: *subpen_id,
-                    dns_scope_commit: commit,
-                },
-                format!("subpen:{subpen_slug}"),
-                signer,
-            )
-        }
+    let Some(signer_sk) = owner_sk_opt else {
+        return Ok(CandidateDecision::Prune {
+            reason: "local key is no longer active pk_owner for CertGrant renewal",
+        });
     };
+    let scope_label = "root".to_owned();
 
     let ttl_days = cand.ttl_days.clamp(1, AUTO_RENEW_TTL_DAYS as u64);
     let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
@@ -277,27 +189,14 @@ pub(super) fn evaluate_candidate_under_lock(
     let new_expires_at = now_unix
         .checked_add(ttl_secs)
         .ok_or_else(|| anyhow::anyhow!("auto-renew expires_at_unix overflow"))?;
-    let ns1_grant_sig = match &expected_scope {
-        CertGrantScope::RootPen => sign_acme_root_grant(
-            &signer_sk,
-            &rec.group_id,
-            state.owner_epoch(),
-            &new_grant_id,
-            &cand.host_pubkey,
-            new_expires_at,
-        ),
-        CertGrantScope::SubPen {
-            dns_scope_commit, ..
-        } => sign_acme_subpen_grant(
-            &signer_sk,
-            &rec.group_id,
-            state.owner_epoch(),
-            &new_grant_id,
-            &cand.host_pubkey,
-            dns_scope_commit,
-            new_expires_at,
-        ),
-    };
+    let ns1_grant_sig = sign_acme_root_grant(
+        &signer_sk,
+        &rec.group_id,
+        state.owner_epoch(),
+        &new_grant_id,
+        &cand.host_pubkey,
+        new_expires_at,
+    );
 
     let entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -313,7 +212,6 @@ pub(super) fn evaluate_candidate_under_lock(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: new_grant_id,
             host_pubkey: cand.host_pubkey,
-            scope: expected_scope,
             expires_at_unix: new_expires_at,
             ns1_grant_sig,
         }),
@@ -462,7 +360,7 @@ pub async fn run_autorenew_pass_for_pen(
     };
 
     // Lock-free pre-sync (C5): fetch latest Layer-0 state so a remote RevokeGrant,
-    // RevokeDevice, RotateOwner, or RevokeSubPenAdmin is ALWAYS seen before signing!
+    // RevokeDevice, or RotateOwner is ALWAYS seen before signing!
     let prepared_sync = {
         let _guard = store_lock.lock().await;
         let store = ClientStore::open(state_dir.to_path_buf())?;

@@ -158,7 +158,7 @@ pub async fn kick_devices(
     }
 
     // Hydrate the latest verified directory using the pre-kick AuthorityState, current GMK,
-    // and registry client BEFORE rotating GMK so kicking never wipes shares, Sub-Pens, or owner_ek.
+    // and registry client BEFORE rotating GMK so kicking never wipes shares or owner_ek.
     let mut dir_snap = load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner)
         .await?
         .snapshot;

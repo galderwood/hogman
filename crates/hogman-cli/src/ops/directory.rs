@@ -5,11 +5,11 @@ use anyhow::bail;
 use serde::Serialize;
 use url::Url;
 
-use hogman_dag::names::{ShareLabel, validate_subpen_slug};
+use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
-    GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, SubPenId, compute_dns_scope_commit,
-    normalize_member_handle, sign_pen_slug_binding, validate_directory_display_str,
+    GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, normalize_member_handle,
+    sign_pen_slug_binding, validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -19,7 +19,7 @@ use super::hostd_config::refresh_hostd_config_pen_slug_binding;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
-    parse_and_validate_relays, resolve_pen, unix_now_secs,
+    parse_and_validate_relays, resolve_pen,
 };
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
@@ -55,8 +55,6 @@ pub struct AddShareOutcome {
     pub url: String,
     pub share_slug: String,
     pub display_name: String,
-    pub subpen_id: Option<SubPenId>,
-    pub subpen_slug: Option<String>,
     pub host_pubkey: Ed25519PublicKey,
     pub grant_id: Option<GrantId>,
     pub owner_epoch: u64,
@@ -86,8 +84,6 @@ pub struct ListedShare {
     pub url: String,
     pub share_slug: String,
     pub display_name: String,
-    pub subpen_id: Option<SubPenId>,
-    pub subpen_slug: Option<String>,
     pub host_pubkey: Ed25519PublicKey,
     pub grant_id: Option<GrantId>,
 }
@@ -338,7 +334,6 @@ fn is_directory_snapshot_empty(dir: &DirectorySnapshot) -> bool {
     dir.pen_name.is_empty()
         && dir.pen_slug.is_empty()
         && dir.members.is_empty()
-        && dir.subpens.is_empty()
         && dir.shares.is_empty()
 }
 
@@ -470,13 +465,12 @@ pub async fn add_share(
     share_slug: &str,
     host_pubkey_hex: &str,
     display_name: Option<String>,
-    subpen_slug: Option<String>,
     grant_id_hex: Option<String>,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<AddShareOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let label = ShareLabel::new(share_slug, subpen_slug.as_deref(), &rec.pen_slug)?;
+    let label = ShareLabel::new(share_slug, &rec.pen_slug)?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let effective_display = display_name.unwrap_or_else(|| share_slug.to_owned());
     validate_directory_display_str("display_name", &effective_display)?;
@@ -504,39 +498,12 @@ pub async fn add_share(
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
 
-    let subpen_id = match subpen_slug {
-        Some(ref sp_slug) => {
-            validate_subpen_slug(sp_slug)?;
-            let found = dir
-                .subpens
-                .iter()
-                .find(|(_, profile)| profile.slug == *sp_slug)
-                .map(|(id, profile)| (*id, profile.scope_salt));
-            let Some((sp_id, salt)) = found else {
-                bail!(
-                    "Sub-Pen '{sp_slug}' not found in pen '{}' directory (create it first with `hogman subpen create`)",
-                    rec.pen_slug
-                );
-            };
-            let expected_commit = compute_dns_scope_commit(&rec.group_id, sp_slug, &salt)?;
-            match state.subpen_commits().get(&sp_id) {
-                Some(commit) if commit.ct_eq(&expected_commit) => Some(sp_id),
-                _ => bail!(
-                    "Sub-Pen '{sp_slug}' (id={}) is not active in Layer-0 authority state",
-                    sp_id.to_hex()
-                ),
-            }
-        }
-        None => None,
-    };
-
     let share_key = label.as_label();
     dir.shares.insert(
         share_key.clone(),
         ShareDefinition {
             share_slug: share_slug.to_owned(),
             display_name: effective_display.clone(),
-            subpen_id,
             host_pubkey: host_pk,
             grant_id,
         },
@@ -561,8 +528,6 @@ pub async fn add_share(
         fqdn,
         share_slug: share_slug.to_owned(),
         display_name: effective_display,
-        subpen_id,
-        subpen_slug,
         host_pubkey: host_pk,
         grant_id,
         owner_epoch: published.owner_epoch,
@@ -578,12 +543,11 @@ pub async fn remove_share(
     keychain: &dyn KeychainStore,
     pen_slug: &str,
     share_slug: &str,
-    subpen_slug: Option<String>,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<RemoveShareOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let label = ShareLabel::new(share_slug, subpen_slug.as_deref(), &rec.pen_slug)?;
+    let label = ShareLabel::new(share_slug, &rec.pen_slug)?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let share_key = label.as_label();
 
@@ -675,23 +639,6 @@ pub async fn rename_member(
         );
     }
 
-    // Reject if any open (unexpired) local pending invite targets `<old>`.
-    let now_unix = unix_now_secs();
-    for (_inv_id, inv_rec) in store.list_pending_invites(&rec.group_id)? {
-        let is_open = inv_rec.expires_at_unix == 0 || inv_rec.expires_at_unix > now_unix;
-        let targets_old = inv_rec
-            .pinned_handle
-            .as_deref()
-            .and_then(|h| normalize_member_handle(h).ok())
-            .as_deref()
-            == Some(old_norm.as_str());
-        if is_open && targets_old {
-            bail!(
-                "cannot rename '{old_norm}': an open pending invite targets '{old_norm}' (approve or wait for it to expire before renaming)"
-            );
-        }
-    }
-
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
@@ -761,15 +708,7 @@ pub fn list_shares(store: &ClientStore, pen_or_group_id: &str) -> anyhow::Result
     };
     let mut out = Vec::with_capacity(dir.shares.len());
     for (share_key, def) in &dir.shares {
-        let subpen_slug = match def.subpen_id {
-            Some(id) => match dir.subpens.get(&id) {
-                Some(sp) => Some(sp.slug.clone()),
-                None => continue,
-            },
-            None => None,
-        };
-        let Ok(label) = ShareLabel::new(&def.share_slug, subpen_slug.as_deref(), &rec.pen_slug)
-        else {
+        let Ok(label) = ShareLabel::new(&def.share_slug, &rec.pen_slug) else {
             continue;
         };
         if share_key.as_str() != label.as_label().as_str() {
@@ -784,8 +723,6 @@ pub fn list_shares(store: &ClientStore, pen_or_group_id: &str) -> anyhow::Result
             fqdn,
             share_slug: def.share_slug.clone(),
             display_name: def.display_name.clone(),
-            subpen_id: def.subpen_id,
-            subpen_slug,
             host_pubkey: def.host_pubkey,
             grant_id: def.grant_id,
         });

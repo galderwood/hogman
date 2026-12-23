@@ -9,9 +9,9 @@ use url::Url;
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
-    GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, ScopeSalt,
-    ShareDefinition, SigAlg, SubPenId, SubPenProfile, UnsignedLogEntry, WrapAlg,
-    compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, ShareDefinition,
+    SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+    wrap_gmk,
 };
 
 use crate::blind_proxy::ShareHostResolver;
@@ -108,10 +108,9 @@ fn sample_genesis_state() -> AuthorityState {
 }
 
 #[test]
-fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
+fn route_table_matches_shares_and_exposes_gossip() {
     let root_host = Ed25519SecretKey::generate().unwrap().public_key();
-    let eng_host = Ed25519SecretKey::generate().unwrap().public_key();
-    let eng_id = SubPenId::generate().unwrap();
+    let second_host = Ed25519SecretKey::generate().unwrap().public_key();
     let relay_url = Url::parse("https://relay.example.net").unwrap();
     let direct_hint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41234);
 
@@ -120,31 +119,21 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
         pen_slug: "myfarm".to_owned(),
         ..Default::default()
     };
-    dir.subpens.insert(
-        eng_id,
-        SubPenProfile {
-            name: "Engineering".to_owned(),
-            slug: "eng".to_owned(),
-            scope_salt: ScopeSalt::generate().unwrap(),
-        },
-    );
     dir.shares.insert(
         "app--myfarm".to_owned(),
         ShareDefinition {
             share_slug: "app".to_owned(),
             display_name: "Root App".to_owned(),
-            subpen_id: None,
             host_pubkey: root_host,
             grant_id: None,
         },
     );
     dir.shares.insert(
-        "app--eng--myfarm".to_owned(),
+        "wiki--myfarm".to_owned(),
         ShareDefinition {
-            share_slug: "app".to_owned(),
-            display_name: "Eng App".to_owned(),
-            subpen_id: Some(eng_id),
-            host_pubkey: eng_host,
+            share_slug: "wiki".to_owned(),
+            display_name: "Wiki App".to_owned(),
+            host_pubkey: second_host,
             grant_id: None,
         },
     );
@@ -153,19 +142,11 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let gossip = extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES);
     assert_eq!(gossip.len(), 1);
 
-    let local_member = Ed25519SecretKey::generate().unwrap().public_key();
     let mut active_hosts = HashSet::new();
     active_hosts.insert(root_host);
-    active_hosts.insert(eng_host);
-    let mut active_subpens = HashSet::new();
-    active_subpens.insert(eng_id);
-    let mut subpen_members = HashMap::new();
-    subpen_members.insert(eng_id, HashSet::from([local_member]));
+    active_hosts.insert(second_host);
     let authority = VerifiedAuthorityRoutes {
         active_hosts,
-        active_subpens,
-        subpen_members,
-        subpen_admins: HashMap::new(),
         recent_gossip_cbor: gossip.clone(),
     };
 
@@ -175,10 +156,8 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     let future_exp = crate::ops::unix_now_secs() + 86_400;
     let resolved_shares = vec![
         crate::ops::ResolvedShareRoute {
-            scope_key: crate::state::canonical_share_scope_key(None, "app"),
+            scope_key: crate::state::canonical_share_scope_key("app"),
             share_slug: "app".to_owned(),
-            subpen_slug: None,
-            subpen_id: None,
             fqdn: "app--myfarm.pens.example".to_owned(),
             url: "https://app--myfarm.pens.example/".to_owned(),
             display_name: "Root App".to_owned(),
@@ -191,17 +170,15 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
             has_verified_host_metadata: true,
         },
         crate::ops::ResolvedShareRoute {
-            scope_key: crate::state::canonical_share_scope_key(Some("eng"), "app"),
-            share_slug: "app".to_owned(),
-            subpen_slug: Some("eng".to_owned()),
-            subpen_id: Some(eng_id),
-            fqdn: "app--eng--myfarm.pens.example".to_owned(),
-            url: "https://app--eng--myfarm.pens.example/".to_owned(),
-            display_name: "Eng App".to_owned(),
+            scope_key: crate::state::canonical_share_scope_key("wiki"),
+            share_slug: "wiki".to_owned(),
+            fqdn: "wiki--myfarm.pens.example".to_owned(),
+            url: "https://wiki--myfarm.pens.example/".to_owned(),
+            display_name: "Wiki App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
             game_proto: None,
             default_port: None,
-            host_pubkey: eng_host,
+            host_pubkey: second_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
             has_verified_host_metadata: true,
@@ -214,11 +191,10 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
         vec![relay_url.clone()],
         authority,
         direct_addrs,
-        Some(local_member),
     )));
     let resolver = DynamicShareHostResolver::new(Arc::clone(&table));
 
-    let root_label = ShareLabel::new("app", None, "myfarm").unwrap();
+    let root_label = ShareLabel::new("app", "myfarm").unwrap();
     let root_addr = resolver
         .resolve_host(&root_label)
         .expect("root share resolved");
@@ -226,47 +202,32 @@ fn route_table_matches_root_and_subpen_shares_and_exposes_gossip() {
     assert_eq!(root_addr.relay_urls, vec![relay_url.clone()]);
     assert_eq!(root_addr.direct_addrs, vec![direct_hint]);
 
-    let eng_label = ShareLabel::new("app", Some("eng"), "myfarm").unwrap();
-    let eng_addr = resolver
-        .resolve_host(&eng_label)
-        .expect("subpen share resolved");
-    assert_eq!(eng_addr.peer_id, *eng_host.as_bytes());
-    assert_eq!(eng_addr.relay_urls, vec![relay_url.clone()]);
-    assert!(eng_addr.direct_addrs.is_empty());
+    let wiki_label = ShareLabel::new("wiki", "myfarm").unwrap();
+    let wiki_addr = resolver
+        .resolve_host(&wiki_label)
+        .expect("second share resolved");
+    assert_eq!(wiki_addr.peer_id, *second_host.as_bytes());
+    assert_eq!(wiki_addr.relay_urls, vec![relay_url.clone()]);
+    assert!(wiki_addr.direct_addrs.is_empty());
 
-    let missing_subpen = ShareLabel::new("app", Some("ops"), "myfarm").unwrap();
-    assert!(resolver.resolve_host(&missing_subpen).is_none());
+    let missing_share = ShareLabel::new("ops", "myfarm").unwrap();
+    assert!(resolver.resolve_host(&missing_share).is_none());
 
     // C4: Demoting root_host out of verified Layer-0 active_hosts MUST refuse dialing immediately!
     {
         let mut guard = table.write().unwrap();
-        let mut demoted_auth = VerifiedAuthorityRoutes {
-            active_hosts: HashSet::from([eng_host]),
-            active_subpens: HashSet::from([eng_id]),
-            subpen_members: HashMap::from([(eng_id, HashSet::from([local_member]))]),
-            subpen_admins: HashMap::new(),
+        let demoted_auth = VerifiedAuthorityRoutes {
+            active_hosts: HashSet::from([second_host]),
             recent_gossip_cbor: gossip.clone(),
         };
-        guard.update(
-            resolved_shares.clone(),
-            vec![relay_url.clone()],
-            demoted_auth.clone(),
-        );
+        guard.update(resolved_shares, vec![relay_url], demoted_auth);
         assert!(
             guard.resolve(&root_label).is_none(),
             "demoted or personal-device host MUST fail closed on ALPN_WEB resolution"
         );
         assert!(
-            guard.resolve(&eng_label).is_some(),
-            "active server host in valid Sub-Pen must still resolve"
-        );
-
-        // Removing local client from Sub-Pen members also fails closed for Sub-Pen shares.
-        demoted_auth.subpen_members.clear();
-        guard.update(resolved_shares, vec![relay_url], demoted_auth);
-        assert!(
-            guard.resolve(&eng_label).is_none(),
-            "client outside Sub-Pen membership MUST NOT dial Sub-Pen share"
+            guard.resolve(&wiki_label).is_some(),
+            "active server host must still resolve"
         );
     }
 
@@ -369,7 +330,6 @@ fn admin_dashboard_snapshot_omits_malicious_share_key_with_invalid_share_slug() 
         ShareDefinition {
             share_slug: "app".to_owned(),
             display_name: "Legit App".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -379,17 +339,6 @@ fn admin_dashboard_snapshot_omits_malicious_share_key_with_invalid_share_slug() 
         ShareDefinition {
             share_slug: "bad/slug".to_owned(),
             display_name: "Phish".to_owned(),
-            subpen_id: None,
-            host_pubkey: host_pk,
-            grant_id: None,
-        },
-    );
-    shares.insert(
-        "orphan--missing--myfarm".to_owned(),
-        ShareDefinition {
-            share_slug: "orphan".to_owned(),
-            display_name: "Orphan".to_owned(),
-            subpen_id: Some(SubPenId::generate().unwrap()),
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -792,7 +741,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
             ShareDefinition {
                 share_slug: "good".to_owned(),
                 display_name: "Good Share".to_owned(),
-                subpen_id: None,
                 host_pubkey: sk_host.public_key(),
                 grant_id: None,
             },
@@ -812,17 +760,15 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         &check_kc,
         &crate::ops::PenTarget {
             pen_slug: "myfarm".to_owned(),
-            subpen_slug: None,
         },
         &sk_host.public_key().to_hex(),
-        None,
         30,
         false,
         false,
         true,
     )
     .await
-    .expect("issue RootPen CertGrant for genesis host");
+    .expect("issue CertGrant for genesis host");
     let mut r = check_store.get_pen(&group_id).unwrap().clone();
     let mut d = r.directory.clone().unwrap();
     d.shares.insert(
@@ -830,7 +776,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         ShareDefinition {
             share_slug: "actual".to_owned(),
             display_name: "Wrong Key".to_owned(),
-            subpen_id: None,
             host_pubkey: sk_host.public_key(),
             grant_id: None,
         },
@@ -840,7 +785,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         ShareDefinition {
             share_slug: "good".to_owned(),
             display_name: "Good Share".to_owned(),
-            subpen_id: None,
             host_pubkey: sk_host.public_key(),
             grant_id: None,
         },
@@ -1110,12 +1054,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
 #[tokio::test]
 async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watcher() {
-    use hogman_dag::{CanonicalCbor, InviteSubmission, InviteSubmissionMeta, parse_invite_token};
-
     use crate::mock_registry::MockRegistry;
-    use crate::ops::{
-        approve_invite, create_invite, load_or_init_master_seed, store_device_hybrid_kem,
-    };
+    use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem};
     use crate::registry_client::RegistryClient;
     use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
 
@@ -1255,40 +1195,14 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let inv = create_invite(&mut owner_store, &owner_kc, "pollerfarm", 3600, false, true)
-        .await
-        .expect("create invite");
-    let inv_secret = parse_invite_token(&inv.invite_token_oob).unwrap();
-
-    // 3. Bob joins (persists pending head_seq == 0 record + KEM key and submits Step-2).
+    // 3. Bob persists pending head_seq == 0 record + KEM key (awaiting owner approval).
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
     let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
     let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
     let bob_sk = hogman_dag::derive_pen_transport_key(&bob_master, &group_id);
     let bob_kem = HybridKemKeyPair::generate().unwrap();
     store_device_hybrid_kem(&bob_kc, group_id, &bob_kem).unwrap();
-    let bob_meta = InviteSubmissionMeta::new("bob", "bob-laptop", false).unwrap();
-    let bob_sub = InviteSubmission::create(
-        &inv_secret,
-        group_id,
-        state.genesis_hash(),
-        sk_owner.public_key(),
-        inv.invite_id,
-        &bob_sk,
-        SigAlg::Ed25519,
-        bob_kem.public_key().unwrap(),
-        &bob_meta,
-    )
-    .unwrap();
-    reg_client
-        .submit_invite(
-            &group_id,
-            &inv.invite_id,
-            &inv_secret.submit_token(),
-            &bob_sub.to_canonical_cbor().unwrap(),
-        )
-        .await
-        .expect("bob submit_invite");
+    let bob_ek = bob_kem.public_key().unwrap();
     let mut bob_rec = PenClientRecord::new_joined_pin(
         group_id,
         state.genesis_hash(),
@@ -1297,7 +1211,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     );
     bob_rec.registry_url = reg_url.clone();
     bob_rec.pen_slug = "pollerfarm".to_owned();
-    bob_rec.pending_invite_expires_at_unix = Some(inv.expires_at_unix);
+    bob_rec.pending_invite_expires_at_unix = Some(crate::ops::unix_now_secs() + 3600);
     bob_store.upsert_pen(bob_rec).unwrap();
 
     // 4. Start Bob's DaemonRuntime and IMMEDIATELY STOP the store watcher task so ONLY the
@@ -1333,20 +1247,43 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
         "pending-join poller must be running before approval"
     );
 
-    // 5. Owner approves Bob -> the pending-join poller ALONE (without any store-watcher tick)
+    // 5. Owner approves Bob via AddDevice -> the pending-join poller ALONE (without any store-watcher tick)
     //    MUST complete `refresh_from_store()` without self-aborting, start the proxy, and
     //    immediately publish an active snapshot!
-    approve_invite(
-        &mut owner_store,
-        &owner_kc,
-        "pollerfarm",
-        &inv.invite_id.to_hex(),
-        None,
-        false,
-        true,
-    )
-    .await
-    .expect("owner approves bob");
+    let add_bob = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+            device_pubkey: bob_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: bob_ek.clone(),
+            device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(
+                &gmk,
+                &bob_ek,
+                &group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &bob_sk.public_key(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    reg_client
+        .append_entry(&sk_owner, &group_id, &add_bob, None, &[])
+        .await
+        .expect("owner appends add_bob");
 
     let proxy_addr = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -1392,15 +1329,12 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
 }
 
 #[test]
-fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inactive_and_unjoined_subpens()
- {
+fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_inactive() {
     use std::collections::BTreeMap;
 
-    use hogman_dag::names::compute_dns_scope_commit;
     use hogman_dag::{
-        AddDeviceOp, CertGrantScope, GameProtocol, GrantId, GrantSubPenAdminOp, HostShareEntry,
-        HostShareKind, IssueCertGrantOp, SubPenAddMemberOp, sign_acme_root_grant,
-        sign_acme_subpen_delegation, sign_acme_subpen_grant,
+        AddDeviceOp, GameProtocol, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        sign_acme_root_grant,
     };
 
     use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
@@ -1444,38 +1378,12 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     )
     .unwrap();
 
-    let eng_id = SubPenId::generate().unwrap();
-    let eng_salt = ScopeSalt::generate().unwrap();
-    let eng_commit = compute_dns_scope_commit(&group_id, "eng", &eng_salt).unwrap();
-
-    let secret_id = SubPenId::generate().unwrap();
-    let secret_salt = ScopeSalt::generate().unwrap();
-    let secret_commit = compute_dns_scope_commit(&group_id, "secret", &secret_salt).unwrap();
-
-    let mut subpens = BTreeMap::new();
-    subpens.insert(
-        eng_id,
-        SubPenProfile {
-            name: "Engineering".to_owned(),
-            slug: "eng".to_owned(),
-            scope_salt: eng_salt,
-        },
-    );
-    subpens.insert(
-        secret_id,
-        SubPenProfile {
-            name: "Secret".to_owned(),
-            slug: "secret".to_owned(),
-            scope_salt: secret_salt,
-        },
-    );
     let mut dir_shares = BTreeMap::new();
     dir_shares.insert(
         "zebra--myfarm".to_owned(),
         ShareDefinition {
             share_slug: "zebra".to_owned(),
             display_name: "Zebra App".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -1485,7 +1393,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         ShareDefinition {
             share_slug: "nometa".to_owned(),
             display_name: "Missing Host Metadata".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -1495,7 +1402,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         ShareDefinition {
             share_slug: "badgame".to_owned(),
             display_name: "Invalid Game Metadata".to_owned(),
-            subpen_id: None,
             host_pubkey: host_pk,
             grant_id: None,
         },
@@ -1505,7 +1411,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         ShareDefinition {
             share_slug: "dead".to_owned(),
             display_name: "Inactive Host".to_owned(),
-            subpen_id: None,
             host_pubkey: dead_host_pk,
             grant_id: None,
         },
@@ -1513,7 +1418,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     let dir = DirectorySnapshot {
         pen_name: "My Farm".to_owned(),
         pen_slug: "myfarm".to_owned(),
-        subpens,
         shares: dir_shares,
         ..Default::default()
     };
@@ -1615,7 +1519,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: future_exp,
             ns1_grant_sig: root_grant_sig,
         }),
@@ -1623,154 +1526,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     .sign(&sk_owner)
     .unwrap();
     state.apply_entry(issue_root, None).unwrap();
-
-    // seq 4-6: Establish Sub-Pen `eng`, add `client_pk` as member, and issue Sub-Pen CertGrant.
-    let eng_del_sig =
-        sign_acme_subpen_delegation(&sk_owner, &group_id, 1, &eng_id, &host_pk, &eng_commit);
-    let grant_eng_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 4,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: eng_id,
-            device_pubkey: host_pk,
-            dns_scope_commit: eng_commit,
-            ns1_delegation_sig: eng_del_sig,
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(grant_eng_admin, None).unwrap();
-
-    let add_eng_member = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 5,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
-            subpen_id: eng_id,
-            device_pubkey: client_pk,
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(add_eng_member, None).unwrap();
-
-    let eng_grant_id = GrantId::generate().unwrap();
-    let eng_grant_sig = sign_acme_subpen_grant(
-        &sk_owner,
-        &group_id,
-        1,
-        &eng_grant_id,
-        &host_pk,
-        &eng_commit,
-        future_exp,
-    );
-    let issue_eng = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 6,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: eng_grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: eng_id,
-                dns_scope_commit: eng_commit,
-            },
-            expires_at_unix: future_exp,
-            ns1_grant_sig: eng_grant_sig,
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(issue_eng, None).unwrap();
-
-    // seq 7-8: Establish Sub-Pen `secret` WITHOUT adding `client_pk`, and issue Sub-Pen CertGrant.
-    let secret_del_sig = sign_acme_subpen_delegation(
-        &sk_owner,
-        &group_id,
-        1,
-        &secret_id,
-        &host_pk,
-        &secret_commit,
-    );
-    let grant_secret_admin = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 7,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
-            subpen_id: secret_id,
-            device_pubkey: host_pk,
-            dns_scope_commit: secret_commit,
-            ns1_delegation_sig: secret_del_sig,
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(grant_secret_admin, None).unwrap();
-
-    let secret_grant_id = GrantId::generate().unwrap();
-    let secret_grant_sig = sign_acme_subpen_grant(
-        &sk_owner,
-        &group_id,
-        1,
-        &secret_grant_id,
-        &host_pk,
-        &secret_commit,
-        future_exp,
-    );
-    let issue_secret = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 8,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: secret_grant_id,
-            host_pubkey: host_pk,
-            scope: CertGrantScope::SubPen {
-                subpen_id: secret_id,
-                dns_scope_commit: secret_commit,
-            },
-            expires_at_unix: future_exp,
-            ns1_grant_sig: secret_grant_sig,
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(issue_secret, None).unwrap();
 
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
     let mut rec = PenClientRecord::new_active(
@@ -1795,7 +1550,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
         vec![
             HostShareEntry {
                 slug: "zebra".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Web,
                 display_name: Some("Zebra Host Label".to_owned()),
                 game_proto: None,
@@ -1804,7 +1558,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
             // Invalid game metadata (missing required game_proto) must NOT fall back to Web!
             HostShareEntry {
                 slug: "badgame".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Game,
                 display_name: Some("Broken Game".to_owned()),
                 game_proto: None,
@@ -1812,31 +1565,13 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
             },
             HostShareEntry {
                 slug: "alpha".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Folder,
                 display_name: Some("Alpha Files".to_owned()),
                 game_proto: None,
                 default_port: None,
             },
             HostShareEntry {
-                slug: "docs".to_owned(),
-                subpen_slug: Some("eng".to_owned()),
-                kind: HostShareKind::Web,
-                display_name: Some("Eng Docs".to_owned()),
-                game_proto: None,
-                default_port: None,
-            },
-            HostShareEntry {
-                slug: "vault".to_owned(),
-                subpen_slug: Some("secret".to_owned()),
-                kind: HostShareKind::Web,
-                display_name: Some("Secret Vault".to_owned()),
-                game_proto: None,
-                default_port: None,
-            },
-            HostShareEntry {
                 slug: "minecraft".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Game,
                 display_name: Some("Survival".to_owned()),
                 game_proto: Some(GameProtocol::Tcp),
@@ -1848,7 +1583,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     store.save_pen_authority_log(&state).unwrap();
 
     // 1. Active running pen emits verified Web + Folder shares, sorted by display_name,
-    //    excluding Game shares, inactive hosts, and Sub-Pens this device does not belong to.
+    //    excluding Game shares and inactive hosts.
     let active_ports = HashMap::from([(group_id, 54321u16)]);
     let snap = super::snapshots::build_native_host_snapshot(&store, &active_ports);
     snap.validate()
@@ -1859,7 +1594,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     assert_eq!(pen.port, 54321);
     assert!(!pen.quarantined);
     assert!(!pen.shares_omitted);
-    assert_eq!(pen.share_count, 3);
+    assert_eq!(pen.share_count, 2);
     assert_eq!(
         pen.shares,
         vec![
@@ -1867,19 +1602,11 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
                 name: "alpha".to_owned(),
                 display_name: "Alpha Files".to_owned(),
                 url: "https://alpha--myfarm.p.hogpen.network/".to_owned(),
-                subpen: None,
-            },
-            crate::native_host::NativeShareEntry {
-                name: "docs".to_owned(),
-                display_name: "Eng Docs".to_owned(),
-                url: "https://docs--eng--myfarm.p.hogpen.network/".to_owned(),
-                subpen: Some("eng".to_owned()),
             },
             crate::native_host::NativeShareEntry {
                 name: "zebra".to_owned(),
                 display_name: "Zebra App".to_owned(),
                 url: "https://zebra--myfarm.p.hogpen.network/".to_owned(),
-                subpen: None,
             },
         ]
     );
@@ -1898,7 +1625,6 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_inac
     let overcap_entries: Vec<HostShareEntry> = (0..overcap_total)
         .map(|i| HostShareEntry {
             slug: format!("app{i:03}"),
-            subpen_slug: None,
             kind: HostShareKind::Web,
             display_name: Some(format!("App {i:03}")),
             game_proto: None,
@@ -1947,8 +1673,7 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
     use std::collections::BTreeMap;
 
     use hogman_dag::{
-        CertGrantScope, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
-        sign_acme_root_grant,
+        GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp, sign_acme_root_grant,
     };
 
     use crate::state::{ClientStore, PenClientRecord};
@@ -1995,7 +1720,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
             ShareDefinition {
                 share_slug: slug.to_owned(),
                 display_name: title.to_owned(),
-                subpen_id: None,
                 host_pubkey: host_pk,
                 grant_id: None,
             },
@@ -2078,7 +1802,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
-            scope: CertGrantScope::RootPen,
             expires_at_unix: future_exp,
             ns1_grant_sig: root_grant_sig,
         }),
@@ -2112,7 +1835,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
             // `invalidgame` fails HostShareEntry::validate() (Game missing game_proto).
             HostShareEntry {
                 slug: "invalidgame".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Game,
                 display_name: Some("Broken Game".to_owned()),
                 game_proto: None,
@@ -2121,7 +1843,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
             // `invalidweb` fails HostShareEntry::validate() (Web with forbidden default_port).
             HostShareEntry {
                 slug: "invalidweb".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Web,
                 display_name: Some("Broken Web".to_owned()),
                 game_proto: None,
@@ -2130,7 +1851,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
             // `validweb` has valid verified host metadata.
             HostShareEntry {
                 slug: "validweb".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Web,
                 display_name: Some("Host Verified Web".to_owned()),
                 game_proto: None,
@@ -2153,7 +1873,6 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
             name: "validweb".to_owned(),
             display_name: "Verified Web Share".to_owned(),
             url: "https://validweb--myfarm.p.hogpen.network/".to_owned(),
-            subpen: None,
         }]
     );
 

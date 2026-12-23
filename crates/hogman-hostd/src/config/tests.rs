@@ -3,7 +3,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 
-use hogman_dag::{EntryHash, GroupId, SubPenId};
+use hogman_dag::{EntryHash, GroupId};
 use url::Url;
 
 #[cfg(unix)]
@@ -29,7 +29,7 @@ fn validates_share_fqdn_and_scope_consistency() {
     };
     assert!(root_ok.validate("pens.example", &policy).is_ok());
 
-    // Mismatch: RootPen scope on a 3-part Sub-Pen FQDN must fail.
+    // 3-part FQDN must fail.
     let mismatch = ShareConfig {
         fqdn: "app--team--mypen.pens.example".to_owned(),
         scope: ShareScope::RootPen,
@@ -38,20 +38,6 @@ fn validates_share_fqdn_and_scope_consistency() {
         set_cookie_guard: SetCookieGuardMode::Strip,
     };
     assert!(mismatch.validate("pens.example", &policy).is_err());
-
-    // Matching SubPen scope passes.
-    let subpen_ok = ShareConfig {
-        fqdn: "app--team--mypen.pens.example".to_owned(),
-        scope: ShareScope::SubPen {
-            subpen_id: SubPenId([7u8; 16]),
-            subpen_slug: "team".to_owned(),
-            scope_salt: None,
-        },
-        target: root_ok.target.clone(),
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-    };
-    assert!(subpen_ok.validate("pens.example", &policy).is_ok());
 
     // IMDS target in config is rejected immediately.
     let imds_target = ShareConfig {
@@ -66,7 +52,7 @@ fn validates_share_fqdn_and_scope_consistency() {
     };
     assert!(imds_target.validate("pens.example", &policy).is_err());
 
-    // Production multi-label pen apex `p.hogpen.network` validates root & sub-pen shares
+    // Production multi-label pen apex `p.hogpen.network` validates pen shares
     // and rejects multi-label prefixes before `.p.hogpen.network`.
     let prod_root = ShareConfig {
         fqdn: "share--pen.p.hogpen.network".to_owned(),
@@ -76,19 +62,6 @@ fn validates_share_fqdn_and_scope_consistency() {
         set_cookie_guard: SetCookieGuardMode::Strip,
     };
     assert!(prod_root.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
-
-    let prod_sub = ShareConfig {
-        fqdn: "share--subpen--pen.p.hogpen.network".to_owned(),
-        scope: ShareScope::SubPen {
-            subpen_id: SubPenId([9u8; 16]),
-            subpen_slug: "subpen".to_owned(),
-            scope_salt: None,
-        },
-        target: root_ok.target.clone(),
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-    };
-    assert!(prod_sub.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
 
     let prod_multilabel = ShareConfig {
         fqdn: "a.share--pen.p.hogpen.network".to_owned(),
@@ -669,32 +642,6 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-
-    // 8. ShareScope::SubPen scope_salt serde round-trip (omitted when None, preserved when Some).
-    let salt = hogman_dag::ScopeSalt([0x77u8; 32]);
-    let sub_with_salt = ShareScope::SubPen {
-        subpen_id: SubPenId([0x42u8; 16]),
-        subpen_slug: "ops".to_owned(),
-        scope_salt: Some(salt),
-    };
-    let json_with = serde_json::to_string(&sub_with_salt).unwrap();
-    assert!(json_with.contains("scope_salt"));
-    assert_eq!(
-        serde_json::from_str::<ShareScope>(&json_with).unwrap(),
-        sub_with_salt
-    );
-
-    let sub_no_salt = ShareScope::SubPen {
-        subpen_id: SubPenId([0x42u8; 16]),
-        subpen_slug: "ops".to_owned(),
-        scope_salt: None,
-    };
-    let json_without = serde_json::to_string(&sub_no_salt).unwrap();
-    assert!(!json_without.contains("scope_salt"));
-    assert_eq!(
-        serde_json::from_str::<ShareScope>(&json_without).unwrap(),
-        sub_no_salt
-    );
 }
 
 #[test]
@@ -1153,19 +1100,11 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     );
     assert!(LocalSharesFile::load_from_file(&shares_path).is_err());
 
-    // 2. Round-trip save (0600) + load + to_share_configs for Web, Folder, Game, and SubPen.
-    let subpen_id = SubPenId([0x33u8; 16]);
-    let salt = hogman_dag::ScopeSalt([0x77u8; 32]);
+    // 2. Round-trip save (0600) + load + to_share_configs for Web, Folder, and Game.
     let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
     file.upsert_share(LocalShareSpec::web("app", "http://127.0.0.1:8080"));
     file.upsert_share(LocalShareSpec::folder("docs", &folder_root, true));
-    file.upsert_share(
-        LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565").with_subpen(
-            "ops",
-            subpen_id,
-            Some(salt),
-        ),
-    );
+    file.upsert_share(LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565"));
     file.save_to_file(&shares_path).unwrap();
 
     let saved_mode = std::fs::symlink_metadata(&shares_path)
@@ -1182,7 +1121,7 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     assert_eq!(configs.len(), 3);
     assert_eq!(configs[0].fqdn, "app--mypen.pens.example");
     assert_eq!(configs[1].fqdn, "docs--mypen.pens.example");
-    assert_eq!(configs[2].fqdn, "mcsrv--ops--mypen.pens.example");
+    assert_eq!(configs[2].fqdn, "mcsrv--mypen.pens.example");
 
     // 3. Mode 0400 is permitted; 0644, 0640, and 0700 (owner exec bit) MUST fail closed!
     std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o400)).unwrap();

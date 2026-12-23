@@ -2,27 +2,25 @@
 //! `#4669`, `#4673`, `#4675`).
 //!
 //! Security contract:
-//! - `server enable`: appends `LogOp::SetDeviceHost { is_host: true }` (NEVER touches Sub-Pen
-//!   memberships or Sub-Pen grants!) AND chains a 90-day Root-Pen `IssueCertGrant` (recording an
-//!   `AutoRenewGrantRecord` unless `no_auto_renew` is set).
+//! - `server enable`: appends `LogOp::SetDeviceHost { is_host: true }` AND chains a 90-day
+//!   `IssueCertGrant` (recording an `AutoRenewGrantRecord` unless `no_auto_renew` is set).
 //! - `server disable`: appends `LogOp::SetDeviceHost { is_host: false }`, which atomically
-//!   invalidates ALL Root-Pen and Sub-Pen `CertGrant`s for that device in Layer-0 state, and
-//!   clears all matching local `auto_renew_grants`.
+//!   invalidates ALL `CertGrant`s for that device in Layer-0 state, and clears all matching
+//!   local `auto_renew_grants`.
 
 use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    CertGrantScope, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION,
-    SetDeviceHostOp, SigAlg, UnsignedLogEntry, format_device_name_for_render,
-    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
-    sign_acme_root_grant,
+    Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, SetDeviceHostOp,
+    SigAlg, UnsignedLogEntry, format_device_name_for_render, normalize_and_validate_device_name,
+    normalize_member_handle, sanitize_device_name_for_render, sign_acme_root_grant,
 };
 
 use crate::registry_client::RegistryClient;
 use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
 
-use super::approve::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
+use super::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::load_or_hydrate_directory;
 use super::membership::format_device_fingerprint;
 use super::sync::sync_authority_state_from_registry;
@@ -287,7 +285,7 @@ pub async fn prepare_server_target_candidates(
 }
 
 /// Owner-only: enables hosting (`is_host = true`) on `target_pubkey` via `SetDeviceHost` and
-/// appends a 90-day Root-Pen ACME `IssueCertGrant` (never modifying Sub-Pen memberships/grants).
+/// appends a 90-day ACME `IssueCertGrant`.
 pub async fn server_enable(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
@@ -335,11 +333,9 @@ pub async fn server_enable(
 
     let now_unix = unix_now_secs();
     let already_is_host = dev_rec.is_host;
-    let has_valid_root_grant = state.effective_active_grants().any(|(_, g)| {
-        g.host_pubkey == target_pubkey
-            && matches!(g.scope, CertGrantScope::RootPen)
-            && g.expires_at_unix > now_unix
-    });
+    let has_valid_root_grant = state
+        .effective_active_grants()
+        .any(|(_, g)| g.host_pubkey == target_pubkey && g.expires_at_unix > now_unix);
     if already_is_host && has_valid_root_grant {
         bail!(
             "device '{device_name}' ({short_fingerprint}) for '{handle}' is already enabled as a server in pen '{}'",
@@ -405,7 +401,6 @@ pub async fn server_enable(
         op: LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id,
             host_pubkey: target_pubkey,
-            scope: CertGrantScope::RootPen,
             expires_at_unix,
             ns1_grant_sig,
         }),
@@ -471,8 +466,8 @@ pub async fn server_enable(
 }
 
 /// Owner-only: disables hosting (`is_host = false`) on `target_pubkey` via `SetDeviceHost`,
-/// atomically invalidating ALL Root-Pen and Sub-Pen `CertGrant`s in Layer-0 state and clearing
-/// matching local `auto_renew_grants`.
+/// atomically invalidating ALL `CertGrant`s in Layer-0 state and clearing matching local
+/// `auto_renew_grants`.
 pub async fn server_disable(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,

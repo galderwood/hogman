@@ -7,19 +7,62 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
-    GroupId, SignupAdmissionVoucher, is_v2_free_random_pen_slug, is_v2_free_suffixed_pen_slug,
-    validate_pen_slug,
+    Ed25519SecretKey, GroupId, SignupAdmissionVoucher, is_v2_free_random_pen_slug,
+    is_v2_free_suffixed_pen_slug, validate_pen_slug,
 };
 
 use super::terminal::{read_secret_line_no_echo, sanitize_cli_display};
 
 /// Production Hogman V2 signup admission base URL.
 pub const DEFAULT_SIGNUP_URL: &str = "https://get.hogman.network";
+
+/// Domain-separation prefix for `POST <signup-url>/api/v2/cancel-subscription` owner signatures.
+pub const OWNER_CANCEL_SUB_DOMAIN: &str = "hogman-v2-cancel-subscription/v1";
+
+/// Canonical signing payload for `POST <signup-url>/api/v2/cancel-subscription` (matches `hogman-registry`).
+pub fn owner_cancel_sub_payload(
+    group_id: &str,
+    owner_epoch: u64,
+    ts_unix: i64,
+    nonce: &str,
+) -> String {
+    format!("{OWNER_CANCEL_SUB_DOMAIN}\n{group_id}\n{owner_epoch}\n{ts_unix}\n{nonce}\n")
+}
+
+/// Validated response returned by `POST <signup-url>/api/v2/cancel-subscription`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanceledSubscription {
+    pub group_id: String,
+    pub subscription_id: String,
+    pub tier: String,
+}
+
+#[derive(Serialize)]
+struct CancelSubscriptionRequest<'a> {
+    group_id: &'a str,
+    owner_epoch: u64,
+    ts_unix: i64,
+    nonce: &'a str,
+    signature_hex: &'a str,
+}
+
+#[derive(Deserialize)]
+struct CancelSubscriptionResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    group_id: String,
+    #[serde(default)]
+    subscription_id: String,
+    #[serde(default)]
+    tier: String,
+}
 
 /// Maximum permitted byte size of a JSON `SignupAdmissionVoucher` file or stdin payload (`16 KiB`).
 pub const MAX_ADMISSION_VOUCHER_FILE_BYTES: u64 = 16 * 1024;
@@ -536,6 +579,124 @@ pub async fn admit_pen_via_signup_with_proxy(
         tier: parsed.tier,
         voucher: parsed.voucher,
     })
+}
+
+/// Cancels an active paid Stripe subscription via `POST <signup-url>/api/v2/cancel-subscription`,
+/// authenticating with the pen's active `sk_owner` over `OWNER_CANCEL_SUB_DOMAIN`.
+///
+/// Returns `Ok(None)` when the endpoint responds with HTTP `404 Not Found` (no active subscription
+/// to cancel); all other non-success statuses and redirects fail closed.
+pub async fn cancel_subscription_via_signup_with_proxy(
+    signup_url: &Url,
+    sk_owner: &Ed25519SecretKey,
+    group_id: &GroupId,
+    owner_epoch: u64,
+    proxy: Option<&Url>,
+) -> anyhow::Result<Option<CanceledSubscription>> {
+    hogman_net::ensure_crypto_provider();
+    validate_signup_url(signup_url)?;
+    if owner_epoch < 1 {
+        bail!("cannot cancel subscription: owner_epoch must be >= 1");
+    }
+
+    let gid_hex = group_id.to_hex();
+    let mut nonce_bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating cancel nonce"))?;
+    let nonce_hex = hex::encode(nonce_bytes);
+    let ts_unix = crate::ops::unix_now_secs();
+    let payload = owner_cancel_sub_payload(&gid_hex, owner_epoch, ts_unix, &nonce_hex);
+    let sig = sk_owner.sign(payload.as_bytes());
+    let sig_hex = hex::encode(sig.as_bytes());
+
+    let https_only = signup_url.scheme() == "https";
+    let builder = reqwest::Client::builder()
+        .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(SIGNUP_REQUEST_TIMEOUT);
+    let builder = crate::config::apply_proxy_for_upstream(builder, signup_url, proxy)?;
+    let client = builder
+        .build()
+        .context("failed building signup HTTPS client")?;
+
+    let endpoint = format!(
+        "{}/api/v2/cancel-subscription",
+        signup_url.as_str().trim_end_matches('/')
+    );
+    let req_body = CancelSubscriptionRequest {
+        group_id: &gid_hex,
+        owner_epoch,
+        ts_unix,
+        nonce: &nonce_hex,
+        signature_hex: &sig_hex,
+    };
+
+    let mut resp = client
+        .post(&endpoint)
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!("subscription cancellation request to {endpoint} failed: {err}"))?;
+
+    let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "subscription cancellation endpoint returned redirect HTTP {} (redirects are refused)",
+            status.as_u16()
+        );
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("failed reading subscription cancellation response body")?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_SIGNUP_RESPONSE_BYTES {
+            bail!(
+                "subscription cancellation response exceeded maximum {MAX_SIGNUP_RESPONSE_BYTES}-byte limit"
+            );
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+
+    if !status.is_success() {
+        let parsed_err = serde_json::from_slice::<SignupErrorResponse>(&body).ok();
+        let detail = parsed_err
+            .as_ref()
+            .map(|e| sanitize_cli_display(e.error.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "{} (non-JSON response body, {} bytes)",
+                    status.canonical_reason().unwrap_or("request failed"),
+                    body.len()
+                )
+            });
+        bail!(
+            "subscription cancellation failed (HTTP {}): {detail}",
+            status.as_u16()
+        );
+    }
+
+    let parsed: CancelSubscriptionResponse = serde_json::from_slice(&body)
+        .context("invalid JSON response from POST /api/v2/cancel-subscription")?;
+    let sub_id = parsed.subscription_id.trim().to_owned();
+    if !parsed.ok || !parsed.group_id.eq_ignore_ascii_case(&gid_hex) || sub_id.is_empty() {
+        bail!("subscription cancellation endpoint returned invalid or mismatched confirmation");
+    }
+
+    Ok(Some(CanceledSubscription {
+        group_id: parsed.group_id.to_ascii_lowercase(),
+        subscription_id: sub_id,
+        tier: parsed.tier,
+    }))
 }
 
 #[cfg(test)]

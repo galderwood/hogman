@@ -5,6 +5,7 @@
 mod directory;
 mod host_shares;
 mod hybrid_kem;
+mod hybrid_seal;
 mod keys;
 mod padding;
 mod signed_directory;
@@ -20,8 +21,7 @@ pub use directory::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DirectorySnapshot,
     EncryptedDirectory, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
     MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile, ShareDefinition,
-    SubPenProfile, decrypt_directory, decrypt_directory_bytes, encrypt_directory,
-    encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
+    decrypt_directory, decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
     is_safe_device_name_display, normalize_and_validate_device_name,
     propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
     sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
@@ -37,14 +37,19 @@ pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, compute_owner_ek_hash,
     validate_mlkem_ek, validate_x25519_public_key,
 };
+pub use hybrid_seal::{
+    AEAD_TAG_LEN, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HybridSealedBox,
+    MAX_HYBRID_SEALED_BOX_BYTES,
+};
+pub(crate) use hybrid_seal::{open_hybrid_raw, seal_hybrid_raw};
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,
 };
 pub use padding::{PAD_LEN_PREFIX_BYTES, pad_to_buckets, unpad_from_buckets};
 pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
 pub use types::{
-    DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
-    MlKem768EncapsulationKey, ScopeSalt, SigAlg, SubPenId, WrapAlg, X25519PublicKey,
+    Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
+    MlKem768EncapsulationKey, SigAlg, WrapAlg, X25519PublicKey,
 };
 pub use wrap::{Gmk, WRAPPED_GMK_CT_LEN, WrappedGmk, compute_key_commit, unwrap_gmk, wrap_gmk};
 

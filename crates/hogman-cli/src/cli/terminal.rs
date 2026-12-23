@@ -20,7 +20,7 @@ use hogman_dag::{
 
 use crate::config::HogmanConfig;
 
-use super::approve::ApprovePromptIo;
+use super::knock::ApprovePromptIo;
 
 /// Visibility hint displayed above the interactive `Device name [<default>]:` prompt (`#4675`).
 pub const DEVICE_NAME_VISIBILITY_HINT: &str =

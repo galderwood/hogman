@@ -17,7 +17,7 @@ use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result};
 /// Unsigned canonical body of an out-of-log owner-signed directory snapshot.
 ///
 /// Stored outside the 14-op Layer-0 authority log at `PUT/GET /v2/pens/{group_id}/directory`
-/// so owners can publish share definitions, Sub-Pen names, and member profiles without
+/// so owners can publish share definitions and member profiles without
 /// rotating `GMK` or modifying Layer-0 ops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySnapshotBody {

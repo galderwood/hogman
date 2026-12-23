@@ -14,7 +14,7 @@
 
 mod authority;
 mod fs_security;
-mod invites;
+mod pobox;
 mod storage;
 mod types;
 
@@ -33,7 +33,16 @@ pub(crate) use fs_security::{
 };
 #[cfg(unix)]
 pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
-pub use invites::{PendingInviteRecord, list_pending_invites};
+pub use pobox::{
+    AgentResultMeta, InboxEntry, InboxKind, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
+    POBOX_REPLAY_RETENTION_SECS, PoboxDoorIndexEntry, PoboxReplayCache, SealedSecretIndexEntry,
+    StoredDoorSecret, advance_shout_cursor, append_inbox_entries, delete_door_secret,
+    delete_sealed_secret, get_shout_cursor, list_agent_results, list_door_index,
+    list_inbox_entries, list_sealed_secrets, load_agent_result_bytes, load_door_secret,
+    read_sealed_secret, reset_clock_watermark, save_door_secret, store_agent_result,
+    store_sealed_secret, sweep_expired_door_keys, sweep_expired_sealed_secrets,
+    wipe_pen_pobox_doors_locked,
+};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,

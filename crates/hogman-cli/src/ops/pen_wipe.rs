@@ -21,7 +21,7 @@ use crate::service::{
 use crate::state::{
     ClientStore, KeychainSlot, KeychainStore, PenClientRecord,
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
-    wipe_and_remove_private_file,
+    wipe_and_remove_private_file, wipe_pen_pobox_doors_locked,
 };
 
 /// Upper bound when reading `hostd.json` to inspect its `group_id` field (1 MiB).
@@ -844,44 +844,22 @@ fn wipe_pending_ops_for_pen(state_dir: &Path, gid_hex: &str) {
     }
 }
 
-fn wipe_pending_invites_for_pen(state_dir: &Path, gid: &GroupId, gid_hex: &str) {
+fn wipe_pending_invites_for_pen(state_dir: &Path, _gid: &GroupId, gid_hex: &str) {
     let invites_dir = state_dir.join("invites");
-    match crate::state::list_pending_invites(state_dir, gid) {
-        Ok(invites) => {
-            for (invite_id, _) in invites {
-                let path =
-                    invites_dir.join(format!("{gid_hex}-{}.invite.json", invite_id.to_hex()));
-                if let Err(err) = wipe_and_remove_private_file(&path) {
-                    warn!(
-                        group_id = gid_hex,
-                        %err,
-                        "failed wiping pending invite during pen wipe"
-                    );
-                }
-            }
-        }
-        Err(err) => {
-            warn!(
-                group_id = gid_hex,
-                %err,
-                "failed listing pending invites strictly; falling back to prefix scan"
-            );
-            let prefix = format!("{gid_hex}-");
-            if let Ok(entries) = std::fs::read_dir(&invites_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(name_str) = name.to_str() else {
-                        continue;
-                    };
-                    if name_str.starts_with(&prefix) && name_str.ends_with(".invite.json") {
-                        let path = entry.path();
-                        if let Ok(meta) = std::fs::symlink_metadata(&path)
-                            && !meta_is_symlink_or_reparse_point(&meta)
-                            && meta.file_type().is_file()
-                        {
-                            wipe_file_best_effort(&path);
-                        }
-                    }
+    let prefix = format!("{gid_hex}-");
+    if let Ok(entries) = std::fs::read_dir(&invites_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with(&prefix) && name_str.ends_with(".invite.json") {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && !meta_is_symlink_or_reparse_point(&meta)
+                    && meta.file_type().is_file()
+                {
+                    wipe_file_best_effort(&path);
                 }
             }
         }
@@ -963,6 +941,18 @@ pub fn wipe_pen_local_state(
             );
         }
 
+        // Securely wipe <state_dir>/pobox/<gid_hex>/ and remove the directory.
+        let pobox_dir = root_dir.join("pobox").join(&gid_hex);
+        let mut pobox_budget = MAX_WIPE_ENTRIES;
+        if wipe_dir_regular_files_and_remove(&pobox_dir, &mut pobox_budget) {
+            warn!(
+                path = %pobox_dir.display(),
+                group_id = %gid_hex,
+                max_entries = MAX_WIPE_ENTRIES,
+                "PO Box directory wipe stopped at entry budget; inspect and remove remaining files manually"
+            );
+        }
+
         // Securely wipe <state_dir>/logs/<gid_hex>.json and its optional .pin.json sidecar.
         let log_path = root_dir.join("logs").join(format!("{gid_hex}.json"));
         wipe_file_best_effort(&log_path);
@@ -993,6 +983,11 @@ pub fn wipe_pen_local_state(
             {
                 first_keychain_err = Some(err.into());
             }
+        }
+        if let Some(err) = wipe_pen_pobox_doors_locked(root_dir, keychain, &gid_hex)
+            && first_keychain_err.is_none()
+        {
+            first_keychain_err = Some(err);
         }
 
         // Clear default_pen in config.json if it matched this pen.

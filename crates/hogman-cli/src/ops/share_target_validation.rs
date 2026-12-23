@@ -13,7 +13,7 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use hogman_dag::{GameProtocol, ScopeSalt, SubPenId};
+use hogman_dag::GameProtocol;
 
 use crate::peer_uid::unmap_ip;
 
@@ -93,12 +93,6 @@ pub struct LocalShareSpec {
     pub slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_slug: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpen_id: Option<SubPenId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_salt: Option<ScopeSalt>,
     pub kind: LocalShareKind,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,21 +136,16 @@ impl LocalSharesFile {
     }
 
     pub fn upsert_share(&mut self, spec: LocalShareSpec) {
-        if let Some(existing) = self
-            .shares
-            .iter_mut()
-            .find(|s| s.slug == spec.slug && s.subpen_slug == spec.subpen_slug)
-        {
+        if let Some(existing) = self.shares.iter_mut().find(|s| s.slug == spec.slug) {
             *existing = spec;
         } else {
             self.shares.push(spec);
         }
     }
 
-    pub fn remove_share(&mut self, slug: &str, subpen_slug: Option<&str>) -> bool {
+    pub fn remove_share(&mut self, slug: &str) -> bool {
         let before = self.shares.len();
-        self.shares
-            .retain(|s| !(s.slug == slug && s.subpen_slug.as_deref() == subpen_slug));
+        self.shares.retain(|s| s.slug != slug);
         self.shares.len() != before
     }
 }

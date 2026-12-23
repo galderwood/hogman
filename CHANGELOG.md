@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.5]
+
+### Added
+- **Unified PO Box protocol and CLI (`hogman-dag`, `hogman-cli`):**
+  - Added Unified PO Box wire types, padded envelopes, door secrets (`hgd1.`), 6-digit SAS verification, replay-cache protection, and `O(1)` GMK-encrypted `#pen` shouts.
+  - Added `hogman open`, `hogman knock`, `hogman approve`, `hogman close`, `hogman msg` (including `--secret-file` sealed secret drops), `hogman shout` (including `--pin`), and `hogman inbox` (including `read-secret --out` with mode `0600` and hidden `--reset-clock-guard` for backward-clock recovery without clearing replay history).
+- **Paid-pen subscription cancellation on delete (`hogman-cli`):**
+  - Wired `hogman pen delete` (`--cancel-subscription` and interactive `[y/N]` prompt on `409 active_subscription`) to cancel active Stripe subscriptions via `/api/v2/cancel-subscription` with an explicit immediate-cancel / no-refund notice, absent-subscription skip, and retry hint if `DeletePen` fails after cancellation.
+
+### Changed
+- **CLI module reorganization (`hogman-cli`):**
+  - Split `ops/sync.rs`, `cli/pen.rs`, `doctor.rs`, and `config.rs` into focused submodules with zero behavioral change.
+- **Release CI gate (`deploy/`, `.github/workflows/release.yml`):**
+  - Enforced a green `ci (v2 gate)` check run on the tagged commit or merged PR head and added offline unit tests (`deploy/test-release-ci-gate.sh`).
+
+### Removed
+- **Sub-Pens removed (`hogman-dag`, `hogman-net`, `hogman-acme`, `hogman-cli`, `hogman-hostd`, `browser-ext`, `formal/`):**
+  - Removed Sub-Pen authority ops, wire fields (CBOR map key `3`), CLI commands, extension routing, and Quint model states. Pre-`0.2.5` pens require a clean reset (`hogman update` -> `hogman leave <pen> --yes` -> `hogman init`).
+- **Legacy invites and 4-step Timed Doors removed (`hogman-dag`, `hogman-cli`):**
+  - Replaced `hogman invite`, legacy `hogman join`, and 4-step Timed Doors with Unified PO Box doors (`hogman open` -> `hogman knock` -> `hogman approve`).
+- **Retired V1 formal models and unused scripts removed:**
+  - Deleted retired V1 Quint models (`formal/penlock/`, `formal/connect/`, `formal/mobile-sni/`), `deploy/verify-working-docs-backstop.py`, and `deploy/test-core-ci-green.sh`.
+
 ## [0.2.4]
 
 ### Added

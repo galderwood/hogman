@@ -99,23 +99,13 @@ fn sample_payload(group_id: GroupId, host_sk: &Ed25519SecretKey) -> HostSharesPa
         shares: vec![
             HostShareEntry {
                 slug: "files".to_owned(),
-                subpen_slug: None,
                 kind: HostShareKind::Folder,
                 display_name: Some("Shared Photos".to_owned()),
                 game_proto: None,
                 default_port: None,
             },
             HostShareEntry {
-                slug: "web".to_owned(),
-                subpen_slug: None,
-                kind: HostShareKind::Web,
-                display_name: Some("Home Dashboard".to_owned()),
-                game_proto: None,
-                default_port: None,
-            },
-            HostShareEntry {
                 slug: "mc-server".to_owned(),
-                subpen_slug: Some("friends".to_owned()),
                 kind: HostShareKind::Game,
                 display_name: Some("Survival World".to_owned()),
                 game_proto: Some(GameProtocol::Tcp),
@@ -123,11 +113,17 @@ fn sample_payload(group_id: GroupId, host_sk: &Ed25519SecretKey) -> HostSharesPa
             },
             HostShareEntry {
                 slug: "valheim".to_owned(),
-                subpen_slug: Some("friends".to_owned()),
                 kind: HostShareKind::Game,
                 display_name: None,
                 game_proto: Some(GameProtocol::TcpUdp),
                 default_port: Some(HOST_SHARES_MIN_GAME_PORT),
+            },
+            HostShareEntry {
+                slug: "web".to_owned(),
+                kind: HostShareKind::Web,
+                display_name: Some("Home Dashboard".to_owned()),
+                game_proto: None,
+                default_port: None,
             },
         ],
     }
@@ -155,7 +151,12 @@ fn signed_host_shares_roundtrip_length_hiding_and_domain_separation() {
     // Canonical CBOR roundtrip stays <= 32 KiB and hides plaintext share slugs/names.
     let cbor = signed.to_canonical_cbor().unwrap();
     assert!(cbor.len() <= HOST_SHARES_MAX_BYTES);
-    for secret_word in [b"files".as_slice(), b"Shared Photos", b"mc-server", b"Survival World"] {
+    for secret_word in [
+        b"files".as_slice(),
+        b"Shared Photos",
+        b"mc-server",
+        b"Survival World",
+    ] {
         assert!(
             !cbor.windows(secret_word.len()).any(|w| w == secret_word),
             "SignedHostShares CBOR leaked plaintext bytes"
@@ -316,7 +317,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     // 1. Game requires game_proto.
     let missing_proto = HostShareEntry {
         slug: "minecraft".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Game,
         display_name: None,
         game_proto: None,
@@ -329,13 +329,15 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     for bad_port in [0u16, 22, 80, 443, 1023] {
         let entry = HostShareEntry {
             slug: "minecraft".to_owned(),
-            subpen_slug: None,
             kind: HostShareKind::Game,
             display_name: None,
             game_proto: Some(GameProtocol::Udp),
             default_port: Some(bad_port),
         };
-        assert!(entry.validate().is_err(), "port {bad_port} must be rejected");
+        assert!(
+            entry.validate().is_err(),
+            "port {bad_port} must be rejected"
+        );
         // Also ensure raw CBOR decoding rejects default_port < 1024!
         let mut raw_map = CborMapBuilder::new();
         raw_map
@@ -348,7 +350,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     }
     let game_no_port = HostShareEntry {
         slug: "minecraft".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Game,
         display_name: None,
         game_proto: Some(GameProtocol::Udp),
@@ -360,7 +361,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     for kind in [HostShareKind::Web, HostShareKind::Folder] {
         let with_proto = HostShareEntry {
             slug: "photos".to_owned(),
-            subpen_slug: None,
             kind,
             display_name: None,
             game_proto: Some(GameProtocol::Tcp),
@@ -370,7 +370,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
 
         let with_port = HostShareEntry {
             slug: "photos".to_owned(),
-            subpen_slug: None,
             kind,
             display_name: None,
             game_proto: None,
@@ -402,10 +401,9 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     let bad_proto_cbor = encode_canonical_value_int_keys(&bad_proto_map.build()).unwrap();
     assert!(HostShareEntry::from_canonical_cbor(&bad_proto_cbor).is_err());
 
-    // 5. Reserved share slug, bad subpen slug, BiDi display_name rejected.
+    // 5. Reserved share slug, BiDi display_name rejected.
     let bad_slug = HostShareEntry {
         slug: "admin".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: None,
         game_proto: None,
@@ -415,7 +413,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
 
     let bad_display = HostShareEntry {
         slug: "photos".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: Some("Bad\u{202E}Name".to_owned()),
         game_proto: None,
@@ -423,10 +420,9 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     };
     assert!(bad_display.validate().is_err());
 
-    // 6. Unsorted or duplicate (subpen_slug, slug) entries rejected!
+    // 6. Unsorted or duplicate slug entries rejected!
     let e_a = HostShareEntry {
         slug: "alpha".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: None,
         game_proto: None,
@@ -434,7 +430,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     };
     let e_b = HostShareEntry {
         slug: "bravo".to_owned(),
-        subpen_slug: None,
         kind: HostShareKind::Web,
         display_name: None,
         game_proto: None,
@@ -463,7 +458,6 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     let too_many: Vec<HostShareEntry> = (0..=HOST_SHARES_MAX_ENTRIES)
         .map(|i| HostShareEntry {
             slug: format!("s{i:04}"),
-            subpen_slug: None,
             kind: HostShareKind::Web,
             display_name: None,
             game_proto: None,
@@ -499,8 +493,8 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     let extra_payload_cbor = encode_canonical_value_int_keys(&extra_payload.build()).unwrap();
     assert!(HostSharesPayload::from_canonical_cbor(&extra_payload_cbor).is_err());
 
-    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &sample_payload(group_id, &host_sk))
-        .unwrap();
+    let signed =
+        encrypt_and_sign_host_shares(&gmk, &host_sk, &sample_payload(group_id, &host_sk)).unwrap();
     let mut extra_signed = CborMapBuilder::new();
     extra_signed
         .insert(0, cbor_u64(u64::from(signed.version)))

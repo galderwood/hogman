@@ -311,7 +311,7 @@ fn render_empty_populated_door_and_tiny_sizes_without_panic() {
     assert!(pop_text.contains("Home Pen"));
     assert!(pop_text.contains("1 server · 3 shares"));
     assert!(pop_text.contains("Messages"));
-    assert!(pop_text.contains("Chat arrives in v0.2.4 PR 2"));
+    assert!(pop_text.contains("Use hogman msg / shout"));
     assert!(pop_text.contains("Running"));
     assert!(pop_text.contains("Terminal"));
     assert!(pop_text.contains("[TLS]"));

@@ -34,7 +34,9 @@ use hogman_cli::ops::{
 use hogman_cli::state::{ClientStore, LocalFileKeychain};
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use hogman_hostd::HostdServer;
-use hogman_hostd::config::{CertStatusFile, HostdConfig, ShareCertStatus};
+use hogman_hostd::config::{
+    CertStatusFile, HostdConfig, ShareCertStatus, save_cert_status_file,
+};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
@@ -306,7 +308,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
             issued_at_unix: now,
         },
     );
-    status_file.save_to_file(&cert_status_path).unwrap();
+    save_cert_status_file(&status_file, &cert_status_path).unwrap();
 
     let (ok_web, out_web, err_web) = run_hogman(
         &host_dir,
@@ -359,7 +361,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         "photos--homelab.p.hogpen.network",
         ShareCertStatus::rate_limited(retry_after_unix, "pen"),
     );
-    status_file.save_to_file(&cert_status_path).unwrap();
+    save_cert_status_file(&status_file, &cert_status_path).unwrap();
 
     let (ok_folder, out_folder, err_folder) = run_hogman(
         &host_dir,

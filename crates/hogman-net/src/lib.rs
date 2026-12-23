@@ -10,13 +10,31 @@ use std::sync::Once;
 use thiserror::Error;
 use url::Url;
 
+pub mod cert_status;
 pub mod endpoint;
 pub mod game;
 pub mod preamble;
 pub mod proxy;
+pub mod target_validation;
 pub mod transport;
 
+pub use cert_status::{
+    CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
+    CertStatusVersionError, MAX_CERT_STATUS_ERROR_CHARS, MAX_CERT_STATUS_FILE_BYTES,
+    ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
+    sanitize_cert_status_error, sanitize_rate_limit_scope,
+};
 pub use hogman_dag::{ALPN_GAME, ALPN_WEB, PROTOCOL_VERSION};
+#[cfg(unix)]
+pub use target_validation::SENSITIVE_SYSTEM_DIRS;
+pub use target_validation::{
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, TargetValidationError, TargetValidationPolicy,
+    UpstreamPolicy, check_forbidden_self_target, is_blocked_metadata_hostname,
+    is_denied_game_port, is_private_lan_ip, is_unconditionally_blocked_ip, unmap_ip,
+    validate_folder_path_policy, validate_folder_target, validate_game_backend_addr,
+    validate_game_port, validate_game_target, validate_resolved_addrs, validate_target_ip,
+    validate_upstream_hostname, validate_upstream_ip, validate_web_target,
+};
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

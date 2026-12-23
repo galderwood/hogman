@@ -381,32 +381,6 @@ pub fn mint_freshness_attestation_for_state(
     Ok(att)
 }
 
-/// Mints, self-verifies, and atomically persists a 90-day recovery-signed
-/// [`FreshnessAttestation`] (`M1`) onto the pen's [`crate::state::PenClientRecord`].
-pub fn mint_and_store_freshness_attestation(
-    store: &mut ClientStore,
-    group_id: &GroupId,
-    sk_recovery: &Ed25519SecretKey,
-    state: &AuthorityState,
-    now_unix: i64,
-) -> anyhow::Result<FreshnessAttestation> {
-    if state.group_id() != *group_id {
-        bail!("authority state group_id does not match target pen group_id");
-    }
-    let att = mint_freshness_attestation_for_state(sk_recovery, state, now_unix)?;
-    let att_clone = att.clone();
-    store.mutate_pen_atomic(group_id, |rec| {
-        rec.max_attestation_owner_epoch =
-            rec.max_attestation_owner_epoch.max(att_clone.owner_epoch);
-        rec.max_attestation_recovery_epoch = rec
-            .max_attestation_recovery_epoch
-            .max(att_clone.recovery_epoch);
-        rec.freshness_attestation = Some(att_clone);
-        Ok(())
-    })?;
-    Ok(att)
-}
-
 /// Signs and self-verifies both post-`RotateOwner` cutover artifacts against the resulting
 /// [`AuthorityState`]:
 /// - a fresh 90-day recovery-signed [`FreshnessAttestation`] (`M1`), and

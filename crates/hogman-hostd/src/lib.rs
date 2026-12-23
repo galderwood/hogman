@@ -108,6 +108,15 @@ pub enum HostdError {
     Io(#[from] std::io::Error),
 }
 
+impl From<hogman_net::TargetValidationError> for HostdError {
+    fn from(err: hogman_net::TargetValidationError) -> Self {
+        match err {
+            hogman_net::TargetValidationError::Config(msg) => Self::Config(msg),
+            hogman_net::TargetValidationError::Ssrf(msg) => Self::Ssrf(msg),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, HostdError>;
 
 /// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,

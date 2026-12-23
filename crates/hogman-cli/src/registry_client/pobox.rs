@@ -11,7 +11,7 @@
 
 use ciborium::Value;
 use hogman_dag::cbor::{
-    CborMapBuilder, CborMapReader, cbor_bytes, cbor_u64, decode_canonical_value_int_keys,
+    CborMapBuilder, CborMapReader, cbor_bytes, decode_canonical_value_int_keys,
     encode_canonical_value_int_keys, expect_array, expect_bool, expect_bytes, expect_fixed_bytes,
     expect_i64, expect_text, expect_u16, expect_u64,
 };
@@ -245,16 +245,6 @@ fn decode_shout_list_response(body: &[u8]) -> Result<Vec<(u64, Vec<u8>)>> {
         out.push((seq, env));
     }
     Ok(out)
-}
-
-#[allow(dead_code)]
-fn _encode_shout_list_response_check(rows: Vec<(u64, Vec<u8>)>) -> Result<Vec<u8>> {
-    let entries = Value::Array(
-        rows.into_iter()
-            .map(|(seq, env)| Value::Array(vec![cbor_u64(seq), Value::Bytes(env)]))
-            .collect(),
-    );
-    encode_key1_cbor(entries)
 }
 
 impl RegistryClient {
@@ -614,7 +604,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{delete, get, post};
-    use hogman_dag::cbor::{cbor_i64, cbor_u16};
+    use hogman_dag::cbor::{cbor_i64, cbor_u16, cbor_u64};
     use hogman_dag::pobox::{DoorKind, POBOX_DEFAULT_MAX_DROPS, POBOX_VERSION};
     use hogman_dag::{EntryHash, HybridKemKeyPair};
     use tokio::net::TcpListener;
@@ -644,6 +634,15 @@ mod tests {
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         )
             .into_response()
+    }
+
+    fn encode_shout_list_response_check(rows: Vec<(u64, Vec<u8>)>) -> Result<Vec<u8>> {
+        let entries = Value::Array(
+            rows.into_iter()
+                .map(|(seq, env)| Value::Array(vec![cbor_u64(seq), Value::Bytes(env)]))
+                .collect(),
+        );
+        encode_key1_cbor(entries)
     }
 
     fn sample_door_payload(sk_owner: &Ed25519SecretKey, group_id: GroupId) -> DoorOpenPayload {
@@ -742,7 +741,7 @@ mod tests {
         assert!(decode_send_owner_response(&owner_resp).unwrap());
         let shout_resp = encode_key1_cbor(cbor_u64(42)).unwrap();
         assert_eq!(decode_send_shout_response(&shout_resp).unwrap(), 42);
-        let shout_list = _encode_shout_list_response_check(vec![(7, vec![1, 2, 3])]).unwrap();
+        let shout_list = encode_shout_list_response_check(vec![(7, vec![1, 2, 3])]).unwrap();
         assert_eq!(
             decode_shout_list_response(&shout_list).unwrap(),
             vec![(7, vec![1, 2, 3])]
@@ -1015,7 +1014,7 @@ mod tests {
                     let slot = Arc::clone(&last_after_seq_srv);
                     async move {
                         *slot.lock().unwrap() = q.after_seq;
-                        let resp = _encode_shout_list_response_check(vec![(11, bytes)]).unwrap();
+                        let resp = encode_shout_list_response_check(vec![(11, bytes)]).unwrap();
                         cbor_response(StatusCode::OK, resp)
                     }
                 }),

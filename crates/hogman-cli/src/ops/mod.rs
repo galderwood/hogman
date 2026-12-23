@@ -76,8 +76,9 @@ pub use membership::{
 };
 pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
 pub use pen_lifecycle::{
-    CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome, PenDeleteSummary, execute_leave_pen,
-    execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
+    ActiveSubscriptionBlocked, CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome,
+    PenDeleteSummary, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,
+    inspect_pen_for_delete,
 };
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{

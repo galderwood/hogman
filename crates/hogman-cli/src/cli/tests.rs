@@ -2296,6 +2296,10 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         delete_help.contains("--confirm"),
         "pen delete must expose --confirm:\n{delete_help}"
     );
+    assert!(
+        delete_help.contains("--cancel-subscription"),
+        "pen delete must expose --cancel-subscription:\n{delete_help}"
+    );
     let cancel_delete_help = root
         .find_subcommand_mut("pen")
         .unwrap()

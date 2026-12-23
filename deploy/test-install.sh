@@ -79,6 +79,11 @@ for label, txt in (("deploy/install.sh", sh_text), ("deploy/install.ps1", ps1_te
     for forbidden in ("HOGMAN_SKIP", "HOGMAN_ALLOW", "HOGMAN_BASE_URL", "HOGMAN_PUBKEY", "HOGMAN_RELEASE_URL"):
         if forbidden in txt:
             die(f"{label} contains forbidden env-var backdoor {forbidden!r}")
+    if "hogman join" in txt:
+        die(f"{label} must not direct users to removed 'hogman join' (use 'hogman knock')")
+    for req_cmd in ("hogman knock", "hogman knock --server"):
+        if req_cmd not in txt:
+            die(f"{label} missing expected PO Box onboarding command {req_cmd!r}")
 
 # 2. Extract pinned keys from crates/hogman-cli/src/update/verifier.rs.
 verifier_rs = (repo / "crates/hogman-cli/src/update/verifier.rs").read_text(encoding="utf-8")
@@ -461,6 +466,11 @@ out1="$(HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST")"
 [ -f "$H1/.zshrc" ] || fail "Test 1: .zshrc not created"
 cnt1="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt1" = "1" ] || fail "Test 1: expected 1 PATH line in .zshrc, got $cnt1"
+printf '%s\n' "$out1" | grep -Fq "hogman knock" || fail "Test 1: next steps missing 'hogman knock': $out1"
+printf '%s\n' "$out1" | grep -Fq "hogman knock --server" || fail "Test 1: next steps missing 'hogman knock --server': $out1"
+if printf '%s\n' "$out1" | grep -Fq "hogman join"; then
+  fail "Test 1: next steps must not direct users to removed 'hogman join': $out1"
+fi
 
 # Re-run to verify idempotent rc update and clean in-place replacement of both binaries.
 HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null

@@ -6,27 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.2.7]
-
-### Added
-- **Live `hogman update` progress indicators (`hogman-cli`):**
-  - Emits live stderr progress during `hogman update` (`Checking for updates...`, `Verifying Ed25519 + ML-DSA-87 signatures...`, streaming `Downloading hogman` / `hogman-hostd` MB/% progress on TTYs or single-line status transitions when piped, `Installing ...`, retry notices, and `Restarting ... service...`), suppressed completely under `--json`.
-- **Confirmed state backup-and-reset (`hogman-cli`):**
-  - Adds `hogman doctor --reset-state` to move unreadable local state into a timestamped backup directory (preserving existing keys and logs) and start clean after refusing to run while `hogman daemon` is live.
-
-### Changed
-- **Unified PO Box door workflow and `hogman vt100` console (`hogman-cli`):**
-  - Wired `hogman vt100` `/open`, `/approve [list | <6-digit-code>]`, and `/close` to the live Unified PO Box controller (replacing `NoopDoorController`), added immediate command echo with an animated wait spinner (plus transient stderr TTY spinners on CLI `open`/`close`), removed mouse capture so native terminal selection and copy work cleanly, added structured join-request blocks and external-approval notices, and added a persistent `[DOOR OPEN]` banner including for shell-opened doors.
-  - Updated `hogman open` to default to a 1-hour door lifetime (max `7d`), enforce at most one open door per pen per device, and print plain next-step guidance; updated bare `hogman close` to auto-close a single open door or prompt to select a pen when multiple pens have open doors (`--all` supported).
-  - Updated `hogman approve` / `hogman device add` (CLI and `vt100`) to display the 6-digit verification code on both screens for visual comparison with `[y/N]` confirmation (retaining explicit `SERVER` and `OWNER-HANDLE` confirmation gates), and included `sas` in `approve --json` output for `JoinPen` approvals.
-
-### Fixed
-- **Self-updater hangs, retries, and download time budgets (`hogman-cli`):**
-  - Enforced a 30-second hard timeout (with bounded pipe draining, D-56 >1 MiB overflow failure without silent truncation, and child kill/reap) on `launchctl` / `systemctl` / `schtasks.exe` subprocesses, fixed `systemd --user` timeout propagation, and added per-service status/restart watchdogs in `hogman update` that preserve verified binaries and emit non-fatal warnings with exact manual restart commands on timeout.
-  - Added bounded transient download retries (up to 3 attempts with exponential backoff, RAII temp-file cleanup, byte-0 restarts, and full SHA-256 + dual-signature verification — never retrying SSRF redirect rejections, non-retryable 4xx, or tamper/hash failures) plus overall per-asset (`300s`) and per-metadata (`60s`) download time budgets.
-- **Explicit local state, sync, and daemon error visibility (`hogman-cli`):**
-  - Surfaced local state, authority log, daemon IPC, inbox sync, and config errors explicitly across `hogman vt100`, `hogman status`, `hogman inbox`, `hogman doctor`, `hogman server`, and `hogman kick` instead of falling back to misleading empty/healthy UI state.
-
 ## [0.2.6]
 
 ### Changed

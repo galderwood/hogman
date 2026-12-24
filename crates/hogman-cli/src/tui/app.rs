@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -21,7 +20,6 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::CellDiffOption;
-use ratatui::layout::Position;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -33,7 +31,7 @@ use super::commands::{
     execute_slash_command, format_in_flight_interrupt_warning, parse_slash_command,
 };
 use super::osc8::{Osc8Link, emit_osc8_links};
-use super::render::{HitTarget, RenderOutput, render_with_output};
+use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
     ActiveDoorView, LogLevel, MAX_INPUT_BYTES, TuiSnapshot, TuiState, build_admin_overlay_entries,
@@ -130,8 +128,8 @@ pub(crate) fn check_tui_panicked(panicked: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Idempotently restores mouse capture, bracketed paste, raw mode, alternate screen, cursor
-/// visibility, and routes `tracing` back to `stderr` (`N2`).
+/// Idempotently restores bracketed paste, raw mode, alternate screen, cursor visibility, and
+/// routes `tracing` back to `stderr` (`N2`).
 fn restore_terminal_best_effort(restored: &AtomicBool) {
     if restored.swap(true, Ordering::SeqCst) {
         return;
@@ -140,7 +138,6 @@ fn restore_terminal_best_effort(restored: &AtomicBool) {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
-        DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         Show
@@ -200,23 +197,6 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.restore();
     }
-}
-
-fn sync_mouse_capture(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    mouse_enabled: &mut bool,
-    want_enabled: bool,
-) -> io::Result<()> {
-    if *mouse_enabled == want_enabled {
-        return Ok(());
-    }
-    if want_enabled {
-        execute!(terminal.backend_mut(), EnableMouseCapture)?;
-    } else {
-        execute!(terminal.backend_mut(), DisableMouseCapture)?;
-    }
-    *mouse_enabled = want_enabled;
-    Ok(())
 }
 
 /// Performs a single-flush draw cycle with safe post-draw OSC 8 hyperlink emission (`#4904`).
@@ -337,9 +317,7 @@ pub(crate) async fn run_terminal_with_door(
     let mut door_poll_ticker = tokio::time::interval(Duration::from_millis(200));
     door_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut mouse_enabled = false;
     let mut prev_links: Vec<Osc8Link> = Vec::new();
-    let mut last_render_output: RenderOutput;
 
     let loop_result: anyhow::Result<()> = loop {
         if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
@@ -348,17 +326,8 @@ pub(crate) async fn run_terminal_with_door(
         drain_tracing_logs(&mut state, &mut tracing_rx);
         drain_door_events(&mut state, door.as_mut());
 
-        if let Err(err) = sync_mouse_capture(
-            &mut terminal,
-            &mut mouse_enabled,
-            state.pending_confirm.is_none(),
-        ) {
+        if let Err(err) = draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
             break Err(err.into());
-        }
-
-        match draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
-            Ok(out) => last_render_output = out,
-            Err(err) => break Err(err.into()),
         }
 
         if state.should_quit {
@@ -499,21 +468,6 @@ pub(crate) async fn run_terminal_with_door(
                                     None => {
                                         state.should_quit = true;
                                     }
-                                }
-                            }
-                        }
-                    }
-                    Event::Mouse(mouse) => {
-                        let outcome = handle_mouse_event(&mut state, mouse, &last_render_output);
-                        if outcome != CommandOutcome::None {
-                            tokio::select! {
-                                res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
-                                    if let Err(err) = res {
-                                        state.push_log(LogLevel::Error, format_safe_error("Error", err));
-                                    }
-                                }
-                                _ = wait_for_ctrl_c(&mut ev_rx) => {
-                                    state.should_quit = true;
                                 }
                             }
                         }
@@ -699,65 +653,6 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
     for ch in clean.chars() {
         state.insert_char(ch);
     }
-}
-
-/// Handles a mouse event strictly fail-closed (`#4904`):
-/// - Ignored completely whenever `state.pending_confirm.is_some()`.
-/// - Inside the `Ctrl-A` / `/admin` overlay, clicking a row **strictly fills `state.input`**
-///   with that row's command template and closes the overlay — never executing or confirming.
-/// - Outside the overlay, clicking a pen tab switches the active pen.
-pub(crate) fn handle_mouse_event(
-    state: &mut TuiState,
-    mouse: MouseEvent,
-    render_output: &RenderOutput,
-) -> CommandOutcome {
-    handle_mouse_event_at(state, mouse, render_output, Instant::now())
-}
-
-pub(crate) fn handle_mouse_event_at(
-    state: &mut TuiState,
-    mouse: MouseEvent,
-    render_output: &RenderOutput,
-    now: Instant,
-) -> CommandOutcome {
-    if state.pending_confirm.is_some() {
-        return CommandOutcome::None;
-    }
-    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-        return CommandOutcome::None;
-    }
-    let pos = Position::new(mouse.column, mouse.row);
-    for target in &render_output.hit_targets {
-        match target {
-            HitTarget::AdminOverlayRow { rect, key } if state.admin_overlay_open => {
-                if rect.contains(pos) {
-                    fill_input_from_admin_overlay_by_key(state, key, now);
-                    return CommandOutcome::None;
-                }
-            }
-            HitTarget::PenTab { rect, pen_slug }
-                if !state.admin_overlay_open && rect.contains(pos) =>
-            {
-                if state.select_pen(pen_slug) {
-                    state.push_log(
-                        LogLevel::Info,
-                        format!(
-                            "Switched active pen to '{}'.",
-                            sanitize_single_line(pen_slug)
-                        ),
-                    );
-                    return CommandOutcome::RefreshSnapshot;
-                }
-                state.push_log(
-                    LogLevel::Warn,
-                    "Selection changed after refresh — try again.",
-                );
-                return CommandOutcome::None;
-            }
-            _ => {}
-        }
-    }
-    CommandOutcome::None
 }
 
 fn fill_input_from_admin_overlay_by_key(state: &mut TuiState, key: &str, now: Instant) {

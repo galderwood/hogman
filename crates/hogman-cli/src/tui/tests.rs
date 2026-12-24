@@ -15,8 +15,7 @@ use crate::daemon::{AdminDashboardSnapshot, AdminMemberView, AdminPenView, Admin
 
 use super::app::{
     DoorController, DoorEvent, DoorFuture, DoorKnockDecision, DoorKnockResolution, apply_outcome,
-    check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_mouse_event,
-    handle_mouse_event_at, handle_paste_event,
+    check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
 };
 use super::commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
@@ -25,7 +24,7 @@ use super::commands::{
 use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
 };
-use super::render::{HitTarget, RenderOutput, render, render_with_output};
+use super::render::{RenderOutput, render, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
 use super::state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, LogLevel, MAX_INPUT_BYTES, PendingConfirmation,
@@ -1263,8 +1262,8 @@ fn admin_overlay_renders_sections_and_hides_pending_from_non_owner() {
 }
 
 #[tokio::test]
-async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
-    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+async fn admin_overlay_keys_fill_input_and_confirm_blocks_admin_overlay() {
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     let cfg = crate::config::HogmanConfig::default();
     let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
@@ -1275,7 +1274,6 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
         config: &cfg,
     };
     let now = Instant::now();
-    let theme = Theme::amber();
 
     // 1. Ctrl-A opens, Down moves to second member, Enter strictly fills state.input & closes.
     let mut state = sample_populated_state();
@@ -1315,60 +1313,8 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
     assert!(!state.admin_overlay_open);
     assert_eq!(state.input, "draft");
 
-    // 3. Mouse click on overlay row strictly fills input and closes.
-    let mut state = sample_populated_state();
-    state.open_admin_overlay();
-    let (_, out) = render_with_output_to_terminal(100, 30, &state, &theme);
-    let first_row = out
-        .hit_targets
-        .iter()
-        .find_map(|t| match t {
-            HitTarget::AdminOverlayRow { rect, key }
-                if key == &format!("member:{}", "aa".repeat(32)) =>
-            {
-                Some(*rect)
-            }
-            _ => None,
-        })
-        .expect("overlay row hit target");
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: first_row.x,
-        row: first_row.y,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert_eq!(
-        handle_mouse_event_at(&mut state, click, &out, now),
-        CommandOutcome::None
-    );
-    assert!(!state.admin_overlay_open);
-    assert_eq!(state.input, "/kick alice --device laptop");
-
-    // 4. Pen tab click switches pen when no confirmation is active, ignored when pending_confirm.
+    // 3. When pending_confirm is active, Ctrl-A MUST be ignored.
     let mut state = sample_multi_pen_state();
-    let (_, out) = render_with_output_to_terminal(80, 24, &state, &theme);
-    let tab2 = out
-        .hit_targets
-        .iter()
-        .find_map(|t| match t {
-            HitTarget::PenTab { rect, pen_slug } if pen_slug == "pen-b" => Some(*rect),
-            _ => None,
-        })
-        .expect("pen tab 2 hit target");
-    let tab_click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: tab2.x,
-        row: tab2.y,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert_eq!(
-        handle_mouse_event(&mut state, tab_click, &out),
-        CommandOutcome::RefreshSnapshot
-    );
-    assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
-
-    // Reset to pen-a and install confirmation: mouse click AND Ctrl-A must be ignored.
-    state.select_pen("pen-a");
     state.install_confirmation_at(
         PendingConfirmation::DoorKnock {
             knock_id: "01".repeat(16),
@@ -1385,11 +1331,6 @@ async fn admin_overlay_keys_and_mouse_fill_input_and_confirm_ignores_mouse() {
         },
         now,
     );
-    assert_eq!(
-        handle_mouse_event(&mut state, tab_click, &out),
-        CommandOutcome::None
-    );
-    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
     let _ = handle_key_event_at(
         &mut state,
         &ctx,
@@ -1480,8 +1421,8 @@ async fn overlay_enter_fill_debounces_immediate_submit_and_rejects_oversize_temp
 }
 
 #[tokio::test]
-async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_removals() {
-    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+async fn admin_overlay_tracks_stable_keys_across_reorders_and_removals() {
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     let cfg = crate::config::HogmanConfig::default();
     let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
@@ -1492,7 +1433,6 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
         config: &cfg,
     };
     let now = Instant::now();
-    let theme = Theme::amber();
 
     let share_a = AdminShareView {
         share_slug: "alpha".to_owned(),
@@ -1507,42 +1447,9 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
         cert_status: Some("ready".to_owned()),
     };
 
-    // 1. Render overlay with [alpha, beta], then reorder snapshot to [beta, alpha] and click alpha's HitTarget.
+    // 1. Keyboard selection tracks stable key across reorder on apply_snapshot.
     let mut state = sample_populated_state();
-    state.snapshot.dashboard.pens[0].shares = vec![share_a.clone(), share_b.clone()];
-    state.open_admin_overlay();
-    let (_, out) = render_with_output_to_terminal(100, 30, &state, &theme);
-    let alpha_rect = out
-        .hit_targets
-        .iter()
-        .find_map(|t| match t {
-            HitTarget::AdminOverlayRow { rect, key }
-                if key == "share:alpha--homepen.p.example.net" =>
-            {
-                Some(*rect)
-            }
-            _ => None,
-        })
-        .expect("alpha overlay hit target");
-
-    let mut reordered = state.snapshot.clone();
-    reordered.dashboard.pens[0].shares = vec![share_b.clone(), share_a.clone()];
-    state.apply_snapshot(reordered);
-
-    let click_alpha = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: alpha_rect.x,
-        row: alpha_rect.y,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert_eq!(
-        handle_mouse_event_at(&mut state, click_alpha, &out, now),
-        CommandOutcome::None
-    );
-    assert_eq!(state.input, "/unshare alpha");
-
-    // 2. Keyboard selection tracks stable key across reorder on apply_snapshot.
-    state.take_input();
+    state.snapshot.dashboard.pens[0].shares = vec![share_b.clone(), share_a.clone()];
     state.open_admin_overlay();
     state.admin_select_home();
     // Move to index 2 (currently share_b in [m1, m2, share_b, share_a]).
@@ -1563,7 +1470,7 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
     let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
     assert_eq!(state.input, "/unshare beta");
 
-    // 3. Removing the selected share refuses on Enter rather than filling the wrong item.
+    // 2. Removing the selected share refuses on Enter rather than filling the wrong item.
     state.take_input();
     state.open_admin_overlay();
     assert_eq!(
@@ -1579,36 +1486,6 @@ async fn admin_overlay_and_pen_tabs_track_stable_keys_across_reorders_and_remova
         "removed key must never fill another row"
     );
     assert!(state.log_lines.iter().any(|l| {
-        l.text
-            .contains("Selection changed after refresh — try again.")
-    }));
-
-    // 4. Removing a pen tab between render and click refuses safely.
-    let mut mp = sample_multi_pen_state();
-    let (_, mp_out) = render_with_output_to_terminal(80, 24, &mp, &theme);
-    let tab_b = mp_out
-        .hit_targets
-        .iter()
-        .find_map(|t| match t {
-            HitTarget::PenTab { rect, pen_slug } if pen_slug == "pen-b" => Some(*rect),
-            _ => None,
-        })
-        .expect("pen-b tab target");
-    let mut mp_removed = mp.snapshot.clone();
-    mp_removed.dashboard.pens.retain(|p| p.pen_slug != "pen-b");
-    mp.apply_snapshot(mp_removed);
-    let click_tab_b = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: tab_b.x,
-        row: tab_b.y,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert_eq!(
-        handle_mouse_event_at(&mut mp, click_tab_b, &mp_out, now),
-        CommandOutcome::None
-    );
-    assert_eq!(mp.active_pen.as_deref(), Some("pen-a"));
-    assert!(mp.log_lines.iter().any(|l| {
         l.text
             .contains("Selection changed after refresh — try again.")
     }));

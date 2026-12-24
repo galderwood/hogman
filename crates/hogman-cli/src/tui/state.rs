@@ -177,8 +177,8 @@ pub enum AdminOverlaySection {
 
 /// One selectable row in the `Ctrl-A` / `/admin` overlay.
 ///
-/// Selecting a row with `Enter` or a mouse click strictly fills `state.input` with
-/// `command_template`; it NEVER executes or confirms any action.
+/// Selecting a row with `Enter` strictly fills `state.input` with `command_template`; it NEVER
+/// executes or confirms any action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOverlayEntry {
     pub key: String,

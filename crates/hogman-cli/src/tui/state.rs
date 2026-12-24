@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::Ed25519PublicKey;
+use hogman_dag::pobox::DoorKind;
 
 use crate::cli::{PenStatusView, StatusReport, build_status_report};
 use crate::config::HogmanConfig;
@@ -52,18 +53,25 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Live pending SAS verification view for an active Timed Door knock.
+/// Live pending SAS verification view for an active PO Box door knock.
+///
+/// Security invariant (`#5005`): `sas_code` is retained strictly for constant-time verification
+/// against operator input and MUST NEVER be rendered in the UI before the operator types it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDoorKnockView {
     pub knock_id: String,
+    pub door_id_hex: String,
+    pub door_kind: DoorKind,
     pub handle: String,
     pub device_name: String,
+    pub fingerprint: String,
+    pub wants_host: bool,
     pub sas_code: String,
     pub warning: Option<String>,
     pub is_owner_own_device: bool,
 }
 
-/// Live Timed Door status rendered in the banner above the output log.
+/// Live PO Box door status rendered in the banner above the output log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDoorView {
     pub window_id_hex: String,
@@ -85,15 +93,44 @@ pub enum PendingConfirmation {
         target_summary: String,
         device_pubkeys: Vec<Ed25519PublicKey>,
     },
-    /// Confirming a live Timed Door knock after 6-digit SAS verification.
-    /// Requires typing the last 3 digits of `sas_code`.
+    /// Confirming a Unified PO Box door drop (`JoinPen` or `AddOwnDevice`).
+    /// Requires typing the full 6-digit SAS code shown on the joining device (verified in
+    /// constant time via `verify_typed_sas`; never displayed before typing).
     DoorKnock {
         knock_id: String,
+        door_id_hex: String,
+        door_kind: DoorKind,
         pen_slug: String,
         handle: String,
         device_name: String,
+        fingerprint: String,
+        wants_host: bool,
         sas_code: String,
         is_owner_own_device: bool,
+        from_live_door: bool,
+    },
+    /// Second-step confirmation after 6-digit SAS match (or owner-handle directory backfill)
+    /// requiring exact typed `"SERVER"` or `"OWNER-HANDLE"`.
+    PoboxEscalation {
+        pen_slug: String,
+        knock_id: String,
+        door_id_hex: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        typed_sas: Option<String>,
+        required_token: &'static str,
+        from_live_door: bool,
+        backfill_only: bool,
+    },
+    /// Owner confirmation for an already-SAS-verified owner-lane `DeviceAddRequest` (`y`/`yes`).
+    OwnerDeviceAdd {
+        pen_slug: String,
+        msg_id_hex: String,
+        authoritative_handle: String,
+        requester_device_name: String,
+        new_device_name: String,
+        fingerprint: String,
     },
 }
 
@@ -312,22 +349,40 @@ impl TuiState {
                 .active_door
                 .as_ref()
                 .map(|d| d.pen_slug.clone())
+                .or_else(|| self.active_pen.clone())
                 .unwrap_or_default();
+            let from_live_door = self
+                .active_door
+                .as_ref()
+                .is_some_and(|d| d.window_id_hex == next_knock.door_id_hex);
+            let role = if next_knock.wants_host {
+                "SERVER"
+            } else {
+                "personal"
+            };
+            let summary = format!(
+                "Next pending door drop: {} / {} ({role}, {}) — type the 6-digit verification code shown on the joining device (n/Enter skips).",
+                sanitize_single_line(&next_knock.handle),
+                sanitize_single_line(&next_knock.device_name),
+                sanitize_single_line(&next_knock.fingerprint),
+            );
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: next_knock.knock_id,
+                    door_id_hex: next_knock.door_id_hex,
+                    door_kind: next_knock.door_kind,
                     pen_slug,
                     handle: next_knock.handle,
                     device_name: next_knock.device_name,
+                    fingerprint: next_knock.fingerprint,
+                    wants_host: next_knock.wants_host,
                     sas_code: next_knock.sas_code,
                     is_owner_own_device: next_knock.is_owner_own_device,
+                    from_live_door,
                 },
                 now,
             );
-            self.push_log(
-                LogLevel::Warn,
-                "Next queued door knock is ready — verify the SAS code and type the last 3 digits to approve (n/Enter cancels).",
-            );
+            self.push_log(LogLevel::Warn, summary);
         }
     }
 
@@ -357,7 +412,9 @@ impl TuiState {
     ) {
         let already_showing = matches!(
             self.pending_confirm.as_ref(),
-            Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id == &knock.knock_id
+            Some(PendingConfirmation::DoorKnock { knock_id, .. })
+                | Some(PendingConfirmation::PoboxEscalation { knock_id, .. })
+                if knock_id == &knock.knock_id
         );
         let already_queued = self
             .queued_door_knocks
@@ -367,17 +424,35 @@ impl TuiState {
             return;
         }
         if self.pending_confirm.is_none() {
+            let role = if knock.wants_host {
+                "SERVER"
+            } else {
+                "personal"
+            };
+            let log_msg = format!(
+                "Incoming door drop on '{}': {} / {} ({role}, {}) — type the 6-digit verification code shown on the joining device (n/Enter skips).",
+                sanitize_single_line(pen_slug),
+                sanitize_single_line(&knock.handle),
+                sanitize_single_line(&knock.device_name),
+                sanitize_single_line(&knock.fingerprint),
+            );
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: knock.knock_id,
+                    door_id_hex: knock.door_id_hex,
+                    door_kind: knock.door_kind,
                     pen_slug: pen_slug.to_owned(),
                     handle: knock.handle,
                     device_name: knock.device_name,
+                    fingerprint: knock.fingerprint,
+                    wants_host: knock.wants_host,
                     sas_code: knock.sas_code,
                     is_owner_own_device: knock.is_owner_own_device,
+                    from_live_door: true,
                 },
                 now,
             );
+            self.push_log(LogLevel::Warn, log_msg);
         } else {
             self.queued_door_knocks.push_back(knock);
             self.push_log(
@@ -387,15 +462,18 @@ impl TuiState {
         }
     }
 
-    /// Clears stale `DoorKnock` confirmations and queued knocks that no longer match
-    /// `current_pending_id`, without touching active `Approve` or `Kick` confirmations.
+    /// Clears stale live `DoorKnock` confirmations and queued knocks that no longer match
+    /// `current_pending_id`, without touching active `Kick`, `/approve`, or escalation prompts.
     pub fn prune_stale_door_knock(&mut self, current_pending_id: Option<&str>, now: Instant) {
         match current_pending_id {
             None => {
                 self.queued_door_knocks.clear();
                 if matches!(
                     self.pending_confirm.as_ref(),
-                    Some(PendingConfirmation::DoorKnock { .. })
+                    Some(PendingConfirmation::DoorKnock {
+                        from_live_door: true,
+                        ..
+                    })
                 ) {
                     self.clear_confirmation_at(now);
                 }
@@ -404,7 +482,11 @@ impl TuiState {
                 self.queued_door_knocks.retain(|q| q.knock_id == active_id);
                 let is_stale_door = matches!(
                     self.pending_confirm.as_ref(),
-                    Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id != active_id
+                    Some(PendingConfirmation::DoorKnock {
+                        knock_id,
+                        from_live_door: true,
+                        ..
+                    }) if knock_id != active_id
                 );
                 if is_stale_door {
                     self.clear_confirmation_at(now);
@@ -852,7 +934,22 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
         }
     }
     if state.is_active_pen_owner() {
-        // Legacy 1-key invite approvals were removed; PO Box approvals run via `hogman approve`.
+        entries.push(AdminOverlayEntry {
+            key: "action:approve".to_owned(),
+            section: AdminOverlaySection::PendingApprovals,
+            tag: "[APP]",
+            primary: "Review pending PO Box approvals".to_owned(),
+            secondary: Some("doors & device-add requests".to_owned()),
+            command_template: "/approve".to_owned(),
+        });
+        entries.push(AdminOverlayEntry {
+            key: "action:open".to_owned(),
+            section: AdminOverlaySection::PendingApprovals,
+            tag: "[OPN]",
+            primary: "Open a PO Box door (10m)".to_owned(),
+            secondary: None,
+            command_template: "/open --for 10m".to_owned(),
+        });
     }
     entries
 }

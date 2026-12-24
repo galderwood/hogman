@@ -8,12 +8,16 @@
 use std::path::Path;
 
 use hogman_dag::format_device_name_for_render;
+use hogman_dag::pobox::DoorKind;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::cli::render_status_plain;
 use crate::config::HogmanConfig;
 use crate::doctor::{CheckStatus, DoctorConfig, run_doctor};
-use crate::ops::pobox_door::{DEFAULT_POBOX_DOOR_TTL_SECS, parse_pobox_door_ttl};
+use crate::ops::pobox_door::{
+    DEFAULT_POBOX_DOOR_TTL_SECS, OwnerRequestAction, default_max_drops, parse_pobox_door_ttl,
+    validate_max_drops, verify_typed_sas,
+};
 use crate::ops::{
     PenTarget, PublishHostShareRequest, ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
     prepare_kick_targets_with_owner_info, publish_host_share, remove_host_share, sync_pen_once,
@@ -21,6 +25,11 @@ use crate::ops::{
 use crate::service::ServiceEnv;
 use crate::state::{ClientStore, LocalFileKeychain};
 
+use super::app::DoorKnockDecision;
+use super::pobox_door::{
+    commit_pobox_add_own_forward, commit_pobox_join_approval, commit_pobox_join_backfill,
+    commit_pobox_owner_device_add, inspect_pen_pending_approvals,
+};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{LogLevel, PendingConfirmation, TuiState};
 
@@ -44,10 +53,10 @@ pub enum SlashCommand {
     Pen {
         slug: Option<String>,
     },
+    ApproveInteractive,
     ApproveList,
     ApproveCode {
         verify_code: String,
-        allow_server: bool,
     },
     ShareList,
     SharePublish {
@@ -64,17 +73,32 @@ pub enum SlashCommand {
         device: Option<String>,
     },
     Open {
-        max_duration_secs: Option<u64>,
+        ttl_secs: i64,
+        max_drops: u8,
     },
-    Close,
+    Close {
+        door_id: Option<String>,
+    },
     Quit,
 }
 
 /// Evaluated response to an active [`PendingConfirmation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
-    Kick { confirmed: bool },
-    DoorKnock { knock_id: String, approved: bool },
+    Kick {
+        confirmed: bool,
+    },
+    DoorKnock {
+        knock_id: String,
+        approved: bool,
+        typed_sas: String,
+    },
+    PoboxEscalation {
+        confirmed: bool,
+    },
+    OwnerDeviceAdd {
+        confirmed: bool,
+    },
 }
 
 /// Follow-up action requested by a slash command or confirmation handler for the event loop.
@@ -82,9 +106,9 @@ pub enum ConfirmAction {
 pub enum CommandOutcome {
     None,
     RefreshSnapshot,
-    OpenDoor { max_duration_secs: Option<u64> },
-    CloseDoor,
-    ResolveDoorKnock { knock_id: String, approved: bool },
+    OpenDoor { ttl_secs: i64, max_drops: u8 },
+    CloseDoor { door_id: Option<String> },
+    ResolveDoorKnock(DoorKnockDecision),
     Quit,
 }
 
@@ -220,10 +244,16 @@ pub fn parse_slash_command(input: &str) -> Result<SlashCommand, String> {
         "/unshare" => parse_unshare(rest),
         "/kick" => parse_kick(rest),
         "/open" => parse_open(rest),
-        "/close" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Close)
-        }
+        "/close" => match rest {
+            [] => Ok(SlashCommand::Close { door_id: None }),
+            [door_id] => {
+                super::pobox_door::parse_door_id_hex(door_id).map_err(|e| e.to_string())?;
+                Ok(SlashCommand::Close {
+                    door_id: Some(door_id.trim().to_ascii_lowercase()),
+                })
+            }
+            _ => Err("usage: /close [<32-hex-door-id>]".to_owned()),
+        },
         "/quit" | "/exit" => {
             ensure_no_args(&cmd, rest)?;
             Ok(SlashCommand::Quit)
@@ -244,32 +274,34 @@ fn ensure_no_args(cmd: &str, rest: &[String]) -> Result<(), String> {
 }
 
 fn parse_approve(args: &[String]) -> Result<SlashCommand, String> {
-    if args.is_empty() || (args.len() == 1 && args[0].eq_ignore_ascii_case("list")) {
+    if args.is_empty() {
+        return Ok(SlashCommand::ApproveInteractive);
+    }
+    if args.len() == 1 && args[0].eq_ignore_ascii_case("list") {
         return Ok(SlashCommand::ApproveList);
     }
     let mut code: Option<String> = None;
-    let mut allow_server = false;
     for arg in args {
         if arg == "--server" {
-            allow_server = true;
+            return Err(
+                "remove --server; server access requests are confirmed interactively by typing SERVER after entering the 6-digit verification code"
+                    .to_owned(),
+            );
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag '{}' for /approve (usage: /approve [list | <6-digit-code> [--server]])",
+                "unknown flag '{}' for /approve (usage: /approve [list | <6-digit-code>])",
                 sanitize_single_line(arg)
             ));
         } else if code.is_none() {
             code = Some(normalize_verify_code(arg)?);
         } else {
-            return Err("usage: /approve [list | <6-digit-code> [--server]]".to_owned());
+            return Err("usage: /approve [list | <6-digit-code>]".to_owned());
         }
     }
     let Some(verify_code) = code else {
-        return Err("usage: /approve [list | <6-digit-code> [--server]]".to_owned());
+        return Err("usage: /approve [list | <6-digit-code>]".to_owned());
     };
-    Ok(SlashCommand::ApproveCode {
-        verify_code,
-        allow_server,
-    })
+    Ok(SlashCommand::ApproveCode { verify_code })
 }
 
 fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
@@ -386,58 +418,66 @@ fn parse_kick(args: &[String]) -> Result<SlashCommand, String> {
 
 fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
     let mut duration: Option<String> = None;
-    let mut no_timeout = false;
+    let mut max_drops: Option<u8> = None;
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
             "--for" => {
                 let val = args
                     .get(idx + 1)
-                    .ok_or_else(|| "missing duration after --for (e.g. --for 5m)".to_owned())?;
+                    .ok_or_else(|| "missing duration after --for (e.g. --for 10m)".to_owned())?;
                 if duration.is_some() {
                     return Err("--for specified more than once".to_owned());
                 }
                 duration = Some(val.clone());
                 idx += 2;
             }
+            "--max-drops" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing count after --max-drops (1..=100)".to_owned())?;
+                if max_drops.is_some() {
+                    return Err("--max-drops specified more than once".to_owned());
+                }
+                let parsed: u8 = val.parse().map_err(|_| {
+                    format!(
+                        "invalid --max-drops '{}': expected 1..=100",
+                        sanitize_single_line(val)
+                    )
+                })?;
+                max_drops = Some(validate_max_drops(parsed).map_err(|e| e.to_string())?);
+                idx += 2;
+            }
             "--no-timeout" => {
-                no_timeout = true;
-                idx += 1;
+                return Err(
+                    "PO Box doors require a TTL (1s..=7d); use --for <dur> (e.g. --for 10m, 24h, or 7d)"
+                        .to_owned(),
+                );
             }
             flag => {
                 return Err(format!(
-                    "unknown argument '{}' for /open (usage: /open [--for <dur> | --no-timeout])",
+                    "unknown argument '{}' for /open (usage: /open [--for <dur>] [--max-drops <1..=100>])",
                     sanitize_single_line(flag)
                 ));
             }
         }
     }
-    if no_timeout && duration.is_some() {
-        return Err("cannot combine --for with --no-timeout".to_owned());
-    }
-    let max_duration_secs = if no_timeout {
-        None
-    } else if let Some(ref raw) = duration {
-        Some(parse_pobox_door_ttl(Some(raw)).map_err(|e| e.to_string())? as u64)
-    } else {
-        Some(DEFAULT_POBOX_DOOR_TTL_SECS as u64)
+    let ttl_secs = match duration.as_deref() {
+        Some(raw) => parse_pobox_door_ttl(Some(raw)).map_err(|e| e.to_string())?,
+        None => DEFAULT_POBOX_DOOR_TTL_SECS,
     };
-    Ok(SlashCommand::Open { max_duration_secs })
-}
-
-fn expected_sas_last_three(sas_code: &str) -> Option<String> {
-    let digits: String = sas_code.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() == 6 {
-        Some(digits[3..].to_owned())
-    } else {
-        None
-    }
+    Ok(SlashCommand::Open {
+        ttl_secs,
+        max_drops: max_drops.unwrap_or_else(default_max_drops),
+    })
 }
 
 /// Evaluates an operator's confirmation response strictly fail-closed:
 /// - `Kick`: exact `"KICK"`, or `"y"`/`"yes"` (case-insensitive), approves.
-/// - `DoorKnock`: ONLY the exact last 3 digits of `sas_code` approve (plain `y`/`yes` or wrong
-///   digits never approve).
+/// - `DoorKnock`: ONLY the full 6-digit SAS code matching `sas_code` in constant time
+///   (`123-456` or `123456`) approves (plain `y`/`yes`, last-3 digits, or wrong digits never approve).
+/// - `PoboxEscalation`: ONLY exact case-sensitive `required_token` (`"SERVER"` or `"OWNER-HANDLE"`).
+/// - `OwnerDeviceAdd`: `"y"` or `"yes"` (case-insensitive).
 ///
 /// Any other input cancels/rejects.
 pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> ConfirmAction {
@@ -452,13 +492,21 @@ pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> 
         PendingConfirmation::DoorKnock {
             knock_id, sas_code, ..
         } => {
-            let approved = expected_sas_last_three(sas_code)
-                .is_some_and(|last3| trimmed.len() == 3 && trimmed == last3);
+            let approved = verify_typed_sas(sas_code, trimmed);
             ConfirmAction::DoorKnock {
                 knock_id: knock_id.clone(),
                 approved,
+                typed_sas: trimmed.to_owned(),
             }
         }
+        PendingConfirmation::PoboxEscalation { required_token, .. } => {
+            ConfirmAction::PoboxEscalation {
+                confirmed: trimmed == *required_token,
+            }
+        }
+        PendingConfirmation::OwnerDeviceAdd { .. } => ConfirmAction::OwnerDeviceAdd {
+            confirmed: trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
+        },
     }
 }
 
@@ -550,11 +598,11 @@ pub async fn execute_slash_command(
             }
             CommandOutcome::None
         }
+        SlashCommand::ApproveInteractive => execute_approve_interactive(state, ctx).await,
         SlashCommand::ApproveList => execute_approve_list(state, ctx).await,
-        SlashCommand::ApproveCode {
-            verify_code,
-            allow_server,
-        } => execute_approve_prepare(state, ctx, &verify_code, allow_server).await,
+        SlashCommand::ApproveCode { verify_code } => {
+            execute_approve_by_code(state, ctx, &verify_code).await
+        }
         SlashCommand::ShareList => {
             execute_share_list(state);
             CommandOutcome::None
@@ -569,15 +617,21 @@ pub async fn execute_slash_command(
         SlashCommand::Kick { target, device } => {
             execute_kick_prepare(state, ctx, &target, device.as_deref()).await
         }
-        SlashCommand::Open { max_duration_secs } => {
+        SlashCommand::Open {
+            ttl_secs,
+            max_drops,
+        } => {
             if is_active_pen_pending_delete(state) {
                 let slug = state.active_pen.as_deref().unwrap_or("").to_owned();
                 log_pending_delete_guard(state, &slug);
                 return CommandOutcome::None;
             }
-            CommandOutcome::OpenDoor { max_duration_secs }
+            CommandOutcome::OpenDoor {
+                ttl_secs,
+                max_drops,
+            }
         }
-        SlashCommand::Close => CommandOutcome::CloseDoor,
+        SlashCommand::Close { door_id } => CommandOutcome::CloseDoor { door_id },
         SlashCommand::Quit => {
             state.should_quit = true;
             CommandOutcome::Quit
@@ -663,26 +717,288 @@ pub async fn execute_pending_confirmation(
             CommandOutcome::None
         }
         (
-            PendingConfirmation::DoorKnock { .. },
-            ConfirmAction::DoorKnock { knock_id, approved },
+            PendingConfirmation::DoorKnock {
+                knock_id,
+                door_id_hex,
+                door_kind,
+                pen_slug,
+                handle,
+                device_name,
+                fingerprint,
+                wants_host,
+                is_owner_own_device,
+                from_live_door,
+                ..
+            },
+            ConfirmAction::DoorKnock {
+                approved,
+                typed_sas,
+                ..
+            },
         ) => {
             if approved {
-                state.push_log(LogLevel::Info, "Approving door knock...");
+                if door_kind == DoorKind::JoinPen && is_owner_own_device {
+                    state.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "WARNING: knock for '{}' ({}, {}) uses the owner's handle; host/server role will be forced OFF.",
+                            sanitize_single_line(&handle),
+                            sanitize_single_line(&device_name),
+                            sanitize_single_line(&fingerprint),
+                        ),
+                    );
+                    state.push_log(
+                        LogLevel::Warn,
+                        "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips].",
+                    );
+                    state.install_confirmation(PendingConfirmation::PoboxEscalation {
+                        pen_slug,
+                        knock_id,
+                        door_id_hex,
+                        handle,
+                        device_name,
+                        fingerprint,
+                        typed_sas: Some(typed_sas),
+                        required_token: "OWNER-HANDLE",
+                        from_live_door,
+                        backfill_only: false,
+                    });
+                    return CommandOutcome::None;
+                }
+                if door_kind == DoorKind::JoinPen && wants_host {
+                    state.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Type SERVER to approve server access for '{}' ({}, {}) for 90 days [anything else skips].",
+                            sanitize_single_line(&handle),
+                            sanitize_single_line(&device_name),
+                            sanitize_single_line(&fingerprint),
+                        ),
+                    );
+                    state.install_confirmation(PendingConfirmation::PoboxEscalation {
+                        pen_slug,
+                        knock_id,
+                        door_id_hex,
+                        handle,
+                        device_name,
+                        fingerprint,
+                        typed_sas: Some(typed_sas),
+                        required_token: "SERVER",
+                        from_live_door,
+                        backfill_only: false,
+                    });
+                    return CommandOutcome::None;
+                }
+                if from_live_door {
+                    state.push_log(LogLevel::Info, "Approving door drop...");
+                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
+                        knock_id,
+                        typed_sas,
+                        confirm_server: None,
+                        confirm_owner_handle: false,
+                    })
+                } else {
+                    commit_standalone_door_drop(
+                        state,
+                        ctx,
+                        door_kind,
+                        &pen_slug,
+                        &door_id_hex,
+                        &knock_id,
+                        &typed_sas,
+                        None,
+                        false,
+                    )
+                    .await
+                }
             } else {
                 let trimmed = raw_input.trim();
                 let explicit_decline = trimmed.is_empty()
                     || trimmed.eq_ignore_ascii_case("n")
                     || trimmed.eq_ignore_ascii_case("no");
                 if explicit_decline {
-                    state.push_log(LogLevel::Warn, "Declining door knock.");
+                    state.push_log(LogLevel::Warn, "Skipped door drop.");
                 } else {
                     state.push_log(
                         LogLevel::Warn,
-                        "Input did not match the last 3 SAS digits — declining door knock.",
+                        "Verification code mismatch — skipping door drop.",
                     );
                 }
+                if from_live_door {
+                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Decline { knock_id })
+                } else {
+                    CommandOutcome::None
+                }
             }
-            CommandOutcome::ResolveDoorKnock { knock_id, approved }
+        }
+        (
+            PendingConfirmation::PoboxEscalation {
+                pen_slug,
+                knock_id,
+                door_id_hex,
+                handle,
+                device_name,
+                typed_sas,
+                required_token,
+                from_live_door,
+                backfill_only,
+                ..
+            },
+            ConfirmAction::PoboxEscalation { confirmed },
+        ) => {
+            if confirmed {
+                let confirm_server = (required_token == "SERVER").then(|| "SERVER".to_owned());
+                let confirm_owner_handle = required_token == "OWNER-HANDLE";
+                if backfill_only {
+                    state.in_flight_commit = Some("directory backfill");
+                    let res = commit_pobox_join_backfill(
+                        ctx.state_dir,
+                        ctx.allow_insecure_http,
+                        &pen_slug,
+                        &door_id_hex,
+                        &knock_id,
+                        confirm_owner_handle,
+                    )
+                    .await;
+                    state.in_flight_commit = None;
+                    match res {
+                        Ok(Some((h, dn, dir_seq))) => {
+                            state.push_log(
+                                LogLevel::Ok,
+                                format!(
+                                    "Backfilled directory entry for '{}' ({}) (dir_seq={dir_seq}).",
+                                    sanitize_single_line(&h),
+                                    sanitize_single_line(&dn),
+                                ),
+                            );
+                            CommandOutcome::RefreshSnapshot
+                        }
+                        Ok(None) => {
+                            state.push_log(
+                                LogLevel::Info,
+                                format!(
+                                    "Directory entry for '{}' ({}) is already up to date.",
+                                    sanitize_single_line(&handle),
+                                    sanitize_single_line(&device_name),
+                                ),
+                            );
+                            CommandOutcome::RefreshSnapshot
+                        }
+                        Err(err) => {
+                            state.push_log(
+                                LogLevel::Error,
+                                format_safe_error("Directory backfill failed", err),
+                            );
+                            CommandOutcome::None
+                        }
+                    }
+                } else if from_live_door {
+                    state.push_log(LogLevel::Info, "Approving door drop...");
+                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
+                        knock_id,
+                        typed_sas: typed_sas.unwrap_or_default(),
+                        confirm_server,
+                        confirm_owner_handle,
+                    })
+                } else {
+                    commit_standalone_door_drop(
+                        state,
+                        ctx,
+                        DoorKind::JoinPen,
+                        &pen_slug,
+                        &door_id_hex,
+                        &knock_id,
+                        &typed_sas.unwrap_or_default(),
+                        confirm_server.as_deref(),
+                        confirm_owner_handle,
+                    )
+                    .await
+                }
+            } else {
+                state.push_log(
+                    LogLevel::Warn,
+                    format!("Approval skipped (must type {required_token})."),
+                );
+                if from_live_door {
+                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Decline { knock_id })
+                } else {
+                    CommandOutcome::None
+                }
+            }
+        }
+        (
+            PendingConfirmation::OwnerDeviceAdd {
+                pen_slug,
+                msg_id_hex,
+                ..
+            },
+            ConfirmAction::OwnerDeviceAdd { confirmed },
+        ) => {
+            if confirmed {
+                state.in_flight_commit = Some("approve");
+                let res = commit_pobox_owner_device_add(
+                    ctx.state_dir,
+                    ctx.allow_insecure_http,
+                    &pen_slug,
+                    &msg_id_hex,
+                )
+                .await;
+                state.in_flight_commit = None;
+                match res {
+                    Ok(OwnerRequestAction::ApprovedAndAcked(approved)) => {
+                        state.push_log(
+                            LogLevel::Ok,
+                            format!(
+                                "Approved device '{}' for '{}' in pen '{}' (seq={}).",
+                                sanitize_single_line(&approved.device_name),
+                                sanitize_single_line(&approved.handle),
+                                sanitize_single_line(&approved.pen_slug),
+                                approved.entry_seq,
+                            ),
+                        );
+                        CommandOutcome::RefreshSnapshot
+                    }
+                    Ok(OwnerRequestAction::BackfilledDirectoryAndAcked {
+                        handle,
+                        device_name,
+                        ..
+                    }) => {
+                        state.push_log(
+                            LogLevel::Ok,
+                            format!(
+                                "Backfilled directory entry for '{}' ({}) and acknowledged.",
+                                sanitize_single_line(&handle),
+                                sanitize_single_line(&device_name),
+                            ),
+                        );
+                        CommandOutcome::RefreshSnapshot
+                    }
+                    Ok(OwnerRequestAction::AutoAckedAlreadyPresent { .. }) => {
+                        state.push_log(
+                            LogLevel::Info,
+                            "Device was already active in pen; acknowledged request.",
+                        );
+                        CommandOutcome::RefreshSnapshot
+                    }
+                    Ok(OwnerRequestAction::AutoAckedRevoked { .. }) => {
+                        state.push_log(
+                            LogLevel::Warn,
+                            "Device was previously revoked; acknowledged request.",
+                        );
+                        CommandOutcome::RefreshSnapshot
+                    }
+                    Err(err) => {
+                        state.push_log(
+                            LogLevel::Error,
+                            format_safe_error("Owner device-add approval failed", err),
+                        );
+                        CommandOutcome::RefreshSnapshot
+                    }
+                }
+            } else {
+                state.push_log(LogLevel::Warn, "Owner device-add request skipped.");
+                CommandOutcome::None
+            }
         }
         _ => CommandOutcome::None,
     };
@@ -707,12 +1023,12 @@ fn log_help(state: &mut TuiState) {
             "  /sync                                        Sync active pen with registry\n",
             "  /doctor                                      Run diagnostics\n",
             "  /pen [slug]                                  List pens or switch active pen\n",
-            "  /approve [list | <6-digit-code> [--server]]  List or approve pending join requests\n",
+            "  /approve [list | <6-digit-code>]             Review or approve PO Box door drops & device-add requests\n",
             "  /share [<slug> <target> [--display-name <n>] [--allow-dir-listing]]\n",
             "  /unshare <slug>                              Remove a hosted share\n",
             "  /kick <target> [--device <name|hex>]         Revoke a device (requires confirm)\n",
-            "  /open [--for <dur> | --no-timeout]           Open a Timed Door\n",
-            "  /close                                       Close the active Timed Door\n",
+            "  /open [--for <dur>] [--max-drops <1..=100>]  Open a PO Box door (default 10m, max 7d)\n",
+            "  /close [<door_id>]                           Close the active (or specified) PO Box door\n",
             "  /quit                                        Exit hogman vt100\n",
             "Keys: Tab/Alt+1-9 switch pen | Ctrl-A admin | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
         ),
@@ -888,25 +1204,554 @@ async fn execute_doctor(state: &mut TuiState, ctx: &CommandContext<'_>) -> Comma
     CommandOutcome::None
 }
 
-async fn execute_approve_list(state: &mut TuiState, _ctx: &CommandContext<'_>) -> CommandOutcome {
-    let hint = match state.active_pen.as_deref() {
-        Some(slug) => format!(
-            "Run `hogman approve --pen {}` to review and approve pending PO Box requests.",
-            sanitize_single_line(slug)
-        ),
-        None => "Run `hogman approve` to review and approve pending PO Box requests.".to_owned(),
+#[allow(clippy::too_many_arguments)]
+async fn commit_standalone_door_drop(
+    state: &mut TuiState,
+    ctx: &CommandContext<'_>,
+    door_kind: DoorKind,
+    pen_slug: &str,
+    door_id_hex: &str,
+    knock_id: &str,
+    typed_sas: &str,
+    confirm_server: Option<&str>,
+    confirm_owner_handle: bool,
+) -> CommandOutcome {
+    match door_kind {
+        DoorKind::JoinPen => {
+            state.in_flight_commit = Some("approve");
+            let res = commit_pobox_join_approval(
+                ctx.state_dir,
+                ctx.allow_insecure_http,
+                pen_slug,
+                door_id_hex,
+                knock_id,
+                typed_sas,
+                confirm_server,
+                confirm_owner_handle,
+            )
+            .await;
+            state.in_flight_commit = None;
+            match res {
+                Ok((approved, door_closed)) => {
+                    let role = if approved.is_host {
+                        "SERVER"
+                    } else {
+                        "personal"
+                    };
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Approved '{}' ({}, {role}) in pen '{}' (seq={}).",
+                            sanitize_single_line(&approved.handle),
+                            sanitize_single_line(&approved.device_name),
+                            sanitize_single_line(&approved.pen_slug),
+                            approved.entry_seq,
+                        ),
+                    );
+                    if door_closed {
+                        if state
+                            .active_door
+                            .as_ref()
+                            .is_some_and(|d| d.window_id_hex == door_id_hex)
+                        {
+                            state.active_door = None;
+                        }
+                        state.push_log(LogLevel::Info, "Door auto-closed (max_drops reached).");
+                    }
+                    CommandOutcome::RefreshSnapshot
+                }
+                Err(err) => {
+                    state.push_log(LogLevel::Error, format_safe_error("Approval failed", err));
+                    CommandOutcome::RefreshSnapshot
+                }
+            }
+        }
+        DoorKind::AddOwnDevice => {
+            state.in_flight_commit = Some("device-add");
+            let res = commit_pobox_add_own_forward(
+                ctx.state_dir,
+                ctx.allow_insecure_http,
+                pen_slug,
+                door_id_hex,
+                knock_id,
+                typed_sas,
+            )
+            .await;
+            state.in_flight_commit = None;
+            match res {
+                Ok(out) => {
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded device-add request for '{}' in pen '{}' to pen owner{}.",
+                            sanitize_single_line(&out.device_name),
+                            sanitize_single_line(pen_slug),
+                            if out.door_closed {
+                                " (door closed)"
+                            } else {
+                                ""
+                            },
+                        ),
+                    );
+                    if state
+                        .active_door
+                        .as_ref()
+                        .is_some_and(|d| d.window_id_hex == door_id_hex)
+                    {
+                        state.active_door = None;
+                    }
+                    CommandOutcome::RefreshSnapshot
+                }
+                Err(err) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Device-add forward failed", err),
+                    );
+                    CommandOutcome::RefreshSnapshot
+                }
+            }
+        }
+    }
+}
+
+async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
+        return CommandOutcome::None;
     };
-    state.push_log(LogLevel::Info, hint);
+    let inspected = match inspect_pen_pending_approvals(
+        ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        false,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed loading pending approvals", err),
+            );
+            return CommandOutcome::None;
+        }
+    };
+
+    let total =
+        inspected.join_drops.len() + inspected.add_own_drops.len() + inspected.owner_requests.len();
+    state
+        .snapshot
+        .pending_approvals_by_pen
+        .insert(inspected.pen_slug.clone(), total);
+
+    for note in &inspected.auto_handled_notes {
+        state.push_log(LogLevel::Warn, note);
+    }
+    if inspected.invalid_owner_requests > 0 {
+        state.push_log(
+            LogLevel::Warn,
+            format!(
+                "Skipped {} invalid/unverified owner-lane envelope(s).",
+                inspected.invalid_owner_requests
+            ),
+        );
+    }
+
+    if total == 0 {
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "No pending PO Box door drops or device-add requests for pen '{}'.",
+                sanitize_single_line(&inspected.pen_slug)
+            ),
+        );
+        return CommandOutcome::None;
+    }
+
+    state.push_log(
+        LogLevel::Info,
+        format!(
+            "Pending PO Box approvals for '{}' ({total}):",
+            sanitize_single_line(&inspected.pen_slug)
+        ),
+    );
+    for item in &inspected.join_drops {
+        let role = if item.drop.knock.wants_host && !item.is_owner_handle_collision {
+            "SERVER"
+        } else {
+            "personal"
+        };
+        let suffix = if item.needs_backfill_only {
+            " [directory backfill]"
+        } else if item.is_owner_handle_collision {
+            " [OWNER-HANDLE warning]"
+        } else {
+            ""
+        };
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "  [JoinPen] {} / {} ({role}, {}) door={}{suffix}",
+                sanitize_single_line(&item.drop.knock.handle),
+                sanitize_single_line(&item.drop.knock.device_name),
+                sanitize_single_line(&item.drop.fingerprint),
+                sanitize_single_line(&item.door_id_hex),
+            ),
+        );
+    }
+    for item in &inspected.add_own_drops {
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "  [AddOwnDevice] {} ({}) door={}",
+                sanitize_single_line(&item.drop.knock.device_name),
+                sanitize_single_line(&item.drop.fingerprint),
+                sanitize_single_line(&item.door_id_hex),
+            ),
+        );
+    }
+    for req in &inspected.owner_requests {
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "  [DeviceAdd] {} / {} (via {}, {})",
+                sanitize_single_line(&req.authoritative_handle),
+                sanitize_single_line(&req.knock.device_name),
+                sanitize_single_line(&req.requester_device_name),
+                sanitize_single_line(&req.fingerprint),
+            ),
+        );
+    }
+    state.push_log(
+        LogLevel::Info,
+        "Run `/approve` to review interactively, or `/approve <6-digit-code>` for a door drop.",
+    );
     CommandOutcome::None
 }
 
-async fn execute_approve_prepare(
+async fn execute_approve_interactive(
     state: &mut TuiState,
     ctx: &CommandContext<'_>,
-    _verify_code: &str,
-    _allow_server: bool,
 ) -> CommandOutcome {
-    execute_approve_list(state, ctx).await
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
+        return CommandOutcome::None;
+    };
+    let inspected = match inspect_pen_pending_approvals(
+        ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        true,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed loading pending approvals", err),
+            );
+            return CommandOutcome::None;
+        }
+    };
+
+    for note in &inspected.auto_handled_notes {
+        state.push_log(LogLevel::Ok, note);
+    }
+
+    let total =
+        inspected.join_drops.len() + inspected.add_own_drops.len() + inspected.owner_requests.len();
+    state
+        .snapshot
+        .pending_approvals_by_pen
+        .insert(inspected.pen_slug.clone(), total);
+
+    if let Some(first) = inspected.join_drops.first() {
+        if first.needs_backfill_only {
+            state.push_log(
+                LogLevel::Warn,
+                format!(
+                    "WARNING: backfilling directory entry for '{}' ({}, {}) uses the owner's handle; host/server role must be OFF.",
+                    sanitize_single_line(&first.drop.knock.handle),
+                    sanitize_single_line(&first.drop.knock.device_name),
+                    sanitize_single_line(&first.drop.fingerprint),
+                ),
+            );
+            state.push_log(
+                LogLevel::Warn,
+                "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips].",
+            );
+            state.install_confirmation(PendingConfirmation::PoboxEscalation {
+                pen_slug: inspected.pen_slug,
+                knock_id: first.knock_id.clone(),
+                door_id_hex: first.door_id_hex.clone(),
+                handle: first.drop.knock.handle.clone(),
+                device_name: first.drop.knock.device_name.clone(),
+                fingerprint: first.drop.fingerprint.clone(),
+                typed_sas: None,
+                required_token: "OWNER-HANDLE",
+                from_live_door: false,
+                backfill_only: true,
+            });
+            return CommandOutcome::None;
+        }
+        let role = if first.drop.knock.wants_host && !first.is_owner_handle_collision {
+            "SERVER"
+        } else {
+            "personal"
+        };
+        state.push_log(
+            LogLevel::Warn,
+            format!(
+                "Door drop (JoinPen) for '{}': {} / {} ({role}, {}) door={}",
+                sanitize_single_line(&inspected.pen_slug),
+                sanitize_single_line(&first.drop.knock.handle),
+                sanitize_single_line(&first.drop.knock.device_name),
+                sanitize_single_line(&first.drop.fingerprint),
+                sanitize_single_line(&first.door_id_hex),
+            ),
+        );
+        state.push_log(
+            LogLevel::Warn,
+            "Type the 6-digit verification code shown on the joining device (NNN-NNN), or n to skip.",
+        );
+        state.install_confirmation(PendingConfirmation::DoorKnock {
+            knock_id: first.knock_id.clone(),
+            door_id_hex: first.door_id_hex.clone(),
+            door_kind: DoorKind::JoinPen,
+            pen_slug: inspected.pen_slug.clone(),
+            handle: first.drop.knock.handle.clone(),
+            device_name: first.drop.knock.device_name.clone(),
+            fingerprint: first.drop.fingerprint.clone(),
+            wants_host: first.drop.knock.wants_host && !first.is_owner_handle_collision,
+            sas_code: first.drop.sas.clone(),
+            is_owner_own_device: first.is_owner_handle_collision,
+            from_live_door: false,
+        });
+        if total > 1 {
+            state.push_log(
+                LogLevel::Info,
+                format!(
+                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
+                    total - 1
+                ),
+            );
+        }
+        return CommandOutcome::None;
+    }
+
+    if let Some(first) = inspected.add_own_drops.first() {
+        state.push_log(
+            LogLevel::Warn,
+            format!(
+                "Door drop (AddOwnDevice) for '{}': {} ({}) door={}",
+                sanitize_single_line(&inspected.pen_slug),
+                sanitize_single_line(&first.drop.knock.device_name),
+                sanitize_single_line(&first.drop.fingerprint),
+                sanitize_single_line(&first.door_id_hex),
+            ),
+        );
+        state.push_log(
+            LogLevel::Warn,
+            "Type the 6-digit verification code shown on the new device (NNN-NNN) to forward to the owner, or n to skip.",
+        );
+        state.install_confirmation(PendingConfirmation::DoorKnock {
+            knock_id: first.knock_id.clone(),
+            door_id_hex: first.door_id_hex.clone(),
+            door_kind: DoorKind::AddOwnDevice,
+            pen_slug: inspected.pen_slug.clone(),
+            handle: first.drop.knock.handle.clone(),
+            device_name: first.drop.knock.device_name.clone(),
+            fingerprint: first.drop.fingerprint.clone(),
+            wants_host: false,
+            sas_code: first.drop.sas.clone(),
+            is_owner_own_device: false,
+            from_live_door: false,
+        });
+        if total > 1 {
+            state.push_log(
+                LogLevel::Info,
+                format!(
+                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
+                    total - 1
+                ),
+            );
+        }
+        return CommandOutcome::None;
+    }
+
+    if let Some(req) = inspected.owner_requests.first() {
+        state.push_log(
+            LogLevel::Warn,
+            format!(
+                "Owner device-add request for '{}': {} / {} (via {}, {})",
+                sanitize_single_line(&inspected.pen_slug),
+                sanitize_single_line(&req.authoritative_handle),
+                sanitize_single_line(&req.knock.device_name),
+                sanitize_single_line(&req.requester_device_name),
+                sanitize_single_line(&req.fingerprint),
+            ),
+        );
+        state.push_log(
+            LogLevel::Warn,
+            "Type y/yes to approve this device [anything else skips].",
+        );
+        state.install_confirmation(PendingConfirmation::OwnerDeviceAdd {
+            pen_slug: inspected.pen_slug,
+            msg_id_hex: hex::encode(req.msg_id),
+            authoritative_handle: req.authoritative_handle.clone(),
+            requester_device_name: req.requester_device_name.clone(),
+            new_device_name: req.knock.device_name.clone(),
+            fingerprint: req.fingerprint.clone(),
+        });
+        if total > 1 {
+            state.push_log(
+                LogLevel::Info,
+                format!(
+                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
+                    total - 1
+                ),
+            );
+        }
+        return CommandOutcome::None;
+    }
+
+    state.push_log(
+        LogLevel::Info,
+        format!(
+            "No pending PO Box door drops or device-add requests for pen '{}'.",
+            sanitize_single_line(&inspected.pen_slug)
+        ),
+    );
+    if !inspected.auto_handled_notes.is_empty() {
+        CommandOutcome::RefreshSnapshot
+    } else {
+        CommandOutcome::None
+    }
+}
+
+async fn execute_approve_by_code(
+    state: &mut TuiState,
+    ctx: &CommandContext<'_>,
+    verify_code: &str,
+) -> CommandOutcome {
+    let Some(pen_slug) = require_mutable_active_pen(state) else {
+        return CommandOutcome::None;
+    };
+    let inspected = match inspect_pen_pending_approvals(
+        ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        true,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            state.push_log(
+                LogLevel::Error,
+                format_safe_error("Failed loading pending approvals", err),
+            );
+            return CommandOutcome::None;
+        }
+    };
+
+    if let Some(matched) = inspected
+        .join_drops
+        .iter()
+        .find(|d| !d.needs_backfill_only && verify_typed_sas(&d.drop.sas, verify_code))
+    {
+        if matched.is_owner_handle_collision {
+            state.push_log(
+                LogLevel::Warn,
+                format!(
+                    "WARNING: knock for '{}' ({}, {}) uses the owner's handle; host/server role will be forced OFF.",
+                    sanitize_single_line(&matched.drop.knock.handle),
+                    sanitize_single_line(&matched.drop.knock.device_name),
+                    sanitize_single_line(&matched.drop.fingerprint),
+                ),
+            );
+            state.push_log(
+                LogLevel::Warn,
+                "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips].",
+            );
+            state.install_confirmation(PendingConfirmation::PoboxEscalation {
+                pen_slug: inspected.pen_slug,
+                knock_id: matched.knock_id.clone(),
+                door_id_hex: matched.door_id_hex.clone(),
+                handle: matched.drop.knock.handle.clone(),
+                device_name: matched.drop.knock.device_name.clone(),
+                fingerprint: matched.drop.fingerprint.clone(),
+                typed_sas: Some(verify_code.to_owned()),
+                required_token: "OWNER-HANDLE",
+                from_live_door: false,
+                backfill_only: false,
+            });
+            return CommandOutcome::None;
+        }
+        if matched.drop.knock.wants_host {
+            state.push_log(
+                LogLevel::Warn,
+                format!(
+                    "Type SERVER to approve server access for '{}' ({}, {}) for 90 days [anything else skips].",
+                    sanitize_single_line(&matched.drop.knock.handle),
+                    sanitize_single_line(&matched.drop.knock.device_name),
+                    sanitize_single_line(&matched.drop.fingerprint),
+                ),
+            );
+            state.install_confirmation(PendingConfirmation::PoboxEscalation {
+                pen_slug: inspected.pen_slug,
+                knock_id: matched.knock_id.clone(),
+                door_id_hex: matched.door_id_hex.clone(),
+                handle: matched.drop.knock.handle.clone(),
+                device_name: matched.drop.knock.device_name.clone(),
+                fingerprint: matched.drop.fingerprint.clone(),
+                typed_sas: Some(verify_code.to_owned()),
+                required_token: "SERVER",
+                from_live_door: false,
+                backfill_only: false,
+            });
+            return CommandOutcome::None;
+        }
+        return commit_standalone_door_drop(
+            state,
+            ctx,
+            DoorKind::JoinPen,
+            &inspected.pen_slug,
+            &matched.door_id_hex,
+            &matched.knock_id,
+            verify_code,
+            None,
+            false,
+        )
+        .await;
+    }
+
+    if let Some(matched) = inspected
+        .add_own_drops
+        .iter()
+        .find(|d| verify_typed_sas(&d.drop.sas, verify_code))
+    {
+        return commit_standalone_door_drop(
+            state,
+            ctx,
+            DoorKind::AddOwnDevice,
+            &inspected.pen_slug,
+            &matched.door_id_hex,
+            &matched.knock_id,
+            verify_code,
+            None,
+            false,
+        )
+        .await;
+    }
+
+    state.push_log(
+        LogLevel::Error,
+        format!(
+            "No pending door drop in '{}' matched that 6-digit verification code. Run `/approve list` to inspect pending drops.",
+            sanitize_single_line(&inspected.pen_slug)
+        ),
+    );
+    CommandOutcome::None
 }
 
 fn execute_share_list(state: &mut TuiState) {

@@ -385,7 +385,7 @@ fn render_messages_pane(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         return;
     }
 
-    let mut lines = vec![Line::from(Span::styled("No rooms yet", theme.dim()))];
+    let mut lines = vec![Line::from(Span::styled("No messages yet", theme.dim()))];
     if inner.height >= 2 {
         lines.push(Line::from(Span::styled(
             "Use hogman msg / shout",
@@ -596,7 +596,7 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme.border_focus())
-        .title(Span::styled(" Active Timed Door ", theme.banner()))
+        .title(Span::styled(" Active PO Box Door ", theme.banner()))
         .style(theme.banner());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -604,14 +604,14 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
         return;
     }
 
-    let code = sanitize_single_line(&door.door_code);
+    let short_id = sanitize_single_line(&door.window_id_hex.chars().take(12).collect::<String>());
     let pen = sanitize_single_line(&door.pen_slug);
     let role = sanitize_single_line(&door.role_label);
     let expires = sanitize_single_line(&door.expires_label);
 
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "Code: {code}  Pen: {pen}  Role: {role}  Knocks: {}/{}  {expires}",
+            "Door: {short_id}  Pen: {pen}  Kind: {role}  Drops: {}/{}  {expires}",
             door.knocks_count, door.max_knocks
         ),
         theme.banner(),
@@ -620,10 +620,16 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
     if let Some(ref knock) = door.pending_sas {
         let handle = sanitize_single_line(&knock.handle);
         let dev = sanitize_single_line(&knock.device_name);
-        let sas = sanitize_single_line(&knock.sas_code);
+        let fp = sanitize_single_line(&knock.fingerprint);
+        let kind_role = if knock.wants_host {
+            "SERVER"
+        } else {
+            "personal"
+        };
+        // Security invariant (#5005): NEVER display expected 6-digit SAS code before typing.
         lines.push(Line::from(Span::styled(
             format!(
-                "SAS VERIFY [{sas}] — {handle} / {dev} (type last 3 SAS digits to approve; n/Enter cancels)"
+                "PENDING KNOCK — {handle} / {dev} ({kind_role}, {fp}): type 6-digit SAS shown on joining device (n/Enter skips)"
             ),
             theme.warn(),
         )));
@@ -703,8 +709,16 @@ fn render_prompt_bar(
     let (prompt_label, prompt_style) = match state.pending_confirm.as_ref() {
         Some(PendingConfirmation::Kick { .. }) => ("kick [KICK/y/N]> ", theme.err()),
         Some(PendingConfirmation::DoorKnock { .. }) => {
-            ("door [last 3 SAS / n=cancel]> ", theme.warn())
+            ("approve [6-digit SAS / n=skip]> ", theme.warn())
         }
+        Some(PendingConfirmation::PoboxEscalation { required_token, .. }) => {
+            if *required_token == "SERVER" {
+                ("confirm [SERVER / n=skip]> ", theme.err())
+            } else {
+                ("confirm [OWNER-HANDLE / n=skip]> ", theme.err())
+            }
+        }
+        Some(PendingConfirmation::OwnerDeviceAdd { .. }) => ("device-add [y/N]> ", theme.warn()),
         None => ("hogman> ", theme.bright()),
     };
 

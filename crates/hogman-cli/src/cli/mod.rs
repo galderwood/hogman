@@ -504,7 +504,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
-            let door = Box::new(crate::tui::app::NoopDoorController);
+            let door = Box::new(crate::tui::PoboxDoorController::new(
+                ctx.state_dir.clone(),
+                ctx.allow_insecure_http,
+            ));
             Box::pin(crate::tui::app::run_terminal_with_door(
                 &ctx,
                 pen,

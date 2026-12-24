@@ -1,0 +1,1 @@
+- Wired `hogman vt100` `/open`, `/approve`, and `/close` commands to the live Unified PO Box controller (replacing `NoopDoorController`) with full 6-digit SAS verification, `SERVER`/`OWNER-HANDLE` confirmation gates, and owner-lane device-add approval.

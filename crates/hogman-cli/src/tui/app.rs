@@ -56,72 +56,70 @@ pub enum DoorEvent {
 /// Boxed `Send` future alias used by [`DoorController`].
 pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Operator decision passed to [`DoorController::resolve_knock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorKnockDecision {
+    Approve {
+        knock_id: String,
+        typed_sas: String,
+        confirm_server: Option<String>,
+        confirm_owner_handle: bool,
+    },
+    Decline {
+        knock_id: String,
+    },
+}
+
+/// Result returned by [`DoorController::resolve_knock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorKnockResolution {
+    ApprovedJoin {
+        pen_slug: String,
+        handle: String,
+        device_name: String,
+        is_host: bool,
+        entry_seq: u64,
+        door_closed: bool,
+    },
+    ForwardedDeviceAdd {
+        pen_slug: String,
+        device_name: String,
+        door_closed: bool,
+    },
+    Declined,
+}
+
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
-    /// Opens a Timed Door for `pen_slug` with optional maximum lifetime in seconds.
+    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
     fn open<'a>(
         &'a mut self,
         pen_slug: &'a str,
-        max_duration_secs: Option<u64>,
+        ttl_secs: i64,
+        max_drops: u8,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
 
-    /// Explicitly closes the active Timed Door, if any.
-    fn close<'a>(&'a mut self) -> DoorFuture<'a, anyhow::Result<()>>;
+    /// Closes the active PO Box door (or an explicit/persisted open door for `pen_slug`).
+    fn close<'a>(
+        &'a mut self,
+        pen_slug: Option<&'a str>,
+        explicit_door_id: Option<&'a str>,
+    ) -> DoorFuture<'a, anyhow::Result<String>>;
 
-    /// Approves or rejects a pending Timed Door knock identified by `knock_id`.
+    /// Approves or declines a pending PO Box door knock after mandatory confirmation gates.
     fn resolve_knock<'a>(
         &'a mut self,
-        knock_id: &'a str,
-        approved: bool,
-    ) -> DoorFuture<'a, anyhow::Result<()>>;
+        decision: DoorKnockDecision,
+    ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>>;
 
     /// Non-blockingly drains the next queued [`DoorEvent`], if available.
     fn poll_event(&mut self) -> Option<DoorEvent>;
 
-    /// Gracefully closes any active door session after the terminal has been restored (`N2`).
+    /// Stops any active door poller after the terminal has been restored (`N2`).
     ///
-    /// Returns `None` if no door was open, `Some(Ok(()))` if closed cleanly, or `Some(Err(err))`
-    /// if closing failed.
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<()>>>;
-}
-
-/// Default placeholder [`DoorController`] used when no live `DoorSession` is attached.
-#[derive(Debug, Default)]
-pub struct NoopDoorController;
-
-impl DoorController for NoopDoorController {
-    fn open<'a>(
-        &'a mut self,
-        pen_slug: &'a str,
-        _max_duration_secs: Option<u64>,
-    ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
-        let pen = pen_slug.to_owned();
-        Box::pin(async move {
-            bail!(
-                "Timed Door controller is not attached in this build; run `hogman open --pen {pen}` directly"
-            )
-        })
-    }
-
-    fn close<'a>(&'a mut self) -> DoorFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn resolve_knock<'a>(
-        &'a mut self,
-        _knock_id: &'a str,
-        _approved: bool,
-    ) -> DoorFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn poll_event(&mut self) -> Option<DoorEvent> {
-        None
-    }
-
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<()>>> {
-        Box::pin(async { None })
-    }
+    /// Returns `None` if no door was open, `Some(Ok(msg))` with a summary line to print on stdout,
+    /// or `Some(Err(err))` on error.
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<String>>>;
 }
 
 /// Returns an error if the panic hook recorded an internal TUI panic (`N1`).
@@ -487,12 +485,12 @@ pub(crate) async fn run_terminal_with_door(
 
     match door.shutdown().await {
         None => {}
-        Some(Ok(())) => {
-            println!("Timed Door closed cleanly.");
+        Some(Ok(msg)) => {
+            println!("{}", sanitize_single_line(&msg));
         }
         Some(Err(err)) => {
             eprintln!(
-                "Warning: failed to close Timed Door cleanly: {}",
+                "Warning: failed shutting down door watcher cleanly: {}",
                 sanitize_single_line(&err.to_string())
             );
         }
@@ -949,7 +947,7 @@ pub(crate) async fn handle_key_event_at(
     }
 }
 
-async fn apply_outcome(
+pub(crate) async fn apply_outcome(
     state: &mut TuiState,
     ctx: &CommandContext<'_>,
     door: &mut dyn DoorController,
@@ -970,20 +968,30 @@ async fn apply_outcome(
             .await;
             state.apply_snapshot(next);
         }
-        CommandOutcome::OpenDoor { max_duration_secs } => {
+        CommandOutcome::OpenDoor {
+            ttl_secs,
+            max_drops,
+        } => {
             let Some(pen_slug) = state.active_pen.clone() else {
                 state.push_log(LogLevel::Error, "No active pen selected for /open.");
                 return Ok(());
             };
-            match door.open(&pen_slug, max_duration_secs).await {
+            match door.open(&pen_slug, ttl_secs, max_drops).await {
                 Ok(view) => {
                     state.push_log(
                         LogLevel::Ok,
                         format!(
-                            "Door open for '{}' — join code: {}",
+                            "Opened {} door {} for '{}' (max_drops={}, {}).",
+                            sanitize_single_line(&view.role_label),
+                            sanitize_single_line(&view.window_id_hex),
                             sanitize_single_line(&view.pen_slug),
-                            sanitize_single_line(&view.door_code)
+                            view.max_knocks,
+                            sanitize_single_line(&view.expires_label),
                         ),
+                    );
+                    state.push_log(
+                        LogLevel::Info,
+                        format!("Door key: {}", sanitize_single_line(&view.door_code)),
                     );
                     state.active_door = Some(view);
                 }
@@ -992,23 +1000,87 @@ async fn apply_outcome(
                 }
             }
         }
-        CommandOutcome::CloseDoor => {
-            door.close().await?;
-            if state.active_door.take().is_some() {
-                state.push_log(LogLevel::Info, "Door closed.");
-            } else {
-                state.push_log(LogLevel::Info, "No active door is open.");
+        CommandOutcome::CloseDoor { door_id } => {
+            let msg = door
+                .close(state.active_pen.as_deref(), door_id.as_deref())
+                .await?;
+            let closed_active = match (&state.active_door, door_id.as_deref()) {
+                (Some(_), None) => true,
+                (Some(active), Some(id)) => active.window_id_hex.eq_ignore_ascii_case(id.trim()),
+                (None, _) => false,
+            };
+            if closed_active {
+                state.active_door = None;
+                state.prune_stale_door_knock(None, Instant::now());
             }
+            state.push_log(LogLevel::Info, sanitize_single_line(&msg));
         }
-        CommandOutcome::ResolveDoorKnock { knock_id, approved } => {
-            if approved {
+        CommandOutcome::ResolveDoorKnock(decision) => {
+            let is_approve = matches!(decision, DoorKnockDecision::Approve { .. });
+            let knock_id = match &decision {
+                DoorKnockDecision::Approve { knock_id, .. }
+                | DoorKnockDecision::Decline { knock_id } => knock_id.clone(),
+            };
+            if is_approve {
                 state.in_flight_commit = Some("door approve");
             }
-            let res = door.resolve_knock(&knock_id, approved).await;
-            if approved {
+            let res = door.resolve_knock(decision).await;
+            if is_approve {
                 state.in_flight_commit = None;
             }
-            res?;
+            match res? {
+                DoorKnockResolution::ApprovedJoin {
+                    pen_slug,
+                    handle,
+                    device_name,
+                    is_host,
+                    entry_seq,
+                    door_closed,
+                } => {
+                    let role = if is_host { "SERVER" } else { "personal" };
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Approved '{}' ({}, {role}) in pen '{}' (seq={entry_seq}).",
+                            sanitize_single_line(&handle),
+                            sanitize_single_line(&device_name),
+                            sanitize_single_line(&pen_slug),
+                        ),
+                    );
+                    if door_closed {
+                        state.active_door = None;
+                        state.push_log(LogLevel::Info, "Door auto-closed (max_drops reached).");
+                    }
+                    let next = load_tui_snapshot(
+                        ctx.state_dir,
+                        ctx.using_default_state_dir,
+                        ctx.allow_insecure_http,
+                        ctx.config,
+                        state.active_pen.as_deref(),
+                        true,
+                        true,
+                    )
+                    .await;
+                    state.apply_snapshot(next);
+                }
+                DoorKnockResolution::ForwardedDeviceAdd {
+                    pen_slug,
+                    device_name,
+                    door_closed,
+                } => {
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded device-add request for '{}' in pen '{}' to pen owner{}.",
+                            sanitize_single_line(&device_name),
+                            sanitize_single_line(&pen_slug),
+                            if door_closed { " (door closed)" } else { "" },
+                        ),
+                    );
+                    state.active_door = None;
+                }
+                DoorKnockResolution::Declined => {}
+            }
             if let Some(ref mut view) = state.active_door
                 && view
                     .pending_sas

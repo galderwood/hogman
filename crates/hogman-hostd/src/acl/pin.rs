@@ -330,15 +330,29 @@ pub fn verify_state_against_pin_with_freshness(
         )));
     }
 
+    // Forward-only monotonicity across ALL epochs (D-106): head_seq, revoked_pubkeys, and
+    // revoked_grants must never regress even across owner_epoch increments.
+    if state.head_seq() < pin.head_seq {
+        return Err(HostdError::Forbidden(format!(
+            "authority state rolled back: head_seq {} < pinned head_seq {} (incoming owner_epoch={}, pinned owner_epoch={})",
+            state.head_seq(),
+            pin.head_seq,
+            state.owner_epoch(),
+            pin.min_owner_epoch
+        )));
+    }
+    if !pin.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
+        return Err(HostdError::Forbidden(
+            "authority state dropped previously revoked device(s)".to_owned(),
+        ));
+    }
+    if !pin.revoked_grants.is_subset(state.revoked_grants()) {
+        return Err(HostdError::Forbidden(
+            "authority state dropped previously revoked CertGrant(s)".to_owned(),
+        ));
+    }
+
     if state.owner_epoch() == pin.min_owner_epoch {
-        if state.head_seq() < pin.head_seq {
-            return Err(HostdError::Forbidden(format!(
-                "authority state rolled back at owner_epoch {}: head_seq {} < pinned head_seq {}",
-                state.owner_epoch(),
-                state.head_seq(),
-                pin.head_seq
-            )));
-        }
         if state.head_seq() == pin.head_seq {
             if state.head_hash() != pin.head_hash {
                 return Err(HostdError::Forbidden(format!(
@@ -490,18 +504,6 @@ pub fn verify_state_against_pin_with_freshness(
                 )));
             }
         }
-        if !pin.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
-            return Err(HostdError::Forbidden(
-                "authority state dropped previously revoked device(s) within the same owner_epoch"
-                    .to_owned(),
-            ));
-        }
-        if !pin.revoked_grants.is_subset(state.revoked_grants()) {
-            return Err(HostdError::Forbidden(
-                "authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
-                    .to_owned(),
-            ));
-        }
     }
     Ok(())
 }
@@ -562,13 +564,13 @@ pub(super) fn merge_pin_record(
             "refusing to downgrade authority pin min_wrap_alg from {prev_wrap:?} to {cand_wrap:?}"
         )));
     }
+    if candidate.head_seq < prev.head_seq {
+        return Err(HostdError::Forbidden(format!(
+            "refusing to roll back authority pin head_seq {} below {} (candidate owner_epoch={}, pinned owner_epoch={})",
+            candidate.head_seq, prev.head_seq, candidate.min_owner_epoch, prev.min_owner_epoch
+        )));
+    }
     if candidate.min_owner_epoch == prev.min_owner_epoch {
-        if candidate.head_seq < prev.head_seq {
-            return Err(HostdError::Forbidden(format!(
-                "refusing to roll back authority pin head_seq {} below {} at owner_epoch {}",
-                candidate.head_seq, prev.head_seq, prev.min_owner_epoch
-            )));
-        }
         if candidate.head_seq == prev.head_seq && candidate.head_hash != prev.head_hash {
             return Err(HostdError::Forbidden(format!(
                 "refusing to overwrite authority pin with conflicting head_hash at (owner_epoch={}, seq={})",
@@ -601,16 +603,10 @@ pub(super) fn merge_pin_record(
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
-    let (merged_revoked_pubkeys, merged_revoked_grants) =
-        if candidate.min_owner_epoch == prev.min_owner_epoch {
-            let mut pks = prev.revoked_pubkeys.clone();
-            pks.extend(candidate.revoked_pubkeys);
-            let mut grants = prev.revoked_grants.clone();
-            grants.extend(candidate.revoked_grants);
-            (pks, grants)
-        } else {
-            (candidate.revoked_pubkeys, candidate.revoked_grants)
-        };
+    let mut merged_revoked_pubkeys = prev.revoked_pubkeys.clone();
+    merged_revoked_pubkeys.extend(candidate.revoked_pubkeys);
+    let mut merged_revoked_grants = prev.revoked_grants.clone();
+    merged_revoked_grants.extend(candidate.revoked_grants);
     let merged_min_owner_epoch = prev.min_owner_epoch.max(candidate.min_owner_epoch);
     Ok(AuthorityPinRecord {
         version: AUTHORITY_PIN_VERSION,

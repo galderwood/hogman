@@ -584,8 +584,11 @@ pub async fn admit_pen_via_signup_with_proxy(
 /// Cancels an active paid Stripe subscription via `POST <signup-url>/api/v2/cancel-subscription`,
 /// authenticating with the pen's active `sk_owner` over `OWNER_CANCEL_SUB_DOMAIN`.
 ///
-/// Returns `Ok(None)` when the endpoint responds with HTTP `404 Not Found` (no active subscription
-/// to cancel); all other non-success statuses and redirects fail closed.
+/// Returns `Ok(None)` only when the endpoint responds with HTTP `404 Not Found` and a JSON
+/// `SignupErrorResponse` whose `error` specifically indicates no active subscription to cancel
+/// (e.g. `"no active Stripe subscription found for this pen"`); all other `404` responses (such
+/// as a misconfigured `--signup-url` or unknown pen), non-success statuses, and redirects fail
+/// closed.
 pub async fn cancel_subscription_via_signup_with_proxy(
     signup_url: &Url,
     sk_owner: &Ed25519SecretKey,
@@ -662,12 +665,16 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         body.extend_from_slice(&chunk);
     }
 
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-
     if !status.is_success() {
         let parsed_err = serde_json::from_slice::<SignupErrorResponse>(&body).ok();
+        if status == reqwest::StatusCode::NOT_FOUND
+            && parsed_err.as_ref().is_some_and(|e| {
+                let lower = e.error.trim().to_ascii_lowercase();
+                lower.contains("no active") && lower.contains("subscription")
+            })
+        {
+            return Ok(None);
+        }
         let detail = parsed_err
             .as_ref()
             .map(|e| sanitize_cli_display(e.error.trim()))
@@ -1107,6 +1114,91 @@ mod tests {
             "omitted email must not send a non-null email field"
         );
 
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_subscription_404_only_skips_no_active_subscription_json() {
+        let gid = GroupId::generate().unwrap();
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+
+        async fn spawn_cancel_server<F, Fut>(
+            handler: F,
+        ) -> (Url, CancellationToken, tokio::task::JoinHandle<()>)
+        where
+            F: Fn() -> Fut + Clone + Send + Sync + 'static,
+            Fut: std::future::Future<Output = (StatusCode, String)> + Send + 'static,
+        {
+            let app = Router::new().route(
+                "/api/v2/cancel-subscription",
+                post(move || {
+                    let h = handler.clone();
+                    async move { h().await }
+                }),
+            );
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cancel = CancellationToken::new();
+            let srv_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move { srv_cancel.cancelled().await })
+                    .await;
+            });
+            (Url::parse(&format!("http://{addr}")).unwrap(), cancel, task)
+        }
+
+        // Exact hogman-signup 404 JSON -> Ok(None).
+        let (url, cancel, task) = spawn_cancel_server(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no active Stripe subscription found for this pen" })
+                    .to_string(),
+            )
+        })
+        .await;
+        let res = cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
+            .await
+            .expect("exact no-active-subscription 404 must return Ok(None)");
+        assert!(res.is_none());
+        cancel.cancel();
+        let _ = task.await;
+
+        // Generic plain-text/HTML 404 (e.g. wrong --signup-url) -> fails closed.
+        let (url, cancel, task) = spawn_cancel_server(|| async {
+            (StatusCode::NOT_FOUND, "<html>404 Not Found</html>".to_owned())
+        })
+        .await;
+        let err = cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
+            .await
+            .expect_err("HTML 404 must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 404"), "expected HTTP 404, got: {msg}");
+        assert!(
+            msg.contains("non-JSON response body"),
+            "expected non-JSON detail without echoing HTML, got: {msg}"
+        );
+        assert!(!msg.contains("<html>"), "must not echo raw HTML: {msg}");
+        cancel.cancel();
+        let _ = task.await;
+
+        // Unrelated JSON 404 (e.g. unknown pen) -> fails closed.
+        let (url, cancel, task) = spawn_cancel_server(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "unknown pen" }).to_string(),
+            )
+        })
+        .await;
+        let err = cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
+            .await
+            .expect_err("unknown pen 404 must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HTTP 404") && msg.contains("unknown pen"),
+            "expected HTTP 404 unknown pen, got: {msg}"
+        );
         cancel.cancel();
         let _ = task.await;
     }

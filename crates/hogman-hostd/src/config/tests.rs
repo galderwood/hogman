@@ -645,202 +645,38 @@ fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
 }
 
 #[test]
-fn target_validation_web_allowlist_denylist_credentials_and_self_ports() {
-    let policy = TargetValidationPolicy::with_self_listeners(
-        [9090, 80],
-        [SocketAddr::from(([192, 168, 1, 77], 9443))],
-    );
-
-    // Allowed: loopback (127/8, ::1, localhost), RFC1918 (10/8, 172.16/12, 192.168/16), IPv6 ULA (fc00::/7),
-    // and IPv4-mapped IPv6 whose unmapped IPv4 is in the allowed ranges.
-    let allowed = [
-        "http://127.0.0.1:8080",
-        "https://127.0.1.9:8443/app",
-        "http://[::1]:3000",
-        "http://localhost:8080",
-        "https://LOCALHOST:8443",
-        "http://10.0.0.5:8080",
-        "http://10.255.255.254:8080",
-        "http://172.16.0.1:8080",
-        "http://172.31.255.254:8080",
-        "http://192.168.1.50:8080",
-        "http://192.168.1.50:9090", // different LAN machine than hostd's loopback port 9090
-        "http://[fd00::1]:8080",
-        "http://[fc00::1]:8080",
-        "http://[::ffff:127.0.0.1]:8080",
-        "http://[::ffff:10.0.0.5]:8080",
-    ];
-    for raw in allowed {
-        assert!(
-            validate_web_target(raw, &policy).is_ok(),
-            "expected web target {raw:?} to be allowed"
-        );
-    }
-
-    // Refused unconditionally: IMDS, link-local, unspecified, multicast, broadcast,
-    // IPv4-mapped bypasses, public IPs, CGNAT, external hostnames, credentials, bad schemes,
-    // port 0, and hostd's own forbidden self-ports / bound addresses.
-    let refused = [
-        // IPv4 link-local / cloud metadata
-        "http://169.254.169.254/latest/meta-data/",
-        "http://169.254.1.1:8080",
-        "http://100.100.100.200/",
-        // IPv6 link-local & cloud metadata / reserved mesh
-        "http://[fe80::1]:8080",
-        "http://[febf::1]:8080",
-        "http://[fd00:ec2::254]/",
-        "http://[fd7a:115c:a1e0::1]:8080",
-        // IPv4-mapped IPv6 bypasses
-        "http://[::ffff:169.254.169.254]:80",
-        "http://[::ffff:a9fe:a9fe]:80",
-        "http://[::ffff:8.8.8.8]:80",
-        "http://[::ffff:0.0.0.0]:80",
-        "http://[::ffff:224.0.0.1]:80",
-        // Unspecified / multicast / broadcast / reserved
-        "http://0.0.0.0:8080",
-        "http://0.1.2.3:8080",
-        "http://[::]:8080",
-        "http://224.0.0.1:8080",
-        "http://[ff02::1]:8080",
-        "http://255.255.255.255:8080",
-        // Public IPs, RFC1918 boundary misses, CGNAT
-        "http://8.8.8.8:80",
-        "https://1.1.1.1:443",
-        "http://172.15.255.254:8080",
-        "http://172.32.0.1:8080",
-        "http://100.64.0.1:8080",
-        "https://[2606:4700:4700::1111]:443",
-        // External / non-literal hostnames
-        "http://example.com:8080",
-        "https://example.com",
-        "http://metadata.google.internal/",
-        "http://localhost.example.com:8080",
-        "http://mybox.local:8080",
-        // Embedded credentials
-        "http://user:pass@127.0.0.1:8080",
-        "http://admin@127.0.0.1:8080",
-        "https://:secret@192.168.1.50:8443",
-        // Forbidden schemes & port 0 & surrounding whitespace
-        "ftp://127.0.0.1:21",
-        "file:///etc/passwd",
-        "ws://127.0.0.1:8080",
-        "http://127.0.0.1:0",
-        " http://127.0.0.1:8080",
-        // Hostd self-ports (loopback explicit, IPv6, localhost, mapped, implicit default 80, bound LAN addr)
-        "http://127.0.0.1:9090",
-        "http://[::1]:9090",
-        "http://localhost:9090",
-        "http://[::ffff:127.0.0.1]:9090",
-        "http://127.0.0.1/metrics",
-        "http://localhost/metrics",
-        "https://192.168.1.77:9443",
-    ];
-    for raw in refused {
-        assert!(
-            validate_web_target(raw, &policy).is_err(),
-            "expected web target {raw:?} to be REFUSED"
-        );
-    }
-}
-
-#[test]
-fn target_validation_game_matrix_d92_protocols_and_self_ports() {
+fn target_validation_game_protocol_parsing_and_hostd_error_mapping() {
     let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
 
-    let allowed = [
-        (
-            "tcp",
-            "127.0.0.1:25565",
-            GameProtocol::Tcp,
-            "127.0.0.1:25565",
-        ),
-        ("udp", "[::1]:2456", GameProtocol::Udp, "[::1]:2456"),
-        (
-            "tcp_udp",
-            "localhost:25565",
-            GameProtocol::TcpUdp,
-            "127.0.0.1:25565",
-        ),
-        ("tcp", "10.0.0.5:25565", GameProtocol::Tcp, "10.0.0.5:25565"),
-        (
-            "udp",
-            "172.16.0.5:7777",
-            GameProtocol::Udp,
-            "172.16.0.5:7777",
-        ),
-        (
-            "tcp_udp",
-            "192.168.1.20:27015",
-            GameProtocol::TcpUdp,
-            "192.168.1.20:27015",
-        ),
-        (
-            "tcp",
-            "[fd00::1]:25565",
-            GameProtocol::Tcp,
-            "[fd00::1]:25565",
-        ),
-        (
-            "tcp",
-            "[::ffff:127.0.0.1]:25565",
-            GameProtocol::Tcp,
-            "127.0.0.1:25565",
-        ),
-    ];
-    for (proto, addr, expected_proto, expected_addr) in allowed {
-        let (got_proto, got_addr) = validate_game_target(proto, addr, &policy)
-            .unwrap_or_else(|e| panic!("expected game ({proto}, {addr}) to pass: {e}"));
-        assert_eq!(got_proto, expected_proto);
-        assert_eq!(got_addr, expected_addr.parse::<SocketAddr>().unwrap());
+    for (proto, expected) in [
+        ("tcp", GameProtocol::Tcp),
+        ("udp", GameProtocol::Udp),
+        ("tcp_udp", GameProtocol::TcpUdp),
+    ] {
+        let (got_proto, got_addr) = validate_game_target(proto, "localhost:25565", &policy)
+            .unwrap_or_else(|e| panic!("expected game ({proto}) to pass: {e}"));
+        assert_eq!(got_proto, expected);
+        assert_eq!(got_addr, "127.0.0.1:25565".parse::<SocketAddr>().unwrap());
     }
 
-    // Bad protocols
     for bad_proto in ["", "TCP", "UDP", "tcp+udp", "sctp", "icmp", "quic"] {
         assert!(
-            validate_game_target(bad_proto, "127.0.0.1:25565", &policy).is_err(),
+            matches!(
+                validate_game_target(bad_proto, "127.0.0.1:25565", &policy),
+                Err(HostdError::Config(_))
+            ),
             "bad game protocol {bad_proto:?} must be refused"
         );
     }
 
-    // Bad addresses, D-92 ports, IMDS, link-local, unspecified, multicast, mapped bypasses, public, self-port
-    let bad_addrs = [
-        "127.0.0.1:0",
-        "localhost:0",
-        "127.0.0.1:22",
-        "127.0.0.1:80",
-        "127.0.0.1:443",
-        "127.0.0.1:1023",
-        "127.0.0.1:2375",
-        "127.0.0.1:3306",
-        "127.0.0.1:5432",
-        "127.0.0.1:6379",
-        "localhost:5432",
-        // Hostd self-port
-        "127.0.0.1:25566",
-        "[::1]:25566",
-        "localhost:25566",
-        "[::ffff:127.0.0.1]:25566",
-        // Forbidden IPs & hostnames
-        "169.254.169.254:25565",
-        "169.254.1.1:25565",
-        "[fe80::1]:25565",
-        "[::ffff:169.254.169.254]:25565",
-        "[::ffff:8.8.8.8]:25565",
-        "8.8.8.8:25565",
-        "example.com:25565",
-        "0.0.0.0:25565",
-        "[::]:25565",
-        "224.0.0.1:25565",
-        "[ff02::1]:25565",
-        "127.0.0.1",
-        "localhost:+25565",
-    ];
-    for addr in bad_addrs {
-        assert!(
-            validate_game_target("tcp", addr, &policy).is_err(),
-            "game target {addr:?} must be refused"
-        );
-    }
+    assert!(matches!(
+        validate_web_target("http://169.254.169.254/latest/meta-data/", &policy),
+        Err(HostdError::Ssrf(_))
+    ));
+    assert!(matches!(
+        validate_game_target("tcp", "127.0.0.1:25566", &policy),
+        Err(HostdError::Ssrf(_))
+    ));
 }
 
 #[test]
@@ -1271,52 +1107,7 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. D-56 sanitization: control chars, BiDi overrides, non-printable ASCII escaped;
-    //    exact >160 char replacement (NEVER truncated!).
-    assert_eq!(
-        sanitize_cert_status_error("DNS failed\n\x1b[31mred\x1b[0m"),
-        "DNS failed\\u{000A}\\u{001B}[31mred\\u{001B}[0m"
-    );
-    assert_eq!(
-        sanitize_cert_status_error("bad\u{202E}bidi\u{2066}iso"),
-        "bad\\u{202E}bidi\\u{2066}iso"
-    );
-    let exact_160 = format!("{}err!", "err ".repeat(39));
-    assert_eq!(exact_160.chars().count(), MAX_CERT_STATUS_ERROR_CHARS);
-    assert_eq!(sanitize_cert_status_error(&exact_160), exact_160);
-    let over_160 = format!("{exact_160}!");
-    assert_eq!(
-        sanitize_cert_status_error(&over_160),
-        CERT_STATUS_FALLBACK_ERROR_MESSAGE
-    );
-    // Raw <= 160 chars that expands past 160 chars after escaping must ALSO be replaced
-    // wholesale (never truncated!).
-    let expands_over_160 = "\n".repeat(25); // 25 * 8 = 200 chars > 160
-    assert_eq!(
-        sanitize_cert_status_error(&expands_over_160),
-        CERT_STATUS_FALLBACK_ERROR_MESSAGE
-    );
-
-    // 2. Zero secret / ACME order URL leakage!
-    for secret_msg in [
-        "failed order https://acme-v02.api.letsencrypt.org/acme/order/123/456",
-        "http://127.0.0.1:8080/v1/txt failed",
-        "-----BEGIN PRIVATE KEY-----abc",
-        "Authorization: Bearer supersecret",
-        "hmac_b64url invalid",
-        "account_key corrupt",
-        "token failed: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    ] {
-        assert_eq!(
-            sanitize_cert_status_error(secret_msg),
-            CERT_STATUS_FALLBACK_ERROR_MESSAGE,
-            "sensitive error {secret_msg:?} must be replaced wholesale"
-        );
-    }
-
-    // 3. Rate limit scope sanitization and real Retry-After classification (#4450).
-    assert_eq!(sanitize_rate_limit_scope("Pen_Limit"), "pen_limit");
-    assert_eq!(sanitize_rate_limit_scope("bad\nscope"), "rate_limit");
+    // 1. Real Retry-After classification (#4450).
     assert_eq!(
         classify_acme_error_for_cert_status(&hogman_acme::AcmeError::RateLimited {
             retry_after_unix: Some(1_750_000_900),
@@ -1340,7 +1131,7 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
         ShareCertStatus::Error { .. }
     ));
 
-    // 4. Atomic 0600 write + O_NOFOLLOW + mode check + pruning.
+    // 2. Atomic 0600 write + O_NOFOLLOW + mode check + pruning.
     let status_path = dir.join("cert_status.json");
     let mut file = CertStatusFile::new();
     assert!(file.set_share(
@@ -1363,7 +1154,7 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
         "err--mypen.pens.example",
         ShareCertStatus::error("https://acme.example/order/secret")
     ));
-    file.save_to_file(&status_path).unwrap();
+    save_cert_status_file(&file, &status_path).unwrap();
 
     #[cfg(unix)]
     {
@@ -1376,7 +1167,7 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
         assert_eq!(mode, 0o600, "cert_status.json must be written 0600");
     }
 
-    let loaded = CertStatusFile::load_from_file(&status_path).unwrap();
+    let loaded = load_cert_status_file(&status_path).unwrap();
     assert_eq!(loaded.version, CERT_STATUS_FILE_VERSION);
     assert_eq!(
         loaded.shares.get("app--mypen.pens.example"),
@@ -1402,8 +1193,8 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
     let active: std::collections::HashSet<String> =
         ["app--mypen.pens.example".to_owned()].into_iter().collect();
     assert!(file.prune_to_active(&active));
-    file.save_to_file(&status_path).unwrap();
-    let pruned = CertStatusFile::load_from_file(&status_path).unwrap();
+    save_cert_status_file(&file, &status_path).unwrap();
+    let pruned = load_cert_status_file(&status_path).unwrap();
     assert_eq!(pruned.shares.len(), 1);
     assert!(pruned.shares.contains_key("app--mypen.pens.example"));
 
@@ -1413,59 +1204,15 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
         // Symlink MUST fail closed on both read and write (O_NOFOLLOW).
         let link = dir.join("cert_status_link.json");
         std::os::unix::fs::symlink(&status_path, &link).unwrap();
-        assert!(CertStatusFile::load_from_file(&link).is_err());
-        assert!(file.save_to_file(&link).is_err());
+        assert!(load_cert_status_file(&link).is_err());
+        assert!(save_cert_status_file(&file, &link).is_err());
 
         // Unsafe permissions (0644) MUST fail closed on read.
         std::fs::set_permissions(&status_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(CertStatusFile::load_from_file(&status_path).is_err());
+        assert!(load_cert_status_file(&status_path).is_err());
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn wildcard_self_listener_blocks_rfc1918_and_ula_web_and_game_targets() {
-    let policy = TargetValidationPolicy::with_self_listeners(
-        [],
-        [
-            SocketAddr::from(([0, 0, 0, 0], 7842)),
-            SocketAddr::from(([0u16; 8], 7843)),
-        ],
-    );
-
-    for blocked_web in [
-        "http://192.168.1.50:7842",
-        "http://10.0.0.5:7842",
-        "http://[fd00::1]:7842",
-        "http://127.0.0.1:7842",
-        "http://localhost:7842",
-        "http://192.168.1.50:7843",
-        "http://[fd00::1]:7843",
-    ] {
-        assert!(
-            validate_web_target(blocked_web, &policy).is_err(),
-            "wildcard self-listener MUST block web target {blocked_web}"
-        );
-    }
-    for blocked_game in [
-        "192.168.1.50:7842",
-        "10.0.0.5:7842",
-        "[fd00::1]:7842",
-        "127.0.0.1:7842",
-        "192.168.1.50:7843",
-        "[fd00::1]:7843",
-    ] {
-        assert!(
-            validate_game_target("udp", blocked_game, &policy).is_err(),
-            "wildcard self-listener MUST block game target {blocked_game}"
-        );
-    }
-
-    // Non-colliding ports on RFC1918/ULA remain permitted.
-    assert!(validate_web_target("http://192.168.1.50:8080", &policy).is_ok());
-    assert!(validate_web_target("http://[fd00::1]:8080", &policy).is_ok());
-    assert!(validate_game_target("udp", "192.168.1.50:25565", &policy).is_ok());
 }
 
 #[test]

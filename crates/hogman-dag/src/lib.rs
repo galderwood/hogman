@@ -13,6 +13,7 @@ pub mod names;
 pub mod pobox;
 pub mod recovery;
 pub mod state;
+pub mod voucher;
 
 use thiserror::Error;
 
@@ -78,10 +79,6 @@ pub const PAYMENT_PROOF_V2_DOMAIN: &[u8] = b"hogman-payment-proof-v2";
 
 /// Domain separator for V2 `GroupID`-bound cancellation proofs.
 pub const CANCEL_CONFIRMED_V2_DOMAIN: &[u8] = b"hogman-cancel-confirmed/v2";
-
-/// Retention window (in days) for archived snapshots & superseded history supporting
-/// `RotateOwner` theft rollback.
-pub const ROLLBACK_RETENTION_DAYS: u64 = 30;
 
 /// Grace period (in seconds) between `DeletePen` and final irreversible deletion (72 hours).
 pub const PEN_DELETE_GRACE_SECS: u64 = 72 * 3_600;
@@ -167,14 +164,13 @@ pub type Result<T> = std::result::Result<T, DagError>;
 // Ergonomic top-level re-exports for downstream crates (`hogman-registry`, `hogman-hostd`, `hogman-cli`, `hogman-mobile`).
 pub use crate::acme_proof::{
     ACME_GRANT_ATTESTATION_DOMAIN, ACME_OWNER_ROTATE_ATTESTATION_DOMAIN,
-    ACME_PEN_SLUG_BINDING_DOMAIN, ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN,
-    ADMISSION_VOUCHER_VERSION, AcmeGrantProofBundle, FRESHNESS_ATTESTATION_DOMAIN,
-    FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, KeyRotationProof,
-    PenSlugBinding, PenSlugBindingStatus, SignupAdmissionVoucher, acme_owner_rotate_payload,
-    acme_pen_slug_binding_payload, acme_recovery_rotate_payload, acme_root_grant_payload,
-    freshness_attestation_payload, sign_acme_owner_rotate, sign_acme_recovery_rotate,
-    sign_acme_root_grant, sign_epoch_freshness_attestation, sign_freshness_attestation,
-    sign_genesis_freshness_attestation, sign_pen_slug_binding,
+    ACME_PEN_SLUG_BINDING_DOMAIN, ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN, AcmeGrantProofBundle,
+    FRESHNESS_ATTESTATION_DOMAIN, FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS,
+    FreshnessAttestation, KeyRotationProof, PenSlugBinding, PenSlugBindingStatus,
+    acme_owner_rotate_payload, acme_pen_slug_binding_payload, acme_recovery_rotate_payload,
+    acme_root_grant_payload, freshness_attestation_payload, sign_acme_owner_rotate,
+    sign_acme_recovery_rotate, sign_acme_root_grant, sign_epoch_freshness_attestation,
+    sign_freshness_attestation, sign_genesis_freshness_attestation, sign_pen_slug_binding,
     verify_acme_grant_proof_bundle_with_freshness, verify_acme_owner_rotate,
     verify_acme_recovery_rotate, verify_acme_root_grant, verify_freshness_attestation,
     verify_freshness_attestation_pinned, verify_freshness_attestation_with_expiry,
@@ -189,8 +185,9 @@ pub use crate::crypto::{
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
     HOST_SHARES_VERSION_V1, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HostShareEntry,
     HostShareKind, HostSharesPayload, HybridKemKeyPair, HybridKemPublicKey, HybridSealedBox,
-    KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES,
-    MAX_DIRECTORY_RELAY_URLS, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
+    KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_CIPHERTEXT_BYTES, MAX_DIRECTORY_DISPLAY_LEN,
+    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile,
+    MlKem768EncapsulationKey, MlKem768KeyPair,
     PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedHostShares,
     WrapAlg, WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit,
     compute_owner_ek_hash, decrypt_directory, decrypt_directory_bytes, derive_host_shares_key,
@@ -213,9 +210,10 @@ pub use crate::log::{
 };
 pub use crate::names::{
     DEFAULT_PEN_APEX, FREE_BASE32_ALPHABET, FREE_LEGACY_MAX_BASE_LEN, FREE_LEGACY_SUFFIX_LEN,
-    FREE_RANDOM_PEN_LEN, MAX_MEMBER_HANDLE_LEN, ShareLabel, is_reserved_share_slug,
-    is_v2_free_random_pen_slug, is_v2_free_suffixed_pen_slug, normalize_member_handle,
-    validate_pen_apex, validate_pen_slug, validate_share_slug,
+    FREE_RANDOM_PEN_LEN, MAX_MEMBER_HANDLE_LEN, RESERVED_PEN_SLUGS, ShareLabel,
+    is_reserved_pen_slug, is_reserved_share_slug, is_v2_free_random_pen_slug,
+    is_v2_free_suffixed_pen_slug, normalize_member_handle, validate_pen_apex, validate_pen_slug,
+    validate_share_slug, validate_v2_pen_slug_for_tier,
 };
 pub use crate::recovery::{
     EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,
@@ -224,5 +222,12 @@ pub use crate::recovery::{
 };
 pub use crate::state::{
     AcmeGrantCheck, ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome,
-    MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, StrictV2Verifier, SupersededRecord,
+    StrictV2Verifier,
+};
+pub use crate::voucher::{
+    ADMISSION_VOUCHER_DOMAIN, ADMISSION_VOUCHER_MAX_SKEW_SECS, ADMISSION_VOUCHER_MAX_TTL_SECS,
+    ADMISSION_VOUCHER_VERSION, AdmissionVoucherVerifier, ED25519_SPKI_PREFIX,
+    MAX_ADMISSION_VOUCHER_KEY_BYTES, SignupAdmissionVoucher, VerifiedAdmissionVoucher,
+    canonical_admission_voucher_message, decode_ed25519_spki_pem_bundle, encode_ed25519_spki_pem,
+    sign_admission_voucher,
 };

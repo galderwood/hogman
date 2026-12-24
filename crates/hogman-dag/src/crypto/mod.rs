@@ -19,9 +19,10 @@ use crate::{DagError, Result};
 
 pub use directory::{
     DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DirectorySnapshot,
-    EncryptedDirectory, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_DISPLAY_LEN,
-    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile, ShareDefinition,
-    decrypt_directory, decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
+    EncryptedDirectory, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_CIPHERTEXT_BYTES,
+    MAX_DIRECTORY_DISPLAY_LEN, MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS,
+    MemberProfile, ShareDefinition, decrypt_directory, decrypt_directory_bytes, encrypt_directory,
+    encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
     is_safe_device_name_display, normalize_and_validate_device_name,
     propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
     sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,

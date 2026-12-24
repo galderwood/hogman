@@ -1408,7 +1408,7 @@ impl Layer0PenFixture {
 
     fn sign_revoke_mobile(&self) -> SignedLogEntry {
         let new_gmk = Gmk::generate().expect("new_gmk");
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let owner_epoch = self.state.owner_epoch();
         let next_seq = self.state.head_seq() + 1;
         let pk_owner = self.sk_owner.public_key();

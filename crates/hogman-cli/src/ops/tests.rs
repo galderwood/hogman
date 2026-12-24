@@ -1139,7 +1139,6 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&gid_r, 2, 2, &gmk2),
@@ -1665,7 +1664,6 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&gid, 2, 2, &gmk2),
@@ -2130,4 +2128,109 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn cli1_sync_authority_state_from_registry_persists_log_alongside_client_state_pins() {
+    use super::sync_authority_state_from_registry;
+
+    let work = TempDirGuard::new("cli1-sync-persists-log");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    let mut store = ClientStore::open(work.path().join("state")).unwrap();
+    let keychain = InMemoryKeychain::new();
+    let fix = build_active_host_pen_fixture(&mut store, &keychain, reg_url.clone());
+
+    // Push Genesis (seq=1) to registry and persist local state at seq=1.
+    let client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    let genesis = fix.state.entry(1).unwrap().clone();
+    client
+        .create_pen(&fix.sk_owner, &genesis, &[], None)
+        .await
+        .expect("create pen on mock registry");
+    store
+        .save_pen_authority_log(&fix.state)
+        .expect("save seq=1 log");
+    assert_eq!(
+        store
+            .load_pen_authority_log_readonly(&fix.group_id)
+            .unwrap()
+            .unwrap()
+            .head_seq(),
+        1
+    );
+
+    // Append seq=2 (AddDevice for Bob) directly on the registry so local store is behind at seq=1.
+    let bob_sk = Ed25519SecretKey::generate().unwrap();
+    let bob_kem = HybridKemKeyPair::generate().unwrap();
+    let bob_ek = bob_kem.public_key().unwrap();
+    let bob_wrap = wrap_gmk(
+        &fix.gmk,
+        &bob_ek,
+        &fix.group_id,
+        1,
+        1,
+        &bob_sk.public_key(),
+    )
+    .unwrap();
+    let add_bob = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fix.group_id,
+        seq: 2,
+        prev_hash: fix.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fix.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
+            device_pubkey: bob_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: bob_ek,
+            device_pop: sign_device_pop(&bob_sk, &fix.group_id, &bob_kem.public_key().unwrap())
+                .unwrap(),
+            is_host: false,
+            device_wrap: bob_wrap,
+        })),
+    }
+    .sign(&fix.sk_owner)
+    .unwrap();
+    client
+        .append_entry(&fix.sk_owner, &fix.group_id, &add_bob, None, &[])
+        .await
+        .expect("append seq=2 AddDevice");
+
+    // Calling sync_authority_state_from_registry advances from seq=1 -> seq=2 AND MUST persist
+    // logs/<group_id>.json atomically alongside client_state.json pins!
+    let (synced_state, _meta) =
+        sync_authority_state_from_registry(&mut store, &client, &fix.sk_owner, &fix.group_id)
+            .await
+            .expect("sync_authority_state_from_registry advances to seq=2");
+    assert_eq!(synced_state.head_seq(), 2);
+    assert_eq!(store.get_pen(&fix.group_id).unwrap().head_seq, 2);
+
+    // Subsequent load_pen_authority_log AND load_pen_authority_log_readonly MUST succeed with
+    // head_seq == 2 (never self-bricking with a rollback error!).
+    let loaded_rw = store
+        .load_pen_authority_log(&fix.group_id)
+        .expect("load_pen_authority_log must succeed after sync_authority_state_from_registry")
+        .expect("authority log must exist on disk");
+    assert_eq!(loaded_rw.head_seq(), 2);
+    let loaded_ro = store
+        .load_pen_authority_log_readonly(&fix.group_id)
+        .expect("load_pen_authority_log_readonly must succeed")
+        .expect("authority log must exist on disk");
+    assert_eq!(loaded_ro.head_seq(), 2);
+
+    // Freshly reopened ClientStore from disk must also see head_seq == 2 cleanly.
+    let reopened = ClientStore::open(work.path().join("state")).unwrap();
+    let reopened_ro = reopened
+        .load_pen_authority_log_readonly(&fix.group_id)
+        .expect("reopened readonly load must succeed")
+        .expect("authority log present");
+    assert_eq!(reopened_ro.head_seq(), 2);
+
+    registry.shutdown().await;
 }

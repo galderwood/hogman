@@ -22,12 +22,15 @@
 
 pub mod acl;
 pub mod acme_worker;
+pub mod cli;
 pub mod config;
 pub mod folder;
 pub mod game_host;
 pub mod http_proxy;
 pub mod sidecar;
 pub mod ssrf;
+
+pub use cli::run_cli;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -105,6 +108,15 @@ pub enum HostdError {
     Io(#[from] std::io::Error),
 }
 
+impl From<hogman_net::TargetValidationError> for HostdError {
+    fn from(err: hogman_net::TargetValidationError) -> Self {
+        match err {
+            hogman_net::TargetValidationError::Config(msg) => Self::Config(msg),
+            hogman_net::TargetValidationError::Ssrf(msg) => Self::Ssrf(msg),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, HostdError>;
 
 /// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
@@ -175,7 +187,7 @@ impl HostdServer {
         let host_pubkey = host_sk.public_key();
         if !authority_state.is_host_active(&host_pubkey) {
             return Err(HostdError::Forbidden(
-                "device is not an active server (`is_host=false` or revoked); enroll with `hogman join --server` to run hogman-hostd"
+                "device is not an active server (`is_host=false` or revoked); enroll with `hogman knock --server` to run hogman-hostd"
                     .to_owned(),
             ));
         }

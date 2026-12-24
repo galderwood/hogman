@@ -435,7 +435,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
     out.push_str(&format!("Daemon:      {daemon_label}\n"));
 
     if report.pens.is_empty() {
-        out.push_str("\nNo pens configured locally. Run `hogman init` or `hogman join`.\n");
+        out.push_str("\nNo pens configured locally. Run `hogman init` or `hogman knock`.\n");
         return out;
     }
 
@@ -535,7 +535,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
 
         if pen.self_revokes_since_gmk_rotation > 0 {
             out.push_str(&format!(
-                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).\n",
+                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).\n",
                 pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
             ));
         }

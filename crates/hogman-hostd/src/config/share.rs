@@ -11,22 +11,7 @@ use crate::ssrf::{
 };
 use crate::{HostdError, Result};
 
-/// Minimum allowed target port for Direct-Only game port shares (V1 D-92: unprivileged only).
-pub const GAME_PORT_MIN: u16 = 1024;
-
-/// V1 D-92 denylist of sensitive administrative, file-sharing, remote-desktop, and database
-/// ports that MUST NEVER be exposed as Direct-Only game shares.
-pub const GAME_PORT_DENYLIST: &[u16] = &[
-    22, 23, 25, 53, 80, 111, 135, 137, 138, 139, 161, 389, 443, 445, 636, 1433, 1521, 2049, 2375,
-    2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211, 27017,
-];
-
-/// Returns `true` if `port` is forbidden for a Direct-Only game share (privileged `< 1024`
-/// or listed in [`GAME_PORT_DENYLIST`]).
-#[inline]
-pub fn is_denied_game_port(port: u16) -> bool {
-    port < GAME_PORT_MIN || GAME_PORT_DENYLIST.contains(&port)
-}
+pub use hogman_net::target_validation::{GAME_PORT_DENYLIST, GAME_PORT_MIN, is_denied_game_port};
 
 /// Transport protocol for a Direct-Only game port share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

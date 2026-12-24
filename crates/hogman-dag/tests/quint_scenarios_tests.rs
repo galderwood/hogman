@@ -287,7 +287,7 @@ impl PenFixture {
         sig_alg: SigAlg,
     ) -> (SignedLogEntry, Gmk) {
         let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let new_gmk_epoch = self.state.gmk_epoch() + 1;
         let kc = compute_key_commit(
             &self.group_id,
             self.state.owner_epoch(),
@@ -406,7 +406,7 @@ fn quint_01_happy_path_and_recovery_rotation() {
     // Prepare recovery key #2.
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
-    let gmk_epoch2 = fx.state.max_seen_gmk_epoch() + 1;
+    let gmk_epoch2 = fx.state.gmk_epoch() + 1;
     let kc2 = compute_key_commit(&fx.group_id, 1, gmk_epoch2, &gmk2);
     let rec2_wrap = wrap_gmk(
         &gmk2,
@@ -537,15 +537,17 @@ fn quint_01_happy_path_and_recovery_rotation() {
     fx.state.check_invariants().unwrap();
 }
 
-/// Quint Scenario 2 (`testStolenLaptopRollbackThroughThiefCheckpointTest`):
-/// 24-word mnemonic -> stolen laptop revokes honest devices & emits thief Checkpoint ->
-/// `RotateOwner` rolls back through thief Checkpoint, unquarantines honest devices,
-/// revokes stolen laptop, advances monotonic `gmk_epoch`, and avoids `WrapBlobKey` collision.
+/// Quint Scenario 2 (D-106 `testStolenLaptopForwardRotateOwnerAfterThiefCheckpointTest`):
+/// 24-word mnemonic -> stolen laptop revokes `d2`, adds `d_evil`, & emits thief Checkpoint ->
+/// forward-only `RotateOwner` appends strictly at `head_seq + 1`, revokes stolen laptop `d1`
+/// and `d_evil`, keeps `d2` permanently revoked, preserves `h1` and the checkpoint, advances
+/// strict `gmk_epoch + 1`, and avoids `WrapBlobKey` collision.
 #[test]
-fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
+fn quint_02_stolen_laptop_forward_rotate_owner_after_thief_checkpoint() {
     let mut fx = PenFixture::new_v2();
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let h1 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
+    let d_evil = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
 
     // seq 2: AddDevice(d2), seq 3: AddDevice(h1, is_host=true)
     let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
@@ -553,40 +555,30 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
     let e3 = fx.make_add_device(&fx.owner_sk, &h1, true, SigAlg::Ed25519);
     fx.state.apply_entry(e3, None).unwrap();
 
-    fx.state.advance_day(45);
-
-    // Thief steals laptop (holding owner_sk & d1) and kicks d2 (seq 4, gmk=2) and h1 (seq 5, gmk=3).
+    // Thief steals laptop (holding owner_sk & d1), kicks d2 (seq 4, gmk=2), and adds d_evil (seq 5).
     let (e4, thief_gmk2) = fx.make_revoke_device(&fx.owner_sk, d2.pk, SigAlg::Ed25519);
-    let thief_wrap_key_gmk2 = WrapBlobKey::new(fx.group_id, 1, 2, d2.pk);
+    let thief_wrap_key_gmk2 = WrapBlobKey::new(fx.group_id, 1, 2, h1.pk);
     fx.state.apply_entry(e4, None).unwrap();
     fx.gmk = thief_gmk2;
 
-    let (e5, thief_gmk3) = fx.make_revoke_device(&fx.owner_sk, h1.pk, SigAlg::Ed25519);
-    let thief_wrap_key_gmk3 = WrapBlobKey::new(fx.group_id, 1, 3, d2.pk);
+    let e5 = fx.make_add_device(&fx.owner_sk, &d_evil, true, SigAlg::Ed25519);
     fx.state.apply_entry(e5, None).unwrap();
-    fx.gmk = thief_gmk3;
 
-    // Quarantined honest devices still retain their pk_recovery pin!
+    // Quarantined device retains its pk_recovery pin.
     assert_eq!(
         fx.state.quarantined_pins().get(&d2.pk),
         Some(&fx.rec_bundle.pk_recovery)
     );
-    assert_eq!(
-        fx.state.quarantined_pins().get(&h1.pk),
-        Some(&fx.rec_bundle.pk_recovery)
-    );
 
-    // Thief emits a Checkpoint at seq 6 compacting seqs 2..=5.
+    // Thief emits a Checkpoint at seq 6 immediately compacting seqs 2..=5.
     let (thief_cp_entry, thief_cp_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::Ed25519);
     fx.state
         .apply_entry(thief_cp_entry, Some(thief_cp_blob))
         .unwrap();
     assert!(fx.state.checkpoint().is_some());
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(6));
     assert!(!fx.state.active_seqs().contains(&3));
-
-    // 10 days pass (still within 30-day retention window) and GC runs.
-    fx.state.advance_day(10);
-    fx.state.gc_expired_archive();
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 6]));
 
     // Victim enters ONLY the 24-word offline phrase on a new device, recovers sk_recovery + dk_recovery + GMK!
     let genesis_entry = fx.state.entry(1).unwrap().clone();
@@ -594,16 +586,18 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
     let (recovered, _recovered_gmk1) =
         recover_gmk_from_entries(&phrase, &genesis_entry, &genesis_entry).unwrap();
 
-    // Victim rotates owner to own2, rolling back to seq 3 and revoking stolen laptop d1!
+    // Victim rotates owner forward to own2 at seq 7, revoking stolen laptop d1 and d_evil!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let own2_pk = own2_sk.public_key();
-    let gmk4 = Gmk::generate().unwrap();
+    let gmk3 = Gmk::generate().unwrap();
     let new_owner_epoch = 2;
-    let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
-    assert_eq!(new_gmk_epoch, 4);
-    let kc4 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk4);
-    let rec_wrap4 = wrap_gmk(
-        &gmk4,
+    let new_gmk_epoch = fx.state.gmk_epoch() + 1;
+    assert_eq!(new_gmk_epoch, 3);
+    let head_seq = fx.state.head_seq();
+    let head_hash = fx.state.head_hash();
+    let kc3 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk3);
+    let rec_wrap3 = wrap_gmk(
+        &gmk3,
         &recovered.dk_recovery.public_key().unwrap(),
         &fx.group_id,
         new_owner_epoch,
@@ -611,12 +605,12 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
         &recovered.sk_recovery.public_key(),
     )
     .unwrap();
-    let dir4 = encrypt_directory(
-        &gmk4,
+    let dir3 = encrypt_directory(
+        &gmk3,
         &fx.group_id,
         new_owner_epoch,
         new_gmk_epoch,
-        4,
+        head_seq + 1,
         &recovered.sk_recovery.public_key(),
         &DirectorySnapshot::default(),
     )
@@ -624,12 +618,13 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
 
     let mut revoked_stolen = BTreeSet::new();
     revoked_stolen.insert(fx.d1.pk);
+    revoked_stolen.insert(d_evil.pk);
 
     let rotate_owner = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: 4, // rollback_to_seq (3) + 1
-        prev_hash: fx.state.entry_hash(3).unwrap(),
+        seq: head_seq + 1,
+        prev_hash: head_hash,
         owner_epoch: new_owner_epoch,
         recovery_epoch: 1,
         author: recovered.sk_recovery.public_key(),
@@ -640,12 +635,11 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
             new_owner_epoch,
             pk_owner_new: own2_pk,
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 3,
             revoked_device_pubkeys: revoked_stolen,
             gmk_epoch: new_gmk_epoch,
-            key_commit: kc4,
-            recovery_wrap: rec_wrap4,
-            directory: dir4,
+            key_commit: kc3,
+            recovery_wrap: rec_wrap3,
+            directory: dir3,
             ns1_rotate_sig: sign_acme_owner_rotate(
                 &recovered.sk_recovery,
                 &fx.group_id,
@@ -657,8 +651,8 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
                 fx.group_id,
                 new_owner_epoch,
                 1,
-                3,
-                *fx.state.entry_hash(3).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 test_now_unix(),
             )
             .unwrap(),
@@ -670,46 +664,46 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
 
     fx.state.apply_entry(rotate_owner.clone(), None).unwrap();
 
-    // Verify full rollback safety & recovery!
+    // Verify forward-only recovery safety & monotonic revocation!
+    assert_eq!(fx.state.head_seq(), 7);
     assert_eq!(fx.state.owner_epoch(), 2);
     assert_eq!(fx.state.pk_owner(), own2_pk);
-    assert!(fx.state.active_devices().contains_key(&d2.pk));
     assert!(fx.state.is_host_active(&h1.pk));
-    assert!(!fx.state.quarantined_pins().contains_key(&d2.pk));
-    assert!(!fx.state.quarantined_pins().contains_key(&h1.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d2.pk));
     assert!(fx.state.revoked_pubkeys().contains(&fx.d1.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d_evil.pk));
     assert!(!fx.state.active_devices().contains_key(&fx.d1.pk));
-    assert!(fx.state.checkpoint().is_none()); // Thief Checkpoint discarded!
-    assert_eq!(fx.state.gmk_epoch(), 4);
+    assert!(!fx.state.active_devices().contains_key(&d_evil.pk));
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(6)); // Checkpoint preserved intact!
+    assert_eq!(fx.state.gmk_epoch(), 3);
 
-    // Post-rollback WrapBlobKey non-collision check (Quint fix #3)!
-    let post_rollback_key = fx.state.wrap_blob_key_for(d2.pk);
+    // Post-rotation WrapBlobKey non-collision check!
+    let post_rotate_key = fx.state.wrap_blob_key_for(h1.pk);
     assert_eq!(
-        post_rollback_key,
-        WrapBlobKey::new(fx.group_id, 2, 4, d2.pk)
+        post_rotate_key,
+        WrapBlobKey::new(fx.group_id, 2, 3, h1.pk)
     );
-    assert_ne!(post_rollback_key, thief_wrap_key_gmk2);
-    assert_ne!(post_rollback_key, thief_wrap_key_gmk3);
+    assert_ne!(post_rotate_key, thief_wrap_key_gmk2);
     assert!(
         !fx.state
             .expected_wrap_blob_keys()
             .contains(&fx.state.wrap_blob_key_for(fx.d1.pk))
     );
 
-    // Verify restored d2 unwraps new GMK4 and 24-word phrase unwraps GMK4 from RotateOwner!
-    let d2_wrap4 = wrap_gmk(
-        &gmk4,
-        &d2.kp.public_key().unwrap(),
+    // Verify surviving h1 unwraps new GMK3 and 24-word phrase unwraps GMK3 from RotateOwner!
+    let h1_wrap3 = wrap_gmk(
+        &gmk3,
+        &h1.kp.public_key().unwrap(),
         &fx.group_id,
         2,
-        4,
-        &d2.pk,
+        3,
+        &h1.pk,
     )
     .unwrap();
-    let d2_unwrapped = unwrap_gmk(&d2_wrap4, &d2.kp, &fx.group_id, 2, 4, &d2.pk, &kc4).unwrap();
-    assert_eq!(d2_unwrapped, gmk4);
-    let (_, rec_gmk4) = recover_gmk_from_entries(&phrase, &genesis_entry, &rotate_owner).unwrap();
-    assert_eq!(rec_gmk4, gmk4);
+    let h1_unwrapped = unwrap_gmk(&h1_wrap3, &h1.kp, &fx.group_id, 2, 3, &h1.pk, &kc3).unwrap();
+    assert_eq!(h1_unwrapped, gmk3);
+    let (_, rec_gmk3) = recover_gmk_from_entries(&phrase, &genesis_entry, &rotate_owner).unwrap();
+    assert_eq!(rec_gmk3, gmk3);
 
     fx.state.check_invariants().unwrap();
 }
@@ -757,7 +751,7 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
     ));
     assert!(fx.state.is_frozen());
 
-    // RotateOwner unfreezes the pen and moves to owner_epoch = 2!
+    // Forward-only RotateOwner unfreezes the pen and moves to owner_epoch = 2 at seq 4!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 2, 2, &gmk2);
@@ -770,12 +764,14 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
         &fx.rec_bundle.pk_recovery,
     )
     .unwrap();
+    let head_seq = fx.state.head_seq();
+    let head_hash = fx.state.head_hash();
     let dir2 = encrypt_directory(
         &gmk2,
         &fx.group_id,
         2,
         2,
-        3,
+        head_seq + 1,
         &fx.rec_bundle.pk_recovery,
         &DirectorySnapshot::default(),
     )
@@ -785,8 +781,8 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
     let rotate = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: 3, // rb_seq = 2 -> seq = 3
-        prev_hash: fx.state.entry_hash(2).unwrap(),
+        seq: head_seq + 1,
+        prev_hash: head_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: fx.rec_bundle.pk_recovery,
@@ -797,7 +793,6 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: rev,
             gmk_epoch: 2,
             key_commit: kc2,
@@ -814,8 +809,8 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
                 fx.group_id,
                 2,
                 1,
-                2,
-                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 test_now_unix(),
             )
             .unwrap(),
@@ -860,8 +855,8 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
 }
 
 /// Quint Scenario 4 (`testEquivocationOnRotateRecoveryKeyStillRecoverableTest`):
-/// Equivocation at seq 3 (`RotateRecoveryKey`) cannot roll back to seq 2 (< `last_rec_rot_seq`),
-/// but CAN anchor directly at `rollback_to_seq = 3` via `prev_hash` pinning!
+/// Equivocation at seq 3 (`RotateRecoveryKey`) rejects non-forward `RotateOwner` at `seq = 3`,
+/// and ALWAYS unfreezes via forward-only `RotateOwner` at `seq = 4` (`prev_hash = hash(3)`).
 #[test]
 fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     let mut fx = PenFixture::new_v2();
@@ -990,7 +985,7 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     let mut rev = BTreeSet::new();
     rev.insert(fx.d1.pk);
 
-    // Attempt rollback to seq 2 (before RotateRecoveryKey at seq 3) -> REJECTED!
+    // Attempt non-forward RotateOwner at seq 3 (prev_hash = hash(2)) -> REJECTED!
     let bad_rb2 = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1006,7 +1001,6 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: rev.clone(),
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1039,7 +1033,7 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
     ));
     assert!(fx.state.is_frozen());
 
-    // Pin directly at seq 3 (prev_hash = hash(3), seq = 4) -> SUCCEEDS!
+    // Forward-only RotateOwner at seq 4 (prev_hash = hash(3)) -> SUCCEEDS!
     let good_pin3 = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1055,7 +1049,6 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 3,
             revoked_device_pubkeys: rev,
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1213,11 +1206,11 @@ fn quint_05_unauthorized_grant_and_dns_scope_hijack_rejected() {
     fx.state.check_invariants().unwrap();
 }
 
-/// Quint Scenario 6 (`testAlgFloorDowngradeRelinkAndRetentionExpiryTest`):
+/// Quint Scenario 6 (D-106 `testAlgFloorDowngradeRelinkAndCompactionTest`):
 /// `RaiseAlgFloor` recovery-lockout guard + weak-key/sig rejection + Owner-only `Relink` +
-/// 30-day retention expiry + monotonic algorithm floor carry-forward across `RotateOwner`.
+/// immediate compaction + monotonic algorithm floor carry-forward across forward-only `RotateOwner`.
 #[test]
-fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
+fn quint_06_alg_floor_downgrade_relink_and_compaction() {
     let verifier = TestAgilityVerifier;
     // Active owner & recovery keys support tier 2; initial floor is tier 1.
     let mut fx = PenFixture::new_with_algs(
@@ -1349,8 +1342,14 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
     assert!(fx.state.revoked_pubkeys().contains(&h1.pk));
     assert!(fx.state.is_host_active(&h2.pk));
 
-    // Also test rolling back BEFORE RaiseAlgFloor (seq 2, still retained before GC!) carries forward floor=2!
-    let mut clone_before_gc = fx.state.clone();
+    // seq 5: EmitCheckpoint immediately compacts seqs 2..=4 while preserving floor=2!
+    let seq2_hash = fx.state.entry_hash(2).unwrap();
+    let (cp_entry, cp_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::HybridEd25519MlDsa65);
+    fx.state
+        .apply_entry_with_verifier(cp_entry, Some(cp_blob), &verifier)
+        .unwrap();
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 5]));
+
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk3 = Gmk::generate().unwrap();
     let kc3 = compute_key_commit(&fx.group_id, 2, 3, &gmk3);
@@ -1363,6 +1362,10 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
         &fx.rec_bundle.pk_recovery,
     )
     .unwrap();
+    let mut rev_d1 = BTreeSet::new();
+    rev_d1.insert(fx.d1.pk);
+
+    // Non-forward RotateOwner attempting to branch from compacted seq 2 -> REJECTED!
     let dir3 = encrypt_directory(
         &gmk3,
         &fx.group_id,
@@ -1373,13 +1376,11 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
-    let mut rev_d1 = BTreeSet::new();
-    rev_d1.insert(fx.d1.pk);
-    let rb_to_2 = UnsignedLogEntry {
+    let bad_non_forward = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
         seq: 3,
-        prev_hash: fx.state.entry_hash(2).unwrap(),
+        prev_hash: seq2_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: fx.rec_bundle.pk_recovery,
@@ -1390,7 +1391,6 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::HybridEd25519MlDsa65,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: rev_d1.clone(),
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1408,7 +1408,7 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 2,
                 1,
                 2,
-                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                *seq2_hash.as_bytes(),
                 test_now_unix(),
             )
             .unwrap(),
@@ -1417,27 +1417,13 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
     }
     .sign(&fx.rec_bundle.sk_recovery)
     .unwrap();
-    clone_before_gc
-        .apply_entry_with_verifier(rb_to_2.clone(), None, &verifier)
-        .unwrap();
-    // Floor MUST NOT downgrade to 1 even though snap(2) had floor=1!
-    assert_eq!(clone_before_gc.min_sig_alg(), SigAlg::HybridEd25519MlDsa65);
-    assert_eq!(clone_before_gc.min_wrap_alg(), WrapAlg::ReservedHybridTier2);
-    clone_before_gc.check_invariants().unwrap();
-
-    // seq 5: EmitCheckpoint -> advance 31 days -> GC -> rollback to expired seq 2 REJECTED -> seq 5 SUCCEEDS!
-    let (cp_entry, cp_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::HybridEd25519MlDsa65);
-    fx.state
-        .apply_entry_with_verifier(cp_entry, Some(cp_blob), &verifier)
-        .unwrap();
-    fx.state.advance_day(31);
-    fx.state.gc_expired_archive();
-
     assert!(matches!(
-        fx.state.apply_entry_with_verifier(rb_to_2, None, &verifier),
+        fx.state
+            .apply_entry_with_verifier(bad_non_forward, None, &verifier),
         Err(DagError::RollbackRejected(_))
     ));
 
+    // Forward-only RotateOwner at seq 6 -> SUCCEEDS and carries forward floor=2!
     let dir_at_6 = encrypt_directory(
         &gmk3,
         &fx.group_id,
@@ -1448,11 +1434,11 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
-    let rb_to_5 = UnsignedLogEntry {
+    let forward_ro = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
         seq: 6,
-        prev_hash: fx.state.entry_hash(5).unwrap(),
+        prev_hash: fx.state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
         author: fx.rec_bundle.pk_recovery,
@@ -1463,7 +1449,6 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::HybridEd25519MlDsa65,
-            rollback_to_seq: 5,
             revoked_device_pubkeys: rev_d1,
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1481,7 +1466,7 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 2,
                 1,
                 5,
-                *fx.state.entry_hash(5).unwrap().as_bytes(),
+                *fx.state.head_hash().as_bytes(),
                 test_now_unix(),
             )
             .unwrap(),
@@ -1491,26 +1476,27 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
     .sign(&fx.rec_bundle.sk_recovery)
     .unwrap();
     fx.state
-        .apply_entry_with_verifier(rb_to_5, None, &verifier)
+        .apply_entry_with_verifier(forward_ro, None, &verifier)
         .unwrap();
     assert_eq!(fx.state.owner_epoch(), 2);
     assert_eq!(fx.state.min_sig_alg(), SigAlg::HybridEd25519MlDsa65);
+    assert_eq!(fx.state.min_wrap_alg(), WrapAlg::ReservedHybridTier2);
     fx.state.check_invariants().unwrap();
 }
 
-/// Quint Scenario 7 (`testRotateOwnerNeverResurrectsGcCheckpointTest`):
-/// Reconstructibility guard rejects rolling back to a spine `RotateRecoveryKey` at seq 3
-/// whose snapshot depends on a >30d GC'd Checkpoint #1 at seq 2, while allowing pinning
-/// directly at finalized Checkpoint #2 at seq 4!
+/// Quint Scenario 7 (D-106 `testImmediateCompactionAndForwardRotateOwnerAfterFreezeTest`):
+/// Checkpoint #2 immediately compacts Checkpoint #1 at seq 2 (while preserving spine seqs `{1, 3}`),
+/// active-owner equivocation at seq 4 freezes the pen, non-forward `RotateOwner` at seq 4 is
+/// rejected, and forward-only `RotateOwner` at seq 5 unfreezes while preserving Checkpoint #2!
 #[test]
-fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
+fn quint_07_immediate_compaction_and_forward_rotate_owner_after_freeze() {
     let mut fx = PenFixture::new_v2();
 
     // seq 2: EmitCheckpoint #1
     let (cp1_entry, cp1_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::Ed25519);
     fx.state.apply_entry(cp1_entry, Some(cp1_blob)).unwrap();
 
-    // seq 3: RotateRecoveryKey -> rec2 (spine op; snap[3] references cp1 at seq 2)
+    // seq 3: RotateRecoveryKey -> rec2 (spine op)
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 1, 2, &gmk2);
@@ -1580,16 +1566,11 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     .unwrap();
     fx.state.apply_entry(rot_rec, None).unwrap();
 
-    // seq 4: EmitCheckpoint #2 (compacts seq 2!)
+    // seq 4: EmitCheckpoint #2 (immediately compacts seq 2!)
     let (cp2_entry, cp2_blob) = fx.make_checkpoint(&fx.owner_sk, SigAlg::Ed25519);
     fx.state.apply_entry(cp2_entry, Some(cp2_blob)).unwrap();
-
-    // Advance 42 days (>30d) and run GC -> seq 2 snapshot is purged!
-    fx.state.advance_day(42);
-    fx.state.gc_expired_archive();
-    assert!(!fx.state.has_snapshot(2));
-    assert!(fx.state.has_snapshot(3)); // spine op retained
-    assert!(fx.state.has_snapshot(4)); // active Checkpoint #2 retained
+    assert!(!fx.state.active_seqs().contains(&2));
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 3, 4]));
 
     // Active owner equivocates at seq 4 -> pen frozen with equiv_seq = 4.
     let equiv_at_4 = UnsignedLogEntry {
@@ -1642,7 +1623,7 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     let mut rev_d1 = BTreeSet::new();
     rev_d1.insert(fx.d1.pk);
 
-    // Rolling back to seq 3 would resurrect GC'd Checkpoint #1 at seq 2 -> REJECTED!
+    // Non-forward RotateOwner attempting to branch at seq 3 -> REJECTED!
     let bad_rb3 = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1658,7 +1639,6 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 3,
             revoked_device_pubkeys: rev_d1.clone(),
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1691,7 +1671,7 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     ));
     assert!(fx.state.is_frozen());
 
-    // Pinning canonical finalized Checkpoint #2 at seq 4 -> SUCCEEDS!
+    // Forward-only RotateOwner at seq 5 (prev_hash = hash(4)) -> SUCCEEDS and preserves cp2!
     let dir5 = encrypt_directory(
         &gmk3,
         &fx.group_id,
@@ -1717,7 +1697,6 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 4,
             revoked_device_pubkeys: rev_d1,
             gmk_epoch: 3,
             key_commit: kc3,
@@ -1747,6 +1726,7 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
     fx.state.apply_entry(good_pin4, None).unwrap();
     assert!(!fx.state.is_frozen());
     assert_eq!(fx.state.owner_epoch(), 2);
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(4));
 
     // EmitCheckpoint #3 by own2 succeeds and all invariants hold!
     let (cp3_entry, cp3_blob) = fx.make_checkpoint(&own2_sk, SigAlg::Ed25519);
@@ -1934,7 +1914,7 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
     )
     .unwrap();
 
-    // Non-monotonic gmk_epoch = 1 (must be max_seen_gmk_epoch + 1 = 2)!
+    // Non-monotonic gmk_epoch = 1 (must be gmk_epoch + 1 = 2)!
     let non_mono_ro = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1950,7 +1930,6 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 1,
             key_commit: kc_bad,
@@ -1998,7 +1977,6 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc_bad,
@@ -2046,7 +2024,6 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc_bad,
@@ -2158,7 +2135,7 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
         )
         .expect("active root grant succeeds");
 
-    // Roll back before e3 (to seq 2) via RotateOwner.
+    // Forward-only RotateOwner at seq 4 wipes `root_g` (moves to revoked_grants & retains in ever_grants).
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 2, 2, &gmk2);
@@ -2171,21 +2148,23 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
         &fx.rec_bundle.pk_recovery,
     )
     .unwrap();
+    let head_seq = fx.state.head_seq();
+    let head_hash = fx.state.head_hash();
     let dir2 = encrypt_directory(
         &gmk2,
         &fx.group_id,
         2,
         2,
-        3,
+        head_seq + 1,
         &fx.rec_bundle.pk_recovery,
         &DirectorySnapshot::default(),
     )
     .unwrap();
-    let rb_ro = UnsignedLogEntry {
+    let fwd_ro = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: 3,
-        prev_hash: fx.state.entry_hash(2).unwrap(),
+        seq: head_seq + 1,
+        prev_hash: head_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: fx.rec_bundle.pk_recovery,
@@ -2196,7 +2175,6 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc2,
@@ -2213,8 +2191,8 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
                 fx.group_id,
                 2,
                 1,
-                2,
-                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 test_now_unix(),
             )
             .unwrap(),
@@ -2223,9 +2201,11 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
     }
     .sign(&fx.rec_bundle.sk_recovery)
     .unwrap();
-    fx.state.apply_entry(rb_ro, None).unwrap();
+    fx.state.apply_entry(fwd_ro, None).unwrap();
+    assert!(fx.state.active_grants().is_empty());
+    assert!(fx.state.revoked_grants().contains(&root_g));
 
-    // Replaying rolled-back `root_g` MUST be rejected (`ever_grants` preserved across rollback)!
+    // Replaying wiped `root_g` MUST be rejected (`ever_grants` + `revoked_grants` monotonic)!
     let replay_grant = fx.sign_next(
         &own2_sk,
         SigAlg::Ed25519,
@@ -2438,7 +2418,7 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
 
     // Atomic batch RevokeDevice(d2 + d3) in one GMK rotation, then reject revoking last device d1.
     let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+    let new_gmk_epoch = fx.state.gmk_epoch() + 1;
     let kc = compute_key_commit(
         &fx.group_id,
         fx.state.owner_epoch(),
@@ -2864,11 +2844,11 @@ fn quint_d100_delete_pen_cancel_by_recovery() {
     fx.state.check_invariants().unwrap();
 }
 
-/// Quint D-100 (`testDeletePenRollbackByRotateOwnerTest`):
-/// `RotateOwner` rejects rolling back onto a `pending_delete` snapshot and succeeds on an
-/// earlier snapshot, clearing `pending_delete`.
+/// Quint D-100 (D-106 `testDeletePenCancelledByForwardRotateOwnerTest`):
+/// Forward-only `RotateOwner` appends strictly at `head_seq + 1` even while `pending_delete` is
+/// active, unconditionally clearing `pending_delete` and rejecting non-forward `seq`.
 #[test]
-fn quint_d100_delete_pen_rollback_by_rotate_owner() {
+fn quint_d100_delete_pen_cancelled_by_forward_rotate_owner() {
     let mut fx = PenFixture::new_v2();
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
@@ -2886,12 +2866,12 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
     fx.state.apply_entry(e3, None).unwrap();
     assert!(fx.state.is_pending_delete());
 
-    let make_rotate = |fx: &PenFixture, rb_seq: u64| {
+    let make_rotate = |fx: &PenFixture, parent_seq: u64| {
         let own2_sk = Ed25519SecretKey::generate().unwrap();
         let own2_pk = own2_sk.public_key();
         let gmk2 = Gmk::generate().unwrap();
         let new_owner_epoch = fx.state.owner_epoch() + 1;
-        let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+        let new_gmk_epoch = fx.state.gmk_epoch() + 1;
         let kc2 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk2);
         let rec_wrap2 = wrap_gmk(
             &gmk2,
@@ -2907,7 +2887,7 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
             &fx.group_id,
             new_owner_epoch,
             new_gmk_epoch,
-            rb_seq + 1,
+            parent_seq + 1,
             &fx.rec_bundle.pk_recovery,
             &DirectorySnapshot::default(),
         )
@@ -2917,8 +2897,8 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
         UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: fx.group_id,
-            seq: rb_seq + 1,
-            prev_hash: fx.state.entry_hash(rb_seq).unwrap(),
+            seq: parent_seq + 1,
+            prev_hash: fx.state.entry_hash(parent_seq).unwrap(),
             owner_epoch: new_owner_epoch,
             recovery_epoch: fx.state.recovery_epoch(),
             author: fx.rec_bundle.pk_recovery,
@@ -2929,7 +2909,6 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
                 new_owner_epoch,
                 pk_owner_new: own2_pk,
                 pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq: rb_seq,
                 revoked_device_pubkeys: rev,
                 gmk_epoch: new_gmk_epoch,
                 key_commit: kc2,
@@ -2946,8 +2925,8 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
                     fx.group_id,
                     new_owner_epoch,
                     fx.state.recovery_epoch(),
-                    rb_seq,
-                    *fx.state.entry_hash(rb_seq).unwrap().as_bytes(),
+                    parent_seq,
+                    *fx.state.entry_hash(parent_seq).unwrap().as_bytes(),
                     test_now_unix(),
                 )
                 .unwrap(),
@@ -2958,20 +2937,21 @@ fn quint_d100_delete_pen_rollback_by_rotate_owner() {
         .unwrap()
     };
 
-    // Rolling back to seq 3 (pending-delete snapshot) MUST be rejected.
-    let bad_rb = make_rotate(&fx, 3);
+    // Non-forward RotateOwner attempting seq = 3 (parent_seq = 2) MUST be rejected.
+    let bad_non_forward = make_rotate(&fx, 2);
     assert!(matches!(
-        fx.state.apply_entry(bad_rb, None),
+        fx.state.apply_entry(bad_non_forward, None),
         Err(DagError::RollbackRejected(_))
     ));
     assert!(fx.state.is_pending_delete());
 
-    // Rolling back to seq 2 (pre-delete snapshot) succeeds and clears pending_delete.
-    let ok_rb = make_rotate(&fx, 2);
-    fx.state.apply_entry(ok_rb, None).unwrap();
+    // Forward-only RotateOwner at seq = 4 (parent_seq = 3) succeeds and clears pending_delete!
+    let ok_forward = make_rotate(&fx, 3);
+    fx.state.apply_entry(ok_forward, None).unwrap();
     assert!(!fx.state.is_pending_delete());
     assert_eq!(fx.state.pending_delete_seq(), None);
     assert_eq!(fx.state.pending_delete_requested_at_unix(), None);
+    assert_eq!(fx.state.head_seq(), 4);
     assert_eq!(fx.state.owner_epoch(), 2);
     assert!(fx.state.active_devices().contains_key(&d2.pk));
     assert!(fx.state.revoked_pubkeys().contains(&fx.d1.pk));
@@ -3084,10 +3064,10 @@ fn quint_d100_self_revoke_device_last_device_and_auth() {
     ));
 }
 
-/// Verifies `reconstruct_snapshot_at` replays `DeletePen`, `CancelDelete`, and
-/// `SelfRevokeDevice` accurately after hot-cache snapshot eviction.
+/// Verifies immediate checkpoint compaction across `DeletePen`, `CancelDelete`, and
+/// `SelfRevokeDevice`, followed by forward-only `RotateOwner` and cold-start equivalence.
 #[test]
-fn quint_d100_snapshot_reconstruction_across_delete_and_self_revoke() {
+fn quint_d100_compaction_and_forward_rotate_owner_across_delete_and_self_revoke() {
     let mut fx = PenFixture::new_v2();
     let d2 = TestDevice::new(SigAlg::Ed25519, WrapAlg::X25519MlKem768);
     let e2 = fx.make_add_device(&fx.owner_sk, &d2, false, SigAlg::Ed25519);
@@ -3127,7 +3107,8 @@ fn quint_d100_snapshot_reconstruction_across_delete_and_self_revoke() {
     );
     fx.state.apply_entry(e5, None).unwrap();
 
-    // Push > MAX_IN_MEMORY_SNAPSHOTS checkpoints so seqs 3, 4, 5 are evicted from hot cache.
+    // Push 70 EmitCheckpoints; every EmitCheckpoint immediately compacts older non-spine entries.
+    let mut last_cp = None;
     for _ in 0..70 {
         let blob = fx.state.build_checkpoint_blob().unwrap();
         let entry = fx.sign_next(
@@ -3138,92 +3119,104 @@ fn quint_d100_snapshot_reconstruction_across_delete_and_self_revoke() {
                 checkpoint_blob_hash: blob.blob_hash().unwrap(),
             }),
         );
-        fx.state.apply_entry(entry, Some(blob)).unwrap();
+        fx.state.apply_entry(entry.clone(), Some(blob.clone())).unwrap();
+        assert_eq!(fx.state.active_seqs().len(), 2);
+        last_cp = Some((entry, blob));
     }
-    assert!(!fx.state.has_snapshot(3));
-    assert!(!fx.state.has_snapshot(4));
-    assert!(!fx.state.has_snapshot(5));
+    let (last_cp_entry, last_cp_blob) = last_cp.unwrap();
+    assert!(!fx.state.active_seqs().contains(&3));
+    assert!(!fx.state.active_seqs().contains(&4));
+    assert!(!fx.state.active_seqs().contains(&5));
 
-    let make_rotate = |fx: &PenFixture, rb_seq: u64| {
-        let own2_sk = Ed25519SecretKey::generate().unwrap();
-        let own2_pk = own2_sk.public_key();
-        let gmk2 = Gmk::generate().unwrap();
-        let new_owner_epoch = fx.state.owner_epoch() + 1;
-        let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
-        let kc2 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk2);
-        let rec_wrap2 = wrap_gmk(
-            &gmk2,
-            fx.state.ek_recovery(),
-            &fx.group_id,
+    let own2_sk = Ed25519SecretKey::generate().unwrap();
+    let own2_pk = own2_sk.public_key();
+    let gmk2 = Gmk::generate().unwrap();
+    let new_owner_epoch = fx.state.owner_epoch() + 1;
+    let new_gmk_epoch = fx.state.gmk_epoch() + 1;
+    let head_seq = fx.state.head_seq();
+    let head_hash = fx.state.head_hash();
+    let kc2 = compute_key_commit(&fx.group_id, new_owner_epoch, new_gmk_epoch, &gmk2);
+    let rec_wrap2 = wrap_gmk(
+        &gmk2,
+        fx.state.ek_recovery(),
+        &fx.group_id,
+        new_owner_epoch,
+        new_gmk_epoch,
+        &fx.rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let dir2 = encrypt_directory(
+        &gmk2,
+        &fx.group_id,
+        new_owner_epoch,
+        new_gmk_epoch,
+        head_seq + 1,
+        &fx.rec_bundle.pk_recovery,
+        &DirectorySnapshot::default(),
+    )
+    .unwrap();
+    let ro = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: head_seq + 1,
+        prev_hash: head_hash,
+        owner_epoch: new_owner_epoch,
+        recovery_epoch: fx.state.recovery_epoch(),
+        author: fx.rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
             new_owner_epoch,
-            new_gmk_epoch,
-            &fx.rec_bundle.pk_recovery,
-        )
-        .unwrap();
-        let dir2 = encrypt_directory(
-            &gmk2,
-            &fx.group_id,
-            new_owner_epoch,
-            new_gmk_epoch,
-            rb_seq + 1,
-            &fx.rec_bundle.pk_recovery,
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-        UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: fx.group_id,
-            seq: rb_seq + 1,
-            prev_hash: fx.state.entry_hash(rb_seq).unwrap(),
-            owner_epoch: new_owner_epoch,
-            recovery_epoch: fx.state.recovery_epoch(),
-            author: fx.rec_bundle.pk_recovery,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            pk_owner_new: own2_pk,
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: new_gmk_epoch,
+            key_commit: kc2,
+            recovery_wrap: rec_wrap2,
+            directory: dir2,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.rec_bundle.sk_recovery,
+                &fx.group_id,
                 new_owner_epoch,
-                pk_owner_new: own2_pk,
-                pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq: rb_seq,
-                revoked_device_pubkeys: BTreeSet::new(),
-                gmk_epoch: new_gmk_epoch,
-                key_commit: kc2,
-                recovery_wrap: rec_wrap2,
-                directory: dir2,
-                ns1_rotate_sig: sign_acme_owner_rotate(
-                    &fx.rec_bundle.sk_recovery,
-                    &fx.group_id,
-                    new_owner_epoch,
-                    &own2_pk,
-                ),
-                freshness_attestation: sign_epoch_freshness_attestation(
-                    &fx.rec_bundle.sk_recovery,
-                    fx.group_id,
-                    new_owner_epoch,
-                    fx.state.recovery_epoch(),
-                    rb_seq,
-                    *fx.state.entry_hash(rb_seq).unwrap().as_bytes(),
-                    test_now_unix(),
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&fx.rec_bundle.sk_recovery)
-        .unwrap()
-    };
+                &own2_pk,
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                new_owner_epoch,
+                fx.state.recovery_epoch(),
+                head_seq,
+                *head_hash.as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&fx.rec_bundle.sk_recovery)
+    .unwrap();
 
-    // Reconstructed seq 3 MUST be recognized as pending_delete and rejected.
-    assert!(matches!(
-        fx.state.apply_entry(make_rotate(&fx, 3), None),
-        Err(DagError::RollbackRejected(_))
-    ));
-    // Reconstructed seq 5 replays DeletePen -> CancelDelete -> SelfRevokeDevice(d2),
-    // so d2 MUST be revoked and pending_delete MUST be false.
-    fx.state.apply_entry(make_rotate(&fx, 5), None).unwrap();
+    fx.state.apply_entry(ro.clone(), None).unwrap();
     assert!(!fx.state.is_pending_delete());
     assert!(!fx.state.active_devices().contains_key(&d2.pk));
     assert!(fx.state.revoked_pubkeys().contains(&d2.pk));
     fx.state.check_invariants().unwrap();
+
+    // Cold-start from [genesis] + latest checkpoint + [ro] matches live state!
+    let genesis_entry = fx.state.entry(1).unwrap().clone();
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[genesis_entry],
+        Some(&last_cp_entry),
+        Some(&last_cp_blob),
+        &fx.state.genesis_hash(),
+        &fx.state.genesis_pk_owner(),
+        2,
+        &[(ro, None)],
+    )
+    .unwrap();
+    assert_eq!(cold.head_hash(), fx.state.head_hash());
+    assert_eq!(cold.revoked_pubkeys(), fx.state.revoked_pubkeys());
+    assert_eq!(cold.active_seqs(), fx.state.active_seqs());
+    cold.check_invariants().unwrap();
 }

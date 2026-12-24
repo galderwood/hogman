@@ -347,3 +347,164 @@ async fn swinherd_4322_12_plaintext_http_relay_urls_refused_by_default() {
     assert_eq!(ep2.allowed_relay_urls(), vec![http_relay2]);
     mgr.deactivate_pen(&pen_id).await;
 }
+
+#[tokio::test]
+async fn cli3_concurrent_duplicate_activate_returns_single_endpoint_and_clean_shutdown() {
+    ensure_crypto_provider();
+    let mgr = Arc::new(PenEndpointManager::new());
+    let pen_id = [0xA1u8; 32];
+    let relay = Url::parse("https://relay-1.example.com").unwrap();
+
+    let make_cfg = || {
+        let mut cfg = PenEndpointConfig::new(pen_id, [0x11u8; 32], vec![relay.clone()]);
+        cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg
+    };
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mgr = Arc::clone(&mgr);
+        let barrier = Arc::clone(&barrier);
+        let cfg = make_cfg();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            mgr.activate_pen(cfg).await.expect("activate pen")
+        }));
+    }
+
+    let mut eps = Vec::with_capacity(4);
+    for h in handles {
+        eps.push(h.await.expect("join activate task"));
+    }
+    for ep in &eps[1..] {
+        assert!(
+            Arc::ptr_eq(&eps[0], ep),
+            "concurrent duplicate activate_pen calls must return the same single endpoint"
+        );
+    }
+    assert_eq!(mgr.active_pen_ids(), vec![pen_id]);
+
+    assert!(mgr.deactivate_pen(&pen_id).await);
+    assert!(mgr.get_active(&pen_id).is_none());
+    assert!(mgr.active_pen_ids().is_empty());
+    assert!(
+        eps[0].endpoint().is_closed(),
+        "deactivated endpoint must be closed"
+    );
+    assert_eq!(
+        mgr.pen_lock_count(),
+        0,
+        "per-pen lock map must have zero leaked entries after quiescence"
+    );
+}
+
+#[tokio::test]
+async fn cli3_concurrent_activate_and_deactivate_never_leaks_endpoints() {
+    ensure_crypto_provider();
+    let mgr = Arc::new(PenEndpointManager::new());
+    let pen_id = [0xB2u8; 32];
+    let relay = Url::parse("https://relay-1.example.com").unwrap();
+
+    let make_cfg = || {
+        let mut cfg = PenEndpointConfig::new(pen_id, [0x22u8; 32], vec![relay.clone()]);
+        cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg
+    };
+
+    // Case 1 (post-teardown leak): pause `activate_pen #1` mid-bind, then start `deactivate_pen`.
+    // `deactivate_pen` MUST wait for `activate_pen #1` (not return early while bind is in flight)
+    // and then shut it down so `get_active(&pen_id) == None` and `ep1.is_closed()`.
+    {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mgr1 = Arc::clone(&mgr);
+        let cfg1 = make_cfg();
+        let t_act1 = tokio::spawn(async move {
+            mgr1.activate_pen_paused(cfg1, entered_tx, release_rx)
+                .await
+                .expect("activate 1")
+        });
+        entered_rx.await.expect("activate 1 entered bind window");
+
+        let mgr_deact = Arc::clone(&mgr);
+        let mut t_deact = tokio::spawn(async move { mgr_deact.deactivate_pen(&pen_id).await });
+        // While `activate 1` is still mid-bind, `deactivate_pen` MUST remain parked on the
+        // per-pen lock (never slipping past while `bind_internal` is in flight!).
+        tokio::select! {
+            biased;
+            res = &mut t_deact => {
+                panic!("deactivate_pen returned early while activate_pen was mid-bind: {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        let _ = release_tx.send(());
+        let ep1 = t_act1.await.expect("join activate 1");
+        let deactivated = t_deact.await.expect("join deactivate");
+        assert!(deactivated, "deactivate_pen must deactivate ep1 after bind");
+        assert!(
+            mgr.get_active(&pen_id).is_none(),
+            "get_active must be None after concurrent deactivate_pen (no post-teardown leak)"
+        );
+        assert!(
+            ep1.endpoint().is_closed(),
+            "ep1 must be closed after serialized deactivate_pen"
+        );
+        assert_eq!(mgr.pen_lock_count(), 0);
+    }
+
+    // Case 2 (duplicate same-EndpointId displacement leak): pause `activate 1` mid-bind, then
+    // queue BOTH `deactivate_pen` AND `activate 2` while `activate 1` is paused.
+    // All three must serialize cleanly; after final `deactivate_pen`, BOTH `ep1` and `ep2` must
+    // be closed, `get_active == None`, and zero lock entries remain.
+    {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mgr1 = Arc::clone(&mgr);
+        let cfg1 = make_cfg();
+        let t_act1 = tokio::spawn(async move {
+            mgr1.activate_pen_paused(cfg1, entered_tx, release_rx)
+                .await
+                .expect("activate 1")
+        });
+        entered_rx.await.expect("activate 1 entered bind window");
+
+        let mgr_deact = Arc::clone(&mgr);
+        let t_deact = tokio::spawn(async move { mgr_deact.deactivate_pen(&pen_id).await });
+        tokio::task::yield_now().await;
+
+        let mgr_act2 = Arc::clone(&mgr);
+        let cfg2 = make_cfg();
+        let t_act2 =
+            tokio::spawn(async move { mgr_act2.activate_pen(cfg2).await.expect("activate 2") });
+        tokio::task::yield_now().await;
+
+        let _ = release_tx.send(());
+        let ep1 = t_act1.await.expect("join activate 1");
+        let _ = t_deact.await.expect("join deactivate");
+        let ep2 = t_act2.await.expect("join activate 2");
+
+        let _ = mgr.deactivate_pen(&pen_id).await;
+        assert!(
+            mgr.get_active(&pen_id).is_none(),
+            "get_active must be None after final deactivate_pen"
+        );
+        assert!(mgr.active_pen_ids().is_empty());
+        assert!(
+            ep1.endpoint().is_closed(),
+            "first activated endpoint must be closed (no displaced leak)"
+        );
+        assert!(
+            ep2.endpoint().is_closed(),
+            "second activated endpoint must be closed (no displaced leak)"
+        );
+        assert_eq!(mgr.pen_lock_count(), 0);
+    }
+}

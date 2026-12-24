@@ -227,7 +227,7 @@ impl AuthorityState {
         let mut retired_rec_pks = BTreeSet::new();
         let mut retired_rec_eks = BTreeSet::new();
         let mut last_rec_rot_seq = 1u64;
-        let mut cur_max_seen_gmk_epoch = 1u64;
+        let mut cur_gmk_epoch = 1u64;
         let mut cur_freshness_attestation = genesis_state.latest_freshness_attestation.clone();
 
         let mut entries = genesis_state.entries;
@@ -236,7 +236,6 @@ impl AuthorityState {
         let mut entry_gmk_epochs = genesis_state.entry_gmk_epochs;
         let mut entry_floors = genesis_state.entry_floors;
         let mut active_seqs = genesis_state.active_seqs;
-        let snapshots = genesis_state.snapshots;
 
         let mut last_spine_seq = 1u64;
         let mut last_spine_hash = genesis_hash;
@@ -322,26 +321,14 @@ impl AuthorityState {
                     }
                     op.pk_owner_new.validate()?;
                     op.recovery_wrap.eph_x25519_pk.validate()?;
-                    if op.directory.ciphertext.len() < 16 {
-                        return Err(DagError::Crypto(
-                            "spine RotateOwner EncryptedDirectory ciphertext shorter than Poly1305 tag"
-                                .to_owned(),
-                        ));
-                    }
-                    let expected_ro_seq = checked_next(op.rollback_to_seq, "rollback_to_seq")?;
-                    if op.rollback_to_seq < last_owner_rot_seq
-                        || op.rollback_to_seq < last_rec_rot_seq
-                        || entry.body.seq != expected_ro_seq
-                    {
+                    op.directory.validate()?;
+                    let min_gmk_epoch = checked_next(cur_gmk_epoch, "gmk_epoch")?;
+                    let max_gmk_epoch = cur_gmk_epoch
+                        .saturating_add(entry.body.seq.saturating_sub(last_spine_seq));
+                    if op.gmk_epoch < min_gmk_epoch || op.gmk_epoch > max_gmk_epoch {
                         return Err(DagError::RollbackRejected(format!(
-                            "spine RotateOwner seq/rollback_to_seq invalid at seq {}",
-                            entry.body.seq
-                        )));
-                    }
-                    if op.gmk_epoch <= cur_max_seen_gmk_epoch {
-                        return Err(DagError::RollbackRejected(format!(
-                            "spine RotateOwner gmk_epoch {} must exceed {}",
-                            op.gmk_epoch, cur_max_seen_gmk_epoch
+                            "spine RotateOwner gmk_epoch {} out of valid range {min_gmk_epoch}..={max_gmk_epoch}",
+                            op.gmk_epoch
                         )));
                     }
                     verify_acme_owner_rotate(
@@ -356,7 +343,7 @@ impl AuthorityState {
                         &group_id,
                         op.new_owner_epoch,
                         cur_recovery_epoch,
-                        op.rollback_to_seq,
+                        entry.body.seq.saturating_sub(1),
                         entry.body.prev_hash.as_bytes(),
                         &op.freshness_attestation,
                     )?;
@@ -373,7 +360,7 @@ impl AuthorityState {
                         recovery_sig: op.ns1_rotate_sig,
                     });
                     last_owner_rot_seq = entry.body.seq;
-                    cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_gmk_epoch = op.gmk_epoch;
                     cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
@@ -442,16 +429,14 @@ impl AuthorityState {
                                 .to_owned(),
                         ));
                     }
-                    if op.directory.ciphertext.len() < 16 {
-                        return Err(DagError::Crypto(
-                            "spine RotateRecoveryKey EncryptedDirectory ciphertext shorter than Poly1305 tag"
-                                .to_owned(),
-                        ));
-                    }
-                    if op.gmk_epoch <= cur_max_seen_gmk_epoch {
+                    op.directory.validate()?;
+                    let min_gmk_epoch = checked_next(cur_gmk_epoch, "gmk_epoch")?;
+                    let max_gmk_epoch = cur_gmk_epoch
+                        .saturating_add(entry.body.seq.saturating_sub(last_spine_seq));
+                    if op.gmk_epoch < min_gmk_epoch || op.gmk_epoch > max_gmk_epoch {
                         return Err(DagError::InvalidLog(format!(
-                            "spine RotateRecoveryKey gmk_epoch {} must exceed {}",
-                            op.gmk_epoch, cur_max_seen_gmk_epoch
+                            "spine RotateRecoveryKey gmk_epoch {} out of valid range {min_gmk_epoch}..={max_gmk_epoch}",
+                            op.gmk_epoch
                         )));
                     }
                     verify_acme_recovery_rotate(
@@ -489,7 +474,7 @@ impl AuthorityState {
                         old_recovery_sig: op.ns1_recovery_rotate_old_sig,
                     });
                     last_rec_rot_seq = entry.body.seq;
-                    cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_gmk_epoch = op.gmk_epoch;
                     cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
@@ -537,14 +522,13 @@ impl AuthorityState {
                 retired_rec_eks,
                 last_rec_rot_seq,
                 latest_freshness_attestation: cur_freshness_attestation,
-                max_seen_gmk_epoch: cur_max_seen_gmk_epoch,
+                gmk_epoch: cur_gmk_epoch,
                 entries,
                 entry_hashes,
                 entry_hash_set,
                 entry_gmk_epochs,
                 entry_floors,
                 active_seqs,
-                snapshots,
                 last_spine_seq,
                 last_spine_hash,
             },

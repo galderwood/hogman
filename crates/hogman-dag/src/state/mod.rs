@@ -1,11 +1,13 @@
 //! Linear Layer-0 authority log state machine reducer matching `formal/hogman_v2.qnt`
-//! 1:1 across all 15 operations, all 8 Gate 5 safety invariants, and all Quint-verified
-//! edge cases:
+//! 1:1 across all 15 operations and Gate 5 safety invariants:
 //!
-//! 1. Reconstructibility guard on `RotateOwner` (cannot roll back across >30d GC'd Checkpoint)
-//! 2. `WrapBlobKey` includes `owner_epoch` + monotonic `max_seen_gmk_epoch + 1`
-//! 3. `RaiseAlgFloor` recovery-lockout guard + monotonic carry-forward across rollback
-//! 4. Active-epoch equivocation scoping, co-signed `RotateRecoveryKey`, and compaction spine protection
+//! 1. Forward-only `RotateOwner` (strictly advances `seq`, `owner_epoch`, and `gmk_epoch`,
+//!    revokes listed devices and ALL active `CertGrant`s, unfreezes equivocation, and cancels
+//!    pending deletion unconditionally)
+//! 2. Immediate checkpoint compaction (`EmitCheckpoint` immediately prunes non-spine entries
+//!    `< cp_seq`, never pruning `Genesis`, `RotateOwner`, or `RotateRecoveryKey`)
+//! 3. `RaiseAlgFloor` recovery-lockout guard + monotonic floors
+//! 4. Active-epoch equivocation scoping and co-signed `RotateRecoveryKey`
 
 mod acme;
 mod apply;
@@ -13,8 +15,7 @@ mod checkpoint_verify;
 mod cold_start;
 mod genesis;
 mod invariants;
-mod rollback;
-mod snapshots;
+mod rotate_owner;
 mod types;
 
 #[cfg(test)]
@@ -28,13 +29,14 @@ use crate::crypto::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, HybridKemPublicKey, KeyCommit,
     SigAlg, WrapAlg,
 };
-use crate::log::{CertGrant, DeviceRecord, SignedLogEntry, WrapBlobKey, next_prefix_chain_hash};
+use crate::log::{
+    CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry, WrapBlobKey, next_prefix_chain_hash,
+};
 use crate::recovery::EncryptedRecoveryDk;
 use crate::{DagError, Result};
 
 pub use types::{
-    AcmeGrantCheck, ActiveCheckpoint, EntryVerifier, EquivocationOutcome, MAX_IN_MEMORY_SNAPSHOTS,
-    StateSnapshot, StrictV2Verifier, SupersededRecord,
+    AcmeGrantCheck, ActiveCheckpoint, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
 };
 
 /// Complete reduced Layer-0 authority state for one pen (`GroupID`).
@@ -56,9 +58,6 @@ pub struct AuthorityState {
     active_seqs: BTreeSet<u64>,
     checkpoint: Option<Arc<ActiveCheckpoint>>,
     anchor_checkpoint_seq: Option<u64>,
-    snapshots: BTreeMap<u64, StateSnapshot>,
-    archived_at_day: BTreeMap<u64, u64>,
-    superseded_retained: Vec<SupersededRecord>,
 
     owner_epoch: u64,
     genesis_pk_owner: Ed25519PublicKey,
@@ -95,7 +94,6 @@ pub struct AuthorityState {
     min_wrap_alg: WrapAlg,
 
     gmk_epoch: u64,
-    max_seen_gmk_epoch: u64,
     key_commit: KeyCommit,
 
     active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
@@ -104,8 +102,6 @@ pub struct AuthorityState {
     grants: BTreeMap<GrantId, CertGrant>,
     revoked_grants: BTreeSet<GrantId>,
     ever_grants: BTreeSet<GrantId>,
-
-    clock_day: u64,
 }
 
 impl AuthorityState {
@@ -351,11 +347,6 @@ impl AuthorityState {
     }
 
     #[inline]
-    pub const fn max_seen_gmk_epoch(&self) -> u64 {
-        self.max_seen_gmk_epoch
-    }
-
-    #[inline]
     pub const fn key_commit(&self) -> KeyCommit {
         self.key_commit
     }
@@ -405,21 +396,41 @@ impl AuthorityState {
         self.entry_hashes.get(&seq).copied()
     }
 
-    #[inline]
-    pub fn has_snapshot(&self, seq: u64) -> bool {
-        self.snapshots.contains_key(&seq)
-    }
-
-    /// Returns the number of snapshots currently cached in memory (strictly bounded
-    /// to at most `MAX_IN_MEMORY_SNAPSHOTS + 3`).
-    #[inline]
-    pub fn snapshot_count(&self) -> usize {
-        self.snapshots.len()
-    }
-
-    #[inline]
-    pub const fn clock_day(&self) -> u64 {
-        self.clock_day
+    /// Builds the exact [`CheckpointBlob`] corresponding to the current state for
+    /// an `EmitCheckpoint` entry at `seq = head_seq + 1`.
+    pub fn build_checkpoint_blob(&self) -> Result<CheckpointBlob> {
+        let next_seq = checked_next(self.head_seq, "head_seq")?;
+        Ok(CheckpointBlob {
+            group_id: self.group_id,
+            seq: next_seq,
+            prev_hash: self.head_hash(),
+            owner_epoch: self.owner_epoch,
+            recovery_epoch: self.recovery_epoch,
+            pk_owner: self.pk_owner,
+            owner_key_alg: self.owner_key_alg,
+            pk_recovery: self.pk_recovery,
+            recovery_key_alg: self.recovery_key_alg,
+            ek_recovery: self.ek_recovery.clone(),
+            min_sig_alg: self.min_sig_alg,
+            min_wrap_alg: self.min_wrap_alg,
+            gmk_epoch: self.gmk_epoch,
+            key_commit: self.key_commit,
+            active_devices: self.active_devices.clone(),
+            revoked_pubkeys: self.revoked_pubkeys.clone(),
+            active_grants: self.grants.clone(),
+            revoked_grants: self.revoked_grants.clone(),
+            genesis_pk_owner: self.genesis_pk_owner,
+            genesis_pk_recovery: self.genesis_pk_recovery,
+            key_rotations: self.key_rotations.clone(),
+            genesis_hash: self.genesis_hash,
+            last_spine_seq: self.last_spine_seq,
+            last_spine_hash: self.last_spine_hash,
+            prev_checkpoint_seq: self.last_checkpoint_seq,
+            prev_checkpoint_hash: self.last_checkpoint_hash,
+            prefix_chain_hash: self.prefix_chain_hash,
+            freshness_attestation: self.latest_freshness_attestation.clone(),
+            owner_ek_hash: self.owner_ek_hash,
+        })
     }
 
     // ---- Internal helpers ----
@@ -518,9 +529,6 @@ impl AuthorityState {
         self.entry_gmk_epochs.insert(seq, self.gmk_epoch);
         self.entry_floors.insert(seq, floor_at_write);
         self.active_seqs.insert(seq);
-        let snap = self.take_snapshot();
-        self.snapshots.insert(seq, snap);
-        self.prune_excess_snapshots();
     }
 }
 

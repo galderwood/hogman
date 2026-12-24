@@ -277,7 +277,7 @@ impl TestPen {
 
     fn sign_root_kick(&mut self, peer: Ed25519PublicKey) -> SignedLogEntry {
         let new_gmk = Gmk::generate().unwrap();
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let next_seq = self.state.head_seq() + 1;
         let key_commit = compute_key_commit(
             &self.group_id,
@@ -4046,7 +4046,7 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
     );
     assert!(
         personal_err.to_string().contains("is_host=false")
-            && personal_err.to_string().contains("hogman join --server"),
+            && personal_err.to_string().contains("hogman knock --server"),
         "error must explain server enrollment clearly: {personal_err}"
     );
 
@@ -4092,7 +4092,6 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     let fqdn2 = format!("app2--mypen.{PEN_APEX}");
 
     // Enroll a second active server host2 at seq = head_seq + 1.
-    let pre_host2_seq = pen.state.head_seq();
     let host2_sk = Ed25519SecretKey::generate().unwrap();
     let host2_pk = host2_sk.public_key();
     let add_host2 = pen.sign_add_device(&host2_sk, true);
@@ -4134,7 +4133,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         config_path: None,
     };
 
-    // --- Case A: RotateOwner rollback evicts host2 without revoking it explicitly ---
+    // --- Case A: Forward-only RotateOwner revokes host2 explicitly ---
     let resolver2 = ShareCertResolver::new();
     resolver2.insert_cert(&fqdn1, ca.issue_single_san(&fqdn1));
     resolver2.insert_cert(&fqdn2, ca.issue_single_san(&fqdn2));
@@ -4151,7 +4150,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         .acl()
         .register_and_authorize(pen.peer_pk, AclScope::RootPen)
         .await
-        .expect("authorized peer session before rollback");
+        .expect("authorized peer session before RotateOwner");
     let cancel2 = CancellationToken::new();
     let run2 = {
         let srv = Arc::clone(&hostd2);
@@ -4164,15 +4163,15 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     let rec_secrets = pen.rec_bundle.phrase.derive_secrets();
     let rec_sk = rec_secrets.sk_recovery();
     let gmk2 = Gmk::generate().unwrap();
-    let next_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
-    let rollback_seq = pre_host2_seq;
-    let rotate_seq = rollback_seq + 1;
-    let prev_hash_at_rollback = pen.state.entry_hash(rollback_seq).unwrap();
+    let next_gmk_epoch = pen.state.gmk_epoch() + 1;
+    let head_seq = pen.state.head_seq();
+    let rotate_seq = head_seq + 1;
+    let head_hash = pen.state.head_hash();
     let rotate_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
         seq: rotate_seq,
-        prev_hash: prev_hash_at_rollback,
+        prev_hash: head_hash,
         owner_epoch: 2,
         recovery_epoch: pen.state.recovery_epoch(),
         author: pen.rec_bundle.pk_recovery,
@@ -4183,8 +4182,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: rollback_seq,
-            revoked_device_pubkeys: BTreeSet::new(),
+            revoked_device_pubkeys: BTreeSet::from([host2_pk]),
             gmk_epoch: next_gmk_epoch,
             key_commit: compute_key_commit(&pen.group_id, 2, next_gmk_epoch, &gmk2),
             recovery_wrap: wrap_gmk(
@@ -4217,8 +4215,8 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
                 pen.group_id,
                 2,
                 1,
-                rollback_seq,
-                *pen.state.entry_hash(rollback_seq).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -4236,10 +4234,10 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         .acl()
         .apply_log_entry(rotate_entry, None)
         .await
-        .expect("valid RotateOwner rollback must apply");
+        .expect("valid forward-only RotateOwner must apply");
     assert!(
         outcome.self_revoked,
-        "RotateOwner rollback removing host2 must mark self_revoked"
+        "RotateOwner revoking host2 must mark self_revoked"
     );
     assert!(hostd2.acl().is_self_revoked());
     assert!(hostd2.acl().self_revoked_token().is_cancelled());

@@ -21,10 +21,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use authority::{
-    find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
-    load_authority_state_from_file_with_pin,
-};
+pub use authority::load_authority_state_from_file_with_pin;
 pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly,
@@ -47,8 +44,7 @@ pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
     KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
-    MAX_PENDING_NOTICES, PenClientRecord, PenLifecycleStatus, PendingInviteOwnerPin, PendingNotice,
-    PendingSignedOp, ReactivatedDevice, assert_owner_transport_key_separation,
-    canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
-    is_loopback_control_plane_host, validate_control_plane_url,
+    MAX_PENDING_NOTICES, PenClientRecord, PenLifecycleStatus, PendingNotice, PendingSignedOp,
+    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
+    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
 };

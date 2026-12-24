@@ -86,21 +86,6 @@ pub async fn prepare_kick_targets_with_owner_info(
     Ok((matched, rec.device_pubkey, owner_handle))
 }
 
-/// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
-/// for `hogman kick`, excluding the owner's own device on handle/name matches (`#4416`, `#4429`).
-pub async fn prepare_kick_targets(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    pen_slug: &str,
-    query: &str,
-    allow_insecure_http: bool,
-) -> anyhow::Result<ResolvedDeviceMatch> {
-    let (matched, _, _) =
-        prepare_kick_targets_with_owner_info(store, keychain, pen_slug, query, allow_insecure_http)
-            .await?;
-    Ok(matched)
-}
-
 /// Atomically revokes one or more devices (`1..=65`) from `pen_slug` in ONE single
 /// `LogOp::RevokeDevice` with ONE `GMK` rotation, ONE `recovery_wrap`, ONE wrap upload strictly
 /// to surviving active devices, and ONE `DirectorySnapshot` update preserving `owner_ek`
@@ -185,7 +170,7 @@ pub async fn kick_devices(
 
     let new_gmk = Gmk::generate()?;
     let owner_epoch = state.owner_epoch();
-    let next_gmk_epoch = state.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = state.gmk_epoch() + 1;
     let next_seq = state.head_seq() + 1;
     let key_commit = compute_key_commit(&rec.group_id, owner_epoch, next_gmk_epoch, &new_gmk);
     let recovery_wrap = wrap_gmk(

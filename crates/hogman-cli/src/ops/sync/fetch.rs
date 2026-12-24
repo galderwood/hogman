@@ -4,10 +4,10 @@ use anyhow::bail;
 use tracing::{debug, warn};
 use url::Url;
 
-use hogman_dag::{CanonicalCbor, SignedDirectorySnapshot, unwrap_gmk};
+use hogman_dag::{CanonicalCbor, SignedDirectorySnapshot};
 
 use crate::ops::sync_reconstruct::{
-    decrypt_latest_directory, fetch_entry_checkpoint_pairs, find_inline_wrap_for_device,
+    decrypt_latest_directory, fetch_and_unwrap_device_gmk, fetch_entry_checkpoint_pairs,
     map_canonical_cbor_upgrade_error, reconstruct_verified_state_for_record,
 };
 use crate::ops::{load_pen_gmk, parse_and_validate_relays};
@@ -83,52 +83,25 @@ async fn fetch_pen_sync_network_inner(
         });
     }
 
-    let wrapped = match client
-        .fetch_device_wrap(
-            &prepared.sk_transport,
-            &rec.group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            &rec.device_pubkey,
-        )
-        .await?
-    {
-        Some(w) => w,
-        None => find_inline_wrap_for_device(&state, &rec.device_pubkey).ok_or_else(|| {
-            anyhow::anyhow!(
-                "no WrappedGmk found for device {} at owner_epoch={}, gmk_epoch={}",
-                rec.device_pubkey.to_hex(),
-                state.owner_epoch(),
-                state.gmk_epoch()
-            )
-        })?,
-    };
-    let wrapped_gmk_bytes = wrapped.to_canonical_cbor()?.len();
     let kem_kp = prepared.kem_kp.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "device hybrid PQ KEM keypair not found in local keychain for pen {}",
             rec.group_id.to_hex()
         )
     })?;
-    let gmk = unwrap_gmk(
-        &wrapped,
+    let (gmk, wrapped_gmk_bytes) = fetch_and_unwrap_device_gmk(
+        &client,
+        &prepared.sk_transport,
         kem_kp,
-        &rec.group_id,
-        state.owner_epoch(),
-        state.gmk_epoch(),
+        &state,
         &rec.device_pubkey,
-        &state.key_commit(),
-    )?;
+    )
+    .await?;
 
     let same_owner_epoch = state.owner_epoch() == rec.owner_epoch;
     let same_gmk_or_first_sync = rec.gmk_epoch == 0 || state.gmk_epoch() == rec.gmk_epoch;
-    let invite_dir_seq = rec
-        .pending_invite_owner_pin
-        .as_ref()
-        .filter(|pin| state.owner_epoch() == pin.owner_epoch)
-        .map_or(0, |pin| pin.owner_dir_seq);
     let pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
-        rec.directory_seq.max(invite_dir_seq)
+        rec.directory_seq
     } else {
         0
     };
@@ -176,12 +149,8 @@ async fn fetch_pen_sync_network_inner(
         Err(err) => return Err(err.into()),
     };
 
-    // L4 + R2-1: Parse unsigned registry relay suggestions non-fatally when active owner-signed
+    // L4: Parse unsigned registry relay suggestions non-fatally when active owner-signed
     // relays are already available so a rogue registry can neither poison nor DoS relay selection.
-    let invite_pin_retired = rec
-        .pending_invite_owner_pin
-        .as_ref()
-        .is_some_and(|pin| state.owner_epoch() > pin.owner_epoch);
     let epoch_advanced_with_signed_dir = state.owner_epoch() > rec.owner_epoch
         && from_signed_directory
         && resolved_dir.is_some()
@@ -189,9 +158,7 @@ async fn fetch_pen_sync_network_inner(
     let has_owner_relays = resolved_dir
         .as_ref()
         .is_some_and(|d| !d.allowed_relay_urls.is_empty())
-        || (!invite_pin_retired
-            && !epoch_advanced_with_signed_dir
-            && !rec.owner_signed_relay_urls.is_empty());
+        || (!epoch_advanced_with_signed_dir && !rec.owner_signed_relay_urls.is_empty());
     let allowed_relays = match parse_and_validate_relays(
         &meta.allowed_relay_urls,
         prepared.allow_insecure_http,

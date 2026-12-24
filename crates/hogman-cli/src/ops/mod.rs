@@ -71,7 +71,7 @@ pub use local_shares_io::{
     signal_hostd_sighup,
 };
 pub use membership::{
-    KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices, prepare_kick_targets,
+    KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,
     prepare_kick_targets_with_owner_info,
 };
 pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
@@ -82,9 +82,10 @@ pub use pen_lifecycle::{
 };
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
-    RecoverRotateOwnerOutcome, mint_and_store_freshness_attestation,
-    mint_freshness_attestation_for_state, recover_rotate_owner,
-    sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
+    RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner, mint_freshness_attestation_for_state,
+    plan_recover_rotate_owner, recover_rotate_owner, sign_rotate_owner_cutover_artifacts,
+    sign_rotate_recovery_freshness,
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
@@ -109,9 +110,10 @@ pub use share_target_validation::{
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, decrypt_latest_directory,
-    fetch_pen_sync_network, is_canonical_cbor_error, log_sync_pending_notices_warn,
-    map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
-    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_hostd_init,
+    fetch_pen_sync_network, is_canonical_cbor_error, load_or_unwrap_verified_pen_gmk,
+    log_sync_pending_notices_warn, map_canonical_cbor_upgrade_error, prepare_pen_sync,
+    sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
+    sync_pen_once_with_hostd_init,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {

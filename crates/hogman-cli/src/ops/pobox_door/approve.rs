@@ -1,0 +1,917 @@
+//! PO Box `AddOwnDevice` forwarding, `JoinPen` drop approval, and owner-lane
+//! `DeviceAddRequest` processing.
+
+use std::collections::BTreeSet;
+
+use anyhow::bail;
+use hogman_dag::crypto::random_bytes;
+use hogman_dag::pobox::{
+    DeviceAddBody, DoorKind, KnockPayload, MailBody, MailScope, OwnerEnvelope, POBOX_ID_LEN,
+    POBOX_VERSION, SignedMailPayload, open_owner_mail, seal_owner_mail,
+};
+use hogman_dag::{
+    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey, IssueCertGrantOp,
+    LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+    normalize_and_validate_device_name, normalize_member_handle, sign_acme_root_grant, wrap_gmk,
+};
+use serde::Serialize;
+
+use crate::ops::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
+use crate::ops::directory::{
+    HydratedDirectory, load_or_hydrate_directory, publish_directory_with_state,
+};
+use crate::ops::membership::format_device_fingerprint;
+use crate::ops::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
+use crate::ops::{load_owner_kem_keypair, load_verified_pen_gmk, unix_now_secs};
+use crate::registry_client::RegistryClient;
+use crate::state::{
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore, delete_door_secret,
+};
+
+use super::knock::VerifiedPoboxDrop;
+use super::{verify_directory_owner_ek, verify_typed_sas};
+
+// ---------------------------------------------------------------------------
+// Shared Layer-0 AddDevice commit helper
+// ---------------------------------------------------------------------------
+
+fn collect_active_member_handles(
+    dir: &DirectorySnapshot,
+    state: &AuthorityState,
+) -> BTreeSet<String> {
+    let mut handles = BTreeSet::new();
+    for (pk, profile) in &dir.members {
+        if !state.active_devices().contains_key(pk) {
+            continue;
+        }
+        if let Ok(norm) = normalize_member_handle(&profile.handle) {
+            handles.insert(norm);
+        }
+    }
+    handles
+}
+
+fn member_has_device_name_collision(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    norm_handle: &str,
+    candidate_device_name: &str,
+) -> bool {
+    let cand_norm = normalize_and_validate_device_name(candidate_device_name).ok();
+    for (pk, profile) in &dir.members {
+        if !state.active_devices().contains_key(pk) {
+            continue;
+        }
+        if normalize_member_handle(&profile.handle).ok().as_deref() != Some(norm_handle) {
+            continue;
+        }
+        if let (Some(cn), Ok(en)) = (
+            cand_norm.as_deref(),
+            normalize_and_validate_device_name(&profile.device_name),
+        ) && cn == en
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Summary of an approved PO Box device enrollment committed to Layer-0 and directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct PoboxApprovedDevice {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub approved_device_pubkey: Ed25519PublicKey,
+    pub handle: String,
+    pub device_name: String,
+    pub is_host: bool,
+    pub entry_seq: u64,
+    pub gmk_epoch: u64,
+    pub directory_seq: u64,
+    pub auto_cert_grant_id: Option<GrantId>,
+    pub auto_cert_grant_seq: Option<u64>,
+    pub auto_cert_expires_at_unix: Option<i64>,
+    pub auto_renew_enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_pobox_add_device(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    state: &mut AuthorityState,
+    hydrated: HydratedDirectory,
+    device_pubkey: Ed25519PublicKey,
+    device_key_alg: SigAlg,
+    device_ek: HybridKemPublicKey,
+    device_pop: hogman_dag::DeviceKeyPop,
+    handle: String,
+    device_name: String,
+    is_host: bool,
+    no_auto_renew: bool,
+) -> anyhow::Result<PoboxApprovedDevice> {
+    let group_id = state.group_id();
+    let current_gmk = load_verified_pen_gmk(keychain, state)?;
+    let device_wrap = wrap_gmk(
+        &current_gmk,
+        &device_ek,
+        &group_id,
+        state.owner_epoch(),
+        state.gmk_epoch(),
+        &device_pubkey,
+    )?;
+    let add_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(device_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey,
+            device_key_alg,
+            device_ek,
+            device_pop,
+            is_host,
+            device_wrap,
+        })),
+    }
+    .sign(sk_owner)?;
+
+    state.apply_entry(add_entry.clone(), None)?;
+    store.persist_pending_op(&add_entry)?;
+    let commit = client
+        .append_entry(sk_owner, &group_id, &add_entry, None, &[])
+        .await?;
+    store.clear_pending_op(&group_id, add_entry.body.seq)?;
+
+    let mut auto_cert_grant_id = None;
+    let mut auto_cert_grant_seq = None;
+    let mut auto_cert_expires_at_unix = None;
+    let mut auto_renew_record: Option<AutoRenewGrantRecord> = None;
+
+    if is_host {
+        let grant_id = GrantId::generate()?;
+        let now_unix = unix_now_secs();
+        let expires_at_unix = now_unix
+            .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
+            .ok_or_else(|| anyhow::anyhow!("auto CertGrant expires_at_unix overflow"))?;
+        let ns1_grant_sig = sign_acme_root_grant(
+            sk_owner,
+            &group_id,
+            state.owner_epoch(),
+            &grant_id,
+            &device_pubkey,
+            expires_at_unix,
+        );
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: device_pubkey,
+                expires_at_unix,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(sk_owner)?;
+
+        state.apply_entry(grant_entry.clone(), None)?;
+        store.persist_pending_op(&grant_entry)?;
+        let grant_commit = client
+            .append_entry(sk_owner, &group_id, &grant_entry, None, &[])
+            .await?;
+        store.clear_pending_op(&group_id, grant_entry.body.seq)?;
+
+        auto_cert_grant_id = Some(grant_id);
+        auto_cert_grant_seq = Some(grant_commit.seq);
+        auto_cert_expires_at_unix = Some(expires_at_unix);
+        if !no_auto_renew {
+            auto_renew_record = Some(AutoRenewGrantRecord {
+                grant_id,
+                host_pubkey: device_pubkey,
+                scope: AutoRenewScope::RootPen,
+                ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
+                last_renewed_at_unix: now_unix,
+                expires_at_unix,
+            });
+        }
+    }
+
+    let auto_renew_enabled = auto_renew_record.is_some();
+    store.mutate_pen_atomic(&group_id, |updated_rec| {
+        updated_rec.record_verified_authority_head(state);
+        updated_rec.owner_epoch = state.owner_epoch();
+        updated_rec.recovery_epoch = state.recovery_epoch();
+        updated_rec.gmk_epoch = state.gmk_epoch();
+        if let Some(ar) = auto_renew_record {
+            updated_rec.record_auto_renew_grant(ar);
+        }
+        Ok(())
+    })?;
+    store.save_pen_authority_log(state)?;
+
+    let mut dir = hydrated.snapshot;
+    dir.members.insert(
+        device_pubkey,
+        MemberProfile {
+            handle: handle.clone(),
+            device_name: device_name.clone(),
+        },
+    );
+    let pub_out = publish_directory_with_state(
+        store,
+        keychain,
+        state,
+        Some(client),
+        sk_owner,
+        dir,
+        hydrated.dir_seq,
+    )
+    .await?;
+
+    Ok(PoboxApprovedDevice {
+        group_id,
+        pen_slug: pub_out.pen_slug,
+        approved_device_pubkey: device_pubkey,
+        handle,
+        device_name,
+        is_host,
+        entry_seq: commit.seq,
+        gmk_epoch: commit.gmk_epoch,
+        directory_seq: pub_out.dir_seq,
+        auto_cert_grant_id,
+        auto_cert_grant_seq,
+        auto_cert_expires_at_unix,
+        auto_renew_enabled,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Forward AddOwnDevice to owner lane (`hogman device add`)
+// ---------------------------------------------------------------------------
+
+/// Result of forwarding a SAS-verified `AddOwnDevice` drop to `pobox/owner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedDeviceAdd {
+    pub group_id: GroupId,
+    pub door_id: [u8; POBOX_ID_LEN],
+    pub msg_id: [u8; POBOX_ID_LEN],
+    pub device_pubkey: Ed25519PublicKey,
+    pub device_name: String,
+    pub inserted: bool,
+    pub door_closed: bool,
+}
+
+/// Verifies an `AddOwnDevice` drop + mandatory typed SAS match, re-syncs Layer-0 + directory,
+/// re-verifies `compute_owner_ek_hash(dir.owner_ek) == state.owner_ek_hash()`, seals a
+/// `DeviceAddRequest` into the owner lane, and closes/deletes the door ONLY AFTER
+/// `pobox_send_owner` succeeds.
+pub async fn forward_device_add_to_owner(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_member: &Ed25519SecretKey,
+    drop: &VerifiedPoboxDrop,
+    typed_sas: &str,
+) -> anyhow::Result<ForwardedDeviceAdd> {
+    if drop.door_kind != DoorKind::AddOwnDevice {
+        bail!("expected an AddOwnDevice door drop");
+    }
+    if drop.knock.wants_host {
+        bail!("AddOwnDevice request cannot request server/host role");
+    }
+    if !verify_typed_sas(&drop.sas, typed_sas) {
+        bail!("SAS verify code mismatch; refusing to forward device-add request");
+    }
+    drop.door.verify()?;
+    drop.knock.verify_for_door(&drop.door)?;
+    if drop.knock.opener_pubkey != sk_member.public_key() {
+        bail!("AddOwnDevice door opener_pubkey does not match this device key");
+    }
+
+    let (state, _) =
+        sync_authority_state_from_registry(store, client, sk_member, &drop.group_id).await?;
+    if state.is_frozen() {
+        bail!("pen '{}' is frozen pending RotateOwner", drop.pen_slug);
+    }
+    if !state.active_devices().contains_key(&sk_member.public_key()) {
+        bail!(
+            "this device is not an active member of pen '{}'",
+            drop.pen_slug
+        );
+    }
+    if state.active_devices().contains_key(&drop.knock.pk_device) {
+        bail!("device {} is already active", drop.knock.pk_device.to_hex());
+    }
+    if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+        bail!(
+            "device {} was previously revoked",
+            drop.knock.pk_device.to_hex()
+        );
+    }
+
+    let _gmk =
+        load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_member).await?;
+    let (owner_ek, expected_owner_ek_hash) =
+        verify_directory_owner_ek(&state, &hydrated.snapshot, &drop.pen_slug)?;
+
+    let body = DeviceAddBody {
+        knock_payload: drop.knock.clone(),
+    };
+    body.validate()?;
+
+    let msg_id: [u8; POBOX_ID_LEN] = random_bytes()?;
+    let mut mail = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id: drop.group_id,
+        msg_id,
+        sent_at_unix: unix_now_secs(),
+        sender_pubkey: sk_member.public_key(),
+        scope: MailScope::Owner {
+            owner_epoch: state.owner_epoch(),
+        },
+        body: MailBody::DeviceAddRequest(Box::new(body)),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    mail.sign(sk_member)?;
+
+    let env = seal_owner_mail(owner_ek, expected_owner_ek_hash, &mail)?;
+    let inserted = client
+        .pobox_send_owner(sk_member, &drop.group_id, &env)
+        .await?;
+
+    // Close door and delete local secret strictly AFTER `pobox_send_owner` succeeds.
+    let door_closed = client
+        .pobox_close_door(sk_member, &drop.group_id, &drop.door_id)
+        .await
+        .unwrap_or(false);
+    delete_door_secret(store, keychain, &drop.door_id)?;
+
+    Ok(ForwardedDeviceAdd {
+        group_id: drop.group_id,
+        door_id: drop.door_id,
+        msg_id,
+        device_pubkey: drop.knock.pk_device,
+        device_name: drop.knock.device_name.clone(),
+        inserted,
+        door_closed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Owner approve: JoinPen door drop
+// ---------------------------------------------------------------------------
+
+/// Crash-recovery helper for `JoinPen` approvals: if `device_pubkey` is already active in
+/// Layer-0 `state` but missing from `hydrated.snapshot.members`, inserts its profile and calls
+/// `publish_directory_with_state`, updating `hydrated` in place and returning `Ok(Some(dir_seq))`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn backfill_join_drop_directory_if_missing(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    state: &AuthorityState,
+    hydrated: &mut HydratedDirectory,
+    owner_device_pubkey: &Ed25519PublicKey,
+    device_pubkey: &Ed25519PublicKey,
+    normalized_handle: String,
+    device_name: String,
+    confirm_owner_handle: bool,
+) -> anyhow::Result<Option<u64>> {
+    if !state.active_devices().contains_key(device_pubkey)
+        || hydrated.snapshot.members.contains_key(device_pubkey)
+    {
+        return Ok(None);
+    }
+    let norm_handle = normalize_member_handle(&normalized_handle)?;
+    let norm_device_name = normalize_and_validate_device_name(&device_name)?;
+    let pen_slug = &hydrated.snapshot.pen_slug;
+    let active_handles = collect_active_member_handles(&hydrated.snapshot, state);
+    let owner_handle = hydrated
+        .snapshot
+        .members
+        .get(owner_device_pubkey)
+        .and_then(|m| normalize_member_handle(&m.handle).ok());
+    let is_owner_handle_collision = owner_handle.as_deref() == Some(norm_handle.as_str());
+    if is_owner_handle_collision {
+        if !confirm_owner_handle {
+            bail!(
+                "refusing directory backfill: handle '{norm_handle}' collides with the owner's handle in pen '{pen_slug}'"
+            );
+        }
+        if state
+            .active_devices()
+            .get(device_pubkey)
+            .is_some_and(|d| d.is_host)
+        {
+            bail!(
+                "refusing directory backfill: owner-handle device must not have host/server role in pen '{pen_slug}'"
+            );
+        }
+    } else if active_handles.contains(&norm_handle) {
+        bail!(
+            "refusing directory backfill: handle '{norm_handle}' is already taken in pen '{pen_slug}'"
+        );
+    }
+    if member_has_device_name_collision(state, &hydrated.snapshot, &norm_handle, &norm_device_name)
+    {
+        bail!(
+            "refusing directory backfill: member '{norm_handle}' already has an active device named '{norm_device_name}' in pen '{pen_slug}'"
+        );
+    }
+    let mut dir = hydrated.snapshot.clone();
+    dir.members.insert(
+        *device_pubkey,
+        MemberProfile {
+            handle: norm_handle,
+            device_name: norm_device_name,
+        },
+    );
+    let pub_out = publish_directory_with_state(
+        store,
+        keychain,
+        state,
+        Some(client),
+        sk_owner,
+        dir.clone(),
+        hydrated.dir_seq,
+    )
+    .await?;
+    hydrated.snapshot = dir;
+    hydrated.dir_seq = pub_out.dir_seq;
+    Ok(Some(pub_out.dir_seq))
+}
+
+/// Approves a `JoinPen` door drop after enforcing mandatory typed 6-digit SAS match,
+/// owner-handle collision protection (forcing `is_host=false` and requiring `confirm_owner_handle`),
+/// and exact typed `"SERVER"` confirmation when `effective_wants_host == true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_pobox_join_drop(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    drop: &VerifiedPoboxDrop,
+    typed_sas: &str,
+    confirm_server: Option<&str>,
+    handle_override: Option<&str>,
+    confirm_owner_handle: bool,
+    close_door_after: bool,
+    no_auto_renew: bool,
+) -> anyhow::Result<PoboxApprovedDevice> {
+    if drop.door_kind != DoorKind::JoinPen {
+        bail!("expected a JoinPen door drop");
+    }
+    if !verify_typed_sas(&drop.sas, typed_sas) {
+        bail!("SAS verify code mismatch; refusing to approve join drop");
+    }
+    drop.door.verify()?;
+    drop.knock.verify_for_door(&drop.door)?;
+
+    let (mut state, _) =
+        sync_authority_state_from_registry(store, client, sk_owner, &drop.group_id).await?;
+    if state.is_frozen() {
+        bail!("pen '{}' is frozen pending RotateOwner", drop.pen_slug);
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!("local owner key does not match active Layer-0 pk_owner");
+    }
+    if state.active_devices().contains_key(&drop.knock.pk_device) {
+        bail!(
+            "device {} is already active in pen '{}'",
+            drop.knock.pk_device.to_hex(),
+            drop.pen_slug
+        );
+    }
+    if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+        bail!(
+            "device {} was previously revoked in pen '{}'",
+            drop.knock.pk_device.to_hex(),
+            drop.pen_slug
+        );
+    }
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+    let final_handle = match handle_override {
+        Some(raw) => normalize_member_handle(raw)?,
+        None => normalize_member_handle(&drop.knock.handle)?,
+    };
+    let active_handles = collect_active_member_handles(&hydrated.snapshot, &state);
+    let owner_handle = store
+        .get_pen(&drop.group_id)
+        .and_then(|rec| hydrated.snapshot.members.get(&rec.device_pubkey))
+        .and_then(|m| normalize_member_handle(&m.handle).ok());
+    let is_owner_handle_collision = owner_handle.as_deref() == Some(final_handle.as_str());
+    let effective_wants_host = if is_owner_handle_collision {
+        if !confirm_owner_handle {
+            bail!(
+                "handle '{}' collides with the owner's handle in pen '{}'; refusing without explicit owner-handle confirmation",
+                final_handle,
+                drop.pen_slug
+            );
+        }
+        false
+    } else {
+        drop.knock.wants_host
+    };
+    if effective_wants_host && confirm_server != Some("SERVER") {
+        bail!("SERVER role request requires exact typed confirmation 'SERVER'");
+    }
+    if handle_override.is_some()
+        && active_handles.contains(&final_handle)
+        && !is_owner_handle_collision
+    {
+        bail!(
+            "handle '{}' is already taken in pen '{}'",
+            final_handle,
+            drop.pen_slug
+        );
+    }
+    if active_handles.contains(&final_handle) && !is_owner_handle_collision {
+        bail!(
+            "handle '{}' is already taken in pen '{}'; choose a distinct handle or have them use `hogman device add`",
+            final_handle,
+            drop.pen_slug
+        );
+    }
+    if member_has_device_name_collision(
+        &state,
+        &hydrated.snapshot,
+        &final_handle,
+        &drop.knock.device_name,
+    ) {
+        bail!(
+            "member '{}' already has an active device named '{}' in pen '{}'",
+            final_handle,
+            drop.knock.device_name,
+            drop.pen_slug
+        );
+    }
+
+    let approved = commit_pobox_add_device(
+        store,
+        keychain,
+        client,
+        sk_owner,
+        &mut state,
+        hydrated,
+        drop.knock.pk_device,
+        drop.knock.device_key_alg,
+        drop.knock.ek_device.clone(),
+        drop.knock.device_pop,
+        final_handle,
+        drop.knock.device_name.clone(),
+        effective_wants_host,
+        no_auto_renew,
+    )
+    .await?;
+
+    if close_door_after {
+        let _ = client
+            .pobox_close_door(sk_owner, &drop.group_id, &drop.door_id)
+            .await;
+        delete_door_secret(store, keychain, &drop.door_id)?;
+    }
+
+    Ok(approved)
+}
+
+// ---------------------------------------------------------------------------
+// Owner approve: DeviceAddRequest owner-lane envelopes
+// ---------------------------------------------------------------------------
+
+/// Verified owner-lane `DeviceAddRequest` resolved against Layer-0 + directory state.
+#[derive(Debug, Clone)]
+pub struct VerifiedOwnerDeviceAdd {
+    pub msg_id: [u8; POBOX_ID_LEN],
+    pub group_id: GroupId,
+    pub sender_device_pubkey: Ed25519PublicKey,
+    /// Strictly resolved from `DirectorySnapshot.members[sender_device_pubkey]`.
+    pub authoritative_handle: String,
+    pub requester_device_name: String,
+    pub knock: KnockPayload,
+    pub fingerprint: String,
+    pub already_active: bool,
+    pub missing_from_directory: bool,
+    pub already_revoked: bool,
+}
+
+/// Outcome of processing one owner-lane `DeviceAddRequest`.
+#[derive(Debug, Clone)]
+pub enum OwnerRequestAction {
+    ApprovedAndAcked(Box<PoboxApprovedDevice>),
+    BackfilledDirectoryAndAcked {
+        msg_id: [u8; POBOX_ID_LEN],
+        device_pubkey: Ed25519PublicKey,
+        handle: String,
+        device_name: String,
+        directory_seq: u64,
+    },
+    AutoAckedAlreadyPresent {
+        msg_id: [u8; POBOX_ID_LEN],
+        device_pubkey: Ed25519PublicKey,
+    },
+    AutoAckedRevoked {
+        msg_id: [u8; POBOX_ID_LEN],
+        device_pubkey: Ed25519PublicKey,
+    },
+}
+
+/// Result batch returned by [`list_pobox_owner_requests`].
+#[derive(Debug, Clone)]
+pub struct OwnerRequestsBatch {
+    pub requests: Vec<VerifiedOwnerDeviceAdd>,
+    pub invalid_count: usize,
+}
+
+/// Lists and verifies pending owner-lane `DeviceAddRequest` envelopes from `pobox/owner`.
+///
+/// Resolves `authoritative_handle` strictly from `DirectorySnapshot.members[outer.sender_device_pubkey]`
+/// (never from `knock.handle`) and skips/counts envelopes that fail decryption, sender activity,
+/// or `wants_host == false`.
+///
+/// Envelopes that fail `DagError::Freshness` are intentionally left unacked so a local clock
+/// skewed behind cannot delete a valid `DeviceAddRequest`; they remain queued until their
+/// 7-day TTL and count against the owner-lane caps (3/sender, 20/pen).
+pub async fn list_pobox_owner_requests(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    group_id: &GroupId,
+) -> anyhow::Result<OwnerRequestsBatch> {
+    let owner_kp = load_owner_kem_keypair(keychain, *group_id)?;
+    let (state, _) = sync_authority_state_from_registry(store, client, sk_owner, group_id).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+    let raw_items = client.pobox_list_owner(sk_owner, group_id).await?;
+    let now_unix = unix_now_secs();
+
+    let mut requests = Vec::new();
+    let mut invalid_msg_ids = Vec::new();
+    let mut invalid_count = 0usize;
+    for raw in raw_items {
+        let Ok(env) = OwnerEnvelope::from_canonical_cbor(&raw) else {
+            invalid_count += 1;
+            continue;
+        };
+        let payload =
+            match open_owner_mail(&owner_kp, group_id, state.owner_epoch(), &env, now_unix) {
+                Ok(p) => p,
+                Err(hogman_dag::DagError::Freshness(_)) => {
+                    // Leave freshness-failed envelopes unacked so a clock skewed >120 s behind
+                    // cannot permanently delete a valid DeviceAddRequest.
+                    invalid_count += 1;
+                    continue;
+                }
+                Err(_) => {
+                    invalid_count += 1;
+                    invalid_msg_ids.push(env.msg_id);
+                    continue;
+                }
+            };
+        let MailBody::DeviceAddRequest(ref body) = payload.body else {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        };
+        let knock = body.knock_payload.clone();
+        drop(payload);
+        if knock.wants_host {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        }
+        if !state
+            .active_devices()
+            .contains_key(&env.sender_device_pubkey)
+        {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        }
+        let Some(requester_profile) = hydrated.snapshot.members.get(&env.sender_device_pubkey)
+        else {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        };
+        let Ok(authoritative_handle) = normalize_member_handle(&requester_profile.handle) else {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        };
+
+        let pk_device = knock.pk_device;
+        let already_active = state.active_devices().contains_key(&pk_device);
+        let missing_from_directory =
+            already_active && !hydrated.snapshot.members.contains_key(&pk_device);
+        let already_revoked = state.revoked_pubkeys().contains(&pk_device);
+        let fingerprint = format_device_fingerprint(&pk_device);
+
+        requests.push(VerifiedOwnerDeviceAdd {
+            msg_id: env.msg_id,
+            group_id: *group_id,
+            sender_device_pubkey: env.sender_device_pubkey,
+            authoritative_handle,
+            requester_device_name: requester_profile.device_name.clone(),
+            knock,
+            fingerprint,
+            already_active,
+            missing_from_directory,
+            already_revoked,
+        });
+    }
+
+    if !invalid_msg_ids.is_empty() {
+        let _ = client
+            .pobox_ack_owner(sk_owner, group_id, &invalid_msg_ids)
+            .await;
+    }
+
+    Ok(OwnerRequestsBatch {
+        requests,
+        invalid_count,
+    })
+}
+
+/// Processes a single verified owner-lane `DeviceAddRequest`:
+/// - Auto-acks if `pk_device` is already revoked or already active+present in directory.
+/// - Crash-recovery backfills `(authoritative_handle, device_name)` + `PUT /directory` BEFORE
+///   acking if `pk_device` is active in Layer-0 but missing from directory.
+/// - Otherwise commits `AddDevice(is_host: false)` + `PUT /directory` BEFORE acking.
+pub async fn process_pobox_owner_request(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    req: &VerifiedOwnerDeviceAdd,
+) -> anyhow::Result<OwnerRequestAction> {
+    if req.knock.wants_host {
+        bail!("DeviceAddRequest cannot request host/server role");
+    }
+
+    let (mut state, _) =
+        sync_authority_state_from_registry(store, client, sk_owner, &req.group_id).await?;
+    if state.is_frozen() {
+        bail!(
+            "pen {} is frozen pending RotateOwner",
+            req.group_id.to_hex()
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!("local owner key does not match active Layer-0 pk_owner");
+    }
+    if !state
+        .active_devices()
+        .contains_key(&req.sender_device_pubkey)
+    {
+        bail!(
+            "requesting device {} is no longer active in Layer-0",
+            req.sender_device_pubkey.to_hex()
+        );
+    }
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+    let authoritative_handle = hydrated
+        .snapshot
+        .members
+        .get(&req.sender_device_pubkey)
+        .ok_or_else(|| anyhow::anyhow!("requesting device is missing from directory"))
+        .and_then(|p| Ok(normalize_member_handle(&p.handle)?))?;
+
+    let pk_device = req.knock.pk_device;
+    if state.revoked_pubkeys().contains(&pk_device) {
+        client
+            .pobox_ack_owner(sk_owner, &req.group_id, &[req.msg_id])
+            .await?;
+        return Ok(OwnerRequestAction::AutoAckedRevoked {
+            msg_id: req.msg_id,
+            device_pubkey: pk_device,
+        });
+    }
+
+    if state.active_devices().contains_key(&pk_device) {
+        if hydrated.snapshot.members.contains_key(&pk_device) {
+            client
+                .pobox_ack_owner(sk_owner, &req.group_id, &[req.msg_id])
+                .await?;
+            return Ok(OwnerRequestAction::AutoAckedAlreadyPresent {
+                msg_id: req.msg_id,
+                device_pubkey: pk_device,
+            });
+        }
+        // Crash-recovery backfill: PUT /directory strictly BEFORE pobox_ack_owner.
+        let mut dir = hydrated.snapshot;
+        dir.members.insert(
+            pk_device,
+            MemberProfile {
+                handle: authoritative_handle.clone(),
+                device_name: req.knock.device_name.clone(),
+            },
+        );
+        let pub_out = publish_directory_with_state(
+            store,
+            keychain,
+            &state,
+            Some(client),
+            sk_owner,
+            dir,
+            hydrated.dir_seq,
+        )
+        .await?;
+        client
+            .pobox_ack_owner(sk_owner, &req.group_id, &[req.msg_id])
+            .await?;
+        return Ok(OwnerRequestAction::BackfilledDirectoryAndAcked {
+            msg_id: req.msg_id,
+            device_pubkey: pk_device,
+            handle: authoritative_handle,
+            device_name: req.knock.device_name.clone(),
+            directory_seq: pub_out.dir_seq,
+        });
+    }
+
+    if member_has_device_name_collision(
+        &state,
+        &hydrated.snapshot,
+        &authoritative_handle,
+        &req.knock.device_name,
+    ) {
+        bail!(
+            "member '{}' already has an active device named '{}'",
+            authoritative_handle,
+            req.knock.device_name
+        );
+    }
+
+    // ALWAYS `is_host: false` for owner-lane `DeviceAddRequest`.
+    let approved = commit_pobox_add_device(
+        store,
+        keychain,
+        client,
+        sk_owner,
+        &mut state,
+        hydrated,
+        pk_device,
+        req.knock.device_key_alg,
+        req.knock.ek_device.clone(),
+        req.knock.device_pop,
+        authoritative_handle,
+        req.knock.device_name.clone(),
+        false,
+        false,
+    )
+    .await?;
+
+    // Ack strictly AFTER `AddDevice` and `PUT /directory` succeed.
+    client
+        .pobox_ack_owner(sk_owner, &req.group_id, &[req.msg_id])
+        .await?;
+    Ok(OwnerRequestAction::ApprovedAndAcked(Box::new(approved)))
+}
+
+/// Lists and approves pending owner-lane `DeviceAddRequest` envelopes for `group_id`.
+///
+/// When `approve_new` is `false`, only auto-ack and crash-recovery backfill items are processed
+/// and unapproved new requests are left pending on the registry.
+pub async fn approve_pobox_owner_requests(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    group_id: &GroupId,
+    approve_new: bool,
+) -> anyhow::Result<(Vec<OwnerRequestAction>, usize)> {
+    let batch = list_pobox_owner_requests(store, keychain, client, sk_owner, group_id).await?;
+    let mut actions = Vec::new();
+    for req in &batch.requests {
+        let is_recovery_or_dup = req.already_active || req.already_revoked;
+        if !approve_new && !is_recovery_or_dup {
+            continue;
+        }
+        let action = process_pobox_owner_request(store, keychain, client, sk_owner, req).await?;
+        actions.push(action);
+    }
+    Ok((actions, batch.invalid_count))
+}

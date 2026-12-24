@@ -937,8 +937,9 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         Say ""
         Say "Next steps:"
         Say "  Create a new pen:             hogman init --pen <name> --handle <you>"
-        Say "  Join an existing pen:         hogman join"
-        Say "  Join as an always-on server:  hogman join --server"
+        Say "  Join an existing pen:         hogman knock"
+        Say "  Join as an always-on server:  hogman knock --server"
+        Say "  (Joining prompts for a door key from 'hogman open'; owner confirms with 'hogman approve'.)"
     } finally {
         if (Test-Path -LiteralPath $tmpDir) {
             try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}

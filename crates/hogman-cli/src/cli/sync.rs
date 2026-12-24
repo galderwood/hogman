@@ -84,7 +84,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         .map(|rec| (rec.pen_slug.clone(), rec.group_id.to_hex()))
         .collect();
     if pen_selectors.is_empty() {
-        bail!("no local pens found; run 'hogman init' or 'hogman join' first");
+        bail!("no local pens found; run 'hogman init' or 'hogman knock' first");
     }
     pen_selectors.sort();
 
@@ -348,7 +348,7 @@ fn format_sync_outcome_plain(
         notices_rendered = !out.pending_notices.is_empty();
         if out.self_revokes_since_gmk_rotation > 0 {
             rendered.push_str(&format!(
-                "Notice: {} device(s) left pen '{}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).\n",
+                "Notice: {} device(s) left pen '{}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).\n",
                 out.self_revokes_since_gmk_rotation,
                 sanitize_cli_display(&out.pen_slug),
                 out.gmk_epoch,
@@ -374,7 +374,9 @@ fn resolve_sync_selector(
         (Some(gid_hex), Some(slug)) => {
             let gid = GroupId::from_hex(gid_hex)?;
             let by_gid = store.get_pen(&gid).ok_or_else(|| {
-                anyhow::anyhow!("unpinned pen {gid_hex}; run `hogman init` or `hogman join` first")
+                anyhow::anyhow!(
+                    "unpinned pen {gid_hex}; run `hogman init` or `hogman knock` first"
+                )
             })?;
             if by_gid.pen_slug != slug {
                 bail!(
@@ -386,6 +388,6 @@ fn resolve_sync_selector(
         }
         (Some(gid_hex), None) => Ok(gid_hex.to_owned()),
         (None, Some(slug)) => Ok(slug.to_owned()),
-        (None, None) => bail!("no local pens found; run 'hogman init' or 'hogman join' first"),
+        (None, None) => bail!("no local pens found; run 'hogman init' or 'hogman knock' first"),
     }
 }

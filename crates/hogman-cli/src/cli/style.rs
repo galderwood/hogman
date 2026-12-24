@@ -7,8 +7,6 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 
 pub const ANSI_RESET: &str = "\x1b[0m";
-#[allow(dead_code)]
-pub const ANSI_DIM: &str = "\x1b[2m";
 pub const ANSI_RED: &str = "\x1b[1;91m";
 pub const ANSI_GREEN: &str = "\x1b[1;92m";
 pub const ANSI_GOLD: &str = "\x1b[1;93m";
@@ -67,11 +65,6 @@ pub(crate) fn error(text: &str, use_color: bool) -> String {
     wrap(ANSI_RED, text, use_color)
 }
 
-#[allow(dead_code)]
-pub(crate) fn dim(text: &str, use_color: bool) -> String {
-    wrap(ANSI_DIM, text, use_color)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,7 +84,6 @@ mod tests {
             ok("[PASS]", false),
             warn("[WARN]", false),
             error("[FAIL]", false),
-            dim("secondary", false),
         ] {
             assert!(
                 !rendered.contains('\x1b'),

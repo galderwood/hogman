@@ -23,8 +23,8 @@ use hogman_dag::{
 use hogman_hostd::acl::AclController;
 use hogman_hostd::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
 use hogman_hostd::config::{
-    AcmeHostdConfig, CertStatusFile, GameProtocol, SetCookieGuardMode, ShareCertStatus,
-    ShareConfig, ShareScope, UpstreamTarget,
+    AcmeHostdConfig, GameProtocol, SetCookieGuardMode, ShareCertStatus, ShareConfig, ShareScope,
+    UpstreamTarget, load_cert_status_file, load_cert_status_file_optional,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::ssrf::IdentityHeaderConfig;
@@ -1958,7 +1958,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         hostd.cert_status_file_path().as_deref(),
         Some(cert_status_path.as_path())
     );
-    let cert_status_after_init = CertStatusFile::load_from_file(&cert_status_path)
+    let cert_status_after_init = load_cert_status_file(&cert_status_path)
         .expect("cert_status.json must be written 0600 alongside shares.json");
     assert!(matches!(
         cert_status_after_init.shares.get(fqdn1),
@@ -2039,7 +2039,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     assert!(hostd.http_proxy().has_route(fqdn2));
     assert!(cert_resolver.has_cert(fqdn2));
     assert!(storage.load_cert(fqdn2).unwrap().is_some());
-    let cert_status_after_prune = CertStatusFile::load_from_file(&cert_status_path)
+    let cert_status_after_prune = load_cert_status_file(&cert_status_path)
         .expect("cert_status.json must remain valid after SIGHUP share removal");
     assert!(
         !cert_status_after_prune.shares.contains_key(fqdn1),
@@ -2168,7 +2168,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(Some(st)) = CertStatusFile::load_from_file_optional(&cert_status_path)
+            if let Ok(Some(st)) = load_cert_status_file_optional(&cert_status_path)
                 && matches!(
                     st.shares.get(fqdn_rl),
                     Some(ShareCertStatus::RateLimited { .. })
@@ -2182,7 +2182,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
     .await
     .expect("ACME worker must write RateLimited with real Retry-After");
 
-    let st_rl = CertStatusFile::load_from_file(&cert_status_path).unwrap();
+    let st_rl = load_cert_status_file(&cert_status_path).unwrap();
     assert_eq!(
         st_rl.shares.get(fqdn_rl),
         Some(&ShareCertStatus::RateLimited {
@@ -2237,7 +2237,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(Some(st)) = CertStatusFile::load_from_file_optional(&cert_status_path2)
+            if let Ok(Some(st)) = load_cert_status_file_optional(&cert_status_path2)
                 && matches!(
                     st.shares.get(fqdn_no_ra),
                     Some(ShareCertStatus::Error { .. })
@@ -2483,7 +2483,6 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),

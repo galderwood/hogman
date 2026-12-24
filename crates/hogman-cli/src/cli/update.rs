@@ -345,7 +345,7 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not restart {service_name} service after update ({err:#}); run `{manual_cmd}` manually."
+                        "could not confirm restart of {service_name} service after update ({err:#}); the service may be stopped — run `{manual_cmd}` manually."
                     )),
                 });
             }
@@ -1050,7 +1050,9 @@ mod tests {
             .as_deref()
             .expect("daemon restart timeout warning");
         assert!(
-            daemon_warn.contains("timed out") && daemon_warn.contains("hogman service restart"),
+            daemon_warn.contains("timed out")
+                && daemon_warn.contains("service may be stopped")
+                && daemon_warn.contains("hogman service restart"),
             "unexpected daemon warning: {daemon_warn}"
         );
 

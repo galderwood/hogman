@@ -1031,6 +1031,70 @@ fn system_command_runner_enforces_timeout_and_kills_hung_child() {
 }
 
 #[test]
+fn drain_pipe_fails_closed_on_overflow_and_bounded_pipe_wait_times_out() {
+    use std::time::{Duration, Instant};
+
+    // Exact limit succeeds without overflow.
+    let exact = vec![b'a'; 64];
+    let ok = drain_pipe_with_limit(io::Cursor::new(exact.clone()), 64);
+    assert!(!ok.overflowed);
+    assert_eq!(ok.total_bytes, 64);
+    assert_eq!(ok.bytes, exact);
+
+    // Exceeding limit by 1 byte drains the entire stream and flags overflow (D-56: never silently
+    // return truncated output).
+    let oversize = vec![b'b'; 129];
+    let over = drain_pipe_with_limit(io::Cursor::new(oversize), 128);
+    assert!(over.overflowed);
+    assert_eq!(over.total_bytes, 129);
+    assert!(over.bytes.is_empty());
+
+    // Bounded pipe wait times out cleanly if a grandchild keeps an output pipe open after child exit.
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<PipeDrainResult>(1);
+    let started = Instant::now();
+    let timeout = Duration::from_millis(80);
+    let err = recv_pipe_bounded(
+        Some(rx),
+        Instant::now() + timeout,
+        "launchctl",
+        "stdout",
+        timeout,
+    )
+    .expect_err("open pipe past deadline must return TimedOut");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(err.to_string().contains("stdout pipe remained open"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn system_command_runner_errors_instead_of_truncating_output_over_1mib() {
+    use std::time::Duration;
+
+    // Emit 17 * 64 KiB = 1,114,112 bytes (> 1 MiB) via POSIX `dd` without spawning a shell.
+    let runner = SystemCommandRunner::with_timeout(Duration::from_secs(10));
+    let err = runner
+        .run(
+            "dd",
+            &[
+                "if=/dev/zero".to_owned(),
+                "bs=65536".to_owned(),
+                "count=17".to_owned(),
+            ],
+        )
+        .expect_err("output > 1 MiB must return D-56 error instead of silently truncating");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::InvalidData,
+        "expected io::ErrorKind::InvalidData on oversized output, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("exceeded") && err.to_string().contains("byte limit"),
+        "error must explain the output byte limit: {err}"
+    );
+}
+
+#[test]
 fn systemd_status_propagates_timeout_instead_of_reporting_unavailable() {
     let tmp = make_temp_dir("systemd-timeout");
     let unit_dir = tmp.join("systemd-user");

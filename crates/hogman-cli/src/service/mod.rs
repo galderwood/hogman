@@ -124,7 +124,8 @@ pub trait CommandRunner: Send + Sync {
 /// `schtasks.exe`, `reg.exe`).
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum stdout or stderr bytes retained in memory from a single service-manager subprocess.
+/// Maximum stdout or stderr bytes permitted from a single service-manager subprocess (D-56:
+/// exceeding this limit fails closed with an error instead of silently truncating output).
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Formats a timeout duration cleanly for user-facing diagnostics (e.g. `30s`, `150ms`).
@@ -136,23 +137,77 @@ pub(crate) fn format_timeout_duration(timeout: Duration) -> String {
     }
 }
 
-fn drain_pipe<R: io::Read>(mut reader: R) -> Vec<u8> {
+#[derive(Debug, PartialEq, Eq)]
+struct PipeDrainResult {
+    bytes: Vec<u8>,
+    overflowed: bool,
+    total_bytes: u64,
+}
+
+fn drain_pipe_with_limit<R: io::Read>(mut reader: R, limit: usize) -> PipeDrainResult {
     let mut captured = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut overflowed = false;
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(captured.len());
-                if remaining > 0 {
-                    captured.extend_from_slice(&buf[..n.min(remaining)]);
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if !overflowed {
+                    if captured.len().saturating_add(n) > limit {
+                        overflowed = true;
+                        // Clear partial buffer and keep draining to EOF so the child never
+                        // deadlocks on a full pipe; caller returns an explicit D-56 error.
+                        captured.clear();
+                    } else {
+                        captured.extend_from_slice(&buf[..n]);
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    captured
+    PipeDrainResult {
+        bytes: captured,
+        overflowed,
+        total_bytes,
+    }
+}
+
+fn drain_pipe<R: io::Read>(reader: R) -> PipeDrainResult {
+    drain_pipe_with_limit(reader, MAX_COMMAND_OUTPUT_BYTES)
+}
+
+fn recv_pipe_bounded(
+    rx: Option<std::sync::mpsc::Receiver<PipeDrainResult>>,
+    deadline: Instant,
+    program: &str,
+    stream_name: &str,
+    timeout: Duration,
+) -> io::Result<PipeDrainResult> {
+    let Some(rx) = rx else {
+        return Ok(PipeDrainResult {
+            bytes: Vec::new(),
+            overflowed: false,
+            total_bytes: 0,
+        });
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(res) => Ok(res),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "command `{program}` {stream_name} pipe remained open past {} deadline",
+                format_timeout_duration(timeout)
+            ),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
+            "command `{program}` {stream_name} reader exited unexpectedly"
+        ))),
+    }
 }
 
 /// Default production command runner invoking `std::process::Command` strictly with argv arrays
@@ -196,14 +251,20 @@ impl CommandRunner for SystemCommandRunner {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let stdout_handle = child
-            .stdout
-            .take()
-            .map(|out| std::thread::spawn(move || drain_pipe(out)));
-        let stderr_handle = child
-            .stderr
-            .take()
-            .map(|err| std::thread::spawn(move || drain_pipe(err)));
+        let stdout_rx = child.stdout.take().map(|out| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(drain_pipe(out));
+            });
+            rx
+        });
+        let stderr_rx = child.stderr.take().map(|err| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(drain_pipe(err));
+            });
+            rx
+        });
 
         let deadline = Instant::now() + self.timeout;
         let mut poll_sleep = Duration::from_millis(5);
@@ -230,18 +291,23 @@ impl CommandRunner for SystemCommandRunner {
             }
         };
 
-        let stdout = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let stdout_res = recv_pipe_bounded(stdout_rx, deadline, program, "stdout", self.timeout)?;
+        let stderr_res = recv_pipe_bounded(stderr_rx, deadline, program, "stderr", self.timeout)?;
+        if stdout_res.overflowed || stderr_res.overflowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "command `{program}` output exceeded {MAX_COMMAND_OUTPUT_BYTES} byte limit (stdout={} bytes, stderr={} bytes)",
+                    stdout_res.total_bytes, stderr_res.total_bytes
+                ),
+            ));
+        }
 
         Ok(CmdOutput {
             success: status.success(),
             exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&stdout_res.bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_res.bytes).into_owned(),
         })
     }
 }

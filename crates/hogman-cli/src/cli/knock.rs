@@ -56,6 +56,9 @@ pub trait ApprovePromptIo {
     fn is_interactive(&self) -> bool {
         false
     }
+    fn is_stderr_tty(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct StdApproveIo;
@@ -63,6 +66,10 @@ pub(super) struct StdApproveIo;
 impl ApprovePromptIo for StdApproveIo {
     fn is_interactive(&self) -> bool {
         io::stdin().is_terminal()
+    }
+
+    fn is_stderr_tty(&self) -> bool {
+        io::stderr().is_terminal()
     }
     fn write_prompt(&mut self, text: &str) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
@@ -205,6 +212,47 @@ fn prompt_confirm_server<IO: ApprovePromptIo>(
     }
 }
 
+async fn run_with_stderr_spinner<T, F>(enabled: bool, label: &str, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !enabled {
+        return fut.await;
+    }
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        }
+    }
+    const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+    let clean_label = sanitize_cli_display(label);
+    let _guard = ClearGuard;
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\r[{}] {clean_label}", FRAMES[0]);
+        let _ = stderr.flush();
+    }
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    let mut idx: usize = 0;
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return res,
+            _ = ticker.tick() => {
+                idx = idx.wrapping_add(1);
+                let mut stderr = io::stderr().lock();
+                let _ = write!(stderr, "\r[{}] {clean_label}", FRAMES[idx % FRAMES.len()]);
+                let _ = stderr.flush();
+            }
+        }
+    }
+}
+
 /// Runs `hogman open` to open a PO Box public drop-slot door and print the `hgd1.` key to stdout.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pobox_open<IO: ApprovePromptIo>(
@@ -224,13 +272,18 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     let ttl_secs = parse_pobox_door_ttl(duration)?;
     let drops = max_drops.unwrap_or_else(default_max_drops);
 
-    let opened = open_pobox_door(
-        &mut store,
-        &keychain,
-        &resolved.pen,
-        ttl_secs,
-        drops,
-        allow_insecure_http,
+    let spin_label = format!("Opening door for '{}'...", resolved.pen);
+    let opened = run_with_stderr_spinner(
+        !json && io.is_stderr_tty(),
+        &spin_label,
+        open_pobox_door(
+            &mut store,
+            &keychain,
+            &resolved.pen,
+            ttl_secs,
+            drops,
+            allow_insecure_http,
+        ),
     )
     .await?;
 
@@ -343,13 +396,18 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
             let resolved = resolve_effective_pen_arg(&store, &config, None, true)?;
             resolve_pen(&store, &resolved.pen)?.group_id
         };
-        let (pen_slug, closed) = close_single_door_for_pen(
-            state_dir,
-            allow_insecure_http,
-            &mut store,
-            &keychain,
-            group_id,
-            &door_id,
+        let spin_enabled = !json && io.is_stderr_tty();
+        let (pen_slug, closed) = run_with_stderr_spinner(
+            spin_enabled,
+            "Closing door...",
+            close_single_door_for_pen(
+                state_dir,
+                allow_insecure_http,
+                &mut store,
+                &keychain,
+                group_id,
+                &door_id,
+            ),
         )
         .await?;
         if json {
@@ -543,16 +601,25 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
         }
     };
 
+    let spin_enabled = !json && io.is_stderr_tty();
     let mut results: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
     let mut any_closed = false;
     for (gid, door_id) in targets {
-        let (pen_slug, closed) = close_single_door_for_pen(
-            state_dir,
-            allow_insecure_http,
-            &mut store,
-            &keychain,
-            gid,
-            &door_id,
+        let spin_label = store
+            .get_pen(&gid)
+            .map(|r| format!("Closing door for '{}'...", r.pen_slug))
+            .unwrap_or_else(|| "Closing door...".to_owned());
+        let (pen_slug, closed) = run_with_stderr_spinner(
+            spin_enabled,
+            &spin_label,
+            close_single_door_for_pen(
+                state_dir,
+                allow_insecure_http,
+                &mut store,
+                &keychain,
+                gid,
+                &door_id,
+            ),
         )
         .await?;
         any_closed |= closed;

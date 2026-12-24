@@ -715,7 +715,7 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
     }
 
     let mut lines = Vec::with_capacity(state.log_lines.len().max(1));
-    if state.log_lines.is_empty() {
+    if state.log_lines.is_empty() && state.busy_status.is_none() {
         lines.push(Line::from(Span::styled(
             "Ready. Type /help for commands or press Ctrl-A for admin.",
             theme.dim(),
@@ -731,6 +731,14 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
                 LogLevel::Command => theme.bright(),
             };
             lines.push(Line::from(Span::styled(clean, style)));
+        }
+        if let Some((ref label, frame_idx)) = state.busy_status {
+            const SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+            lines.push(Line::from(Span::styled(
+                format!("[{glyph}] {}", sanitize_single_line(label)),
+                theme.warn(),
+            )));
         }
     }
 
@@ -758,6 +766,23 @@ fn render_prompt_bar(
     out: &mut RenderOutput,
 ) {
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    if state.busy_status.is_some() {
+        let mut lines = vec![Line::from(Span::styled(
+            "working... (Ctrl-C to cancel)",
+            theme.dim(),
+        ))];
+        if area.height >= 2 {
+            lines.push(Line::from(Span::styled(
+                "Waiting for command to finish...",
+                theme.dim(),
+            )));
+        }
+        let para = Paragraph::new(lines).style(theme.base());
+        frame.render_widget(para, area);
+        out.cursor_pos = None;
         return;
     }
 

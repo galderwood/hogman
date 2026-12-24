@@ -29,8 +29,8 @@ use tokio::time::MissedTickBehavior;
 use crate::cli::CliContext;
 
 use super::commands::{
-    CommandContext, CommandOutcome, execute_pending_confirmation, execute_slash_command,
-    format_in_flight_interrupt_warning, parse_slash_command,
+    CommandContext, CommandOutcome, SlashCommand, execute_pending_confirmation,
+    execute_slash_command, format_in_flight_interrupt_warning, parse_slash_command,
 };
 use super::osc8::{Osc8Link, emit_osc8_links};
 use super::render::{HitTarget, RenderOutput, render_with_output};
@@ -378,22 +378,127 @@ pub(crate) async fn run_terminal_with_door(
                         if key.kind == KeyEventKind::Press
                             || (key.kind == KeyEventKind::Repeat && key.code != KeyCode::Enter) =>
                     {
-                        let maybe_outcome = tokio::select! {
-                            outcome = handle_key_event(&mut state, &cmd_ctx, key.code, key.modifiers) => Some(outcome),
-                            _ = wait_for_ctrl_c(&mut ev_rx) => {
-                                state.should_quit = true;
-                                None
-                            }
-                        };
-                        if let Some(outcome) = maybe_outcome {
-                            tokio::select! {
-                                res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
-                                    if let Err(err) = res {
-                                        state.push_log(LogLevel::Error, format_safe_error("Error", err));
+                        let action = prepare_key_event_at(
+                            &mut state,
+                            key.code,
+                            key.modifiers,
+                            Instant::now(),
+                        );
+                        match action {
+                            PreparedKeyAction::Done(outcome) => {
+                                if outcome != CommandOutcome::None {
+                                    tokio::select! {
+                                        res = apply_outcome(&mut state, &cmd_ctx, door.as_mut(), outcome) => {
+                                            if let Err(err) = res {
+                                                state.push_log(LogLevel::Error, format_safe_error("Error", err));
+                                            }
+                                        }
+                                        _ = wait_for_ctrl_c(&mut ev_rx) => {
+                                            state.should_quit = true;
+                                        }
                                     }
                                 }
-                                _ = wait_for_ctrl_c(&mut ev_rx) => {
-                                    state.should_quit = true;
+                            }
+                            PreparedKeyAction::RunSlash { cmd, busy_label } => {
+                                if let Some(label) = busy_label {
+                                    let mut spinner_view = state.clone();
+                                    spinner_view.busy_status = Some((label, 0));
+                                    let outcome_res = run_with_tui_spinner(
+                                        &mut terminal,
+                                        &mut spinner_view,
+                                        &theme,
+                                        &mut prev_links,
+                                        &mut ev_rx,
+                                        async {
+                                            let outcome =
+                                                execute_slash_command(&mut state, &cmd_ctx, cmd)
+                                                    .await;
+                                            apply_outcome(
+                                                &mut state,
+                                                &cmd_ctx,
+                                                door.as_mut(),
+                                                outcome,
+                                            )
+                                            .await
+                                        },
+                                    )
+                                    .await;
+                                    match outcome_res {
+                                        Some(Ok(())) => {}
+                                        Some(Err(err)) => {
+                                            state.push_log(
+                                                LogLevel::Error,
+                                                format_safe_error("Error", err),
+                                            );
+                                        }
+                                        None => {
+                                            state.should_quit = true;
+                                        }
+                                    }
+                                } else {
+                                    let work_res = tokio::select! {
+                                        res = async {
+                                            let outcome =
+                                                execute_slash_command(&mut state, &cmd_ctx, cmd)
+                                                    .await;
+                                            apply_outcome(
+                                                &mut state,
+                                                &cmd_ctx,
+                                                door.as_mut(),
+                                                outcome,
+                                            )
+                                            .await
+                                        } => Some(res),
+                                        _ = wait_for_ctrl_c(&mut ev_rx) => None,
+                                    };
+                                    match work_res {
+                                        Some(Ok(())) => {}
+                                        Some(Err(err)) => {
+                                            state.push_log(
+                                                LogLevel::Error,
+                                                format_safe_error("Error", err),
+                                            );
+                                        }
+                                        None => {
+                                            state.should_quit = true;
+                                        }
+                                    }
+                                }
+                            }
+                            PreparedKeyAction::RunConfirm { line, busy_label } => {
+                                let mut spinner_view = state.clone();
+                                spinner_view.busy_status = Some((busy_label, 0));
+                                let outcome_res = run_with_tui_spinner(
+                                    &mut terminal,
+                                    &mut spinner_view,
+                                    &theme,
+                                    &mut prev_links,
+                                    &mut ev_rx,
+                                    async {
+                                        let outcome =
+                                            execute_pending_confirmation(&mut state, &cmd_ctx, &line)
+                                                .await;
+                                        apply_outcome(
+                                            &mut state,
+                                            &cmd_ctx,
+                                            door.as_mut(),
+                                            outcome,
+                                        )
+                                        .await
+                                    },
+                                )
+                                .await;
+                                match outcome_res {
+                                    Some(Ok(())) => {}
+                                    Some(Err(err)) => {
+                                        state.push_log(
+                                            LogLevel::Error,
+                                            format_safe_error("Error", err),
+                                        );
+                                    }
+                                    None => {
+                                        state.should_quit = true;
+                                    }
                                 }
                             }
                         }
@@ -507,6 +612,34 @@ fn is_ctrl_c(ev: &Event) -> bool {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
     )
+}
+
+async fn run_with_tui_spinner<T, F>(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    spinner_view: &mut TuiState,
+    theme: &Theme,
+    prev_links: &mut Vec<Osc8Link>,
+    ev_rx: &mut mpsc::Receiver<Event>,
+    work: F,
+) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let _ = draw_frame_with_osc8(terminal, spinner_view, theme, prev_links);
+    let mut spin_ticker = tokio::time::interval(Duration::from_millis(100));
+    spin_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    spin_ticker.tick().await;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            res = &mut work => return Some(res),
+            _ = spin_ticker.tick() => {
+                spinner_view.advance_spinner();
+                let _ = draw_frame_with_osc8(terminal, spinner_view, theme, prev_links);
+            }
+            _ = wait_for_ctrl_c(ev_rx) => return None,
+        }
+    }
 }
 
 async fn wait_for_ctrl_c(ev_rx: &mut mpsc::Receiver<Event>) {
@@ -682,27 +815,57 @@ pub(crate) fn drain_door_events_at(
     }
 }
 
-pub(crate) async fn handle_key_event(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) -> CommandOutcome {
-    handle_key_event_at(state, ctx, code, modifiers, Instant::now()).await
+/// Synchronous result of processing a single key press before any network/async I/O runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PreparedKeyAction {
+    Done(CommandOutcome),
+    RunSlash {
+        cmd: SlashCommand,
+        busy_label: Option<String>,
+    },
+    RunConfirm {
+        line: String,
+        busy_label: String,
+    },
 }
 
-pub(crate) async fn handle_key_event_at(
+fn slash_command_busy_label(cmd: &SlashCommand, active_pen: Option<&str>) -> Option<String> {
+    let pen_suffix = active_pen
+        .map(|s| format!(" for '{}'", sanitize_single_line(s)))
+        .unwrap_or_default();
+    match cmd {
+        SlashCommand::Open { .. } => Some(format!("Opening door{pen_suffix}...")),
+        SlashCommand::Close { .. } => Some(format!("Closing door{pen_suffix}...")),
+        SlashCommand::Sync => Some(format!("Syncing pen{pen_suffix}...")),
+        SlashCommand::ApproveInteractive
+        | SlashCommand::ApproveList
+        | SlashCommand::ApproveCode { .. } => {
+            Some(format!("Checking pending approvals{pen_suffix}..."))
+        }
+        SlashCommand::Doctor => Some("Running diagnostics...".to_owned()),
+        SlashCommand::SharePublish { .. } => Some("Publishing share...".to_owned()),
+        SlashCommand::Unshare { .. } => Some("Removing share...".to_owned()),
+        SlashCommand::Kick { .. } => Some("Looking up device...".to_owned()),
+        SlashCommand::Help
+        | SlashCommand::Status
+        | SlashCommand::Admin
+        | SlashCommand::Pen { .. }
+        | SlashCommand::ShareList
+        | SlashCommand::Quit => None,
+    }
+}
+
+pub(crate) fn prepare_key_event_at(
     state: &mut TuiState,
-    ctx: &CommandContext<'_>,
     code: KeyCode,
     modifiers: KeyModifiers,
     now: Instant,
-) -> CommandOutcome {
+) -> PreparedKeyAction {
     if modifiers.contains(KeyModifiers::CONTROL)
         && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
         state.should_quit = true;
-        return CommandOutcome::Quit;
+        return PreparedKeyAction::Done(CommandOutcome::Quit);
     }
 
     // Ctrl-A toggles the on-demand admin overlay (disabled during confirmation prompts).
@@ -718,12 +881,12 @@ pub(crate) async fn handle_key_event_at(
                 "Finish or cancel the active confirmation prompt before opening /admin.",
             );
         }
-        return CommandOutcome::None;
+        return PreparedKeyAction::Done(CommandOutcome::None);
     }
 
     // Modal navigation for the on-demand admin overlay: Enter strictly fills state.input.
     if state.admin_overlay_open {
-        return match code {
+        let outcome = match code {
             KeyCode::Esc => {
                 state.close_admin_overlay();
                 CommandOutcome::None
@@ -805,6 +968,7 @@ pub(crate) async fn handle_key_event_at(
             }
             _ => CommandOutcome::None,
         };
+        return PreparedKeyAction::Done(outcome);
     }
 
     match code {
@@ -814,14 +978,14 @@ pub(crate) async fn handle_key_event_at(
                     LogLevel::Info,
                     "Confirmation just appeared — wait a moment and press Enter again.",
                 );
-                return CommandOutcome::None;
+                return PreparedKeyAction::Done(CommandOutcome::None);
             }
             if state.pending_confirm.is_none() && state.is_input_fill_debounced(now) {
                 state.push_log(
                     LogLevel::Info,
                     "Command filled from overlay — wait a moment and press Enter again.",
                 );
-                return CommandOutcome::None;
+                return PreparedKeyAction::Done(CommandOutcome::None);
             }
             let line = state.take_input();
             if state.pending_confirm.is_some() {
@@ -829,11 +993,15 @@ pub(crate) async fn handle_key_event_at(
                     LogLevel::Command,
                     format!("> {}", sanitize_single_line(&line)),
                 );
-                return execute_pending_confirmation(state, ctx, &line).await;
+                state.scroll_bottom();
+                return PreparedKeyAction::RunConfirm {
+                    line,
+                    busy_label: "Applying confirmation...".to_owned(),
+                };
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
-                return CommandOutcome::None;
+                return PreparedKeyAction::Done(CommandOutcome::None);
             }
             state.push_history(trimmed.to_owned());
             state.push_log(
@@ -842,10 +1010,13 @@ pub(crate) async fn handle_key_event_at(
             );
             state.scroll_bottom();
             match parse_slash_command(trimmed) {
-                Ok(cmd) => execute_slash_command(state, ctx, cmd).await,
+                Ok(cmd) => {
+                    let busy_label = slash_command_busy_label(&cmd, state.active_pen.as_deref());
+                    PreparedKeyAction::RunSlash { cmd, busy_label }
+                }
                 Err(err) => {
                     state.push_log(LogLevel::Error, sanitize_single_line(&err));
-                    CommandOutcome::None
+                    PreparedKeyAction::Done(CommandOutcome::None)
                 }
             }
         }
@@ -858,9 +1029,9 @@ pub(crate) async fn handle_key_event_at(
                         sanitize_single_line(&next_pen)
                     ),
                 );
-                CommandOutcome::RefreshSnapshot
+                PreparedKeyAction::Done(CommandOutcome::RefreshSnapshot)
             } else {
-                CommandOutcome::None
+                PreparedKeyAction::Done(CommandOutcome::None)
             }
         }
         KeyCode::BackTab if state.pending_confirm.is_none() => {
@@ -872,9 +1043,9 @@ pub(crate) async fn handle_key_event_at(
                         sanitize_single_line(&prev_pen)
                     ),
                 );
-                CommandOutcome::RefreshSnapshot
+                PreparedKeyAction::Done(CommandOutcome::RefreshSnapshot)
             } else {
-                CommandOutcome::None
+                PreparedKeyAction::Done(CommandOutcome::None)
             }
         }
         KeyCode::Char(ch @ '1'..='9')
@@ -891,59 +1062,76 @@ pub(crate) async fn handle_key_event_at(
                         sanitize_single_line(&target_pen)
                     ),
                 );
-                CommandOutcome::RefreshSnapshot
+                PreparedKeyAction::Done(CommandOutcome::RefreshSnapshot)
             } else {
-                CommandOutcome::None
+                PreparedKeyAction::Done(CommandOutcome::None)
             }
         }
         KeyCode::PageUp => {
             state.scroll_up(8);
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::PageDown => {
             state.scroll_down(8);
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Up => {
             state.history_prev();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Down => {
             state.history_next();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Left => {
             state.move_left();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Right => {
             state.move_right();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Home => {
             state.move_home();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::End => {
             state.move_end();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Backspace => {
             state.backspace();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Delete => {
             state.delete_char();
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
         KeyCode::Char(ch)
             if !modifiers.contains(KeyModifiers::CONTROL)
                 && !modifiers.contains(KeyModifiers::ALT) =>
         {
             state.insert_char(ch);
-            CommandOutcome::None
+            PreparedKeyAction::Done(CommandOutcome::None)
         }
-        _ => CommandOutcome::None,
+        _ => PreparedKeyAction::Done(CommandOutcome::None),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_key_event_at(
+    state: &mut TuiState,
+    ctx: &CommandContext<'_>,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    now: Instant,
+) -> CommandOutcome {
+    match prepare_key_event_at(state, code, modifiers, now) {
+        PreparedKeyAction::Done(outcome) => outcome,
+        PreparedKeyAction::RunSlash { cmd, .. } => execute_slash_command(state, ctx, cmd).await,
+        PreparedKeyAction::RunConfirm { line, .. } => {
+            execute_pending_confirmation(state, ctx, &line).await
+        }
     }
 }
 

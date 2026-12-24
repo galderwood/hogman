@@ -210,6 +210,7 @@ pub struct TuiState {
     pub admin_selected: usize,
     pub admin_selected_key: Option<String>,
     pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
+    pub busy_status: Option<(String, usize)>,
     pub scroll_offset: usize,
     pub should_quit: bool,
 }
@@ -237,8 +238,16 @@ impl TuiState {
             admin_selected: 0,
             admin_selected_key: None,
             queued_door_knocks: VecDeque::new(),
+            busy_status: None,
             scroll_offset: 0,
             should_quit: false,
+        }
+    }
+
+    /// Advances the active wait-spinner animation frame counter, if a busy status is set.
+    pub fn advance_spinner(&mut self) {
+        if let Some((_, ref mut frame)) = self.busy_status {
+            *frame = frame.wrapping_add(1);
         }
     }
 

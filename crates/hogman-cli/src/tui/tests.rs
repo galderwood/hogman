@@ -2497,3 +2497,69 @@ async fn vt100_surfaces_shell_opened_door_banner_and_closes_via_slash_close() {
         "expected [DOOR OPEN] gone after /close:\n{after}"
     );
 }
+
+#[test]
+fn vt100_enter_echoes_command_immediately_and_renders_wait_spinner() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use super::app::{PreparedKeyAction, prepare_key_event_at};
+
+    let mut state = sample_populated_state();
+    for ch in "/open".chars() {
+        state.insert_char(ch);
+    }
+    let action = prepare_key_event_at(
+        &mut state,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        Instant::now(),
+    );
+    assert!(
+        state.input.is_empty(),
+        "input bar must clear immediately before network call"
+    );
+    assert!(
+        state
+            .log_lines
+            .last()
+            .is_some_and(|l| l.level == LogLevel::Command && l.text == "hogman> /open"),
+        "command must move into terminal pane immediately: {:?}",
+        state.log_lines
+    );
+    let busy_label = match action {
+        PreparedKeyAction::RunSlash {
+            cmd: SlashCommand::Open { .. },
+            busy_label: Some(label),
+        } => label,
+        other => panic!("expected RunSlash(Open) with busy_label, got {other:?}"),
+    };
+    assert!(busy_label.contains("Opening door"));
+
+    // Rendering with busy_status shows animated spinner line + working prompt and hides cursor.
+    state.busy_status = Some((busy_label, 0));
+    let (term0, out0) = render_with_output_to_terminal(100, 24, &state, &Theme::amber());
+    let text0 = buffer_text(&term0);
+    assert!(
+        text0.contains("hogman> /open"),
+        "missing echoed command:\n{text0}"
+    );
+    assert!(
+        text0.contains("[|] Opening door for 'homepen'..."),
+        "missing frame 0 spinner:\n{text0}"
+    );
+    assert!(
+        text0.contains("working..."),
+        "missing busy prompt:\n{text0}"
+    );
+    assert!(
+        out0.cursor_pos.is_none(),
+        "cursor should hide while working"
+    );
+
+    state.advance_spinner();
+    let text1 = buffer_text(&render_to_terminal(100, 24, &state, &Theme::amber()));
+    assert!(
+        text1.contains("[/] Opening door for 'homepen'..."),
+        "missing frame 1 spinner:\n{text1}"
+    );
+}

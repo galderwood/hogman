@@ -688,10 +688,10 @@ pub(crate) fn drain_door_events_at(
             }
             DoorEvent::Updated(view) => {
                 if let Some(knock) = view.pending_sas.clone() {
-                    state.prune_stale_door_knock(Some(&knock.knock_id), now);
+                    state.prune_stale_door_knock(Some(&knock.knock_id), now, true);
                     state.enqueue_or_install_door_knock(&view.pen_slug, knock, now);
                 } else {
-                    state.prune_stale_door_knock(None, now);
+                    state.prune_stale_door_knock(None, now, true);
                 }
                 state.active_door = Some(view);
             }
@@ -700,7 +700,7 @@ pub(crate) fn drain_door_events_at(
             }
             DoorEvent::Closed(reason) => {
                 state.active_door = None;
-                state.prune_stale_door_knock(None, now);
+                state.prune_stale_door_knock(None, now, false);
                 state.push_log(
                     LogLevel::Warn,
                     format!("Door closed: {}", sanitize_single_line(&reason)),
@@ -899,6 +899,7 @@ pub(crate) fn prepare_key_event_at(
                 return PreparedKeyAction::Done(CommandOutcome::None);
             }
             state.push_history(trimmed.to_owned());
+            state.push_blank_line();
             state.push_log(
                 LogLevel::Command,
                 format!("hogman> {}", sanitize_single_line(trimmed)),
@@ -1064,15 +1065,16 @@ pub(crate) async fn apply_outcome(
                     state.push_log(
                         LogLevel::Ok,
                         format!(
-                            "Pen '{}' is now open to requests (max {}, {}) — run /close to stop.",
+                            "Pen '{}' is open ({}, max {} requests). Run /close to stop.",
                             sanitize_single_line(&view.pen_slug),
-                            view.max_knocks,
                             sanitize_single_line(&view.expires_label),
+                            view.max_knocks,
                         ),
                     );
+                    state.push_blank_line();
                     state.push_log(
                         LogLevel::Info,
-                        format!("Door key: {}", sanitize_single_line(&view.door_code)),
+                        format!("  {}", sanitize_single_line(&view.door_code)),
                     );
                     state.active_door = Some(view);
                     let next = load_tui_snapshot(
@@ -1106,7 +1108,7 @@ pub(crate) async fn apply_outcome(
             };
             if closed_active {
                 state.active_door = None;
-                state.prune_stale_door_knock(None, Instant::now());
+                state.prune_stale_door_knock(None, Instant::now(), false);
             }
             if let Some(ref slug) = state.active_pen
                 && door_id.is_none()

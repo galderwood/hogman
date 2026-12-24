@@ -1494,25 +1494,37 @@ async fn execute_approve_interactive(
             });
             return CommandOutcome::None;
         }
-        let role = if first.drop.knock.wants_host && !first.is_owner_handle_collision {
-            "SERVER"
+        let role_tag = if first.drop.knock.wants_host && !first.is_owner_handle_collision {
+            " [SERVER]"
         } else {
-            "personal"
+            ""
         };
+        state.push_blank_line();
         state.push_log(
             LogLevel::Warn,
             format!(
-                "Door drop (JoinPen) for '{}': {} / {} ({role}, {}) door={}",
+                "Join request on '{}':",
                 sanitize_single_line(&inspected.pen_slug),
-                sanitize_single_line(&first.drop.knock.handle),
-                sanitize_single_line(&first.drop.knock.device_name),
-                sanitize_single_line(&first.drop.fingerprint),
-                sanitize_single_line(&first.door_id_hex),
             ),
         );
         state.push_log(
-            LogLevel::Warn,
-            "Type the 6-digit verification code shown on the joining device (NNN-NNN), or n to skip.",
+            LogLevel::Info,
+            format!(
+                "  Device:  {} / {}{role_tag}",
+                sanitize_single_line(&first.drop.knock.handle),
+                sanitize_single_line(&first.drop.knock.device_name),
+            ),
+        );
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "  Key ID:  {}",
+                sanitize_single_line(&first.drop.fingerprint)
+            ),
+        );
+        state.push_log(
+            LogLevel::Info,
+            "  Action:  Enter the 6-digit code from the joining device (n to skip)",
         );
         state.install_confirmation(PendingConfirmation::DoorKnock {
             knock_id: first.knock_id.clone(),
@@ -1540,19 +1552,31 @@ async fn execute_approve_interactive(
     }
 
     if let Some(first) = inspected.add_own_drops.first() {
+        state.push_blank_line();
         state.push_log(
             LogLevel::Warn,
             format!(
-                "Door drop (AddOwnDevice) for '{}': {} ({}) door={}",
+                "Add-own-device request on '{}':",
                 sanitize_single_line(&inspected.pen_slug),
-                sanitize_single_line(&first.drop.knock.device_name),
-                sanitize_single_line(&first.drop.fingerprint),
-                sanitize_single_line(&first.door_id_hex),
             ),
         );
         state.push_log(
-            LogLevel::Warn,
-            "Type the 6-digit verification code shown on the new device (NNN-NNN) to forward to the owner, or n to skip.",
+            LogLevel::Info,
+            format!(
+                "  Device:  {}",
+                sanitize_single_line(&first.drop.knock.device_name),
+            ),
+        );
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "  Key ID:  {}",
+                sanitize_single_line(&first.drop.fingerprint)
+            ),
+        );
+        state.push_log(
+            LogLevel::Info,
+            "  Action:  Enter the 6-digit code from your new device to forward to owner (n to skip)",
         );
         state.install_confirmation(PendingConfirmation::DoorKnock {
             knock_id: first.knock_id.clone(),
@@ -1580,20 +1604,30 @@ async fn execute_approve_interactive(
     }
 
     if let Some(req) = inspected.owner_requests.first() {
+        state.push_blank_line();
         state.push_log(
             LogLevel::Warn,
             format!(
-                "Owner device-add request for '{}': {} / {} (via {}, {})",
+                "Device-add request on '{}':",
                 sanitize_single_line(&inspected.pen_slug),
-                sanitize_single_line(&req.authoritative_handle),
-                sanitize_single_line(&req.knock.device_name),
-                sanitize_single_line(&req.requester_device_name),
-                sanitize_single_line(&req.fingerprint),
             ),
         );
         state.push_log(
-            LogLevel::Warn,
-            "Type y/yes to approve this device [anything else skips].",
+            LogLevel::Info,
+            format!(
+                "  Device:  {} / {} (via {})",
+                sanitize_single_line(&req.authoritative_handle),
+                sanitize_single_line(&req.knock.device_name),
+                sanitize_single_line(&req.requester_device_name),
+            ),
+        );
+        state.push_log(
+            LogLevel::Info,
+            format!("  Key ID:  {}", sanitize_single_line(&req.fingerprint)),
+        );
+        state.push_log(
+            LogLevel::Info,
+            "  Action:  Type y/yes to approve this device (anything else skips)",
         );
         state.install_confirmation(PendingConfirmation::OwnerDeviceAdd {
             pen_slug: inspected.pen_slug,
@@ -1618,7 +1652,7 @@ async fn execute_approve_interactive(
     state.push_log(
         LogLevel::Info,
         format!(
-            "No pending PO Box door drops or device-add requests for pen '{}'.",
+            "No pending join or device-add requests for pen '{}'.",
             sanitize_single_line(&inspected.pen_slug)
         ),
     );

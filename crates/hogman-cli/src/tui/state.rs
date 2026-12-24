@@ -374,17 +374,15 @@ impl TuiState {
                 .active_door
                 .as_ref()
                 .is_some_and(|d| d.window_id_hex == next_knock.door_id_hex);
-            let role = if next_knock.wants_host {
-                "SERVER"
+            let role_tag = if next_knock.wants_host {
+                " [SERVER]"
             } else {
-                "personal"
+                ""
             };
-            let summary = format!(
-                "Next pending door drop: {} / {} ({role}, {}) — type the 6-digit verification code shown on the joining device (n/Enter skips).",
-                sanitize_single_line(&next_knock.handle),
-                sanitize_single_line(&next_knock.device_name),
-                sanitize_single_line(&next_knock.fingerprint),
-            );
+            let handle_clean = sanitize_single_line(&next_knock.handle);
+            let dev_clean = sanitize_single_line(&next_knock.device_name);
+            let fp_clean = sanitize_single_line(&next_knock.fingerprint);
+            let pen_clean = sanitize_single_line(&pen_slug);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: next_knock.knock_id,
@@ -401,7 +399,20 @@ impl TuiState {
                 },
                 now,
             );
-            self.push_log(LogLevel::Warn, summary);
+            self.push_blank_line();
+            self.push_log(
+                LogLevel::Warn,
+                format!("Next join request on '{pen_clean}':"),
+            );
+            self.push_log(
+                LogLevel::Info,
+                format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
+            );
+            self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(
+                LogLevel::Info,
+                "  Action:  Enter the 6-digit code from the joining device (n to skip)",
+            );
         }
     }
 
@@ -443,18 +454,11 @@ impl TuiState {
             return;
         }
         if self.pending_confirm.is_none() {
-            let role = if knock.wants_host {
-                "SERVER"
-            } else {
-                "personal"
-            };
-            let log_msg = format!(
-                "Incoming door drop on '{}': {} / {} ({role}, {}) — type the 6-digit verification code shown on the joining device (n/Enter skips).",
-                sanitize_single_line(pen_slug),
-                sanitize_single_line(&knock.handle),
-                sanitize_single_line(&knock.device_name),
-                sanitize_single_line(&knock.fingerprint),
-            );
+            let role_tag = if knock.wants_host { " [SERVER]" } else { "" };
+            let pen_clean = sanitize_single_line(pen_slug);
+            let handle_clean = sanitize_single_line(&knock.handle);
+            let dev_clean = sanitize_single_line(&knock.device_name);
+            let fp_clean = sanitize_single_line(&knock.fingerprint);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: knock.knock_id,
@@ -471,45 +475,75 @@ impl TuiState {
                 },
                 now,
             );
-            self.push_log(LogLevel::Warn, log_msg);
+            self.push_blank_line();
+            self.push_log(LogLevel::Warn, format!("Join request on '{pen_clean}':"));
+            self.push_log(
+                LogLevel::Info,
+                format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
+            );
+            self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(
+                LogLevel::Info,
+                "  Action:  Enter the 6-digit code from the joining device (n to skip)",
+            );
         } else {
             self.queued_door_knocks.push_back(knock);
             self.push_log(
                 LogLevel::Info,
-                "Queued incoming door knock — finish or cancel current prompt first.",
+                "Queued incoming join request — finish or cancel current prompt first.",
             );
         }
     }
 
     /// Clears stale live `DoorKnock` confirmations and queued knocks that no longer match
     /// `current_pending_id`, without touching active `Kick`, `/approve`, or escalation prompts.
-    pub fn prune_stale_door_knock(&mut self, current_pending_id: Option<&str>, now: Instant) {
-        match current_pending_id {
+    ///
+    /// When `announce_external` is `true`, logs a clear note explaining why the prompt cleared
+    /// (e.g., approved or removed from another CLI session).
+    pub fn prune_stale_door_knock(
+        &mut self,
+        current_pending_id: Option<&str>,
+        now: Instant,
+        announce_external: bool,
+    ) {
+        let cleared_label: Option<(String, String)> = match current_pending_id {
             None => {
                 self.queued_door_knocks.clear();
-                if matches!(
-                    self.pending_confirm.as_ref(),
+                match self.pending_confirm.as_ref() {
                     Some(PendingConfirmation::DoorKnock {
+                        handle,
+                        device_name,
                         from_live_door: true,
                         ..
-                    })
-                ) {
-                    self.clear_confirmation_at(now);
+                    }) => Some((handle.clone(), device_name.clone())),
+                    _ => None,
                 }
             }
             Some(active_id) => {
                 self.queued_door_knocks.retain(|q| q.knock_id == active_id);
-                let is_stale_door = matches!(
-                    self.pending_confirm.as_ref(),
+                match self.pending_confirm.as_ref() {
                     Some(PendingConfirmation::DoorKnock {
                         knock_id,
+                        handle,
+                        device_name,
                         from_live_door: true,
                         ..
-                    }) if knock_id != active_id
-                );
-                if is_stale_door {
-                    self.clear_confirmation_at(now);
+                    }) if knock_id != active_id => Some((handle.clone(), device_name.clone())),
+                    _ => None,
                 }
+            }
+        };
+        if let Some((handle, device_name)) = cleared_label {
+            self.clear_confirmation_at(now);
+            if announce_external {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Join request for '{} / {}' was approved or removed elsewhere — prompt cleared.",
+                        sanitize_single_line(&handle),
+                        sanitize_single_line(&device_name),
+                    ),
+                );
             }
         }
     }
@@ -732,6 +766,21 @@ impl TuiState {
         self.admin_selected = 0;
         self.admin_selected_key = None;
         Some(slug)
+    }
+
+    /// Appends a single blank separator line if the log is non-empty and does not already end
+    /// with a blank line.
+    pub fn push_blank_line(&mut self) {
+        if self.log_lines.last().is_some_and(|l| !l.text.is_empty()) {
+            self.log_lines.push(LogLine {
+                level: LogLevel::Info,
+                text: String::new(),
+            });
+            if self.log_lines.len() > MAX_LOG_LINES {
+                let excess = self.log_lines.len() - MAX_LOG_LINES;
+                self.log_lines.drain(0..excess);
+            }
+        }
     }
 
     /// Appends a sanitized (possibly multi-line) entry to the bounded output log ring buffer.

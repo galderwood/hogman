@@ -696,6 +696,14 @@ fn door_updated_none_clears_stale_knock_without_touching_kick() {
         .push_back(DoorEvent::Updated(sample_door_view(None)));
     drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
     assert!(state.pending_confirm.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("approved or removed elsewhere")),
+        "expected explicit log notice when live prompt clears externally: {:?}",
+        state.log_lines
+    );
 
     // 2. Active Kick is NOT cleared on Updated(None), and stale queued knock is pruned.
     let mut state = sample_populated_state();

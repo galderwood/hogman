@@ -55,8 +55,8 @@ pub struct LogLine {
 
 /// Live pending SAS verification view for an active PO Box door knock.
 ///
-/// Security invariant (`#5005`): `sas_code` is retained strictly for constant-time verification
-/// against operator input and MUST NEVER be rendered in the UI before the operator types it.
+/// The 6-digit `sas_code` is displayed on both the joining device and the approver screen so the
+/// operator can compare them and confirm with `[y/N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDoorKnockView {
     pub knock_id: String,
@@ -94,8 +94,7 @@ pub enum PendingConfirmation {
         device_pubkeys: Vec<Ed25519PublicKey>,
     },
     /// Confirming a Unified PO Box door drop (`JoinPen` or `AddOwnDevice`).
-    /// Requires typing the full 6-digit SAS code shown on the joining device (verified in
-    /// constant time via `verify_typed_sas`; never displayed before typing).
+    /// Displays `sas_code` for visual comparison with the joining device and requires `y`/`yes`.
     DoorKnock {
         knock_id: String,
         door_id_hex: String,
@@ -109,7 +108,7 @@ pub enum PendingConfirmation {
         is_owner_own_device: bool,
         from_live_door: bool,
     },
-    /// Second-step confirmation after 6-digit SAS match (or owner-handle directory backfill)
+    /// Second-step confirmation after SAS match (or owner-handle directory backfill)
     /// requiring exact typed `"SERVER"` or `"OWNER-HANDLE"`.
     PoboxEscalation {
         pen_slug: String,
@@ -118,7 +117,6 @@ pub enum PendingConfirmation {
         handle: String,
         device_name: String,
         fingerprint: String,
-        typed_sas: Option<String>,
         required_token: &'static str,
         from_live_door: bool,
         backfill_only: bool,
@@ -382,6 +380,7 @@ impl TuiState {
             let handle_clean = sanitize_single_line(&next_knock.handle);
             let dev_clean = sanitize_single_line(&next_knock.device_name);
             let fp_clean = sanitize_single_line(&next_knock.fingerprint);
+            let sas_clean = sanitize_single_line(&next_knock.sas_code);
             let pen_clean = sanitize_single_line(&pen_slug);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
@@ -409,9 +408,10 @@ impl TuiState {
                 format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
             );
             self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(LogLevel::Warn, format!("  Code:    {sas_clean}"));
             self.push_log(
                 LogLevel::Info,
-                "  Action:  Enter the 6-digit code from the joining device (n to skip)",
+                "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
             );
         }
     }
@@ -459,6 +459,7 @@ impl TuiState {
             let handle_clean = sanitize_single_line(&knock.handle);
             let dev_clean = sanitize_single_line(&knock.device_name);
             let fp_clean = sanitize_single_line(&knock.fingerprint);
+            let sas_clean = sanitize_single_line(&knock.sas_code);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: knock.knock_id,
@@ -482,9 +483,10 @@ impl TuiState {
                 format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
             );
             self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(LogLevel::Warn, format!("  Code:    {sas_clean}"));
             self.push_log(
                 LogLevel::Info,
-                "  Action:  Enter the 6-digit code from the joining device (n to skip)",
+                "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
             );
         } else {
             self.queued_door_knocks.push_back(knock);

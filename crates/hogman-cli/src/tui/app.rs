@@ -59,7 +59,6 @@ pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum DoorKnockDecision {
     Approve {
         knock_id: String,
-        typed_sas: String,
         confirm_server: Option<String>,
         confirm_owner_handle: bool,
     },

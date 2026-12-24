@@ -395,12 +395,12 @@ fn render_empty_populated_door_and_tiny_sizes_without_panic() {
     assert!(door_text.contains("[DOOR OPEN"));
     assert!(door_text.contains("/close to stop"));
     assert!(
-        !door_text.contains("654-321") && !door_text.contains("654321"),
-        "expected 6-digit SAS MUST NEVER be rendered before operator types it:\n{door_text}"
+        door_text.contains("Code: 654-321"),
+        "expected 6-digit verification code displayed in door banner:\n{door_text}"
     );
     assert!(
-        door_text.contains("approve [6-digit SAS / n=skip]>"),
-        "missing full 6-digit SAS prompt label:\n{door_text}"
+        door_text.contains("approve [y/N]>"),
+        "missing y/N approval prompt label:\n{door_text}"
     );
 
     // Narrow and tiny terminals
@@ -766,9 +766,7 @@ async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
     // 1. Enter within < 500ms is ignored and leaves prompt & input intact.
     let t0 = Instant::now();
     let mut state = make_state(t0);
-    for ch in "957-115".chars() {
-        state.insert_char(ch);
-    }
+    state.insert_char('y');
     let outcome = handle_key_event_at(
         &mut state,
         &ctx,
@@ -779,9 +777,9 @@ async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
     .await;
     assert_eq!(outcome, CommandOutcome::None);
     assert!(state.pending_confirm.is_some());
-    assert_eq!(state.input, "957-115");
+    assert_eq!(state.input, "y");
 
-    // 2. After >= 500ms, full 6-digit SAS approves.
+    // 2. After >= 500ms, `y` approves.
     let outcome = handle_key_event_at(
         &mut state,
         &ctx,
@@ -794,13 +792,12 @@ async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
         outcome,
         CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
             knock_id: "bb".to_owned(),
-            typed_sas: "957-115".to_owned(),
             confirm_server: None,
             confirm_owner_handle: false,
         })
     );
 
-    // 3. Plain "y", "yes", last-3-only "115", and wrong digits MUST NOT approve.
+    // 3. `y`/`yes` approve; `n`, `no`, empty, or arbitrary text decline.
     let pending = PendingConfirmation::DoorKnock {
         knock_id: "bb".to_owned(),
         door_id_hex: "01".repeat(16),
@@ -814,24 +811,22 @@ async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
         is_owner_own_device: false,
         from_live_door: true,
     };
-    for bad in ["y", "yes", "115", "957", "957-116", "n", "no", ""] {
+    for bad in ["n", "no", "", "maybe", "115"] {
         assert_eq!(
             evaluate_confirmation(&pending, bad),
             ConfirmAction::DoorKnock {
                 knock_id: "bb".to_owned(),
                 approved: false,
-                typed_sas: bad.trim().to_owned(),
             },
             "expected {bad:?} to NOT approve door knock"
         );
     }
-    for good in ["957-115", "957115"] {
+    for good in ["y", "yes", "Y", "YES"] {
         assert_eq!(
             evaluate_confirmation(&pending, good),
             ConfirmAction::DoorKnock {
                 knock_id: "bb".to_owned(),
                 approved: true,
-                typed_sas: good.to_owned(),
             }
         );
     }
@@ -844,7 +839,6 @@ async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
         handle: "bob".to_owned(),
         device_name: "srv".to_owned(),
         fingerprint: "aaaa:bbbb:cccc:dddd".to_owned(),
-        typed_sas: Some("957-115".to_owned()),
         required_token: "SERVER",
         from_live_door: true,
         backfill_only: false,
@@ -1998,14 +1992,13 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
     );
 
     let rendered = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
-    let carol_compact = carol.sas.replace('-', "");
     assert!(
-        !rendered.contains(&carol.sas) && !rendered.contains(&carol_compact),
-        "expected SAS MUST NEVER appear on screen:\n{rendered}"
+        rendered.contains(&carol.sas),
+        "expected 6-digit verification code displayed on approver screen:\n{rendered}"
     );
 
-    // 3. Wrong SAS declines cleanly (does not commit to Layer-0).
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "000-000").await;
+    // 3. Declining (`n`) skips cleanly (does not commit to Layer-0).
+    let outcome = execute_pending_confirmation(&mut state, &ctx, "n").await;
     apply_outcome(&mut state, &ctx, &mut door, outcome)
         .await
         .unwrap();
@@ -2038,7 +2031,7 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
     )
     .await;
 
-    // 5. `/approve list` lists pending drops without leaking any expected SAS code.
+    // 5. `/approve list` lists pending drops along with their 6-digit verification codes.
     state.log_lines.clear();
     let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ApproveList).await;
     let list_output: String = state
@@ -2052,8 +2045,8 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
     assert!(list_output.contains("[OWNER-HANDLE warning]"));
     for sas in [&carol.sas, &dave.sas, &bob_srv.sas, &owner_col.sas] {
         assert!(
-            !list_output.contains(sas) && !list_output.contains(&sas.replace('-', "")),
-            "SAS {sas} leaked in /approve list:\n{list_output}"
+            list_output.contains(sas),
+            "expected SAS {sas} shown in /approve list:\n{list_output}"
         );
     }
 
@@ -2182,7 +2175,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
     let active = state.active_door.clone().expect("active single-drop door");
     let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
 
-    let erin = submit_test_join_knock(
+    let _erin = submit_test_join_knock(
         &fx.registry_url,
         &active.door_code,
         "erin",
@@ -2205,7 +2198,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
         })
     ));
 
-    let outcome = execute_pending_confirmation(&mut state, &ctx, &erin.sas).await;
+    let outcome = execute_pending_confirmation(&mut state, &ctx, "y").await;
     apply_outcome(&mut state, &ctx, &mut door, outcome)
         .await
         .unwrap();

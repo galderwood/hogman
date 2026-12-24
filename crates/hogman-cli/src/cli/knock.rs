@@ -2,7 +2,7 @@
 //!
 //! Security invariants:
 //! - Never prints or logs `hgd1.` door keys except to user stdout inside `run_pobox_open`.
-//! - Never displays expected 6-digit SAS codes before asking the operator to type them.
+//! - Shows the 6-digit full-transcript SAS code on both screens and requires explicit `[y/N]` confirmation.
 //! - Displays every peer-supplied string (`handle`, `device_name`, `pen_slug`, `pen_apex`)
 //!   exclusively via [`sanitize_cli_display`] (visibly escaping OSC 52, BiDi, and ANSI codes).
 //! - Requires exact typed `SERVER` confirmation for `wants_host == true` join drops.
@@ -30,7 +30,6 @@ use crate::ops::pobox_door::{
     close_pobox_door, default_max_drops, fetch_and_verify_door_drops, format_duration_brief,
     forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl,
     poll_knock_pickup, process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors,
-    verify_typed_sas,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -112,10 +111,9 @@ impl ApprovePromptIo for StdApproveIo {
     }
 }
 
-/// Exact prompt requiring the operator to type the 6-digit full-transcript SAS code shown on the
-/// joining device (without ever revealing the expected code first).
-pub const POBOX_SAS_PROMPT: &str =
-    "Type the 6-digit verification code shown on the joining device (NNN-NNN): ";
+/// Prompt asking the operator to confirm the displayed 6-digit verification code matches
+/// the joining device.
+pub const POBOX_SAS_CONFIRM_PROMPT: &str = "Does this code match the joining device? [y/N]: ";
 
 fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
     let bytes = hex::decode(raw.trim()).map_err(|e| anyhow::anyhow!("invalid door_id hex: {e}"))?;
@@ -126,8 +124,8 @@ fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
 
 fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
     let kind = match drop.door_kind {
-        DoorKind::JoinPen => "JoinPen",
-        DoorKind::AddOwnDevice => "AddOwnDevice",
+        DoorKind::JoinPen => "Join request",
+        DoorKind::AddOwnDevice => "Add-own-device request",
     };
     let role = if drop.knock.wants_host {
         "SERVER"
@@ -135,11 +133,12 @@ fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
         "personal"
     };
     format!(
-        "Door drop ({kind}) for pen '{}':\n  Handle:      {}\n  Device:      {}\n  Role:        {role}\n  Fingerprint: {}\n",
+        "{kind} for pen '{}':\n  Handle:      {}\n  Device:      {}\n  Role:        {role}\n  Key ID:      {}\n  Verify code: {}\n",
         sanitize_cli_display(&drop.pen_slug),
         sanitize_cli_display(&drop.knock.handle),
         sanitize_cli_display(&drop.knock.device_name),
         drop.fingerprint,
+        drop.sas,
     )
 }
 
@@ -149,29 +148,23 @@ pub(super) enum PromptOutcome {
     Eof,
 }
 
-fn prompt_typed_sas_outcome<IO: ApprovePromptIo>(
-    io: &mut IO,
-    expected_sas: &str,
-) -> io::Result<PromptOutcome> {
-    io.write_prompt(POBOX_SAS_PROMPT)?;
+fn prompt_sas_confirm_outcome<IO: ApprovePromptIo>(io: &mut IO) -> io::Result<PromptOutcome> {
+    io.write_prompt(POBOX_SAS_CONFIRM_PROMPT)?;
     let Some(line) = io.read_line()? else {
         return Ok(PromptOutcome::Eof);
     };
     let typed = line.trim().to_owned();
-    if verify_typed_sas(expected_sas, &typed) {
+    if typed.eq_ignore_ascii_case("y") || typed.eq_ignore_ascii_case("yes") {
         Ok(PromptOutcome::Matched(typed))
     } else {
         Ok(PromptOutcome::Mismatch)
     }
 }
 
-fn prompt_typed_sas<IO: ApprovePromptIo>(
-    io: &mut IO,
-    expected_sas: &str,
-) -> anyhow::Result<String> {
-    match prompt_typed_sas_outcome(io, expected_sas)? {
-        PromptOutcome::Matched(typed) => Ok(typed),
-        PromptOutcome::Mismatch => bail!("verification code mismatch; canceled"),
+fn prompt_sas_confirm<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<()> {
+    match prompt_sas_confirm_outcome(io)? {
+        PromptOutcome::Matched(_) => Ok(()),
+        PromptOutcome::Mismatch => bail!("approval declined; canceled"),
         PromptOutcome::Eof => bail!("canceled (EOF)"),
     }
 }
@@ -855,11 +848,10 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
                 continue;
             }
             io.write_prompt(&format_drop_summary(drop))?;
-            let typed_sas = prompt_typed_sas(io, &drop.sas)?;
-            let out = forward_device_add_to_owner(
-                &mut store, &keychain, &client, &sk_member, drop, &typed_sas,
-            )
-            .await?;
+            prompt_sas_confirm(io)?;
+            let out =
+                forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true)
+                    .await?;
             forwarded += 1;
             if json {
                 io.write_output(&format!(
@@ -1020,14 +1012,14 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             }
 
             io.write_prompt(&format_drop_summary(drop))?;
-            let typed_sas = match prompt_typed_sas_outcome(io, &drop.sas)? {
-                PromptOutcome::Matched(s) => s,
+            match prompt_sas_confirm_outcome(io)? {
+                PromptOutcome::Matched(_) => {}
                 PromptOutcome::Mismatch => {
-                    io.write_prompt("Verification code mismatch; skipping drop.\n")?;
+                    io.write_prompt("Skipped join request.\n")?;
                     continue;
                 }
                 PromptOutcome::Eof => break,
-            };
+            }
 
             let (confirm_owner_handle, confirm_server) = if owner_handle.as_deref()
                 == Some(normalized_handle.as_str())
@@ -1072,7 +1064,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 &client,
                 &sk_owner,
                 drop,
-                &typed_sas,
+                true,
                 confirm_server.as_deref(),
                 None,
                 confirm_owner_handle,
@@ -1265,13 +1257,18 @@ mod tests {
     }
 
     #[test]
-    fn prompt_typed_sas_and_confirm_server_enforce_strict_checks() {
-        let mut io_ok = ScriptedIo::new(&["123456\n"]);
-        assert_eq!(prompt_typed_sas(&mut io_ok, "123-456").unwrap(), "123456");
-        assert!(!io_ok.prompts.contains("123-456"));
+    fn prompt_sas_confirm_and_confirm_server_enforce_strict_checks() {
+        let mut io_ok = ScriptedIo::new(&["y\n"]);
+        assert!(prompt_sas_confirm(&mut io_ok).is_ok());
 
-        let mut io_bad = ScriptedIo::new(&["999-999\n"]);
-        assert!(prompt_typed_sas(&mut io_bad, "123-456").is_err());
+        let mut io_yes = ScriptedIo::new(&["YES\n"]);
+        assert!(prompt_sas_confirm(&mut io_yes).is_ok());
+
+        let mut io_bad = ScriptedIo::new(&["n\n"]);
+        assert!(prompt_sas_confirm(&mut io_bad).is_err());
+
+        let mut io_empty = ScriptedIo::new(&["\n"]);
+        assert!(prompt_sas_confirm(&mut io_empty).is_err());
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let sk_dev = Ed25519SecretKey::generate().unwrap();
@@ -1331,6 +1328,7 @@ mod tests {
         assert!(!summary.contains('\x1b'));
         assert!(!summary.contains('\x07'));
         assert!(summary.contains("\\u{1b}"));
+        assert!(summary.contains("Verify code: 123-456"));
 
         let mut io_srv_bad = ScriptedIo::new(&["server\n"]);
         assert!(prompt_confirm_server(&mut io_srv_bad, &drop).is_err());
@@ -1572,8 +1570,8 @@ mod tests {
         .await
         .unwrap();
 
-        // First run: bob matches SAS, mallory mismatches SAS -> 1 approved, door still open (2 < 3).
-        let mut app_io1 = ScriptedIo::new(&[&k1.sas, "000-000"]);
+        // First run: bob approved (`y`), mallory declined (`n`) -> 1 approved, door still open (2 < 3).
+        let mut app_io1 = ScriptedIo::new(&["y", "n"]);
         let count1 = run_pobox_approve(
             fx.owner_dir.path(),
             true,
@@ -1586,8 +1584,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count1, 1);
+        assert!(
+            app_io1
+                .prompts
+                .contains(&format!("Verify code: {}", k1.sas))
+        );
         assert!(app_io1.output.contains("Approved 'bob'"));
-        assert!(app_io1.prompts.contains("mismatch; skipping"));
+        assert!(app_io1.prompts.contains("Skipped join request"));
         let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
 
@@ -1608,9 +1611,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Re-run: bob skipped without re-prompting, mallory skipped on bad SAS, carol approved,
+        // Re-run: bob skipped without re-prompting, mallory declined (`n`), carol approved (`yes`),
         // and door auto-closes & wipes local secret.
-        let mut app_io2 = ScriptedIo::new(&["000-000", &k3.sas]);
+        let mut app_io2 = ScriptedIo::new(&["n", "yes"]);
         let count2 = run_pobox_approve(
             fx.owner_dir.path(),
             true,
@@ -1623,6 +1626,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count2, 1);
+        assert!(
+            app_io2
+                .prompts
+                .contains(&format!("Verify code: {}", k3.sas))
+        );
         assert!(app_io2.output.contains("Approved 'carol'"));
         assert!(!app_io2.output.contains("Approved 'bob'"));
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
@@ -1669,7 +1677,7 @@ mod tests {
         .unwrap();
 
         // Wrong OWNER-HANDLE confirmation skips drop.
-        let mut io_skip = ScriptedIo::new(&[&k.sas, "nope"]);
+        let mut io_skip = ScriptedIo::new(&["y", "nope"]);
         let skipped = run_pobox_approve(
             fx.owner_dir.path(),
             true,
@@ -1682,12 +1690,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(skipped, 0);
+        assert!(io_skip.prompts.contains(&format!("Verify code: {}", k.sas)));
         assert!(io_skip.prompts.contains("WARNING"));
         assert!(io_skip.prompts.contains("OWNER-HANDLE"));
         assert!(!io_skip.prompts.contains("Type SERVER"));
 
         // Exact OWNER-HANDLE approves with is_host == false (SERVER prompt never shown).
-        let mut io_ok = ScriptedIo::new(&[&k.sas, "OWNER-HANDLE"]);
+        let mut io_ok = ScriptedIo::new(&["y", "OWNER-HANDLE"]);
         let ok = run_pobox_approve(
             fx.owner_dir.path(),
             true,
@@ -1948,7 +1957,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut app_io = ScriptedIo::new(&[&k2.sas]);
+        let mut app_io = ScriptedIo::new(&["y"]);
         let approved = run_pobox_approve(
             fx.owner_dir.path(),
             true,
@@ -1960,6 +1969,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(app_io.prompts.contains(&format!("Verify code: {}", k2.sas)));
         assert_eq!(approved, 1);
         assert!(app_io.prompts.contains("skipping directory backfill"));
         assert!(app_io.output.contains("Approved 'carol'"));

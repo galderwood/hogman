@@ -4,8 +4,8 @@
 //! - Never logs `hgd1.` door keys, `door_secret`, or raw secret material.
 //! - Uses strict `hgd1.<door_id>.<payload_pin>.<door_secret>` parsing with no legacy fallback.
 //! - Binds `door_secret` inside `door_drop_aad` via `hogman_dag::pobox::{seal_door_drop, open_door_drop}`.
-//! - Enforces constant-time typed 6-digit full-transcript SAS matching (`verify_typed_sas`)
-//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards (`#5005`).
+//! - Requires explicit operator confirmation of the 6-digit full-transcript SAS code
+//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards.
 //! - Never closes a door or deletes local `DoorHybridKem` state on `device add` until
 //!   `pobox_send_owner` succeeds.
 //! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`

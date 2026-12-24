@@ -85,20 +85,10 @@ pub enum SlashCommand {
 /// Evaluated response to an active [`PendingConfirmation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
-    Kick {
-        confirmed: bool,
-    },
-    DoorKnock {
-        knock_id: String,
-        approved: bool,
-        typed_sas: String,
-    },
-    PoboxEscalation {
-        confirmed: bool,
-    },
-    OwnerDeviceAdd {
-        confirmed: bool,
-    },
+    Kick { confirmed: bool },
+    DoorKnock { knock_id: String, approved: bool },
+    PoboxEscalation { confirmed: bool },
+    OwnerDeviceAdd { confirmed: bool },
 }
 
 /// Follow-up action requested by a slash command or confirmation handler for the event loop.
@@ -284,7 +274,7 @@ fn parse_approve(args: &[String]) -> Result<SlashCommand, String> {
     for arg in args {
         if arg == "--server" {
             return Err(
-                "remove --server; server access requests are confirmed interactively by typing SERVER after entering the 6-digit verification code"
+                "remove --server; server access requests are confirmed interactively by typing SERVER after confirming the 6-digit verification code"
                     .to_owned(),
             );
         } else if arg.starts_with('-') {
@@ -475,8 +465,8 @@ fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
 
 /// Evaluates an operator's confirmation response strictly fail-closed:
 /// - `Kick`: exact `"KICK"`, or `"y"`/`"yes"` (case-insensitive), approves.
-/// - `DoorKnock`: ONLY the full 6-digit SAS code matching `sas_code` in constant time
-///   (`123-456` or `123456`) approves (plain `y`/`yes`, last-3 digits, or wrong digits never approve).
+/// - `DoorKnock`: `"y"` or `"yes"` (case-insensitive) confirms the displayed 6-digit verification
+///   code matches the joining device.
 /// - `PoboxEscalation`: ONLY exact case-sensitive `required_token` (`"SERVER"` or `"OWNER-HANDLE"`).
 /// - `OwnerDeviceAdd`: `"y"` or `"yes"` (case-insensitive).
 ///
@@ -490,16 +480,10 @@ pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> 
                 || trimmed.eq_ignore_ascii_case("yes");
             ConfirmAction::Kick { confirmed }
         }
-        PendingConfirmation::DoorKnock {
-            knock_id, sas_code, ..
-        } => {
-            let approved = verify_typed_sas(sas_code, trimmed);
-            ConfirmAction::DoorKnock {
-                knock_id: knock_id.clone(),
-                approved,
-                typed_sas: trimmed.to_owned(),
-            }
-        }
+        PendingConfirmation::DoorKnock { knock_id, .. } => ConfirmAction::DoorKnock {
+            knock_id: knock_id.clone(),
+            approved: trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
+        },
         PendingConfirmation::PoboxEscalation { required_token, .. } => {
             ConfirmAction::PoboxEscalation {
                 confirmed: trimmed == *required_token,
@@ -731,11 +715,7 @@ pub async fn execute_pending_confirmation(
                 from_live_door,
                 ..
             },
-            ConfirmAction::DoorKnock {
-                approved,
-                typed_sas,
-                ..
-            },
+            ConfirmAction::DoorKnock { approved, .. },
         ) => {
             if approved {
                 if door_kind == DoorKind::JoinPen && is_owner_own_device {
@@ -759,7 +739,6 @@ pub async fn execute_pending_confirmation(
                         handle,
                         device_name,
                         fingerprint,
-                        typed_sas: Some(typed_sas),
                         required_token: "OWNER-HANDLE",
                         from_live_door,
                         backfill_only: false,
@@ -783,7 +762,6 @@ pub async fn execute_pending_confirmation(
                         handle,
                         device_name,
                         fingerprint,
-                        typed_sas: Some(typed_sas),
                         required_token: "SERVER",
                         from_live_door,
                         backfill_only: false,
@@ -791,10 +769,9 @@ pub async fn execute_pending_confirmation(
                     return CommandOutcome::None;
                 }
                 if from_live_door {
-                    state.push_log(LogLevel::Info, "Approving door drop...");
+                    state.push_log(LogLevel::Info, "Approving join request...");
                     CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
                         knock_id,
-                        typed_sas,
                         confirm_server: None,
                         confirm_owner_handle: false,
                     })
@@ -806,25 +783,13 @@ pub async fn execute_pending_confirmation(
                         &pen_slug,
                         &door_id_hex,
                         &knock_id,
-                        &typed_sas,
                         None,
                         false,
                     )
                     .await
                 }
             } else {
-                let trimmed = raw_input.trim();
-                let explicit_decline = trimmed.is_empty()
-                    || trimmed.eq_ignore_ascii_case("n")
-                    || trimmed.eq_ignore_ascii_case("no");
-                if explicit_decline {
-                    state.push_log(LogLevel::Warn, "Skipped door drop.");
-                } else {
-                    state.push_log(
-                        LogLevel::Warn,
-                        "Verification code mismatch — skipping door drop.",
-                    );
-                }
+                state.push_log(LogLevel::Warn, "Skipped join request.");
                 if from_live_door {
                     CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Decline { knock_id })
                 } else {
@@ -839,7 +804,6 @@ pub async fn execute_pending_confirmation(
                 door_id_hex,
                 handle,
                 device_name,
-                typed_sas,
                 required_token,
                 from_live_door,
                 backfill_only,
@@ -894,10 +858,9 @@ pub async fn execute_pending_confirmation(
                         }
                     }
                 } else if from_live_door {
-                    state.push_log(LogLevel::Info, "Approving door drop...");
+                    state.push_log(LogLevel::Info, "Approving join request...");
                     CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
                         knock_id,
-                        typed_sas: typed_sas.unwrap_or_default(),
                         confirm_server,
                         confirm_owner_handle,
                     })
@@ -909,7 +872,6 @@ pub async fn execute_pending_confirmation(
                         &pen_slug,
                         &door_id_hex,
                         &knock_id,
-                        &typed_sas.unwrap_or_default(),
                         confirm_server.as_deref(),
                         confirm_owner_handle,
                     )
@@ -1213,7 +1175,6 @@ async fn commit_standalone_door_drop(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
-    typed_sas: &str,
     confirm_server: Option<&str>,
     confirm_owner_handle: bool,
 ) -> CommandOutcome {
@@ -1226,7 +1187,6 @@ async fn commit_standalone_door_drop(
                 pen_slug,
                 door_id_hex,
                 knock_id,
-                typed_sas,
                 confirm_server,
                 confirm_owner_handle,
             )
@@ -1275,7 +1235,6 @@ async fn commit_standalone_door_drop(
                 pen_slug,
                 door_id_hex,
                 knock_id,
-                typed_sas,
             )
             .await;
             state.in_flight_commit = None;
@@ -1391,10 +1350,11 @@ async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) ->
         state.push_log(
             LogLevel::Info,
             format!(
-                "  [JoinPen] {} / {} ({role}, {}) door={}{suffix}",
+                "  [JoinPen] {} / {} ({role}, {}, code={}) door={}{suffix}",
                 sanitize_single_line(&item.drop.knock.handle),
                 sanitize_single_line(&item.drop.knock.device_name),
                 sanitize_single_line(&item.drop.fingerprint),
+                sanitize_single_line(&item.drop.sas),
                 sanitize_single_line(&item.door_id_hex),
             ),
         );
@@ -1403,9 +1363,10 @@ async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) ->
         state.push_log(
             LogLevel::Info,
             format!(
-                "  [AddOwnDevice] {} ({}) door={}",
+                "  [AddOwnDevice] {} ({}, code={}) door={}",
                 sanitize_single_line(&item.drop.knock.device_name),
                 sanitize_single_line(&item.drop.fingerprint),
+                sanitize_single_line(&item.drop.sas),
                 sanitize_single_line(&item.door_id_hex),
             ),
         );
@@ -1487,7 +1448,6 @@ async fn execute_approve_interactive(
                 handle: first.drop.knock.handle.clone(),
                 device_name: first.drop.knock.device_name.clone(),
                 fingerprint: first.drop.fingerprint.clone(),
-                typed_sas: None,
                 required_token: "OWNER-HANDLE",
                 from_live_door: false,
                 backfill_only: true,
@@ -1523,8 +1483,12 @@ async fn execute_approve_interactive(
             ),
         );
         state.push_log(
+            LogLevel::Warn,
+            format!("  Code:    {}", sanitize_single_line(&first.drop.sas)),
+        );
+        state.push_log(
             LogLevel::Info,
-            "  Action:  Enter the 6-digit code from the joining device (n to skip)",
+            "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
         );
         state.install_confirmation(PendingConfirmation::DoorKnock {
             knock_id: first.knock_id.clone(),
@@ -1575,8 +1539,12 @@ async fn execute_approve_interactive(
             ),
         );
         state.push_log(
+            LogLevel::Warn,
+            format!("  Code:    {}", sanitize_single_line(&first.drop.sas)),
+        );
+        state.push_log(
             LogLevel::Info,
-            "  Action:  Enter the 6-digit code from your new device to forward to owner (n to skip)",
+            "  Action:  Verify this matches your new device — type y to forward to owner (n to skip)",
         );
         state.install_confirmation(PendingConfirmation::DoorKnock {
             knock_id: first.knock_id.clone(),
@@ -1715,7 +1683,6 @@ async fn execute_approve_by_code(
                 handle: matched.drop.knock.handle.clone(),
                 device_name: matched.drop.knock.device_name.clone(),
                 fingerprint: matched.drop.fingerprint.clone(),
-                typed_sas: Some(verify_code.to_owned()),
                 required_token: "OWNER-HANDLE",
                 from_live_door: false,
                 backfill_only: false,
@@ -1739,7 +1706,6 @@ async fn execute_approve_by_code(
                 handle: matched.drop.knock.handle.clone(),
                 device_name: matched.drop.knock.device_name.clone(),
                 fingerprint: matched.drop.fingerprint.clone(),
-                typed_sas: Some(verify_code.to_owned()),
                 required_token: "SERVER",
                 from_live_door: false,
                 backfill_only: false,
@@ -1753,7 +1719,6 @@ async fn execute_approve_by_code(
             &inspected.pen_slug,
             &matched.door_id_hex,
             &matched.knock_id,
-            verify_code,
             None,
             false,
         )
@@ -1772,7 +1737,6 @@ async fn execute_approve_by_code(
             &inspected.pen_slug,
             &matched.door_id_hex,
             &matched.knock_id,
-            verify_code,
             None,
             false,
         )

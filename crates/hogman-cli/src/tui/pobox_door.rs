@@ -2,11 +2,10 @@
 //!
 //! Security invariants:
 //! - Delegates strictly to [`crate::ops::pobox_door`] with zero duplicated crypto or policy logic.
-//! - NEVER logs `hgd1.` door keys or expected 6-digit SAS codes via `tracing::*`.
-//! - NEVER displays expected 6-digit SAS codes before the operator types them (`#5005`).
-//! - Enforces full 6-digit constant-time SAS matching (`verify_typed_sas`), exact `OWNER-HANDLE`
-//!   confirmation (with host/server forced OFF) on owner-handle collisions, and exact `SERVER`
-//!   confirmation for `wants_host == true` join drops.
+//! - NEVER logs `hgd1.` door keys via `tracing::*`.
+//! - Shows the 6-digit full-transcript SAS code on both screens for visual comparison with `[y/N]`
+//!   confirmation, plus exact `OWNER-HANDLE` confirmation (with host/server forced OFF) on
+//!   owner-handle collisions and exact `SERVER` confirmation for `wants_host == true` join drops.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -373,7 +372,6 @@ impl DoorController for PoboxDoorController {
                 }
                 DoorKnockDecision::Approve {
                     knock_id,
-                    typed_sas,
                     confirm_server,
                     confirm_owner_handle,
                 } => {
@@ -429,7 +427,7 @@ impl DoorController for PoboxDoorController {
                                 &client,
                                 &sk_owner,
                                 &drop,
-                                &typed_sas,
+                                true,
                                 confirm_server.as_deref(),
                                 None,
                                 confirm_owner_handle,
@@ -477,7 +475,7 @@ impl DoorController for PoboxDoorController {
                             let master_seed = load_or_init_master_seed(&keychain)?;
                             let sk_member = derive_pen_transport_key(&master_seed, &group_id);
                             let forwarded = forward_device_add_to_owner(
-                                &mut store, &keychain, &client, &sk_member, &drop, &typed_sas,
+                                &mut store, &keychain, &client, &sk_member, &drop, true,
                             )
                             .await?;
                             let _ = self.stop_active_poller();
@@ -924,7 +922,6 @@ pub(crate) async fn commit_pobox_join_approval(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
-    typed_sas: &str,
     confirm_server: Option<&str>,
     confirm_owner_handle: bool,
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
@@ -951,7 +948,7 @@ pub(crate) async fn commit_pobox_join_approval(
         &client,
         &sk_owner,
         drop,
-        typed_sas,
+        true,
         confirm_server,
         None,
         confirm_owner_handle,
@@ -1047,7 +1044,6 @@ pub(crate) async fn commit_pobox_add_own_forward(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
-    typed_sas: &str,
 ) -> anyhow::Result<ForwardedDeviceAdd> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
@@ -1065,7 +1061,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
-    forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, typed_sas).await
+    forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true).await
 }
 
 pub(crate) async fn commit_pobox_owner_device_add(

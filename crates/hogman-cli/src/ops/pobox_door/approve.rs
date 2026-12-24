@@ -30,7 +30,7 @@ use crate::state::{
 };
 
 use super::knock::VerifiedPoboxDrop;
-use super::{verify_directory_owner_ek, verify_typed_sas};
+use super::verify_directory_owner_ek;
 
 // ---------------------------------------------------------------------------
 // Shared Layer-0 AddDevice commit helper
@@ -277,7 +277,7 @@ pub struct ForwardedDeviceAdd {
     pub door_closed: bool,
 }
 
-/// Verifies an `AddOwnDevice` drop + mandatory typed SAS match, re-syncs Layer-0 + directory,
+/// Verifies an `AddOwnDevice` drop after operator SAS confirmation, re-syncs Layer-0 + directory,
 /// re-verifies `compute_owner_ek_hash(dir.owner_ek) == state.owner_ek_hash()`, seals a
 /// `DeviceAddRequest` into the owner lane, and closes/deletes the door ONLY AFTER
 /// `pobox_send_owner` succeeds.
@@ -287,7 +287,7 @@ pub async fn forward_device_add_to_owner(
     client: &RegistryClient,
     sk_member: &Ed25519SecretKey,
     drop: &VerifiedPoboxDrop,
-    typed_sas: &str,
+    sas_confirmed: bool,
 ) -> anyhow::Result<ForwardedDeviceAdd> {
     if drop.door_kind != DoorKind::AddOwnDevice {
         bail!("expected an AddOwnDevice door drop");
@@ -295,8 +295,8 @@ pub async fn forward_device_add_to_owner(
     if drop.knock.wants_host {
         bail!("AddOwnDevice request cannot request server/host role");
     }
-    if !verify_typed_sas(&drop.sas, typed_sas) {
-        bail!("SAS verify code mismatch; refusing to forward device-add request");
+    if !sas_confirmed {
+        bail!("verification code not confirmed; refusing to forward device-add request");
     }
     drop.door.verify()?;
     drop.knock.verify_for_door(&drop.door)?;
@@ -325,8 +325,7 @@ pub async fn forward_device_add_to_owner(
         );
     }
 
-    let _gmk =
-        load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
+    let _gmk = load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_member).await?;
     let (owner_ek, expected_owner_ek_hash) =
@@ -460,9 +459,9 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     Ok(Some(pub_out.dir_seq))
 }
 
-/// Approves a `JoinPen` door drop after enforcing mandatory typed 6-digit SAS match,
-/// owner-handle collision protection (forcing `is_host=false` and requiring `confirm_owner_handle`),
-/// and exact typed `"SERVER"` confirmation when `effective_wants_host == true`.
+/// Approves a `JoinPen` door drop after operator SAS confirmation, owner-handle collision
+/// protection (forcing `is_host=false` and requiring `confirm_owner_handle`), and exact typed
+/// `"SERVER"` confirmation when `effective_wants_host == true`.
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_pobox_join_drop(
     store: &mut ClientStore,
@@ -470,7 +469,7 @@ pub async fn approve_pobox_join_drop(
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     drop: &VerifiedPoboxDrop,
-    typed_sas: &str,
+    sas_confirmed: bool,
     confirm_server: Option<&str>,
     handle_override: Option<&str>,
     confirm_owner_handle: bool,
@@ -480,8 +479,8 @@ pub async fn approve_pobox_join_drop(
     if drop.door_kind != DoorKind::JoinPen {
         bail!("expected a JoinPen door drop");
     }
-    if !verify_typed_sas(&drop.sas, typed_sas) {
-        bail!("SAS verify code mismatch; refusing to approve join drop");
+    if !sas_confirmed {
+        bail!("verification code not confirmed; refusing to approve join drop");
     }
     drop.door.verify()?;
     drop.knock.verify_for_door(&drop.door)?;

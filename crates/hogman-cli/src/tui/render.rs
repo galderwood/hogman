@@ -638,16 +638,14 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
         let handle = sanitize_single_line(&knock.handle);
         let dev = sanitize_single_line(&knock.device_name);
         let fp = sanitize_single_line(&knock.fingerprint);
+        let sas = sanitize_single_line(&knock.sas_code);
         let kind_role = if knock.wants_host {
             "SERVER"
         } else {
             "personal"
         };
-        // Security invariant (#5005): NEVER display expected 6-digit SAS code before typing.
         lines.push(Line::from(Span::styled(
-            format!(
-                "PENDING KNOCK — {handle} / {dev} ({kind_role}, {fp}): type 6-digit SAS shown on joining device (n/Enter skips)"
-            ),
+            format!("PENDING REQUEST — {handle} / {dev} ({kind_role}, {fp}) · Code: {sas}  [y/N]"),
             theme.warn(),
         )));
         if let Some(ref warning) = knock.warning {
@@ -750,9 +748,7 @@ fn render_prompt_bar(
 
     let (prompt_label, prompt_style) = match state.pending_confirm.as_ref() {
         Some(PendingConfirmation::Kick { .. }) => ("kick [KICK/y/N]> ", theme.err()),
-        Some(PendingConfirmation::DoorKnock { .. }) => {
-            ("approve [6-digit SAS / n=skip]> ", theme.warn())
-        }
+        Some(PendingConfirmation::DoorKnock { .. }) => ("approve [y/N]> ", theme.warn()),
         Some(PendingConfirmation::PoboxEscalation { required_token, .. }) => {
             if *required_token == "SERVER" {
                 ("confirm [SERVER / n=skip]> ", theme.err())

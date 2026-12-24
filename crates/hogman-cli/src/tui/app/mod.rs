@@ -79,11 +79,13 @@ pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorKnockDecision {
     Approve {
+        door_id_hex: String,
         knock_id: String,
         confirm_server: Option<String>,
         confirm_owner_handle: bool,
     },
     Decline {
+        door_id_hex: String,
         knock_id: String,
     },
 }

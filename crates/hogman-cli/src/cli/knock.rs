@@ -27,10 +27,10 @@ use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
     KNOCK_WAIT_TIMEOUT_MSG, KnockWaitOutcome, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
-    backfill_join_drop_directory_if_missing, close_pobox_door, default_max_drops,
-    fetch_and_verify_door_drops, format_duration_brief, forward_device_add_to_owner,
-    list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl, poll_knock_pickup,
-    process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors,
+    backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
+    format_duration_brief, forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
+    parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request, submit_pobox_knock,
+    sweep_expired_doors,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -264,7 +264,6 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let ttl_secs = parse_pobox_door_ttl(duration)?;
-    let drops = max_drops.unwrap_or_else(default_max_drops);
 
     let spin_label = format!("Opening door for '{}'...", resolved.pen);
     let opened = run_with_stderr_spinner(
@@ -275,7 +274,7 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
             &keychain,
             &resolved.pen,
             ttl_secs,
-            drops,
+            max_drops,
             allow_insecure_http,
         ),
     )
@@ -836,16 +835,53 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
     let mut forwarded = 0usize;
     for door_id in door_ids {
         let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_member, &door_id).await?;
+        let mut bad_drop_ids: Vec<[u8; 32]> = Vec::new();
+        if batch.door_kind == DoorKind::AddOwnDevice {
+            bad_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
+        }
+        let authority_state = if batch.door_kind == DoorKind::AddOwnDevice
+            && !batch.drops.is_empty()
+        {
+            Some(
+                sync_authority_state_from_registry(&mut store, &client, &sk_member, &rec.group_id)
+                    .await?
+                    .0,
+            )
+        } else {
+            None
+        };
+        let mut door_forwarded = false;
         for drop in &batch.drops {
             if drop.door_kind != DoorKind::AddOwnDevice {
                 continue;
             }
             if drop.knock.wants_host {
+                bad_drop_ids.push(drop.drop_id);
                 io.write_prompt(&format!(
                     "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
                     sanitize_cli_display(&drop.knock.device_name),
                 ))?;
                 continue;
+            }
+            if let Some(ref state) = authority_state {
+                if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+                    bad_drop_ids.push(drop.drop_id);
+                    io.write_prompt(&format!(
+                        "Skipping previously revoked device {} ({}).\n",
+                        sanitize_cli_display(&drop.knock.device_name),
+                        drop.fingerprint,
+                    ))?;
+                    continue;
+                }
+                if state.active_devices().contains_key(&drop.knock.pk_device) {
+                    bad_drop_ids.push(drop.drop_id);
+                    io.write_prompt(&format!(
+                        "Skipping already-active device {} ({}).\n",
+                        sanitize_cli_display(&drop.knock.device_name),
+                        drop.fingerprint,
+                    ))?;
+                    continue;
+                }
             }
             io.write_prompt(&format_drop_summary(drop))?;
             prompt_sas_confirm(io)?;
@@ -853,6 +889,7 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
                 forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true)
                     .await?;
             forwarded += 1;
+            door_forwarded = true;
             if json {
                 io.write_output(&format!(
                     "{}\n",
@@ -869,6 +906,18 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
                     sanitize_cli_display(&out.device_name),
                 ))?;
             }
+            break;
+        }
+        if !door_forwarded
+            && !bad_drop_ids.is_empty()
+            && let Err(err) =
+                ack_pobox_door_drops(&client, &sk_member, &rec.group_id, &door_id, &bad_drop_ids)
+                    .await
+        {
+            io.write_prompt(&format!(
+                "Warning: failed acknowledging invalid/rejected drops on door {}: {err}\n",
+                hex::encode(door_id),
+            ))?;
         }
     }
     Ok(forwarded)
@@ -924,7 +973,8 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             .get(&rec.device_pubkey)
             .and_then(|m| normalize_member_handle(&m.handle).ok());
 
-        let mut door_approved = 0usize;
+        let close_door_after = batch.max_drops == 1;
+        let mut door_closed = false;
         let mut stale_or_invalid_drop_ids: Vec<[u8; 32]> = Vec::new();
         if batch.door_kind == DoorKind::JoinPen {
             stale_or_invalid_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
@@ -1078,12 +1128,11 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 confirm_server.as_deref(),
                 None,
                 confirm_owner_handle,
-                false,
+                close_door_after,
                 no_auto_renew,
             )
             .await?;
             approved_count += 1;
-            door_approved += 1;
 
             let (new_state, _) =
                 sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id)
@@ -1103,25 +1152,15 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                     sanitize_cli_display(&approved.pen_slug),
                 ))?;
             }
+
+            if close_door_after {
+                door_closed = true;
+                break;
+            }
         }
 
-        if batch.max_drops == 1 && door_approved > 0 {
-            if let Err(err) = close_pobox_door(
-                &mut store,
-                &keychain,
-                &client,
-                &sk_owner,
-                &rec.group_id,
-                &door_id,
-            )
-            .await
-            {
-                io.write_prompt(&format!(
-                    "Warning: failed closing door {}: {err}\n",
-                    hex::encode(door_id),
-                ))?;
-            }
-        } else if !stale_or_invalid_drop_ids.is_empty()
+        if !door_closed
+            && !stale_or_invalid_drop_ids.is_empty()
             && let Err(err) = ack_pobox_door_drops(
                 &client,
                 &sk_owner,
@@ -1792,6 +1831,8 @@ mod tests {
         .await
         .unwrap();
 
+        fx.mock.lock().unwrap().event_log.clear();
+        fx.mock.lock().unwrap().acked_door_drops.clear();
         let mut app_io = ScriptedIo::new(&["y"]);
         let count = run_pobox_approve(
             fx.owner_dir.path(),
@@ -1807,12 +1848,16 @@ mod tests {
         assert_eq!(count, 1);
         let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.close_calls, vec![hex::encode(opened.door_id)]);
         assert!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .close_calls
-                .contains(&hex::encode(opened.door_id))
+            st.acked_door_drops.is_empty() && !st.event_log.contains(&"ack_door_drops"),
+            "single-use max_drops=1 approval must close door directly without calling POST /drops/ack first: {:?}",
+            st.event_log
+        );
+        assert_eq!(
+            st.event_log,
+            vec!["append_entry", "put_directory", "close_door"]
         );
     }
 
@@ -2611,5 +2656,278 @@ mod tests {
 
         srv_alpha.abort();
         srv_zebra.abort();
+    }
+
+    #[tokio::test]
+    async fn non_owner_open_defaults_to_add_own_single_use_and_device_add_acks_bad_drops() {
+        use hogman_dag::pobox::{
+            compute_door_drop_id, parse_door_key, seal_door_drop, verify_door_payload_bytes,
+        };
+        use hogman_dag::{
+            AddDeviceOp, LogOp, MemberProfile, PROTOCOL_VERSION, SignedDirectorySnapshot,
+            UnsignedLogEntry, wrap_gmk,
+        };
+
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+        // Provision an active non-owner member (`alice`) on the same pen.
+        let member_dir = LocalTestDir::new("member-dev-add");
+        let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
+        let member_kc = LocalFileKeychain::open(member_dir.path().join("keys")).unwrap();
+        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let owner_rec = owner_store.list_pens()[0].clone();
+        let gid = owner_rec.group_id;
+        let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
+        let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
+
+        let member_seed = load_or_init_master_seed(&member_kc).unwrap();
+        let sk_alice = derive_pen_transport_key(&member_seed, &gid);
+        let alice_kem = HybridKemKeyPair::generate().unwrap();
+        let alice_ek = alice_kem.public_key().unwrap();
+        let alice_pop = sign_device_pop(&sk_alice, &gid, &alice_ek).unwrap();
+        let alice_wrap = wrap_gmk(&gmk, &alice_ek, &gid, 1, 1, &sk_alice.public_key()).unwrap();
+        let add_alice = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(alice_wrap.wrap_alg),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: sk_alice.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: alice_ek,
+                device_pop: alice_pop,
+                is_host: false,
+                device_wrap: alice_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        state.apply_entry(add_alice.clone(), None).unwrap();
+
+        let mut dir_snap = owner_rec.directory.clone().unwrap();
+        dir_snap.members.insert(
+            sk_alice.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-laptop".to_owned(),
+            },
+        );
+        let signed_dir =
+            SignedDirectorySnapshot::sign(&fx.sk_owner, gid, 1, 1, 2, &gmk, &dir_snap).unwrap();
+        {
+            let mut m = fx.mock.lock().unwrap();
+            m.entries.push((add_alice.body.seq, add_alice));
+            m.directory_cbor = Some(signed_dir.to_canonical_cbor().unwrap());
+        }
+
+        let mut member_rec = owner_rec;
+        member_rec.device_pubkey = sk_alice.public_key();
+        member_rec.directory = Some(dir_snap);
+        member_rec.directory_seq = 2;
+        member_rec.record_verified_authority_head(&state);
+        member_store.upsert_pen(member_rec).unwrap();
+        member_store.save_pen_authority_log(&state).unwrap();
+        crate::ops::store_pen_gmk(&member_kc, gid, &gmk).unwrap();
+        crate::ops::store_device_hybrid_kem(&member_kc, gid, &alice_kem).unwrap();
+
+        // 1. Explicit `--max-drops 5` on non-owner AddOwnDevice MUST fail closed.
+        let mut bad_open_io = ScriptedIo::new(&[]);
+        let err = run_pobox_open(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut bad_open_io,
+        )
+        .await
+        .expect_err("non-owner explicit --max-drops 5 must fail closed");
+        assert!(
+            err.to_string()
+                .contains("AddOwnDevice doors only support max_drops = 1")
+        );
+
+        // 2. Omitting `--max-drops` (`None`) on non-owner resolves `AddOwnDevice` with `max_drops = 1`!
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            None,
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+        assert_eq!(opened.max_drops, 1);
+        assert!(open_io.output.contains("single-use"));
+        let door_hex = hex::encode(opened.door_id);
+
+        // 3. Inject corrupt drop wedging the 1/1 slot -> `run_pobox_device_add` acks it cleanly!
+        let junk = b"tampered-add-own-drop".to_vec();
+        let junk_id = compute_door_drop_id(&junk);
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get_mut(&door_hex)
+            .unwrap()
+            .1
+            .push(junk);
+
+        let mut dev_add_io1 = ScriptedIo::new(&[]);
+        let fwd1 = run_pobox_device_add(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            &mut dev_add_io1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fwd1, 0);
+        assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk_id));
+        assert!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get(&door_hex)
+                .unwrap()
+                .1
+                .is_empty(),
+            "corrupt drop on 1/1 AddOwnDevice door must be acked to un-wedge the slot"
+        );
+
+        // 4. Inject a validly sealed drop from an already-active device (`sk_alice`) wedging the
+        //    1/1 slot -> `run_pobox_device_add` skips & acks it, un-wedging the slot!
+        let (parsed_door_id, payload_pin, door_secret) = parse_door_key(&opened.door_key).unwrap();
+        let door_cbor = fx
+            .mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .0
+            .clone();
+        let door_payload =
+            verify_door_payload_bytes(&door_cbor, &parsed_door_id, &payload_pin).unwrap();
+        let active_kem = HybridKemKeyPair::generate().unwrap();
+        let active_ek = active_kem.public_key().unwrap();
+        let mut active_knock = KnockPayload {
+            version: POBOX_VERSION,
+            door_id: opened.door_id,
+            group_id: gid,
+            opener_pubkey: sk_alice.public_key(),
+            pk_device: sk_alice.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            ek_device: active_ek.clone(),
+            device_pop: sign_device_pop(&sk_alice, &gid, &active_ek).unwrap(),
+            handle: "alice".to_owned(),
+            device_name: "dup-active".to_owned(),
+            wants_host: false,
+            sent_at_unix: unix_now_secs(),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        active_knock.sign(&sk_alice).unwrap();
+        let sealed_active = seal_door_drop(&door_payload, &door_secret, &active_knock)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        let active_id = compute_door_drop_id(&sealed_active);
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get_mut(&door_hex)
+            .unwrap()
+            .1
+            .push(sealed_active);
+
+        let mut dev_add_io2 = ScriptedIo::new(&[]);
+        let fwd2 = run_pobox_device_add(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            &mut dev_add_io2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fwd2, 0);
+        assert!(
+            dev_add_io2
+                .prompts
+                .contains("Skipping already-active device")
+        );
+        assert!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .acked_door_drops
+                .contains(&active_id)
+        );
+        assert!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get(&door_hex)
+                .unwrap()
+                .1
+                .is_empty(),
+            "already-active drop on 1/1 AddOwnDevice door must be acked to un-wedge the slot"
+        );
+
+        // 5. Real device now knocks cleanly on the un-wedged 1/1 slot and forwards to owner!
+        let phone_dir = LocalTestDir::new("alice-phone");
+        let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
+        let phone_kc = LocalFileKeychain::open(phone_dir.path().join("keys")).unwrap();
+        let phone = submit_pobox_knock(
+            &mut phone_store,
+            &phone_kc,
+            &client,
+            &opened.door_key,
+            "alice",
+            "alice-phone",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut dev_add_io3 = ScriptedIo::new(&["y"]);
+        let fwd3 = run_pobox_device_add(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            &mut dev_add_io3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fwd3, 1);
+        assert!(dev_add_io3.prompts.contains(&phone.sas));
+        assert!(
+            dev_add_io3
+                .output
+                .contains("Forwarded device-add request for 'alice-phone'")
+        );
+        assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
     }
 }

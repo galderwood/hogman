@@ -358,8 +358,9 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
                         pen_slug,
-                        door_id_hex,
+                        door_id_hex: door_id_hex.clone(),
                         decision: DoorKnockDecision::Approve {
+                            door_id_hex,
                             knock_id,
                             confirm_server: None,
                             confirm_owner_handle: false,
@@ -386,8 +387,11 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
                         pen_slug,
-                        door_id_hex,
-                        decision: DoorKnockDecision::Decline { knock_id },
+                        door_id_hex: door_id_hex.clone(),
+                        decision: DoorKnockDecision::Decline {
+                            door_id_hex,
+                            knock_id,
+                        },
                     }
                 } else {
                     KeyAction::DeclineDoorDrop {
@@ -419,8 +423,9 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
                         pen_slug,
-                        door_id_hex,
+                        door_id_hex: door_id_hex.clone(),
                         decision: DoorKnockDecision::Approve {
+                            door_id_hex,
                             knock_id,
                             confirm_server,
                             confirm_owner_handle,
@@ -445,8 +450,11 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
                         pen_slug,
-                        door_id_hex,
-                        decision: DoorKnockDecision::Decline { knock_id },
+                        door_id_hex: door_id_hex.clone(),
+                        decision: DoorKnockDecision::Decline {
+                            door_id_hex,
+                            knock_id,
+                        },
                     }
                 } else {
                     KeyAction::DeclineDoorDrop {

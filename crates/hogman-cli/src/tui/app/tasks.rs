@@ -123,7 +123,7 @@ pub(super) fn spawn_foreground_action(
                 } => {
                     let knock_id = match &decision {
                         DoorKnockDecision::Approve { knock_id, .. }
-                        | DoorKnockDecision::Decline { knock_id } => knock_id.clone(),
+                        | DoorKnockDecision::Decline { knock_id, .. } => knock_id.clone(),
                     };
                     let mut guard = door.lock().await;
                     let result = guard.resolve_knock(decision).await;

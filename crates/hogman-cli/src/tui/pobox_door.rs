@@ -178,25 +178,24 @@ impl DoorController for PoboxDoorController {
             let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
-            // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) before
-            // applying role policy: owners use the validated pending buffer cap, while non-owners
-            // open single-use `AddOwnDevice` doors locked to `1`.
+            // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
+            // on non-owner `AddOwnDevice` doors with `max_drops != 1` (no silent clamping).
+            // `open_pobox_door` also re-enforces `max_drops == 1` post-Layer-0 sync in case
+            // ownership rotated remotely before `open` ran.
             let validated_max_drops = validate_max_drops(max_drops)?;
             let rec = resolve_pen(&store, &pen)?.clone();
             let is_local_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
                 .is_some_and(|sk| sk.public_key() == rec.pk_owner);
-            let effective_max_drops = if is_local_owner {
-                validated_max_drops
-            } else {
-                1
-            };
+            if !is_local_owner && validated_max_drops != 1 {
+                bail!("AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})");
+            }
 
             let opened = open_pobox_door(
                 &mut store,
                 &keychain,
                 &pen,
                 ttl_secs,
-                effective_max_drops,
+                Some(validated_max_drops),
                 self.allow_insecure_http,
             )
             .await?;
@@ -374,42 +373,55 @@ impl DoorController for PoboxDoorController {
     ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>> {
         Box::pin(async move {
             match decision {
-                DoorKnockDecision::Decline { knock_id } => {
-                    let target = self.active.as_ref().and_then(|sess| {
-                        sess.pending_drops
+                DoorKnockDecision::Decline {
+                    door_id_hex,
+                    knock_id,
+                } => {
+                    let (drop_id, group_id, door_id, pen_slug) = {
+                        let Some(ref sess) = self.active else {
+                            bail!("no active PO Box door is open");
+                        };
+                        if sess.door_id_hex != door_id_hex {
+                            bail!(
+                                "active PO Box door {} does not match target door {door_id_hex}",
+                                sess.door_id_hex
+                            );
+                        }
+                        let drop = sess
+                            .pending_drops
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get(&knock_id)
-                            .map(|drop| {
-                                (
-                                    drop.drop_id,
-                                    sess.group_id,
-                                    sess.door_id,
-                                    sess.pen_slug.clone(),
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "pending door drop {knock_id} is no longer available; press r to refresh"
                                 )
-                            })
-                    });
-                    if let Some((drop_id, group_id, door_id, _pen_slug)) = target {
-                        let store = ClientStore::open(self.state_dir.clone())?;
-                        let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
-                        if let Some(rec) = store.get_pen(&group_id).cloned() {
-                            let client = RegistryClient::for_state_dir(
-                                &self.state_dir,
-                                rec.registry_url.clone(),
-                                self.allow_insecure_http,
-                            )?;
-                            let sk_opener = resolve_door_opener_key(&keychain, group_id, &door_id)?;
-                            ack_pobox_door_drops(
-                                &client,
-                                &sk_opener,
-                                &group_id,
-                                &door_id,
-                                &[drop_id],
-                            )
-                            .await?;
-                        }
-                    }
-                    if let Some(ref sess) = self.active {
+                            })?;
+                        (
+                            drop.drop_id,
+                            sess.group_id,
+                            sess.door_id,
+                            sess.pen_slug.clone(),
+                        )
+                    };
+                    let store = ClientStore::open(self.state_dir.clone())?;
+                    let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+                    let rec = store
+                        .get_pen(&group_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("pen '{pen_slug}' not found"))?;
+                    let client = RegistryClient::for_state_dir(
+                        &self.state_dir,
+                        rec.registry_url.clone(),
+                        self.allow_insecure_http,
+                    )?;
+                    let sk_opener = resolve_door_opener_key(&keychain, group_id, &door_id)?;
+                    ack_pobox_door_drops(&client, &sk_opener, &group_id, &door_id, &[drop_id])
+                        .await?;
+                    if let Some(ref sess) = self.active
+                        && sess.door_id_hex == door_id_hex
+                    {
                         sess.dismissed_knocks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -422,6 +434,7 @@ impl DoorController for PoboxDoorController {
                     Ok(DoorKnockResolution::Declined)
                 }
                 DoorKnockDecision::Approve {
+                    door_id_hex,
                     knock_id,
                     confirm_server,
                     confirm_owner_handle,
@@ -430,6 +443,12 @@ impl DoorController for PoboxDoorController {
                         let Some(ref sess) = self.active else {
                             bail!("no active PO Box door is open");
                         };
+                        if sess.door_id_hex != door_id_hex {
+                            bail!(
+                                "active PO Box door {} does not match target door {door_id_hex}",
+                                sess.door_id_hex
+                            );
+                        }
                         let drop = sess
                             .pending_drops
                             .lock()
@@ -650,10 +669,7 @@ async fn poll_door_once(
             Err(err) => return Err(err),
         };
 
-    let mut stale_or_invalid_ids: Vec<[u8; 32]> = Vec::new();
-    if args.door_kind == DoorKind::JoinPen {
-        stale_or_invalid_ids.extend_from_slice(&batch.invalid_drop_ids);
-    }
+    let mut stale_or_invalid_ids: Vec<[u8; 32]> = batch.invalid_drop_ids.clone();
 
     if batch.drops.is_empty() {
         let mut pending_buf_count = batch.total_raw_drops;
@@ -714,17 +730,16 @@ async fn poll_door_once(
             continue;
         }
         if drop.door_kind == DoorKind::AddOwnDevice && drop.knock.wants_host {
+            stale_or_invalid_ids.push(drop.drop_id);
             continue;
         }
         if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
-            if args.door_kind == DoorKind::JoinPen {
-                stale_or_invalid_ids.push(drop.drop_id);
-            }
+            stale_or_invalid_ids.push(drop.drop_id);
             continue;
         }
         if state.active_devices().contains_key(&drop.knock.pk_device) {
-            if args.door_kind == DoorKind::JoinPen
-                && hydrated
+            if args.door_kind == DoorKind::AddOwnDevice
+                || hydrated
                     .snapshot
                     .members
                     .contains_key(&drop.knock.pk_device)
@@ -733,8 +748,8 @@ async fn poll_door_once(
             }
             continue;
         }
-        let knock_id = drop.knock.pk_device.to_hex();
-        if dismissed.contains(&knock_id) {
+        let knock_id = hex::encode(drop.drop_id);
+        if dismissed.contains(&knock_id) || next_pending.contains_key(&knock_id) {
             continue;
         }
         let (display_handle, is_owner_handle_collision) = match args.door_kind {
@@ -956,7 +971,10 @@ pub(crate) async fn inspect_pen_pending_approvals(
             };
 
         let mut ack_drop_ids: Vec<[u8; 32]> = Vec::new();
-        if auto_handle_recovery && is_owner && batch.door_kind == DoorKind::JoinPen {
+        if auto_handle_recovery
+            && ((is_owner && batch.door_kind == DoorKind::JoinPen)
+                || (!is_owner && batch.door_kind == DoorKind::AddOwnDevice))
+        {
             ack_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
         }
 
@@ -970,7 +988,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                 }
                 continue;
             }
-            let knock_id = drop.knock.pk_device.to_hex();
+            let knock_id = hex::encode(drop.drop_id);
             match drop.door_kind {
                 DoorKind::JoinPen if is_owner => {
                     let Ok(norm_handle) = normalize_member_handle(&drop.knock.handle) else {
@@ -1037,6 +1055,9 @@ pub(crate) async fn inspect_pen_pending_approvals(
                 }
                 DoorKind::AddOwnDevice if !is_owner => {
                     if drop.knock.wants_host {
+                        if auto_handle_recovery {
+                            ack_drop_ids.push(drop.drop_id);
+                        }
                         auto_handled_notes.push(format!(
                             "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.",
                             sanitize_single_line(&drop.knock.device_name)
@@ -1044,6 +1065,9 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         continue;
                     }
                     if state.active_devices().contains_key(&drop.knock.pk_device) {
+                        if auto_handle_recovery {
+                            ack_drop_ids.push(drop.drop_id);
+                        }
                         continue;
                     }
                     let handle = own_handle
@@ -1131,7 +1155,7 @@ pub(crate) async fn commit_pobox_join_approval(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::JoinPen && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::JoinPen && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
@@ -1179,7 +1203,7 @@ pub(crate) async fn decline_pobox_door_drop(
     let Some(drop) = batch
         .drops
         .iter()
-        .find(|d| d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| hex::encode(d.drop_id) == knock_id)
     else {
         return Ok(false);
     };
@@ -1214,7 +1238,7 @@ pub(crate) async fn commit_pobox_join_backfill(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::JoinPen && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::JoinPen && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
@@ -1268,7 +1292,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::AddOwnDevice && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::AddOwnDevice && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;

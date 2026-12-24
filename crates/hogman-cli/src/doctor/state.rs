@@ -1,8 +1,170 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::state::{ClientStore, KeychainSlot, PenLifecycleStatus};
+use anyhow::{Context, bail};
+
+use crate::state::{ClientStore, KeychainSlot, PenLifecycleStatus, ensure_private_dir};
 
 use super::types::{CheckStatus, DoctorCheck};
+
+/// Plan describing an atomic, non-destructive backup-and-reset of a broken Hogman state directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateResetPlan {
+    pub state_dir: PathBuf,
+    pub backup_dir: PathBuf,
+}
+
+/// Verifies that `state_dir` is a real directory owned by the current user (not a symlink or
+/// Windows reparse point) before planning or executing a backup-and-reset.
+fn verify_reset_source_dir(state_dir: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::symlink_metadata(state_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "state directory '{}' does not exist; nothing to back up or reset",
+                state_dir.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed inspecting state directory '{}'",
+                    state_dir.display()
+                )
+            });
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        bail!(
+            "refusing to back up or reset non-directory/symlink state path '{}'",
+            state_dir.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid()
+            .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "refusing to back up or reset state directory '{}' owned by UID {} (expected UID {expected_uid})",
+                state_dir.display(),
+                meta.uid()
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "refusing to back up or reset reparse-point state path '{}'",
+                state_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates `state_dir` fail-closed and constructs a collision-resistant sibling backup path
+/// without modifying disk.
+pub fn plan_state_dir_backup(state_dir: &Path) -> anyhow::Result<StateResetPlan> {
+    verify_reset_source_dir(state_dir)?;
+
+    let parent = state_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "state directory '{}' has no parent directory for sibling backup",
+            state_dir.display()
+        )
+    })?;
+    let base_name = state_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "state directory '{}' has an unsupported directory name",
+                state_dir.display()
+            )
+        })?;
+
+    let now = crate::ops::unix_now_secs().max(0);
+    let rand_suffix: [u8; 4] = hogman_dag::crypto::random_bytes().map_err(|err| {
+        anyhow::anyhow!("CSPRNG failed generating backup directory suffix: {err}")
+    })?;
+    let backup_dir = parent.join(format!(
+        "{base_name}.backup-{now}-{}",
+        hex::encode(rand_suffix)
+    ));
+    match std::fs::symlink_metadata(&backup_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            bail!(
+                "refusing backup: destination '{}' already exists",
+                backup_dir.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed checking backup destination '{}'",
+                    backup_dir.display()
+                )
+            });
+        }
+    }
+
+    Ok(StateResetPlan {
+        state_dir: state_dir.to_path_buf(),
+        backup_dir,
+    })
+}
+
+/// Atomically moves `plan.state_dir` to `plan.backup_dir` (preserving all existing files, keys,
+/// and logs without deleting anything) and creates a fresh private `0700` `plan.state_dir`.
+pub fn backup_and_reset_state_dir(plan: &StateResetPlan) -> anyhow::Result<()> {
+    verify_reset_source_dir(&plan.state_dir)?;
+    match std::fs::symlink_metadata(&plan.backup_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            bail!(
+                "refusing backup: destination '{}' already exists",
+                plan.backup_dir.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed checking backup destination '{}'",
+                    plan.backup_dir.display()
+                )
+            });
+        }
+    }
+
+    std::fs::rename(&plan.state_dir, &plan.backup_dir).with_context(|| {
+        format!(
+            "failed moving '{}' to backup directory '{}'",
+            plan.state_dir.display(),
+            plan.backup_dir.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&plan.backup_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    ensure_private_dir(&plan.state_dir).with_context(|| {
+        format!(
+            "backup saved at '{}', but failed creating fresh state directory '{}'",
+            plan.backup_dir.display(),
+            plan.state_dir.display()
+        )
+    })?;
+    Ok(())
+}
 
 /// Inspects local client state, quarantine/equivocation status, CertGrant expiry (<= 14d),
 /// `cert_status.json` health, and stale staged owner recovery keys.
@@ -11,28 +173,49 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
         Ok(store) => {
             let pens: Vec<_> = store.list_pens().into_iter().cloned().collect();
             let mut problem_pens = Vec::new();
+            let mut authority_log_failures = Vec::new();
+            let mut authority_log_warnings = Vec::new();
             let mut expiring_warnings = Vec::new();
             let now_unix = crate::ops::unix_now_secs();
             for pen in &pens {
                 match &pen.status {
                     PenLifecycleStatus::Active => {
-                        if let Ok(Some(state)) =
-                            store.load_pen_authority_log_readonly(&pen.group_id)
-                        {
-                            for exp in
-                                crate::daemon::collect_expiring_cert_grants(&state, pen, now_unix)
-                            {
-                                let host_fp =
-                                    crate::ops::format_device_fingerprint(&exp.host_pubkey);
-                                let status_desc = if exp.remaining_secs <= 0 {
-                                    "expired".to_owned()
-                                } else {
-                                    let days = (exp.remaining_secs + 86_399) / 86_400;
-                                    format!("expires in <= {days}d")
-                                };
-                                expiring_warnings.push(format!(
-                                    "{} host {host_fp} ({}) {status_desc}",
-                                    pen.pen_slug, exp.scope_label
+                        match store.load_pen_authority_log_readonly(&pen.group_id) {
+                            Ok(Some(state)) => {
+                                for exp in crate::daemon::collect_expiring_cert_grants(
+                                    &state, pen, now_unix,
+                                ) {
+                                    let host_fp =
+                                        crate::ops::format_device_fingerprint(&exp.host_pubkey);
+                                    let status_desc = if exp.remaining_secs <= 0 {
+                                        "expired".to_owned()
+                                    } else {
+                                        let days = (exp.remaining_secs + 86_399) / 86_400;
+                                        format!("expires in <= {days}d")
+                                    };
+                                    expiring_warnings.push(format!(
+                                        "{} host {host_fp} ({}) {status_desc}",
+                                        pen.pen_slug, exp.scope_label
+                                    ));
+                                }
+                            }
+                            Ok(None) => {
+                                if pen.head_seq > 0 {
+                                    let log_path = store.authority_log_path(&pen.group_id);
+                                    authority_log_warnings.push(format!(
+                                        "{}: missing authority log '{}' (expected head_seq={})",
+                                        pen.pen_slug,
+                                        log_path.display(),
+                                        pen.head_seq
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                let log_path = store.authority_log_path(&pen.group_id);
+                                authority_log_failures.push(format!(
+                                    "{}: '{}' failed to load ({err})",
+                                    pen.pen_slug,
+                                    log_path.display()
                                 ));
                             }
                         }
@@ -62,32 +245,64 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     }
                 }
             }
-            if problem_pens.is_empty() {
+            let has_authority_log_failures = !authority_log_failures.is_empty();
+            if has_authority_log_failures {
+                let mut combined = authority_log_failures;
+                combined.extend(problem_pens);
+                combined.extend(authority_log_warnings);
+                checks.push(DoctorCheck {
+                    name: "client_state".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "authority log / local state error(s) detected: {}",
+                        combined.join("; ")
+                    ),
+                    remediation: Some(
+                        "Run `hogman sync` to re-fetch verified logs, or `hogman doctor --reset-state` to back up and reset broken local state."
+                            .to_string(),
+                    ),
+                });
+            } else if !problem_pens.is_empty() || !authority_log_warnings.is_empty() {
+                let mut combined = problem_pens;
+                combined.extend(authority_log_warnings);
+                checks.push(DoctorCheck {
+                    name: "client_state".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: format!("attention required: {}", combined.join("; ")),
+                    remediation: Some(
+                        "Run `hogman sync` to refresh missing logs, `hogman recover` with your 24-word phrase after Owner rotation, or remove old revoked pens explicitly."
+                            .to_string(),
+                    ),
+                });
+            } else {
                 checks.push(DoctorCheck {
                     name: "client_state".to_string(),
                     status: CheckStatus::Pass,
                     detail: format!("{} pen(s) healthy", pens.len()),
                     remediation: None,
                 });
-            } else {
-                checks.push(DoctorCheck {
-                    name: "client_state".to_string(),
-                    status: CheckStatus::Warn,
-                    detail: format!("attention required: {}", problem_pens.join("; ")),
-                    remediation: Some(
-                        "Run `hogman recover` with your 24-word phrase after Owner rotation, or remove old revoked pens explicitly."
-                            .to_string(),
-                    ),
-                });
             }
 
             if expiring_warnings.is_empty() {
-                checks.push(DoctorCheck {
-                    name: "cert_grants".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: "no active host CertGrants expiring within 14 days".to_string(),
-                    remediation: None,
-                });
+                if !has_authority_log_failures {
+                    checks.push(DoctorCheck {
+                        name: "cert_grants".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: "no active host CertGrants expiring within 14 days".to_string(),
+                        remediation: None,
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "cert_grants".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: "skipped CertGrant expiry check for pen(s) with unreadable authority logs"
+                            .to_string(),
+                        remediation: Some(
+                            "Resolve the `client_state` authority log failure above first."
+                                .to_string(),
+                        ),
+                    });
+                }
             } else {
                 checks.push(DoctorCheck {
                     name: "cert_grants".to_string(),
@@ -106,12 +321,28 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             check_share_certs(state_dir, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
         }
-        Err(err) => checks.push(DoctorCheck {
-            name: "client_state".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("failed opening client state store: {err}"),
-            remediation: Some("Verify permissions on the Hogman state directory.".to_string()),
-        }),
+        Err(err) => {
+            let state_file = state_dir.join("client_state.json");
+            let err_str = err.to_string();
+            let remediation = if err_str.contains("corrupt client_state.json") {
+                format!(
+                    "Local state file '{}' cannot be parsed (for example, corrupt JSON or an incompatible pre-v0.2.6 schema). Run `hogman doctor --reset-state` to move '{}' to a timestamped backup directory (preserving all keys and logs) and start clean, then re-join or run `hogman recover`.",
+                    state_file.display(),
+                    state_dir.display()
+                )
+            } else {
+                format!(
+                    "Verify permissions on '{}' (0700 dir, 0600 files) and ensure no symlinks exist, or run `hogman doctor --reset-state` to back up and reset local state.",
+                    state_dir.display()
+                )
+            };
+            checks.push(DoctorCheck {
+                name: "client_state".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("failed loading '{}': {err_str}", state_file.display()),
+                remediation: Some(remediation),
+            });
+        }
     }
 }
 
@@ -148,8 +379,9 @@ fn check_share_certs(
             Ok(None) => {}
             Err(err) => {
                 cert_warnings.push(format!(
-                    "{} cert_status.json rejected ({err})",
-                    pen.pen_slug
+                    "{}: '{}' rejected ({err})",
+                    pen.pen_slug,
+                    status_path.display()
                 ));
             }
         }

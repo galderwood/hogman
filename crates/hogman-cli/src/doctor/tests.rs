@@ -874,3 +874,241 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn doctor_survives_broken_client_state_and_reports_exact_file_and_reset_guidance() {
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let root = std::env::temp_dir().join(format!("hm-doctor-broken-{}", hex::encode(rnd)));
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state_file = state_dir.join("client_state.json");
+    std::fs::write(&state_file, b"{ broken json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert!(!report.is_healthy());
+
+    let client_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "client_state")
+        .expect("client_state check present");
+    assert_eq!(client_check.status, CheckStatus::Fail);
+    assert!(
+        client_check.detail.contains("client_state.json")
+            && client_check.detail.contains("corrupt client_state.json"),
+        "detail={}",
+        client_check.detail
+    );
+    assert!(
+        client_check
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("hogman doctor --reset-state")),
+        "remediation={:?}",
+        client_check.remediation
+    );
+
+    let relay_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "relay_preflight")
+        .expect("relay_preflight check present");
+    assert_eq!(relay_check.status, CheckStatus::Warn);
+    assert!(
+        relay_check
+            .detail
+            .contains("client_state.json failed to load"),
+        "expected skipped-discovery reason instead of generic no-relays, got: {}",
+        relay_check.detail
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn doctor_fails_when_pen_authority_log_is_corrupt() {
+    use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+
+    use crate::state::PenClientRecord;
+
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let state_dir =
+        std::env::temp_dir().join(format!("hm-doctor-corrupt-log-{}", hex::encode(rnd)));
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let rec = PenClientRecord::new_active(
+        gid,
+        EntryHash([0x55; 32]),
+        "badlogpen".to_owned(),
+        "pens.example".to_owned(),
+        pk,
+        pk,
+        pk,
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x55; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    store.upsert_pen(rec).unwrap();
+    let log_path = store.authority_log_path(&gid);
+    std::fs::write(&log_path, b"corrupt-cbor-bytes").unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert!(!report.is_healthy());
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "client_state")
+        .expect("client_state check present");
+    assert_eq!(check.status, CheckStatus::Fail);
+    assert!(
+        check.detail.contains("badlogpen")
+            && check.detail.contains(&log_path.display().to_string()),
+        "expected exact pen + log path in failure detail, got: {}",
+        check.detail
+    );
+    let grant_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "cert_grants")
+        .expect("cert_grants check present");
+    assert_eq!(grant_check.status, CheckStatus::Warn);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup() {
+    use crate::cli::knock::ApprovePromptIo;
+    use crate::cli::runtime::run_doctor_reset_state_with_io;
+
+    struct MockIo {
+        response: Option<String>,
+        prompts: String,
+        outputs: String,
+    }
+
+    impl ApprovePromptIo for MockIo {
+        fn write_prompt(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+        fn read_line(&mut self) -> std::io::Result<Option<String>> {
+            Ok(self.response.take())
+        }
+        fn write_output(&mut self, text: &str) -> std::io::Result<()> {
+            self.outputs.push_str(text);
+            Ok(())
+        }
+    }
+
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let root = std::env::temp_dir().join(format!("hm-doctor-reset-{}", hex::encode(rnd)));
+    let state_dir = root.join("state");
+    let keys_dir = state_dir.join("keys");
+    std::fs::create_dir_all(&keys_dir).unwrap();
+    std::fs::write(state_dir.join("client_state.json"), b"{ broken").unwrap();
+    std::fs::write(keys_dir.join("master.seed.key"), b"preserve-me").unwrap();
+    let sock_path = state_dir.join("daemon.sock");
+
+    // 1. Non-interactive refuses fail-closed and leaves state untouched.
+    let mut non_tty_io = MockIo {
+        response: Some("RESET\n".to_owned()),
+        prompts: String::new(),
+        outputs: String::new(),
+    };
+    assert!(
+        run_doctor_reset_state_with_io(&state_dir, &sock_path, false, &mut non_tty_io).is_err()
+    );
+    assert!(state_dir.join("client_state.json").exists());
+
+    // 2. Wrong confirmation token leaves state untouched.
+    let mut wrong_io = MockIo {
+        response: Some("yes\n".to_owned()),
+        prompts: String::new(),
+        outputs: String::new(),
+    };
+    assert!(run_doctor_reset_state_with_io(&state_dir, &sock_path, true, &mut wrong_io).is_err());
+    assert!(state_dir.join("client_state.json").exists());
+
+    // 3. Exact `RESET` atomically moves old state to timestamped backup and creates clean 0700 dir.
+    let mut ok_io = MockIo {
+        response: Some("RESET\n".to_owned()),
+        prompts: String::new(),
+        outputs: String::new(),
+    };
+    run_doctor_reset_state_with_io(&state_dir, &sock_path, true, &mut ok_io)
+        .expect("exact RESET succeeds");
+    assert!(state_dir.is_dir());
+    assert!(
+        !state_dir.join("client_state.json").exists(),
+        "fresh state_dir must be clean"
+    );
+
+    let backups: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("state.backup-"))
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "expected exactly 1 backup dir: {backups:?}"
+    );
+    assert_eq!(
+        std::fs::read(backups[0].join("keys/master.seed.key")).unwrap(),
+        b"preserve-me",
+        "backup must preserve all existing keys/files without deletion"
+    );
+    assert_eq!(
+        std::fs::read(backups[0].join("client_state.json")).unwrap(),
+        b"{ broken"
+    );
+
+    // 4. Symlink state_dir is refused fail-closed.
+    #[cfg(unix)]
+    {
+        let link_path = root.join("symlink-state");
+        std::os::unix::fs::symlink(&state_dir, &link_path).unwrap();
+        assert!(
+            super::plan_state_dir_backup(&link_path).is_err(),
+            "plan_state_dir_backup must refuse symlinks"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

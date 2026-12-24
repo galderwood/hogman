@@ -1566,16 +1566,22 @@ async fn dashboard_snapshot_reflects_live_daemon_proxy_ports() {
     let live_src = MockDaemonSource(Ok(NativeHostSnapshot::v2(vec![
         NativePenEntry::new("livepen", DEFAULT_PEN_APEX, 50913, true).unwrap(),
     ])));
-    let live_ports = super::runtime::fetch_live_daemon_proxy_ports(&store, &live_src).await;
+    let live_ports = super::runtime::fetch_live_daemon_proxy_ports(&store, &live_src)
+        .await
+        .expect("live daemon snapshot should succeed");
     let snap = crate::daemon::build_admin_dashboard_snapshot(&mut store, &live_ports);
     assert_eq!(snap.pens.len(), 1);
     assert_eq!(snap.pens[0].pen_slug, "livepen");
     assert_eq!(snap.pens[0].proxy_port, Some(50913));
 
-    // 2. Unreachable daemon -> falls back gracefully to `None` without erroring!
+    // 2. Unreachable daemon -> returns explicit Err so callers can surface IPC errors when socket looks live.
     let down_src = MockDaemonSource(Err("daemon not running".to_owned()));
-    let down_ports = super::runtime::fetch_live_daemon_proxy_ports(&store, &down_src).await;
-    let down_snap = crate::daemon::build_admin_dashboard_snapshot(&mut store, &down_ports);
+    let down_err = super::runtime::fetch_live_daemon_proxy_ports(&store, &down_src)
+        .await
+        .expect_err("unreachable daemon must return explicit Err");
+    assert!(down_err.contains("daemon not running"), "err={down_err}");
+    let down_snap =
+        crate::daemon::build_admin_dashboard_snapshot(&mut store, &std::collections::HashMap::new());
     assert_eq!(down_snap.pens[0].proxy_port, None);
 
     let _ = std::fs::remove_dir_all(&state_dir);

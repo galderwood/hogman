@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use hogman_net::transport::PeerEndpointAddr;
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{DaemonConfig, DaemonRuntime};
-use crate::doctor::{DoctorConfig, run_doctor};
+use crate::doctor::{DoctorConfig, backup_and_reset_state_dir, plan_state_dir_backup, run_doctor};
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
     GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
@@ -34,6 +35,8 @@ use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_sec
 use crate::service::ServiceEnv;
 use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
 
+use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
+use super::terminal::sanitize_cli_display;
 use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
 
 /// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
@@ -262,16 +265,84 @@ pub(crate) fn proxy_ports_from_native_snapshot(
     ports
 }
 
-/// Queries the running daemon over `source` with a bounded timeout, falling back gracefully
-/// to an empty map if the daemon is not running or unreachable.
+/// Queries the running daemon over `source` with a bounded timeout, returning an explicit error
+/// string when the IPC call times out or fails instead of silently discarding errors.
 pub(crate) async fn fetch_live_daemon_proxy_ports(
     store: &ClientStore,
     source: &dyn DaemonSnapshotSource,
-) -> HashMap<GroupId, u16> {
+) -> Result<HashMap<GroupId, u16>, String> {
     match tokio::time::timeout(Duration::from_secs(2), source.fetch_snapshot()).await {
-        Ok(Ok(snap)) => proxy_ports_from_native_snapshot(store, &snap),
-        _ => HashMap::new(),
+        Ok(Ok(snap)) => Ok(proxy_ports_from_native_snapshot(store, &snap)),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("daemon snapshot IPC timed out after 2s".to_owned()),
     }
+}
+
+/// Interactive confirmed backup-and-reset workflow for `hogman doctor --reset-state`.
+/// Never deletes existing files; atomically moves `state_dir` to a timestamped `0700` sibling
+/// backup directory and initializes a clean `0700` state directory only after exact `RESET` input.
+pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    socket_path: &Path,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    if !interactive {
+        bail!(
+            "refusing `hogman doctor --reset-state` without an interactive terminal; run interactively to confirm typing RESET"
+        );
+    }
+    let plan = plan_state_dir_backup(state_dir)?;
+    let daemon_active = {
+        #[cfg(unix)]
+        {
+            crate::native_host::verify_unix_socket_ownership(socket_path).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            socket_path.exists()
+        }
+    };
+
+    let mut summary = String::new();
+    summary
+        .push_str("\nBackup-and-reset plan (existing files are preserved; nothing is deleted):\n");
+    summary.push_str(&format!(
+        "  Current state dir: {}\n",
+        sanitize_cli_display(&plan.state_dir.display().to_string())
+    ));
+    summary.push_str(&format!(
+        "  Backup directory:  {}\n",
+        sanitize_cli_display(&plan.backup_dir.display().to_string())
+    ));
+    summary.push_str(&format!(
+        "  Fresh state dir:   {} (0700)\n",
+        sanitize_cli_display(&plan.state_dir.display().to_string())
+    ));
+    if daemon_active {
+        summary.push_str(
+            "  Warning: a local daemon socket appears active — stop `hogman daemon` (`hogman service stop`) before resetting so it does not write stale state.\n",
+        );
+    }
+    io.write_prompt(&summary)?;
+
+    match prompt_exact_token(
+        io,
+        "Type RESET to back up and reset local state (anything else cancels): ",
+        "RESET",
+    )? {
+        PromptOutcome::Matched(_) => {}
+        PromptOutcome::Mismatch => bail!("confirmation mismatch; local state unchanged"),
+        PromptOutcome::Eof => bail!("canceled (EOF); local state unchanged"),
+    }
+
+    backup_and_reset_state_dir(&plan)?;
+    io.write_output(&format!(
+        "Backed up previous state to {}.\nInitialized clean state directory at {}.\nNext: run `hogman init`, `hogman knock`, or `hogman recover` (with your 24-word recovery phrase).\n",
+        sanitize_cli_display(&plan.backup_dir.display().to_string()),
+        sanitize_cli_display(&plan.state_dir.display().to_string()),
+    ))?;
+    Ok(())
 }
 
 pub(super) async fn run_doctor_cmd(
@@ -280,7 +351,12 @@ pub(super) async fn run_doctor_cmd(
     relays: Vec<Url>,
     proxy: Option<Url>,
     socket: Option<PathBuf>,
+    reset_state: bool,
 ) -> anyhow::Result<()> {
+    if reset_state && ctx.json {
+        bail!("`hogman doctor --reset-state` is interactive and cannot be combined with --json");
+    }
+    let sock_path = socket.unwrap_or(default_sock);
     let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
         (
             Some(ServiceEnv::from_system(ctx.state_dir.clone())),
@@ -292,7 +368,7 @@ pub(super) async fn run_doctor_cmd(
     let report = run_doctor(&DoctorConfig {
         relay_urls: relays,
         proxy_url: proxy,
-        daemon_socket_path: Some(socket.unwrap_or(default_sock)),
+        daemon_socket_path: Some(sock_path.clone()),
         state_dir: Some(ctx.state_dir.clone()),
         service_env,
         browser_setup_env,
@@ -309,6 +385,14 @@ pub(super) async fn run_doctor_cmd(
             report.render_with_color(super::style::stdout_color(ctx.json))
         );
     }
+
+    if reset_state {
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let mut io = StdApproveIo;
+        run_doctor_reset_state_with_io(&ctx.state_dir, &sock_path, interactive, &mut io)?;
+        return Ok(());
+    }
+
     if !report.is_healthy() {
         bail!("hogman doctor detected one or more failures");
     }

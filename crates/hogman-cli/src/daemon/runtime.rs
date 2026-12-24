@@ -411,7 +411,13 @@ impl DaemonInner {
         let _guard = self.store_lock.lock().await;
         match ClientStore::open(self.config.state_dir.clone()) {
             Ok(mut store) => build_admin_dashboard_snapshot(&mut store, &ports),
-            Err(_) => AdminDashboardSnapshot::default(),
+            Err(err) => {
+                tracing::warn!(%err, "daemon failed opening client store for admin snapshot");
+                AdminDashboardSnapshot {
+                    warnings: vec![format!("failed opening local client state: {err}")],
+                    ..AdminDashboardSnapshot::default()
+                }
+            }
         }
     }
 
@@ -420,7 +426,10 @@ impl DaemonInner {
         let _guard = self.store_lock.lock().await;
         match ClientStore::open(self.config.state_dir.clone()) {
             Ok(store) => build_native_host_snapshot(&store, &ports),
-            Err(_) => NativeHostSnapshot::v2(Vec::new()),
+            Err(err) => {
+                tracing::warn!(%err, "daemon failed opening client store for native snapshot");
+                NativeHostSnapshot::v2(Vec::new())
+            }
         }
     }
 

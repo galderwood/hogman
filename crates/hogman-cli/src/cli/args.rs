@@ -447,7 +447,11 @@ pub enum Commands {
         keep_all_others: bool,
 
         /// Explicitly revoke every active Layer-0 device except this local device (safe default).
-        #[arg(long = "revoke-all-others", hide = true, conflicts_with = "keep_all_others")]
+        #[arg(
+            long = "revoke-all-others",
+            hide = true,
+            conflicts_with = "keep_all_others"
+        )]
         revoke_all_others: bool,
 
         /// Optional explicit path to a persisted Layer-0 authority log file.
@@ -472,6 +476,11 @@ pub enum Commands {
         /// Local daemon Unix socket path to verify (`0600` + UID ownership).
         #[arg(long, hide = true)]
         socket: Option<PathBuf>,
+
+        /// Move the local state directory to a timestamped sibling backup (preserving all keys and
+        /// logs) and initialize a clean `0700` state directory after explicit `RESET` confirmation.
+        #[arg(long)]
+        reset_state: bool,
     },
 
     /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).

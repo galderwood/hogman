@@ -167,7 +167,7 @@ pub async fn execute_pen_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_delete_with_io(&ctx, opts, interactive, io).await
 }
@@ -398,7 +398,7 @@ pub async fn execute_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_cancel_delete_with_io(
         &ctx,
@@ -544,7 +544,7 @@ pub async fn execute_leave_pen_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: load_config(state_dir, allow_insecure_http)?,
     };
     run_leave_pen_with_io(&ctx, pen, yes, offline, interactive, io).await
 }

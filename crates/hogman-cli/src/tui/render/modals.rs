@@ -114,7 +114,7 @@ pub(super) fn render_modal(
             format!(" Door Already Open · {} ", sanitize_single_line(pen_slug)),
             theme.warn(),
             66,
-            10,
+            11,
         ),
         ModalState::OpenDoorLive { .. } => unreachable!(),
         ModalState::ApproveKnock {
@@ -260,14 +260,14 @@ pub(super) fn render_modal(
             let rem = format_remaining_ttl(*expires_at_unix, crate::ops::unix_now_secs());
             body.push_wrapped(Line::from(Span::styled(
                 format!(
-                    "A shell-opened door ({short_id}…) is already live on '{}' ({rem}).",
+                    "Door ({short_id}…) is already open on '{}' ({rem}), but its local door key secret is unavailable on this device.",
                     sanitize_single_line(pen_slug)
                 ),
                 theme.warn(),
             )));
             body.push_blank();
             body.push_wrapped(Line::from(Span::styled(
-                "Single-door policy allows one open door per pen per device.",
+                "Single-door policy allows one open door per pen per device. Close it to open a fresh door.",
                 theme.dim(),
             )));
             body.push_blank();

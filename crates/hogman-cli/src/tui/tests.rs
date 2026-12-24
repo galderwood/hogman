@@ -19,8 +19,8 @@ use crate::daemon::{
 use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
-    BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
-    DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
+    AttachDoorOutcome, BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture,
+    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
     check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
     resolve_copy_payload,
@@ -386,6 +386,14 @@ impl DoorController for QueueDoorController {
         _max_drops: u8,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
         Box::pin(async { anyhow::bail!("unused") })
+    }
+
+    fn attach<'a>(
+        &'a mut self,
+        _pen_slug: &'a str,
+        _door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>> {
+        Box::pin(async { Ok(AttachDoorOutcome::MissingLocalSecret) })
     }
 
     fn close<'a>(
@@ -1550,25 +1558,128 @@ fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owne
         }
     );
 
-    // 3. Existing shell-opened door opens OpenDoorAlreadyExists; `c` triggers CloseDoor(reopen_after: true).
+    // 3. Existing shell-opened door emits AttachDoor on `o` and on `Enter` in [4] Doors & Requests.
     let mut existing = sample_multi_pen_state();
+    let persisted_hex = "ab".repeat(16);
+    let persisted_exp = crate::ops::unix_now_secs() + 1800;
     existing.snapshot.open_doors_by_pen.insert(
         "pen-a".to_owned(),
         PersistedDoorBanner {
-            door_id_hex: "ab".repeat(16),
-            expires_at_unix: crate::ops::unix_now_secs() + 1800,
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
         },
     );
-    let _ = press(&mut existing, KeyCode::Char('o'), now);
+    existing.sync_all_panel_selections();
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('o'), now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+    assert!(existing.modal.is_none());
+
+    existing.focus = FocusPanel::DoorsRequests;
+    assert_eq!(
+        press(&mut existing, KeyCode::Enter, now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+
+    // 3a. Successful attach opens OpenDoorLive with the reconstructed key, never logs `hgd1.`,
+    //     and `[y]` copies the key cleanly.
+    let mut attached_view = sample_door_view(Vec::new());
+    attached_view.pen_slug = "pen-a".to_owned();
+    attached_view.window_id_hex = persisted_hex.clone();
+    let attach_out = apply_bg_task_result(
+        &mut existing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::Attached(attached_view)),
+        },
+        now,
+    );
+    assert!(attach_out.trigger_snapshot);
     assert!(matches!(
         existing.modal,
+        Some(ModalState::OpenDoorLive { ref pen_slug }) if pen_slug == "pen-a"
+    ));
+    assert!(existing.log_lines.iter().all(|l| !l.text.contains("hgd1.")));
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('y'), now),
+        KeyAction::CopyToClipboard {
+            payload: SAMPLE_DOOR_KEY_94.to_owned(),
+            label: "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+        }
+    );
+
+    // 3b. RemoteClosedOrExpired clears stale persisted banner and opens OpenDoorConfig immediately.
+    let mut stale_remote = sample_multi_pen_state();
+    stale_remote.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let stale_out = apply_bg_task_result(
+        &mut stale_remote,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::RemoteClosedOrExpired),
+        },
+        now,
+    );
+    assert!(stale_out.trigger_snapshot);
+    assert!(
+        !stale_remote
+            .snapshot
+            .open_doors_by_pen
+            .contains_key("pen-a")
+    );
+    assert!(matches!(
+        stale_remote.modal,
+        Some(ModalState::OpenDoorConfig { ref pen_slug, .. }) if pen_slug == "pen-a"
+    ));
+
+    // 3c. MissingLocalSecret falls back to OpenDoorAlreadyExists where `c` closes & reopens.
+    let mut missing = sample_multi_pen_state();
+    missing.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let _ = apply_bg_task_result(
+        &mut missing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::MissingLocalSecret),
+        },
+        now,
+    );
+    assert!(matches!(
+        missing.modal,
         Some(ModalState::OpenDoorAlreadyExists { .. })
     ));
+    let missing_text = buffer_text(&render_to_terminal(100, 30, &missing, &theme));
+    assert!(missing_text.contains("local door key secret is unavailable"));
     assert_eq!(
-        press(&mut existing, KeyCode::Char('c'), now),
+        press(&mut missing, KeyCode::Char('c'), now),
         KeyAction::CloseDoor {
             pen_slug: Some("pen-a".to_owned()),
-            door_id: Some("ab".repeat(16)),
+            door_id: Some(persisted_hex),
             reopen_after: true,
         }
     );
@@ -4931,4 +5042,171 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
         "unexpected stale-owner error: {err}"
     );
     assert!(fx.mock.lock().unwrap().doors.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases() {
+    use super::pobox_door::PoboxDoorController;
+    use crate::ops::pobox_door::open_pobox_door;
+    use crate::state::{
+        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, list_door_index,
+        load_door_secret,
+    };
+
+    let fx = setup_pobox_tui_fixture("door-reattach").await;
+    let config = crate::config::HogmanConfig::default();
+
+    // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
+    let opened = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door_hex = hex::encode(opened.door_id);
+
+    // Snapshot sees the shell-opened door in `open_doors_by_pen`.
+    let snap = load_tui_snapshot(&fx.state_dir, false, &config).await;
+    assert_eq!(
+        snap.open_doors_by_pen
+            .get("farm")
+            .map(|b| b.door_id_hex.as_str()),
+        Some(door_hex.as_str())
+    );
+
+    // 2. Fresh `PoboxDoorController::attach` reconstructs exact `hgd1.` key and starts live poller.
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let attached = match door.attach("farm", &door_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attached.window_id_hex, door_hex);
+    assert_eq!(attached.door_code, *opened.door_key);
+    assert_eq!(attached.door_kind, DoorKind::JoinPen);
+    assert_eq!(attached.max_knocks, 10);
+
+    // Submit a knock using the reconstructed key and verify the attached live poller delivers it!
+    let dave = submit_test_join_knock(
+        &fx.registry_url,
+        &attached.door_code,
+        "dave",
+        "dave-laptop",
+        false,
+    )
+    .await;
+    let mut delivered = None;
+    for _ in 0..80 {
+        while let Some(ev) = door.poll_event() {
+            if let DoorEvent::Updated(view) = ev
+                && view
+                    .pending_knocks
+                    .iter()
+                    .any(|k| k.handle == "dave" && k.sas_code == dave.sas)
+            {
+                delivered = Some(view);
+                break;
+            }
+        }
+        if delivered.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        delivered.is_some(),
+        "attached live poller must deliver incoming knocks"
+    );
+
+    // Close attached door cleanly and verify both remote & local secret are cleared.
+    let close_msg = door.close(Some("farm"), None).await.unwrap();
+    assert!(close_msg.contains("Closed door"));
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
+    let opened2 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door2_hex = hex::encode(opened2.door_id);
+    fx.mock.lock().unwrap().doors.clear();
+    let outcome2 = door.attach("farm", &door2_hex).await.unwrap();
+    assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
+    {
+        let store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        assert!(list_door_index(&store).unwrap().is_empty());
+        assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
+    }
+
+    // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
+    let opened3 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door3_hex = hex::encode(opened3.door_id);
+    {
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
+            .unwrap();
+    }
+    let outcome3 = door.attach("farm", &door3_hex).await.unwrap();
+    assert_eq!(outcome3, AttachDoorOutcome::MissingLocalSecret);
+    let _ = door.close(Some("farm"), Some(&door3_hex)).await.unwrap();
+
+    // 5. Transient network error -> `attach` STILL attaches locally with reconstructed key and
+    //    queues a non-secret warning log.
+    let opened4 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door4_hex = hex::encode(opened4.door_id);
+    let dead_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let orig_url = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        let orig = rec.registry_url.clone();
+        rec.registry_url = url::Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        store.upsert_pen(rec).unwrap();
+        orig
+    };
+    let attached4 = match door.attach("farm", &door4_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("offline/transient attach must still succeed locally, got {other:?}"),
+    };
+    assert_eq!(attached4.door_code, *opened4.door_key);
+    let mut saw_warn = false;
+    while let Some(ev) = door.poll_event() {
+        if let DoorEvent::Log(LogLevel::Warn, msg) = ev {
+            assert!(!msg.contains("hgd1."));
+            assert!(!msg.contains(opened4.door_key.as_str()));
+            saw_warn = true;
+        }
+    }
+    assert!(
+        saw_warn,
+        "expected non-secret warning event on registry error"
+    );
+
+    // Restore registry URL and close door cleanly.
+    {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.registry_url = orig_url;
+        store.upsert_pen(rec).unwrap();
+    }
+    let _ = door.close(Some("farm"), None).await.unwrap();
 }

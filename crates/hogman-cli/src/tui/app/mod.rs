@@ -109,6 +109,14 @@ pub enum DoorKnockResolution {
     Declined,
 }
 
+/// Outcome of attempting to attach live polling and key display to a persisted PO Box door.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachDoorOutcome {
+    Attached(ActiveDoorView),
+    RemoteClosedOrExpired,
+    MissingLocalSecret,
+}
+
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
     /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
@@ -118,6 +126,13 @@ pub trait DoorController: fmt::Debug + Send {
         ttl_secs: i64,
         max_drops: u8,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
+
+    /// Re-attaches live polling and reconstructs the `hgd1.` key for an existing persisted PO Box door.
+    fn attach<'a>(
+        &'a mut self,
+        pen_slug: &'a str,
+        door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>>;
 
     /// Closes the active PO Box door (or an explicit/persisted open door for `pen_slug`).
     fn close<'a>(
@@ -156,6 +171,11 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         ttl_secs: i64,
         max_drops: u8,
+    },
+    AttachDoor {
+        pen_slug: String,
+        door_id_hex: String,
+        expires_at_unix: i64,
     },
     CloseDoor {
         pen_slug: Option<String>,
@@ -234,6 +254,13 @@ impl KeyAction {
         match self {
             Self::OpenDoor { pen_slug, .. } => Some((
                 format!("Opening door for '{}'...", sanitize_single_line(pen_slug)),
+                None,
+            )),
+            Self::AttachDoor { pen_slug, .. } => Some((
+                format!(
+                    "Attaching to open door for '{}'...",
+                    sanitize_single_line(pen_slug)
+                ),
                 None,
             )),
             Self::CloseDoor { pen_slug, .. } => {

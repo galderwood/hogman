@@ -108,7 +108,7 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
                 "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
             )),
             Ok(Some(DoorPanelRow::PersistedDoor(_))) => Err(
-                "Shell-opened door key is not held in memory — check original shell or close & reopen."
+                "Shell-opened door key is not attached yet — press o or Enter to attach & copy."
                     .to_owned(),
             ),
             Ok(Some(DoorPanelRow::NoDoor)) | Ok(None) => {
@@ -273,8 +273,7 @@ pub(crate) fn handle_key_event_at(
             if reject_if_busy(state, now) {
                 return KeyAction::None;
             }
-            trigger_open_door(state, now);
-            KeyAction::None
+            trigger_open_door(state, now)
         }
         KeyCode::Char('c') if !modifiers.contains(KeyModifiers::CONTROL) => {
             if reject_if_busy(state, now) {
@@ -351,18 +350,21 @@ pub(crate) fn handle_key_event_at(
                     return KeyAction::None;
                 }
                 match state.selected_door_row() {
-                    Ok(Some(DoorPanelRow::Request(_))) => trigger_approve_request(state, now),
+                    Ok(Some(DoorPanelRow::Request(_))) => {
+                        trigger_approve_request(state, now);
+                        KeyAction::None
+                    }
                     Ok(Some(_)) => trigger_open_door(state, now),
-                    Ok(None) => {}
+                    Ok(None) => KeyAction::None,
                     Err(_) => {
                         state.set_toast(
                             LogLevel::Warn,
                             "Selection changed after refresh — try again.",
                             now,
                         );
+                        KeyAction::None
                     }
                 }
-                KeyAction::None
             }
             FocusPanel::Devices | FocusPanel::Shares => {
                 state.set_right_tab(RightTab::Details);
@@ -462,10 +464,10 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     );
 }
 
-fn trigger_open_door(state: &mut TuiState, now: Instant) {
+fn trigger_open_door(state: &mut TuiState, now: Instant) -> KeyAction {
     let Some(pen) = state.active_pen_view().cloned() else {
         state.set_toast(LogLevel::Warn, "No active pen selected.", now);
-        return;
+        return KeyAction::None;
     };
     // Reopening the live borderless key band for an already-open live door is always allowed.
     if state
@@ -479,25 +481,22 @@ fn trigger_open_door(state: &mut TuiState, now: Instant) {
             },
             now,
         );
-        return;
+        return KeyAction::None;
     }
     if let Err(msg) = check_pen_mutable(&pen) {
         state.push_log(LogLevel::Warn, &msg);
         state.set_toast(LogLevel::Warn, msg, now);
-        return;
+        return KeyAction::None;
     }
     if let Some(persisted) = state.snapshot.open_doors_by_pen.get(&pen.pen_slug).cloned() {
-        state.open_modal_at(
-            ModalState::OpenDoorAlreadyExists {
-                pen_slug: pen.pen_slug,
-                door_id_hex: persisted.door_id_hex,
-                expires_at_unix: persisted.expires_at_unix,
-            },
-            now,
-        );
-        return;
+        return KeyAction::AttachDoor {
+            pen_slug: pen.pen_slug,
+            door_id_hex: persisted.door_id_hex,
+            expires_at_unix: persisted.expires_at_unix,
+        };
     }
     open_door_config_for_pen(state, &pen.pen_slug, now);
+    KeyAction::None
 }
 
 /// Closes an open PO Box door for the explicit `pen_slug` (allowed on frozen / pending_delete /

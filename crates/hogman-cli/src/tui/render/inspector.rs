@@ -771,7 +771,7 @@ fn append_door_inspector_lines(
             ));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Press [o] to close & issue a fresh key · [c] to close door now.",
+                "Press [o] or [Enter] to attach live polling & view hgd1. key · [c] to close door now.",
                 theme.dim(),
             )));
         }

@@ -28,7 +28,9 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub use app::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution};
+pub use app::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution,
+};
 pub use commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
     evaluate_modal_confirmation, format_in_flight_interrupt_warning,

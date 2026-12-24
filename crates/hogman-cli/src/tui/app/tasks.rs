@@ -20,13 +20,21 @@ use super::super::state::{
     load_tui_snapshot,
 };
 use super::keys::open_door_config_for_pen;
-use super::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution, KeyAction};
+use super::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution, KeyAction,
+};
 
 /// Completed non-blocking foreground background-task result awaited directly via `JoinHandle`.
 pub(crate) enum BgTaskResult {
     Action(ActionReport),
     DoorOpened {
         result: anyhow::Result<ActiveDoorView>,
+    },
+    DoorAttached {
+        pen_slug: String,
+        door_id_hex: String,
+        expires_at_unix: i64,
+        result: anyhow::Result<AttachDoorOutcome>,
     },
     DoorClosed {
         pen_slug: Option<String>,
@@ -101,6 +109,20 @@ pub(super) fn spawn_foreground_action(
                     let mut guard = door.lock().await;
                     let result = guard.open(&pen_slug, ttl_secs, max_drops).await;
                     BgTaskResult::DoorOpened { result }
+                }
+                KeyAction::AttachDoor {
+                    pen_slug,
+                    door_id_hex,
+                    expires_at_unix,
+                } => {
+                    let mut guard = door.lock().await;
+                    let result = guard.attach(&pen_slug, &door_id_hex).await;
+                    BgTaskResult::DoorAttached {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                        result,
+                    }
                 }
                 KeyAction::CloseDoor {
                     pen_slug,
@@ -340,6 +362,90 @@ pub(crate) fn apply_bg_task_result(
                 let msg = format_safe_error("Open door failed", err);
                 state.push_log(LogLevel::Error, &msg);
                 state.set_toast(LogLevel::Error, msg, now);
+                BgApplyOutcome::default()
+            }
+        },
+        BgTaskResult::DoorAttached {
+            pen_slug,
+            door_id_hex,
+            expires_at_unix,
+            result,
+        } => match result {
+            Ok(AttachDoorOutcome::Attached(view)) => {
+                let attached_pen = view.pen_slug.clone();
+                let cap_note = if view.max_knocks == 1 {
+                    "single-use".to_owned()
+                } else {
+                    format!("up to {} pending", view.max_knocks)
+                };
+                state.push_log(
+                    LogLevel::Ok,
+                    format!(
+                        "Attached to open {} PO Box door on '{}' ({}, {cap_note}).",
+                        sanitize_single_line(&view.role_label),
+                        sanitize_single_line(&view.pen_slug),
+                        sanitize_single_line(&view.expires_label),
+                    ),
+                );
+                state.active_door = Some(view);
+                state.sync_all_panel_selections();
+                state.open_modal_at(
+                    ModalState::OpenDoorLive {
+                        pen_slug: attached_pen.clone(),
+                    },
+                    now,
+                );
+                BgApplyOutcome {
+                    trigger_snapshot: true,
+                    bump_approvals_epoch: true,
+                    refresh_approvals_pen: Some(attached_pen),
+                }
+            }
+            Ok(AttachDoorOutcome::RemoteClosedOrExpired) => {
+                clear_closed_door_state(state, Some(&door_id_hex), Some(&pen_slug));
+                state.sync_all_panel_selections();
+                let msg = format!(
+                    "Previous door on '{}' was already closed/expired.",
+                    sanitize_single_line(&pen_slug),
+                );
+                state.push_log(LogLevel::Info, &msg);
+                state.set_toast(LogLevel::Info, msg, now);
+                open_door_config_for_pen(state, &pen_slug, now);
+                BgApplyOutcome {
+                    trigger_snapshot: true,
+                    bump_approvals_epoch: true,
+                    refresh_approvals_pen: Some(pen_slug),
+                }
+            }
+            Ok(AttachDoorOutcome::MissingLocalSecret) => {
+                let msg = format!(
+                    "Local door key secret for '{}' is unavailable on this device — close and open a new door.",
+                    sanitize_single_line(&pen_slug),
+                );
+                state.push_log(LogLevel::Warn, &msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                state.open_modal_at(
+                    ModalState::OpenDoorAlreadyExists {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                    },
+                    now,
+                );
+                BgApplyOutcome::default()
+            }
+            Err(err) => {
+                let msg = format_safe_error("Attach to open door failed", err);
+                state.push_log(LogLevel::Warn, &msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                state.open_modal_at(
+                    ModalState::OpenDoorAlreadyExists {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                    },
+                    now,
+                );
                 BgApplyOutcome::default()
             }
         },

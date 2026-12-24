@@ -28,16 +28,22 @@ use crate::ops::pobox_door::{
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
-    process_pobox_owner_request, sweep_expired_doors, validate_max_drops,
+    process_pobox_owner_request, reconstruct_persisted_door, sweep_expired_doors,
+    validate_max_drops,
 };
 use crate::ops::{
     load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
     sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, LocalFileKeychain, list_door_index, load_door_secret};
+use crate::state::{
+    ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
+};
 
-use super::app::{DoorController, DoorEvent, DoorFuture, DoorKnockDecision, DoorKnockResolution};
+use super::app::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
+    DoorKnockResolution,
+};
 use super::sanitize::sanitize_single_line;
 use super::state::{
     ActiveDoorView, LogLevel, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
@@ -271,6 +277,132 @@ impl DoorController for PoboxDoorController {
             });
 
             Ok(view)
+        })
+    }
+
+    fn attach<'a>(
+        &'a mut self,
+        pen_slug: &'a str,
+        door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>> {
+        let pen = pen_slug.to_owned();
+        let raw_door_id = door_id_hex.to_owned();
+        Box::pin(async move {
+            let store = ClientStore::open(self.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+            let _ = sweep_expired_doors(&store, &keychain)?;
+            let rec = resolve_pen(&store, &pen)?.clone();
+            let door_id = parse_door_id_hex(&raw_door_id)?;
+
+            let Some(reconstructed) =
+                reconstruct_persisted_door(&store, &keychain, rec.group_id, &door_id)?
+            else {
+                return Ok(AttachDoorOutcome::MissingLocalSecret);
+            };
+
+            let now_unix = unix_now_secs();
+            if reconstructed.expires_at_unix <= now_unix {
+                let _ = delete_door_secret(&store, &keychain, &door_id);
+                if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
+                    let _ = self.stop_active_poller();
+                }
+                return Ok(AttachDoorOutcome::RemoteClosedOrExpired);
+            }
+
+            let client = RegistryClient::for_state_dir(
+                &self.state_dir,
+                rec.registry_url.clone(),
+                self.allow_insecure_http,
+            )?;
+            match client.pobox_get_door_payload(&door_id).await {
+                Ok(None) => {
+                    let _ = delete_door_secret(&store, &keychain, &door_id);
+                    if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
+                        let _ = self.stop_active_poller();
+                    }
+                    return Ok(AttachDoorOutcome::RemoteClosedOrExpired);
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    let clean = sanitize_single_line(&err.to_string());
+                    self.pending_events.push_back(DoorEvent::Log(
+                        LogLevel::Warn,
+                        format!(
+                            "Could not verify door {} on registry ({clean}); attached locally and live poller will retry.",
+                            hex::encode(door_id),
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(prev) = self.stop_active_poller()
+                && prev.door_id != door_id
+            {
+                let prev_slug = sanitize_single_line(&prev.pen_slug);
+                self.pending_events.push_back(DoorEvent::Log(
+                    LogLevel::Info,
+                    format!(
+                        "Stopped live polling for pen '{prev_slug}' (its door {} stays open on the registry until expiry; switch to '{prev_slug}' and press c or run `hogman close --pen {prev_slug}` to close it).",
+                        prev.door_id_hex,
+                    ),
+                ));
+            }
+
+            let door_id_hex = hex::encode(reconstructed.door_id);
+            let now_unix = unix_now_secs();
+            let view = ActiveDoorView {
+                window_id_hex: door_id_hex.clone(),
+                pen_slug: reconstructed.pen_slug.clone(),
+                door_code: (*reconstructed.door_key).clone(),
+                door_kind: reconstructed.door_kind,
+                role_label: door_kind_label(reconstructed.door_kind).to_owned(),
+                expires_label: format_remaining_ttl(reconstructed.expires_at_unix, now_unix),
+                knocks_count: 0,
+                max_knocks: u64::from(reconstructed.max_drops),
+                pending_knocks: Vec::new(),
+            };
+
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let pending_drops = Arc::new(Mutex::new(HashMap::new()));
+            let dismissed_knocks = Arc::new(Mutex::new(HashSet::new()));
+            let poll_resolve_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let closed = Arc::new(AtomicBool::new(false));
+
+            let poll_task = spawn_door_poller(DoorPollerArgs {
+                state_dir: self.state_dir.clone(),
+                allow_insecure_http: self.allow_insecure_http,
+                poll_interval: self.poll_interval,
+                group_id: reconstructed.group_id,
+                pen_slug: reconstructed.pen_slug.clone(),
+                door_id: reconstructed.door_id,
+                door_id_hex: door_id_hex.clone(),
+                door_key_display: (*reconstructed.door_key).clone(),
+                door_kind: reconstructed.door_kind,
+                expires_at_unix: reconstructed.expires_at_unix,
+                max_drops: reconstructed.max_drops,
+                event_tx,
+                pending_drops: Arc::clone(&pending_drops),
+                dismissed_knocks: Arc::clone(&dismissed_knocks),
+                poll_resolve_lock: Arc::clone(&poll_resolve_lock),
+                closed: Arc::clone(&closed),
+            });
+
+            self.active = Some(ActivePoboxSession {
+                door_id: reconstructed.door_id,
+                door_id_hex,
+                group_id: reconstructed.group_id,
+                pen_slug: reconstructed.pen_slug,
+                door_kind: reconstructed.door_kind,
+                max_drops: reconstructed.max_drops,
+                poll_task,
+                event_rx,
+                pending_drops,
+                dismissed_knocks,
+                poll_resolve_lock,
+                closed,
+            });
+
+            Ok(AttachDoorOutcome::Attached(view))
         })
     }
 

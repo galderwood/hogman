@@ -1,7 +1,7 @@
 //! CLI command handlers for Unified PO Box onboarding (`open`, `knock`, `device add`, `approve`).
 //!
 //! Security invariants:
-//! - Never prints or logs `hgd1.` door keys except to user stdout inside `run_pobox_open`.
+//! - Never prints or logs `hgd1.` door keys except to user stdout inside `run_pobox_open` and `run_pobox_open_show`.
 //! - Shows the 6-digit full-transcript SAS code on both screens and requires explicit `[y/N]` confirmation.
 //! - Displays every peer-supplied string (`handle`, `device_name`, `pen_slug`, `pen_apex`)
 //!   exclusively via [`sanitize_cli_display`] (visibly escaping OSC 52, BiDi, and ANSI codes).
@@ -29,15 +29,17 @@ use crate::ops::pobox_door::{
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     format_duration_brief, forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
-    parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request, submit_pobox_knock,
-    sweep_expired_doors,
+    parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request,
+    reconstruct_persisted_door, submit_pobox_knock, sweep_expired_doors,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
     sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, LocalFileKeychain, list_door_index, load_door_secret};
+use crate::state::{
+    ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
+};
 
 use super::DEFAULT_REGISTRY_URL;
 use super::terminal::{
@@ -247,6 +249,22 @@ where
     }
 }
 
+fn format_open_door_json(opened: &OpenedPoboxDoor) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "door_id": hex::encode(opened.door_id),
+        "group_id": opened.group_id.to_hex(),
+        "pen_slug": opened.pen_slug,
+        "door_kind": match opened.door_kind {
+            DoorKind::JoinPen => "join_pen",
+            DoorKind::AddOwnDevice => "add_own_device",
+        },
+        "door_key": &*opened.door_key,
+        "qr_text": &*opened.qr_text,
+        "expires_at_unix": opened.expires_at_unix,
+        "max_drops": opened.max_drops,
+    }))?)
+}
+
 /// Runs `hogman open` to open a PO Box public drop-slot door and print the `hgd1.` key to stdout.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pobox_open<IO: ApprovePromptIo>(
@@ -281,22 +299,7 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     .await?;
 
     if json {
-        io.write_output(&format!(
-            "{}\n",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "door_id": hex::encode(opened.door_id),
-                "group_id": opened.group_id.to_hex(),
-                "pen_slug": opened.pen_slug,
-                "door_kind": match opened.door_kind {
-                    DoorKind::JoinPen => "join_pen",
-                    DoorKind::AddOwnDevice => "add_own_device",
-                },
-                "door_key": &*opened.door_key,
-                "qr_text": &*opened.qr_text,
-                "expires_at_unix": opened.expires_at_unix,
-                "max_drops": opened.max_drops,
-            }))?
-        ))?;
+        io.write_output(&format!("{}\n", format_open_door_json(&opened)?))?;
     } else {
         let kind_label = match opened.door_kind {
             DoorKind::JoinPen => "join requests",
@@ -310,6 +313,129 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
         };
         io.write_output(&format!(
             "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+            sanitize_cli_display(&opened.pen_slug),
+            &*opened.door_key,
+        ))?;
+    }
+    Ok(opened)
+}
+
+/// Runs `hogman open --show` to reconstruct and print the `hgd1.` key for the currently open
+/// PO Box door on a pen without creating a second door.
+pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: Option<&str>,
+    io: &mut IO,
+) -> anyhow::Result<OpenedPoboxDoor> {
+    let store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let _ = sweep_expired_doors(&store, &keychain)?;
+    let config = load_config(state_dir, allow_insecure_http)?;
+    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
+    let rec = resolve_pen(&store, &resolved.pen)?.clone();
+
+    let now_unix = unix_now_secs();
+    let target_gid_hex = rec.group_id.to_hex();
+    let mut entries: Vec<_> = list_door_index(&store)?
+        .into_iter()
+        .filter(|e| e.group_id_hex == target_gid_hex && e.expires_at_unix > now_unix)
+        .collect();
+    entries.sort_by(|a, b| {
+        b.expires_at_unix
+            .cmp(&a.expires_at_unix)
+            .then_with(|| a.door_id_hex.cmp(&b.door_id_hex))
+    });
+
+    let client =
+        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let spin_enabled = !json && io.is_stderr_tty();
+    let spin_label = format!("Checking open door for '{}'...", rec.pen_slug);
+
+    let mut saw_missing_secret = false;
+    let mut cleaned_remote_closed = false;
+    let mut found: Option<OpenedPoboxDoor> = None;
+
+    for entry in entries {
+        let Ok(door_id) = parse_door_id_hex(&entry.door_id_hex) else {
+            continue;
+        };
+        let Some(reconstructed) =
+            reconstruct_persisted_door(&store, &keychain, rec.group_id, &door_id)?
+        else {
+            saw_missing_secret = true;
+            continue;
+        };
+        if reconstructed.expires_at_unix <= unix_now_secs() {
+            let _ = delete_door_secret(&store, &keychain, &door_id);
+            cleaned_remote_closed = true;
+            continue;
+        }
+        match run_with_stderr_spinner(
+            spin_enabled,
+            &spin_label,
+            client.pobox_get_door_payload(&door_id),
+        )
+        .await
+        {
+            Ok(None) => {
+                let _ = delete_door_secret(&store, &keychain, &door_id);
+                cleaned_remote_closed = true;
+            }
+            Ok(Some(_)) => {
+                found = Some(reconstructed);
+                break;
+            }
+            Err(err) => {
+                io.write_prompt(&format!(
+                    "Warning: could not verify door liveness on registry ({}); showing locally stored door key.\n",
+                    sanitize_cli_display(&err.to_string()),
+                ))?;
+                found = Some(reconstructed);
+                break;
+            }
+        }
+    }
+
+    let Some(opened) = found else {
+        if saw_missing_secret {
+            bail!(
+                "pen '{}' has an open door index entry, but its local door key secret is unavailable on this device; run `hogman close --pen {}` and open a new door",
+                rec.pen_slug,
+                rec.pen_slug,
+            );
+        }
+        if cleaned_remote_closed {
+            bail!(
+                "no open door for pen '{}' (previous door was already closed or expired); run `hogman open --pen {}` to open one",
+                rec.pen_slug,
+                rec.pen_slug,
+            );
+        }
+        bail!(
+            "no open door for pen '{}'; run `hogman open --pen {}` to open one",
+            rec.pen_slug,
+            rec.pen_slug,
+        );
+    };
+
+    if json {
+        io.write_output(&format!("{}\n", format_open_door_json(&opened)?))?;
+    } else {
+        let kind_label = match opened.door_kind {
+            DoorKind::JoinPen => "join requests",
+            DoorKind::AddOwnDevice => "device-add requests",
+        };
+        let rem_label =
+            format_duration_brief(opened.expires_at_unix.saturating_sub(unix_now_secs()));
+        let cap_label = if opened.max_drops == 1 {
+            "single-use".to_owned()
+        } else {
+            format!("up to {} pending", opened.max_drops)
+        };
+        io.write_output(&format!(
+            "Pen '{}' has an open door for {kind_label} ({rem_label} left, {cap_label}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
             sanitize_cli_display(&opened.pen_slug),
             &*opened.door_key,
         ))?;
@@ -2929,5 +3055,106 @@ mod tests {
                 .contains("Forwarded device-add request for 'alice-phone'")
         );
         assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_show_prints_existing_door_key_human_and_json_without_creating_second_door() {
+        let fx = setup_local_pen_fixture().await;
+
+        // 1. `--show` fails cleanly when no door is open.
+        let mut empty_io = ScriptedIo::new(&[]);
+        let err = run_pobox_open_show(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            &mut empty_io,
+        )
+        .await
+        .expect_err("open --show must fail when no door is open");
+        assert!(err.to_string().contains("no open door for pen 'farm'"));
+
+        // 2. Open a door once; duplicate `hogman open` fails and suggests `--show` and `close`.
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
+
+        let mut dup_io = ScriptedIo::new(&[]);
+        let dup_err = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            &mut dup_io,
+        )
+        .await
+        .expect_err("duplicate open must fail");
+        assert!(
+            dup_err
+                .to_string()
+                .contains("hogman open --show --pen farm")
+        );
+        assert!(dup_err.to_string().contains("hogman close --pen farm"));
+
+        // 3. `hogman open --show` (human mode) prints exact `hgd1.` key without opening a second door.
+        let mut show_human_io = ScriptedIo::new(&[]);
+        let shown_human = run_pobox_open_show(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            &mut show_human_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown_human.door_id, opened.door_id);
+        assert_eq!(*shown_human.door_key, *opened.door_key);
+        assert!(show_human_io.output.contains(&*opened.door_key));
+        assert!(show_human_io.output.contains("has an open door"));
+        assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
+
+        // 4. `hogman open --show --json` emits matching JSON without creating a second door.
+        let mut show_json_io = ScriptedIo::new(&[]);
+        let shown_json = run_pobox_open_show(
+            fx.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            &mut show_json_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown_json.door_id, opened.door_id);
+        let parsed: serde_json::Value = serde_json::from_str(&show_json_io.output).unwrap();
+        assert_eq!(parsed["door_id"], hex::encode(opened.door_id));
+        assert_eq!(parsed["door_key"], opened.door_key.as_str());
+        assert_eq!(parsed["qr_text"], opened.qr_text.as_str());
+        assert_eq!(parsed["pen_slug"], "farm");
+        assert_eq!(parsed["door_kind"], "join_pen");
+        assert_eq!(parsed["max_drops"], 100);
+        assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
+
+        // 5. When the remote door vanished, `--show` wipes stale local secret and fails cleanly.
+        fx.mock.lock().unwrap().doors.clear();
+        let mut gone_io = ScriptedIo::new(&[]);
+        let gone_err =
+            run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut gone_io)
+                .await
+                .expect_err("remotely closed door must fail cleanly");
+        assert!(gone_err.to_string().contains("already closed or expired"));
+        let store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        assert!(list_door_index(&store).unwrap().is_empty());
     }
 }

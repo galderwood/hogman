@@ -227,19 +227,32 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             pen,
             ttl,
             max_drops,
+            show,
         } => {
             let mut io = knock::StdApproveIo;
-            Box::pin(knock::run_pobox_open(
-                &ctx.state_dir,
-                ctx.allow_insecure_http,
-                ctx.json,
-                pen.as_deref(),
-                ttl.as_deref(),
-                max_drops,
-                &mut io,
-            ))
-            .await
-            .map(|_| ())
+            if show {
+                Box::pin(knock::run_pobox_open_show(
+                    &ctx.state_dir,
+                    ctx.allow_insecure_http,
+                    ctx.json,
+                    pen.as_deref(),
+                    &mut io,
+                ))
+                .await
+                .map(|_| ())
+            } else {
+                Box::pin(knock::run_pobox_open(
+                    &ctx.state_dir,
+                    ctx.allow_insecure_http,
+                    ctx.json,
+                    pen.as_deref(),
+                    ttl.as_deref(),
+                    max_drops,
+                    &mut io,
+                ))
+                .await
+                .map(|_| ())
+            }
         }
         Commands::Knock {
             door_key,

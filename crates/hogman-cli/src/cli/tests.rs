@@ -148,6 +148,7 @@ fn clap_parses_all_v2_subcommands() {
             "--no-browser-setup",
         ],
         vec!["hogman", "open", "--pen", "myfarm"],
+        vec!["hogman", "open", "--show", "--pen", "myfarm"],
         vec!["hogman", "open", "--pen", "myfarm", "--for", "2h"],
         vec![
             "hogman",
@@ -3147,4 +3148,25 @@ async fn init_client_only_sets_founding_device_is_host_false() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_show_flag_conflicts_with_ttl_and_max_drops() {
+    assert!(Cli::try_parse_from(["hogman", "open", "--show", "--pen", "myfarm"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hogman", "open", "--show", "--ttl", "1h", "--pen", "myfarm"])
+            .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "open",
+            "--show",
+            "--max-drops",
+            "5",
+            "--pen",
+            "myfarm"
+        ])
+        .is_err()
+    );
 }

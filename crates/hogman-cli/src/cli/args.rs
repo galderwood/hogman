@@ -170,12 +170,21 @@ pub enum Commands {
         pen: Option<String>,
 
         /// Door lifetime (`10m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `1h`, max `7d`).
-        #[arg(long, alias = "for")]
+        #[arg(long, alias = "for", conflicts_with = "show")]
         ttl: Option<String>,
 
         /// Maximum number of pending unacknowledged knocks buffered at once (`1..=100`, default `100`; `1` auto-closes after one approval).
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        #[arg(
+            long,
+            hide = true,
+            value_parser = clap::value_parser!(u8).range(1..=100),
+            conflicts_with = "show"
+        )]
         max_drops: Option<u8>,
+
+        /// Display the reconstructed `hgd1.` key of the currently open door on this pen without opening a new door.
+        #[arg(long)]
+        show: bool,
     },
 
     /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.

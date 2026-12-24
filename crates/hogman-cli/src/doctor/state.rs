@@ -6,6 +6,92 @@ use crate::state::{ClientStore, KeychainSlot, PenLifecycleStatus, ensure_private
 
 use super::types::{CheckStatus, DoctorCheck};
 
+/// Local owner signing key discovered under `<state_dir>/keys/owner-sk-*.key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedPenKeyInfo {
+    pub group_id_hex: String,
+    pub pen_slug: Option<String>,
+}
+
+/// Discovers pens owned by this machine by inspecting `keys/owner-sk-<64-hex>.key` filenames
+/// (never reading key bytes) and best-effort resolving pen slugs from `client_state.json`
+/// (surviving schema drift such as pre-v0.2.6 fields as well as corrupt/non-JSON state files).
+pub fn discover_local_owned_pens(state_dir: &Path) -> Vec<OwnedPenKeyInfo> {
+    let mut slug_by_gid: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for rec in store.list_pens() {
+            slug_by_gid.insert(rec.group_id.to_hex(), rec.pen_slug.clone());
+        }
+    } else {
+        // Best-effort raw JSON scan when `client_state.json` fails strict deserialization
+        // (e.g. schema drift). Never follows symlinks and caps reads at 32 MiB.
+        let state_file = state_dir.join("client_state.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&state_file)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && meta.len() <= 32 * 1024 * 1024
+            && let Ok(bytes) = std::fs::read(&state_file)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(pens_obj) = val.get("pens").and_then(serde_json::Value::as_object)
+        {
+            for (key, entry) in pens_obj {
+                let gid_hex = entry
+                    .get("group_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(key.as_str())
+                    .to_ascii_lowercase();
+                if let Some(slug) = entry.get("pen_slug").and_then(serde_json::Value::as_str)
+                    && !slug.is_empty()
+                {
+                    slug_by_gid.insert(gid_hex, slug.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut owned_gids = std::collections::BTreeSet::new();
+    let keys_dir = state_dir.join("keys");
+    if let Ok(meta) = std::fs::symlink_metadata(&keys_dir)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+        && let Ok(entries) = std::fs::read_dir(&keys_dir)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(hex_gid) = name_str
+                .strip_prefix("owner-sk-")
+                .and_then(|rest| rest.strip_suffix(".key"))
+                && hex_gid.len() == 64
+                && hex_gid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                owned_gids.insert(hex_gid.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut out: Vec<OwnedPenKeyInfo> = owned_gids
+        .into_iter()
+        .map(|gid| {
+            let pen_slug = slug_by_gid.get(&gid).cloned();
+            OwnedPenKeyInfo {
+                group_id_hex: gid,
+                pen_slug,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id_hex.cmp(&b.group_id_hex))
+    });
+    out
+}
+
 /// Plan describing an atomic, non-destructive backup-and-reset of a broken Hogman state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateResetPlan {
@@ -326,13 +412,13 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             let err_str = err.to_string();
             let remediation = if err_str.contains("corrupt client_state.json") {
                 format!(
-                    "Local state file '{}' cannot be parsed (for example, corrupt JSON or an incompatible pre-v0.2.6 schema). Run `hogman doctor --reset-state` to move '{}' to a timestamped backup directory (preserving all keys and logs) and start clean, then re-join or run `hogman recover`.",
+                    "Local state file '{}' cannot be parsed (for example, corrupt JSON or an incompatible pre-v0.2.6 schema). Stop `hogman daemon` and run `hogman doctor --reset-state` to move '{}' to a timestamped backup directory (do not delete the backup — it holds your owner keys in `keys/`) and start clean.",
                     state_file.display(),
                     state_dir.display()
                 )
             } else {
                 format!(
-                    "Verify permissions on '{}' (0700 dir, 0600 files) and ensure no symlinks exist, or run `hogman doctor --reset-state` to back up and reset local state.",
+                    "Verify permissions on '{}' (0700 dir, 0600 files) and ensure no symlinks exist, or stop `hogman daemon` and run `hogman doctor --reset-state` to back up and reset local state.",
                     state_dir.display()
                 )
             };

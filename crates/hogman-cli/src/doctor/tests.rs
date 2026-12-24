@@ -1036,8 +1036,25 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
     let state_dir = root.join("state");
     let keys_dir = state_dir.join("keys");
     std::fs::create_dir_all(&keys_dir).unwrap();
-    std::fs::write(state_dir.join("client_state.json"), b"{ broken").unwrap();
+    let owned_gid_a = "aa".repeat(32);
+    let owned_gid_b = "bb".repeat(32);
+    // Schema-drifted JSON (valid JSON with legacy sub_pen field that fails PenClientRecord serde)
+    // still resolves pen_slug for owned_gid_a, while owned_gid_b has no JSON entry at all.
+    let broken_schema_json = format!(
+        r#"{{"version":2,"pens":{{"{owned_gid_a}":{{"group_id":"{owned_gid_a}","pen_slug":"alpha-pen","sub_pen":true}}}}}}"#
+    );
+    std::fs::write(state_dir.join("client_state.json"), &broken_schema_json).unwrap();
     std::fs::write(keys_dir.join("master.seed.key"), b"preserve-me").unwrap();
+    std::fs::write(
+        keys_dir.join(format!("owner-sk-{owned_gid_a}.key")),
+        b"fake-owner-secret-a",
+    )
+    .unwrap();
+    std::fs::write(
+        keys_dir.join(format!("owner-sk-{owned_gid_b}.key")),
+        b"fake-owner-secret-b",
+    )
+    .unwrap();
     let sock_path = state_dir.join("daemon.sock");
 
     // 1. Non-interactive refuses fail-closed and leaves state untouched.
@@ -1047,32 +1064,113 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         outputs: String::new(),
     };
     assert!(
-        run_doctor_reset_state_with_io(&state_dir, &sock_path, false, &mut non_tty_io).is_err()
+        run_doctor_reset_state_with_io(&state_dir, &sock_path, false, false, &mut non_tty_io)
+            .is_err()
     );
     assert!(state_dir.join("client_state.json").exists());
 
-    // 2. Wrong confirmation token leaves state untouched.
+    // 2. Live daemon (service flag OR active Unix socket listener) refuses BEFORE prompting.
+    let mut svc_live_io = MockIo {
+        response: Some("RESET\n".to_owned()),
+        prompts: String::new(),
+        outputs: String::new(),
+    };
+    let svc_err =
+        run_doctor_reset_state_with_io(&state_dir, &sock_path, true, true, &mut svc_live_io)
+            .expect_err("running daemon service must refuse --reset-state");
+    assert!(
+        svc_err
+            .to_string()
+            .contains("while `hogman daemon` is running"),
+        "err={svc_err}"
+    );
+    assert!(
+        svc_live_io.prompts.is_empty(),
+        "must refuse before prompting when daemon is running"
+    );
+    assert!(state_dir.join("client_state.json").exists());
+
+    #[cfg(unix)]
+    {
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let mut sock_live_io = MockIo {
+            response: Some("RESET\n".to_owned()),
+            prompts: String::new(),
+            outputs: String::new(),
+        };
+        let sock_err =
+            run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut sock_live_io)
+                .expect_err("live daemon.sock must refuse --reset-state");
+        assert!(
+            sock_err
+                .to_string()
+                .contains("while `hogman daemon` is running"),
+            "err={sock_err}"
+        );
+        assert!(
+            sock_live_io.prompts.is_empty(),
+            "must refuse before prompting when daemon socket is live"
+        );
+        assert!(state_dir.join("client_state.json").exists());
+        drop(listener);
+        // Dead/stale socket left on disk after drop returns ConnectionRefused and does not block.
+    }
+
+    // 3. Wrong confirmation token leaves state untouched.
     let mut wrong_io = MockIo {
         response: Some("yes\n".to_owned()),
         prompts: String::new(),
         outputs: String::new(),
     };
-    assert!(run_doctor_reset_state_with_io(&state_dir, &sock_path, true, &mut wrong_io).is_err());
+    assert!(
+        run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut wrong_io).is_err()
+    );
     assert!(state_dir.join("client_state.json").exists());
 
-    // 3. Exact `RESET` atomically moves old state to timestamped backup and creates clean 0700 dir.
+    // 4. Exact `RESET` atomically moves old state to timestamped backup, lists owned pens,
+    //    warns that backup holds owner keys + gives restore command, and drops bare `recover`.
     let mut ok_io = MockIo {
         response: Some("RESET\n".to_owned()),
         prompts: String::new(),
         outputs: String::new(),
     };
-    run_doctor_reset_state_with_io(&state_dir, &sock_path, true, &mut ok_io)
+    run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut ok_io)
         .expect("exact RESET succeeds");
     assert!(state_dir.is_dir());
     assert!(
         !state_dir.join("client_state.json").exists(),
         "fresh state_dir must be clean"
     );
+
+    for (label, text) in [
+        ("pre-prompt", &ok_io.prompts),
+        ("post-reset", &ok_io.outputs),
+    ] {
+        assert!(
+            text.contains("alpha-pen") && text.contains(&owned_gid_a),
+            "{label} must list owned pen with resolved slug: {text}"
+        );
+        assert!(
+            text.contains(&owned_gid_b),
+            "{label} must list owned pen discovered via keys/owner-sk-*.key: {text}"
+        );
+        assert!(
+            text.contains("backup holds your owner keys") && text.contains("do NOT delete it"),
+            "{label} must warn that backup holds owner keys: {text}"
+        );
+        assert!(
+            text.contains("mv '") && text.contains("state.backup-"),
+            "{label} must include concrete restore command: {text}"
+        );
+        assert!(
+            !text.contains("hogman recover"),
+            "{label} must not suggest bare `hogman recover` on a fresh state dir: {text}"
+        );
+        assert!(
+            !text.contains("fake-owner-secret"),
+            "{label} must never read or leak owner key bytes: {text}"
+        );
+    }
 
     let backups: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
@@ -1096,10 +1194,10 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
     );
     assert_eq!(
         std::fs::read(backups[0].join("client_state.json")).unwrap(),
-        b"{ broken"
+        broken_schema_json.as_bytes()
     );
 
-    // 4. Symlink state_dir is refused fail-closed.
+    // 5. Symlink state_dir is refused fail-closed.
     #[cfg(unix)]
     {
         let link_path = root.join("symlink-state");

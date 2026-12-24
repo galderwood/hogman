@@ -174,6 +174,21 @@ pub fn sanitize_single_line(raw: &str) -> String {
     out
 }
 
+/// Escapes control and forbidden display characters for a live editable [`ModalInput`] without
+/// collapsing consecutive spaces or stripping trailing spaces, so spaces typed by the operator
+/// remain visibly intact under the cursor.
+pub fn escape_live_input_preserving_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if is_forbidden_display_char(c) => push_escaped_char(&mut out, c),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Sanitizes untrusted text for multi-line TUI display.
 ///
 /// Escape sequences are stripped across the full input *before* splitting on `\n` / `\r\n` so

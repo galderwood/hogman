@@ -39,7 +39,10 @@ pub use osc52::{
 };
 pub use pobox_door::PoboxDoorController;
 pub use render::{RenderOutput, render, render_with_output};
-pub use sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
+pub use sanitize::{
+    escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
+    sanitize_single_line,
+};
 pub use state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset,
     FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState,

@@ -19,26 +19,33 @@ use crate::daemon::{
 use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
-    DoorController, DoorEvent, DoorFuture, DoorKnockDecision, DoorKnockResolution, KeyAction,
-    apply_action_report, check_tui_panicked, drain_door_events_at, handle_key_event_at,
-    handle_paste_event, resolve_copy_payload,
+    BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
+    DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
+    apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
+    check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
+    resolve_copy_payload,
 };
 use super::commands::{
-    CommandContext, ModalConfirmDecision, check_pen_mutable, evaluate_modal_confirmation,
-    execute_commit_add_own_forward, execute_commit_join_approval, execute_commit_owner_device_add,
-    execute_kick_device, execute_refresh_approvals, execute_send_dm, execute_send_shout,
-    format_in_flight_interrupt_warning,
+    ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
+    evaluate_modal_confirmation, execute_commit_add_own_forward, execute_commit_join_approval,
+    execute_commit_owner_device_add, execute_kick_device, execute_refresh_approvals,
+    execute_send_dm, execute_send_shout, format_in_flight_interrupt_warning,
 };
 use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
 };
-use super::render::{RenderOutput, render, render_with_output, render_with_output_at};
-use super::sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
+use super::render::{
+    RenderOutput, render, render_with_output, render_with_output_at, wrap_lines_to_width,
+};
+use super::sanitize::{
+    escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
+    sanitize_single_line,
+};
 use super::state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeMode, DoorTtlPreset, FocusPanel, LogLevel,
-    MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState, NewShareField, PendingDoorKnockView,
-    PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState,
-    load_tui_snapshot,
+    MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState, NewShareField, PenPendingApprovals,
+    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
+    TuiSnapshot, TuiState, load_tui_snapshot,
 };
 use super::theme::Theme;
 
@@ -2304,7 +2311,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     let pending = state.pending_requests_for_pen("farm");
     assert_eq!(pending.len(), 3);
 
-    // 4. Approve personal (`dave`) via typed executor.
+    // 4. Approve personal (`dave`) via typed executor (immediately clears pending row on Ok!).
     let dave_rep = execute_commit_join_approval(
         ctx.clone(),
         "farm".to_owned(),
@@ -2314,7 +2321,18 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         false,
     )
     .await;
-    apply_action_report(&mut state, dave_rep, Instant::now());
+    assert_eq!(
+        dave_rep.resolved_request,
+        Some((
+            "farm".to_owned(),
+            Some(active_door.window_id_hex.clone()),
+            dave.device_pubkey.to_hex(),
+        ))
+    );
+    assert_eq!(dave_rep.refresh_approvals_pen.as_deref(), Some("farm"));
+    let dave_out = apply_action_report(&mut state, dave_rep, Instant::now());
+    assert!(dave_out.bump_approvals_epoch);
+    assert_eq!(state.pending_requests_for_pen("farm").len(), 2);
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
 
     // 5. Approve server (`bob`) with exact `SERVER` -> AddDevice(is_host=true) + IssueCertGrant.
@@ -2917,4 +2935,867 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
 
     msg_server.abort();
     let _ = (&fx.sk_member, &fx.owner_kp, fx.group_id);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Red-Team Audit P1 & P2 Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    let door_hex = "01".repeat(16);
+    let knock = sample_knock("k-live", "123-456", false);
+    state.active_door = Some(sample_door_view(vec![knock.clone()]));
+    state.queued_door_knocks.push_back(knock);
+    state.apply_pen_pending_approvals(
+        "homepen".to_owned(),
+        PenPendingApprovals {
+            items: vec![
+                PendingRequestItem::JoinDrop {
+                    door_id_hex: "02".repeat(16),
+                    knock_id: "k-nonlive".to_owned(),
+                    handle: "eve".to_owned(),
+                    device_name: "eve-box".to_owned(),
+                    fingerprint: "EEEE-1111-2222-3333".to_owned(),
+                    wants_host: false,
+                    sas_code: "222-333".to_owned(),
+                    is_owner_handle_collision: false,
+                    from_live_door: false,
+                },
+                PendingRequestItem::OwnerDeviceAdd {
+                    msg_id_hex: "03".repeat(16),
+                    authoritative_handle: "bob".to_owned(),
+                    requester_device_name: "nas-box".to_owned(),
+                    new_device_name: "bob-phone".to_owned(),
+                    fingerprint: "BBBB-4444-5555-6666".to_owned(),
+                },
+            ],
+            invalid_owner_requests: 0,
+            last_checked_unix: 100,
+        },
+    );
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
+
+    // 1. LiveKnockResolved(Err) MUST keep the live knock visible and retryable!
+    let err_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k-live".to_owned(),
+            result: Err(anyhow::anyhow!("transient network timeout")),
+        },
+        now,
+    );
+    assert!(err_out.trigger_snapshot);
+    assert!(!err_out.bump_approvals_epoch);
+    assert_eq!(state.queued_door_knocks.len(), 1);
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
+
+    // 2. Non-live ActionReport with `resolved_request` immediately removes row and bumps epoch.
+    let act_out = apply_action_report(
+        &mut state,
+        ActionReport {
+            logs: vec![(LogLevel::Ok, "Approved @eve".to_owned())],
+            refresh_snapshot: true,
+            resolved_request: Some((
+                "homepen".to_owned(),
+                Some("02".repeat(16)),
+                "k-nonlive".to_owned(),
+            )),
+            refresh_approvals_pen: Some("homepen".to_owned()),
+            ..ActionReport::default()
+        },
+        now,
+    );
+    assert_eq!(
+        act_out,
+        BgApplyOutcome {
+            trigger_snapshot: true,
+            bump_approvals_epoch: true,
+            refresh_approvals_pen: Some("homepen".to_owned()),
+        }
+    );
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 2);
+
+    // 3. LiveKnockResolved(Ok(ApprovedJoin)) removes live knock and bumps epoch.
+    let ok_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex,
+            knock_id: "k-live".to_owned(),
+            result: Ok(DoorKnockResolution::ApprovedJoin {
+                pen_slug: "homepen".to_owned(),
+                handle: "dave".to_owned(),
+                device_name: "tablet".to_owned(),
+                is_host: false,
+                entry_seq: 13,
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(ok_out.bump_approvals_epoch);
+    assert_eq!(ok_out.refresh_approvals_pen.as_deref(), Some("homepen"));
+    assert!(state.queued_door_knocks.is_empty());
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 1);
+
+    // 4. Stale PassiveApprovalsResult (epoch < current_epoch) MUST be discarded (no resurrection!).
+    let stale_applied = apply_passive_approvals_result(
+        &mut state,
+        PassiveApprovalsResult {
+            epoch: 0,
+            pen_slug: "homepen".to_owned(),
+            approvals: Some(PenPendingApprovals {
+                items: vec![PendingRequestItem::JoinDrop {
+                    door_id_hex: "02".repeat(16),
+                    knock_id: "k-nonlive".to_owned(),
+                    handle: "eve".to_owned(),
+                    device_name: "eve-box".to_owned(),
+                    fingerprint: "EEEE-1111-2222-3333".to_owned(),
+                    wants_host: false,
+                    sas_code: "222-333".to_owned(),
+                    is_owner_handle_collision: false,
+                    from_live_door: false,
+                }],
+                invalid_owner_requests: 0,
+                last_checked_unix: 100,
+            }),
+            logs: Vec::new(),
+        },
+        2,
+    );
+    assert!(!stale_applied, "stale approvals refresh must be discarded");
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 1);
+
+    // 5. Current-epoch PassiveApprovalsResult IS applied cleanly.
+    let fresh_applied = apply_passive_approvals_result(
+        &mut state,
+        PassiveApprovalsResult {
+            epoch: 2,
+            pen_slug: "homepen".to_owned(),
+            approvals: Some(PenPendingApprovals::default()),
+            logs: Vec::new(),
+        },
+        2,
+    );
+    assert!(fresh_applied);
+    assert!(state.pending_requests_for_pen("homepen").is_empty());
+}
+
+#[test]
+fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() {
+    use ratatui::text::Line;
+
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Shares;
+
+    // Craft a warning & display_name that word-wrap into strictly MORE visual rows than div_ceil
+    // predicts at 80x24 (right pane inner_width = 51): 99 display cols => div_ceil(99, 51) == 2,
+    // but word-wrapping produces 3 visual rows!
+    let long_warn = "verylongwordthatcannotfitonrow1 anotherlongwordthatcannotfitonrow2";
+    let full_warn = format!("Diagnostics Warning: {long_warn} — press [D]");
+    let full_warn_cols = ratatui::text::Span::raw(full_warn.as_str()).width();
+    assert!(
+        wrap_lines_to_width(vec![Line::from(full_warn.clone())], 51).len()
+            > full_warn_cols.div_ceil(51),
+        "test fixture must trigger word-wrap row count > div_ceil"
+    );
+    state.snapshot.snapshot_warnings = vec![long_warn.to_owned()];
+    state.snapshot.dashboard.pens[0].shares[0].display_name =
+        "gallery superlongsharetitlethatwrapsontoanewrow".to_owned();
+
+    let (term, out) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert_eq!(out.links.len(), 1, "expected 1 OSC 8 link for Web share");
+    let link = &out.links[0];
+    let rows = buffer_rows(&term);
+    let target_row = &rows[usize::from(link.y)];
+    let col_slice: String = target_row.chars().skip(usize::from(link.x)).collect();
+    assert!(
+        col_slice.starts_with(&link.url),
+        "OSC 8 link row {} col {} must start with {:?}, got row {:?}",
+        link.y,
+        link.x,
+        link.url,
+        target_row
+    );
+    assert!(!target_row.contains("HTTPS URL"));
+    assert!(!target_row.contains("Kind:"));
+
+    // Activity tab at bottom scroll: newest line MUST be 100% visible even when older lines
+    // word-wrap into extra rows beyond div_ceil!
+    state.set_right_tab(RightTab::Activity);
+    for i in 0..25 {
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "entry-{i:02} alpha verylongunbrokenwordforcingwrap{i:02} and anotherlongtoken{i:02}"
+            ),
+        );
+    }
+    state.push_log(LogLevel::Ok, "SENTINEL_NEWEST_ACTIVITY_999");
+    let (act_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    let act_text = buffer_text(&act_term);
+    assert!(
+        act_text.contains("SENTINEL_NEWEST_ACTIVITY_999"),
+        "newest Activity line was clipped at bottom scroll:\n{act_text}"
+    );
+
+    // Messages tab at bottom scroll: newest message + footer MUST be 100% visible!
+    state.set_right_tab(RightTab::Messages);
+    let pen = &mut state.snapshot.dashboard.pens[0];
+    for i in 0..20 {
+        pen.inbox_messages.push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: format!("{i:032x}"),
+            sent_at_unix: 1_700_000_000 + i,
+            shout_seq: None,
+            body_text: format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}"),
+            pinned: false,
+        });
+    }
+    pen.inbox_messages.push(AdminInboxMessageView {
+        kind_label: "direct_text".to_owned(),
+        sender_handle: "alice".to_owned(),
+        sender_pubkey_hex: "aa".repeat(32),
+        msg_id_hex: "ff".repeat(16),
+        sent_at_unix: 1_700_001_000,
+        shout_seq: None,
+        body_text: "SENTINEL_NEWEST_MSG_999".to_owned(),
+        pinned: false,
+    });
+    let (msg_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    let msg_text = buffer_text(&msg_term);
+    assert!(
+        msg_text.contains("SENTINEL_NEWEST_MSG_999")
+            && msg_text.contains("Synced via hogman-daemon"),
+        "newest Messages lines were clipped at bottom scroll:\n{msg_text}"
+    );
+}
+
+#[test]
+fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
+    let theme = Theme::amber();
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+
+    let cases: Vec<(ModalState, &str)> = vec![
+        (
+            ModalState::ApproveEscalation {
+                pen_slug: "homepen".to_owned(),
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                handle: "dave".to_owned(),
+                device_name: "production-server-node".to_owned(),
+                fingerprint: "1122-3344-5566-7788".to_owned(),
+                required_token: "SERVER",
+                from_live_door: true,
+                input: ModalInput::new("SER"),
+                error: None,
+            },
+            "Type exact SERVER + Enter: SER",
+        ),
+        (
+            ModalState::ApproveEscalation {
+                pen_slug: "homepen".to_owned(),
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                handle: "alice".to_owned(),
+                device_name: "secondary-tablet-device".to_owned(),
+                fingerprint: "1122-3344-5566-7788".to_owned(),
+                required_token: "OWNER-HANDLE",
+                from_live_door: false,
+                input: ModalInput::new("OWN"),
+                error: None,
+            },
+            "Type exact OWNER-HANDLE + Enter: OWN",
+        ),
+        (
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "bob".to_owned(),
+                device_name: "nas-box".to_owned(),
+                device_pubkey_hex: "bb".repeat(32),
+                fingerprint: "BBBB-BBBB-BBBB-BBBB".to_owned(),
+                is_host: true,
+                is_owner_handle: false,
+                require_exact_kick: true,
+                input: ModalInput::new("KI"),
+                error: None,
+            },
+            "Type exact KICK + Enter: KI",
+        ),
+    ];
+
+    for (modal, expected_prompt_text) in cases {
+        let mut state = sample_populated_state();
+        state.open_modal_at(modal, t0);
+
+        // At 120x36: cursor MUST land on the exact visual row containing the input prompt!
+        let (term120, out120) = render_with_output_to_terminal_at(120, 36, &state, &theme, t_ready);
+        let pos = out120
+            .cursor_pos
+            .expect("expected visible cursor at 120x36");
+        let rows120 = buffer_rows(&term120);
+        assert!(
+            rows120[usize::from(pos.y)].contains(expected_prompt_text),
+            "cursor row {} did not contain {:?}; actual row: {:?}\nfull modal rows:\n{}",
+            pos.y,
+            expected_prompt_text,
+            rows120[usize::from(pos.y)],
+            rows120.join("\n")
+        );
+
+        // At tiny 30x8: cursor MUST be None (when prompt overflows inner.bottom()) or strictly in bounds!
+        let (_, out30) = render_with_output_to_terminal_at(30, 8, &state, &theme, t_ready);
+        if let Some(p30) = out30.cursor_pos {
+            assert!(
+                p30.x < 30 && p30.y < 8,
+                "cursor out of bounds at 30x8: {p30:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_4_open_door_live_and_reopen_target_modal_pen_not_switched_active_pen() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+    let mut state = sample_multi_pen_state();
+    let door_a_hex = "aa".repeat(16);
+    let door_b_hex = "bb".repeat(16);
+    state.active_door = Some(ActiveDoorView {
+        window_id_hex: door_a_hex.clone(),
+        pen_slug: "pen-a".to_owned(),
+        door_code: SAMPLE_DOOR_KEY_94.to_owned(),
+        door_kind: DoorKind::JoinPen,
+        role_label: "JoinPen".to_owned(),
+        expires_label: "55m left".to_owned(),
+        knocks_count: 0,
+        max_knocks: 10,
+        pending_knocks: Vec::new(),
+    });
+    state.snapshot.open_doors_by_pen.insert(
+        "pen-b".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: door_b_hex,
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+
+    // Operator switches active pen to `pen-b` while `OpenDoorLive { pen_slug: "pen-a" }` is open!
+    state.select_pen("pen-b");
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "pen-a".to_owned(),
+        },
+        now,
+    );
+
+    // `y` copies pen-a's key, and `c` strictly closes pen-a (NEVER pen-b!).
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, SAMPLE_DOOR_KEY_94);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('c'), now),
+        KeyAction::CloseDoor {
+            pen_slug: Some("pen-a".to_owned()),
+            door_id: Some(door_a_hex.clone()),
+            reopen_after: false,
+        }
+    );
+
+    // Mismatched `OpenDoorLive { pen_slug: "pen-b" }` when active_door is `pen-a` fails closed!
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "pen-b".to_owned(),
+        },
+        now,
+    );
+    assert!(resolve_copy_payload(&state).is_err());
+    let (term, out) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert!(out.modal_rect.is_none());
+    assert!(!buffer_text(&term).contains(SAMPLE_DOOR_KEY_94));
+    state.close_modal();
+
+    // `DoorClosed { pen_slug: Some("pen-a"), reopen_after: true }` opens config for `pen-a`, NOT `pen-b`!
+    let _ = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::DoorClosed {
+            pen_slug: Some("pen-a".to_owned()),
+            door_id: Some(door_a_hex),
+            reopen_after: true,
+            result: Ok("Closed door for pen 'pen-a'.".to_owned()),
+        },
+        now,
+    );
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ref pen_slug,
+            door_kind: DoorKind::JoinPen,
+            ..
+        }) if pen_slug == "pen-a"
+    ));
+}
+
+#[test]
+fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_discarded() {
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+
+    // Unknown non-active status must fail closed in `check_pen_mutable`.
+    let mut pen = sample_populated_state().snapshot.dashboard.pens[0].clone();
+    pen.status = "suspended".to_owned();
+    assert!(check_pen_mutable(&pen).is_err());
+
+    // Open modals while pen is active, then transition pen lifecycle before Enter.
+    for new_status in ["pending_delete", "frozen(seq=5)", "quarantined(revoked)"] {
+        let modals = vec![
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "carol-phone".to_owned(),
+                device_pubkey_hex: "dd".repeat(32),
+                fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+                is_host: false,
+                is_owner_handle: false,
+                require_exact_kick: false,
+                input: ModalInput::new("y"),
+                error: None,
+            },
+            ModalState::NewShare {
+                pen_slug: "homepen".to_owned(),
+                pen_apex: "p.example.net".to_owned(),
+                active_field: NewShareField::Slug,
+                slug: ModalInput::new("docs"),
+                target: ModalInput::new("http://127.0.0.1:9000"),
+                display_name: ModalInput::default(),
+                error: None,
+            },
+            ModalState::ComposeMessage {
+                pen_slug: "homepen".to_owned(),
+                is_owner: true,
+                mode: ComposeMode::Shout,
+                active_field: super::state::ComposeField::Body,
+                recipient: ModalInput::default(),
+                body: ModalInput::new("hello"),
+                pinned: false,
+                error: None,
+            },
+            ModalState::OpenDoorConfig {
+                pen_slug: "homepen".to_owned(),
+                door_kind: DoorKind::JoinPen,
+                ttl_preset: DoorTtlPreset::OneHour,
+                max_drops: 10,
+                error: None,
+            },
+        ];
+
+        for modal in modals {
+            let mut state = sample_populated_state();
+            state.open_modal_at(modal, t0);
+            state.snapshot.dashboard.pens[0].status = new_status.to_owned();
+            let act = press(&mut state, KeyCode::Enter, t_ready);
+            assert_eq!(
+                act,
+                KeyAction::None,
+                "modal submission must fail closed when pen became {new_status}"
+            );
+            assert!(
+                state.modal.is_none(),
+                "TOCTOU-blocked modal must close cleanly for {new_status}"
+            );
+        }
+    }
+
+    // Stale snapshot from earlier epoch MUST be discarded (cannot resurrect closed door!).
+    let mut state = sample_populated_state();
+    let mut stale_snap = state.snapshot.clone();
+    stale_snap.open_doors_by_pen.insert(
+        "homepen".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: "ab".repeat(16),
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+    assert!(!apply_snapshot_if_current(
+        &mut state,
+        stale_snap.clone(),
+        1,
+        2
+    ));
+    assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
+    assert!(apply_snapshot_if_current(&mut state, stale_snap, 2, 2));
+    assert!(state.snapshot.open_doors_by_pen.contains_key("homepen"));
+}
+
+#[tokio::test]
+async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_frozen_pens() {
+    use crate::state::{ClientStore, PenLifecycleStatus};
+
+    let fx = setup_pobox_tui_fixture("msg-lifecycle").await;
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
+
+    for bad_status in [
+        PenLifecycleStatus::Quarantined {
+            reason: "revoked".to_owned(),
+            revoked_at_seq: Some(2),
+            webview_cache_purged: false,
+        },
+        PenLifecycleStatus::PendingDelete {
+            delete_seq: 2,
+            requested_at_unix: 100,
+            delete_at_unix: Some(crate::ops::unix_now_secs() + 3600),
+        },
+        PenLifecycleStatus::Frozen { equiv_seq: 2 },
+    ] {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.status = bad_status;
+        store.upsert_pen(rec).unwrap();
+
+        let dm = execute_send_dm(
+            ctx.clone(),
+            "farm".to_owned(),
+            "alice".to_owned(),
+            "blocked".to_owned(),
+        )
+        .await;
+        assert!(
+            dm.logs.iter().any(|(lvl, _)| *lvl == LogLevel::Error),
+            "DM must fail closed on non-active pen: {:?}",
+            dm.logs
+        );
+
+        let shout =
+            execute_send_shout(ctx.clone(), "farm".to_owned(), "blocked".to_owned(), false).await;
+        assert!(
+            shout.logs.iter().any(|(lvl, _)| *lvl == LogLevel::Error),
+            "Shout must fail closed on non-active pen: {:?}",
+            shout.logs
+        );
+    }
+}
+
+#[test]
+fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    let door_hex = "01".repeat(16);
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "111-222", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "111-222", false));
+    state.snapshot.open_doors_by_pen.insert(
+        "homepen".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: door_hex.clone(),
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        },
+        now,
+    );
+
+    // Even when remote close returned `door_closed: false`, local door secret is wiped and poller
+    // stopped, so UI MUST unconditionally clear active_door, open_doors_by_pen, and OpenDoorLive!
+    let fwd_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k1".to_owned(),
+            result: Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                pen_slug: "homepen".to_owned(),
+                device_name: "alice-phone".to_owned(),
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(fwd_out.trigger_snapshot);
+    assert!(state.active_door.is_none());
+    assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
+    assert!(state.modal.is_none());
+
+    // `DoorClosed(Err)` MUST return `trigger_snapshot = true` so wiped local secrets refresh out.
+    let err_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::DoorClosed {
+            pen_slug: Some("homepen".to_owned()),
+            door_id: Some(door_hex),
+            reopen_after: false,
+            result: Err(anyhow::anyhow!("remote close failed after local wipe")),
+        },
+        now,
+    );
+    assert!(err_out.trigger_snapshot);
+}
+
+#[tokio::test]
+async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
+    use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
+
+    let fx = setup_pobox_tui_fixture("poll-closed").await;
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(20));
+    let opened = door.open("farm", 3600, 5).await.unwrap();
+    let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
+
+    // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
+    let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    crate::state::delete_door_secret(&store, &kc, &door_id).unwrap();
+
+    let mut saw_closed = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Some(ev) = door.poll_event() {
+            if matches!(ev, DoorEvent::Closed(_)) {
+                saw_closed = true;
+            }
+        }
+        if saw_closed {
+            break;
+        }
+    }
+    assert!(saw_closed, "expected DoorEvent::Closed after external wipe");
+    assert!(
+        door.shutdown().await.is_none(),
+        "shutdown() must return None after DoorEvent::Closed (never falsely claiming door remains open)"
+    );
+}
+
+#[test]
+fn p2_2_right_scroll_clamps_to_max_scroll_and_clears_false_paused_on_short_log() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.set_right_tab(RightTab::Activity);
+
+    // Short log fits completely -> `right_max_scroll == 0`, so `Ctrl-U` must NOT trigger `[PAUSED]`.
+    let (_, out_short) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert_eq!(out_short.right_max_scroll, 0);
+    state.record_right_max_scroll(out_short.right_max_scroll);
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_scroll[RightTab::Activity.index()], 0);
+    assert!(!state.right_scroll_paused[RightTab::Activity.index()]);
+    let (short_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert!(!buffer_text(&short_term).contains("[PAUSED"));
+
+    // Long log -> scrolling up clamps strictly to `max_scroll` so scrolling down responds immediately.
+    for i in 0..50 {
+        state.push_log(LogLevel::Info, format!("line {i}"));
+    }
+    let (_, out_long) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert!(out_long.right_max_scroll > 0);
+    state.record_right_max_scroll(out_long.right_max_scroll);
+    for _ in 0..20 {
+        state.scroll_right_up(10);
+    }
+    assert_eq!(
+        state.right_scroll[RightTab::Activity.index()],
+        out_long.right_max_scroll
+    );
+    assert!(state.right_scroll_paused[RightTab::Activity.index()]);
+    state.scroll_right_down(10);
+    assert_eq!(
+        state.right_scroll[RightTab::Activity.index()],
+        out_long.right_max_scroll.saturating_sub(10)
+    );
+}
+
+#[test]
+fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+
+    assert_eq!(
+        escape_live_input_preserving_spaces("a  b \x1b\u{200b}"),
+        "a  b \\u{1b}\\u{200b}"
+    );
+
+    // Trailing & consecutive spaces remain visibly rendered and cursor follows trailing space.
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: "homepen".to_owned(),
+            is_owner: true,
+            mode: ComposeMode::Shout,
+            active_field: super::state::ComposeField::Body,
+            recipient: ModalInput::default(),
+            body: ModalInput::new("hello  "),
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+    let (term_sp, out_sp) = render_with_output_to_terminal(120, 36, &state, &theme);
+    let pos_sp = out_sp.cursor_pos.expect("cursor pos");
+    let popup_sp = out_sp.modal_rect.expect("modal rect");
+    let inner_x_sp = popup_sp.x + 1;
+    let buf_sp = term_sp.backend().buffer();
+    let rendered_prompt: String = (inner_x_sp..inner_x_sp + 9)
+        .map(|x| buf_sp.cell((x, pos_sp.y)).unwrap().symbol())
+        .collect();
+    assert_eq!(rendered_prompt, "> hello  ");
+    assert_eq!(pos_sp.x, inner_x_sp + 9);
+
+    // Wide CJK characters advance cursor by display column width (2 per CJK char, not 1 per char).
+    let mut cjk_input = ModalInput::new("日本語a");
+    cjk_input.cursor = "日本".len(); // 2 wide chars = 4 display columns
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: "homepen".to_owned(),
+            is_owner: true,
+            mode: ComposeMode::Shout,
+            active_field: super::state::ComposeField::Body,
+            recipient: ModalInput::default(),
+            body: cjk_input,
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+    let (term_cjk, out_cjk) = render_with_output_to_terminal(120, 36, &state, &theme);
+    let pos_cjk = out_cjk.cursor_pos.expect("cjk cursor pos");
+    let popup = out_cjk.modal_rect.expect("modal rect");
+    let inner_x = popup.x + 1;
+    // Prompt `"> "` is 2 cols + `"日本"` is 4 display cols => `inner_x + 6`.
+    assert_eq!(pos_cjk.x, inner_x + 6);
+    let buf_cjk = term_cjk.backend().buffer();
+    assert_eq!(
+        buf_cjk.cell((inner_x + 2, pos_cjk.y)).unwrap().symbol(),
+        "日"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 4, pos_cjk.y)).unwrap().symbol(),
+        "本"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 6, pos_cjk.y)).unwrap().symbol(),
+        "語"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 8, pos_cjk.y)).unwrap().symbol(),
+        "a"
+    );
+}
+
+#[test]
+fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].pen_slug = "日本語のペン名前が長いテスト".to_owned();
+    state.active_pen = Some("日本語のペン名前が長いテスト".to_owned());
+    state.snapshot.dashboard.pens[0].members[0].device_name = "日本語サーバー機械名長い".to_owned();
+    state.snapshot.dashboard.pens[0].members[0].handle = "太郎".to_owned();
+    state.active_door = Some(ActiveDoorView {
+        window_id_hex: "01".repeat(16),
+        pen_slug: "日本語のペン名前が長いテスト".to_owned(),
+        door_code: SAMPLE_DOOR_KEY_94.to_owned(),
+        door_kind: DoorKind::JoinPen,
+        role_label: "JoinPen".to_owned(),
+        expires_label: "58m left".to_owned(),
+        knocks_count: 1,
+        max_knocks: 10,
+        pending_knocks: vec![sample_knock("k1", "111-222", false)],
+    });
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "111-222", false));
+    state.focus = FocusPanel::Devices;
+    state.sync_all_panel_selections();
+
+    let term = render_to_terminal(80, 24, &state, &theme);
+    let rows = buffer_rows(&term);
+    assert!(
+        rows[0].contains("[DOOR OPEN · 58m]") && rows[0].contains("[1 PENDING]"),
+        "wide CJK pen slug clipped top-bar badges: {:?}",
+        rows[0]
+    );
+    // In Ratatui's cell buffer, each 2-col wide glyph occupies 2 cells (glyph + trailing space),
+    // so `@太郎` spans 5 columns (`@`, `太`, ` `, `郎`, ` `) flush against the right panel border `┃`.
+    assert!(
+        rows.iter().any(|r| r.contains("@太 郎 ┃")),
+        "wide CJK device name clipped right-aligned @handle badge:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    let mut door = QueueDoorController::default();
+
+    // Step-2 live ApproveEscalation MUST close when its knock disappears remotely!
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "aa".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "srv-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: true,
+            input: ModalInput::new("SER"),
+            error: None,
+        },
+        t0,
+    );
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    let _ = drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(10));
+    assert!(
+        state.modal.is_none(),
+        "stale live ApproveEscalation must close when knock disappears"
+    );
+
+    // Non-live ApproveEscalation MUST NOT be touched by live door updates!
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "aa".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "srv-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: false,
+            input: ModalInput::new("SER"),
+            error: None,
+        },
+        t0,
+    );
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    let _ = drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ApproveEscalation {
+            from_live_door: false,
+            ..
+        })
+    ));
 }

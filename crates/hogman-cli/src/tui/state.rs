@@ -682,7 +682,6 @@ pub enum ModalState {
         fingerprint: String,
         required_token: &'static str,
         from_live_door: bool,
-        backfill_only: bool,
         input: ModalInput,
         error: Option<String>,
     },
@@ -862,6 +861,8 @@ pub struct TuiState {
     pub panel_lists: [PanelListState; 4],
     pub right_scroll: [usize; 3],
     pub right_scroll_paused: [bool; 3],
+    pub last_right_max_scroll: [usize; 3],
+    right_max_scroll_measured: [bool; 3],
     pub unread_messages: usize,
     seen_message_counts: BTreeMap<String, usize>,
     pub unread_activity_warn: bool,
@@ -898,6 +899,8 @@ impl TuiState {
             ],
             right_scroll: [0; 3],
             right_scroll_paused: [false; 3],
+            last_right_max_scroll: [0; 3],
+            right_max_scroll_measured: [false; 3],
             unread_messages: 0,
             seen_message_counts,
             unread_activity_warn: false,
@@ -1132,6 +1135,14 @@ impl TuiState {
 
         let stale_modal = match self.modal.as_ref() {
             Some(ModalState::ApproveKnock {
+                door_id_hex: mid,
+                knock_id,
+                handle,
+                device_name,
+                from_live_door: true,
+                ..
+            })
+            | Some(ModalState::ApproveEscalation {
                 door_id_hex: mid,
                 knock_id,
                 handle,
@@ -1418,9 +1429,33 @@ impl TuiState {
         self.panel_lists[FocusPanel::DoorsRequests.index()].reset();
         self.right_scroll[RightTab::Details.index()] = 0;
         self.right_scroll_paused[RightTab::Details.index()] = false;
+        self.right_max_scroll_measured[RightTab::Details.index()] = false;
         self.right_scroll[RightTab::Messages.index()] = 0;
         self.right_scroll_paused[RightTab::Messages.index()] = false;
+        self.right_max_scroll_measured[RightTab::Messages.index()] = false;
         self.unread_messages = 0;
+    }
+
+    /// Resets the `Details` right-pane scroll offset when focus or list selection changes.
+    pub fn reset_details_scroll(&mut self) {
+        let idx = RightTab::Details.index();
+        self.right_scroll[idx] = 0;
+        self.right_scroll_paused[idx] = false;
+        self.right_max_scroll_measured[idx] = false;
+    }
+
+    /// Caches the rendered `max_scroll` for the active right-pane tab and clamps
+    /// `right_scroll` / `right_scroll_paused` so short logs never display `[PAUSED · ↓ new]`.
+    pub fn record_right_max_scroll(&mut self, max_scroll: usize) {
+        let idx = self.right_tab.index();
+        self.last_right_max_scroll[idx] = max_scroll;
+        self.right_max_scroll_measured[idx] = true;
+        if self.right_scroll[idx] > max_scroll {
+            self.right_scroll[idx] = max_scroll;
+        }
+        if max_scroll == 0 || self.right_scroll[idx] == 0 {
+            self.right_scroll_paused[idx] = false;
+        }
     }
 
     /// Selects pen `slug` if present, resetting child cursors and syncing keys.
@@ -1495,16 +1530,26 @@ impl TuiState {
     /// Scrolls the active right-pane tab upward (older/earlier content).
     pub fn scroll_right_up(&mut self, lines: usize) {
         let idx = self.right_tab.index();
+        let measured = self.right_max_scroll_measured[idx];
+        let max_scroll = self.last_right_max_scroll[idx];
         match self.right_tab {
             RightTab::Activity | RightTab::Messages => {
                 // Bottom-anchored tabs: scroll offset counts lines UP from the bottom.
-                self.right_scroll[idx] = self.right_scroll[idx].saturating_add(lines);
+                if measured && max_scroll == 0 {
+                    self.right_scroll[idx] = 0;
+                    self.right_scroll_paused[idx] = false;
+                    return;
+                }
+                let next = self.right_scroll[idx].saturating_add(lines);
+                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
                 self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
             }
             RightTab::Details => {
                 // Top-anchored inspector: scroll offset counts lines DOWN from the top.
-                self.right_scroll[idx] = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
+                let next = self.right_scroll[idx].saturating_sub(lines);
+                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
+                self.right_scroll_paused[idx] =
+                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
             }
         }
     }
@@ -1512,13 +1557,23 @@ impl TuiState {
     /// Scrolls the active right-pane tab downward (newer/later content).
     pub fn scroll_right_down(&mut self, lines: usize) {
         let idx = self.right_tab.index();
+        let measured = self.right_max_scroll_measured[idx];
+        let max_scroll = self.last_right_max_scroll[idx];
         match self.right_tab {
             RightTab::Activity | RightTab::Messages => {
-                self.right_scroll[idx] = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
+                let next = self.right_scroll[idx].saturating_sub(lines);
+                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
+                self.right_scroll_paused[idx] =
+                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
             }
             RightTab::Details => {
-                self.right_scroll[idx] = self.right_scroll[idx].saturating_add(lines);
+                if measured && max_scroll == 0 {
+                    self.right_scroll[idx] = 0;
+                    self.right_scroll_paused[idx] = false;
+                    return;
+                }
+                let next = self.right_scroll[idx].saturating_add(lines);
+                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
                 self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
             }
         }

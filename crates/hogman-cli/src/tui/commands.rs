@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use hogman_dag::pobox::MailBody;
-use hogman_dag::{Ed25519PublicKey, derive_pen_transport_key};
+use hogman_dag::{AuthorityState, Ed25519PublicKey, derive_pen_transport_key};
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::HogmanConfig;
@@ -27,7 +27,10 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::service::ServiceEnv;
-use crate::state::{ClientStore, LocalFileKeychain, sweep_expired_sealed_secrets};
+use crate::state::{
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
+    sweep_expired_sealed_secrets,
+};
 
 use super::pobox_door::{
     commit_pobox_add_own_forward, commit_pobox_join_approval, commit_pobox_join_backfill,
@@ -60,6 +63,8 @@ pub struct ActionReport {
     pub toast: Option<(LogLevel, String)>,
     pub refresh_snapshot: bool,
     pub updated_approvals: Option<(String, PenPendingApprovals)>,
+    pub resolved_request: Option<(String, Option<String>, String)>,
+    pub refresh_approvals_pen: Option<String>,
     pub close_live_door_id: Option<String>,
     pub focus_activity_tab: bool,
     pub focus_messages_tab: bool,
@@ -75,6 +80,68 @@ impl ActionReport {
             ..Self::default()
         }
     }
+}
+
+/// Opens both [`ClientStore`] and [`LocalFileKeychain`] for `ctx`, mapping I/O failures to a
+/// sanitized [`ActionReport`] error.
+fn open_store_and_keychain(
+    ctx: &CommandContext,
+) -> Result<(ClientStore, LocalFileKeychain), Box<ActionReport>> {
+    let store = ClientStore::open(ctx.state_dir.clone()).map_err(|err| {
+        Box::new(ActionReport::error(
+            "Failed opening local store",
+            format_safe_error("Failed opening store", err),
+        ))
+    })?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys")).map_err(|err| {
+        Box::new(ActionReport::error(
+            "Failed opening keychain",
+            format_safe_error("Failed opening keychain", err),
+        ))
+    })?;
+    Ok((store, keychain))
+}
+
+/// Fail-closed lifecycle guard against local [`PenClientRecord`] state before sending messages.
+fn check_pen_record_mutable(rec: &PenClientRecord) -> Result<(), String> {
+    let slug = sanitize_single_line(&rec.pen_slug);
+    if rec.is_pending_delete() {
+        return Err(format!(
+            "Pen '{slug}' is pending deletion — cancel with `hogman pen cancel-delete {slug}` first."
+        ));
+    }
+    if rec.is_quarantined() {
+        return Err(format!(
+            "Pen '{slug}' is quarantined — recover with `hogman recover --pen {slug}` before mutating."
+        ));
+    }
+    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+        return Err(format!(
+            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+        ));
+    }
+    if rec.head_seq == 0 {
+        return Err(format!(
+            "Pen '{slug}' is pending initial approval (seq=0) — wait for approval and sync first."
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed lifecycle guard against synced Layer-0 [`AuthorityState`] before sending messages.
+fn check_authority_state_mutable(pen_slug: &str, state: &AuthorityState) -> Result<(), String> {
+    let slug = sanitize_single_line(pen_slug);
+    if state.is_pending_delete() {
+        return Err(format!(
+            "Pen '{slug}' is pending deletion — cancel with `hogman pen cancel-delete {slug}` first."
+        ));
+    }
+    if state.is_frozen() {
+        return Err(format!(
+            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+        ));
+    }
+    Ok(())
 }
 
 /// Formats the stderr reconciliation notice printed when `Ctrl-C` interrupts an in-flight
@@ -109,6 +176,12 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
     if lower == "pending" || pen.head_seq == 0 {
         return Err(format!(
             "Pen '{slug}' is pending initial approval (seq=0) — wait for approval and sync first."
+        ));
+    }
+    if lower != "active" {
+        return Err(format!(
+            "Pen '{slug}' is not active (status: {}) — mutations blocked.",
+            sanitize_single_line(&pen.status)
         ));
     }
     Ok(())
@@ -233,23 +306,9 @@ pub async fn execute_kick_device(
             );
         }
     };
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
         Ok(r) => r.clone(),
@@ -327,23 +386,9 @@ pub async fn execute_share_publish(
                 return ActionReport::error(msg.clone(), msg);
             }
         };
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
         Ok(r) => r.clone(),
@@ -418,23 +463,9 @@ pub async fn execute_share_remove(
     pen_slug: String,
     slug: String,
 ) -> ActionReport {
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let pen_target = PenTarget { pen_slug };
     match remove_host_share(
@@ -482,23 +513,9 @@ pub async fn execute_sync_pen(ctx: CommandContext, pen_slug: String) -> ActionRe
         ..ActionReport::default()
     };
 
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
 
     let is_pending_delete = match sync_pen_once(
@@ -662,23 +679,9 @@ pub async fn execute_send_dm(
         return ActionReport::error("Message cannot be empty", "DM canceled: empty message.");
     }
 
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
         Ok(r) => r.clone(),
@@ -687,6 +690,9 @@ pub async fn execute_send_dm(
             return ActionReport::error(msg.clone(), msg);
         }
     };
+    if let Err(msg) = check_pen_record_mutable(&rec) {
+        return ActionReport::error(msg.clone(), msg);
+    }
     let now_unix = unix_now_secs();
     let _ = sweep_expired_doors(&store, &keychain);
     let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
@@ -719,6 +725,9 @@ pub async fn execute_send_dm(
                 return ActionReport::error(msg.clone(), msg);
             }
         };
+    if let Err(msg) = check_authority_state_mutable(&rec.pen_slug, &state) {
+        return ActionReport::error(msg.clone(), msg);
+    }
     if let Err(err) =
         load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
     {
@@ -809,23 +818,9 @@ pub async fn execute_send_shout(
         );
     }
 
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
         Ok(r) => r.clone(),
@@ -834,6 +829,9 @@ pub async fn execute_send_shout(
             return ActionReport::error(msg.clone(), msg);
         }
     };
+    if let Err(msg) = check_pen_record_mutable(&rec) {
+        return ActionReport::error(msg.clone(), msg);
+    }
     let now_unix = unix_now_secs();
     let _ = sweep_expired_doors(&store, &keychain);
     let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
@@ -878,6 +876,9 @@ pub async fn execute_send_shout(
                 return ActionReport::error(msg.clone(), msg);
             }
         };
+    if let Err(msg) = check_authority_state_mutable(&rec.pen_slug, &state) {
+        return ActionReport::error(msg.clone(), msg);
+    }
     let gmk = match load_verified_pen_gmk(&keychain, &state) {
         Ok(g) => g,
         Err(_) => {
@@ -928,23 +929,9 @@ pub async fn execute_send_shout(
 /// indexes (never decrypting sealed secrets or reading raw agent result bytes).
 pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> ActionReport {
     let mut logs = Vec::new();
-    let mut store = match ClientStore::open(ctx.state_dir.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening local store",
-                format_safe_error("Inbox sync failed opening store", err),
-            );
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            return ActionReport::error(
-                "Failed opening keychain",
-                format_safe_error("Inbox sync failed opening keychain", err),
-            );
-        }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
         Ok(r) => r.clone(),
@@ -1212,6 +1199,8 @@ pub async fn execute_commit_join_approval(
                 logs,
                 toast: Some((LogLevel::Ok, format!("Approved @{handle} / {dev} ({role})"))),
                 refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex.clone()), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
                 close_live_door_id: door_closed.then_some(door_id_hex),
                 ..ActionReport::default()
             }
@@ -1250,19 +1239,21 @@ pub async fn execute_commit_add_own_forward(
             let suffix = if out.door_closed {
                 " (door closed)"
             } else {
-                ""
+                " (local door secret wiped)"
             };
             let msg = format!(
                 "Forwarded device-add request for '{dev}' in '{pen}' to pen owner{suffix}."
             );
             ActionReport {
-                logs: vec![(LogLevel::Ok, msg.clone())],
+                logs: vec![(LogLevel::Ok, msg)],
                 toast: Some((
                     LogLevel::Ok,
                     format!("Forwarded '{dev}' to pen owner{suffix}"),
                 )),
                 refresh_snapshot: true,
-                close_live_door_id: out.door_closed.then_some(door_id_hex),
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex.clone()), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                close_live_door_id: Some(door_id_hex),
                 ..ActionReport::default()
             }
         }
@@ -1306,6 +1297,8 @@ pub async fn execute_commit_owner_device_add(
                 )],
                 toast: Some((LogLevel::Ok, format!("Approved @{handle} / {dev}"))),
                 refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+                refresh_approvals_pen: Some(pen_slug),
                 ..ActionReport::default()
             }
         }
@@ -1323,6 +1316,8 @@ pub async fn execute_commit_owner_device_add(
                 )],
                 toast: Some((LogLevel::Ok, format!("Backfilled @{h} / {d}"))),
                 refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+                refresh_approvals_pen: Some(pen_slug),
                 ..ActionReport::default()
             }
         }
@@ -1333,6 +1328,8 @@ pub async fn execute_commit_owner_device_add(
             )],
             toast: Some((LogLevel::Info, "Already active — acknowledged".to_owned())),
             refresh_snapshot: true,
+            resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+            refresh_approvals_pen: Some(pen_slug),
             ..ActionReport::default()
         },
         Ok(OwnerRequestAction::AutoAckedRevoked { .. }) => ActionReport {
@@ -1345,6 +1342,8 @@ pub async fn execute_commit_owner_device_add(
                 "Previously revoked — acknowledged".to_owned(),
             )),
             refresh_snapshot: true,
+            resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+            refresh_approvals_pen: Some(pen_slug),
             ..ActionReport::default()
         },
         Err(err) => {
@@ -1389,6 +1388,8 @@ pub async fn execute_commit_join_backfill(
                 )],
                 toast: Some((LogLevel::Ok, format!("Backfilled @{hc} / {dc}"))),
                 refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
                 ..ActionReport::default()
             }
         }
@@ -1402,6 +1403,8 @@ pub async fn execute_commit_join_backfill(
                 )],
                 toast: Some((LogLevel::Info, "Directory already up to date".to_owned())),
                 refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
                 ..ActionReport::default()
             }
         }

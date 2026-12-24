@@ -508,10 +508,17 @@ impl DoorController for PoboxDoorController {
     }
 
     fn poll_event(&mut self) -> Option<DoorEvent> {
+        let mut saw_closed = false;
         if let Some(ref mut sess) = self.active {
             while let Ok(ev) = sess.event_rx.try_recv() {
+                if matches!(ev, DoorEvent::Closed(_)) {
+                    saw_closed = true;
+                }
                 self.pending_events.push_back(ev);
             }
+        }
+        if saw_closed {
+            let _ = self.stop_active_poller();
         }
         self.pending_events.pop_front()
     }

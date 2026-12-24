@@ -1,0 +1,863 @@
+//! TTY guard, panic-safe terminal lifecycle, non-blocking async event loop, conflict-free
+//! `lazygit` keymap, OSC 8 + OSC 52 post-flush hooks, and door-session orchestration.
+
+mod keys;
+mod modals;
+mod tasks;
+
+use std::fmt;
+use std::future::Future;
+use std::io::{self, IsTerminal, Write as _};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use crossterm::cursor::Show;
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::CellDiffOption;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+
+use crate::cli::CliContext;
+
+use super::commands::{CommandContext, format_in_flight_interrupt_warning};
+use super::osc8::{Osc8Link, emit_osc8_links};
+use super::osc52::{ClipboardStrategy, copy_to_clipboard};
+use super::render::{RenderOutput, render_with_output};
+use super::sanitize::{format_safe_error, sanitize_single_line};
+use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot};
+use super::theme::Theme;
+use super::tracing_sink::{activate_tui_tracing_sink, deactivate_tui_tracing_sink};
+
+#[cfg(not(test))]
+use self::keys::{handle_key_event_at, handle_paste_event};
+#[cfg(test)]
+pub(crate) use self::keys::{handle_key_event_at, handle_paste_event, resolve_copy_payload};
+#[cfg(test)]
+pub(crate) use self::tasks::{
+    BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, apply_action_report,
+    apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
+    drain_door_events_at,
+};
+#[cfg(not(test))]
+use self::tasks::{
+    BgTaskResult, PassiveApprovalsResult, apply_bg_task_result, apply_passive_approvals_result,
+    apply_snapshot_if_current, drain_door_events_at,
+};
+use self::tasks::{
+    drain_tracing_logs, spawn_foreground_action, spawn_local_snapshot_refresh,
+    spawn_passive_approvals_refresh,
+};
+
+static TUI_PANICKED: AtomicBool = AtomicBool::new(false);
+
+/// Backstop interval for refreshing remote PO Box pending approvals (avoids 3s registry polling).
+const APPROVALS_BACKSTOP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Asynchronous event emitted by a live [`DoorController`] implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorEvent {
+    Opened(ActiveDoorView),
+    Updated(ActiveDoorView),
+    Log(LogLevel, String),
+    Closed(String),
+}
+
+/// Boxed `Send` future alias used by [`DoorController`].
+pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Operator decision passed to [`DoorController::resolve_knock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorKnockDecision {
+    Approve {
+        knock_id: String,
+        confirm_server: Option<String>,
+        confirm_owner_handle: bool,
+    },
+    Decline {
+        knock_id: String,
+    },
+}
+
+/// Result returned by [`DoorController::resolve_knock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorKnockResolution {
+    ApprovedJoin {
+        pen_slug: String,
+        handle: String,
+        device_name: String,
+        is_host: bool,
+        entry_seq: u64,
+        door_closed: bool,
+    },
+    ForwardedDeviceAdd {
+        pen_slug: String,
+        device_name: String,
+        door_closed: bool,
+    },
+    Declined,
+}
+
+/// Hook interface decoupling the TUI event loop from door controllers.
+pub trait DoorController: fmt::Debug + Send {
+    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
+    fn open<'a>(
+        &'a mut self,
+        pen_slug: &'a str,
+        ttl_secs: i64,
+        max_drops: u8,
+    ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
+
+    /// Closes the active PO Box door (or an explicit/persisted open door for `pen_slug`).
+    fn close<'a>(
+        &'a mut self,
+        pen_slug: Option<&'a str>,
+        explicit_door_id: Option<&'a str>,
+    ) -> DoorFuture<'a, anyhow::Result<String>>;
+
+    /// Approves or declines a pending PO Box door knock after mandatory confirmation gates.
+    fn resolve_knock<'a>(
+        &'a mut self,
+        decision: DoorKnockDecision,
+    ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>>;
+
+    /// Non-blockingly drains the next queued [`DoorEvent`], if available.
+    fn poll_event(&mut self) -> Option<DoorEvent>;
+
+    /// Stops any active door poller after the terminal has been restored (`N2`).
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<String>>>;
+}
+
+/// Synchronous follow-up action returned by [`handle_key_event_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyAction {
+    None,
+    Quit,
+    RefreshApprovals {
+        pen_slug: String,
+        auto_handle_recovery: bool,
+    },
+    CopyToClipboard {
+        payload: String,
+        label: String,
+    },
+    OpenDoor {
+        pen_slug: String,
+        ttl_secs: i64,
+        max_drops: u8,
+    },
+    CloseDoor {
+        pen_slug: Option<String>,
+        door_id: Option<String>,
+        reopen_after: bool,
+    },
+    ResolveLiveKnock {
+        pen_slug: String,
+        door_id_hex: String,
+        decision: DoorKnockDecision,
+    },
+    CommitJoinApproval {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        confirm_server: Option<String>,
+        confirm_owner_handle: bool,
+    },
+    CommitAddOwnForward {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+    },
+    CommitOwnerDeviceAdd {
+        pen_slug: String,
+        msg_id_hex: String,
+    },
+    CommitJoinBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        confirm_owner_handle: bool,
+    },
+    KickDevice {
+        pen_slug: String,
+        device_pubkey_hex: String,
+        target_summary: String,
+    },
+    PublishShare {
+        pen_slug: String,
+        slug: String,
+        target: String,
+        display_name: Option<String>,
+    },
+    RemoveShare {
+        pen_slug: String,
+        share_slug: String,
+    },
+    SendDm {
+        pen_slug: String,
+        recipient: String,
+        body: String,
+    },
+    SendShout {
+        pen_slug: String,
+        body: String,
+        pinned: bool,
+    },
+    SyncPen {
+        pen_slug: String,
+    },
+    RunDoctor,
+}
+
+impl KeyAction {
+    /// Returns the human-readable spinner label and optional `in_flight_commit` tag (`N4`) for
+    /// foreground async actions.
+    fn busy_meta(&self) -> Option<(String, Option<&'static str>)> {
+        match self {
+            Self::OpenDoor { pen_slug, .. } => Some((
+                format!("Opening door for '{}'...", sanitize_single_line(pen_slug)),
+                None,
+            )),
+            Self::CloseDoor { pen_slug, .. } => {
+                let suffix = pen_slug
+                    .as_deref()
+                    .map(|s| format!(" for '{}'", sanitize_single_line(s)))
+                    .unwrap_or_default();
+                Some((format!("Closing door{suffix}..."), None))
+            }
+            Self::ResolveLiveKnock { decision, .. } => match decision {
+                DoorKnockDecision::Approve { .. } => {
+                    Some(("Approving join request...".to_owned(), Some("door approve")))
+                }
+                DoorKnockDecision::Decline { .. } => {
+                    Some(("Declining join request...".to_owned(), None))
+                }
+            },
+            Self::CommitJoinApproval { .. } => {
+                Some(("Approving join request...".to_owned(), Some("approve")))
+            }
+            Self::CommitAddOwnForward { .. } => Some((
+                "Forwarding device-add to owner...".to_owned(),
+                Some("device-add"),
+            )),
+            Self::CommitOwnerDeviceAdd { .. } => {
+                Some(("Approving device-add...".to_owned(), Some("approve")))
+            }
+            Self::CommitJoinBackfill { .. } => Some((
+                "Backfilling directory entry...".to_owned(),
+                Some("directory backfill"),
+            )),
+            Self::KickDevice { .. } => Some(("Revoking device...".to_owned(), Some("kick"))),
+            Self::PublishShare { slug, .. } => Some((
+                format!("Publishing share '{}'...", sanitize_single_line(slug)),
+                Some("share publish"),
+            )),
+            Self::RemoveShare { share_slug, .. } => Some((
+                format!("Removing share '{}'...", sanitize_single_line(share_slug)),
+                Some("share remove"),
+            )),
+            Self::SendDm { recipient, .. } => Some((
+                format!("Sending DM to @{}...", sanitize_single_line(recipient)),
+                None,
+            )),
+            Self::SendShout { pen_slug, .. } => Some((
+                format!("Posting shout to #{}...", sanitize_single_line(pen_slug)),
+                None,
+            )),
+            Self::SyncPen { pen_slug } => Some((
+                format!("Syncing '{}'...", sanitize_single_line(pen_slug)),
+                None,
+            )),
+            Self::RunDoctor => Some(("Running hogman doctor...".to_owned(), None)),
+            Self::None
+            | Self::Quit
+            | Self::RefreshApprovals { .. }
+            | Self::CopyToClipboard { .. } => None,
+        }
+    }
+}
+
+/// Returns an error if the panic hook recorded an internal TUI panic (`N1`).
+pub(crate) fn check_tui_panicked(panicked: bool) -> anyhow::Result<()> {
+    if panicked {
+        bail!("hogman vt100 terminated after internal panic");
+    }
+    Ok(())
+}
+
+/// Idempotently restores bracketed paste, raw mode, alternate screen, cursor visibility, and
+/// routes `tracing` back to `stderr` (`N2`).
+fn restore_terminal_best_effort(restored: &AtomicBool) {
+    if restored.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    deactivate_tui_tracing_sink();
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
+}
+
+/// RAII guard guaranteeing terminal restoration on normal exit, error return, and panic.
+///
+/// Strictly omits `EnableMouseCapture` so native terminal text selection and Cmd+click OSC 8
+/// share links work everywhere.
+struct TerminalGuard {
+    restored: Arc<AtomicBool>,
+}
+
+impl TerminalGuard {
+    fn enter(
+        tracing_tx: mpsc::UnboundedSender<String>,
+    ) -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, Self)> {
+        TUI_PANICKED.store(false, Ordering::SeqCst);
+        let restored = Arc::new(AtomicBool::new(false));
+        let hook_restored = Arc::clone(&restored);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_best_effort(&hook_restored);
+            TUI_PANICKED.store(true, Ordering::SeqCst);
+            prev_hook(info);
+        }));
+
+        activate_tui_tracing_sink(tracing_tx);
+
+        if let Err(err) = enable_raw_mode() {
+            restore_terminal_best_effort(&restored);
+            return Err(err.into());
+        }
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            restore_terminal_best_effort(&restored);
+            return Err(err.into());
+        }
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                restore_terminal_best_effort(&restored);
+                return Err(err.into());
+            }
+        };
+
+        Ok((terminal, Self { restored }))
+    }
+
+    fn restore(&self) {
+        restore_terminal_best_effort(&self.restored);
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Performs a single-flush draw cycle with safe post-draw OSC 8 hyperlink emission.
+///
+/// Any cells that previously hosted an OSC 8 link which disappeared or changed are marked with
+/// `CellDiffOption::AlwaysUpdate` so `terminal.flush()` redraws them cleanly and no stale
+/// hyperlink lingers.
+fn draw_frame_with_osc8(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &TuiState,
+    theme: &Theme,
+    prev_links: &mut Vec<Osc8Link>,
+) -> io::Result<RenderOutput> {
+    terminal.autoresize()?;
+    let out = {
+        let mut frame = terminal.get_frame();
+        let out = render_with_output(&mut frame, state, theme);
+        let buf = frame.buffer_mut();
+        for old in prev_links.iter() {
+            if !out.links.iter().any(|cur| cur == old) {
+                for dx in 0..old.label.chars().count() {
+                    let x = old.x.saturating_add(u16::try_from(dx).unwrap_or(u16::MAX));
+                    if let Some(cell) = buf.cell_mut((x, old.y)) {
+                        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                    }
+                }
+            }
+        }
+        out
+    };
+    terminal.flush()?;
+    emit_osc8_links(terminal.backend_mut(), &out.links)?;
+    match out.cursor_pos {
+        Some(pos) => {
+            terminal.set_cursor_position(pos)?;
+            terminal.show_cursor()?;
+        }
+        None => {
+            terminal.hide_cursor()?;
+        }
+    }
+    terminal.swap_buffers();
+    terminal.backend_mut().flush()?;
+    *prev_links = out.links.clone();
+    Ok(out)
+}
+
+/// Starts `hogman vt100` with an injected [`DoorController`].
+pub(crate) async fn run_terminal_with_door(
+    ctx: &CliContext,
+    pen: Option<String>,
+    refresh_secs: u64,
+    door: Box<dyn DoorController>,
+) -> anyhow::Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!(
+            "hogman vt100 requires an interactive TTY; use hogman status for non-interactive output"
+        );
+    }
+
+    let theme = Theme::from_env();
+    let refresh_dur = Duration::from_secs(refresh_secs.clamp(2, 300));
+    let cmd_ctx = CommandContext {
+        state_dir: ctx.state_dir.clone(),
+        using_default_state_dir: ctx.using_default_state_dir,
+        allow_insecure_http: ctx.allow_insecure_http,
+        config: ctx.config.clone(),
+    };
+
+    let initial_snapshot = load_tui_snapshot(
+        &cmd_ctx.state_dir,
+        cmd_ctx.using_default_state_dir,
+        &cmd_ctx.config,
+    )
+    .await;
+    let mut state = TuiState::new(pen, initial_snapshot);
+    state.push_log(
+        LogLevel::Info,
+        "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, [/] for tabs, or ? for keybindings.",
+    );
+    state.record_snapshot_diagnostics(None, &[]);
+
+    let door = Arc::new(AsyncMutex::new(door));
+    let (tracing_tx, mut tracing_rx) = mpsc::unbounded_channel::<String>();
+    let (mut terminal, guard) = TerminalGuard::enter(tracing_tx)?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (ev_tx, mut ev_rx) = mpsc::channel::<Event>(64);
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_handle = std::thread::Builder::new()
+        .name("hogman-tui-input".to_owned())
+        .spawn(move || {
+            while !reader_stop.load(Ordering::Relaxed) {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if ev_tx.blocking_send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+
+    let mut active_task: Option<JoinHandle<BgTaskResult>> = None;
+    let mut approvals_task: Option<JoinHandle<PassiveApprovalsResult>> = None;
+    let mut approvals_epoch: u64 = 0;
+    let mut queued_approvals_pen: Option<String> = None;
+    let mut refresh_task: Option<(u64, JoinHandle<TuiSnapshot>)> = None;
+    let mut snapshot_epoch: u64 = 0;
+
+    // Trigger initial passive pending-approvals inspection for active pen on startup.
+    if let Some(slug) = state.active_pen.clone()
+        && state.snapshot.state_error.is_none()
+    {
+        approvals_task = Some(spawn_passive_approvals_refresh(
+            cmd_ctx.clone(),
+            slug,
+            approvals_epoch,
+        ));
+    }
+
+    let mut refresh_ticker = tokio::time::interval(refresh_dur);
+    refresh_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    refresh_ticker.tick().await;
+
+    let mut approvals_backstop = tokio::time::interval(APPROVALS_BACKSTOP_INTERVAL);
+    approvals_backstop.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    approvals_backstop.tick().await;
+
+    let mut door_poll_ticker = tokio::time::interval(Duration::from_millis(200));
+    door_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut spin_ticker = tokio::time::interval(Duration::from_millis(100));
+    spin_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut prev_links: Vec<Osc8Link> = Vec::new();
+
+    let loop_result: anyhow::Result<()> = loop {
+        if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+            break Err(err);
+        }
+        drain_tracing_logs(&mut state, &mut tracing_rx);
+        if let Ok(mut door_guard) = door.try_lock()
+            && drain_door_events_at(&mut state, door_guard.as_mut(), Instant::now())
+        {
+            snapshot_epoch = snapshot_epoch.wrapping_add(1);
+            if let Some((_, old_refresh)) = refresh_task.take() {
+                old_refresh.abort();
+            }
+            refresh_task = Some((
+                snapshot_epoch,
+                spawn_local_snapshot_refresh(cmd_ctx.clone()),
+            ));
+            approvals_epoch = approvals_epoch.wrapping_add(1);
+            if let Some(old_approvals) = approvals_task.take() {
+                old_approvals.abort();
+            }
+            if let Some(slug) = state.active_pen.clone()
+                && state.snapshot.state_error.is_none()
+            {
+                approvals_task = Some(spawn_passive_approvals_refresh(
+                    cmd_ctx.clone(),
+                    slug,
+                    approvals_epoch,
+                ));
+            }
+        }
+        state.expire_toast(Instant::now());
+
+        match draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
+            Ok(out) => state.record_right_max_scroll(out.right_max_scroll),
+            Err(err) => break Err(err.into()),
+        }
+
+        if state.should_quit {
+            break Ok(());
+        }
+
+        tokio::select! {
+            maybe_ev = ev_rx.recv() => {
+                if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+                    break Err(err);
+                }
+                let Some(ev) = maybe_ev else {
+                    break Ok(());
+                };
+                match ev {
+                    Event::Key(key) => {
+                        let now = Instant::now();
+                        let action = handle_key_event_at(
+                            &mut state,
+                            key.code,
+                            key.modifiers,
+                            key.kind,
+                            now,
+                        );
+                        match action {
+                            KeyAction::None => {}
+                            KeyAction::Quit => {
+                                state.should_quit = true;
+                            }
+                            KeyAction::RefreshApprovals { pen_slug, .. } => {
+                                if state.snapshot.state_error.is_none() {
+                                    if approvals_task.is_none() {
+                                        approvals_task = Some(spawn_passive_approvals_refresh(
+                                            cmd_ctx.clone(),
+                                            pen_slug,
+                                            approvals_epoch,
+                                        ));
+                                    } else {
+                                        queued_approvals_pen = Some(pen_slug);
+                                    }
+                                }
+                            }
+                            KeyAction::CopyToClipboard { payload, label } => {
+                                match copy_to_clipboard(terminal.backend_mut(), &payload).await {
+                                    Ok(strategy) => {
+                                        let via = match strategy {
+                                            ClipboardStrategy::Osc52 { in_tmux: true } => {
+                                                "OSC 52 / tmux"
+                                            }
+                                            ClipboardStrategy::Osc52 { in_tmux: false } => {
+                                                "OSC 52"
+                                            }
+                                            ClipboardStrategy::LocalMacOsPbcopy => "pbcopy",
+                                            ClipboardStrategy::UnsupportedAppleTerminalSsh => {
+                                                "unsupported"
+                                            }
+                                        };
+                                        let msg = format!(
+                                            "Copied {} ({via})",
+                                            sanitize_single_line(&label)
+                                        );
+                                        state.push_log(LogLevel::Ok, &msg);
+                                        state.set_toast(LogLevel::Ok, msg, Instant::now());
+                                    }
+                                    Err(err) => {
+                                        let msg = format_safe_error("Copy failed", err);
+                                        state.push_log(LogLevel::Warn, &msg);
+                                        state.set_toast(LogLevel::Warn, msg, Instant::now());
+                                    }
+                                }
+                            }
+                            other => {
+                                if active_task.is_some() || state.in_flight_commit.is_some() {
+                                    state.set_toast(
+                                        LogLevel::Warn,
+                                        "Operation in progress — wait for it to finish.",
+                                        now,
+                                    );
+                                } else if let Some((busy_label, commit_tag)) = other.busy_meta()
+                                    && let Some(handle) = spawn_foreground_action(
+                                        other,
+                                        cmd_ctx.clone(),
+                                        Arc::clone(&door),
+                                    )
+                                {
+                                    state.busy_status = Some((busy_label, 0));
+                                    state.in_flight_commit = commit_tag;
+                                    active_task = Some(handle);
+                                }
+                            }
+                        }
+                    }
+                    Event::Paste(raw) => {
+                        handle_paste_event(&mut state, &raw);
+                    }
+                    _ => {}
+                }
+            }
+            res = async {
+                active_task.as_mut().expect("guarded by if").await
+            }, if active_task.is_some() => {
+                active_task = None;
+                state.busy_status = None;
+                state.in_flight_commit = None;
+                let now = Instant::now();
+                match res {
+                    Ok(bg_res) => {
+                        let outcome = apply_bg_task_result(&mut state, bg_res, now);
+                        if outcome.trigger_snapshot {
+                            snapshot_epoch = snapshot_epoch.wrapping_add(1);
+                            if let Some((_, old_refresh)) = refresh_task.take() {
+                                old_refresh.abort();
+                            }
+                            refresh_task = Some((
+                                snapshot_epoch,
+                                spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                            ));
+                        }
+                        if outcome.bump_approvals_epoch {
+                            approvals_epoch = approvals_epoch.wrapping_add(1);
+                            if let Some(old_approvals) = approvals_task.take() {
+                                old_approvals.abort();
+                            }
+                            if let Some(refresh_pen) = outcome.refresh_approvals_pen
+                                && state.snapshot.state_error.is_none()
+                            {
+                                if queued_approvals_pen.as_deref() == Some(refresh_pen.as_str()) {
+                                    queued_approvals_pen = None;
+                                }
+                                approvals_task = Some(spawn_passive_approvals_refresh(
+                                    cmd_ctx.clone(),
+                                    refresh_pen,
+                                    approvals_epoch,
+                                ));
+                            } else if let Some(next_pen) = queued_approvals_pen.take()
+                                && state.snapshot.state_error.is_none()
+                            {
+                                approvals_task = Some(spawn_passive_approvals_refresh(
+                                    cmd_ctx.clone(),
+                                    next_pen,
+                                    approvals_epoch,
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_safe_error("Background operation failed", err);
+                        state.push_log(LogLevel::Error, &msg);
+                        state.set_toast(LogLevel::Error, msg, now);
+                        snapshot_epoch = snapshot_epoch.wrapping_add(1);
+                        if let Some((_, old_refresh)) = refresh_task.take() {
+                            old_refresh.abort();
+                        }
+                        refresh_task = Some((
+                            snapshot_epoch,
+                            spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                        ));
+                    }
+                }
+            }
+            res = async {
+                approvals_task.as_mut().expect("guarded by if").await
+            }, if approvals_task.is_some() => {
+                approvals_task = None;
+                match res {
+                    Ok(passive_res) => {
+                        let _ = apply_passive_approvals_result(
+                            &mut state,
+                            passive_res,
+                            approvals_epoch,
+                        );
+                    }
+                    Err(err) => {
+                        state.push_log(
+                            LogLevel::Warn,
+                            format_safe_error("Pending approvals refresh failed", err),
+                        );
+                    }
+                }
+                if let Some(next_pen) = queued_approvals_pen.take()
+                    && state.snapshot.state_error.is_none()
+                {
+                    approvals_task = Some(spawn_passive_approvals_refresh(
+                        cmd_ctx.clone(),
+                        next_pen,
+                        approvals_epoch,
+                    ));
+                }
+            }
+            maybe_line = tracing_rx.recv() => {
+                if let Some(line) = maybe_line {
+                    state.push_log(LogLevel::Warn, sanitize_single_line(&line));
+                }
+            }
+            _ = refresh_ticker.tick() => {
+                if refresh_task.is_none() {
+                    refresh_task = Some((
+                        snapshot_epoch,
+                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                    ));
+                }
+            }
+            res = async {
+                (&mut refresh_task.as_mut().expect("guarded by if").1).await
+            }, if refresh_task.is_some() => {
+                let (task_epoch, _) = refresh_task.take().expect("guarded by if");
+                match res {
+                    Ok(next) => {
+                        let _ = apply_snapshot_if_current(
+                            &mut state,
+                            next,
+                            task_epoch,
+                            snapshot_epoch,
+                        );
+                    }
+                    Err(err) => {
+                        if task_epoch == snapshot_epoch {
+                            state.push_log(
+                                LogLevel::Error,
+                                format_safe_error("Background refresh failed", err),
+                            );
+                        }
+                    }
+                }
+            }
+            _ = approvals_backstop.tick() => {
+                if state.snapshot.state_error.is_none()
+                    && let Some(slug) = state.active_pen.clone()
+                {
+                    if approvals_task.is_none() {
+                        approvals_task = Some(spawn_passive_approvals_refresh(
+                            cmd_ctx.clone(),
+                            slug,
+                            approvals_epoch,
+                        ));
+                    } else {
+                        queued_approvals_pen = Some(slug);
+                    }
+                }
+            }
+            _ = door_poll_ticker.tick() => {
+                if let Ok(mut door_guard) = door.try_lock()
+                    && drain_door_events_at(&mut state, door_guard.as_mut(), Instant::now())
+                {
+                    snapshot_epoch = snapshot_epoch.wrapping_add(1);
+                    if let Some((_, old_refresh)) = refresh_task.take() {
+                        old_refresh.abort();
+                    }
+                    refresh_task = Some((
+                        snapshot_epoch,
+                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                    ));
+                    approvals_epoch = approvals_epoch.wrapping_add(1);
+                    if let Some(old_approvals) = approvals_task.take() {
+                        old_approvals.abort();
+                    }
+                    if let Some(slug) = state.active_pen.clone()
+                        && state.snapshot.state_error.is_none()
+                    {
+                        approvals_task = Some(spawn_passive_approvals_refresh(
+                            cmd_ctx.clone(),
+                            slug,
+                            approvals_epoch,
+                        ));
+                    }
+                }
+            }
+            _ = spin_ticker.tick() => {
+                if state.busy_status.is_some() {
+                    state.advance_spinner();
+                }
+                state.expire_toast(Instant::now());
+            }
+        }
+
+        if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
+            break Err(err);
+        }
+    };
+
+    // N2: Abort background work, stop/join input reader, and restore terminal FIRST before
+    // running potentially slow shutdown for an open PO Box door.
+    if let Some((_, task)) = refresh_task {
+        task.abort();
+    }
+    if let Some(task) = approvals_task {
+        task.abort();
+    }
+    if let Some(task) = active_task {
+        task.abort();
+        // Await cancellation so any held `door` mutex lock releases before `door.shutdown()`.
+        let _ = task.await;
+    }
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = reader_handle.join();
+    guard.restore();
+
+    // N4: Warn the operator if Ctrl-C interrupted an in-flight mutation commit.
+    if let Some(op) = state.in_flight_commit {
+        eprintln!("{}", format_in_flight_interrupt_warning(op));
+    }
+
+    let mut door_guard = door.lock().await;
+    match door_guard.shutdown().await {
+        None => {}
+        Some(Ok(msg)) => {
+            println!("{}", sanitize_single_line(&msg));
+        }
+        Some(Err(err)) => {
+            eprintln!(
+                "Warning: failed shutting down door watcher cleanly: {}",
+                sanitize_single_line(&err.to_string())
+            );
+        }
+    }
+
+    loop_result
+}

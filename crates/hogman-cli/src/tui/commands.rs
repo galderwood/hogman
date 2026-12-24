@@ -1,972 +1,147 @@
-//! Shared slash-command parser, confirmation gate evaluator, and executor for `hogman vt100`.
+//! Typed action executors, fail-closed mutation guards, and modal confirmation evaluators
+//! for `hogman vt100`.
 //!
 //! Business logic delegates strictly to existing `hogman-cli` helpers (`ops::*`,
-//! `cli::share::infer_publish_target`, `doctor::run_doctor`). Destructive or privileged actions
-//! (`/approve`, `/kick`, and live Timed Door knock approvals) always populate
-//! [`PendingConfirmation`] and require explicit operator confirmation before executing.
+//! `cli::share::infer_publish_target`, `doctor::run_doctor`). Every executor runs asynchronously
+//! with owned inputs so the event loop stays non-blocking while mutations are in flight.
 
-use std::path::Path;
+use std::path::PathBuf;
 
-use hogman_dag::format_device_name_for_render;
-use hogman_dag::pobox::DoorKind;
+use hogman_dag::pobox::MailBody;
+use hogman_dag::{AuthorityState, Ed25519PublicKey, derive_pen_transport_key};
 
 use crate::browser_setup::BrowserSetupEnv;
-use crate::cli::render_status_plain;
 use crate::config::HogmanConfig;
+use crate::daemon::AdminPenView;
 use crate::doctor::{CheckStatus, DoctorConfig, run_doctor};
-use crate::ops::pobox_door::{
-    DEFAULT_POBOX_DOOR_TTL_SECS, OwnerRequestAction, default_max_drops, parse_pobox_door_ttl,
-    validate_max_drops, verify_typed_sas,
+use crate::ops::pobox::{
+    load_or_hydrate_directory, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
+    sync_shouts_with_options,
 };
+use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors};
 use crate::ops::{
-    PenTarget, PublishHostShareRequest, ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
-    prepare_kick_targets_with_owner_info, publish_host_share, remove_host_share, sync_pen_once,
+    PenTarget, PublishHostShareRequest, kick_devices, load_device_hybrid_kem,
+    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
+    load_verified_pen_gmk, publish_host_share, remove_host_share, resolve_pen,
+    sync_authority_state_from_registry, sync_pen_once, unix_now_secs,
 };
+use crate::registry_client::RegistryClient;
 use crate::service::ServiceEnv;
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
+    sweep_expired_sealed_secrets,
+};
 
-use super::app::DoorKnockDecision;
 use super::pobox_door::{
     commit_pobox_add_own_forward, commit_pobox_join_approval, commit_pobox_join_backfill,
     commit_pobox_owner_device_add, inspect_pen_pending_approvals,
 };
 use super::sanitize::{format_safe_error, sanitize_single_line};
-use super::state::{LogLevel, PendingConfirmation, TuiState};
+use super::state::{LogLevel, ModalState, PenPendingApprovals};
 
-/// Non-interactive execution context passed into slash-command handlers.
-#[derive(Debug, Clone, Copy)]
-pub struct CommandContext<'a> {
-    pub state_dir: &'a Path,
+/// Owned execution context passed into async action tasks spawned from the `vt100` event loop.
+#[derive(Debug, Clone)]
+pub struct CommandContext {
+    pub state_dir: PathBuf,
     pub using_default_state_dir: bool,
     pub allow_insecure_http: bool,
-    pub config: &'a HogmanConfig,
+    pub config: HogmanConfig,
 }
 
-/// Parsed slash command submitted from the `hogman>` prompt.
+/// Evaluated operator decision for an active confirmation modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SlashCommand {
-    Help,
-    Status,
-    Admin,
-    Sync,
-    Doctor,
-    Pen {
-        slug: Option<String>,
-    },
-    ApproveInteractive,
-    ApproveList,
-    ApproveCode {
-        verify_code: String,
-    },
-    ShareList,
-    SharePublish {
-        slug: String,
-        target: String,
-        display_name: Option<String>,
-        allow_dir_listing: bool,
-    },
-    Unshare {
-        slug: String,
-    },
-    Kick {
-        target: String,
-        device: Option<String>,
-    },
-    Open {
-        ttl_secs: i64,
-        max_drops: u8,
-    },
-    Close {
-        door_id: Option<String>,
-    },
-    Quit,
+pub enum ModalConfirmDecision {
+    Confirmed,
+    Declined,
+    Invalid(String),
 }
 
-/// Evaluated response to an active [`PendingConfirmation`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmAction {
-    Kick { confirmed: bool },
-    DoorKnock { knock_id: String, approved: bool },
-    PoboxEscalation { confirmed: bool },
-    OwnerDeviceAdd { confirmed: bool },
+/// Structured result emitted by a typed async action executor.
+#[derive(Debug, Clone, Default)]
+pub struct ActionReport {
+    pub logs: Vec<(LogLevel, String)>,
+    pub toast: Option<(LogLevel, String)>,
+    pub refresh_snapshot: bool,
+    pub updated_approvals: Option<(String, PenPendingApprovals)>,
+    pub resolved_request: Option<(String, Option<String>, String)>,
+    pub refresh_approvals_pen: Option<String>,
+    pub close_live_door_id: Option<String>,
+    pub focus_activity_tab: bool,
+    pub focus_messages_tab: bool,
 }
 
-/// Follow-up action requested by a slash command or confirmation handler for the event loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandOutcome {
-    None,
-    RefreshSnapshot,
-    OpenDoor { ttl_secs: i64, max_drops: u8 },
-    CloseDoor { door_id: Option<String> },
-    ResolveDoorKnock(DoorKnockDecision),
-    Quit,
-}
-
-/// Shell-style argument tokenizer supporting single quotes, double quotes, and `\` escapes
-/// inside double quotes. Rejects unclosed quotes.
-pub fn tokenize_args(input: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    match chars.next() {
-                        Some(escaped) => current.push(escaped),
-                        None => return Err("trailing backslash inside double quotes".to_owned()),
-                    }
-                } else {
-                    current.push(ch);
-                }
-            }
-            Some(_) => unreachable!(),
-            None => match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_token = true;
-                }
-                '\\' => match chars.next() {
-                    Some(escaped) => {
-                        current.push(escaped);
-                        in_token = true;
-                    }
-                    None => return Err("trailing backslash".to_owned()),
-                },
-                c if c.is_whitespace() => {
-                    if in_token {
-                        args.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                c => {
-                    current.push(c);
-                    in_token = true;
-                }
-            },
+impl ActionReport {
+    fn error(toast_msg: impl Into<String>, log_msg: impl Into<String>) -> Self {
+        let log_clean = sanitize_single_line(&log_msg.into());
+        let toast_clean = sanitize_single_line(&toast_msg.into());
+        Self {
+            logs: vec![(LogLevel::Error, log_clean)],
+            toast: Some((LogLevel::Error, toast_clean)),
+            ..Self::default()
         }
     }
-
-    if quote.is_some() {
-        return Err("unclosed quote in command".to_owned());
-    }
-    if in_token {
-        args.push(current);
-    }
-    Ok(args)
 }
 
-/// Normalizes a 6-digit SAS verify code accepting `"123456"` or `"123-456"`.
-pub fn normalize_verify_code(raw: &str) -> Result<String, String> {
-    let compact: String = raw
-        .trim()
-        .chars()
-        .filter(|&c| c != '-' && c != ' ')
-        .collect();
-    if compact.len() != 6 || !compact.bytes().all(|b| b.is_ascii_digit()) {
+/// Opens both [`ClientStore`] and [`LocalFileKeychain`] for `ctx`, mapping I/O failures to a
+/// sanitized [`ActionReport`] error.
+fn open_store_and_keychain(
+    ctx: &CommandContext,
+) -> Result<(ClientStore, LocalFileKeychain), Box<ActionReport>> {
+    let store = ClientStore::open(ctx.state_dir.clone()).map_err(|err| {
+        Box::new(ActionReport::error(
+            "Failed opening local store",
+            format_safe_error("Failed opening store", err),
+        ))
+    })?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys")).map_err(|err| {
+        Box::new(ActionReport::error(
+            "Failed opening keychain",
+            format_safe_error("Failed opening keychain", err),
+        ))
+    })?;
+    Ok((store, keychain))
+}
+
+/// Fail-closed lifecycle guard against local [`PenClientRecord`] state before sending messages.
+fn check_pen_record_mutable(rec: &PenClientRecord) -> Result<(), String> {
+    let slug = sanitize_single_line(&rec.pen_slug);
+    if rec.is_pending_delete() {
         return Err(format!(
-            "invalid verify code '{}': expected 6 digits (e.g. 123456 or 123-456)",
-            sanitize_single_line(raw)
+            "Pen '{slug}' is pending deletion — cancel with `hogman pen cancel-delete {slug}` first."
         ));
     }
-    Ok(compact)
-}
-
-/// Parses a single slash command line submitted from the TUI prompt.
-pub fn parse_slash_command(input: &str) -> Result<SlashCommand, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("empty command (type /help for available commands)".to_owned());
-    }
-    if !trimmed.starts_with('/') {
+    if rec.is_quarantined() {
         return Err(format!(
-            "commands start with '/' (try /help; got '{}')",
-            sanitize_single_line(trimmed)
+            "Pen '{slug}' is quarantined — recover with `hogman recover --pen {slug}` before mutating."
         ));
     }
-
-    let tokens = tokenize_args(trimmed)?;
-    let cmd = tokens[0].to_ascii_lowercase();
-    let rest = &tokens[1..];
-
-    match cmd.as_str() {
-        "/help" | "/?" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Help)
-        }
-        "/status" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Status)
-        }
-        "/admin" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Admin)
-        }
-        "/sync" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Sync)
-        }
-        "/doctor" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Doctor)
-        }
-        "/pen" => match rest {
-            [] => Ok(SlashCommand::Pen { slug: None }),
-            [slug] => Ok(SlashCommand::Pen {
-                slug: Some(slug.clone()),
-            }),
-            _ => Err("usage: /pen [slug]".to_owned()),
-        },
-        "/approve" => parse_approve(rest),
-        "/share" => parse_share(rest),
-        "/unshare" => parse_unshare(rest),
-        "/kick" => parse_kick(rest),
-        "/open" => parse_open(rest),
-        "/close" => match rest {
-            [] => Ok(SlashCommand::Close { door_id: None }),
-            [door_id] => {
-                super::pobox_door::parse_door_id_hex(door_id).map_err(|e| e.to_string())?;
-                Ok(SlashCommand::Close {
-                    door_id: Some(door_id.trim().to_ascii_lowercase()),
-                })
-            }
-            _ => Err("usage: /close [<32-hex-door-id>]".to_owned()),
-        },
-        "/quit" | "/exit" => {
-            ensure_no_args(&cmd, rest)?;
-            Ok(SlashCommand::Quit)
-        }
-        other => Err(format!(
-            "unknown command '{}' (type /help for available commands)",
-            sanitize_single_line(other)
-        )),
+    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+        return Err(format!(
+            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+        ));
     }
+    if rec.head_seq == 0 {
+        return Err(format!(
+            "Pen '{slug}' is pending initial approval (seq=0) — wait for approval and sync first."
+        ));
+    }
+    Ok(())
 }
 
-fn ensure_no_args(cmd: &str, rest: &[String]) -> Result<(), String> {
-    if rest.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("{cmd} does not accept arguments"))
+/// Fail-closed lifecycle guard against synced Layer-0 [`AuthorityState`] before sending messages.
+fn check_authority_state_mutable(pen_slug: &str, state: &AuthorityState) -> Result<(), String> {
+    let slug = sanitize_single_line(pen_slug);
+    if state.is_pending_delete() {
+        return Err(format!(
+            "Pen '{slug}' is pending deletion — cancel with `hogman pen cancel-delete {slug}` first."
+        ));
     }
-}
-
-fn parse_approve(args: &[String]) -> Result<SlashCommand, String> {
-    if args.is_empty() {
-        return Ok(SlashCommand::ApproveInteractive);
+    if state.is_frozen() {
+        return Err(format!(
+            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+        ));
     }
-    if args.len() == 1 && args[0].eq_ignore_ascii_case("list") {
-        return Ok(SlashCommand::ApproveList);
-    }
-    let mut code: Option<String> = None;
-    for arg in args {
-        if arg == "--server" {
-            return Err(
-                "remove --server; server access requests are confirmed interactively by typing SERVER after confirming the 6-digit verification code"
-                    .to_owned(),
-            );
-        } else if arg.starts_with('-') {
-            return Err(format!(
-                "unknown flag '{}' for /approve (usage: /approve [list | <6-digit-code>])",
-                sanitize_single_line(arg)
-            ));
-        } else if code.is_none() {
-            code = Some(normalize_verify_code(arg)?);
-        } else {
-            return Err("usage: /approve [list | <6-digit-code>]".to_owned());
-        }
-    }
-    let Some(verify_code) = code else {
-        return Err("usage: /approve [list | <6-digit-code>]".to_owned());
-    };
-    Ok(SlashCommand::ApproveCode { verify_code })
-}
-
-fn parse_share(args: &[String]) -> Result<SlashCommand, String> {
-    if args.is_empty() || (args.len() == 1 && args[0].eq_ignore_ascii_case("list")) {
-        return Ok(SlashCommand::ShareList);
-    }
-    let mut positionals = Vec::new();
-    let mut display_name = None;
-    let mut allow_dir_listing = false;
-
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--display-name" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value after --display-name".to_owned())?;
-                display_name = Some(val.clone());
-                idx += 2;
-            }
-            "--allow-dir-listing" => {
-                allow_dir_listing = true;
-                idx += 1;
-            }
-            flag if flag.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{}' for /share",
-                    sanitize_single_line(flag)
-                ));
-            }
-            pos => {
-                positionals.push(pos.to_owned());
-                idx += 1;
-            }
-        }
-    }
-
-    if positionals.len() != 2 {
-        return Err(
-            "usage: /share [<slug> <target> [--display-name <name>] [--allow-dir-listing]]"
-                .to_owned(),
-        );
-    }
-
-    Ok(SlashCommand::SharePublish {
-        slug: positionals.remove(0),
-        target: positionals.remove(0),
-        display_name,
-        allow_dir_listing,
-    })
-}
-
-fn parse_unshare(args: &[String]) -> Result<SlashCommand, String> {
-    let mut slug = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            flag if flag.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{}' for /unshare",
-                    sanitize_single_line(flag)
-                ));
-            }
-            pos => {
-                if slug.is_none() {
-                    slug = Some(pos.to_owned());
-                    idx += 1;
-                } else {
-                    return Err("usage: /unshare <slug>".to_owned());
-                }
-            }
-        }
-    }
-    let Some(slug) = slug else {
-        return Err("usage: /unshare <slug>".to_owned());
-    };
-    Ok(SlashCommand::Unshare { slug })
-}
-
-fn parse_kick(args: &[String]) -> Result<SlashCommand, String> {
-    let mut target = None;
-    let mut device = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--device" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value after --device".to_owned())?;
-                device = Some(val.clone());
-                idx += 2;
-            }
-            flag if flag.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{}' for /kick",
-                    sanitize_single_line(flag)
-                ));
-            }
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_owned());
-                    idx += 1;
-                } else {
-                    return Err("usage: /kick <target> [--device <name|hex>]".to_owned());
-                }
-            }
-        }
-    }
-    let Some(target) = target else {
-        return Err("usage: /kick <target> [--device <name|hex>]".to_owned());
-    };
-    Ok(SlashCommand::Kick { target, device })
-}
-
-fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
-    let mut duration: Option<String> = None;
-    let mut max_drops: Option<u8> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--for" | "--ttl" => {
-                let flag_name = args[idx].as_str();
-                let val = args.get(idx + 1).ok_or_else(|| {
-                    format!("missing duration after {flag_name} (e.g. {flag_name} 1h)")
-                })?;
-                if duration.is_some() {
-                    return Err("door duration specified more than once".to_owned());
-                }
-                duration = Some(val.clone());
-                idx += 2;
-            }
-            "--max-drops" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing count after --max-drops (1..=100)".to_owned())?;
-                if max_drops.is_some() {
-                    return Err("--max-drops specified more than once".to_owned());
-                }
-                let parsed: u8 = val.parse().map_err(|_| {
-                    format!(
-                        "invalid --max-drops '{}': expected 1..=100",
-                        sanitize_single_line(val)
-                    )
-                })?;
-                max_drops = Some(validate_max_drops(parsed).map_err(|e| e.to_string())?);
-                idx += 2;
-            }
-            "--no-timeout" => {
-                return Err(
-                    "PO Box doors require a TTL (1s..=7d, default 1h); use --for <dur> (e.g. --for 2h, 24h, or 7d)"
-                        .to_owned(),
-                );
-            }
-            flag => {
-                return Err(format!(
-                    "unknown argument '{}' for /open (usage: /open [--for <dur>] [--max-drops <1..=100>])",
-                    sanitize_single_line(flag)
-                ));
-            }
-        }
-    }
-    let ttl_secs = match duration.as_deref() {
-        Some(raw) => parse_pobox_door_ttl(Some(raw)).map_err(|e| e.to_string())?,
-        None => DEFAULT_POBOX_DOOR_TTL_SECS,
-    };
-    Ok(SlashCommand::Open {
-        ttl_secs,
-        max_drops: max_drops.unwrap_or_else(default_max_drops),
-    })
-}
-
-/// Evaluates an operator's confirmation response strictly fail-closed:
-/// - `Kick`: exact `"KICK"`, or `"y"`/`"yes"` (case-insensitive), approves.
-/// - `DoorKnock`: `"y"` or `"yes"` (case-insensitive) confirms the displayed 6-digit verification
-///   code matches the joining device.
-/// - `PoboxEscalation`: ONLY exact case-sensitive `required_token` (`"SERVER"` or `"OWNER-HANDLE"`).
-/// - `OwnerDeviceAdd`: `"y"` or `"yes"` (case-insensitive).
-///
-/// Any other input cancels/rejects.
-pub fn evaluate_confirmation(pending: &PendingConfirmation, raw_input: &str) -> ConfirmAction {
-    let trimmed = raw_input.trim();
-    match pending {
-        PendingConfirmation::Kick { .. } => {
-            let confirmed = trimmed == "KICK"
-                || trimmed.eq_ignore_ascii_case("y")
-                || trimmed.eq_ignore_ascii_case("yes");
-            ConfirmAction::Kick { confirmed }
-        }
-        PendingConfirmation::DoorKnock { knock_id, .. } => ConfirmAction::DoorKnock {
-            knock_id: knock_id.clone(),
-            approved: trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
-        },
-        PendingConfirmation::PoboxEscalation { required_token, .. } => {
-            ConfirmAction::PoboxEscalation {
-                confirmed: trimmed == *required_token,
-            }
-        }
-        PendingConfirmation::OwnerDeviceAdd { .. } => ConfirmAction::OwnerDeviceAdd {
-            confirmed: trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
-        },
-    }
-}
-
-/// Executes a parsed [`SlashCommand`] against live state and logs results into `state`.
-pub async fn execute_slash_command(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    cmd: SlashCommand,
-) -> CommandOutcome {
-    match cmd {
-        SlashCommand::Help => {
-            log_help(state);
-            CommandOutcome::None
-        }
-        SlashCommand::Status => {
-            if let Some(report) = state.snapshot.status.as_ref() {
-                let rendered = render_status_plain(report);
-                state.push_log(LogLevel::Info, rendered);
-            } else if let Some(ref err) = state.snapshot.state_error {
-                state.push_log(
-                    LogLevel::Error,
-                    format!(
-                        "Status unavailable (local state failed to load: {}). Run /doctor or `hogman doctor`.",
-                        sanitize_single_line(err)
-                    ),
-                );
-            } else {
-                state.push_log(
-                    LogLevel::Warn,
-                    "Local status report unavailable. Run /doctor to inspect.",
-                );
-            }
-            CommandOutcome::RefreshSnapshot
-        }
-        SlashCommand::Admin => {
-            if !state.open_admin_overlay() {
-                state.push_log(
-                    LogLevel::Warn,
-                    "Finish or cancel the active confirmation prompt before opening /admin.",
-                );
-            }
-            CommandOutcome::None
-        }
-        SlashCommand::Sync => execute_sync(state, ctx).await,
-        SlashCommand::Doctor => execute_doctor(state, ctx).await,
-        SlashCommand::Pen { slug } => {
-            match slug {
-                None => {
-                    let slugs = state.pen_slugs();
-                    if slugs.is_empty() {
-                        if let Some(ref err) = state.snapshot.state_error {
-                            state.push_log(
-                                LogLevel::Error,
-                                format!(
-                                    "Cannot list pens because local state failed to load: {}. Run /doctor or `hogman doctor`.",
-                                    sanitize_single_line(err)
-                                ),
-                            );
-                        } else {
-                            state.push_log(LogLevel::Info, "No pens found in local state.");
-                        }
-                    } else {
-                        let active = state.active_pen.as_deref().unwrap_or("");
-                        let mut lines = vec!["Pens:".to_owned()];
-                        for s in slugs {
-                            let mark = if s == active { "*" } else { " " };
-                            lines.push(format!("  {mark} {}", sanitize_single_line(s)));
-                        }
-                        state.push_log(LogLevel::Info, lines.join("\n"));
-                    }
-                }
-                Some(target) => {
-                    if state.select_pen(&target) {
-                        state.push_log(
-                            LogLevel::Ok,
-                            format!("Active pen set to '{}'.", sanitize_single_line(&target)),
-                        );
-                        return CommandOutcome::RefreshSnapshot;
-                    } else {
-                        state.push_log(
-                            LogLevel::Error,
-                            format!(
-                                "Pen '{}' not found in local state.",
-                                sanitize_single_line(&target)
-                            ),
-                        );
-                    }
-                }
-            }
-            CommandOutcome::None
-        }
-        SlashCommand::ApproveInteractive => execute_approve_interactive(state, ctx).await,
-        SlashCommand::ApproveList => execute_approve_list(state, ctx).await,
-        SlashCommand::ApproveCode { verify_code } => {
-            execute_approve_by_code(state, ctx, &verify_code).await
-        }
-        SlashCommand::ShareList => {
-            execute_share_list(state);
-            CommandOutcome::None
-        }
-        SlashCommand::SharePublish {
-            slug,
-            target,
-            display_name,
-            allow_dir_listing,
-        } => execute_share_publish(state, ctx, slug, target, display_name, allow_dir_listing).await,
-        SlashCommand::Unshare { slug } => execute_unshare(state, ctx, slug).await,
-        SlashCommand::Kick { target, device } => {
-            execute_kick_prepare(state, ctx, &target, device.as_deref()).await
-        }
-        SlashCommand::Open {
-            ttl_secs,
-            max_drops,
-        } => {
-            if is_active_pen_pending_delete(state) {
-                let slug = state.active_pen.as_deref().unwrap_or("").to_owned();
-                log_pending_delete_guard(state, &slug);
-                return CommandOutcome::None;
-            }
-            CommandOutcome::OpenDoor {
-                ttl_secs,
-                max_drops,
-            }
-        }
-        SlashCommand::Close { door_id } => CommandOutcome::CloseDoor { door_id },
-        SlashCommand::Quit => {
-            state.should_quit = true;
-            CommandOutcome::Quit
-        }
-    }
-}
-
-/// Consumes `state.pending_confirm`, evaluates `raw_input`, and executes or cancels the action.
-pub async fn execute_pending_confirmation(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    raw_input: &str,
-) -> CommandOutcome {
-    let Some(pending) = state.pending_confirm.take() else {
-        return CommandOutcome::None;
-    };
-    state.confirm_installed_at = None;
-    let decision = evaluate_confirmation(&pending, raw_input);
-    let outcome = match (pending, decision) {
-        (
-            PendingConfirmation::Kick {
-                pen_slug,
-                target_summary,
-                device_pubkeys,
-            },
-            ConfirmAction::Kick { confirmed: true },
-        ) => {
-            let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-                Ok(s) => s,
-                Err(err) => {
-                    state.push_log(
-                        LogLevel::Error,
-                        format_safe_error("Failed opening store", err),
-                    );
-                    state.promote_queued_door_knock_at(std::time::Instant::now());
-                    return CommandOutcome::None;
-                }
-            };
-            let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-                Ok(k) => k,
-                Err(err) => {
-                    state.push_log(
-                        LogLevel::Error,
-                        format_safe_error("Failed opening keychain", err),
-                    );
-                    state.promote_queued_door_knock_at(std::time::Instant::now());
-                    return CommandOutcome::None;
-                }
-            };
-            state.in_flight_commit = Some("kick");
-            let kick_res = kick_devices(
-                &mut store,
-                &keychain,
-                &pen_slug,
-                &device_pubkeys,
-                ctx.allow_insecure_http,
-            )
-            .await;
-            state.in_flight_commit = None;
-            match kick_res {
-                Ok(out) => {
-                    state.push_log(
-                        LogLevel::Ok,
-                        format!(
-                            "Revoked {} device(s) ({}) in pen '{}' (seq={}, new gmk_epoch={}).",
-                            out.revoked_devices.len(),
-                            sanitize_single_line(&target_summary),
-                            sanitize_single_line(&out.pen_slug),
-                            out.entry_seq,
-                            out.gmk_epoch
-                        ),
-                    );
-                    CommandOutcome::RefreshSnapshot
-                }
-                Err(err) => {
-                    state.push_log(LogLevel::Error, format_safe_error("Kick failed", err));
-                    CommandOutcome::RefreshSnapshot
-                }
-            }
-        }
-        (PendingConfirmation::Kick { .. }, ConfirmAction::Kick { confirmed: false }) => {
-            state.push_log(LogLevel::Warn, "Kick canceled.");
-            CommandOutcome::None
-        }
-        (
-            PendingConfirmation::DoorKnock {
-                knock_id,
-                door_id_hex,
-                door_kind,
-                pen_slug,
-                handle,
-                device_name,
-                fingerprint,
-                wants_host,
-                is_owner_own_device,
-                from_live_door,
-                ..
-            },
-            ConfirmAction::DoorKnock { approved, .. },
-        ) => {
-            if approved {
-                if door_kind == DoorKind::JoinPen && is_owner_own_device {
-                    state.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "WARNING: knock for '{}' ({}, {}) uses the owner's handle; host/server role will be forced OFF.",
-                            sanitize_single_line(&handle),
-                            sanitize_single_line(&device_name),
-                            sanitize_single_line(&fingerprint),
-                        ),
-                    );
-                    state.push_log(
-                        LogLevel::Warn,
-                        "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips].",
-                    );
-                    state.install_confirmation(PendingConfirmation::PoboxEscalation {
-                        pen_slug,
-                        knock_id,
-                        door_id_hex,
-                        handle,
-                        device_name,
-                        fingerprint,
-                        required_token: "OWNER-HANDLE",
-                        from_live_door,
-                        backfill_only: false,
-                    });
-                    return CommandOutcome::None;
-                }
-                if door_kind == DoorKind::JoinPen && wants_host {
-                    state.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "Type SERVER to approve server access for '{}' ({}, {}) for 90 days [anything else skips].",
-                            sanitize_single_line(&handle),
-                            sanitize_single_line(&device_name),
-                            sanitize_single_line(&fingerprint),
-                        ),
-                    );
-                    state.install_confirmation(PendingConfirmation::PoboxEscalation {
-                        pen_slug,
-                        knock_id,
-                        door_id_hex,
-                        handle,
-                        device_name,
-                        fingerprint,
-                        required_token: "SERVER",
-                        from_live_door,
-                        backfill_only: false,
-                    });
-                    return CommandOutcome::None;
-                }
-                if from_live_door {
-                    state.push_log(LogLevel::Info, "Approving join request...");
-                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
-                        knock_id,
-                        confirm_server: None,
-                        confirm_owner_handle: false,
-                    })
-                } else {
-                    commit_standalone_door_drop(
-                        state,
-                        ctx,
-                        door_kind,
-                        &pen_slug,
-                        &door_id_hex,
-                        &knock_id,
-                        None,
-                        false,
-                    )
-                    .await
-                }
-            } else {
-                state.push_log(LogLevel::Warn, "Skipped join request.");
-                if from_live_door {
-                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Decline { knock_id })
-                } else {
-                    CommandOutcome::None
-                }
-            }
-        }
-        (
-            PendingConfirmation::PoboxEscalation {
-                pen_slug,
-                knock_id,
-                door_id_hex,
-                handle,
-                device_name,
-                required_token,
-                from_live_door,
-                backfill_only,
-                ..
-            },
-            ConfirmAction::PoboxEscalation { confirmed },
-        ) => {
-            if confirmed {
-                let confirm_server = (required_token == "SERVER").then(|| "SERVER".to_owned());
-                let confirm_owner_handle = required_token == "OWNER-HANDLE";
-                if backfill_only {
-                    state.in_flight_commit = Some("directory backfill");
-                    let res = commit_pobox_join_backfill(
-                        ctx.state_dir,
-                        ctx.allow_insecure_http,
-                        &pen_slug,
-                        &door_id_hex,
-                        &knock_id,
-                        confirm_owner_handle,
-                    )
-                    .await;
-                    state.in_flight_commit = None;
-                    match res {
-                        Ok(Some((h, dn, dir_seq))) => {
-                            state.push_log(
-                                LogLevel::Ok,
-                                format!(
-                                    "Backfilled directory entry for '{}' ({}) (dir_seq={dir_seq}).",
-                                    sanitize_single_line(&h),
-                                    sanitize_single_line(&dn),
-                                ),
-                            );
-                            CommandOutcome::RefreshSnapshot
-                        }
-                        Ok(None) => {
-                            state.push_log(
-                                LogLevel::Info,
-                                format!(
-                                    "Directory entry for '{}' ({}) is already up to date.",
-                                    sanitize_single_line(&handle),
-                                    sanitize_single_line(&device_name),
-                                ),
-                            );
-                            CommandOutcome::RefreshSnapshot
-                        }
-                        Err(err) => {
-                            state.push_log(
-                                LogLevel::Error,
-                                format_safe_error("Directory backfill failed", err),
-                            );
-                            CommandOutcome::None
-                        }
-                    }
-                } else if from_live_door {
-                    state.push_log(LogLevel::Info, "Approving join request...");
-                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
-                        knock_id,
-                        confirm_server,
-                        confirm_owner_handle,
-                    })
-                } else {
-                    commit_standalone_door_drop(
-                        state,
-                        ctx,
-                        DoorKind::JoinPen,
-                        &pen_slug,
-                        &door_id_hex,
-                        &knock_id,
-                        confirm_server.as_deref(),
-                        confirm_owner_handle,
-                    )
-                    .await
-                }
-            } else {
-                state.push_log(
-                    LogLevel::Warn,
-                    format!("Approval skipped (must type {required_token})."),
-                );
-                if from_live_door {
-                    CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Decline { knock_id })
-                } else {
-                    CommandOutcome::None
-                }
-            }
-        }
-        (
-            PendingConfirmation::OwnerDeviceAdd {
-                pen_slug,
-                msg_id_hex,
-                ..
-            },
-            ConfirmAction::OwnerDeviceAdd { confirmed },
-        ) => {
-            if confirmed {
-                state.in_flight_commit = Some("approve");
-                let res = commit_pobox_owner_device_add(
-                    ctx.state_dir,
-                    ctx.allow_insecure_http,
-                    &pen_slug,
-                    &msg_id_hex,
-                )
-                .await;
-                state.in_flight_commit = None;
-                match res {
-                    Ok(OwnerRequestAction::ApprovedAndAcked(approved)) => {
-                        state.push_log(
-                            LogLevel::Ok,
-                            format!(
-                                "Approved device '{}' for '{}' in pen '{}' (seq={}).",
-                                sanitize_single_line(&approved.device_name),
-                                sanitize_single_line(&approved.handle),
-                                sanitize_single_line(&approved.pen_slug),
-                                approved.entry_seq,
-                            ),
-                        );
-                        CommandOutcome::RefreshSnapshot
-                    }
-                    Ok(OwnerRequestAction::BackfilledDirectoryAndAcked {
-                        handle,
-                        device_name,
-                        ..
-                    }) => {
-                        state.push_log(
-                            LogLevel::Ok,
-                            format!(
-                                "Backfilled directory entry for '{}' ({}) and acknowledged.",
-                                sanitize_single_line(&handle),
-                                sanitize_single_line(&device_name),
-                            ),
-                        );
-                        CommandOutcome::RefreshSnapshot
-                    }
-                    Ok(OwnerRequestAction::AutoAckedAlreadyPresent { .. }) => {
-                        state.push_log(
-                            LogLevel::Info,
-                            "Device was already active in pen; acknowledged request.",
-                        );
-                        CommandOutcome::RefreshSnapshot
-                    }
-                    Ok(OwnerRequestAction::AutoAckedRevoked { .. }) => {
-                        state.push_log(
-                            LogLevel::Warn,
-                            "Device was previously revoked; acknowledged request.",
-                        );
-                        CommandOutcome::RefreshSnapshot
-                    }
-                    Err(err) => {
-                        state.push_log(
-                            LogLevel::Error,
-                            format_safe_error("Owner device-add approval failed", err),
-                        );
-                        CommandOutcome::RefreshSnapshot
-                    }
-                }
-            } else {
-                state.push_log(LogLevel::Warn, "Owner device-add request skipped.");
-                CommandOutcome::None
-            }
-        }
-        _ => CommandOutcome::None,
-    };
-    state.promote_queued_door_knock_at(std::time::Instant::now());
-    outcome
+    Ok(())
 }
 
 /// Formats the stderr reconciliation notice printed when `Ctrl-C` interrupts an in-flight
@@ -975,879 +150,269 @@ pub fn format_in_flight_interrupt_warning(op: &str) -> String {
     format!("Interrupted during {op}; run `hogman sync` to reconcile local state.")
 }
 
-fn log_help(state: &mut TuiState) {
-    state.push_log(
-        LogLevel::Info,
-        concat!(
-            "Commands:\n",
-            "  /help                                        Show this command list\n",
-            "  /status                                      Show local pen status (epochs/seq)\n",
-            "  /admin                                       Open admin overlay (Ctrl-A)\n",
-            "  /sync                                        Sync active pen with registry\n",
-            "  /doctor                                      Run diagnostics\n",
-            "  /pen [slug]                                  List pens or switch active pen\n",
-            "  /approve [list | <6-digit-code>]             Review or approve PO Box door drops & device-add requests\n",
-            "  /share [<slug> <target> [--display-name <n>] [--allow-dir-listing]]\n",
-            "  /unshare <slug>                              Remove a hosted share\n",
-            "  /kick <target> [--device <name|hex>]         Revoke a device (requires confirm)\n",
-            "  /open [--for <dur>] [--max-drops <1..=100>]  Open a PO Box door (default 1h, max 7d)\n",
-            "  /close                                       Close the active pen's open PO Box door\n",
-            "  /quit                                        Exit hogman vt100\n",
-            "Keys: Tab/Alt+1-9 switch pen | Ctrl-A admin | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
-        ),
-    );
-}
-
-fn require_active_pen(state: &mut TuiState) -> Option<String> {
-    if let Some(slug) = state.active_pen.clone() {
-        return Some(slug);
+/// Fail-closed mutation guard blocking `o`, `a`, `x`, `n`, `m`, and `s` on `pending_delete`,
+/// `frozen`, `quarantined`, and `pending` (`head_seq == 0`) pens.
+///
+/// Closing a door (`c`) intentionally bypasses this guard so operators can always wipe local
+/// door secrets.
+pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
+    let slug = sanitize_single_line(&pen.pen_slug);
+    let lower = pen.status.to_ascii_lowercase();
+    if lower.starts_with("pending_delete") || lower.starts_with("pending delete") {
+        return Err(format!(
+            "Pen '{slug}' is pending deletion — cancel with `hogman pen cancel-delete {slug}` first."
+        ));
     }
-    state.push_log(
-        LogLevel::Error,
-        "No active pen selected. Run /pen <slug> or initialize a pen first.",
-    );
-    None
-}
-
-fn is_pending_delete_status(status: &str) -> bool {
-    status.eq_ignore_ascii_case("pending delete") || status.eq_ignore_ascii_case("pending_delete")
-}
-
-fn is_active_pen_pending_delete(state: &TuiState) -> bool {
-    let status_pending = state
-        .active_pen_status()
-        .is_some_and(|s| is_pending_delete_status(&s.status));
-    let view_pending = state
-        .active_pen_view()
-        .is_some_and(|v| is_pending_delete_status(&v.status));
-    status_pending || view_pending
-}
-
-fn log_pending_delete_guard(state: &mut TuiState, pen_slug: &str) {
-    let slug = sanitize_single_line(pen_slug);
-    state.push_log(
-        LogLevel::Warn,
-        format!(
-            "Pen '{slug}' is pending deletion; cancel with `hogman pen cancel-delete {slug}` before running this action."
-        ),
-    );
-}
-
-fn require_mutable_active_pen(state: &mut TuiState) -> Option<String> {
-    let slug = require_active_pen(state)?;
-    if is_active_pen_pending_delete(state) {
-        log_pending_delete_guard(state, &slug);
-        return None;
+    if lower.starts_with("frozen") {
+        return Err(format!(
+            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+        ));
     }
-    Some(slug)
+    if lower.starts_with("quarantined") {
+        return Err(format!(
+            "Pen '{slug}' is quarantined — recover with `hogman recover --pen {slug}` before mutating."
+        ));
+    }
+    if lower == "pending" || pen.head_seq == 0 {
+        return Err(format!(
+            "Pen '{slug}' is pending initial approval (seq=0) — wait for approval and sync first."
+        ));
+    }
+    if lower != "active" {
+        return Err(format!(
+            "Pen '{slug}' is not active (status: {}) — mutations blocked.",
+            sanitize_single_line(&pen.status)
+        ));
+    }
+    Ok(())
 }
 
-async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
-    let Some(pen_slug) = require_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    state.push_log(
-        LogLevel::Info,
-        format!("Syncing pen '{}'...", sanitize_single_line(&pen_slug)),
-    );
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
+/// Evaluates an operator's typed confirmation input for a security/destructive modal strictly
+/// fail-closed:
+/// - `ApproveKnock` / `ApproveOwnerDeviceAdd` / `RemoveShare`: typed `y`/`yes` (case-insensitive)
+///   confirms; `n`/`no` declines (for approval modals); anything else (including empty) is invalid.
+/// - `ApproveBackfill`: requires exact case-sensitive `OWNER-HANDLE` on owner-handle collisions,
+///   or typed `y`/`yes` otherwise; `n`/`no` declines.
+/// - `ApproveEscalation`: requires exact case-sensitive `SERVER` or `OWNER-HANDLE`; `n`/`no`
+///   declines.
+/// - `KickDevice`: requires exact case-sensitive `KICK` when `require_exact_kick` (`[SRV]` or
+///   secondary owner-handle), or typed `y`/`yes`/`KICK` for personal non-owner-handle devices.
+pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> ModalConfirmDecision {
+    let trimmed = raw_input.trim();
+    match modal {
+        ModalState::ApproveKnock { .. } => {
+            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
+            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                ModalConfirmDecision::Declined
+            } else {
+                ModalConfirmDecision::Invalid(
+                    "Type y to approve or n to decline (bare Enter never approves).".to_owned(),
+                )
+            }
+        }
+        ModalState::ApproveEscalation { required_token, .. } => {
+            if trimmed == *required_token {
+                ModalConfirmDecision::Confirmed
+            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                ModalConfirmDecision::Declined
+            } else {
+                ModalConfirmDecision::Invalid(format!(
+                    "Must match exact case-sensitive token: {required_token} (or type n to decline)."
+                ))
+            }
+        }
+        ModalState::ApproveOwnerDeviceAdd { .. } => {
+            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
+            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                ModalConfirmDecision::Declined
+            } else {
+                ModalConfirmDecision::Invalid("Type y to approve or n to skip.".to_owned())
+            }
+        }
+        ModalState::ApproveBackfill {
+            is_owner_handle_collision,
+            ..
+        } => {
+            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                ModalConfirmDecision::Declined
+            } else if *is_owner_handle_collision {
+                if trimmed == "OWNER-HANDLE" {
+                    ModalConfirmDecision::Confirmed
+                } else {
+                    ModalConfirmDecision::Invalid(
+                        "Owner-handle collision requires exact case-sensitive OWNER-HANDLE (or n to skip)."
+                            .to_owned(),
+                    )
+                }
+            } else if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
+            } else {
+                ModalConfirmDecision::Invalid(
+                    "Type y to backfill directory or n to skip.".to_owned(),
+                )
+            }
+        }
+        ModalState::KickDevice {
+            require_exact_kick, ..
+        } => {
+            if *require_exact_kick {
+                if trimmed == "KICK" {
+                    ModalConfirmDecision::Confirmed
+                } else {
+                    ModalConfirmDecision::Invalid(
+                        "Server or owner-handle devices require exact case-sensitive KICK (Esc cancels)."
+                            .to_owned(),
+                    )
+                }
+            } else if trimmed == "KICK"
+                || trimmed.eq_ignore_ascii_case("y")
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                ModalConfirmDecision::Confirmed
+            } else {
+                ModalConfirmDecision::Invalid("Type y or KICK to revoke (Esc cancels).".to_owned())
+            }
+        }
+        ModalState::RemoveShare { .. } => {
+            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
+            } else {
+                ModalConfirmDecision::Invalid(
+                    "Type y + Enter to remove share (Esc cancels).".to_owned(),
+                )
+            }
+        }
+        _ => ModalConfirmDecision::Invalid("Not a confirmation modal.".to_owned()),
+    }
+}
+
+/// Revokes a single device identified by its exact 64-hex Ed25519 public key.
+///
+/// Refuses to kick the local active owner device with `hogman recover` guidance.
+pub async fn execute_kick_device(
+    ctx: CommandContext,
+    pen_slug: String,
+    device_pubkey_hex: String,
+    target_summary: String,
+) -> ActionReport {
+    let device_pk = match Ed25519PublicKey::from_hex(device_pubkey_hex.trim()) {
+        Ok(pk) => pk,
         Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
+            return ActionReport::error(
+                "Invalid device public key",
+                format_safe_error("Invalid device public key", err),
             );
-            return CommandOutcome::None;
         }
     };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
         Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
+            return ActionReport::error(
+                "Pen not found",
+                format_safe_error("Kick lookup failed", err),
             );
-            return CommandOutcome::None;
         }
     };
-    match sync_pen_once(
+    if device_pk == rec.device_pubkey {
+        let msg = "Cannot kick this active owner device — use hogman recover";
+        return ActionReport::error(msg, msg);
+    }
+
+    match kick_devices(
         &mut store,
         &keychain,
         &pen_slug,
-        None,
-        false,
+        &[device_pk],
         ctx.allow_insecure_http,
     )
     .await
     {
         Ok(out) => {
-            if out.pending_delete {
-                let slug = sanitize_single_line(&out.pen_slug);
-                state.push_log(
-                    LogLevel::Warn,
-                    format!(
-                        "Pen '{slug}' is pending deletion (seq={}). Cancel within 72 hours with `hogman pen cancel-delete {slug}`.",
-                        out.head_seq
-                    ),
-                );
-            } else {
-                let slug = sanitize_single_line(&out.pen_slug);
-                state.push_log(
+            let msg = format!(
+                "Revoked {} in pen '{}' (seq={}, new gmk_epoch={}).",
+                sanitize_single_line(&target_summary),
+                sanitize_single_line(&out.pen_slug),
+                out.entry_seq,
+                out.gmk_epoch
+            );
+            ActionReport {
+                logs: vec![(LogLevel::Ok, msg)],
+                toast: Some((
                     LogLevel::Ok,
                     format!(
-                        "Synced '{slug}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
-                        out.head_seq, out.owner_epoch, out.gmk_epoch, out.directory_seq
+                        "Kicked {} (GMK epoch {})",
+                        sanitize_single_line(&target_summary),
+                        out.gmk_epoch
                     ),
-                );
-                if out.self_revokes_since_gmk_rotation > 0 {
-                    state.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "{} device(s) left '{slug}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {slug} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
-                            out.self_revokes_since_gmk_rotation, out.gmk_epoch
-                        ),
-                    );
-                }
+                )),
+                refresh_snapshot: true,
+                ..ActionReport::default()
             }
-            CommandOutcome::RefreshSnapshot
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format_safe_error("Sync failed", err));
-            CommandOutcome::None
-        }
-    }
-}
-
-async fn execute_doctor(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
-    let sock_path = ctx
-        .config
-        .socket
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| ctx.state_dir.join("daemon.sock"));
-    let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
-        (
-            Some(ServiceEnv::from_system(ctx.state_dir.to_path_buf())),
-            Some(BrowserSetupEnv::from_system(ctx.state_dir.to_path_buf())),
-        )
-    } else {
-        (None, None)
-    };
-    let report = run_doctor(&DoctorConfig {
-        daemon_socket_path: Some(sock_path),
-        state_dir: Some(ctx.state_dir.to_path_buf()),
-        service_env,
-        browser_setup_env,
-        allow_insecure_http: ctx.allow_insecure_http,
-        ..DoctorConfig::default()
-    })
-    .await;
-
-    for check in &report.checks {
-        let (tag, level) = match check.status {
-            CheckStatus::Pass => ("[PASS]", LogLevel::Ok),
-            CheckStatus::Warn => ("[WARN]", LogLevel::Warn),
-            CheckStatus::Fail => ("[FAIL]", LogLevel::Error),
-        };
-        state.push_log(
-            level,
-            format!(
-                "{tag} {}: {}",
-                sanitize_single_line(&check.name),
-                sanitize_single_line(&check.detail)
-            ),
-        );
-        if let Some(ref fix) = check.remediation {
-            state.push_log(
-                LogLevel::Info,
-                format!("       fix: {}", sanitize_single_line(fix)),
-            );
-        }
-    }
-    CommandOutcome::None
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn commit_standalone_door_drop(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    door_kind: DoorKind,
-    pen_slug: &str,
-    door_id_hex: &str,
-    knock_id: &str,
-    confirm_server: Option<&str>,
-    confirm_owner_handle: bool,
-) -> CommandOutcome {
-    match door_kind {
-        DoorKind::JoinPen => {
-            state.in_flight_commit = Some("approve");
-            let res = commit_pobox_join_approval(
-                ctx.state_dir,
-                ctx.allow_insecure_http,
-                pen_slug,
-                door_id_hex,
-                knock_id,
-                confirm_server,
-                confirm_owner_handle,
-            )
-            .await;
-            state.in_flight_commit = None;
-            match res {
-                Ok((approved, door_closed)) => {
-                    let role = if approved.is_host {
-                        "SERVER"
-                    } else {
-                        "personal"
-                    };
-                    state.push_log(
-                        LogLevel::Ok,
-                        format!(
-                            "Approved '{}' ({}, {role}) in pen '{}' (seq={}).",
-                            sanitize_single_line(&approved.handle),
-                            sanitize_single_line(&approved.device_name),
-                            sanitize_single_line(&approved.pen_slug),
-                            approved.entry_seq,
-                        ),
-                    );
-                    if door_closed {
-                        if state
-                            .active_door
-                            .as_ref()
-                            .is_some_and(|d| d.window_id_hex == door_id_hex)
-                        {
-                            state.active_door = None;
-                        }
-                        state.push_log(LogLevel::Info, "Door auto-closed (max_drops reached).");
-                    }
-                    CommandOutcome::RefreshSnapshot
-                }
-                Err(err) => {
-                    state.push_log(LogLevel::Error, format_safe_error("Approval failed", err));
-                    CommandOutcome::RefreshSnapshot
-                }
-            }
-        }
-        DoorKind::AddOwnDevice => {
-            state.in_flight_commit = Some("device-add");
-            let res = commit_pobox_add_own_forward(
-                ctx.state_dir,
-                ctx.allow_insecure_http,
-                pen_slug,
-                door_id_hex,
-                knock_id,
-            )
-            .await;
-            state.in_flight_commit = None;
-            match res {
-                Ok(out) => {
-                    state.push_log(
-                        LogLevel::Ok,
-                        format!(
-                            "Forwarded device-add request for '{}' in pen '{}' to pen owner{}.",
-                            sanitize_single_line(&out.device_name),
-                            sanitize_single_line(pen_slug),
-                            if out.door_closed {
-                                " (door closed)"
-                            } else {
-                                ""
-                            },
-                        ),
-                    );
-                    if state
-                        .active_door
-                        .as_ref()
-                        .is_some_and(|d| d.window_id_hex == door_id_hex)
-                    {
-                        state.active_door = None;
-                    }
-                    CommandOutcome::RefreshSnapshot
-                }
-                Err(err) => {
-                    state.push_log(
-                        LogLevel::Error,
-                        format_safe_error("Device-add forward failed", err),
-                    );
-                    CommandOutcome::RefreshSnapshot
-                }
+            let msg = format_safe_error("Kick failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                refresh_snapshot: true,
+                ..ActionReport::default()
             }
         }
     }
 }
 
-async fn execute_approve_list(state: &mut TuiState, ctx: &CommandContext<'_>) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let inspected = match inspect_pen_pending_approvals(
-        ctx.state_dir,
-        ctx.allow_insecure_http,
-        &pen_slug,
-        false,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed loading pending approvals", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-
-    let total =
-        inspected.join_drops.len() + inspected.add_own_drops.len() + inspected.owner_requests.len();
-    state
-        .snapshot
-        .pending_approvals_by_pen
-        .insert(inspected.pen_slug.clone(), total);
-
-    for note in &inspected.auto_handled_notes {
-        state.push_log(LogLevel::Warn, note);
-    }
-    if inspected.invalid_owner_requests > 0 {
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "Skipped {} invalid/unverified owner-lane envelope(s).",
-                inspected.invalid_owner_requests
-            ),
-        );
-    }
-
-    if total == 0 {
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "No pending PO Box door drops or device-add requests for pen '{}'.",
-                sanitize_single_line(&inspected.pen_slug)
-            ),
-        );
-        return CommandOutcome::None;
-    }
-
-    state.push_log(
-        LogLevel::Info,
-        format!(
-            "Pending PO Box approvals for '{}' ({total}):",
-            sanitize_single_line(&inspected.pen_slug)
-        ),
-    );
-    for item in &inspected.join_drops {
-        let role = if item.drop.knock.wants_host && !item.is_owner_handle_collision {
-            "SERVER"
-        } else {
-            "personal"
-        };
-        let suffix = if item.needs_backfill_only {
-            " [directory backfill]"
-        } else if item.is_owner_handle_collision {
-            " [OWNER-HANDLE warning]"
-        } else {
-            ""
-        };
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  [JoinPen] {} / {} ({role}, {}, code={}) door={}{suffix}",
-                sanitize_single_line(&item.drop.knock.handle),
-                sanitize_single_line(&item.drop.knock.device_name),
-                sanitize_single_line(&item.drop.fingerprint),
-                sanitize_single_line(&item.drop.sas),
-                sanitize_single_line(&item.door_id_hex),
-            ),
-        );
-    }
-    for item in &inspected.add_own_drops {
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  [AddOwnDevice] {} ({}, code={}) door={}",
-                sanitize_single_line(&item.drop.knock.device_name),
-                sanitize_single_line(&item.drop.fingerprint),
-                sanitize_single_line(&item.drop.sas),
-                sanitize_single_line(&item.door_id_hex),
-            ),
-        );
-    }
-    for req in &inspected.owner_requests {
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  [DeviceAdd] {} / {} (via {}, {})",
-                sanitize_single_line(&req.authoritative_handle),
-                sanitize_single_line(&req.knock.device_name),
-                sanitize_single_line(&req.requester_device_name),
-                sanitize_single_line(&req.fingerprint),
-            ),
-        );
-    }
-    state.push_log(
-        LogLevel::Info,
-        "Run `/approve` to review interactively, or `/approve <6-digit-code>` for a door drop.",
-    );
-    CommandOutcome::None
-}
-
-async fn execute_approve_interactive(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let inspected = match inspect_pen_pending_approvals(
-        ctx.state_dir,
-        ctx.allow_insecure_http,
-        &pen_slug,
-        true,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed loading pending approvals", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-
-    for note in &inspected.auto_handled_notes {
-        state.push_log(LogLevel::Ok, note);
-    }
-
-    let total =
-        inspected.join_drops.len() + inspected.add_own_drops.len() + inspected.owner_requests.len();
-    state
-        .snapshot
-        .pending_approvals_by_pen
-        .insert(inspected.pen_slug.clone(), total);
-
-    if let Some(first) = inspected.join_drops.first() {
-        if first.needs_backfill_only {
-            state.push_log(
-                LogLevel::Warn,
-                format!(
-                    "WARNING: backfilling directory entry for '{}' ({}, {}) uses the owner's handle; host/server role must be OFF.",
-                    sanitize_single_line(&first.drop.knock.handle),
-                    sanitize_single_line(&first.drop.knock.device_name),
-                    sanitize_single_line(&first.drop.fingerprint),
-                ),
-            );
-            state.push_log(
-                LogLevel::Warn,
-                "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips].",
-            );
-            state.install_confirmation(PendingConfirmation::PoboxEscalation {
-                pen_slug: inspected.pen_slug,
-                knock_id: first.knock_id.clone(),
-                door_id_hex: first.door_id_hex.clone(),
-                handle: first.drop.knock.handle.clone(),
-                device_name: first.drop.knock.device_name.clone(),
-                fingerprint: first.drop.fingerprint.clone(),
-                required_token: "OWNER-HANDLE",
-                from_live_door: false,
-                backfill_only: true,
-            });
-            return CommandOutcome::None;
-        }
-        let role_tag = if first.drop.knock.wants_host && !first.is_owner_handle_collision {
-            " [SERVER]"
-        } else {
-            ""
-        };
-        state.push_blank_line();
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "Join request on '{}':",
-                sanitize_single_line(&inspected.pen_slug),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  Device:  {} / {}{role_tag}",
-                sanitize_single_line(&first.drop.knock.handle),
-                sanitize_single_line(&first.drop.knock.device_name),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  Key ID:  {}",
-                sanitize_single_line(&first.drop.fingerprint)
-            ),
-        );
-        state.push_log(
-            LogLevel::Warn,
-            format!("  Code:    {}", sanitize_single_line(&first.drop.sas)),
-        );
-        state.push_log(
-            LogLevel::Info,
-            "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
-        );
-        state.install_confirmation(PendingConfirmation::DoorKnock {
-            knock_id: first.knock_id.clone(),
-            door_id_hex: first.door_id_hex.clone(),
-            door_kind: DoorKind::JoinPen,
-            pen_slug: inspected.pen_slug.clone(),
-            handle: first.drop.knock.handle.clone(),
-            device_name: first.drop.knock.device_name.clone(),
-            fingerprint: first.drop.fingerprint.clone(),
-            wants_host: first.drop.knock.wants_host && !first.is_owner_handle_collision,
-            sas_code: first.drop.sas.clone(),
-            is_owner_own_device: first.is_owner_handle_collision,
-            from_live_door: false,
-        });
-        if total > 1 {
-            state.push_log(
-                LogLevel::Info,
-                format!(
-                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
-                    total - 1
-                ),
-            );
-        }
-        return CommandOutcome::None;
-    }
-
-    if let Some(first) = inspected.add_own_drops.first() {
-        state.push_blank_line();
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "Add-own-device request on '{}':",
-                sanitize_single_line(&inspected.pen_slug),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  Device:  {}",
-                sanitize_single_line(&first.drop.knock.device_name),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  Key ID:  {}",
-                sanitize_single_line(&first.drop.fingerprint)
-            ),
-        );
-        state.push_log(
-            LogLevel::Warn,
-            format!("  Code:    {}", sanitize_single_line(&first.drop.sas)),
-        );
-        state.push_log(
-            LogLevel::Info,
-            "  Action:  Verify this matches your new device — type y to forward to owner (n to skip)",
-        );
-        state.install_confirmation(PendingConfirmation::DoorKnock {
-            knock_id: first.knock_id.clone(),
-            door_id_hex: first.door_id_hex.clone(),
-            door_kind: DoorKind::AddOwnDevice,
-            pen_slug: inspected.pen_slug.clone(),
-            handle: first.drop.knock.handle.clone(),
-            device_name: first.drop.knock.device_name.clone(),
-            fingerprint: first.drop.fingerprint.clone(),
-            wants_host: false,
-            sas_code: first.drop.sas.clone(),
-            is_owner_own_device: false,
-            from_live_door: false,
-        });
-        if total > 1 {
-            state.push_log(
-                LogLevel::Info,
-                format!(
-                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
-                    total - 1
-                ),
-            );
-        }
-        return CommandOutcome::None;
-    }
-
-    if let Some(req) = inspected.owner_requests.first() {
-        state.push_blank_line();
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "Device-add request on '{}':",
-                sanitize_single_line(&inspected.pen_slug),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!(
-                "  Device:  {} / {} (via {})",
-                sanitize_single_line(&req.authoritative_handle),
-                sanitize_single_line(&req.knock.device_name),
-                sanitize_single_line(&req.requester_device_name),
-            ),
-        );
-        state.push_log(
-            LogLevel::Info,
-            format!("  Key ID:  {}", sanitize_single_line(&req.fingerprint)),
-        );
-        state.push_log(
-            LogLevel::Info,
-            "  Action:  Type y/yes to approve this device (anything else skips)",
-        );
-        state.install_confirmation(PendingConfirmation::OwnerDeviceAdd {
-            pen_slug: inspected.pen_slug,
-            msg_id_hex: hex::encode(req.msg_id),
-            authoritative_handle: req.authoritative_handle.clone(),
-            requester_device_name: req.requester_device_name.clone(),
-            new_device_name: req.knock.device_name.clone(),
-            fingerprint: req.fingerprint.clone(),
-        });
-        if total > 1 {
-            state.push_log(
-                LogLevel::Info,
-                format!(
-                    "({} more pending approval(s) remain — run `/approve` again after this prompt.)",
-                    total - 1
-                ),
-            );
-        }
-        return CommandOutcome::None;
-    }
-
-    state.push_log(
-        LogLevel::Info,
-        format!(
-            "No pending join or device-add requests for pen '{}'.",
-            sanitize_single_line(&inspected.pen_slug)
-        ),
-    );
-    if !inspected.auto_handled_notes.is_empty() {
-        CommandOutcome::RefreshSnapshot
-    } else {
-        CommandOutcome::None
-    }
-}
-
-async fn execute_approve_by_code(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    verify_code: &str,
-) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let inspected = match inspect_pen_pending_approvals(
-        ctx.state_dir,
-        ctx.allow_insecure_http,
-        &pen_slug,
-        true,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed loading pending approvals", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-
-    if let Some(matched) = inspected
-        .join_drops
-        .iter()
-        .find(|d| !d.needs_backfill_only && verify_typed_sas(&d.drop.sas, verify_code))
-    {
-        if matched.is_owner_handle_collision {
-            state.push_log(
-                LogLevel::Warn,
-                format!(
-                    "WARNING: knock for '{}' ({}, {}) uses the owner's handle; host/server role will be forced OFF.",
-                    sanitize_single_line(&matched.drop.knock.handle),
-                    sanitize_single_line(&matched.drop.knock.device_name),
-                    sanitize_single_line(&matched.drop.fingerprint),
-                ),
-            );
-            state.push_log(
-                LogLevel::Warn,
-                "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips].",
-            );
-            state.install_confirmation(PendingConfirmation::PoboxEscalation {
-                pen_slug: inspected.pen_slug,
-                knock_id: matched.knock_id.clone(),
-                door_id_hex: matched.door_id_hex.clone(),
-                handle: matched.drop.knock.handle.clone(),
-                device_name: matched.drop.knock.device_name.clone(),
-                fingerprint: matched.drop.fingerprint.clone(),
-                required_token: "OWNER-HANDLE",
-                from_live_door: false,
-                backfill_only: false,
-            });
-            return CommandOutcome::None;
-        }
-        if matched.drop.knock.wants_host {
-            state.push_log(
-                LogLevel::Warn,
-                format!(
-                    "Type SERVER to approve server access for '{}' ({}, {}) for 90 days [anything else skips].",
-                    sanitize_single_line(&matched.drop.knock.handle),
-                    sanitize_single_line(&matched.drop.knock.device_name),
-                    sanitize_single_line(&matched.drop.fingerprint),
-                ),
-            );
-            state.install_confirmation(PendingConfirmation::PoboxEscalation {
-                pen_slug: inspected.pen_slug,
-                knock_id: matched.knock_id.clone(),
-                door_id_hex: matched.door_id_hex.clone(),
-                handle: matched.drop.knock.handle.clone(),
-                device_name: matched.drop.knock.device_name.clone(),
-                fingerprint: matched.drop.fingerprint.clone(),
-                required_token: "SERVER",
-                from_live_door: false,
-                backfill_only: false,
-            });
-            return CommandOutcome::None;
-        }
-        return commit_standalone_door_drop(
-            state,
-            ctx,
-            DoorKind::JoinPen,
-            &inspected.pen_slug,
-            &matched.door_id_hex,
-            &matched.knock_id,
-            None,
-            false,
-        )
-        .await;
-    }
-
-    if let Some(matched) = inspected
-        .add_own_drops
-        .iter()
-        .find(|d| verify_typed_sas(&d.drop.sas, verify_code))
-    {
-        return commit_standalone_door_drop(
-            state,
-            ctx,
-            DoorKind::AddOwnDevice,
-            &inspected.pen_slug,
-            &matched.door_id_hex,
-            &matched.knock_id,
-            None,
-            false,
-        )
-        .await;
-    }
-
-    state.push_log(
-        LogLevel::Error,
-        format!(
-            "No pending door drop in '{}' matched that 6-digit verification code. Run `/approve list` to inspect pending drops.",
-            sanitize_single_line(&inspected.pen_slug)
-        ),
-    );
-    CommandOutcome::None
-}
-
-fn execute_share_list(state: &mut TuiState) {
-    let Some(pen) = state.active_pen_view() else {
-        if let Some(ref err) = state.snapshot.state_error {
-            state.push_log(
-                LogLevel::Error,
-                format!(
-                    "Cannot list shares because local state failed to load: {}. Run /doctor or `hogman doctor`.",
-                    sanitize_single_line(err)
-                ),
-            );
-        } else {
-            state.push_log(LogLevel::Info, "No active pen selected.");
-        }
-        return;
-    };
-    let pen_slug = sanitize_single_line(&pen.pen_slug);
-    if pen.shares.is_empty() {
-        state.push_log(
-            LogLevel::Info,
-            format!("No shares published in pen '{pen_slug}'."),
-        );
-        return;
-    }
-    let header = format!("Shares in '{pen_slug}' ({}):", pen.shares.len());
-    let rows: Vec<String> = pen
-        .shares
-        .iter()
-        .map(|share| {
-            let cert = share
-                .cert_status
-                .as_deref()
-                .map(sanitize_single_line)
-                .unwrap_or_else(|| "—".to_owned());
-            format!(
-                "  {} ({}) -> {} [cert: {cert}]",
-                sanitize_single_line(&share.share_slug),
-                sanitize_single_line(&share.display_name),
-                sanitize_single_line(&share.fqdn)
-            )
-        })
-        .collect();
-    state.push_log(LogLevel::Info, header);
-    for row in rows {
-        state.push_log(LogLevel::Info, row);
-    }
-}
-
-async fn execute_share_publish(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
+/// Publishes a new local share on the active host (`slug`, `target`, optional `display_name`).
+///
+/// Drops the dead `allow_dir_listing` flag and fails closed if this device is not an active host.
+pub async fn execute_share_publish(
+    ctx: CommandContext,
+    pen_slug: String,
     slug: String,
     raw_target: String,
     display_name: Option<String>,
-    allow_dir_listing: bool,
-) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
+) -> ActionReport {
+    let target =
+        match crate::cli::share::infer_publish_target(&raw_target, None, None, false, false, false)
+        {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = format_safe_error("Invalid share target", err);
+                return ActionReport::error(msg.clone(), msg);
+            }
+        };
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
-    let target = match crate::cli::share::infer_publish_target(
-        &raw_target,
-        None,
-        None,
-        allow_dir_listing,
-        false,
-        false,
-    ) {
-        Ok(t) => t,
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
         Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Invalid share target", err),
-            );
-            return CommandOutcome::None;
+            let msg = format_safe_error("Pen lookup failed", err);
+            return ActionReport::error(msg.clone(), msg);
         }
     };
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
+    let is_local_host = store
+        .load_pen_authority_log(&rec.group_id)
+        .ok()
+        .flatten()
+        .is_some_and(|st| st.is_host_active(&rec.device_pubkey));
+    if !is_local_host {
+        let msg = format!(
+            "This device is not an active host server for '{}' — publish shares from a host device.",
+            sanitize_single_line(&pen_slug)
+        );
+        return ActionReport::error(msg.clone(), msg);
+    }
+
+    let clean_display = display_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let pen_target = PenTarget { pen_slug };
     match publish_host_share(
         &mut store,
@@ -1856,7 +421,7 @@ async fn execute_share_publish(
             pen_target,
             slug,
             target,
-            display_name,
+            display_name: clean_display,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -1867,53 +432,40 @@ async fn execute_share_publish(
     .await
     {
         Ok(out) => {
-            state.push_log(
-                LogLevel::Ok,
-                format!(
-                    "Published '{}' -> {} (seq={}, synced={}, hostd_signaled={}).",
-                    sanitize_single_line(&out.slug),
-                    sanitize_single_line(&out.url),
-                    out.shares_seq,
-                    out.registry_synced,
-                    out.hostd_signaled
-                ),
+            let log_msg = format!(
+                "Published '{}' -> {} (seq={}, synced={}, hostd_signaled={}).",
+                sanitize_single_line(&out.slug),
+                sanitize_single_line(&out.url),
+                out.shares_seq,
+                out.registry_synced,
+                out.hostd_signaled
             );
-            CommandOutcome::RefreshSnapshot
+            ActionReport {
+                logs: vec![(LogLevel::Ok, log_msg)],
+                toast: Some((
+                    LogLevel::Ok,
+                    format!("Published {}", sanitize_single_line(&out.url)),
+                )),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format_safe_error("Share failed", err));
-            CommandOutcome::None
+            let msg = format_safe_error("Share publish failed", err);
+            ActionReport::error(msg.clone(), msg)
         }
     }
 }
 
-async fn execute_unshare(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
+/// Removes a locally hosted share on this device.
+pub async fn execute_share_remove(
+    ctx: CommandContext,
+    pen_slug: String,
     slug: String,
-) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
-    };
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
-            );
-            return CommandOutcome::None;
-        }
+) -> ActionReport {
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
     let pen_target = PenTarget { pen_slug };
     match remove_host_share(
@@ -1929,175 +481,940 @@ async fn execute_unshare(
     .await
     {
         Ok(out) => {
-            state.push_log(
-                LogLevel::Ok,
-                format!(
-                    "Unshared '{}' ({}) (seq={}, synced={}, hostd_signaled={}).",
-                    sanitize_single_line(&out.slug),
-                    sanitize_single_line(&out.fqdn),
-                    out.shares_seq,
-                    out.registry_synced,
-                    out.hostd_signaled
-                ),
+            let log_msg = format!(
+                "Removed share '{}' ({}) (seq={}, synced={}, hostd_signaled={}).",
+                sanitize_single_line(&out.slug),
+                sanitize_single_line(&out.fqdn),
+                out.shares_seq,
+                out.registry_synced,
+                out.hostd_signaled
             );
-            CommandOutcome::RefreshSnapshot
+            ActionReport {
+                logs: vec![(LogLevel::Ok, log_msg)],
+                toast: Some((
+                    LogLevel::Ok,
+                    format!("Removed share '{}'", sanitize_single_line(&out.slug)),
+                )),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
         }
         Err(err) => {
-            state.push_log(LogLevel::Error, format_safe_error("Unshare failed", err));
-            CommandOutcome::None
+            let msg = format_safe_error("Remove share failed", err);
+            ActionReport::error(msg.clone(), msg)
         }
     }
 }
 
-async fn execute_kick_prepare(
-    state: &mut TuiState,
-    ctx: &CommandContext<'_>,
-    target: &str,
-    device_narrow: Option<&str>,
-) -> CommandOutcome {
-    let Some(pen_slug) = require_mutable_active_pen(state) else {
-        return CommandOutcome::None;
+/// Syncs active pen authority + local PO Box inbox + pending approvals (`auto_handle_recovery = true`).
+pub async fn execute_sync_pen(ctx: CommandContext, pen_slug: String) -> ActionReport {
+    let mut report = ActionReport {
+        refresh_snapshot: true,
+        ..ActionReport::default()
     };
-    let mut store = match ClientStore::open(ctx.state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening store", err),
-            );
-            return CommandOutcome::None;
-        }
+
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
     };
-    let keychain = match LocalFileKeychain::open(ctx.state_dir.join("keys")) {
-        Ok(k) => k,
-        Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Failed opening keychain", err),
-            );
-            return CommandOutcome::None;
-        }
-    };
-    let (resolved, owner_device_pk, _owner_handle) = match prepare_kick_targets_with_owner_info(
+
+    let is_pending_delete = match sync_pen_once(
         &mut store,
         &keychain,
         &pen_slug,
-        target,
+        None,
+        false,
         ctx.allow_insecure_http,
     )
     .await
     {
-        Ok(triple) => triple,
+        Ok(out) => {
+            let slug = sanitize_single_line(&out.pen_slug);
+            if out.pending_delete {
+                let msg = format!(
+                    "Pen '{slug}' is pending deletion (seq={}). Cancel within 72h with `hogman pen cancel-delete {slug}`.",
+                    out.head_seq
+                );
+                report.logs.push((LogLevel::Warn, msg));
+                report.toast = Some((
+                    LogLevel::Warn,
+                    format!("Synced '{slug}' (PENDING DELETE, seq={})", out.head_seq),
+                ));
+            } else {
+                report.logs.push((
+                    LogLevel::Ok,
+                    format!(
+                        "Synced '{slug}': seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}.",
+                        out.head_seq, out.owner_epoch, out.gmk_epoch, out.directory_seq
+                    ),
+                ));
+                if out.self_revokes_since_gmk_rotation > 0 {
+                    report.logs.push((
+                        LogLevel::Warn,
+                        format!(
+                            "{} device(s) left '{slug}' since last GMK rotation (gmk_epoch={}).",
+                            out.self_revokes_since_gmk_rotation, out.gmk_epoch
+                        ),
+                    ));
+                }
+                report.toast = Some((
+                    LogLevel::Ok,
+                    format!("Synced '{slug}' (seq={})", out.head_seq),
+                ));
+            }
+            out.pending_delete
+        }
         Err(err) => {
-            state.push_log(
-                LogLevel::Error,
-                format_safe_error("Kick lookup failed", err),
-            );
-            return CommandOutcome::None;
+            let msg = format_safe_error("Sync failed", err);
+            return ActionReport::error(msg.clone(), msg);
         }
     };
 
-    let mut candidates: Vec<ResolvedDeviceCandidate> = match resolved {
-        ResolvedDeviceMatch::ExactPubkey(c) | ResolvedDeviceMatch::UniqueDeviceName(c) => vec![c],
-        ResolvedDeviceMatch::Handle { devices, .. } => devices,
-        ResolvedDeviceMatch::Ambiguous(cands) => {
-            state.push_log(
-                LogLevel::Warn,
-                format!(
-                    "Target '{}' matched {} devices; pass --device <name|hex> or exact 64-hex pubkey.",
-                    sanitize_single_line(target),
-                    cands.len()
-                ),
-            );
-            return CommandOutcome::None;
-        }
-    };
+    if !is_pending_delete {
+        let inbox_res = execute_sync_inbox(ctx.clone(), pen_slug.clone()).await;
+        report.logs.extend(inbox_res.logs);
 
-    if let Some(selector) = device_narrow {
-        let lower = selector.trim().to_ascii_lowercase();
-        let is_hex =
-            (16..=64).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit());
-        candidates.retain(|c| {
-            (is_hex && c.device_pubkey.to_hex().starts_with(&lower))
-                || c.device_name
-                    .as_deref()
-                    .is_some_and(|dn| dn.eq_ignore_ascii_case(selector.trim()))
-        });
+        let approvals_res = execute_refresh_approvals(ctx, pen_slug, true).await;
+        report.logs.extend(approvals_res.logs);
+        report.updated_approvals = approvals_res.updated_approvals;
     }
 
-    if candidates.is_empty() {
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "No revocable device matched '{}'.",
-                sanitize_single_line(target)
-            ),
-        );
-        return CommandOutcome::None;
-    }
-    if candidates.len() > 1 {
-        state.push_log(
-            LogLevel::Warn,
-            format!(
-                "Multiple devices matched '{}'; narrow with --device <name|hex>:",
-                sanitize_single_line(target)
-            ),
-        );
-        for c in &candidates {
-            let dn = c
-                .device_name
-                .as_deref()
-                .map(|raw| {
-                    sanitize_single_line(&format_device_name_for_render(raw, &c.device_pubkey))
-                })
-                .unwrap_or_else(|| "<unknown>".to_owned());
-            state.push_log(
-                LogLevel::Info,
-                format!(
-                    "  {} | {} | {}",
-                    sanitize_single_line(c.handle.as_deref().unwrap_or("?")),
-                    dn,
-                    sanitize_single_line(&c.fingerprint)
-                ),
-            );
-        }
-        return CommandOutcome::None;
-    }
-    let chosen = &candidates[0];
-    if chosen.device_pubkey == owner_device_pk {
-        state.push_log(
-            LogLevel::Error,
-            "Cannot kick the active owner device; use `hogman recover` to rotate owner keys.",
-        );
-        return CommandOutcome::None;
-    }
-    let dev_display = chosen
-        .device_name
+    report
+}
+
+/// Runs `hogman doctor` diagnostics and returns formatted lines for `Activity`.
+pub async fn execute_doctor(ctx: CommandContext) -> ActionReport {
+    let sock_path = ctx
+        .config
+        .socket
         .as_deref()
-        .map(|raw| sanitize_single_line(&format_device_name_for_render(raw, &chosen.device_pubkey)))
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let summary = format!(
-        "{} / {} ({}, {})",
-        sanitize_single_line(chosen.handle.as_deref().unwrap_or("<unknown>")),
-        dev_display,
-        sanitize_single_line(chosen.role_label()),
-        sanitize_single_line(&chosen.fingerprint)
-    );
-    state.push_log(
-        LogLevel::Warn,
-        format!(
-            "Confirm revoke in '{}': {summary}",
-            sanitize_single_line(&pen_slug)
-        ),
-    );
-    state.push_log(
-        LogLevel::Warn,
-        "Type KICK (or y) to revoke this device [anything else cancels].",
-    );
-    state.install_confirmation(PendingConfirmation::Kick {
-        pen_slug,
-        target_summary: summary,
-        device_pubkeys: vec![chosen.device_pubkey],
-    });
-    CommandOutcome::None
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.state_dir.join("daemon.sock"));
+    let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
+        (
+            Some(ServiceEnv::from_system(ctx.state_dir.clone())),
+            Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
+        )
+    } else {
+        (None, None)
+    };
+    let report = run_doctor(&DoctorConfig {
+        daemon_socket_path: Some(sock_path),
+        state_dir: Some(ctx.state_dir.clone()),
+        service_env,
+        browser_setup_env,
+        allow_insecure_http: ctx.allow_insecure_http,
+        ..DoctorConfig::default()
+    })
+    .await;
+
+    let mut logs = vec![(LogLevel::Info, "--- hogman doctor ---".to_owned())];
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
+    for check in &report.checks {
+        let (tag, level) = match check.status {
+            CheckStatus::Pass => {
+                ok_count += 1;
+                ("[PASS]", LogLevel::Ok)
+            }
+            CheckStatus::Warn => {
+                warn_count += 1;
+                ("[WARN]", LogLevel::Warn)
+            }
+            CheckStatus::Fail => {
+                fail_count += 1;
+                ("[FAIL]", LogLevel::Error)
+            }
+        };
+        logs.push((
+            level,
+            format!(
+                "{tag} {}: {}",
+                sanitize_single_line(&check.name),
+                sanitize_single_line(&check.detail)
+            ),
+        ));
+        if let Some(ref fix) = check.remediation {
+            logs.push((
+                LogLevel::Info,
+                format!("       fix: {}", sanitize_single_line(fix)),
+            ));
+        }
+    }
+
+    let toast_level = if fail_count > 0 {
+        LogLevel::Error
+    } else if warn_count > 0 {
+        LogLevel::Warn
+    } else {
+        LogLevel::Ok
+    };
+    let toast_msg =
+        format!("Doctor: {ok_count} pass, {warn_count} warn, {fail_count} fail (see Activity tab)");
+    ActionReport {
+        logs,
+        toast: Some((toast_level, toast_msg)),
+        focus_activity_tab: true,
+        ..ActionReport::default()
+    }
+}
+
+/// Seals and sends a Direct Message (`TextMessage`) to `@recipient_handle`, explicitly surfacing
+/// partial delivery (`accepted` vs `rejected` devices).
+pub async fn execute_send_dm(
+    ctx: CommandContext,
+    pen_slug: String,
+    recipient_handle: String,
+    body_text: String,
+) -> ActionReport {
+    let recipient = recipient_handle.trim().trim_start_matches('@').to_owned();
+    if recipient.is_empty() {
+        return ActionReport::error(
+            "Recipient @handle is required",
+            "DM canceled: empty handle.",
+        );
+    }
+    if body_text.trim().is_empty() {
+        return ActionReport::error("Message cannot be empty", "DM canceled: empty message.");
+    }
+
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
+        Err(err) => {
+            let msg = format_safe_error("Pen lookup failed", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    if let Err(msg) = check_pen_record_mutable(&rec) {
+        return ActionReport::error(msg.clone(), msg);
+    }
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    let master_seed = match load_master_seed_readonly(&keychain) {
+        Ok(m) => m,
+        Err(err) => {
+            let msg = format_safe_error("Failed loading master seed", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client = match RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format_safe_error("Failed creating registry client", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    let (state, _) =
+        match sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = format_safe_error("Authority sync failed before DM", err);
+                return ActionReport::error(msg.clone(), msg);
+            }
+        };
+    if let Err(msg) = check_authority_state_mutable(&rec.pen_slug, &state) {
+        return ActionReport::error(msg.clone(), msg);
+    }
+    if let Err(err) =
+        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
+    {
+        let msg = format_safe_error("Failed loading pen GMK before DM", err);
+        return ActionReport::error(msg.clone(), msg);
+    }
+    let dir = match load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
+        .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = format_safe_error("Failed loading directory before DM", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+
+    match send_direct_message(
+        &client,
+        &sk_device,
+        &state,
+        &dir,
+        &recipient,
+        MailBody::TextMessage(body_text),
+        now_unix,
+    )
+    .await
+    {
+        Ok(out) => {
+            let safe_recipient = sanitize_single_line(&recipient);
+            let accepted = out.accepted_msg_ids.len();
+            let total = out.target_devices.len();
+            let mut logs = Vec::new();
+            let summary = format!(
+                "Sent DM to @{safe_recipient}: {accepted}/{total} device(s) accepted (DMs do not echo in local inbox)."
+            );
+            let level = if out.rejected.is_empty() {
+                LogLevel::Ok
+            } else {
+                LogLevel::Warn
+            };
+            logs.push((level, summary));
+            for rej in &out.rejected {
+                let dev_hex = rej.recipient_device_pubkey.to_hex();
+                let short = &dev_hex[..dev_hex.len().min(12)];
+                logs.push((
+                    LogLevel::Warn,
+                    format!(
+                        "  rejected device {short} (msg {}): {}",
+                        hex::encode(rej.msg_id),
+                        sanitize_single_line(&rej.reason)
+                    ),
+                ));
+            }
+            let toast_msg = if out.rejected.is_empty() {
+                format!("Sent DM to @{safe_recipient} ({accepted}/{total} accepted)")
+            } else {
+                format!(
+                    "DM to @{safe_recipient}: {accepted}/{total} accepted, {} rejected (see Activity)",
+                    out.rejected.len()
+                )
+            };
+            ActionReport {
+                logs,
+                toast: Some((level, toast_msg)),
+                focus_messages_tab: out.rejected.is_empty(),
+                focus_activity_tab: !out.rejected.is_empty(),
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Send DM failed", err);
+            ActionReport::error(msg.clone(), msg)
+        }
+    }
+}
+
+/// Seals and sends a `#pen` shout (with owner-only `pinned` flag).
+pub async fn execute_send_shout(
+    ctx: CommandContext,
+    pen_slug: String,
+    body_text: String,
+    pinned: bool,
+) -> ActionReport {
+    if body_text.trim().is_empty() {
+        return ActionReport::error(
+            "Shout text cannot be empty",
+            "Shout canceled: empty message.",
+        );
+    }
+
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
+        Err(err) => {
+            let msg = format_safe_error("Pen lookup failed", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    if let Err(msg) = check_pen_record_mutable(&rec) {
+        return ActionReport::error(msg.clone(), msg);
+    }
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_doors(&store, &keychain);
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    let master_seed = match load_master_seed_readonly(&keychain) {
+        Ok(m) => m,
+        Err(err) => {
+            let msg = format_safe_error("Failed loading master seed", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let sk_sender = if pinned {
+        match load_owner_secret_key(&keychain, rec.group_id) {
+            Ok(sk) => sk,
+            Err(_) => {
+                let msg = "Pinned shouts require the pen owner signing key.";
+                return ActionReport::error(msg, msg);
+            }
+        }
+    } else {
+        sk_device.clone()
+    };
+
+    let client = match RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format_safe_error("Failed creating registry client", err);
+            return ActionReport::error(msg.clone(), msg);
+        }
+    };
+    let (state, _) =
+        match sync_authority_state_from_registry(&mut store, &client, &sk_sender, &rec.group_id)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = format_safe_error("Authority sync failed before shout", err);
+                return ActionReport::error(msg.clone(), msg);
+            }
+        };
+    if let Err(msg) = check_authority_state_mutable(&rec.pen_slug, &state) {
+        return ActionReport::error(msg.clone(), msg);
+    }
+    let gmk = match load_verified_pen_gmk(&keychain, &state) {
+        Ok(g) => g,
+        Err(_) => {
+            match load_or_unwrap_verified_pen_gmk(
+                &mut store, &keychain, &client, &sk_device, &state,
+            )
+            .await
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    let msg = format_safe_error("Failed loading pen GMK before shout", err);
+                    return ActionReport::error(msg.clone(), msg);
+                }
+            }
+        }
+    };
+
+    match send_shout(
+        &client, &sk_sender, &state, &gmk, &body_text, pinned, now_unix,
+    )
+    .await
+    {
+        Ok(out) => {
+            // Pull our own shout right back into local `inbox.json` so `Messages` updates immediately.
+            let _ = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await;
+            let safe_pen = sanitize_single_line(&rec.pen_slug);
+            let label = if out.pinned { "pinned shout" } else { "shout" };
+            let msg = format!(
+                "Posted {label} #{} to #{safe_pen} (epoch {}).",
+                out.seq, out.gmk_epoch
+            );
+            ActionReport {
+                logs: vec![(LogLevel::Ok, msg.clone())],
+                toast: Some((LogLevel::Ok, msg)),
+                refresh_snapshot: true,
+                focus_messages_tab: true,
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Send shout failed", err);
+            ActionReport::error(msg.clone(), msg)
+        }
+    }
+}
+
+/// Syncs direct PO Box inbox + `#pen` shouts into local `pobox/<gid>/inbox.json` and metadata
+/// indexes (never decrypting sealed secrets or reading raw agent result bytes).
+pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> ActionReport {
+    let mut logs = Vec::new();
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
+        Err(err) => {
+            return ActionReport::error(
+                "Pen not found",
+                format_safe_error("Inbox sync lookup failed", err),
+            );
+        }
+    };
+    let now_unix = unix_now_secs();
+    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    let master_seed = match load_master_seed_readonly(&keychain) {
+        Ok(m) => m,
+        Err(err) => {
+            logs.push((
+                LogLevel::Warn,
+                format_safe_error("Inbox sync skipped (master seed)", err),
+            ));
+            return ActionReport {
+                logs,
+                ..ActionReport::default()
+            };
+        }
+    };
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client = match RegistryClient::for_state_dir(
+        store.root_dir(),
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            logs.push((
+                LogLevel::Warn,
+                format_safe_error("Inbox sync skipped (registry client)", err),
+            ));
+            return ActionReport {
+                logs,
+                ..ActionReport::default()
+            };
+        }
+    };
+    let (mut state, _) =
+        match sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                logs.push((
+                    LogLevel::Warn,
+                    format_safe_error("Inbox sync skipped (authority)", err),
+                ));
+                return ActionReport {
+                    logs,
+                    ..ActionReport::default()
+                };
+            }
+        };
+
+    match load_device_hybrid_kem(&keychain, rec.group_id) {
+        Ok(device_kp) => {
+            match sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
+            {
+                Ok(out) => {
+                    let total_new =
+                        out.accepted_text + out.accepted_secrets + out.accepted_agent_results;
+                    if total_new > 0 {
+                        logs.push((
+                            LogLevel::Info,
+                            format!(
+                                "Inbox sync '{}': {total_new} new direct item(s) ({} msg, {} secret, {} agent).",
+                                sanitize_single_line(&rec.pen_slug),
+                                out.accepted_text,
+                                out.accepted_secrets,
+                                out.accepted_agent_results,
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    logs.push((
+                        LogLevel::Warn,
+                        format_safe_error("Direct inbox sync failed", err),
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            logs.push((
+                LogLevel::Warn,
+                format_safe_error("Device encryption key unavailable for direct inbox", err),
+            ));
+        }
+    }
+
+    match load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
+    {
+        Ok(gmk) => match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
+            Ok(out) if out.needs_layer0_resync => {
+                if let Ok((resynced, _)) = sync_authority_state_from_registry(
+                    &mut store,
+                    &client,
+                    &sk_device,
+                    &rec.group_id,
+                )
+                .await
+                {
+                    state = resynced;
+                    if let Ok(new_gmk) = load_or_unwrap_verified_pen_gmk(
+                        &mut store, &keychain, &client, &sk_device, &state,
+                    )
+                    .await
+                        && let Err(err) = sync_shouts_with_options(
+                            &client,
+                            &store,
+                            &state,
+                            &new_gmk,
+                            &sk_device,
+                            now_unix,
+                            &out.future_epoch_seqs,
+                        )
+                        .await
+                    {
+                        logs.push((
+                            LogLevel::Warn,
+                            format_safe_error("Shout retry sync failed", err),
+                        ));
+                    }
+                }
+            }
+            Ok(out) => {
+                if out.accepted > 0 {
+                    logs.push((
+                        LogLevel::Info,
+                        format!(
+                            "Synced {} new shout(s) for '#{}'.",
+                            out.accepted,
+                            sanitize_single_line(&rec.pen_slug)
+                        ),
+                    ));
+                }
+            }
+            Err(err) => {
+                logs.push((LogLevel::Warn, format_safe_error("Shout sync failed", err)));
+            }
+        },
+        Err(err) => {
+            logs.push((
+                LogLevel::Warn,
+                format_safe_error("GMK unavailable for shout sync", err),
+            ));
+        }
+    }
+
+    ActionReport {
+        logs,
+        refresh_snapshot: true,
+        ..ActionReport::default()
+    }
+}
+
+/// Refreshes all 4 PO Box pending approval request types for `pen_slug`.
+///
+/// Pass `auto_handle_recovery = false` for passive refreshes (startup, pen switch, `[4]` focus,
+/// 60s backstop) and `true` only on explicit operator-triggered sync (`r`).
+pub async fn execute_refresh_approvals(
+    ctx: CommandContext,
+    pen_slug: String,
+    auto_handle_recovery: bool,
+) -> ActionReport {
+    match inspect_pen_pending_approvals(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        auto_handle_recovery,
+    )
+    .await
+    {
+        Ok(inspected) => {
+            let mut logs = Vec::new();
+            for note in &inspected.auto_handled_notes {
+                logs.push((
+                    if auto_handle_recovery {
+                        LogLevel::Ok
+                    } else {
+                        LogLevel::Warn
+                    },
+                    note.clone(),
+                ));
+            }
+            if inspected.invalid_owner_requests > 0 {
+                logs.push((
+                    LogLevel::Warn,
+                    format!(
+                        "Skipped {} invalid/unverified owner-lane envelope(s) on '{}'.",
+                        inspected.invalid_owner_requests,
+                        sanitize_single_line(&inspected.pen_slug)
+                    ),
+                ));
+            }
+            let slug = inspected.pen_slug.clone();
+            let approvals = inspected.into_pen_pending_approvals(unix_now_secs());
+            ActionReport {
+                logs,
+                updated_approvals: Some((slug, approvals)),
+                refresh_snapshot: auto_handle_recovery,
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => ActionReport {
+            logs: vec![(
+                LogLevel::Warn,
+                format_safe_error("Pending approvals refresh failed", err),
+            )],
+            ..ActionReport::default()
+        },
+    }
+}
+
+/// Commits a standalone `JoinPen` door drop approval (after D-109 SAS + optional `SERVER` /
+/// `OWNER-HANDLE` escalation).
+pub async fn execute_commit_join_approval(
+    ctx: CommandContext,
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+    confirm_server: Option<String>,
+    confirm_owner_handle: bool,
+) -> ActionReport {
+    match commit_pobox_join_approval(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &door_id_hex,
+        &knock_id,
+        confirm_server.as_deref(),
+        confirm_owner_handle,
+    )
+    .await
+    {
+        Ok((approved, door_closed)) => {
+            let role = if approved.is_host {
+                "SERVER"
+            } else {
+                "personal"
+            };
+            let handle = sanitize_single_line(&approved.handle);
+            let dev = sanitize_single_line(&approved.device_name);
+            let pen = sanitize_single_line(&approved.pen_slug);
+            let mut logs = vec![(
+                LogLevel::Ok,
+                format!(
+                    "Approved '@{handle}' ({dev}, {role}) in pen '{pen}' (seq={}).",
+                    approved.entry_seq
+                ),
+            )];
+            if door_closed {
+                logs.push((
+                    LogLevel::Info,
+                    "Door auto-closed (max_drops reached).".to_owned(),
+                ));
+            }
+            ActionReport {
+                logs,
+                toast: Some((LogLevel::Ok, format!("Approved @{handle} / {dev} ({role})"))),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex.clone()), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                close_live_door_id: door_closed.then_some(door_id_hex),
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Approval failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Forwards a non-owner `AddOwnDevice` door drop to the pen owner's mailbox after SAS match.
+pub async fn execute_commit_add_own_forward(
+    ctx: CommandContext,
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+) -> ActionReport {
+    match commit_pobox_add_own_forward(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &door_id_hex,
+        &knock_id,
+    )
+    .await
+    {
+        Ok(out) => {
+            let dev = sanitize_single_line(&out.device_name);
+            let pen = sanitize_single_line(&pen_slug);
+            let suffix = if out.door_closed {
+                " (door closed)"
+            } else {
+                " (local door secret wiped)"
+            };
+            let msg = format!(
+                "Forwarded device-add request for '{dev}' in '{pen}' to pen owner{suffix}."
+            );
+            ActionReport {
+                logs: vec![(LogLevel::Ok, msg)],
+                toast: Some((
+                    LogLevel::Ok,
+                    format!("Forwarded '{dev}' to pen owner{suffix}"),
+                )),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex.clone()), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                close_live_door_id: Some(door_id_hex),
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Device-add forward failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Approves an owner-lane `DeviceAddRequest` forwarded by an existing member device.
+pub async fn execute_commit_owner_device_add(
+    ctx: CommandContext,
+    pen_slug: String,
+    msg_id_hex: String,
+) -> ActionReport {
+    match commit_pobox_owner_device_add(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &msg_id_hex,
+    )
+    .await
+    {
+        Ok(OwnerRequestAction::ApprovedAndAcked(approved)) => {
+            let handle = sanitize_single_line(&approved.handle);
+            let dev = sanitize_single_line(&approved.device_name);
+            let pen = sanitize_single_line(&approved.pen_slug);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Ok,
+                    format!(
+                        "Approved device '{dev}' for '@{handle}' in '{pen}' (seq={}).",
+                        approved.entry_seq
+                    ),
+                )],
+                toast: Some((LogLevel::Ok, format!("Approved @{handle} / {dev}"))),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Ok(OwnerRequestAction::BackfilledDirectoryAndAcked {
+            handle,
+            device_name,
+            ..
+        }) => {
+            let h = sanitize_single_line(&handle);
+            let d = sanitize_single_line(&device_name);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Ok,
+                    format!("Backfilled directory entry for '@{h}' ({d}) and acknowledged."),
+                )],
+                toast: Some((LogLevel::Ok, format!("Backfilled @{h} / {d}"))),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Ok(OwnerRequestAction::AutoAckedAlreadyPresent { .. }) => ActionReport {
+            logs: vec![(
+                LogLevel::Info,
+                "Device was already active in pen; acknowledged request.".to_owned(),
+            )],
+            toast: Some((LogLevel::Info, "Already active — acknowledged".to_owned())),
+            refresh_snapshot: true,
+            resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+            refresh_approvals_pen: Some(pen_slug),
+            ..ActionReport::default()
+        },
+        Ok(OwnerRequestAction::AutoAckedRevoked { .. }) => ActionReport {
+            logs: vec![(
+                LogLevel::Warn,
+                "Device was previously revoked; acknowledged request.".to_owned(),
+            )],
+            toast: Some((
+                LogLevel::Warn,
+                "Previously revoked — acknowledged".to_owned(),
+            )),
+            refresh_snapshot: true,
+            resolved_request: Some((pen_slug.clone(), None, msg_id_hex)),
+            refresh_approvals_pen: Some(pen_slug),
+            ..ActionReport::default()
+        },
+        Err(err) => {
+            let msg = format_safe_error("Owner device-add approval failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Backfills a missing encrypted directory entry for an already-active `JoinPen` device.
+pub async fn execute_commit_join_backfill(
+    ctx: CommandContext,
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+    handle: String,
+    device_name: String,
+    confirm_owner_handle: bool,
+) -> ActionReport {
+    match commit_pobox_join_backfill(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &door_id_hex,
+        &knock_id,
+        confirm_owner_handle,
+    )
+    .await
+    {
+        Ok(Some((h, dn, dir_seq))) => {
+            let hc = sanitize_single_line(&h);
+            let dc = sanitize_single_line(&dn);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Ok,
+                    format!("Backfilled directory entry for '@{hc}' ({dc}) (dir_seq={dir_seq})."),
+                )],
+                toast: Some((LogLevel::Ok, format!("Backfilled @{hc} / {dc}"))),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Ok(None) => {
+            let hc = sanitize_single_line(&handle);
+            let dc = sanitize_single_line(&device_name);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Info,
+                    format!("Directory entry for '@{hc}' ({dc}) is already up to date."),
+                )],
+                toast: Some((LogLevel::Info, "Directory already up to date".to_owned())),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Directory backfill failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                ..ActionReport::default()
+            }
+        }
+    }
 }

@@ -3,18 +3,27 @@
 //! [`ClientStore`] + persisted verified Layer-0 authority logs.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use hogman_dag::names::ShareLabel;
-use hogman_dag::{AuthorityState, GroupId};
+use hogman_dag::{
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
+    HostShareKind, LogOp, normalize_member_handle,
+};
 
 use crate::native_host::{
     MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
     NativeHostSnapshot, NativePenEntry, NativeShareEntry,
 };
 use crate::ops;
-use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
+use crate::state::{
+    ClientStore, InboxKind, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    list_agent_results, list_inbox_entries, list_sealed_secrets,
+    read_private_file_bounded_readonly,
+};
 
 use super::autorenew::collect_expiring_cert_grants;
 
@@ -31,6 +40,8 @@ pub struct AdminDashboardSnapshot {
 /// Pen summary included in [`AdminDashboardSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminPenView {
+    #[serde(default)]
+    pub group_id_hex: String,
     pub pen_slug: String,
     pub pen_apex: String,
     pub pen_name: String,
@@ -39,14 +50,89 @@ pub struct AdminPenView {
     pub gmk_epoch: u64,
     pub head_seq: u64,
     pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub local_is_owner: bool,
+    #[serde(default)]
+    pub local_is_host: bool,
+    #[serde(default)]
+    pub self_revokes_since_gmk_rotation: usize,
+    #[serde(default)]
+    pub staged_recovery_keys: Vec<String>,
+    #[serde(default)]
+    pub pending_notices: Vec<AdminPendingNoticeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_at_unix: Option<i64>,
+    #[serde(default)]
+    pub revoked_device_count: usize,
     pub members: Vec<AdminMemberView>,
     pub shares: Vec<AdminShareView>,
+    #[serde(default)]
+    pub inbox_messages: Vec<AdminInboxMessageView>,
+    #[serde(default)]
+    pub sealed_secrets: Vec<AdminSealedSecretView>,
+    #[serde(default)]
+    pub agent_results: Vec<AdminAgentResultView>,
     /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
     #[serde(default)]
     pub expiring_cert_grants: Vec<AdminExpiringGrantView>,
     /// Recent local automatic `CertGrant` renewal audit entries (`#4416`).
     #[serde(default)]
     pub auto_renew_audit: Vec<AdminAutoRenewAuditView>,
+}
+
+/// Safe read-only projection of a persisted [`PendingNotice`] (`#4665` §2):
+/// exposes ONLY notice kind, display handle/device name, and short fingerprint
+/// (`XXXX-XXXX`), NEVER full 64-hex keys or secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPendingNoticeView {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_count: Option<u64>,
+}
+
+/// Local verified PO Box text message (`direct_text`, `shout`, or `pinned_shout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInboxMessageView {
+    pub kind_label: String,
+    pub sender_handle: String,
+    pub sender_pubkey_hex: String,
+    pub msg_id_hex: String,
+    pub sent_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shout_seq: Option<u64>,
+    pub body_text: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Metadata-only summary of a local sealed-at-rest `SecretDrop` (NEVER opens or reads
+/// secret ciphertext or plaintext).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSealedSecretView {
+    pub msg_id_hex: String,
+    pub sender_handle: String,
+    pub sender_pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_unix: Option<i64>,
+    pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Metadata-only summary of a local raw `AgentResult` blob (NEVER reads raw `.bin` bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentResultView {
+    pub msg_id_hex: String,
+    pub sender_handle: String,
+    pub sender_pubkey_hex: String,
+    pub sent_at_unix: i64,
+    pub size_bytes: u64,
 }
 
 /// Soon-expiring (`<= 14d`) active host `CertGrant` entry (`#4416`).
@@ -77,6 +163,22 @@ pub struct AdminMemberView {
     pub device_name: String,
     pub device_pubkey_hex: String,
     pub is_host: bool,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub is_this_device: bool,
+    #[serde(default)]
+    pub is_owner_handle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cert_grant_expires_at_unix: Option<i64>,
+    #[serde(default)]
+    pub auto_renew_enabled: bool,
+    #[serde(default)]
+    pub share_count: usize,
+}
+
+fn default_share_kind() -> HostShareKind {
+    HostShareKind::Web
 }
 
 /// Share summary included in [`AdminPenView`].
@@ -85,14 +187,194 @@ pub struct AdminShareView {
     pub share_slug: String,
     pub fqdn: String,
     pub display_name: String,
+    #[serde(default = "default_share_kind")]
+    pub kind: HostShareKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_proto: Option<GameProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_port: Option<u16>,
+    #[serde(default)]
+    pub host_pubkey_hex: String,
+    #[serde(default)]
+    pub host_device_name: String,
+    #[serde(default)]
+    pub hosted_by_this_device: bool,
+    /// Local upstream target (`upstream_url`, `root_dir`, or `backend_addr`), populated ONLY
+    /// when `hosted_by_this_device == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_target: Option<String>,
     /// Optional validated HTTPS certificate status read from `0600` `cert_status.json` (`#4441`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_status: Option<String>,
 }
 
-/// Builds a populated [`AdminDashboardSnapshot`] from `store`, merging persisted verified
-/// Layer-0 `AuthorityState` membership data with each pen's decrypted
-/// `DirectorySnapshot` and live `proxy_ports`.
+fn check_local_owner_readonly(
+    state_dir: &Path,
+    group_id: GroupId,
+    active_pk_owner: &Ed25519PublicKey,
+) -> Result<bool, String> {
+    let slot = KeychainSlot::owner_key(group_id);
+    let key_path = state_dir
+        .join("keys")
+        .join(format!("{}.key", slot.slot_id()));
+    let bytes = match read_private_file_bounded_readonly(&key_path, 64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "owner key file '{}' could not be read safely ({err})",
+                key_path.display()
+            ));
+        }
+    };
+    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
+        return Err(format!(
+            "owner key file '{}' is corrupt or truncated (expected 32 bytes, got {})",
+            key_path.display(),
+            bytes.len()
+        ));
+    };
+    let sk = Ed25519SecretKey::from_bytes(*arr);
+    Ok(sk.public_key() == *active_pk_owner)
+}
+
+fn collect_staged_recovery_keys(
+    state_dir: &Path,
+    group_id: GroupId,
+    current_owner_epoch: u64,
+) -> Vec<String> {
+    let mut staged = Vec::new();
+    let inspect_staged = |slot: KeychainSlot, label: &str| -> Option<String> {
+        let p = state_dir
+            .join("keys")
+            .join(format!("{}.key", slot.slot_id()));
+        match read_private_file_bounded_readonly(&p, 8192) {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+                Some(arr) => {
+                    let target_epoch = u64::from_be_bytes(arr);
+                    Some(format!(
+                        "{label} staged for owner_epoch={target_epoch} (current={current_owner_epoch})"
+                    ))
+                }
+                None => Some(format!(
+                    "{label} file is corrupt or truncated (expected >= 8 bytes, got {})",
+                    bytes.len()
+                )),
+            },
+            Err(err) => Some(format!("{label} file could not be read safely ({err})")),
+        }
+    };
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_key(group_id),
+        "pending_owner_key",
+    ) {
+        staged.push(note);
+    }
+    if let Some(note) = inspect_staged(
+        KeychainSlot::pending_owner_kem_key(group_id),
+        "pending_owner_kem_key",
+    ) {
+        staged.push(note);
+    }
+    staged
+}
+
+fn build_pending_notice_views(notices: &[PendingNotice]) -> Vec<AdminPendingNoticeView> {
+    notices
+        .iter()
+        .map(|notice| match notice {
+            PendingNotice::NewMemberDevice {
+                handle,
+                device_name,
+                device_pubkey_hex,
+                fingerprint,
+            } => {
+                let short_fp = match Ed25519PublicKey::from_hex(device_pubkey_hex) {
+                    Ok(pk) => ops::format_short_device_fingerprint(&pk),
+                    Err(_) => fingerprint.chars().take(9).collect(),
+                };
+                AdminPendingNoticeView {
+                    kind: "new_member_device".to_owned(),
+                    handle: Some(handle.clone()),
+                    device_name: Some(device_name.clone()),
+                    short_fingerprint: Some(short_fp),
+                    overflow_count: None,
+                }
+            }
+            PendingNotice::NewMemberDeviceOverflow { count } => AdminPendingNoticeView {
+                kind: "new_member_device_overflow".to_owned(),
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+                overflow_count: Some(*count),
+            },
+            PendingNotice::HostingEnabled => AdminPendingNoticeView {
+                kind: "hosting_enabled".to_owned(),
+                handle: None,
+                device_name: None,
+                short_fingerprint: None,
+                overflow_count: None,
+            },
+        })
+        .collect()
+}
+
+fn resolve_host_device_name(dir: Option<&DirectorySnapshot>, host_pk: &Ed25519PublicKey) -> String {
+    if let Some(profile) = dir.and_then(|d| d.members.get(host_pk))
+        && !profile.device_name.trim().is_empty()
+    {
+        return profile.device_name.clone();
+    }
+    let pk_hex = host_pk.to_hex();
+    pk_hex[..12].to_owned()
+}
+
+fn resolve_sender_handle(dir: Option<&DirectorySnapshot>, sender_pk_hex: &str) -> String {
+    if let Some(d) = dir
+        && let Ok(pk) = Ed25519PublicKey::from_hex(sender_pk_hex)
+        && let Some(profile) = d.members.get(&pk)
+    {
+        return profile.handle.clone();
+    }
+    sender_pk_hex.chars().take(12).collect()
+}
+
+fn format_local_share_upstream(spec: &ops::LocalShareSpec) -> Option<String> {
+    match spec.kind {
+        ops::LocalShareKind::Web => spec.upstream_url.clone(),
+        ops::LocalShareKind::Folder => spec.root_dir.as_ref().map(|p| p.display().to_string()),
+        ops::LocalShareKind::Game => spec.backend_addr.clone(),
+    }
+}
+
+fn is_lower_hex_of_len(raw: &str, expected_len: usize) -> bool {
+    raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sealed_secret_size_bytes_metadata_only(
+    state_dir: &Path,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id_hex: &str,
+) -> Option<u64> {
+    if !is_lower_hex_of_len(sender_pubkey_hex, 64) || !is_lower_hex_of_len(msg_id_hex, 32) {
+        return None;
+    }
+    let path = state_dir
+        .join("pobox")
+        .join(group_id.to_hex())
+        .join("sealed_secrets")
+        .join(format!("{sender_pubkey_hex}_{msg_id_hex}.cbor"));
+    // Strictly `lstat` (`symlink_metadata`) ONLY — never opens or reads ciphertext/plaintext.
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    meta.file_type().is_file().then_some(meta.len())
+}
+
+/// Builds a populated [`AdminDashboardSnapshot`] from `store` in a single pass per pen,
+/// merging persisted verified Layer-0 `AuthorityState` membership/grant data with each pen's
+/// decrypted `DirectorySnapshot`, local `0600` `shares.json`/`cert_status.json`, local PO Box
+/// inbox/metadata, staged recovery key status, and live `proxy_ports`.
 pub fn build_admin_dashboard_snapshot(
     store: &mut ClientStore,
     proxy_ports: &HashMap<GroupId, u16>,
@@ -104,7 +386,6 @@ pub fn build_admin_dashboard_snapshot(
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
 
-    let state_dir = store.root_dir().to_path_buf();
     let mut pens = Vec::with_capacity(records.len());
     let mut warnings = Vec::new();
     for rec in &records {
@@ -119,7 +400,7 @@ pub fn build_admin_dashboard_snapshot(
             }
         };
         pens.push(build_admin_pen_view(
-            &state_dir,
+            store,
             rec,
             authority.as_ref(),
             proxy_ports.get(&rec.group_id).copied(),
@@ -135,59 +416,38 @@ pub fn build_admin_dashboard_snapshot(
 }
 
 fn build_admin_pen_view(
-    state_dir: &std::path::Path,
+    store: &ClientStore,
     rec: &PenClientRecord,
     authority: Option<&AuthorityState>,
     proxy_port: Option<u16>,
     warnings: &mut Vec<String>,
 ) -> AdminPenView {
+    let state_dir = store.root_dir();
     let dir = rec.directory.as_ref();
-
-    // 1. Members: merge AuthorityState::active_devices() with directory.members.
-    let mut members = Vec::new();
-    if let Some(state) = authority {
-        for (pk, dev_rec) in state.active_devices() {
-            let pk_hex = pk.to_hex();
-            let profile = dir.and_then(|d| d.members.get(pk));
-            let handle = profile
-                .map(|p| p.handle.clone())
-                .unwrap_or_else(|| pk_hex[..12].to_owned());
-            let device_name = profile.map(|p| p.device_name.clone()).unwrap_or_else(|| {
-                if dev_rec.is_host {
-                    "host".to_owned()
-                } else {
-                    "device".to_owned()
-                }
-            });
-            members.push(AdminMemberView {
-                handle,
-                device_name,
-                device_pubkey_hex: pk_hex,
-                is_host: dev_rec.is_host,
-            });
-        }
-    } else if let Some(d) = dir {
-        for (pk, profile) in &d.members {
-            members.push(AdminMemberView {
-                handle: profile.handle.clone(),
-                device_name: profile.device_name.clone(),
-                device_pubkey_hex: pk.to_hex(),
-                is_host: false,
-            });
-        }
-    }
-    members.sort_by(|a, b| {
-        a.handle
-            .cmp(&b.handle)
-            .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
-    });
-
-    // 2. Shares: prefer fail-closed `resolve_effective_pen_shares` (merging Owner directory +
-    //    verified anti-hijack pinned SignedHostShares) when verified Layer-0 state is present,
-    //    and enrich non-game shares with validated local `0600` `cert_status.json` state (#4441).
     let now_unix = ops::unix_now_secs();
-    let cert_status_path =
-        ops::default_cert_status_path(&ops::default_shares_file_path(state_dir, &rec.group_id));
+
+    let effective_pk_owner = authority.map_or(rec.pk_owner, AuthorityState::pk_owner);
+    let effective_owner_epoch = authority.map_or(rec.owner_epoch, AuthorityState::owner_epoch);
+    let effective_gmk_epoch = authority.map_or(rec.gmk_epoch, AuthorityState::gmk_epoch);
+    let effective_head_seq = authority.map_or(rec.head_seq, AuthorityState::head_seq);
+
+    let local_is_owner =
+        match check_local_owner_readonly(state_dir, rec.group_id, &effective_pk_owner) {
+            Ok(true) => true,
+            Ok(false) => rec.device_pubkey == effective_pk_owner,
+            Err(err) => {
+                warnings.push(format!("pen '{}': {err}", rec.pen_slug));
+                rec.device_pubkey == effective_pk_owner
+            }
+        };
+    let local_is_host = authority.is_some_and(|st| st.is_host_active(&rec.device_pubkey));
+
+    // 1. Shares: prefer fail-closed `resolve_effective_pen_shares` (merging Owner directory +
+    //    verified anti-hijack pinned SignedHostShares) when verified Layer-0 state is present,
+    //    enrich non-game shares with validated local `0600` `cert_status.json` state (#4441),
+    //    and enrich locally hosted shares with local `0600` `shares.json` upstream targets.
+    let shares_path = ops::default_shares_file_path(state_dir, &rec.group_id);
+    let cert_status_path = ops::default_cert_status_path(&shares_path);
     let local_cert_status = match ops::load_cert_status_file_optional(&cert_status_path) {
         Ok(st) => st,
         Err(err) => {
@@ -199,6 +459,17 @@ fn build_admin_pen_view(
             None
         }
     };
+    let local_shares_file = match ops::load_local_shares_file_optional(&shares_path) {
+        Ok(file) => file,
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading {} ({err})",
+                rec.pen_slug,
+                shares_path.display()
+            ));
+            None
+        }
+    };
     let lookup_cert_status = |fqdn: &str| -> Option<String> {
         let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
         local_cert_status
@@ -206,19 +477,38 @@ fn build_admin_pen_view(
             .and_then(|f| f.shares.get(&key))
             .map(|st| st.display_summary(now_unix))
     };
+    let lookup_local_upstream = |slug: &str| -> Option<String> {
+        local_shares_file
+            .as_ref()
+            .and_then(|f| f.shares.iter().find(|s| s.slug == slug))
+            .and_then(format_local_share_upstream)
+    };
 
     let mut shares = Vec::new();
     if let Some(state) = authority {
         for route in ops::resolve_effective_pen_shares(state, rec, now_unix) {
-            let cert_status = if route.kind == hogman_dag::HostShareKind::Game {
+            let hosted_by_this_device = route.host_pubkey == rec.device_pubkey;
+            let cert_status = if route.kind == HostShareKind::Game {
                 None
             } else {
                 lookup_cert_status(&route.fqdn)
+            };
+            let upstream_target = if hosted_by_this_device {
+                lookup_local_upstream(&route.share_slug)
+            } else {
+                None
             };
             shares.push(AdminShareView {
                 share_slug: route.share_slug,
                 fqdn: route.fqdn,
                 display_name: route.display_name,
+                kind: route.kind,
+                game_proto: route.game_proto,
+                default_port: route.default_port,
+                host_pubkey_hex: route.host_pubkey.to_hex(),
+                host_device_name: resolve_host_device_name(dir, &route.host_pubkey),
+                hosted_by_this_device,
+                upstream_target,
                 cert_status,
             });
         }
@@ -233,16 +523,270 @@ fn build_admin_pen_view(
             let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
                 continue;
             };
-            let cert_status = lookup_cert_status(&fqdn);
+            let matching_host_entry =
+                rec.cached_host_shares
+                    .get(&def.host_pubkey)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|e| e.slug == def.share_slug && e.validate().is_ok())
+                    });
+            let (kind, game_proto, default_port) = match matching_host_entry {
+                Some(e) => (e.kind, e.game_proto, e.default_port),
+                None => (HostShareKind::Web, None, None),
+            };
+            let hosted_by_this_device = def.host_pubkey == rec.device_pubkey;
+            let cert_status = if kind == HostShareKind::Game {
+                None
+            } else {
+                lookup_cert_status(&fqdn)
+            };
+            let upstream_target = if hosted_by_this_device {
+                lookup_local_upstream(&def.share_slug)
+            } else {
+                None
+            };
             shares.push(AdminShareView {
                 share_slug: def.share_slug.clone(),
                 fqdn,
                 display_name: def.display_name.clone(),
+                kind,
+                game_proto,
+                default_port,
+                host_pubkey_hex: def.host_pubkey.to_hex(),
+                host_device_name: resolve_host_device_name(dir, &def.host_pubkey),
+                hosted_by_this_device,
+                upstream_target,
                 cert_status,
             });
         }
     }
     shares.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
+
+    let mut shares_by_host: HashMap<&str, usize> = HashMap::new();
+    for share in &shares {
+        *shares_by_host
+            .entry(share.host_pubkey_hex.as_str())
+            .or_insert(0) += 1;
+    }
+
+    // 2. Members: merge AuthorityState::active_devices() with directory.members.
+    let owner_norm_handle: Option<String> = dir.and_then(|d| {
+        if local_is_owner
+            && let Some(h) = d
+                .members
+                .get(&rec.device_pubkey)
+                .and_then(|p| normalize_member_handle(&p.handle).ok())
+        {
+            return Some(h);
+        }
+        if let Some(h) = d
+            .members
+            .get(&effective_pk_owner)
+            .and_then(|p| normalize_member_handle(&p.handle).ok())
+        {
+            return Some(h);
+        }
+        if let Some(state) = authority
+            && state.owner_epoch() == 1
+            && let Some(entry) = state.entry(1)
+            && let LogOp::Genesis(ref g) = entry.body.op
+            && state
+                .active_devices()
+                .contains_key(&g.initial_device_pubkey)
+        {
+            return d
+                .members
+                .get(&g.initial_device_pubkey)
+                .and_then(|p| normalize_member_handle(&p.handle).ok());
+        }
+        None
+    });
+
+    let mut members = Vec::new();
+    if let Some(state) = authority {
+        let grants_allowed = !rec.is_quarantined()
+            && !rec.is_pending_delete()
+            && !state.is_frozen()
+            && !state.is_pending_delete();
+        for (pk, dev_rec) in state.active_devices() {
+            let pk_hex = pk.to_hex();
+            let is_host = dev_rec.is_host && state.is_host_active(pk);
+            let profile = dir.and_then(|d| d.members.get(pk));
+            let handle = profile
+                .map(|p| p.handle.clone())
+                .unwrap_or_else(|| pk_hex[..12].to_owned());
+            let device_name = profile.map(|p| p.device_name.clone()).unwrap_or_else(|| {
+                if is_host {
+                    "host".to_owned()
+                } else {
+                    "device".to_owned()
+                }
+            });
+            let is_this_device = *pk == rec.device_pubkey;
+            let member_norm_handle = profile.and_then(|p| normalize_member_handle(&p.handle).ok());
+            let is_owner_handle = *pk == effective_pk_owner
+                || (local_is_owner && is_this_device)
+                || (owner_norm_handle.is_some() && member_norm_handle == owner_norm_handle);
+            let active_cert_grant_expires_at_unix = if grants_allowed && is_host {
+                ops::active_cert_grant_expiry_for_scope(state, pk, now_unix)
+            } else {
+                None
+            };
+            let auto_renew_enabled = grants_allowed
+                && is_host
+                && rec.auto_renew_grants.iter().any(|g| {
+                    g.host_pubkey == *pk
+                        && state.active_grants().get(&g.grant_id).is_some_and(|live| {
+                            state.is_grant_valid(live) && live.host_pubkey == *pk
+                        })
+                });
+            let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
+            members.push(AdminMemberView {
+                handle,
+                device_name,
+                device_pubkey_hex: pk_hex,
+                is_host,
+                fingerprint: ops::format_device_fingerprint(pk),
+                is_this_device,
+                is_owner_handle,
+                active_cert_grant_expires_at_unix,
+                auto_renew_enabled,
+                share_count,
+            });
+        }
+    } else if let Some(d) = dir {
+        for (pk, profile) in &d.members {
+            let pk_hex = pk.to_hex();
+            let is_this_device = *pk == rec.device_pubkey;
+            let member_norm_handle = normalize_member_handle(&profile.handle).ok();
+            let is_owner_handle = *pk == effective_pk_owner
+                || (local_is_owner && is_this_device)
+                || (owner_norm_handle.is_some() && member_norm_handle == owner_norm_handle);
+            let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
+            members.push(AdminMemberView {
+                handle: profile.handle.clone(),
+                device_name: profile.device_name.clone(),
+                device_pubkey_hex: pk_hex,
+                is_host: false,
+                fingerprint: ops::format_device_fingerprint(pk),
+                is_this_device,
+                is_owner_handle,
+                active_cert_grant_expires_at_unix: None,
+                auto_renew_enabled: false,
+                share_count,
+            });
+        }
+    }
+    members.sort_by(|a, b| {
+        a.handle
+            .cmp(&b.handle)
+            .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
+    });
+
+    // 3. Local PO Box inbox messages + strictly metadata-only sealed secrets & agent results.
+    let mut inbox_messages = match list_inbox_entries(store, &rec.group_id) {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|entry| {
+                let (kind_label, pinned) = match entry.kind {
+                    InboxKind::DirectText => ("direct_text".to_owned(), false),
+                    InboxKind::Shout => ("shout".to_owned(), false),
+                    InboxKind::PinnedShout => ("pinned_shout".to_owned(), true),
+                };
+                let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
+                AdminInboxMessageView {
+                    kind_label,
+                    sender_handle,
+                    sender_pubkey_hex: entry.sender_pubkey_hex,
+                    msg_id_hex: entry.msg_id_hex,
+                    sent_at_unix: entry.sent_at_unix,
+                    shout_seq: entry.shout_seq,
+                    body_text: entry.body_text,
+                    pinned,
+                }
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading local PO Box inbox ({err})",
+                rec.pen_slug
+            ));
+            Vec::new()
+        }
+    };
+    inbox_messages.sort_by(|a, b| {
+        a.sent_at_unix
+            .cmp(&b.sent_at_unix)
+            .then_with(|| a.shout_seq.cmp(&b.shout_seq))
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
+
+    let mut sealed_secrets = match list_sealed_secrets(store, &rec.group_id) {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|entry| {
+                let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
+                let size_bytes = sealed_secret_size_bytes_metadata_only(
+                    state_dir,
+                    &rec.group_id,
+                    &entry.sender_pubkey_hex,
+                    &entry.msg_id_hex,
+                );
+                AdminSealedSecretView {
+                    msg_id_hex: entry.msg_id_hex,
+                    sender_handle,
+                    sender_pubkey_hex: entry.sender_pubkey_hex,
+                    sent_at_unix: None,
+                    expires_at_unix: entry.expires_at_unix,
+                    size_bytes,
+                }
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading local sealed secrets index ({err})",
+                rec.pen_slug
+            ));
+            Vec::new()
+        }
+    };
+    sealed_secrets.sort_by(|a, b| {
+        a.expires_at_unix
+            .cmp(&b.expires_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
+
+    let mut agent_results = match list_agent_results(store, &rec.group_id) {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|entry| {
+                let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
+                AdminAgentResultView {
+                    msg_id_hex: entry.msg_id_hex,
+                    sender_handle,
+                    sender_pubkey_hex: entry.sender_pubkey_hex,
+                    sent_at_unix: entry.sent_at_unix,
+                    size_bytes: u64::try_from(entry.byte_len).unwrap_or(u64::MAX),
+                }
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading local agent results index ({err})",
+                rec.pen_slug
+            ));
+            Vec::new()
+        }
+    };
+    agent_results.sort_by(|a, b| {
+        a.sent_at_unix
+            .cmp(&b.sent_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
 
     // 4. Expiring CertGrants (<= 14d remaining) & recent auto-renew audit entries (#4416).
     let expiring_cert_grants = authority
@@ -273,13 +817,31 @@ fn build_admin_pen_view(
         })
         .collect();
 
-    let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq == 0;
+    let self_revokes_since_gmk_rotation = if local_is_owner {
+        authority.map_or(0, ops::count_self_revokes_since_last_gmk_rotation)
+    } else {
+        0
+    };
+    let staged_recovery_keys =
+        collect_staged_recovery_keys(state_dir, rec.group_id, effective_owner_epoch);
+    let pending_notices = build_pending_notice_views(&rec.pending_notices);
+    let delete_at_unix = match &rec.status {
+        PenLifecycleStatus::PendingDelete { delete_at_unix, .. } => *delete_at_unix,
+        _ => None,
+    };
+    let revoked_device_count = authority.map_or_else(
+        || rec.revoked_pubkeys.len(),
+        |st| st.revoked_pubkeys().len(),
+    );
+
+    let is_pending = matches!(rec.status, PenLifecycleStatus::Active) && effective_head_seq == 0;
     let effective_port = match &rec.status {
         PenLifecycleStatus::Active if !is_pending => proxy_port,
         _ => None,
     };
 
     AdminPenView {
+        group_id_hex: rec.group_id.to_hex(),
         pen_slug: rec.pen_slug.clone(),
         pen_apex: rec.pen_apex.clone(),
         pen_name: dir
@@ -292,12 +854,22 @@ fn build_admin_pen_view(
             PenLifecycleStatus::Quarantined { reason, .. } => format!("quarantined({reason})"),
             PenLifecycleStatus::PendingDelete { .. } => "pending_delete".to_owned(),
         },
-        owner_epoch: rec.owner_epoch,
-        gmk_epoch: rec.gmk_epoch,
-        head_seq: rec.head_seq,
+        owner_epoch: effective_owner_epoch,
+        gmk_epoch: effective_gmk_epoch,
+        head_seq: effective_head_seq,
         proxy_port: effective_port,
+        local_is_owner,
+        local_is_host,
+        self_revokes_since_gmk_rotation,
+        staged_recovery_keys,
+        pending_notices,
+        delete_at_unix,
+        revoked_device_count,
         members,
         shares,
+        inbox_messages,
+        sealed_secrets,
+        agent_results,
         expiring_cert_grants,
         auto_renew_audit,
     }

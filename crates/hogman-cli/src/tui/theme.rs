@@ -179,4 +179,38 @@ impl Theme {
             Style::new().add_modifier(Modifier::BOLD)
         }
     }
+
+    /// Selected row style inside an unfocused/inactive pane.
+    pub const fn selected_inactive(&self) -> Style {
+        if !self.color_enabled {
+            Style::new()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::new().fg(self.fg_bright).bg(self.banner_bg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_inactive_styles_amber_and_monochrome() {
+        let amber = Theme::amber();
+        let amber_style = amber.selected_inactive();
+        assert_eq!(amber_style.fg, Some(amber.fg_bright));
+        assert_eq!(amber_style.bg, Some(amber.banner_bg));
+        assert_eq!(amber_style.add_modifier, Modifier::empty());
+
+        let mono = Theme::monochrome();
+        let mono_style = mono.selected_inactive();
+        assert_eq!(mono_style.fg, Some(Color::Reset));
+        assert_eq!(mono_style.bg, Some(Color::Reset));
+        assert!(mono_style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!matches!(mono_style.fg, Some(Color::Rgb(..))));
+        assert!(!matches!(mono_style.bg, Some(Color::Rgb(..))));
+    }
 }

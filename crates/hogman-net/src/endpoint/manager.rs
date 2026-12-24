@@ -69,7 +69,10 @@ impl PenEndpointManager {
     async fn acquire_pen_lock(&self, pen_id: PenId) -> PenLockGuard<'_> {
         let lock = {
             let mut map = self.pen_locks.lock().expect("pen_locks mutex poisoned");
-            Arc::clone(map.entry(pen_id).or_insert_with(|| Arc::new(Mutex::new(()))))
+            Arc::clone(
+                map.entry(pen_id)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
         };
         let guard = Arc::clone(&lock).lock_owned().await;
         PenLockGuard {
@@ -158,6 +161,14 @@ impl PenEndpointManager {
             return Err(NetError::Closed);
         };
         ep.sync_allowed_relays(allowed_urls).await
+    }
+
+    /// Hot-swaps the accepted ALPN protocols on an active pen endpoint without rebinding.
+    pub fn set_pen_alpns(&self, pen_id: &PenId, alpns: Vec<Vec<u8>>) -> Result<()> {
+        let Some(ep) = self.get_active(pen_id) else {
+            return Err(NetError::Closed);
+        };
+        ep.set_alpns(alpns)
     }
 
     /// Deactivates and closes a single pen endpoint, releasing its sockets and memory.

@@ -12,7 +12,9 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::service::{verify_executable_binary, verify_windows_staging_dir_acl};
+use crate::service::{
+    format_timeout_duration, verify_executable_binary, verify_windows_staging_dir_acl,
+};
 
 use super::verifier::{
     MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_PROMOTION_BYTES, MAX_SIG_BYTES, PromotionKeyring,
@@ -79,6 +81,57 @@ pub const GITHUB_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
+/// Default maximum total attempts per metadata or binary download.
+pub const DEFAULT_DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+
+/// Default initial retry backoff delay before attempt 2 (subsequent retries scale exponentially).
+pub const DEFAULT_DOWNLOAD_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Default overall wall-clock budget per metadata asset fetch across all attempts (`60s`).
+pub const DEFAULT_METADATA_DOWNLOAD_BUDGET: Duration = Duration::from_secs(60);
+
+/// Default overall wall-clock budget per release binary download across all attempts (`300s`).
+pub const DEFAULT_ASSET_DOWNLOAD_BUDGET: Duration = Duration::from_secs(300);
+
+/// Maximum single retry backoff delay cap.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Bounded retry and overall wall-clock budget policy for `hogman update` HTTP downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadRetryPolicy {
+    /// Maximum total attempts per metadata or binary asset download (clamped to `>= 1`).
+    pub max_attempts: usize,
+    /// Backoff delay after attempt 1 fails (attempt 2 scales by 3x, capped at `10s`).
+    pub initial_backoff: Duration,
+    /// Overall wall-clock budget across all attempts for a metadata asset fetch.
+    pub metadata_budget: Duration,
+    /// Overall wall-clock budget across all attempts for a binary asset download.
+    pub asset_budget: Duration,
+}
+
+impl Default for DownloadRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_DOWNLOAD_MAX_ATTEMPTS,
+            initial_backoff: DEFAULT_DOWNLOAD_INITIAL_BACKOFF,
+            metadata_budget: DEFAULT_METADATA_DOWNLOAD_BUDGET,
+            asset_budget: DEFAULT_ASSET_DOWNLOAD_BUDGET,
+        }
+    }
+}
+
+impl DownloadRetryPolicy {
+    /// Returns the backoff delay after failed 1-based `attempt` (e.g. `500ms`, `1500ms` under the
+    /// default policy), capped at `10s`.
+    pub fn backoff_for_retry(&self, attempt: usize) -> Duration {
+        let exp = attempt.saturating_sub(1).min(10) as u32;
+        let factor = 3u32.saturating_pow(exp);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(MAX_RETRY_BACKOFF)
+    }
+}
+
 /// Structured lifecycle and download progress events emitted during `hogman update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateProgressEvent<'a> {
@@ -91,6 +144,12 @@ pub enum UpdateProgressEvent<'a> {
         version: &'a str,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
+    },
+    RetryingDownload {
+        label: &'a str,
+        attempt: usize,
+        max_attempts: usize,
+        retry_in: Duration,
     },
     DownloadFinished {
         label: &'a str,
@@ -241,8 +300,8 @@ pub(super) fn validate_redirect_target(
 }
 
 /// Builds a hardened `reqwest::Client` whose redirect policy enforces the strict host allowlist
-/// and forbids any `https:// -> http://` downgrade, using an idle read timeout (`30s`) instead
-/// of a fixed total timeout so slow connections do not abort active downloads prematurely.
+/// and forbids any `https:// -> http://` downgrade, using an idle read timeout (`30s`) paired with
+/// per-asset overall wall-clock budgets and bounded retries in [`DownloadRetryPolicy`].
 pub fn build_update_http_client(base_url: &Url) -> anyhow::Result<reqwest::Client> {
     build_update_http_client_with_proxy(base_url, None)
 }
@@ -306,46 +365,182 @@ fn join_release_url(base_url: &Url, suffix: &str) -> anyhow::Result<Url> {
     Url::parse(&full).with_context(|| format!("failed constructing release URL {full:?}"))
 }
 
-async fn fetch_bounded_bytes(
+enum AttemptError {
+    /// Transient transport/read/idle-timeout error or retryable HTTP status (`408`/`429`/`5xx`).
+    Retryable(anyhow::Error),
+    /// Non-retryable error (redirect SSRF rejection, other HTTP `4xx`, oversize, SHA-256 mismatch,
+    /// local disk error, etc.) that must fail immediately without retrying.
+    Fatal(anyhow::Error),
+}
+
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    // Never retry redirect policy rejections (SSRF / untrusted host / disallowed scheme / hop limit),
+    // client builder errors, or decode errors.
+    if err.is_redirect() || err.is_builder() || err.is_decode() {
+        return false;
+    }
+    if err.is_timeout() || err.is_connect() || err.is_body() || err.is_request() {
+        return true;
+    }
+    if let Some(status) = err.status() {
+        return is_retryable_http_status(status);
+    }
+    false
+}
+
+fn classify_reqwest_error(err: reqwest::Error, context: impl FnOnce() -> String) -> AttemptError {
+    let retryable = is_retryable_reqwest_error(&err);
+    let wrapped = anyhow::Error::new(err).context(context());
+    if retryable {
+        AttemptError::Retryable(wrapped)
+    } else {
+        AttemptError::Fatal(wrapped)
+    }
+}
+
+/// RAII cleanup guard for staged download temporary files.
+///
+/// Declared before opening the file handle so on normal failure, retry, or async timeout
+/// cancellation, the open file handle drops first and this guard unlinks the temporary file cleanly
+/// on both Unix and Windows.
+struct StagedTempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagedTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path
+            .take()
+            .expect("staged temp file guard already disarmed")
+    }
+}
+
+impl Drop for StagedTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn fetch_bounded_bytes_once(
     client: &reqwest::Client,
     url: &Url,
     max_bytes: usize,
     label: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let mut resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .with_context(|| format!("failed fetching {label} from {url}"))?;
+) -> Result<Vec<u8>, AttemptError> {
+    let mut resp = client.get(url.clone()).send().await.map_err(|err| {
+        classify_reqwest_error(err, || format!("failed fetching {label} from {url}"))
+    })?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("fetching {label} from {url} returned HTTP {status}");
+        let err = anyhow::anyhow!("fetching {label} from {url} returned HTTP {status}");
+        return Err(if is_retryable_http_status(status) {
+            AttemptError::Retryable(err)
+        } else {
+            AttemptError::Fatal(err)
+        });
     }
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {
-        bail!("{label} Content-Length {cl} exceeds limit of {max_bytes} bytes");
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "{label} Content-Length {cl} exceeds limit of {max_bytes} bytes"
+        )));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("error reading {label} response body"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        classify_reqwest_error(err, || format!("error reading {label} response body"))
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} response exceeded maximum limit of {max_bytes} bytes");
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "{label} response exceeded maximum limit of {max_bytes} bytes"
+            )));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
 }
 
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    url: &Url,
+    max_bytes: usize,
+    label: &str,
+    policy: DownloadRetryPolicy,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<Vec<u8>> {
+    let max_attempts = policy.max_attempts.max(1);
+    let budget = policy.metadata_budget;
+    let deadline = Instant::now() + budget;
+
+    let res = tokio::time::timeout(budget, async {
+        let mut attempt = 1usize;
+        loop {
+            match fetch_bounded_bytes_once(client, url, max_bytes, label).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(AttemptError::Fatal(err)) => return Err(err),
+                Err(AttemptError::Retryable(err)) => {
+                    if attempt >= max_attempts {
+                        bail!(
+                            "fetching {label} from {url} failed after {max_attempts} attempts: {err:#}"
+                        );
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!(
+                            "fetching {label} from {url} exceeded overall download time budget of {} (last error: {err:#})",
+                            format_timeout_duration(budget)
+                        );
+                    }
+                    let next_attempt = attempt + 1;
+                    let retry_in = policy.backoff_for_retry(attempt).min(remaining);
+                    emit_progress(
+                        progress,
+                        UpdateProgressEvent::RetryingDownload {
+                            label,
+                            attempt: next_attempt,
+                            max_attempts,
+                            retry_in,
+                        },
+                    );
+                    if !retry_in.is_zero() {
+                        tokio::time::sleep(retry_in).await;
+                    }
+                    attempt = next_attempt;
+                }
+            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_elapsed) => bail!(
+            "fetching {label} from {url} exceeded overall download time budget of {}",
+            format_timeout_duration(budget)
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_verify_manifest(
     client: &reqwest::Client,
     base_url: &Url,
     requested_version: Option<&str>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<(String, VerifiedReleaseManifest)> {
     emit_progress(progress, UpdateProgressEvent::CheckingForUpdates);
@@ -358,6 +553,8 @@ async fn fetch_and_verify_manifest(
                 &latest_url,
                 MAX_LATEST_MARKER_BYTES,
                 "latest marker",
+                policy,
+                progress,
             )
             .await?;
             let latest_str = std::str::from_utf8(&raw_latest)
@@ -386,15 +583,26 @@ async fn fetch_and_verify_manifest(
         &manifest_url,
         MAX_MANIFEST_BYTES,
         "hogman-SHA256SUMS",
+        policy,
+        progress,
     )
     .await?;
-    let ed_sig =
-        fetch_bounded_bytes(client, &ed_sig_url, MAX_SIG_BYTES, "hogman-SHA256SUMS.sig").await?;
+    let ed_sig = fetch_bounded_bytes(
+        client,
+        &ed_sig_url,
+        MAX_SIG_BYTES,
+        "hogman-SHA256SUMS.sig",
+        policy,
+        progress,
+    )
+    .await?;
     let pq_env = fetch_bounded_bytes(
         client,
         &pq_sig_url,
         MAX_SIG_BYTES,
         "hogman-SHA256SUMS.mldsa87.sig",
+        policy,
+        progress,
     )
     .await?;
 
@@ -415,15 +623,31 @@ async fn fetch_and_verify_manifest(
         &format!("download/{tag}/hogman-PROMOTION.ml-dsa-87.sig"),
     )?;
 
-    let promo_bytes =
-        fetch_bounded_bytes(client, &promo_url, MAX_PROMOTION_BYTES, "hogman-PROMOTION").await?;
-    let promo_ed_sig =
-        fetch_bounded_bytes(client, &promo_ed_url, MAX_SIG_BYTES, "hogman-PROMOTION.sig").await?;
+    let promo_bytes = fetch_bounded_bytes(
+        client,
+        &promo_url,
+        MAX_PROMOTION_BYTES,
+        "hogman-PROMOTION",
+        policy,
+        progress,
+    )
+    .await?;
+    let promo_ed_sig = fetch_bounded_bytes(
+        client,
+        &promo_ed_url,
+        MAX_SIG_BYTES,
+        "hogman-PROMOTION.sig",
+        policy,
+        progress,
+    )
+    .await?;
     let promo_pq_env = fetch_bounded_bytes(
         client,
         &promo_pq_url,
         MAX_SIG_BYTES,
         "hogman-PROMOTION.ml-dsa-87.sig",
+        policy,
+        progress,
     )
     .await?;
 
@@ -561,6 +785,34 @@ async fn check_for_update_with_sibling_and_proxy(
     proxy: Option<&Url>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    check_for_update_with_policy(
+        state_dir,
+        releases_base_url,
+        requested_version,
+        current_version,
+        sibling_hostd_present,
+        proxy,
+        keyring,
+        promotion_keyring,
+        DownloadRetryPolicy::default(),
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_for_update_with_policy(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    sibling_hostd_present: bool,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
     mut progress: Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<UpdateOutcome> {
     let base_url = match releases_base_url {
@@ -574,6 +826,7 @@ async fn check_for_update_with_sibling_and_proxy(
         requested_version,
         keyring,
         promotion_keyring,
+        policy,
         &mut progress,
     )
     .await?;
@@ -749,6 +1002,7 @@ async fn download_verify_and_repair_sibling_hostd(
     state_dir: &Path,
     verified_version: &str,
     verified_serial: u64,
+    policy: DownloadRetryPolicy,
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<u64> {
     let parent = hostd_target.parent().ok_or_else(|| {
@@ -768,6 +1022,7 @@ async fn download_verify_and_repair_sibling_hostd(
         ".hogman-hostd-update-",
         "hogman-hostd",
         verified_version,
+        policy,
         progress,
     )
     .await?;
@@ -873,6 +1128,34 @@ pub async fn apply_update_with_progress(
     proxy: Option<&Url>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    apply_update_with_policy(
+        state_dir,
+        target_binary_path,
+        releases_base_url,
+        requested_version,
+        current_version,
+        proxy,
+        keyring,
+        promotion_keyring,
+        DownloadRetryPolicy::default(),
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_update_with_policy(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
     mut progress: Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<UpdateOutcome> {
     let verified_target = verify_executable_binary(target_binary_path)?;
@@ -899,6 +1182,7 @@ pub async fn apply_update_with_progress(
         requested_version,
         keyring,
         promotion_keyring,
+        policy,
         &mut progress,
     )
     .await?;
@@ -942,6 +1226,7 @@ pub async fn apply_update_with_progress(
                     state_dir,
                     &verified.version,
                     verified.serial,
+                    policy,
                     &mut progress,
                 )
                 .await?;
@@ -1039,6 +1324,7 @@ pub async fn apply_update_with_progress(
         state_dir,
         &verified.version,
         verified.serial,
+        policy,
         &mut progress,
     )
     .await?;
@@ -1103,6 +1389,146 @@ pub(super) struct StagedBinary {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn download_and_stage_binary_once(
+    client: &reqwest::Client,
+    asset_url: &Url,
+    expected_sha256: &[u8; 32],
+    target_path: &Path,
+    parent: &Path,
+    tmp_prefix: &str,
+    label: &str,
+    version: &str,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
+) -> Result<(StagedBinary, u64), AttemptError> {
+    let mut resp = client.get(asset_url.clone()).send().await.map_err(|err| {
+        classify_reqwest_error(err, || {
+            format!("failed downloading {label} release binary from {asset_url}")
+        })
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err = anyhow::anyhow!(
+            "downloading {label} release binary from {asset_url} returned HTTP {status}"
+        );
+        return Err(if is_retryable_http_status(status) {
+            AttemptError::Retryable(err)
+        } else {
+            AttemptError::Fatal(err)
+        });
+    }
+    let total_bytes = resp.content_length();
+    if let Some(cl) = total_bytes
+        && cl > MAX_BINARY_BYTES
+    {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "{label} release binary Content-Length {cl} exceeds limit of {MAX_BINARY_BYTES} bytes"
+        )));
+    }
+
+    let mut rand_suffix = [0u8; 8];
+    SystemRandom::new().fill(&mut rand_suffix).map_err(|_| {
+        AttemptError::Fatal(anyhow::anyhow!(
+            "OS CSPRNG failed generating update temp filename"
+        ))
+    })?;
+    let tmp_path = parent.join(format!("{tmp_prefix}{}.tmp", hex::encode(rand_suffix)));
+    // Declare cleanup guard BEFORE opening the file handle so on failure or timeout cancellation
+    // the file handle closes first and the temp file is unlinked cleanly on all platforms.
+    let mut temp_guard = StagedTempFileGuard::new(tmp_path.clone());
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755)
+            .custom_flags(crate::state::unix_o_nofollow());
+    }
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        AttemptError::Fatal(anyhow::Error::new(err).context(format!(
+            "failed creating temporary {label} update binary '{}'",
+            tmp_path.display()
+        )))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| AttemptError::Fatal(err.into()))?;
+    }
+
+    let mut hasher = DigestContext::new(&SHA256);
+    let mut total_written: u64 = 0;
+    let mut last_emit_at = Instant::now();
+    let mut last_emit_bytes: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        classify_reqwest_error(err, || {
+            format!("error streaming {label} release binary download")
+        })
+    })? {
+        if chunk.is_empty() {
+            continue;
+        }
+        total_written = total_written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| {
+                AttemptError::Fatal(anyhow::anyhow!("{label} release binary size overflow"))
+            })?;
+        if total_written > MAX_BINARY_BYTES {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "{label} release binary download exceeded maximum limit of {MAX_BINARY_BYTES} bytes"
+            )));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .map_err(|err| AttemptError::Fatal(err.into()))?;
+        if last_emit_bytes == 0
+            || last_emit_at.elapsed() >= DOWNLOAD_PROGRESS_MIN_INTERVAL
+            || total_written.saturating_sub(last_emit_bytes) >= DOWNLOAD_PROGRESS_MIN_BYTES
+            || total_bytes == Some(total_written)
+        {
+            emit_progress(
+                progress,
+                UpdateProgressEvent::Downloading {
+                    label,
+                    version,
+                    downloaded_bytes: total_written,
+                    total_bytes,
+                },
+            );
+            last_emit_at = Instant::now();
+            last_emit_bytes = total_written;
+        }
+    }
+    if total_written == 0 {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "downloaded {label} release binary is empty"
+        )));
+    }
+    let actual_digest = hasher.finish();
+    if !bool::from(actual_digest.as_ref().ct_eq(expected_sha256.as_slice())) {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "downloaded {label} binary SHA-256 mismatch (expected {}, got {})",
+            hex::encode(expected_sha256),
+            hex::encode(actual_digest.as_ref())
+        )));
+    }
+
+    file.sync_all()
+        .map_err(|err| AttemptError::Fatal(err.into()))?;
+    let tmp_path = temp_guard.disarm();
+    Ok((
+        StagedBinary {
+            tmp_path,
+            file,
+            target_path: target_path.to_path_buf(),
+            expected_sha256: *expected_sha256,
+        },
+        total_written,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_and_stage_binary(
     client: &reqwest::Client,
     asset_url: &Url,
@@ -1112,6 +1538,7 @@ async fn download_and_stage_binary(
     tmp_prefix: &str,
     label: &str,
     version: &str,
+    policy: DownloadRetryPolicy,
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<StagedBinary> {
     emit_progress(
@@ -1124,129 +1551,78 @@ async fn download_and_stage_binary(
         },
     );
 
-    let mut resp = client
-        .get(asset_url.clone())
-        .send()
-        .await
-        .with_context(|| format!("failed downloading {label} release binary from {asset_url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("downloading {label} release binary from {asset_url} returned HTTP {status}");
-    }
-    let total_bytes = resp.content_length();
-    if let Some(cl) = total_bytes
-        && cl > MAX_BINARY_BYTES
-    {
-        bail!(
-            "{label} release binary Content-Length {cl} exceeds limit of {MAX_BINARY_BYTES} bytes"
-        );
-    }
+    let max_attempts = policy.max_attempts.max(1);
+    let budget = policy.asset_budget;
+    let deadline = Instant::now() + budget;
 
-    let mut rand_suffix = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut rand_suffix)
-        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating update temp filename"))?;
-    let tmp_path = parent.join(format!("{tmp_prefix}{}.tmp", hex::encode(rand_suffix)));
-
-    let stage_res: anyhow::Result<(std::fs::File, u64)> = async {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755)
-                .custom_flags(crate::state::unix_o_nofollow());
-        }
-        let mut file = opts.open(&tmp_path).with_context(|| {
-            format!(
-                "failed creating temporary {label} update binary '{}'",
-                tmp_path.display()
+    let res = tokio::time::timeout(budget, async {
+        let mut attempt = 1usize;
+        loop {
+            match download_and_stage_binary_once(
+                client,
+                asset_url,
+                expected_sha256,
+                target_path,
+                parent,
+                tmp_prefix,
+                label,
+                version,
+                progress,
             )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        }
-
-        let mut hasher = DigestContext::new(&SHA256);
-        let mut total_written: u64 = 0;
-        let mut last_emit_at = Instant::now();
-        let mut last_emit_bytes: u64 = 0;
-        while let Some(chunk) = resp
-            .chunk()
             .await
-            .with_context(|| format!("error streaming {label} release binary download"))?
-        {
-            if chunk.is_empty() {
-                continue;
-            }
-            total_written = total_written
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("{label} release binary size overflow"))?;
-            if total_written > MAX_BINARY_BYTES {
-                bail!(
-                    "{label} release binary download exceeded maximum limit of {MAX_BINARY_BYTES} bytes"
-                );
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk)?;
-            if last_emit_bytes == 0
-                || last_emit_at.elapsed() >= DOWNLOAD_PROGRESS_MIN_INTERVAL
-                || total_written.saturating_sub(last_emit_bytes) >= DOWNLOAD_PROGRESS_MIN_BYTES
-                || total_bytes == Some(total_written)
             {
-                emit_progress(
-                    progress,
-                    UpdateProgressEvent::Downloading {
-                        label,
-                        version,
-                        downloaded_bytes: total_written,
-                        total_bytes,
-                    },
-                );
-                last_emit_at = Instant::now();
-                last_emit_bytes = total_written;
+                Ok((staged, total_written)) => {
+                    emit_progress(
+                        progress,
+                        UpdateProgressEvent::DownloadFinished {
+                            label,
+                            version,
+                            total_bytes: total_written,
+                        },
+                    );
+                    return Ok(staged);
+                }
+                Err(AttemptError::Fatal(err)) => return Err(err),
+                Err(AttemptError::Retryable(err)) => {
+                    if attempt >= max_attempts {
+                        bail!(
+                            "downloading {label} release binary from {asset_url} failed after {max_attempts} attempts: {err:#}"
+                        );
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!(
+                            "downloading {label} release binary from {asset_url} exceeded overall download time budget of {} (last error: {err:#})",
+                            format_timeout_duration(budget)
+                        );
+                    }
+                    let next_attempt = attempt + 1;
+                    let retry_in = policy.backoff_for_retry(attempt).min(remaining);
+                    emit_progress(
+                        progress,
+                        UpdateProgressEvent::RetryingDownload {
+                            label,
+                            attempt: next_attempt,
+                            max_attempts,
+                            retry_in,
+                        },
+                    );
+                    if !retry_in.is_zero() {
+                        tokio::time::sleep(retry_in).await;
+                    }
+                    attempt = next_attempt;
+                }
             }
         }
-        if total_written == 0 {
-            bail!("downloaded {label} release binary is empty");
-        }
-        let actual_digest = hasher.finish();
-        if !bool::from(actual_digest.as_ref().ct_eq(expected_sha256.as_slice())) {
-            bail!(
-                "downloaded {label} binary SHA-256 mismatch (expected {}, got {})",
-                hex::encode(expected_sha256),
-                hex::encode(actual_digest.as_ref())
-            );
-        }
-
-        file.sync_all()?;
-        Ok((file, total_written))
-    }
+    })
     .await;
 
-    match stage_res {
-        Ok((file, total_written)) => {
-            emit_progress(
-                progress,
-                UpdateProgressEvent::DownloadFinished {
-                    label,
-                    version,
-                    total_bytes: total_written,
-                },
-            );
-            Ok(StagedBinary {
-                tmp_path,
-                file,
-                target_path: target_path.to_path_buf(),
-                expected_sha256: *expected_sha256,
-            })
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(err)
-        }
+    match res {
+        Ok(inner) => inner,
+        Err(_elapsed) => bail!(
+            "downloading {label} release binary from {asset_url} exceeded overall download time budget of {}",
+            format_timeout_duration(budget)
+        ),
     }
 }
 
@@ -1455,6 +1831,7 @@ async fn download_verify_and_commit_binaries(
     state_dir: &Path,
     verified_version: &str,
     new_serial: u64,
+    policy: DownloadRetryPolicy,
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<u64> {
     let parent = verified_target.parent().ok_or_else(|| {
@@ -1476,6 +1853,7 @@ async fn download_verify_and_commit_binaries(
         ".hogman-update-",
         "hogman",
         verified_version,
+        policy,
         progress,
     )
     .await?;
@@ -1490,6 +1868,7 @@ async fn download_verify_and_commit_binaries(
             ".hogman-hostd-update-",
             "hogman-hostd",
             verified_version,
+            policy,
             progress,
         )
         .await

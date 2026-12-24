@@ -1170,7 +1170,7 @@ pub async fn load_tui_snapshot(
 
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
-        let runner = SystemCommandRunner;
+        let runner = SystemCommandRunner::new();
         let daemon = match service_status(&env, &runner, ServiceKind::Daemon) {
             Ok(st) => Some(st),
             Err(err) => {

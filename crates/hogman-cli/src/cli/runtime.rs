@@ -446,7 +446,7 @@ pub(super) async fn run_doctor_cmd(
 
     if reset_state {
         let daemon_service_running = service_env.as_ref().is_some_and(|env| {
-            service_status(env, &SystemCommandRunner, ServiceKind::Daemon)
+            service_status(env, &SystemCommandRunner::new(), ServiceKind::Daemon)
                 .map(|st| st.running)
                 .unwrap_or(false)
         });

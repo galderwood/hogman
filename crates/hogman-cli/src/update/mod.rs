@@ -13,12 +13,14 @@ use std::path::Path;
 use anyhow::{Context, bail};
 
 pub use download::{
-    DEFAULT_RELEASES_BASE_URL, GITHUB_ALLOWED_REDIRECT_HOSTS, HOSTD_BINARY_NAME, UpdateOutcome,
-    UpdateProgressCallback, UpdateProgressEvent, apply_update, apply_update_with_progress,
-    apply_update_with_proxy, build_update_http_client, build_update_http_client_with_proxy,
-    check_for_update, check_for_update_with_progress, check_for_update_with_proxy,
-    check_for_update_with_sibling, normalize_requested_version, platform_asset_name,
-    platform_hostd_asset_name, validate_releases_base_url,
+    DEFAULT_ASSET_DOWNLOAD_BUDGET, DEFAULT_DOWNLOAD_INITIAL_BACKOFF, DEFAULT_DOWNLOAD_MAX_ATTEMPTS,
+    DEFAULT_METADATA_DOWNLOAD_BUDGET, DEFAULT_RELEASES_BASE_URL, DownloadRetryPolicy,
+    GITHUB_ALLOWED_REDIRECT_HOSTS, HOSTD_BINARY_NAME, UpdateOutcome, UpdateProgressCallback,
+    UpdateProgressEvent, apply_update, apply_update_with_progress, apply_update_with_proxy,
+    build_update_http_client, build_update_http_client_with_proxy, check_for_update,
+    check_for_update_with_progress, check_for_update_with_proxy, check_for_update_with_sibling,
+    normalize_requested_version, platform_asset_name, platform_hostd_asset_name,
+    validate_releases_base_url,
 };
 pub use verifier::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SIG_LEN, MAX_BINARY_BYTES, MAX_MANIFEST_BYTES,

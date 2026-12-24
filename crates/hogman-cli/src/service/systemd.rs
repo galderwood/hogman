@@ -147,6 +147,7 @@ pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow
 enum SystemdAvailability {
     Available,
     Unavailable(String),
+    TimedOut(String),
 }
 
 fn run_systemctl(runner: &dyn CommandRunner, args: &[&str]) -> io::Result<CmdOutput> {
@@ -170,6 +171,9 @@ fn check_systemd_user_available(
                 };
                 return SystemdAvailability::Unavailable(reason);
             }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                return SystemdAvailability::TimedOut(err.to_string());
+            }
             Err(err) => {
                 return SystemdAvailability::Unavailable(format!(
                     "systemctl is unavailable ({err})"
@@ -188,6 +192,9 @@ fn check_systemd_user_available(
                 msg.to_owned()
             };
             SystemdAvailability::Unavailable(reason)
+        }
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            SystemdAvailability::TimedOut(err.to_string())
         }
         Err(err) => SystemdAvailability::Unavailable(format!("systemctl is unavailable ({err})")),
     }
@@ -233,13 +240,19 @@ pub(super) fn install(
     // Always enforce #4401 binary ownership & permission rules first, even on headless hosts.
     let verified_bin = verify_executable_binary(&req.binary_path)?;
 
-    if let SystemdAvailability::Unavailable(reason) = check_systemd_user_available(env, runner) {
-        return Ok(ServiceInstallOutcome::Skipped {
-            kind: req.kind,
-            platform: ServicePlatform::Systemd,
-            reason,
-            hint: unavailable_hint(req.kind),
-        });
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            return Ok(ServiceInstallOutcome::Skipped {
+                kind: req.kind,
+                platform: ServicePlatform::Systemd,
+                reason,
+                hint: unavailable_hint(req.kind),
+            });
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
     }
 
     let program_args = build_service_program_args(env, req, &verified_bin)?;
@@ -307,18 +320,24 @@ pub(super) fn status(
     let installed = std::fs::symlink_metadata(&path)
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
 
-    if let SystemdAvailability::Unavailable(_) = check_systemd_user_available(env, runner) {
-        return Ok(ServiceStatus {
-            kind,
-            platform: ServicePlatform::Systemd,
-            label: unit_name.to_owned(),
-            unit_path: path.display().to_string(),
-            installed,
-            running: false,
-            enabled: false,
-            pid: None,
-            detail: unavailable_hint(kind),
-        });
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(_) => {
+            return Ok(ServiceStatus {
+                kind,
+                platform: ServicePlatform::Systemd,
+                label: unit_name.to_owned(),
+                unit_path: path.display().to_string(),
+                installed,
+                running: false,
+                enabled: false,
+                pid: None,
+                detail: unavailable_hint(kind),
+            });
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user status check timed out: {msg}");
+        }
     }
 
     if !installed {
@@ -350,7 +369,12 @@ pub(super) fn status(
     let (running, enabled, pid, detail) = if show.success {
         parse_systemd_show_values(&show.stdout)
     } else {
-        (false, false, None, "installed (status unavailable)".to_owned())
+        (
+            false,
+            false,
+            None,
+            "installed (status unavailable)".to_owned(),
+        )
     };
 
     Ok(ServiceStatus {
@@ -371,8 +395,12 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if let SystemdAvailability::Unavailable(_) = check_systemd_user_available(env, runner) {
-        bail!("{}", unavailable_hint(kind));
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
     }
     let unit_name = systemd_unit_name(kind);
     let path = unit_path(env, kind)?;
@@ -392,7 +420,10 @@ pub(super) fn start(
     }
     let out = run_systemctl(runner, &["--user", "start", unit_name])?;
     if !out.success {
-        bail!("systemctl --user start {unit_name} failed: {}", out.stderr.trim());
+        bail!(
+            "systemctl --user start {unit_name} failed: {}",
+            out.stderr.trim()
+        );
     }
     Ok(format!("Started systemd user service {unit_name}."))
 }
@@ -402,13 +433,20 @@ pub(super) fn stop(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if let SystemdAvailability::Unavailable(_) = check_systemd_user_available(env, runner) {
-        bail!("{}", unavailable_hint(kind));
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
     }
     let unit_name = systemd_unit_name(kind);
     let out = run_systemctl(runner, &["--user", "stop", unit_name])?;
     if !out.success {
-        bail!("systemctl --user stop {unit_name} failed: {}", out.stderr.trim());
+        bail!(
+            "systemctl --user stop {unit_name} failed: {}",
+            out.stderr.trim()
+        );
     }
     Ok(format!("Stopped systemd user service {unit_name}."))
 }
@@ -418,8 +456,12 @@ pub(super) fn restart(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if let SystemdAvailability::Unavailable(_) = check_systemd_user_available(env, runner) {
-        bail!("{}", unavailable_hint(kind));
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
     }
     let unit_name = systemd_unit_name(kind);
     let path = unit_path(env, kind)?;
@@ -551,12 +593,19 @@ pub(super) fn uninstall(
     let removed_unit = remove_verified_regular_file(&path)?;
     let removed = removed_unit || removed_wants;
 
-    if let SystemdAvailability::Unavailable(reason) = availability
-        && removed
-    {
-        warnings.push(format!(
-            "systemd --user bus unavailable ({reason}); removed unit/wants files directly without stopping any running process via systemctl"
-        ));
+    match availability {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) if removed => {
+            warnings.push(format!(
+                "systemd --user bus unavailable ({reason}); removed unit/wants files directly without stopping any running process via systemctl"
+            ));
+        }
+        SystemdAvailability::TimedOut(msg) if removed => {
+            warnings.push(format!(
+                "systemd --user timed out ({msg}); removed unit/wants files directly without stopping any running process via systemctl"
+            ));
+        }
+        SystemdAvailability::Unavailable(_) | SystemdAvailability::TimedOut(_) => {}
     }
 
     if systemd_ok {
@@ -570,7 +619,9 @@ pub(super) fn uninstall(
                 ));
             }
             Err(err) => {
-                warnings.push(format!("failed executing systemctl --user daemon-reload: {err}"));
+                warnings.push(format!(
+                    "failed executing systemctl --user daemon-reload: {err}"
+                ));
             }
         }
     }

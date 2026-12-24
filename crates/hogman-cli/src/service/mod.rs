@@ -26,6 +26,8 @@ pub use windows_acl::{
 
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -118,18 +120,128 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput>;
 }
 
-/// Default production command runner invoking `std::process::Command` strictly with argv arrays.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemCommandRunner;
+/// Default hard wall-clock deadline for service-manager subprocesses (`launchctl`, `systemctl`,
+/// `schtasks.exe`, `reg.exe`).
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum stdout or stderr bytes retained in memory from a single service-manager subprocess.
+const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Formats a timeout duration cleanly for user-facing diagnostics (e.g. `30s`, `150ms`).
+pub(crate) fn format_timeout_duration(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn drain_pipe<R: io::Read>(mut reader: R) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+/// Default production command runner invoking `std::process::Command` strictly with argv arrays
+/// and enforcing a hard wall-clock timeout (default [`DEFAULT_COMMAND_TIMEOUT`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SystemCommandRunner {
+    timeout: Duration,
+}
+
+impl Default for SystemCommandRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemCommandRunner {
+    /// Creates a [`SystemCommandRunner`] with the default [`DEFAULT_COMMAND_TIMEOUT`] (`30s`).
+    pub const fn new() -> Self {
+        Self {
+            timeout: DEFAULT_COMMAND_TIMEOUT,
+        }
+    }
+
+    /// Creates a [`SystemCommandRunner`] with an explicit per-command wall-clock timeout.
+    pub const fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+
+    /// Returns the configured per-command wall-clock timeout.
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
-        let out = std::process::Command::new(program).args(args).output()?;
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|out| std::thread::spawn(move || drain_pipe(out)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|err| std::thread::spawn(move || drain_pipe(err)));
+
+        let deadline = Instant::now() + self.timeout;
+        let mut poll_sleep = Duration::from_millis(5);
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "command `{program}` timed out after {}",
+                                format_timeout_duration(self.timeout)
+                            ),
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(poll_sleep.min(remaining));
+                    poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
+                }
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         Ok(CmdOutput {
-            success: out.status.success(),
-            exit_code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            success: status.success(),
+            exit_code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 }

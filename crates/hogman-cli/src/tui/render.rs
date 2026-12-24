@@ -30,30 +30,21 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::daemon::{AdminPenView, AdminShareView};
 
 use super::osc8::{Osc8Link, build_validated_share_https_url};
+use super::pobox_door::format_remaining_ttl;
 use super::sanitize::sanitize_single_line;
 use super::state::{
     ActiveDoorView, AdminOverlayEntry, AdminOverlaySection, LogLevel, PendingConfirmation,
-    TuiState, build_admin_overlay_entries,
+    PersistedDoorBanner, TuiState, build_admin_overlay_entries,
 };
 use super::theme::Theme;
 
 /// Minimum terminal width before switching from wide 2-column to stacked compact layout.
 pub const WIDE_LAYOUT_MIN_WIDTH: u16 = 64;
 
-/// Interactive click target recorded during rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HitTarget {
-    /// Pen tab chip in row 2 of the top bar, keyed by stable pen slug.
-    PenTab { rect: Rect, pen_slug: String },
-    /// Selectable row inside the `Ctrl-A` / `/admin` overlay, keyed by stable entry key.
-    AdminOverlayRow { rect: Rect, key: String },
-}
-
-/// Side-channel links, hit targets, and cursor geometry produced by [`render_with_output`].
+/// Side-channel links and cursor geometry produced by [`render_with_output`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderOutput {
     pub links: Vec<Osc8Link>,
-    pub hit_targets: Vec<HitTarget>,
     pub overlay_rect: Option<Rect>,
     pub cursor_pos: Option<Position>,
 }
@@ -63,7 +54,7 @@ pub fn render(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
     let _ = render_with_output(frame, state, theme);
 }
 
-/// Renders the frame and returns post-draw OSC 8 links, mouse hit targets, and cursor position.
+/// Renders the frame and returns post-draw OSC 8 links and cursor position.
 pub fn render_with_output(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) -> RenderOutput {
     let mut out = RenderOutput::default();
     let area = frame.area();
@@ -86,7 +77,7 @@ pub fn render_with_output(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme
         ])
         .split(area);
 
-    render_top_bar(frame, chunks[0], state, theme, &mut out);
+    render_top_bar(frame, chunks[0], state, theme);
     if chunks[1].height > 0 && chunks[1].width > 0 {
         render_middle(frame, chunks[1], state, theme, &mut out);
     }
@@ -97,7 +88,7 @@ pub fn render_with_output(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme
         out.overlay_rect = Some(popup);
         // Drop any post-draw OSC 8 link occluded by the overlay so hyperlinks never bleed through.
         out.links.retain(|link| !link_intersects_rect(link, popup));
-        render_admin_overlay(frame, popup, state, theme, &mut out);
+        render_admin_overlay(frame, popup, state, theme);
         // Hide cursor while the modal overlay is open.
         out.cursor_pos = None;
     }
@@ -117,13 +108,7 @@ fn link_intersects_rect(link: &Osc8Link, rect: Rect) -> bool {
     link.x < rect.right() && link_end > rect.x
 }
 
-fn render_top_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &TuiState,
-    theme: &Theme,
-    out: &mut RenderOutput,
-) {
+fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &Theme) {
     let pen_view = state.active_pen_view();
     let has_state_error = state.snapshot.state_error.is_some();
     let mut line1_spans = if pen_view.is_none() && has_state_error {
@@ -199,31 +184,31 @@ fn render_top_bar(
         ));
     }
 
+    let open_door_rem = state
+        .active_door
+        .as_ref()
+        .filter(|d| state.active_pen.as_deref() == Some(d.pen_slug.as_str()))
+        .map(|d| sanitize_single_line(&d.expires_label))
+        .or_else(|| {
+            state
+                .active_pen_persisted_door()
+                .map(|d| format_remaining_ttl(d.expires_at_unix, crate::ops::unix_now_secs()))
+        });
+    if let Some(rem) = open_door_rem {
+        line1_spans.push(Span::styled(" ", theme.base()));
+        line1_spans.push(Span::styled(format!("[DOOR OPEN · {rem}]"), theme.banner()));
+    }
+
     let mut lines = vec![Line::from(line1_spans)];
     if area.height >= 2 {
-        let tabs_y = area.y.saturating_add(1);
-        lines.push(build_pen_switcher_line(
-            area.x,
-            tabs_y,
-            area.width,
-            state,
-            theme,
-            &mut out.hit_targets,
-        ));
+        lines.push(build_pen_switcher_line(area.width, state, theme));
     }
 
     let para = Paragraph::new(lines).style(theme.base());
     frame.render_widget(para, area);
 }
 
-fn build_pen_switcher_line<'a>(
-    base_x: u16,
-    y: u16,
-    width: u16,
-    state: &TuiState,
-    theme: &Theme,
-    hit_targets: &mut Vec<HitTarget>,
-) -> Line<'a> {
+fn build_pen_switcher_line<'a>(width: u16, state: &TuiState, theme: &Theme) -> Line<'a> {
     let max_cols = usize::from(width);
     if max_cols == 0 {
         return Line::from(Vec::new());
@@ -278,13 +263,6 @@ fn build_pen_switcher_line<'a>(
             spans.push(Span::styled(sep.to_owned(), theme.base()));
             used_cols = used_cols.saturating_add(sep.chars().count());
         }
-
-        let chip_x = base_x.saturating_add(u16::try_from(used_cols).unwrap_or(u16::MAX));
-        let chip_w = u16::try_from(chip_cols).unwrap_or(u16::MAX);
-        hit_targets.push(HitTarget::PenTab {
-            rect: Rect::new(chip_x, y, chip_w, 1),
-            pen_slug: pen.pen_slug.clone(),
-        });
 
         let chip_style = if is_active { theme.bar() } else { theme.dim() };
         let badge_style = if pending > 0 {
@@ -385,7 +363,7 @@ fn render_messages_pane(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         return;
     }
 
-    let mut lines = vec![Line::from(Span::styled("No rooms yet", theme.dim()))];
+    let mut lines = vec![Line::from(Span::styled("No messages yet", theme.dim()))];
     if inner.height >= 2 {
         lines.push(Line::from(Span::styled(
             "Use hogman msg / shout",
@@ -530,6 +508,18 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: 
         if parts[1].height > 0 {
             render_terminal_pane(frame, parts[1], state, theme);
         }
+    } else if let Some(persisted) = state.active_pen_persisted_door()
+        && let Some(slug) = state.active_pen.as_deref()
+    {
+        let capped_banner = 3u16.min(remaining.height);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(capped_banner), Constraint::Min(0)])
+            .split(remaining);
+        render_persisted_door_banner(frame, parts[0], slug, persisted, theme);
+        if parts[1].height > 0 {
+            render_terminal_pane(frame, parts[1], state, theme);
+        }
     } else {
         render_terminal_pane(frame, remaining, state, theme);
     }
@@ -592,11 +582,39 @@ fn render_warnings_banner(frame: &mut Frame<'_>, area: Rect, warnings: &[String]
     frame.render_widget(para, inner);
 }
 
+fn render_persisted_door_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pen_slug: &str,
+    door: &PersistedDoorBanner,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.warn())
+        .title(Span::styled(" [DOOR OPEN] ", theme.banner()))
+        .style(theme.banner());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let slug = sanitize_single_line(pen_slug);
+    let rem = format_remaining_ttl(door.expires_at_unix, crate::ops::unix_now_secs());
+    let para = Paragraph::new(Line::from(Span::styled(
+        format!("Pen '{slug}' open ({rem}) — /approve to review, /close to stop"),
+        theme.banner(),
+    )))
+    .style(theme.banner())
+    .wrap(Wrap { trim: false });
+    frame.render_widget(para, inner);
+}
+
 fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme.border_focus())
-        .title(Span::styled(" Active Timed Door ", theme.banner()))
+        .border_style(theme.warn())
+        .title(Span::styled(" [DOOR OPEN] PO Box Door ", theme.banner()))
         .style(theme.banner());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -604,14 +622,13 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
         return;
     }
 
-    let code = sanitize_single_line(&door.door_code);
     let pen = sanitize_single_line(&door.pen_slug);
     let role = sanitize_single_line(&door.role_label);
     let expires = sanitize_single_line(&door.expires_label);
 
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "Code: {code}  Pen: {pen}  Role: {role}  Knocks: {}/{}  {expires}",
+            "Pen: {pen}  Kind: {role}  Drops: {}/{}  {expires}  (/close to stop)",
             door.knocks_count, door.max_knocks
         ),
         theme.banner(),
@@ -620,11 +637,15 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
     if let Some(ref knock) = door.pending_sas {
         let handle = sanitize_single_line(&knock.handle);
         let dev = sanitize_single_line(&knock.device_name);
+        let fp = sanitize_single_line(&knock.fingerprint);
         let sas = sanitize_single_line(&knock.sas_code);
+        let kind_role = if knock.wants_host {
+            "SERVER"
+        } else {
+            "personal"
+        };
         lines.push(Line::from(Span::styled(
-            format!(
-                "SAS VERIFY [{sas}] — {handle} / {dev} (type last 3 SAS digits to approve; n/Enter cancels)"
-            ),
+            format!("PENDING REQUEST — {handle} / {dev} ({kind_role}, {fp}) · Code: {sas}  [y/N]"),
             theme.warn(),
         )));
         if let Some(ref warning) = knock.warning {
@@ -654,7 +675,7 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
     }
 
     let mut lines = Vec::with_capacity(state.log_lines.len().max(1));
-    if state.log_lines.is_empty() {
+    if state.log_lines.is_empty() && state.busy_status.is_none() {
         lines.push(Line::from(Span::styled(
             "Ready. Type /help for commands or press Ctrl-A for admin.",
             theme.dim(),
@@ -670,6 +691,14 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
                 LogLevel::Command => theme.bright(),
             };
             lines.push(Line::from(Span::styled(clean, style)));
+        }
+        if let Some((ref label, frame_idx)) = state.busy_status {
+            const SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+            lines.push(Line::from(Span::styled(
+                format!("[{glyph}] {}", sanitize_single_line(label)),
+                theme.warn(),
+            )));
         }
     }
 
@@ -700,11 +729,34 @@ fn render_prompt_bar(
         return;
     }
 
+    if state.busy_status.is_some() {
+        let mut lines = vec![Line::from(Span::styled(
+            "working... (Ctrl-C to cancel)",
+            theme.dim(),
+        ))];
+        if area.height >= 2 {
+            lines.push(Line::from(Span::styled(
+                "Waiting for command to finish...",
+                theme.dim(),
+            )));
+        }
+        let para = Paragraph::new(lines).style(theme.base());
+        frame.render_widget(para, area);
+        out.cursor_pos = None;
+        return;
+    }
+
     let (prompt_label, prompt_style) = match state.pending_confirm.as_ref() {
         Some(PendingConfirmation::Kick { .. }) => ("kick [KICK/y/N]> ", theme.err()),
-        Some(PendingConfirmation::DoorKnock { .. }) => {
-            ("door [last 3 SAS / n=cancel]> ", theme.warn())
+        Some(PendingConfirmation::DoorKnock { .. }) => ("approve [y/N]> ", theme.warn()),
+        Some(PendingConfirmation::PoboxEscalation { required_token, .. }) => {
+            if *required_token == "SERVER" {
+                ("confirm [SERVER / n=skip]> ", theme.err())
+            } else {
+                ("confirm [OWNER-HANDLE / n=skip]> ", theme.err())
+            }
         }
+        Some(PendingConfirmation::OwnerDeviceAdd { .. }) => ("device-add [y/N]> ", theme.warn()),
         None => ("hogman> ", theme.bright()),
     };
 
@@ -771,13 +823,7 @@ enum OverlayRowKind {
     Empty(&'static str),
 }
 
-fn render_admin_overlay(
-    frame: &mut Frame<'_>,
-    popup: Rect,
-    state: &TuiState,
-    theme: &Theme,
-    out: &mut RenderOutput,
-) {
+fn render_admin_overlay(frame: &mut Frame<'_>, popup: Rect, state: &TuiState, theme: &Theme) {
     let title = if popup.width >= 48 {
         " Admin (Enter: fill cmd · Esc/^A: close) "
     } else {
@@ -882,10 +928,7 @@ fn render_admin_overlay(
     };
 
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(usize::from(inner.height));
-    for (vis_offset, row) in rows.iter().skip(scroll_top).take(list_height).enumerate() {
-        let y = inner
-            .y
-            .saturating_add(u16::try_from(vis_offset).unwrap_or(0));
+    for row in rows.iter().skip(scroll_top).take(list_height) {
         match row {
             OverlayRowKind::Header(label) => {
                 lines.push(Line::from(Span::styled((*label).to_owned(), theme.title())));
@@ -905,10 +948,6 @@ fn render_admin_overlay(
                 if let Some(ref sec) = entry.secondary {
                     spans.push(Span::styled(format!(" — {sec}"), sec_style));
                 }
-                out.hit_targets.push(HitTarget::AdminOverlayRow {
-                    rect: Rect::new(inner.x, y, inner.width, 1),
-                    key: entry.key.clone(),
-                });
                 lines.push(Line::from(spans).style(row_style));
             }
         }

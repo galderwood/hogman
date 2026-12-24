@@ -39,7 +39,7 @@ pub async fn execute_server_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: load_config(state_dir, allow_insecure_http)?,
     };
     run_server_with_io(&ctx, action, interactive, io).await
 }

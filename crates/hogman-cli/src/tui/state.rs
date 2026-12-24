@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::Ed25519PublicKey;
+use hogman_dag::pobox::DoorKind;
 
 use crate::cli::{PenStatusView, StatusReport, build_status_report};
 use crate::config::HogmanConfig;
 use crate::daemon::{AdminDashboardSnapshot, AdminPenView, build_admin_dashboard_snapshot};
 use crate::native_host::DaemonSnapshotSource;
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
-use crate::state::ClientStore;
+use crate::state::{ClientStore, list_door_index};
 
 use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
@@ -52,18 +53,25 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Live pending SAS verification view for an active Timed Door knock.
+/// Live pending SAS verification view for an active PO Box door knock.
+///
+/// The 6-digit `sas_code` is displayed on both the joining device and the approver screen so the
+/// operator can compare them and confirm with `[y/N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDoorKnockView {
     pub knock_id: String,
+    pub door_id_hex: String,
+    pub door_kind: DoorKind,
     pub handle: String,
     pub device_name: String,
+    pub fingerprint: String,
+    pub wants_host: bool,
     pub sas_code: String,
     pub warning: Option<String>,
     pub is_owner_own_device: bool,
 }
 
-/// Live Timed Door status rendered in the banner above the output log.
+/// Live PO Box door status rendered in the banner above the output log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDoorView {
     pub window_id_hex: String,
@@ -85,15 +93,42 @@ pub enum PendingConfirmation {
         target_summary: String,
         device_pubkeys: Vec<Ed25519PublicKey>,
     },
-    /// Confirming a live Timed Door knock after 6-digit SAS verification.
-    /// Requires typing the last 3 digits of `sas_code`.
+    /// Confirming a Unified PO Box door drop (`JoinPen` or `AddOwnDevice`).
+    /// Displays `sas_code` for visual comparison with the joining device and requires `y`/`yes`.
     DoorKnock {
         knock_id: String,
+        door_id_hex: String,
+        door_kind: DoorKind,
         pen_slug: String,
         handle: String,
         device_name: String,
+        fingerprint: String,
+        wants_host: bool,
         sas_code: String,
         is_owner_own_device: bool,
+        from_live_door: bool,
+    },
+    /// Second-step confirmation after SAS match (or owner-handle directory backfill)
+    /// requiring exact typed `"SERVER"` or `"OWNER-HANDLE"`.
+    PoboxEscalation {
+        pen_slug: String,
+        knock_id: String,
+        door_id_hex: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        required_token: &'static str,
+        from_live_door: bool,
+        backfill_only: bool,
+    },
+    /// Owner confirmation for an already-SAS-verified owner-lane `DeviceAddRequest` (`y`/`yes`).
+    OwnerDeviceAdd {
+        pen_slug: String,
+        msg_id_hex: String,
+        authoritative_handle: String,
+        requester_device_name: String,
+        new_device_name: String,
+        fingerprint: String,
     },
 }
 
@@ -104,6 +139,14 @@ pub struct ServiceHealthSummary {
     pub hostd: Option<ServiceStatus>,
 }
 
+/// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
+/// touching secrets or network), so `vt100` surfaces `[DOOR OPEN]` even for shell-opened doors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedDoorBanner {
+    pub door_id_hex: String,
+    pub expires_at_unix: i64,
+}
+
 /// Point-in-time read-only view backing the TUI layout.
 #[derive(Debug, Clone, Default)]
 pub struct TuiSnapshot {
@@ -111,6 +154,8 @@ pub struct TuiSnapshot {
     pub status: Option<StatusReport>,
     pub services: ServiceHealthSummary,
     pub pending_approvals_by_pen: BTreeMap<String, usize>,
+    /// Unexpired locally tracked PO Box doors keyed by pen slug.
+    pub open_doors_by_pen: BTreeMap<String, PersistedDoorBanner>,
     /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
     /// prominently in the TUI instead of falling back to `(no pen)`.
     pub state_error: Option<String>,
@@ -130,8 +175,8 @@ pub enum AdminOverlaySection {
 
 /// One selectable row in the `Ctrl-A` / `/admin` overlay.
 ///
-/// Selecting a row with `Enter` or a mouse click strictly fills `state.input` with
-/// `command_template`; it NEVER executes or confirms any action.
+/// Selecting a row with `Enter` strictly fills `state.input` with `command_template`; it NEVER
+/// executes or confirms any action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOverlayEntry {
     pub key: String,
@@ -163,6 +208,7 @@ pub struct TuiState {
     pub admin_selected: usize,
     pub admin_selected_key: Option<String>,
     pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
+    pub busy_status: Option<(String, usize)>,
     pub scroll_offset: usize,
     pub should_quit: bool,
 }
@@ -190,8 +236,16 @@ impl TuiState {
             admin_selected: 0,
             admin_selected_key: None,
             queued_door_knocks: VecDeque::new(),
+            busy_status: None,
             scroll_offset: 0,
             should_quit: false,
+        }
+    }
+
+    /// Advances the active wait-spinner animation frame counter, if a busy status is set.
+    pub fn advance_spinner(&mut self) {
+        if let Some((_, ref mut frame)) = self.busy_status {
+            *frame = frame.wrapping_add(1);
         }
     }
 
@@ -312,21 +366,52 @@ impl TuiState {
                 .active_door
                 .as_ref()
                 .map(|d| d.pen_slug.clone())
+                .or_else(|| self.active_pen.clone())
                 .unwrap_or_default();
+            let from_live_door = self
+                .active_door
+                .as_ref()
+                .is_some_and(|d| d.window_id_hex == next_knock.door_id_hex);
+            let role_tag = if next_knock.wants_host {
+                " [SERVER]"
+            } else {
+                ""
+            };
+            let handle_clean = sanitize_single_line(&next_knock.handle);
+            let dev_clean = sanitize_single_line(&next_knock.device_name);
+            let fp_clean = sanitize_single_line(&next_knock.fingerprint);
+            let sas_clean = sanitize_single_line(&next_knock.sas_code);
+            let pen_clean = sanitize_single_line(&pen_slug);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: next_knock.knock_id,
+                    door_id_hex: next_knock.door_id_hex,
+                    door_kind: next_knock.door_kind,
                     pen_slug,
                     handle: next_knock.handle,
                     device_name: next_knock.device_name,
+                    fingerprint: next_knock.fingerprint,
+                    wants_host: next_knock.wants_host,
                     sas_code: next_knock.sas_code,
                     is_owner_own_device: next_knock.is_owner_own_device,
+                    from_live_door,
                 },
                 now,
             );
+            self.push_blank_line();
             self.push_log(
                 LogLevel::Warn,
-                "Next queued door knock is ready — verify the SAS code and type the last 3 digits to approve (n/Enter cancels).",
+                format!("Next join request on '{pen_clean}':"),
+            );
+            self.push_log(
+                LogLevel::Info,
+                format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
+            );
+            self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(LogLevel::Warn, format!("  Code:    {sas_clean}"));
+            self.push_log(
+                LogLevel::Info,
+                "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
             );
         }
     }
@@ -357,7 +442,9 @@ impl TuiState {
     ) {
         let already_showing = matches!(
             self.pending_confirm.as_ref(),
-            Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id == &knock.knock_id
+            Some(PendingConfirmation::DoorKnock { knock_id, .. })
+                | Some(PendingConfirmation::PoboxEscalation { knock_id, .. })
+                if knock_id == &knock.knock_id
         );
         let already_queued = self
             .queued_door_knocks
@@ -367,48 +454,98 @@ impl TuiState {
             return;
         }
         if self.pending_confirm.is_none() {
+            let role_tag = if knock.wants_host { " [SERVER]" } else { "" };
+            let pen_clean = sanitize_single_line(pen_slug);
+            let handle_clean = sanitize_single_line(&knock.handle);
+            let dev_clean = sanitize_single_line(&knock.device_name);
+            let fp_clean = sanitize_single_line(&knock.fingerprint);
+            let sas_clean = sanitize_single_line(&knock.sas_code);
             self.install_confirmation_at(
                 PendingConfirmation::DoorKnock {
                     knock_id: knock.knock_id,
+                    door_id_hex: knock.door_id_hex,
+                    door_kind: knock.door_kind,
                     pen_slug: pen_slug.to_owned(),
                     handle: knock.handle,
                     device_name: knock.device_name,
+                    fingerprint: knock.fingerprint,
+                    wants_host: knock.wants_host,
                     sas_code: knock.sas_code,
                     is_owner_own_device: knock.is_owner_own_device,
+                    from_live_door: true,
                 },
                 now,
+            );
+            self.push_blank_line();
+            self.push_log(LogLevel::Warn, format!("Join request on '{pen_clean}':"));
+            self.push_log(
+                LogLevel::Info,
+                format!("  Device:  {handle_clean} / {dev_clean}{role_tag}"),
+            );
+            self.push_log(LogLevel::Info, format!("  Key ID:  {fp_clean}"));
+            self.push_log(LogLevel::Warn, format!("  Code:    {sas_clean}"));
+            self.push_log(
+                LogLevel::Info,
+                "  Action:  Verify this matches the joining device — type y to approve (n to skip)",
             );
         } else {
             self.queued_door_knocks.push_back(knock);
             self.push_log(
                 LogLevel::Info,
-                "Queued incoming door knock — finish or cancel current prompt first.",
+                "Queued incoming join request — finish or cancel current prompt first.",
             );
         }
     }
 
-    /// Clears stale `DoorKnock` confirmations and queued knocks that no longer match
-    /// `current_pending_id`, without touching active `Approve` or `Kick` confirmations.
-    pub fn prune_stale_door_knock(&mut self, current_pending_id: Option<&str>, now: Instant) {
-        match current_pending_id {
+    /// Clears stale live `DoorKnock` confirmations and queued knocks that no longer match
+    /// `current_pending_id`, without touching active `Kick`, `/approve`, or escalation prompts.
+    ///
+    /// When `announce_external` is `true`, logs a clear note explaining why the prompt cleared
+    /// (e.g., approved or removed from another CLI session).
+    pub fn prune_stale_door_knock(
+        &mut self,
+        current_pending_id: Option<&str>,
+        now: Instant,
+        announce_external: bool,
+    ) {
+        let cleared_label: Option<(String, String)> = match current_pending_id {
             None => {
                 self.queued_door_knocks.clear();
-                if matches!(
-                    self.pending_confirm.as_ref(),
-                    Some(PendingConfirmation::DoorKnock { .. })
-                ) {
-                    self.clear_confirmation_at(now);
+                match self.pending_confirm.as_ref() {
+                    Some(PendingConfirmation::DoorKnock {
+                        handle,
+                        device_name,
+                        from_live_door: true,
+                        ..
+                    }) => Some((handle.clone(), device_name.clone())),
+                    _ => None,
                 }
             }
             Some(active_id) => {
                 self.queued_door_knocks.retain(|q| q.knock_id == active_id);
-                let is_stale_door = matches!(
-                    self.pending_confirm.as_ref(),
-                    Some(PendingConfirmation::DoorKnock { knock_id, .. }) if knock_id != active_id
-                );
-                if is_stale_door {
-                    self.clear_confirmation_at(now);
+                match self.pending_confirm.as_ref() {
+                    Some(PendingConfirmation::DoorKnock {
+                        knock_id,
+                        handle,
+                        device_name,
+                        from_live_door: true,
+                        ..
+                    }) if knock_id != active_id => Some((handle.clone(), device_name.clone())),
+                    _ => None,
                 }
+            }
+        };
+        if let Some((handle, device_name)) = cleared_label {
+            self.clear_confirmation_at(now);
+            if announce_external {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Join request for '{} / {}' was approved or removed elsewhere — prompt cleared.",
+                        sanitize_single_line(&handle),
+                        sanitize_single_line(&device_name),
+                    ),
+                );
             }
         }
     }
@@ -446,6 +583,23 @@ impl TuiState {
             .as_ref()
             .and_then(|st| st.pens.iter().find(|p| p.pen_slug == pen_slug))
             .is_some_and(|p| p.is_owner)
+    }
+
+    /// Returns the persisted unexpired open door banner for the currently active pen, if any.
+    pub fn active_pen_persisted_door(&self) -> Option<&PersistedDoorBanner> {
+        let slug = self.active_pen.as_deref()?;
+        self.snapshot.open_doors_by_pen.get(slug)
+    }
+
+    /// Returns `true` if the active pen currently has either a live or persisted open PO Box door.
+    pub fn active_pen_has_open_door(&self) -> bool {
+        let Some(slug) = self.active_pen.as_deref() else {
+            return false;
+        };
+        self.active_door
+            .as_ref()
+            .is_some_and(|d| d.pen_slug == slug)
+            || self.snapshot.open_doors_by_pen.contains_key(slug)
     }
 
     /// Opens the on-demand admin overlay (ignored while a confirmation prompt is active).
@@ -614,6 +768,21 @@ impl TuiState {
         self.admin_selected = 0;
         self.admin_selected_key = None;
         Some(slug)
+    }
+
+    /// Appends a single blank separator line if the log is non-empty and does not already end
+    /// with a blank line.
+    pub fn push_blank_line(&mut self) {
+        if self.log_lines.last().is_some_and(|l| !l.text.is_empty()) {
+            self.log_lines.push(LogLine {
+                level: LogLevel::Info,
+                text: String::new(),
+            });
+            if self.log_lines.len() > MAX_LOG_LINES {
+                let excess = self.log_lines.len() - MAX_LOG_LINES;
+                self.log_lines.drain(0..excess);
+            }
+        }
     }
 
     /// Appends a sanitized (possibly multi-line) entry to the bounded output log ring buffer.
@@ -852,7 +1021,33 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
         }
     }
     if state.is_active_pen_owner() {
-        // Legacy 1-key invite approvals were removed; PO Box approvals run via `hogman approve`.
+        entries.push(AdminOverlayEntry {
+            key: "action:approve".to_owned(),
+            section: AdminOverlaySection::PendingApprovals,
+            tag: "[APP]",
+            primary: "Review pending PO Box approvals".to_owned(),
+            secondary: Some("doors & device-add requests".to_owned()),
+            command_template: "/approve".to_owned(),
+        });
+        if state.active_pen_has_open_door() {
+            entries.push(AdminOverlayEntry {
+                key: "action:close".to_owned(),
+                section: AdminOverlaySection::PendingApprovals,
+                tag: "[CLS]",
+                primary: "Close open PO Box door".to_owned(),
+                secondary: None,
+                command_template: "/close".to_owned(),
+            });
+        } else {
+            entries.push(AdminOverlayEntry {
+                key: "action:open".to_owned(),
+                section: AdminOverlaySection::PendingApprovals,
+                tag: "[OPN]",
+                primary: "Open a PO Box door (1h)".to_owned(),
+                secondary: None,
+                command_template: "/open".to_owned(),
+            });
+        }
     }
     entries
 }
@@ -1000,10 +1195,42 @@ pub async fn load_tui_snapshot(
     };
 
     let pending_approvals_by_pen = BTreeMap::new();
+    let mut open_doors_by_pen = BTreeMap::new();
     let mut state_error = None;
+    let now_unix = unix_now_secs();
 
     let dashboard = match ClientStore::open(state_dir.to_path_buf()) {
         Ok(mut store) => {
+            match list_door_index(&store) {
+                Ok(doors) => {
+                    for door in doors {
+                        if door.expires_at_unix <= now_unix {
+                            continue;
+                        }
+                        if let Ok(gid) = hogman_dag::GroupId::from_hex(&door.group_id_hex)
+                            && let Some(rec) = store.get_pen(&gid)
+                        {
+                            let replace = open_doors_by_pen.get(&rec.pen_slug).is_none_or(
+                                |prev: &PersistedDoorBanner| {
+                                    door.expires_at_unix > prev.expires_at_unix
+                                },
+                            );
+                            if replace {
+                                open_doors_by_pen.insert(
+                                    rec.pen_slug.clone(),
+                                    PersistedDoorBanner {
+                                        door_id_hex: door.door_id_hex,
+                                        expires_at_unix: door.expires_at_unix,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    push_warning(format!("failed loading open PO Box doors index: {err}"));
+                }
+            }
             let source = create_daemon_snapshot_source(sock_path);
             let proxy_ports =
                 match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
@@ -1055,9 +1282,10 @@ pub async fn load_tui_snapshot(
         status,
         services,
         pending_approvals_by_pen,
+        open_doors_by_pen,
         state_error,
         snapshot_warnings,
         daemon_running,
-        last_refresh_unix: unix_now_secs(),
+        last_refresh_unix: now_unix,
     }
 }

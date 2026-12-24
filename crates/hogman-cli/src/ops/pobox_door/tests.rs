@@ -537,8 +537,7 @@ async fn setup_pen_fixture() -> PenFixture {
     let member_kem = HybridKemKeyPair::generate().unwrap();
     let member_ek = member_kem.public_key().unwrap();
     let member_pop = sign_device_pop(&sk_member, &group_id, &member_ek).unwrap();
-    let member_wrap =
-        wrap_gmk(&gmk, &member_ek, &group_id, 1, 1, &sk_member.public_key()).unwrap();
+    let member_wrap = wrap_gmk(&gmk, &member_ek, &group_id, 1, 1, &sk_member.public_key()).unwrap();
     let add_member = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -726,14 +725,13 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     .unwrap();
     assert!(knocked.wants_host);
 
-    let batch =
-        fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
-            .await
-            .unwrap();
+    let batch = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        .await
+        .unwrap();
     assert_eq!(batch.drops.len(), 1);
     let drop = &batch.drops[0];
 
-    // Wrong SAS rejected
+    // Unconfirmed SAS rejected
     assert!(
         approve_pobox_join_drop(
             &mut fx.owner_store,
@@ -741,7 +739,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
             &client,
             &fx.sk_owner,
             drop,
-            "000-000",
+            false,
             Some("SERVER"),
             None,
             false,
@@ -760,7 +758,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
             &client,
             &fx.sk_owner,
             drop,
-            &drop.sas,
+            true,
             Some("server"),
             None,
             false,
@@ -771,14 +769,14 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         .is_err()
     );
 
-    // Exact SAS + exact SERVER succeeds and issues auto 90-day CertGrant
+    // Confirmed SAS + exact SERVER succeeds and issues auto 90-day CertGrant
     let approved = approve_pobox_join_drop(
         &mut fx.owner_store,
         &fx.owner_kc,
         &client,
         &fx.sk_owner,
         drop,
-        &drop.sas.replace('-', ""),
+        true,
         Some("SERVER"),
         None,
         false,
@@ -896,7 +894,7 @@ async fn forward_device_add_rejects_wants_host_and_keeps_door_open_on_send_failu
             &client,
             &fx.sk_member,
             &bad_drop,
-            &sas,
+            true,
         )
         .await
         .is_err()
@@ -908,7 +906,7 @@ async fn forward_device_add_rejects_wants_host_and_keeps_door_open_on_send_failu
     let good_sas = compute_door_sas(&door, &door_cbor, &knock).unwrap();
     let good_drop = VerifiedPoboxDrop {
         knock,
-        sas: good_sas.clone(),
+        sas: good_sas,
         ..bad_drop
     };
     fx.mock.lock().unwrap().fail_send_owner = true;
@@ -919,7 +917,7 @@ async fn forward_device_add_rejects_wants_host_and_keeps_door_open_on_send_failu
             &client,
             &fx.sk_member,
             &good_drop,
-            &good_sas,
+            true,
         )
         .await
         .is_err()
@@ -998,8 +996,7 @@ async fn approve_pobox_owner_requests_uses_directory_handle_and_backfills_before
     let dev2_kp = HybridKemKeyPair::generate().unwrap();
     let dev2_ek = dev2_kp.public_key().unwrap();
     let dev2_pop = sign_device_pop(&dev2_sk, &fx.group_id, &dev2_ek).unwrap();
-    let dev2_wrap =
-        wrap_gmk(&fx.gmk, &dev2_ek, &fx.group_id, 1, 1, &dev2_sk.public_key()).unwrap();
+    let dev2_wrap = wrap_gmk(&fx.gmk, &dev2_ek, &fx.group_id, 1, 1, &dev2_sk.public_key()).unwrap();
     let mut st_now = fx
         .owner_store
         .load_pen_authority_log(&fx.group_id)

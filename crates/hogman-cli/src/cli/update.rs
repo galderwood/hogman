@@ -662,37 +662,54 @@ pub(super) async fn run_update(
         };
         println!("{}", serde_json::to_string_pretty(&json_out)?);
     } else if outcome.check_only {
+        let use_color = super::style::stdout_color(ctx.json);
         if outcome.up_to_date {
             println!(
-                "hogman {} is up to date (verified release serial {}).",
-                outcome.current_version, outcome.release_serial
+                "{} hogman {} is up to date (release serial {}).",
+                super::style::ok("✓", use_color),
+                outcome.current_version,
+                outcome.release_serial,
             );
         } else {
+            let sha_short = if outcome.sha256.len() >= 16 {
+                format!("{}…", &outcome.sha256[..16])
+            } else {
+                outcome.sha256.clone()
+            };
             println!(
-                "Update available: {} -> {} (serial={}, asset={}, sha256={}).",
+                "Update available: {} -> {} (serial {})",
                 outcome.current_version,
-                outcome.available_version,
+                super::style::ok(&outcome.available_version, use_color),
                 outcome.release_serial,
-                outcome.asset_name,
-                outcome.sha256
             );
-            println!("Run `hogman update` to verify and install.");
+            println!("  Asset:  {}", outcome.asset_name);
+            println!("  SHA256: {sha_short}");
+            println!("\nRun `hogman update` to verify and install.");
         }
     } else if outcome.up_to_date {
+        let use_color = super::style::stdout_color(ctx.json);
         println!(
-            "hogman {} is already up to date (verified release serial {}).",
-            outcome.current_version, outcome.release_serial
+            "{} hogman {} is already up to date (release serial {}).",
+            super::style::ok("✓", use_color),
+            outcome.current_version,
+            outcome.release_serial,
         );
     } else {
+        let use_color = super::style::stdout_color(ctx.json);
         let target = outcome
             .target_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "hogman".to_owned());
         println!(
-            "Updated hogman {} -> {} at {} (serial={}, Ed25519 + ML-DSA-87 + SHA-256 verified).",
-            outcome.current_version, outcome.available_version, target, outcome.release_serial
+            "{} Updated hogman {} -> {} (serial {}).",
+            super::style::ok("✓", use_color),
+            outcome.current_version,
+            super::style::ok(&outcome.available_version, use_color),
+            outcome.release_serial,
         );
+        println!("  Path:     {target}");
+        println!("  Verified: Ed25519 + ML-DSA-87 + SHA-256");
     }
 
     if !ctx.json {

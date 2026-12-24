@@ -64,6 +64,7 @@ pub use status::{
     DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
     build_status_report, render_status_plain,
 };
+pub use style::{WRAP_WIDTH, stderr_color};
 pub use sync::execute_sync_with_io;
 pub use terminal::{
     DEVICE_NAME_VISIBILITY_HINT, default_device_name, default_device_name_with_config,
@@ -89,8 +90,67 @@ pub(crate) struct CliContext {
 
 fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
     if resolved.implicit && !ctx.json {
-        eprintln!("pen: {}", sanitize_cli_display(&resolved.pen));
+        let line = format!("pen: {}", sanitize_cli_display(&resolved.pen));
+        eprintln!("{}", style::dim(&line, style::stderr_color(ctx.json)));
     }
+}
+
+/// Formats a top-level CLI error for stderr, redacting invite tokens on every line, coloring
+/// `Error:` red on stderr TTYs, optionally wrapping prose while preserving embedded newlines,
+/// and displaying nested `anyhow` causes as indented `  Caused by:` lines.
+pub fn format_cli_error(err: &anyhow::Error, use_color: bool, wrap_width: Option<usize>) -> String {
+    let label = style::error("Error:", use_color);
+    let primary_raw = crate::registry_client::redact_invite_tokens(&err.to_string());
+    let first_indent = format!("{label} ");
+    let cont_indent = "       ";
+
+    let mut out = format_error_block(&primary_raw, &first_indent, cont_indent, wrap_width);
+
+    let causes: Vec<String> = err
+        .chain()
+        .skip(1)
+        .map(|cause| crate::registry_client::redact_invite_tokens(&cause.to_string()))
+        .collect();
+    if !causes.is_empty() {
+        let cause_label = style::dim("Caused by:", use_color);
+        let cause_first = format!("  {cause_label} ");
+        let cause_cont = "             ";
+        for cause in causes {
+            out.push('\n');
+            out.push_str(&format_error_block(
+                &cause,
+                &cause_first,
+                cause_cont,
+                wrap_width,
+            ));
+        }
+    }
+    out
+}
+
+fn format_error_block(
+    text: &str,
+    first_indent: &str,
+    cont_indent: &str,
+    wrap_width: Option<usize>,
+) -> String {
+    if let Some(width) = wrap_width {
+        return style::wrap_indented(text, width, first_indent, cont_indent);
+    }
+    let mut rendered = String::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            rendered.push('\n');
+        }
+        if idx == 0 {
+            rendered.push_str(first_indent);
+            rendered.push_str(line);
+        } else if !line.is_empty() {
+            rendered.push_str(cont_indent);
+            rendered.push_str(line);
+        }
+    }
+    rendered
 }
 
 fn resolve_default_state_dir(
@@ -157,7 +217,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         load_config(&state_dir, cli.allow_insecure_http)?
     };
     if !is_doctor && let Some(notice) = config.format_non_default_endpoint_notice() {
-        eprintln!("{notice}");
+        eprintln!("{}", style::dim(&notice, style::stderr_color(cli.json)));
     }
     let default_sock = config
         .socket

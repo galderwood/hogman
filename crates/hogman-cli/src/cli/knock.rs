@@ -42,6 +42,7 @@ use crate::state::{
 };
 
 use super::DEFAULT_REGISTRY_URL;
+use super::style;
 use super::terminal::{
     MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line, sanitize_cli_display,
 };
@@ -61,6 +62,12 @@ pub trait ApprovePromptIo {
     fn is_stderr_tty(&self) -> bool {
         false
     }
+    fn use_stdout_color(&self) -> bool {
+        false
+    }
+    fn use_stderr_color(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct StdApproveIo;
@@ -72,6 +79,14 @@ impl ApprovePromptIo for StdApproveIo {
 
     fn is_stderr_tty(&self) -> bool {
         io::stderr().is_terminal()
+    }
+
+    fn use_stdout_color(&self) -> bool {
+        style::stdout_color(false)
+    }
+
+    fn use_stderr_color(&self) -> bool {
+        style::stderr_color(false)
     }
     fn write_prompt(&mut self, text: &str) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
@@ -125,7 +140,7 @@ fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
         .map_err(|_| anyhow::anyhow!("door_id must be 16 bytes (32 hex chars)"))
 }
 
-fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
+fn format_drop_summary_with_color(drop: &VerifiedPoboxDrop, use_color: bool) -> String {
     let kind = match drop.door_kind {
         DoorKind::JoinPen => "Join request",
         DoorKind::AddOwnDevice => "Add-own-device request",
@@ -136,13 +151,18 @@ fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
         "personal"
     };
     format!(
-        "{kind} for pen '{}':\n  Handle:      {}\n  Device:      {}\n  Role:        {role}\n  Key ID:      {}\n  Verify code: {}\n",
-        sanitize_cli_display(&drop.pen_slug),
+        "{kind} for pen '{}':\n  Handle:      {}\n  Device:      {}\n  Role:        {role}\n  Fingerprint: {}\n  Verify code: {}\n",
+        style::pen_name(&sanitize_cli_display(&drop.pen_slug), use_color),
         sanitize_cli_display(&drop.knock.handle),
         sanitize_cli_display(&drop.knock.device_name),
         drop.fingerprint,
-        drop.sas,
+        style::code(&drop.sas, use_color),
     )
+}
+
+#[cfg(test)]
+fn format_drop_summary(drop: &VerifiedPoboxDrop) -> String {
+    format_drop_summary_with_color(drop, false)
 }
 
 pub(super) enum PromptOutcome {
@@ -311,10 +331,11 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
         } else {
             format!("up to {} pending", opened.max_drops)
         };
+        let use_color = io.use_stdout_color();
         io.write_output(&format!(
-            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
-            sanitize_cli_display(&opened.pen_slug),
-            &*opened.door_key,
+            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).\n\n  Door key: {}\n\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+            style::pen_name(&sanitize_cli_display(&opened.pen_slug), use_color),
+            style::code(&opened.door_key, use_color),
         ))?;
     }
     Ok(opened)
@@ -434,10 +455,11 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
         } else {
             format!("up to {} pending", opened.max_drops)
         };
+        let use_color = io.use_stdout_color();
         io.write_output(&format!(
-            "Pen '{}' has an open door for {kind_label} ({rem_label} left, {cap_label}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
-            sanitize_cli_display(&opened.pen_slug),
-            &*opened.door_key,
+            "Pen '{}' has an open door for {kind_label} ({rem_label} left, {cap_label}).\n\n  Door key: {}\n\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+            style::pen_name(&sanitize_cli_display(&opened.pen_slug), use_color),
+            style::code(&opened.door_key, use_color),
         ))?;
     }
     Ok(opened)
@@ -805,9 +827,14 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
         io.read_secret_line(false)?
             .ok_or_else(|| anyhow::anyhow!("canceled (empty door key on stdin)"))?
     } else if let Some(key) = door_key_arg {
-        io.write_prompt(
-            "Warning: passing a door key as an argument may expose it via /proc/<pid>/cmdline and shell history; prefer --stdin or the interactive prompt.\n",
-        )?;
+        let warn_prefix = format!("{} ", style::warn("Warning:", io.use_stderr_color()));
+        let wrapped = style::wrap_indented(
+            "passing a door key as an argument may expose it via /proc/<pid>/cmdline and shell history; prefer --stdin or the interactive prompt.",
+            style::WRAP_WIDTH,
+            &warn_prefix,
+            "         ",
+        );
+        io.write_prompt(&format!("{wrapped}\n"))?;
         Zeroizing::new(key.to_owned())
     } else {
         io.write_prompt("Door key (hgd1....): ")?;
@@ -861,11 +888,12 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     if json {
         io.write_prompt(&format!("Verification code: {}\n", submitted.sas))?;
     } else {
+        let use_color = io.use_stdout_color();
         io.write_output(&format!(
-            "Knocked on pen '{}' ({}).\n  Verification code: {}\n",
-            sanitize_cli_display(&submitted.pen_slug),
+            "Knocked on pen '{}' ({}).\n\n  Verify code: {}\n",
+            style::pen_name(&sanitize_cli_display(&submitted.pen_slug), use_color),
             sanitize_cli_display(&submitted.pen_apex),
-            submitted.sas,
+            style::code(&submitted.sas, use_color),
         ))?;
     }
 
@@ -874,13 +902,17 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     } else {
         let master_seed = load_or_init_master_seed(&keychain)?;
         let sk_device = derive_pen_transport_key(&master_seed, &submitted.group_id);
-        poll_knock_pickup(
-            &client,
-            &sk_device,
-            &submitted.group_id,
-            &submitted.door_id,
-            max_wait.unwrap_or(DEFAULT_KNOCK_WAIT_DURATION),
-            poll_interval.unwrap_or(DEFAULT_KNOCK_POLL_INTERVAL),
+        run_with_stderr_spinner(
+            !json && io.is_stderr_tty(),
+            "Waiting for owner approval...",
+            poll_knock_pickup(
+                &client,
+                &sk_device,
+                &submitted.group_id,
+                &submitted.door_id,
+                max_wait.unwrap_or(DEFAULT_KNOCK_WAIT_DURATION),
+                poll_interval.unwrap_or(DEFAULT_KNOCK_POLL_INTERVAL),
+            ),
         )
         .await?
     };
@@ -905,13 +937,15 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     } else {
         match outcome {
             KnockWaitOutcome::Approved => {
+                let use_color = io.use_stdout_color();
                 io.write_output(&format!(
-                    "Approved for pen '{}'!\n",
-                    sanitize_cli_display(&submitted.pen_slug)
+                    "\n{} Approved for pen '{}'!\n",
+                    style::ok("✓", use_color),
+                    style::pen_name(&sanitize_cli_display(&submitted.pen_slug), use_color),
                 ))?;
             }
             KnockWaitOutcome::DoorClosedOrExpired => {
-                io.write_output("Door closed or expired before approval completed.\n")?;
+                io.write_output("\nDoor closed or expired before approval completed.\n")?;
             }
             KnockWaitOutcome::TimedOut => {
                 let msg = if auto_service_enabled {
@@ -919,7 +953,7 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
                 } else {
                     KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG
                 };
-                io.write_output(&format!("{msg}\n"))?;
+                io.write_output(&format!("\n{msg}\n"))?;
             }
         }
     }
@@ -1009,7 +1043,7 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
                     continue;
                 }
             }
-            io.write_prompt(&format_drop_summary(drop))?;
+            io.write_prompt(&format_drop_summary_with_color(drop, io.use_stderr_color()))?;
             prompt_sas_confirm(io)?;
             let out =
                 forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true)
@@ -1040,9 +1074,9 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
                 ack_pobox_door_drops(&client, &sk_member, &rec.group_id, &door_id, &bad_drop_ids)
                     .await
         {
+            let short_door = &hex::encode(door_id)[..8];
             io.write_prompt(&format!(
-                "Warning: failed acknowledging invalid/rejected drops on door {}: {err}\n",
-                hex::encode(door_id),
+                "Warning: failed acknowledging invalid/rejected drops on door {short_door}: {err}\n",
             ))?;
         }
     }
@@ -1076,6 +1110,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
 
     let mut approved_count = 0usize;
+    let mut shown_any_prompt = false;
 
     // 1. Open `JoinPen` door drops.
     let door_ids: Vec<[u8; POBOX_ID_LEN]> = match door_id_hex {
@@ -1141,11 +1176,15 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 let confirm_owner_handle = if owner_handle.as_deref()
                     == Some(normalized_handle.as_str())
                 {
+                    if shown_any_prompt {
+                        io.write_prompt("\n")?;
+                    }
+                    shown_any_prompt = true;
                     io.write_prompt(&format!(
-                            "WARNING: backfilling directory entry for '{}' ({}) uses the owner's handle; host/server role must be OFF.\n",
-                            sanitize_cli_display(&normalized_handle),
-                            sanitize_cli_display(&drop.knock.device_name),
-                        ))?;
+                        "WARNING: backfilling directory entry for '{}' ({}) uses the owner's handle; host/server role must be OFF.\n\n",
+                        sanitize_cli_display(&normalized_handle),
+                        sanitize_cli_display(&drop.knock.device_name),
+                    ))?;
                     let prompt = "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips]: ";
                     match prompt_exact_token(io, prompt, "OWNER-HANDLE")? {
                         PromptOutcome::Matched(_) => true,
@@ -1197,7 +1236,11 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 continue;
             }
 
-            io.write_prompt(&format_drop_summary(drop))?;
+            if shown_any_prompt {
+                io.write_prompt("\n")?;
+            }
+            shown_any_prompt = true;
+            io.write_prompt(&format_drop_summary_with_color(drop, io.use_stderr_color()))?;
             match prompt_sas_confirm_outcome(io)? {
                 PromptOutcome::Matched(_) => {}
                 PromptOutcome::Mismatch => {
@@ -1211,9 +1254,9 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 == Some(normalized_handle.as_str())
             {
                 io.write_prompt(&format!(
-                        "WARNING: knock for '{}' uses the owner's handle; host/server role will be forced OFF.\n",
-                        sanitize_cli_display(&normalized_handle),
-                    ))?;
+                    "\nWARNING: knock for '{}' uses the owner's handle; host/server role will be forced OFF.\n\n",
+                    sanitize_cli_display(&normalized_handle),
+                ))?;
                 let prompt = "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips]: ";
                 match prompt_exact_token(io, prompt, "OWNER-HANDLE")? {
                     PromptOutcome::Matched(_) => (true, None),
@@ -1225,7 +1268,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 }
             } else if drop.knock.wants_host {
                 let prompt = format!(
-                    "Type SERVER to approve server access for '{}' ({}) on *.{} for 90 days [anything else skips]: ",
+                    "\nType SERVER to approve server access for '{}' ({}) on *.{} for 90 days [anything else skips]: ",
                     sanitize_cli_display(&drop.knock.handle),
                     sanitize_cli_display(&drop.knock.device_name),
                     sanitize_cli_display(&drop.pen_apex),
@@ -1296,9 +1339,9 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             )
             .await
         {
+            let short_door = &hex::encode(door_id)[..8];
             io.write_prompt(&format!(
-                "Warning: failed acknowledging stale/invalid drops on door {}: {err}\n",
-                hex::encode(door_id),
+                "Warning: failed acknowledging stale/invalid drops on door {short_door}: {err}\n",
             ))?;
         }
     }
@@ -1309,9 +1352,13 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
     for req in &req_batch.requests {
         let needs_prompt = !req.already_active && !req.already_revoked;
         if needs_prompt {
+            if shown_any_prompt {
+                io.write_prompt("\n")?;
+            }
+            shown_any_prompt = true;
             io.write_prompt(&format!(
-                "Owner device-add request for pen '{}':\n  Handle:      {} (from directory)\n  Via device:  {}\n  New device:  {}\n  Fingerprint: {}\nApprove this device? [y/N]: ",
-                sanitize_cli_display(&rec.pen_slug),
+                "Owner device-add request for pen '{}':\n  Handle:      {} (from directory)\n  Via device:  {}\n  New device:  {}\n  Fingerprint: {}\n\nApprove this device? [y/N]: ",
+                style::pen_name(&sanitize_cli_display(&rec.pen_slug), io.use_stderr_color()),
                 sanitize_cli_display(&req.authoritative_handle),
                 sanitize_cli_display(&req.requester_device_name),
                 sanitize_cli_display(&req.knock.device_name),

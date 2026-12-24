@@ -4,6 +4,7 @@ use crate::ops::{issue_cert_grant, parse_pen_target, prepare_issue_grant_target}
 use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::CliContext;
+use super::style;
 use super::terminal::sanitize_cli_display;
 
 /// Executes `hogman issue-grant --pen <pen> --server <handle|machine|64hex>`.
@@ -32,10 +33,13 @@ pub(super) async fn run_issue_grant(
         let handle = preview.handle.as_deref().unwrap_or("<unknown>");
         let device_name = preview.device_name.as_deref().unwrap_or("<unknown>");
         println!(
-            "Issuing ACME CertGrant for SERVER '{}' ({}, fingerprint={}, scope={}, ttl={}d)...",
+            "Issuing ACME CertGrant for SERVER '{}' ({}, [{}])...",
             sanitize_cli_display(handle),
             sanitize_cli_display(device_name),
             preview.fingerprint,
+        );
+        println!(
+            "  Scope: {}  (ttl {}d)",
             sanitize_cli_display(&preview.cert_scope_pattern),
             ttl_days,
         );
@@ -68,7 +72,7 @@ pub(super) async fn run_issue_grant(
                 "auto_renew_enabled": out.auto_renew_enabled,
             }))?
         );
-    } else {
+    } else if ctx.verbose {
         println!(
             "Issued ACME CertGrant {} for host {} in pen '{}' (seq={}, expires_at={}, auto_renew={}).",
             out.grant_id.to_hex(),
@@ -77,6 +81,23 @@ pub(super) async fn run_issue_grant(
             out.entry_seq,
             out.expires_at_unix,
             out.auto_renew_enabled,
+        );
+    } else {
+        let grant_short = style::short_hex_fingerprint(&out.grant_id.to_hex());
+        let host_fp = style::short_hex_fingerprint(&out.host_pubkey.to_hex());
+        let expires_str = style::format_unix_brief(out.expires_at_unix);
+        let renew_note = if out.auto_renew_enabled {
+            "auto-renew on"
+        } else {
+            "auto-renew off"
+        };
+        println!(
+            "Issued ACME CertGrant [{grant_short}] for host [{host_fp}] in pen '{}'.",
+            sanitize_cli_display(&out.pen_slug),
+        );
+        println!(
+            "  Expires: {expires_str} ({renew_note}, seq {})",
+            out.entry_seq,
         );
     }
     Ok(())

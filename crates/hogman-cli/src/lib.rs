@@ -27,6 +27,7 @@ pub mod update;
 pub(crate) mod mock_registry;
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -118,6 +119,12 @@ pub fn run_entrypoint() -> ExitCode {
     rt.block_on(Box::pin(async_entrypoint(raw_args)))
 }
 
+fn print_cli_error(err: &anyhow::Error) {
+    let use_color = cli::stderr_color(false);
+    let wrap_width = std::io::stderr().is_terminal().then_some(cli::WRAP_WIDTH);
+    eprintln!("{}", cli::format_cli_error(err, use_color, wrap_width));
+}
+
 async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
     hogman_net::ensure_crypto_provider();
     let _ = tracing_subscriber::fmt()
@@ -135,10 +142,7 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
         && native_host::is_native_host_argv0(argv0)
     {
         if let Err(err) = Box::pin(cli::run_native_host_multicall(rest)).await {
-            eprintln!(
-                "Error: {}",
-                registry_client::redact_invite_tokens(&format!("{err:#}"))
-            );
+            print_cli_error(&err);
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
@@ -158,10 +162,7 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
         }
     };
     if let Err(err) = Box::pin(cli::run_cli(parsed)).await {
-        eprintln!(
-            "Error: {}",
-            registry_client::redact_invite_tokens(&format!("{err:#}"))
-        );
+        print_cli_error(&err);
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

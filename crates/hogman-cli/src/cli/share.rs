@@ -339,26 +339,48 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             scope,
         }) => {
             let wait_mins = compute_retry_wait_minutes(retry_after_unix, unix_now_secs());
+            let use_color = super::style::stdout_color(ctx.json);
             println!(
-                "Share '{safe_name}' saved — waiting for an HTTPS certificate slot ({}; next automatic retry in ~{wait_mins} min). You can close this terminal; hogman daemon will bring it online automatically. Check status with: hogman share list",
+                "Share '{safe_name}' saved — waiting for an HTTPS certificate slot ({}; next automatic retry in ~{wait_mins} min).",
                 sanitize_cli_display(&scope),
+            );
+            println!(
+                "  You can close this terminal; hogman daemon will bring it online automatically."
+            );
+            println!(
+                "  Check status with: {}",
+                super::style::code("hogman share list", use_color)
             );
         }
         Some(ShareCertStatus::Error { message }) => {
+            let use_color = super::style::stdout_color(ctx.json);
             println!(
-                "Share '{safe_name}' saved — HTTPS certificate status: {}. Check status with: hogman share list",
+                "Share '{safe_name}' saved — HTTPS certificate status: {}",
                 sanitize_cli_display(&message),
+            );
+            println!(
+                "  Check status with: {}",
+                super::style::code("hogman share list", use_color)
             );
         }
         Some(ShareCertStatus::Minting { .. }) | None if waited => {
+            let use_color = super::style::stdout_color(ctx.json);
             println!(
-                "Share '{safe_name}' saved — HTTPS certificate is still issuing in the background. Check status with: hogman share list"
+                "Share '{safe_name}' saved — HTTPS certificate is still issuing in the background."
+            );
+            println!(
+                "  Check status with: {}",
+                super::style::code("hogman share list", use_color)
             );
         }
         _ => {
-            println!("Share '{safe_name}' saved (https://{safe_fqdn}/).");
+            let use_color = super::style::stdout_color(ctx.json);
+            println!(
+                "Share '{safe_name}' saved ({}).",
+                super::style::url(&format!("https://{safe_fqdn}/"), use_color)
+            );
             if !daemon_running && let Some(ref note) = out.hostd_signal_note {
-                println!("Note: {}", sanitize_cli_display(note));
+                println!("  Note: {}", sanitize_cli_display(note));
             }
         }
     }
@@ -392,7 +414,7 @@ pub(super) async fn run_unshare(
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
+    } else if ctx.verbose {
         println!(
             "Unshared '{}' ({}) from '{}' (shares_seq={}, registry_synced={}, hostd_signaled={}).",
             sanitize_cli_display(&out.slug),
@@ -401,6 +423,18 @@ pub(super) async fn run_unshare(
             out.shares_seq,
             out.registry_synced,
             out.hostd_signaled,
+        );
+    } else {
+        let offline_note = if out.registry_synced {
+            ""
+        } else {
+            " (offline)"
+        };
+        println!(
+            "Unshared '{}' ({}) from '{}'{offline_note}.",
+            sanitize_cli_display(&out.slug),
+            sanitize_cli_display(&out.fqdn),
+            sanitize_cli_display(&pen_target.display_target()),
         );
     }
     Ok(())
@@ -462,7 +496,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
+            } else if ctx.verbose {
                 println!(
                     "Added share '{}' ({}) hosted by {} (dir_seq={}, registry_synced={}).",
                     sanitize_cli_display(&out.share_key),
@@ -470,6 +504,18 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                     out.host_pubkey.to_hex(),
                     out.dir_seq,
                     out.registry_synced,
+                );
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                println!(
+                    "Added share '{}' ({}) hosted by [{}]{offline_note}.",
+                    sanitize_cli_display(&out.share_key),
+                    sanitize_cli_display(&out.url),
+                    super::style::short_hex_fingerprint(&out.host_pubkey.to_hex()),
                 );
             }
             Ok(())
@@ -493,7 +539,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
+            } else if ctx.verbose {
                 println!(
                     "Removed share '{}' ({}) from pen '{}' (dir_seq={}, registry_synced={}).",
                     sanitize_cli_display(&out.share_key),
@@ -501,6 +547,18 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                     sanitize_cli_display(&out.pen_slug),
                     out.dir_seq,
                     out.registry_synced,
+                );
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                println!(
+                    "Removed share '{}' ({}) from pen '{}'{offline_note}.",
+                    sanitize_cli_display(&out.share_key),
+                    sanitize_cli_display(&out.fqdn),
+                    sanitize_cli_display(&out.pen_slug),
                 );
             }
             Ok(())
@@ -655,20 +713,19 @@ pub(crate) fn format_share_list_line(
         None
     };
 
+    let host_fp = super::style::short_hex_fingerprint(host_pubkey_hex);
     match status_tag {
         Some(tag) => format!(
-            "{}  {}  host={}  [{}]  ({})",
+            "{}  {}  host={host_fp}  [{}]  ({})",
             sanitize_cli_display(share_key),
             sanitize_cli_display(url),
-            host_pubkey_hex,
             sanitize_cli_display(&tag),
             sanitize_cli_display(display_name),
         ),
         None => format!(
-            "{}  {}  host={}  ({})",
+            "{}  {}  host={host_fp}  ({})",
             sanitize_cli_display(share_key),
             sanitize_cli_display(url),
-            host_pubkey_hex,
             sanitize_cli_display(display_name),
         ),
     }
@@ -722,7 +779,7 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
+            } else if ctx.verbose {
                 println!(
                     "Wrote 0600 hostd config {} and 0600 key {} for pen '{}' (host_pubkey={}).",
                     res.config_path.display(),
@@ -730,6 +787,14 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
                     sanitize_cli_display(&res.pen_slug),
                     res.host_pubkey.to_hex(),
                 );
+            } else {
+                println!(
+                    "Initialized hostd config for pen '{}' (host [{}]):",
+                    sanitize_cli_display(&res.pen_slug),
+                    super::style::short_hex_fingerprint(&res.host_pubkey.to_hex()),
+                );
+                println!("  Config: {} (0600)", res.config_path.display());
+                println!("  Key:    {} (0600)", res.key_path.display());
             }
             Ok(())
         }

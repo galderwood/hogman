@@ -12,6 +12,7 @@ use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
 
 use super::CliContext;
 use super::knock::{ApprovePromptIo, StdApproveIo};
+use super::style;
 use super::terminal::sanitize_cli_display;
 
 pub(super) async fn run_sync(
@@ -71,7 +72,8 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             ctx.allow_insecure_http,
         )
         .await?;
-        let notices_rendered = emit_single_sync_output(ctx.json, &out, auto_init.as_deref(), io)?;
+        let notices_rendered =
+            emit_single_sync_output(ctx.json, ctx.verbose, &out, auto_init.as_deref(), io)?;
         if notices_rendered {
             clear_printed_pending_notices(&mut store, &out)?;
         }
@@ -91,6 +93,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     let total = pen_selectors.len();
     let mut outcomes = Vec::with_capacity(total);
     let mut failures = Vec::new();
+    let mut emitted_any = false;
     for (slug, gid_hex) in pen_selectors {
         match sync_pen_once_with_hostd_init(
             &mut store,
@@ -104,9 +107,17 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         {
             Ok((out, auto_init)) => {
                 if !ctx.json {
-                    let (rendered, notices_rendered) =
-                        format_sync_outcome_plain(&out, auto_init.as_deref());
+                    let (rendered, notices_rendered) = format_sync_outcome(
+                        &out,
+                        auto_init.as_deref(),
+                        ctx.verbose,
+                        io.use_stdout_color(),
+                    );
+                    if emitted_any {
+                        io.write_output("\n")?;
+                    }
                     io.write_output(&rendered)?;
+                    emitted_any = true;
                     if notices_rendered {
                         clear_printed_pending_notices(&mut store, &out)?;
                     }
@@ -117,7 +128,10 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
                 if total == 1 {
                     return Err(err);
                 }
-                eprintln!("Failed syncing pen '{slug}' ({gid_hex}): {err}");
+                eprintln!(
+                    "Failed syncing pen '{}': {err}",
+                    sanitize_cli_display(&slug)
+                );
                 failures.push(format!("{slug}: {err}"));
             }
         }
@@ -238,6 +252,7 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
 
 fn emit_single_sync_output<IO: ApprovePromptIo>(
     json: bool,
+    verbose: bool,
     out: &SyncPenOutcome,
     auto_init_path: Option<&Path>,
     io: &mut IO,
@@ -249,7 +264,8 @@ fn emit_single_sync_output<IO: ApprovePromptIo>(
         ))?;
         Ok(can_clear_pending_notices_after_sync(out))
     } else {
-        let (rendered, notices_rendered) = format_sync_outcome_plain(out, auto_init_path);
+        let (rendered, notices_rendered) =
+            format_sync_outcome(out, auto_init_path, verbose, io.use_stdout_color());
         io.write_output(&rendered)?;
         Ok(notices_rendered)
     }
@@ -262,56 +278,98 @@ fn format_notice_device_name(raw: &str, pk_hex: &str) -> String {
     }
 }
 
-/// Renders a plain-text sync summary and returns `(rendered, notices_rendered)` where
+/// Renders a human-readable sync summary and returns `(rendered, notices_rendered)` where
 /// `notices_rendered` is `true` ONLY when `out.pending_notices` were actually rendered on a
 /// clean verified sync (NEVER on `revoked`, `frozen`, or `registry_access_denied` outcomes, `N3`).
-fn format_sync_outcome_plain(
+fn format_sync_outcome(
     out: &SyncPenOutcome,
     auto_init_path: Option<&Path>,
+    verbose: bool,
+    use_color: bool,
 ) -> (String, bool) {
     let mut rendered = String::new();
     let mut notices_rendered = false;
+    let safe_slug = sanitize_cli_display(&out.pen_slug);
+    let dev_fp = style::short_hex_fingerprint(&out.device_pubkey.to_hex());
+
     if out.revoked {
-        rendered.push_str(&format!(
-            "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).\n",
-            out.device_pubkey.to_hex(),
-            out.head_seq
-        ));
+        if verbose {
+            rendered.push_str(&format!(
+                "Device {} revoked in Layer-0 at seq={} (GMK wiped; pen Quarantined).\n",
+                out.device_pubkey.to_hex(),
+                out.head_seq
+            ));
+        } else {
+            rendered.push_str(&format!(
+                "{} Device [{dev_fp}] revoked in pen '{safe_slug}' at seq {} (GMK wiped; pen quarantined).\n",
+                style::error("!", use_color),
+                out.head_seq,
+            ));
+        }
     } else if out.frozen {
-        rendered.push_str(&format!(
-            "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).\n",
-            out.group_id.to_hex(),
-            out.head_seq
-        ));
+        if verbose {
+            rendered.push_str(&format!(
+                "Pen {} frozen by verified Layer-0 equivocation at seq={} (GMK wiped pending RotateOwner).\n",
+                out.group_id.to_hex(),
+                out.head_seq
+            ));
+        } else {
+            rendered.push_str(&format!(
+                "{} Pen '{safe_slug}' frozen by verified Layer-0 equivocation at seq {} (GMK wiped pending `hogman recover`).\n",
+                style::error("!", use_color),
+                out.head_seq,
+            ));
+        }
     } else if out.pending_delete {
-        rendered.push_str(&format!(
-            "Pen '{}' ({}) is pending deletion at seq={} (GMK wiped; cancel within 72 hours with `hogman pen cancel-delete {}`).\n",
-            sanitize_cli_display(&out.pen_slug),
-            out.group_id.to_hex(),
-            out.head_seq,
-            sanitize_cli_display(&out.pen_slug),
-        ));
+        if verbose {
+            rendered.push_str(&format!(
+                "Pen '{safe_slug}' ({}) is pending deletion at seq={} (GMK wiped; cancel within 72 hours with `hogman pen cancel-delete {safe_slug}`).\n",
+                out.group_id.to_hex(),
+                out.head_seq,
+            ));
+        } else {
+            rendered.push_str(&format!(
+                "{} Pen '{safe_slug}' is pending deletion at seq {} (GMK wiped; cancel within 72 hours with `hogman pen cancel-delete {safe_slug}`).\n",
+                style::warn("!", use_color),
+                out.head_seq,
+            ));
+        }
     } else if out.registry_access_denied {
-        rendered.push_str(&format!(
-            "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.\n",
-            out.device_pubkey.to_hex(),
-            out.group_id.to_hex()
-        ));
+        if verbose {
+            rendered.push_str(&format!(
+                "Registry denied access (HTTP 403) for device {} in pen {} without signed Layer-0 revocation; local GMK and state preserved.\n",
+                out.device_pubkey.to_hex(),
+                out.group_id.to_hex()
+            ));
+        } else {
+            rendered.push_str(&format!(
+                "{} Registry denied access (HTTP 403) for device [{dev_fp}] in pen '{safe_slug}' without signed Layer-0 revocation; local GMK and state preserved.\n",
+                style::warn("!", use_color),
+            ));
+        }
     } else {
-        rendered.push_str(&format!(
-            "Synced pen '{}' ({}, head_seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}, wrap={} B, GMK unwrapped OK).\n",
-            out.pen_slug,
-            out.group_id.to_hex(),
-            out.head_seq,
-            out.owner_epoch,
-            out.gmk_epoch,
-            out.directory_seq,
-            out.wrapped_gmk_bytes,
-        ));
+        if verbose {
+            rendered.push_str(&format!(
+                "Synced pen '{safe_slug}' ({}, head_seq={}, owner_epoch={}, gmk_epoch={}, dir_seq={}, wrap={} B, GMK unwrapped OK).\n",
+                out.group_id.to_hex(),
+                out.head_seq,
+                out.owner_epoch,
+                out.gmk_epoch,
+                out.directory_seq,
+                out.wrapped_gmk_bytes,
+            ));
+        } else {
+            rendered.push_str(&format!(
+                "{} Synced pen '{}' (seq {}, epoch {})\n",
+                style::ok("✓", use_color),
+                style::pen_name(&safe_slug, use_color),
+                out.head_seq,
+                out.gmk_epoch,
+            ));
+        }
         if out.committed_owner_ek {
             rendered.push_str(&format!(
-                "Upgraded pen '{}' with Layer-0 owner_ek commitment (enables 'hogman device add').\n",
-                sanitize_cli_display(&out.pen_slug),
+                "  Upgraded pen '{safe_slug}' with Layer-0 owner_ek commitment (enables 'hogman device add').\n",
             ));
         }
         // Surface ALL persisted pending notices (both newly detected and previously queued by daemon).
@@ -324,40 +382,45 @@ fn format_sync_outcome_plain(
                     fingerprint,
                 } => {
                     rendered.push_str(&format!(
-                        "Notice: new device \"{}\" ({}) was added to your account '{}' in pen '{}'. If you did not request this, contact your pen owner.\n",
+                        "  Notice: new device \"{}\" ({}) was added to your account '{}' in pen '{safe_slug}'.\n  If you did not request this, contact your pen owner.\n",
                         format_notice_device_name(device_name, device_pubkey_hex),
                         sanitize_cli_display(fingerprint),
                         sanitize_cli_display(handle),
-                        sanitize_cli_display(&out.pen_slug),
                     ));
                 }
                 PendingNotice::NewMemberDeviceOverflow { count } => {
-                    rendered.push_str(&format!(
-                        "Notice: {count} additional new device(s) were added to your account in pen '{}' (notice queue cap reached). Run 'hogman status' and contact your pen owner if unrecognized.\n",
-                        sanitize_cli_display(&out.pen_slug),
-                    ));
+                    let wrapped = style::wrap_indented(
+                        &format!(
+                            "{count} additional new device(s) were added to your account in pen '{safe_slug}' (notice queue cap reached). Run 'hogman status' and contact your pen owner if unrecognized."
+                        ),
+                        style::WRAP_WIDTH,
+                        "  Notice: ",
+                        "          ",
+                    );
+                    rendered.push_str(&format!("{wrapped}\n"));
                 }
                 PendingNotice::HostingEnabled => {
                     rendered.push_str(&format!(
-                        "Hosting enabled for this device in pen '{}'; run 'hogman share' to start.\n",
-                        sanitize_cli_display(&out.pen_slug),
+                        "  Hosting enabled for this device in pen '{safe_slug}'; run 'hogman share' to start.\n",
                     ));
                 }
             }
         }
         notices_rendered = !out.pending_notices.is_empty();
         if out.self_revokes_since_gmk_rotation > 0 {
+            let prefix = format!("  {} ", style::warn("Notice:", use_color));
+            let body = format!(
+                "{} device(s) left via self-revocation since the last GMK rotation (pen '{safe_slug}', gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {safe_slug} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
+                out.self_revokes_since_gmk_rotation, out.gmk_epoch,
+            );
             rendered.push_str(&format!(
-                "Notice: {} device(s) left pen '{}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).\n",
-                out.self_revokes_since_gmk_rotation,
-                sanitize_cli_display(&out.pen_slug),
-                out.gmk_epoch,
-                sanitize_cli_display(&out.pen_slug),
+                "{}\n",
+                style::wrap_indented(&body, style::WRAP_WIDTH, &prefix, "    ")
             ));
         }
         if let Some(cfg_path) = auto_init_path {
             rendered.push_str(&format!(
-                "Initialized hostd config {} — hogman-hostd will start automatically.\n",
+                "  Initialized hostd config {} — hogman-hostd will start automatically.\n",
                 cfg_path.display()
             ));
         }

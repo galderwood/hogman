@@ -1,3 +1,0 @@
-- **`hogman-dag` directory ciphertext bounds and canonical admission exports:**
-  - Enforced a strict `256 KiB` ciphertext upper bound (`MAX_DIRECTORY_CIPHERTEXT_BYTES`) on `EncryptedDirectory` CBOR encoding/decoding, AEAD encryption/decryption, and Layer-0 state-machine ops without truncation.
-  - Exported canonical reserved pen slug rules (`RESERVED_PEN_SLUGS`, `is_reserved_pen_slug`, `validate_v2_pen_slug_for_tier`) and Ed25519 signup admission voucher primitives (`ADMISSION_VOUCHER_DOMAIN`, `ED25519_SPKI_PREFIX`, `canonical_admission_voucher_message`, `sign_admission_voucher`, `encode_ed25519_spki_pem`, `decode_ed25519_spki_pem_bundle`, `AdmissionVoucherVerifier`) from `hogman-dag`.

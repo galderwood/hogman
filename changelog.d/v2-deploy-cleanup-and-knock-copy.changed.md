@@ -1,2 +1,0 @@
-- `deploy/`: removed retired V1 build, CI-gate, and web-asset sync scripts (`deploy/core-ci-green.sh`, `deploy/build-bins.sh`, `deploy/sync-web-shared.sh`) and cleaned the stale `build-bins.sh` entry from `deploy/README.md`.
-- `deploy/install.sh` & `deploy/install.ps1`: updated post-install onboarding next steps from removed `hogman join` to PO Box `hogman knock` / `hogman knock --server` (referencing `hogman open` and `hogman approve`), with regression checks in `deploy/test-install.sh`.

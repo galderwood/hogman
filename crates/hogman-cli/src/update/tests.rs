@@ -20,7 +20,8 @@ use url::Url;
 #[cfg(unix)]
 use super::download::create_unix_rollback_link;
 use super::download::{
-    HOSTD_BINARY_NAME, StagedBinary, apply_update, check_for_update, check_for_update_with_sibling,
+    HOSTD_BINARY_NAME, StagedBinary, UpdateProgressEvent, apply_update, apply_update_with_progress,
+    check_for_update, check_for_update_with_progress, check_for_update_with_sibling,
     cleanup_stale_rollback_backups, cleanup_stale_windows_backups, commit_staged_binaries_with,
     has_sibling_hostd_next_to, platform_asset_name, platform_hostd_asset_name,
     refresh_windows_native_host_copy_if_present, validate_redirect_target,
@@ -2096,6 +2097,177 @@ fn two_binary_commit_rolls_back_hogman_and_preserves_serial_when_hostd_swap_fail
             "create_unix_rollback_link must return Err when rollback backup cannot be created"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hostd_repair() {
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+    let hostd_asset = platform_hostd_asset_name().unwrap();
+
+    let dir = temp_dir("progress-events");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let cli_path = bin_dir.join("hogman");
+    let hostd_path = bin_dir.join(HOSTD_BINARY_NAME);
+    std::fs::write(&cli_path, b"#!/bin/sh\necho old-cli\n").unwrap();
+    std::fs::write(&hostd_path, b"#!/bin/sh\necho old-hostd\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&hostd_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let new_cli = b"#!/bin/sh\necho new-cli-v0.2.7\n".to_vec();
+    let new_hostd = b"#!/bin/sh\necho new-hostd-v0.2.7\n".to_vec();
+    let manifest = build_manifest(
+        "0.2.7",
+        700,
+        &[(asset, &new_cli), (hostd_asset, &new_hostd)],
+    );
+    let ed = signer.sign_ed25519_v2(&manifest);
+    let pq = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
+
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"0.2.7\n".to_vec());
+    files.insert(
+        "download/v0.2.7/hogman-SHA256SUMS".to_owned(),
+        manifest.clone(),
+    );
+    files.insert("download/v0.2.7/hogman-SHA256SUMS.sig".to_owned(), ed);
+    files.insert(
+        "download/v0.2.7/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        pq,
+    );
+    insert_signed_promotion(&mut files, &signer, "v0.2.7", 700, &manifest);
+    files.insert(format!("download/v0.2.7/{asset}"), new_cli.clone());
+    files.insert(format!("download/v0.2.7/{hostd_asset}"), new_hostd.clone());
+
+    let base_url = spawn_mock_release_server(MockReleaseServerState {
+        files,
+        redirects: BTreeMap::new(),
+    })
+    .await;
+
+    let record_event = |events: &mut Vec<String>, ev: UpdateProgressEvent<'_>| {
+        let entry = match ev {
+            UpdateProgressEvent::CheckingForUpdates => "check".to_owned(),
+            UpdateProgressEvent::VerifyingSignatures { version } => format!("verify:{version}"),
+            UpdateProgressEvent::Downloading {
+                label,
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => format!("dl:{label}:{version}:{downloaded_bytes}:{total_bytes:?}"),
+            UpdateProgressEvent::DownloadFinished {
+                label,
+                version,
+                total_bytes,
+            } => format!("done:{label}:{version}:{total_bytes}"),
+            UpdateProgressEvent::Installing { label, version } => {
+                format!("install:{label}:{version}")
+            }
+        };
+        events.push(entry);
+    };
+
+    // 1. `--check-only` emits CheckingForUpdates -> VerifyingSignatures and nothing else.
+    let mut check_events = Vec::new();
+    let mut check_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut check_events, ev);
+    let check_out = check_for_update_with_progress(
+        &state_dir,
+        Some(&base_url),
+        None,
+        "0.2.6",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        Some(&mut check_cb),
+    )
+    .await
+    .expect("check_for_update_with_progress");
+    assert!(!check_out.up_to_date);
+    assert_eq!(check_events, vec!["check", "verify:0.2.7"]);
+
+    // 2. Full two-binary upgrade emits check -> verify -> hogman dl/done -> hostd dl/done -> install.
+    let mut apply_events = Vec::new();
+    let mut apply_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut apply_events, ev);
+    let apply_out = apply_update_with_progress(
+        &state_dir,
+        &cli_path,
+        Some(&base_url),
+        None,
+        "0.2.6",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        Some(&mut apply_cb),
+    )
+    .await
+    .expect("apply_update_with_progress");
+    assert!(apply_out.updated && apply_out.hostd_updated);
+    assert_eq!(
+        apply_events,
+        vec![
+            "check".to_owned(),
+            "verify:0.2.7".to_owned(),
+            "dl:hogman:0.2.7:0:None".to_owned(),
+            format!("dl:hogman:0.2.7:{}:Some({})", new_cli.len(), new_cli.len()),
+            format!("done:hogman:0.2.7:{}", new_cli.len()),
+            "dl:hogman-hostd:0.2.7:0:None".to_owned(),
+            format!(
+                "dl:hogman-hostd:0.2.7:{}:Some({})",
+                new_hostd.len(),
+                new_hostd.len()
+            ),
+            format!("done:hogman-hostd:0.2.7:{}", new_hostd.len()),
+            "install:hogman and hogman-hostd:0.2.7".to_owned(),
+        ]
+    );
+
+    // 3. Sibling-only hogman-hostd repair emits hostd-only download & install labels.
+    std::fs::write(&hostd_path, b"#!/bin/sh\necho stale-hostd\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hostd_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut repair_events = Vec::new();
+    let mut repair_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut repair_events, ev);
+    let repair_out = apply_update_with_progress(
+        &state_dir,
+        &cli_path,
+        Some(&base_url),
+        None,
+        "0.2.7",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        Some(&mut repair_cb),
+    )
+    .await
+    .expect("sibling hostd repair progress");
+    assert!(!repair_out.updated && repair_out.hostd_updated);
+    assert_eq!(
+        repair_events,
+        vec![
+            "check".to_owned(),
+            "verify:0.2.7".to_owned(),
+            "dl:hogman-hostd:0.2.7:0:None".to_owned(),
+            format!(
+                "dl:hogman-hostd:0.2.7:{}:Some({})",
+                new_hostd.len(),
+                new_hostd.len()
+            ),
+            format!("done:hogman-hostd:0.2.7:{}", new_hostd.len()),
+            "install:hogman-hostd:0.2.7".to_owned(),
+        ]
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

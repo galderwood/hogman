@@ -14,8 +14,9 @@ use anyhow::{Context, bail};
 
 pub use download::{
     DEFAULT_RELEASES_BASE_URL, GITHUB_ALLOWED_REDIRECT_HOSTS, HOSTD_BINARY_NAME, UpdateOutcome,
-    apply_update, apply_update_with_proxy, build_update_http_client,
-    build_update_http_client_with_proxy, check_for_update, check_for_update_with_proxy,
+    UpdateProgressCallback, UpdateProgressEvent, apply_update, apply_update_with_progress,
+    apply_update_with_proxy, build_update_http_client, build_update_http_client_with_proxy,
+    check_for_update, check_for_update_with_progress, check_for_update_with_proxy,
     check_for_update_with_sibling, normalize_requested_version, platform_asset_name,
     platform_hostd_asset_name, validate_releases_base_url,
 };

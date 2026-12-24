@@ -40,16 +40,16 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Top-level error type for `hogman-cli`.
 #[derive(Debug, Error)]
 pub enum CliError {
-    #[error("configuration error: {0}")]
+    #[error("{0}")]
     Config(String),
 
-    #[error("transport error: {0}")]
+    #[error("{0}")]
     Net(#[from] hogman_net::NetError),
 
-    #[error("authority error: {0}")]
+    #[error("{0}")]
     Dag(#[from] hogman_dag::DagError),
 
-    #[error("I/O error: {0}")]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 }
 

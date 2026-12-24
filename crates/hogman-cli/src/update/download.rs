@@ -367,13 +367,16 @@ fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
     false
 }
 
-fn classify_reqwest_error(err: reqwest::Error, context: impl FnOnce() -> String) -> AttemptError {
+fn classify_reqwest_error(
+    err: reqwest::Error,
+    fatal_context: impl FnOnce() -> String,
+) -> AttemptError {
     let retryable = is_retryable_reqwest_error(&err);
-    let wrapped = anyhow::Error::new(err).context(context());
+    let detail = crate::registry_client::format_http_transport_error(&err, None);
     if retryable {
-        AttemptError::Retryable(wrapped)
+        AttemptError::Retryable(anyhow::anyhow!("{detail}"))
     } else {
-        AttemptError::Fatal(wrapped)
+        AttemptError::Fatal(anyhow::anyhow!("{}: {detail}", fatal_context()))
     }
 }
 
@@ -412,16 +415,17 @@ async fn fetch_bounded_bytes_once(
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, AttemptError> {
-    let mut resp = client.get(url.clone()).send().await.map_err(|err| {
-        classify_reqwest_error(err, || format!("failed fetching {label} from {url}"))
-    })?;
+    let mut resp = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|err| classify_reqwest_error(err, || format!("failed fetching {label}")))?;
     let status = resp.status();
     if !status.is_success() {
-        let err = anyhow::anyhow!("fetching {label} from {url} returned HTTP {status}");
         return Err(if is_retryable_http_status(status) {
-            AttemptError::Retryable(err)
+            AttemptError::Retryable(anyhow::anyhow!("HTTP {status}"))
         } else {
-            AttemptError::Fatal(err)
+            AttemptError::Fatal(anyhow::anyhow!("fetching {label} returned HTTP {status}"))
         });
     }
     if let Some(cl) = resp.content_length()
@@ -465,14 +469,12 @@ async fn fetch_bounded_bytes(
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable(err)) => {
                     if attempt >= max_attempts {
-                        bail!(
-                            "fetching {label} from {url} failed after {max_attempts} attempts: {err:#}"
-                        );
+                        bail!("fetching {label} failed after {max_attempts} attempts: {err:#}");
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         bail!(
-                            "fetching {label} from {url} exceeded overall download time budget of {} (last error: {err:#})",
+                            "fetching {label} exceeded overall download time budget of {} (last error: {err:#})",
                             format_timeout_duration(budget)
                         );
                     }
@@ -500,7 +502,7 @@ async fn fetch_bounded_bytes(
     match res {
         Ok(inner) => inner,
         Err(_elapsed) => bail!(
-            "fetching {label} from {url} exceeded overall download time budget of {}",
+            "fetching {label} exceeded overall download time budget of {}",
             format_timeout_duration(budget)
         ),
     }
@@ -984,19 +986,16 @@ async fn download_and_stage_binary_once(
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> Result<(StagedBinary, u64), AttemptError> {
     let mut resp = client.get(asset_url.clone()).send().await.map_err(|err| {
-        classify_reqwest_error(err, || {
-            format!("failed downloading {label} release binary from {asset_url}")
-        })
+        classify_reqwest_error(err, || format!("failed downloading {label} release binary"))
     })?;
     let status = resp.status();
     if !status.is_success() {
-        let err = anyhow::anyhow!(
-            "downloading {label} release binary from {asset_url} returned HTTP {status}"
-        );
         return Err(if is_retryable_http_status(status) {
-            AttemptError::Retryable(err)
+            AttemptError::Retryable(anyhow::anyhow!("HTTP {status}"))
         } else {
-            AttemptError::Fatal(err)
+            AttemptError::Fatal(anyhow::anyhow!(
+                "downloading {label} release binary returned HTTP {status}"
+            ))
         });
     }
     let total_bytes = resp.content_length();
@@ -1169,13 +1168,13 @@ async fn download_and_stage_binary(
                 Err(AttemptError::Retryable(err)) => {
                     if attempt >= max_attempts {
                         bail!(
-                            "downloading {label} release binary from {asset_url} failed after {max_attempts} attempts: {err:#}"
+                            "downloading {label} release binary failed after {max_attempts} attempts: {err:#}"
                         );
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         bail!(
-                            "downloading {label} release binary from {asset_url} exceeded overall download time budget of {} (last error: {err:#})",
+                            "downloading {label} release binary exceeded overall download time budget of {} (last error: {err:#})",
                             format_timeout_duration(budget)
                         );
                     }
@@ -1203,7 +1202,7 @@ async fn download_and_stage_binary(
     match res {
         Ok(inner) => inner,
         Err(_elapsed) => bail!(
-            "downloading {label} release binary from {asset_url} exceeded overall download time budget of {}",
+            "downloading {label} release binary exceeded overall download time budget of {}",
             format_timeout_duration(budget)
         ),
     }

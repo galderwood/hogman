@@ -287,6 +287,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Close {
             pen,
+            all,
             door_id_flag,
             door_id_pos,
         } => {
@@ -296,6 +297,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
+                all,
                 door_id_flag.as_deref().or(door_id_pos.as_deref()),
                 &mut io,
             ))

@@ -30,10 +30,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::daemon::{AdminPenView, AdminShareView};
 
 use super::osc8::{Osc8Link, build_validated_share_https_url};
+use super::pobox_door::format_remaining_ttl;
 use super::sanitize::sanitize_single_line;
 use super::state::{
     ActiveDoorView, AdminOverlayEntry, AdminOverlaySection, LogLevel, PendingConfirmation,
-    TuiState, build_admin_overlay_entries,
+    PersistedDoorBanner, TuiState, build_admin_overlay_entries,
 };
 use super::theme::Theme;
 
@@ -197,6 +198,21 @@ fn render_top_bar(
             format!(" · {self_revoke_count} left (GMK unrotated)"),
             theme.warn(),
         ));
+    }
+
+    let open_door_rem = state
+        .active_door
+        .as_ref()
+        .filter(|d| state.active_pen.as_deref() == Some(d.pen_slug.as_str()))
+        .map(|d| sanitize_single_line(&d.expires_label))
+        .or_else(|| {
+            state
+                .active_pen_persisted_door()
+                .map(|d| format_remaining_ttl(d.expires_at_unix, crate::ops::unix_now_secs()))
+        });
+    if let Some(rem) = open_door_rem {
+        line1_spans.push(Span::styled(" ", theme.base()));
+        line1_spans.push(Span::styled(format!("[DOOR OPEN · {rem}]"), theme.banner()));
     }
 
     let mut lines = vec![Line::from(line1_spans)];
@@ -530,6 +546,18 @@ fn render_main_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: 
         if parts[1].height > 0 {
             render_terminal_pane(frame, parts[1], state, theme);
         }
+    } else if let Some(persisted) = state.active_pen_persisted_door()
+        && let Some(slug) = state.active_pen.as_deref()
+    {
+        let capped_banner = 3u16.min(remaining.height);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(capped_banner), Constraint::Min(0)])
+            .split(remaining);
+        render_persisted_door_banner(frame, parts[0], slug, persisted, theme);
+        if parts[1].height > 0 {
+            render_terminal_pane(frame, parts[1], state, theme);
+        }
     } else {
         render_terminal_pane(frame, remaining, state, theme);
     }
@@ -592,11 +620,39 @@ fn render_warnings_banner(frame: &mut Frame<'_>, area: Rect, warnings: &[String]
     frame.render_widget(para, inner);
 }
 
+fn render_persisted_door_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pen_slug: &str,
+    door: &PersistedDoorBanner,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.warn())
+        .title(Span::styled(" [DOOR OPEN] ", theme.banner()))
+        .style(theme.banner());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let slug = sanitize_single_line(pen_slug);
+    let rem = format_remaining_ttl(door.expires_at_unix, crate::ops::unix_now_secs());
+    let para = Paragraph::new(Line::from(Span::styled(
+        format!("Pen '{slug}' open ({rem}) — /approve to review, /close to stop"),
+        theme.banner(),
+    )))
+    .style(theme.banner())
+    .wrap(Wrap { trim: false });
+    frame.render_widget(para, inner);
+}
+
 fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme.border_focus())
-        .title(Span::styled(" Active PO Box Door ", theme.banner()))
+        .border_style(theme.warn())
+        .title(Span::styled(" [DOOR OPEN] PO Box Door ", theme.banner()))
         .style(theme.banner());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -604,14 +660,13 @@ fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, 
         return;
     }
 
-    let short_id = sanitize_single_line(&door.window_id_hex.chars().take(12).collect::<String>());
     let pen = sanitize_single_line(&door.pen_slug);
     let role = sanitize_single_line(&door.role_label);
     let expires = sanitize_single_line(&door.expires_label);
 
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "Door: {short_id}  Pen: {pen}  Kind: {role}  Drops: {}/{}  {expires}",
+            "Pen: {pen}  Kind: {role}  Drops: {}/{}  {expires}  (/close to stop)",
             door.knocks_count, door.max_knocks
         ),
         theme.banner(),

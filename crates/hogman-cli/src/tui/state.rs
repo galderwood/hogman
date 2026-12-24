@@ -19,7 +19,7 @@ use crate::config::HogmanConfig;
 use crate::daemon::{AdminDashboardSnapshot, AdminPenView, build_admin_dashboard_snapshot};
 use crate::native_host::DaemonSnapshotSource;
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
-use crate::state::ClientStore;
+use crate::state::{ClientStore, list_door_index};
 
 use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
@@ -141,6 +141,14 @@ pub struct ServiceHealthSummary {
     pub hostd: Option<ServiceStatus>,
 }
 
+/// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
+/// touching secrets or network), so `vt100` surfaces `[DOOR OPEN]` even for shell-opened doors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedDoorBanner {
+    pub door_id_hex: String,
+    pub expires_at_unix: i64,
+}
+
 /// Point-in-time read-only view backing the TUI layout.
 #[derive(Debug, Clone, Default)]
 pub struct TuiSnapshot {
@@ -148,6 +156,8 @@ pub struct TuiSnapshot {
     pub status: Option<StatusReport>,
     pub services: ServiceHealthSummary,
     pub pending_approvals_by_pen: BTreeMap<String, usize>,
+    /// Unexpired locally tracked PO Box doors keyed by pen slug.
+    pub open_doors_by_pen: BTreeMap<String, PersistedDoorBanner>,
     /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
     /// prominently in the TUI instead of falling back to `(no pen)`.
     pub state_error: Option<String>,
@@ -528,6 +538,23 @@ impl TuiState {
             .as_ref()
             .and_then(|st| st.pens.iter().find(|p| p.pen_slug == pen_slug))
             .is_some_and(|p| p.is_owner)
+    }
+
+    /// Returns the persisted unexpired open door banner for the currently active pen, if any.
+    pub fn active_pen_persisted_door(&self) -> Option<&PersistedDoorBanner> {
+        let slug = self.active_pen.as_deref()?;
+        self.snapshot.open_doors_by_pen.get(slug)
+    }
+
+    /// Returns `true` if the active pen currently has either a live or persisted open PO Box door.
+    pub fn active_pen_has_open_door(&self) -> bool {
+        let Some(slug) = self.active_pen.as_deref() else {
+            return false;
+        };
+        self.active_door
+            .as_ref()
+            .is_some_and(|d| d.pen_slug == slug)
+            || self.snapshot.open_doors_by_pen.contains_key(slug)
     }
 
     /// Opens the on-demand admin overlay (ignored while a confirmation prompt is active).
@@ -942,14 +969,25 @@ pub fn build_admin_overlay_entries(state: &TuiState) -> Vec<AdminOverlayEntry> {
             secondary: Some("doors & device-add requests".to_owned()),
             command_template: "/approve".to_owned(),
         });
-        entries.push(AdminOverlayEntry {
-            key: "action:open".to_owned(),
-            section: AdminOverlaySection::PendingApprovals,
-            tag: "[OPN]",
-            primary: "Open a PO Box door (10m)".to_owned(),
-            secondary: None,
-            command_template: "/open --for 10m".to_owned(),
-        });
+        if state.active_pen_has_open_door() {
+            entries.push(AdminOverlayEntry {
+                key: "action:close".to_owned(),
+                section: AdminOverlaySection::PendingApprovals,
+                tag: "[CLS]",
+                primary: "Close open PO Box door".to_owned(),
+                secondary: None,
+                command_template: "/close".to_owned(),
+            });
+        } else {
+            entries.push(AdminOverlayEntry {
+                key: "action:open".to_owned(),
+                section: AdminOverlaySection::PendingApprovals,
+                tag: "[OPN]",
+                primary: "Open a PO Box door (1h)".to_owned(),
+                secondary: None,
+                command_template: "/open".to_owned(),
+            });
+        }
     }
     entries
 }
@@ -1097,10 +1135,42 @@ pub async fn load_tui_snapshot(
     };
 
     let pending_approvals_by_pen = BTreeMap::new();
+    let mut open_doors_by_pen = BTreeMap::new();
     let mut state_error = None;
+    let now_unix = unix_now_secs();
 
     let dashboard = match ClientStore::open(state_dir.to_path_buf()) {
         Ok(mut store) => {
+            match list_door_index(&store) {
+                Ok(doors) => {
+                    for door in doors {
+                        if door.expires_at_unix <= now_unix {
+                            continue;
+                        }
+                        if let Ok(gid) = hogman_dag::GroupId::from_hex(&door.group_id_hex)
+                            && let Some(rec) = store.get_pen(&gid)
+                        {
+                            let replace = open_doors_by_pen.get(&rec.pen_slug).is_none_or(
+                                |prev: &PersistedDoorBanner| {
+                                    door.expires_at_unix > prev.expires_at_unix
+                                },
+                            );
+                            if replace {
+                                open_doors_by_pen.insert(
+                                    rec.pen_slug.clone(),
+                                    PersistedDoorBanner {
+                                        door_id_hex: door.door_id_hex,
+                                        expires_at_unix: door.expires_at_unix,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    push_warning(format!("failed loading open PO Box doors index: {err}"));
+                }
+            }
             let source = create_daemon_snapshot_source(sock_path);
             let proxy_ports =
                 match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
@@ -1152,9 +1222,10 @@ pub async fn load_tui_snapshot(
         status,
         services,
         pending_approvals_by_pen,
+        open_doors_by_pen,
         state_error,
         snapshot_warnings,
         daemon_running,
-        last_refresh_unix: unix_now_secs(),
+        last_refresh_unix: now_unix,
     }
 }

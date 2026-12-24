@@ -148,6 +148,7 @@ fn clap_parses_all_v2_subcommands() {
             "--no-browser-setup",
         ],
         vec!["hogman", "open", "--pen", "myfarm"],
+        vec!["hogman", "open", "--pen", "myfarm", "--for", "2h"],
         vec![
             "hogman",
             "open",
@@ -158,6 +159,9 @@ fn clap_parses_all_v2_subcommands() {
             "--max-drops",
             "10",
         ],
+        vec!["hogman", "close"],
+        vec!["hogman", "close", "--pen", "myfarm"],
+        vec!["hogman", "close", "--all"],
         vec!["hogman", "device", "add", "--pen", "myfarm"],
         vec![
             "hogman",
@@ -1580,8 +1584,10 @@ async fn dashboard_snapshot_reflects_live_daemon_proxy_ports() {
         .await
         .expect_err("unreachable daemon must return explicit Err");
     assert!(down_err.contains("daemon not running"), "err={down_err}");
-    let down_snap =
-        crate::daemon::build_admin_dashboard_snapshot(&mut store, &std::collections::HashMap::new());
+    let down_snap = crate::daemon::build_admin_dashboard_snapshot(
+        &mut store,
+        &std::collections::HashMap::new(),
+    );
     assert_eq!(down_snap.pens[0].proxy_port, None);
 
     let _ = std::fs::remove_dir_all(&state_dir);

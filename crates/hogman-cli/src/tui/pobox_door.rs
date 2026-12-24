@@ -260,58 +260,53 @@ impl DoorController for PoboxDoorController {
             let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
-            let (target_group_id, target_pen_slug, target_door_id) =
-                if let Some(raw_id) = explicit_owned {
-                    let door_id = parse_door_id_hex(&raw_id)?;
-                    let door_hex = hex::encode(door_id);
-                    if let Some(sess) = self.active.as_ref().filter(|s| s.door_id == door_id) {
-                        (sess.group_id, sess.pen_slug.clone(), sess.door_id)
-                    } else if let Some(entry) = list_door_index(&store)?
-                        .into_iter()
-                        .find(|e| e.door_id_hex.eq_ignore_ascii_case(&door_hex))
-                    {
-                        let gid = GroupId::from_hex(&entry.group_id_hex)?;
-                        let slug = store
-                            .get_pen(&gid)
-                            .map(|r| r.pen_slug.clone())
-                            .or(pen_owned)
-                            .unwrap_or(entry.group_id_hex);
-                        (gid, slug, door_id)
-                    } else if let Some(slug) = pen_owned {
-                        let rec = resolve_pen(&store, &slug)?.clone();
-                        (rec.group_id, rec.pen_slug, door_id)
-                    } else {
-                        bail!("no active pen selected to close door {door_hex}");
-                    }
-                } else if let Some(sess) = self.active.as_ref() {
-                    (sess.group_id, sess.pen_slug.clone(), sess.door_id)
+            let (target_group_id, target_pen_slug, target_door_ids): (
+                GroupId,
+                String,
+                Vec<[u8; POBOX_ID_LEN]>,
+            ) = if let Some(raw_id) = explicit_owned {
+                let door_id = parse_door_id_hex(&raw_id)?;
+                let door_hex = hex::encode(door_id);
+                if let Some(sess) = self.active.as_ref().filter(|s| s.door_id == door_id) {
+                    (sess.group_id, sess.pen_slug.clone(), vec![sess.door_id])
+                } else if let Some(entry) = list_door_index(&store)?
+                    .into_iter()
+                    .find(|e| e.door_id_hex.eq_ignore_ascii_case(&door_hex))
+                {
+                    let gid = GroupId::from_hex(&entry.group_id_hex)?;
+                    let slug = store
+                        .get_pen(&gid)
+                        .map(|r| r.pen_slug.clone())
+                        .or(pen_owned)
+                        .unwrap_or(entry.group_id_hex);
+                    (gid, slug, vec![door_id])
                 } else if let Some(slug) = pen_owned {
                     let rec = resolve_pen(&store, &slug)?.clone();
-                    let open_doors: Vec<[u8; POBOX_ID_LEN]> = list_door_index(&store)?
-                        .into_iter()
-                        .filter(|e| e.group_id_hex == rec.group_id.to_hex())
-                        .filter_map(|e| parse_door_id_hex(&e.door_id_hex).ok())
-                        .collect();
-                    match open_doors.as_slice() {
-                        [] => {
-                            return Ok(format!(
-                                "No open PO Box doors for pen '{}'.",
-                                sanitize_single_line(&rec.pen_slug)
-                            ));
-                        }
-                        [only] => (rec.group_id, rec.pen_slug, *only),
-                        many => {
-                            let ids: Vec<String> = many.iter().map(hex::encode).collect();
-                            bail!(
-                                "multiple open doors for pen '{}' ({}); run `/close <door_id>`",
-                                sanitize_single_line(&rec.pen_slug),
-                                ids.join(", ")
-                            );
-                        }
-                    }
+                    (rec.group_id, rec.pen_slug, vec![door_id])
                 } else {
-                    return Ok("No active door is open.".to_owned());
-                };
+                    bail!("no active pen selected to close door {door_hex}");
+                }
+            } else if let Some(sess) = self.active.as_ref().filter(|s| {
+                pen_owned.is_none() || pen_owned.as_deref() == Some(s.pen_slug.as_str())
+            }) {
+                (sess.group_id, sess.pen_slug.clone(), vec![sess.door_id])
+            } else if let Some(slug) = pen_owned {
+                let rec = resolve_pen(&store, &slug)?.clone();
+                let open_doors: Vec<[u8; POBOX_ID_LEN]> = list_door_index(&store)?
+                    .into_iter()
+                    .filter(|e| e.group_id_hex == rec.group_id.to_hex())
+                    .filter_map(|e| parse_door_id_hex(&e.door_id_hex).ok())
+                    .collect();
+                if open_doors.is_empty() {
+                    return Ok(format!(
+                        "No open PO Box door for pen '{}'.",
+                        sanitize_single_line(&rec.pen_slug)
+                    ));
+                }
+                (rec.group_id, rec.pen_slug, open_doors)
+            } else {
+                return Ok("No open PO Box door.".to_owned());
+            };
 
             let rec = store.get_pen(&target_group_id).cloned().ok_or_else(|| {
                 anyhow::anyhow!("pen '{target_pen_slug}' not found in local store")
@@ -321,34 +316,36 @@ impl DoorController for PoboxDoorController {
                 rec.registry_url.clone(),
                 self.allow_insecure_http,
             )?;
-            let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &target_door_id)?;
-            let closed = close_pobox_door(
-                &mut store,
-                &keychain,
-                &client,
-                &sk_opener,
-                &rec.group_id,
-                &target_door_id,
-            )
-            .await?;
-
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|s| s.door_id == target_door_id)
-            {
-                let _ = self.stop_active_poller();
+            let mut any_closed = false;
+            for target_door_id in &target_door_ids {
+                let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, target_door_id)?;
+                let closed = close_pobox_door(
+                    &mut store,
+                    &keychain,
+                    &client,
+                    &sk_opener,
+                    &rec.group_id,
+                    target_door_id,
+                )
+                .await?;
+                any_closed |= closed;
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.door_id == *target_door_id)
+                {
+                    let _ = self.stop_active_poller();
+                }
             }
 
-            let door_hex = hex::encode(target_door_id);
-            if closed {
+            if any_closed {
                 Ok(format!(
-                    "Closed door {door_hex} for pen '{}'.",
+                    "Closed door for pen '{}'.",
                     sanitize_single_line(&rec.pen_slug)
                 ))
             } else {
                 Ok(format!(
-                    "Door {door_hex} for pen '{}' was already closed or expired; local secret wiped.",
+                    "Door for pen '{}' was already closed or expired; local secret wiped.",
                     sanitize_single_line(&rec.pen_slug)
                 ))
             }
@@ -510,8 +507,7 @@ impl DoorController for PoboxDoorController {
             let sess = self.stop_active_poller()?;
             let slug = sanitize_single_line(&sess.pen_slug);
             Some(Ok(format!(
-                "PO Box door {} for '{slug}' remains open until expiry (close with `hogman close --pen {slug} {}` or review drops with `hogman approve --pen {slug}`).",
-                sess.door_id_hex, sess.door_id_hex
+                "PO Box door for '{slug}' remains open until expiry (close with `hogman close --pen {slug}` or review requests with `hogman approve --pen {slug}`).",
             )))
         })
     }

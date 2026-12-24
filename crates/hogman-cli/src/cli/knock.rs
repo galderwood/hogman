@@ -7,7 +7,8 @@
 //!   exclusively via [`sanitize_cli_display`] (visibly escaping OSC 52, BiDi, and ANSI codes).
 //! - Requires exact typed `SERVER` confirmation for `wants_host == true` join drops.
 
-use std::io::{self, BufRead, Write};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,13 +27,14 @@ use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
     KNOCK_WAIT_TIMEOUT_MSG, KnockWaitOutcome, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
     VerifiedPoboxDrop, approve_pobox_join_drop, backfill_join_drop_directory_if_missing,
-    close_pobox_door, default_max_drops, fetch_and_verify_door_drops, forward_device_add_to_owner,
-    list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl, poll_knock_pickup,
-    process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors, verify_typed_sas,
+    close_pobox_door, default_max_drops, fetch_and_verify_door_drops, format_duration_brief,
+    forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl,
+    poll_knock_pickup, process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors,
+    verify_typed_sas,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
-    sync_authority_state_from_registry,
+    sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, LocalFileKeychain, list_door_index, load_door_secret};
@@ -51,11 +53,17 @@ pub trait ApprovePromptIo {
     fn read_secret_line(&mut self, _no_echo: bool) -> io::Result<Option<Zeroizing<String>>> {
         Ok(self.read_line()?.map(Zeroizing::new))
     }
+    fn is_interactive(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct StdApproveIo;
 
 impl ApprovePromptIo for StdApproveIo {
+    fn is_interactive(&self) -> bool {
+        io::stdin().is_terminal()
+    }
     fn write_prompt(&mut self, text: &str) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
         stderr.write_all(text.as_bytes())?;
@@ -245,46 +253,43 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
         ))?;
     } else {
         let kind_label = match opened.door_kind {
-            DoorKind::JoinPen => "new member/server door",
-            DoorKind::AddOwnDevice => "add-own-device door",
+            DoorKind::JoinPen => "join requests",
+            DoorKind::AddOwnDevice => "device-add requests",
+        };
+        let dur_label = format_duration_brief(ttl_secs);
+        let req_word = if opened.max_drops == 1 {
+            "request"
+        } else {
+            "requests"
         };
         io.write_output(&format!(
-            "Opened {kind_label} for pen '{}' (door_id: {}, max_drops: {}, expires_at: {})\n  Door key: {}\n",
+            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, max {} {req_word}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
             sanitize_cli_display(&opened.pen_slug),
-            hex::encode(opened.door_id),
             opened.max_drops,
-            opened.expires_at_unix,
             &*opened.door_key,
         ))?;
     }
     Ok(opened)
 }
 
-/// Runs `hogman close` to close an open PO Box door remotely and delete its local ephemeral secret.
-pub async fn run_pobox_close<IO: ApprovePromptIo>(
+async fn close_single_door_for_pen(
     state_dir: &Path,
     allow_insecure_http: bool,
-    json: bool,
-    pen: Option<&str>,
-    door_id_hex: Option<&str>,
-    io: &mut IO,
-) -> anyhow::Result<bool> {
-    let raw_id = door_id_hex.ok_or_else(|| anyhow::anyhow!("door_id is required"))?;
-    let door_id = parse_door_id_hex(raw_id)?;
-
-    let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
-    let rec = resolve_pen(&store, &resolved.pen)?.clone();
+    store: &mut ClientStore,
+    keychain: &LocalFileKeychain,
+    group_id: hogman_dag::GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+) -> anyhow::Result<(String, bool)> {
+    let rec = store
+        .get_pen(&group_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("pen {} not found in local store", group_id.to_hex()))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-
-    let master_seed = load_or_init_master_seed(&keychain)?;
+    let master_seed = load_or_init_master_seed(keychain)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(&keychain, rec.group_id)?;
-    let stored_opener = load_door_secret(&keychain, &door_id)
+    let owner_sk_opt = load_owner_secret_key_opt(keychain, rec.group_id)?;
+    let stored_opener = load_door_secret(keychain, door_id)
         .ok()
         .flatten()
         .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
@@ -295,40 +300,295 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
         (_, Some(sk_o)) => sk_o,
         (_, None) => sk_member,
     };
+    let closed =
+        close_pobox_door(store, keychain, &client, &sk_opener, &rec.group_id, door_id).await?;
+    Ok((rec.pen_slug, closed))
+}
 
-    let closed = close_pobox_door(
-        &mut store,
-        &keychain,
-        &client,
-        &sk_opener,
-        &rec.group_id,
-        &door_id,
-    )
-    .await?;
+/// Runs `hogman close` to close open PO Box door(s) remotely and wipe local ephemeral secrets.
+///
+/// With no arguments:
+/// - 0 pens with open doors: prints `No open doors.` and returns `Ok(false)`.
+/// - 1 pen with an open door: closes it immediately.
+/// - 2+ pens with open doors: prompts to pick which pen (or `a` for all) on interactive TTYs;
+///   fails closed listing open pens in non-interactive or `--json` mode.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pobox_close<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: Option<&str>,
+    all: bool,
+    door_id_hex: Option<&str>,
+    io: &mut IO,
+) -> anyhow::Result<bool> {
+    let mut store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let _ = sweep_expired_doors(&store, &keychain)?;
+    let now_unix = unix_now_secs();
 
-    if json {
-        io.write_output(&format!(
-            "{}\n",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "pen": rec.pen_slug,
+    // Explicit `door_id` form (kept for scripts/bots targeting a specific door ID).
+    if let Some(raw_id) = door_id_hex {
+        let door_id = parse_door_id_hex(raw_id)?;
+        let door_hex = hex::encode(door_id);
+        let group_id = if let Some(explicit_pen) = pen {
+            resolve_pen(&store, explicit_pen)?.group_id
+        } else if let Some(entry) = list_door_index(&store)?
+            .into_iter()
+            .find(|e| e.door_id_hex.eq_ignore_ascii_case(&door_hex))
+        {
+            hogman_dag::GroupId::from_hex(&entry.group_id_hex)?
+        } else {
+            let config = load_config(state_dir, allow_insecure_http)?;
+            let resolved = resolve_effective_pen_arg(&store, &config, None, true)?;
+            resolve_pen(&store, &resolved.pen)?.group_id
+        };
+        let (pen_slug, closed) = close_single_door_for_pen(
+            state_dir,
+            allow_insecure_http,
+            &mut store,
+            &keychain,
+            group_id,
+            &door_id,
+        )
+        .await?;
+        if json {
+            io.write_output(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "pen": pen_slug,
+                    "door_id": door_hex,
+                    "closed": closed,
+                }))?
+            ))?;
+        } else if closed {
+            io.write_output(&format!(
+                "Closed door for pen '{}'.\n",
+                sanitize_cli_display(&pen_slug),
+            ))?;
+        } else {
+            io.write_output(&format!(
+                "Door for pen '{}' was already closed or expired; local secret wiped.\n",
+                sanitize_cli_display(&pen_slug),
+            ))?;
+        }
+        return Ok(closed);
+    }
+
+    struct OpenPenDoors {
+        group_id: hogman_dag::GroupId,
+        doors: Vec<([u8; POBOX_ID_LEN], i64)>,
+    }
+
+    // Gather all locally tracked unexpired doors grouped by pen slug.
+    let mut open_by_pen: BTreeMap<String, OpenPenDoors> = BTreeMap::new();
+    for entry in list_door_index(&store)? {
+        if entry.expires_at_unix <= now_unix {
+            continue;
+        }
+        let Ok(door_id) = parse_door_id_hex(&entry.door_id_hex) else {
+            continue;
+        };
+        let Ok(gid) = hogman_dag::GroupId::from_hex(&entry.group_id_hex) else {
+            continue;
+        };
+        let slug = store
+            .get_pen(&gid)
+            .map(|r| r.pen_slug.clone())
+            .unwrap_or_else(|| entry.group_id_hex.clone());
+        open_by_pen
+            .entry(slug)
+            .or_insert_with(|| OpenPenDoors {
+                group_id: gid,
+                doors: Vec::new(),
+            })
+            .doors
+            .push((door_id, entry.expires_at_unix));
+    }
+
+    // Determine target `(group_id, door_id)` list.
+    let targets: Vec<(hogman_dag::GroupId, [u8; POBOX_ID_LEN])> = if let Some(explicit_pen) = pen {
+        let rec = resolve_pen(&store, explicit_pen)?.clone();
+        let Some(entry) = open_by_pen.remove(&rec.pen_slug) else {
+            if json {
+                io.write_output(&format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pen": rec.pen_slug,
+                        "closed": false,
+                        "doors": [],
+                    }))?
+                ))?;
+            } else {
+                io.write_output(&format!(
+                    "No open door for pen '{}'.\n",
+                    sanitize_cli_display(&rec.pen_slug),
+                ))?;
+            }
+            return Ok(false);
+        };
+        entry
+            .doors
+            .into_iter()
+            .map(|(id, _)| (rec.group_id, id))
+            .collect()
+    } else if all {
+        if open_by_pen.is_empty() {
+            if json {
+                io.write_output(&format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "closed": false,
+                        "doors": [],
+                    }))?
+                ))?;
+            } else {
+                io.write_output("No open doors.\n")?;
+            }
+            return Ok(false);
+        }
+        open_by_pen
+            .into_values()
+            .flat_map(|entry| {
+                let gid = entry.group_id;
+                entry.doors.into_iter().map(move |(id, _)| (gid, id))
+            })
+            .collect()
+    } else {
+        match open_by_pen.len() {
+            0 => {
+                if json {
+                    io.write_output(&format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "closed": false,
+                            "doors": [],
+                        }))?
+                    ))?;
+                } else {
+                    io.write_output("No open doors.\n")?;
+                }
+                return Ok(false);
+            }
+            1 => open_by_pen
+                .into_values()
+                .flat_map(|entry| {
+                    let gid = entry.group_id;
+                    entry.doors.into_iter().map(move |(id, _)| (gid, id))
+                })
+                .collect(),
+            _ => {
+                let ordered: Vec<(String, OpenPenDoors)> = open_by_pen.into_iter().collect();
+                if json || !io.is_interactive() {
+                    let slugs: Vec<String> = ordered
+                        .iter()
+                        .map(|(s, _)| sanitize_cli_display(s))
+                        .collect();
+                    bail!(
+                        "multiple pens have open doors ({}); pass --pen <slug> or --all",
+                        slugs.join(", ")
+                    );
+                }
+                let mut menu = String::from("Multiple pens have open doors:\n");
+                for (idx, (slug, entry)) in ordered.iter().enumerate() {
+                    let max_exp = entry
+                        .doors
+                        .iter()
+                        .map(|(_, exp)| *exp)
+                        .max()
+                        .unwrap_or(now_unix);
+                    let rem = format_duration_brief(max_exp.saturating_sub(now_unix));
+                    menu.push_str(&format!(
+                        "  {}) {} ({rem} left)\n",
+                        idx + 1,
+                        sanitize_cli_display(slug),
+                    ));
+                }
+                menu.push_str(&format!(
+                    "Select pen to close [1-{}, a=all, or Enter to cancel]: ",
+                    ordered.len()
+                ));
+                io.write_prompt(&menu)?;
+                let Some(line) = io.read_line()? else {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(false);
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(false);
+                }
+                if trimmed.eq_ignore_ascii_case("a") || trimmed.eq_ignore_ascii_case("all") {
+                    ordered
+                        .into_iter()
+                        .flat_map(|(_, entry)| {
+                            let gid = entry.group_id;
+                            entry.doors.into_iter().map(move |(id, _)| (gid, id))
+                        })
+                        .collect()
+                } else if let Ok(choice) = trimmed.parse::<usize>()
+                    && (1..=ordered.len()).contains(&choice)
+                {
+                    let (_, entry) = ordered.into_iter().nth(choice - 1).expect("checked");
+                    let gid = entry.group_id;
+                    entry.doors.into_iter().map(|(id, _)| (gid, id)).collect()
+                } else {
+                    bail!(
+                        "invalid selection '{}' (expected 1-{}, a, or Enter to cancel)",
+                        sanitize_cli_display(trimmed),
+                        ordered.len()
+                    );
+                }
+            }
+        }
+    };
+
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
+    let mut any_closed = false;
+    for (gid, door_id) in targets {
+        let (pen_slug, closed) = close_single_door_for_pen(
+            state_dir,
+            allow_insecure_http,
+            &mut store,
+            &keychain,
+            gid,
+            &door_id,
+        )
+        .await?;
+        any_closed |= closed;
+        if json {
+            results.push(serde_json::json!({
+                "pen": pen_slug,
                 "door_id": hex::encode(door_id),
                 "closed": closed,
-            }))?
-        ))?;
-    } else if closed {
-        io.write_output(&format!(
-            "Closed door {} for pen '{}'.\n",
-            hex::encode(door_id),
-            sanitize_cli_display(&rec.pen_slug),
-        ))?;
-    } else {
-        io.write_output(&format!(
-            "Door {} for pen '{}' was already closed or expired; local secret wiped.\n",
-            hex::encode(door_id),
-            sanitize_cli_display(&rec.pen_slug),
-        ))?;
+            }));
+        } else if closed {
+            io.write_output(&format!(
+                "Closed door for pen '{}'.\n",
+                sanitize_cli_display(&pen_slug),
+            ))?;
+        } else {
+            io.write_output(&format!(
+                "Door for pen '{}' was already closed or expired; local secret wiped.\n",
+                sanitize_cli_display(&pen_slug),
+            ))?;
+        }
     }
-    Ok(closed)
+
+    if json {
+        if results.len() == 1 {
+            io.write_output(&format!("{}\n", serde_json::to_string_pretty(&results[0])?))?;
+        } else {
+            io.write_output(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "closed": any_closed,
+                    "doors": results,
+                }))?
+            ))?;
+        }
+    }
+    Ok(any_closed)
 }
 
 /// Runs `hogman knock [hgd1....|--stdin] [--server] [--no-wait]`, prints sanitized pen name and
@@ -871,6 +1131,7 @@ mod tests {
         prompts: String,
         output: String,
         replies: VecDeque<String>,
+        interactive: bool,
     }
 
     impl ScriptedIo {
@@ -879,11 +1140,25 @@ mod tests {
                 prompts: String::new(),
                 output: String::new(),
                 replies: replies.iter().map(|s| (*s).to_owned()).collect(),
+                interactive: false,
+            }
+        }
+
+        fn new_interactive(replies: &[&str]) -> Self {
+            Self {
+                prompts: String::new(),
+                output: String::new(),
+                replies: replies.iter().map(|s| (*s).to_owned()).collect(),
+                interactive: true,
             }
         }
     }
 
     impl ApprovePromptIo for ScriptedIo {
+        fn is_interactive(&self) -> bool {
+            self.interactive
+        }
+
         fn write_prompt(&mut self, text: &str) -> io::Result<()> {
             self.prompts.push_str(text);
             Ok(())
@@ -1389,6 +1664,7 @@ mod tests {
             true,
             true,
             Some("farm"),
+            false,
             Some(&door_hex),
             &mut close_io,
         )
@@ -1750,5 +2026,339 @@ mod tests {
         let profile = hydrated.snapshot.members.get(&k.device_pubkey).unwrap();
         assert_eq!(profile.handle, "owner");
         assert_eq!(profile.device_name, "owner-laptop");
+    }
+
+    async fn add_extra_pen_to_fixture(
+        state_dir: &std::path::Path,
+        slug: &str,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<crate::ops::pobox_door::tests::MockState>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use hogman_dag::{
+            CanonicalCbor, DirectorySnapshot, GeneratedRecoveryBundle, Gmk, LogOp, MemberProfile,
+            PROTOCOL_VERSION, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+            compute_owner_ek_hash, encrypt_directory, sign_genesis_freshness_attestation,
+            sign_pen_slug_binding, wrap_gmk,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let mut store = ClientStore::open(state_dir.to_path_buf()).unwrap();
+        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_kp = HybridKemKeyPair::generate().unwrap();
+        let owner_ek = owner_kp.public_key().unwrap();
+        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let master = load_or_init_master_seed(&kc).unwrap();
+        let sk_owner_dev = derive_pen_transport_key(&master, &group_id);
+        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+        let owner_dev_pop = sign_device_pop(&sk_owner_dev, &group_id, &owner_dev_ek).unwrap();
+        let owner_wrap = wrap_gmk(
+            &gmk,
+            &owner_dev_ek,
+            &group_id,
+            1,
+            1,
+            &sk_owner_dev.public_key(),
+        )
+        .unwrap();
+        let rec_wrap = wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery).unwrap();
+        let mut dir_snap = DirectorySnapshot {
+            pen_name: slug.to_owned(),
+            pen_slug: slug.to_owned(),
+            owner_ek: Some(owner_ek),
+            allowed_relay_urls: vec!["https://relay.example".to_owned()],
+            pen_slug_binding: Some(sign_pen_slug_binding(&sk_owner, group_id, 1, slug).unwrap()),
+            ..Default::default()
+        };
+        dir_snap.members.insert(
+            sk_owner_dev.public_key(),
+            MemberProfile {
+                handle: "owner".to_owned(),
+                device_name: "owner-box".to_owned(),
+            },
+        );
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap).unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(owner_wrap.wrap_alg),
+            op: LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery,
+                enc_dk_recovery: rb.enc_dk_recovery,
+                initial_device_pubkey: sk_owner_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_dev_ek,
+                initial_device_pop: owner_dev_pop,
+                initial_device_is_host: false,
+                initial_device_wrap: owner_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit: hogman_dag::compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    unix_now_secs() - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: Some(owner_ek_hash),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let state = hogman_dag::AuthorityState::from_genesis(genesis.clone()).unwrap();
+        let signed_dir =
+            SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir_snap).unwrap();
+        let mock = Arc::new(Mutex::new(crate::ops::pobox_door::tests::MockState {
+            entries: vec![(1, genesis)],
+            directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
+            ..Default::default()
+        }));
+        let (registry_url, server) =
+            crate::ops::pobox_door::tests::spawn_mock_registry(Arc::clone(&mock)).await;
+
+        let mut rec = crate::state::PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            slug.to_owned(),
+            "p.hogpen.network".to_owned(),
+            sk_owner_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            registry_url,
+            vec![Url::parse("https://relay.example").unwrap()],
+            Some(dir_snap),
+        );
+        rec.owner_signed_relay_urls = vec![Url::parse("https://relay.example").unwrap()];
+        rec.directory_seq = 1;
+        rec.record_verified_authority_head(&state);
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+        crate::ops::store_owner_secret_key(&kc, group_id, &sk_owner).unwrap();
+        crate::ops::store_owner_kem_keypair(&kc, group_id, &owner_kp).unwrap();
+        crate::ops::store_pen_gmk(&kc, group_id, &gmk).unwrap();
+        crate::ops::store_device_hybrid_kem(&kc, group_id, &owner_dev_kem).unwrap();
+        (mock, server)
+    }
+
+    #[tokio::test]
+    async fn open_defaults_to_1h_enforces_single_door_per_pen_and_reopens_after_close_or_expiry() {
+        let fx = setup_local_pen_fixture().await;
+        let before = unix_now_secs();
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        assert!(
+            opened.expires_at_unix >= before + 3_590 && opened.expires_at_unix <= before + 3_620,
+            "default TTL must be 1h (3600s)"
+        );
+        assert_eq!(opened.max_drops, 10);
+        assert!(
+            open_io
+                .output
+                .contains("auto-closes in 1h, max 10 requests")
+        );
+        assert!(open_io.output.contains("hogman close"));
+
+        // Second open on same pen while first door is live MUST fail cleanly.
+        let mut dup_io = ScriptedIo::new(&[]);
+        let err = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            &mut dup_io,
+        )
+        .await
+        .expect_err("duplicate open must be rejected while door is live");
+        assert!(err.to_string().contains("already has an open door"));
+
+        // If the remote door vanished (expired/closed remotely), open sweeps stale local secret
+        // and opens a fresh door cleanly.
+        fx.mock.lock().unwrap().doors.clear();
+        let mut reopen_io = ScriptedIo::new(&[]);
+        let reopened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            &mut reopen_io,
+        )
+        .await
+        .unwrap();
+        assert_ne!(reopened.door_id, opened.door_id);
+
+        // Bare `hogman close` with 1 open pen closes it with zero args.
+        let mut bare_close_io = ScriptedIo::new(&[]);
+        let closed = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut bare_close_io,
+        )
+        .await
+        .unwrap();
+        assert!(closed);
+        assert!(bare_close_io.output.contains("Closed door for pen 'farm'"));
+        assert!(fx.mock.lock().unwrap().doors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bare_close_with_multiple_open_pens_prompts_interactively_and_fails_closed_otherwise() {
+        let fx = setup_local_pen_fixture().await;
+        let (mock_alpha, srv_alpha) = add_extra_pen_to_fixture(fx.owner_dir.path(), "alpha").await;
+        let (mock_zebra, srv_zebra) = add_extra_pen_to_fixture(fx.owner_dir.path(), "zebra").await;
+
+        // Open a door on all 3 pens: alpha, farm, zebra.
+        for slug in ["alpha", "farm", "zebra"] {
+            let mut io = ScriptedIo::new(&[]);
+            run_pobox_open(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some(slug),
+                Some("1h"),
+                None,
+                &mut io,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 1. Non-interactive bare `hogman close` fails closed listing all 3 pens.
+        let mut non_int = ScriptedIo::new(&[]);
+        let err = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut non_int,
+        )
+        .await
+        .expect_err("non-interactive bare close with 3 open pens must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("alpha") && msg.contains("farm") && msg.contains("zebra"));
+        assert!(msg.contains("--pen") && msg.contains("--all"));
+
+        // 2. Interactive Enter cancels cleanly without closing any door.
+        let mut cancel_io = ScriptedIo::new_interactive(&["\n"]);
+        let closed = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut cancel_io,
+        )
+        .await
+        .unwrap();
+        assert!(!closed);
+        assert!(cancel_io.prompts.contains("1) alpha"));
+        assert!(cancel_io.prompts.contains("2) farm"));
+        assert!(cancel_io.prompts.contains("3) zebra"));
+        assert!(cancel_io.output.contains("Canceled."));
+        assert_eq!(mock_alpha.lock().unwrap().doors.len(), 1);
+        assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
+        assert_eq!(mock_zebra.lock().unwrap().doors.len(), 1);
+
+        // 3. Interactive choice "2" closes ONLY `farm`, leaving `alpha` and `zebra` open.
+        let mut pick2_io = ScriptedIo::new_interactive(&["2\n"]);
+        let closed = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut pick2_io,
+        )
+        .await
+        .unwrap();
+        assert!(closed);
+        assert!(pick2_io.output.contains("Closed door for pen 'farm'"));
+        assert_eq!(mock_alpha.lock().unwrap().doors.len(), 1);
+        assert!(fx.mock.lock().unwrap().doors.is_empty());
+        assert_eq!(mock_zebra.lock().unwrap().doors.len(), 1);
+
+        // 4. Interactive choice "a" closes BOTH remaining pens (`alpha` and `zebra`).
+        let mut all_io = ScriptedIo::new_interactive(&["a\n"]);
+        let closed = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut all_io,
+        )
+        .await
+        .unwrap();
+        assert!(closed);
+        assert!(mock_alpha.lock().unwrap().doors.is_empty());
+        assert!(mock_zebra.lock().unwrap().doors.is_empty());
+
+        // 5. Bare `hogman close` with 0 open doors prints "No open doors.".
+        let mut empty_io = ScriptedIo::new_interactive(&[]);
+        let closed = run_pobox_close(
+            fx.owner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            &mut empty_io,
+        )
+        .await
+        .unwrap();
+        assert!(!closed);
+        assert!(empty_io.output.contains("No open doors."));
+
+        srv_alpha.abort();
+        srv_zebra.abort();
     }
 }

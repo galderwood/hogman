@@ -422,12 +422,13 @@ fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
-            "--for" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing duration after --for (e.g. --for 10m)".to_owned())?;
+            "--for" | "--ttl" => {
+                let flag_name = args[idx].as_str();
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    format!("missing duration after {flag_name} (e.g. {flag_name} 1h)")
+                })?;
                 if duration.is_some() {
-                    return Err("--for specified more than once".to_owned());
+                    return Err("door duration specified more than once".to_owned());
                 }
                 duration = Some(val.clone());
                 idx += 2;
@@ -450,7 +451,7 @@ fn parse_open(args: &[String]) -> Result<SlashCommand, String> {
             }
             "--no-timeout" => {
                 return Err(
-                    "PO Box doors require a TTL (1s..=7d); use --for <dur> (e.g. --for 10m, 24h, or 7d)"
+                    "PO Box doors require a TTL (1s..=7d, default 1h); use --for <dur> (e.g. --for 2h, 24h, or 7d)"
                         .to_owned(),
                 );
             }
@@ -1027,8 +1028,8 @@ fn log_help(state: &mut TuiState) {
             "  /share [<slug> <target> [--display-name <n>] [--allow-dir-listing]]\n",
             "  /unshare <slug>                              Remove a hosted share\n",
             "  /kick <target> [--device <name|hex>]         Revoke a device (requires confirm)\n",
-            "  /open [--for <dur>] [--max-drops <1..=100>]  Open a PO Box door (default 10m, max 7d)\n",
-            "  /close [<door_id>]                           Close the active (or specified) PO Box door\n",
+            "  /open [--for <dur>] [--max-drops <1..=100>]  Open a PO Box door (default 1h, max 7d)\n",
+            "  /close                                       Close the active pen's open PO Box door\n",
             "  /quit                                        Exit hogman vt100\n",
             "Keys: Tab/Alt+1-9 switch pen | Ctrl-A admin | PgUp/PgDn scroll | Up/Down history | Ctrl-C quit",
         ),

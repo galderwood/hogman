@@ -264,7 +264,14 @@ fn parse_slash_commands_and_quotes() {
     assert_eq!(
         parse_slash_command("/open"),
         Ok(SlashCommand::Open {
-            ttl_secs: 600,
+            ttl_secs: 3_600,
+            max_drops: 10,
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/open --ttl 2h"),
+        Ok(SlashCommand::Open {
+            ttl_secs: 7_200,
             max_drops: 10,
         })
     );
@@ -386,8 +393,8 @@ fn render_empty_populated_door_and_tiny_sizes_without_panic() {
     );
     let term_door = render_to_terminal(100, 30, &populated, &theme);
     let door_text = buffer_text(&term_door);
-    assert!(door_text.contains("Active PO Box Door"));
-    assert!(door_text.contains("010101010101"));
+    assert!(door_text.contains("[DOOR OPEN"));
+    assert!(door_text.contains("/close to stop"));
     assert!(
         !door_text.contains("654-321") && !door_text.contains("654321"),
         "expected 6-digit SAS MUST NEVER be rendered before operator types it:\n{door_text}"
@@ -2431,4 +2438,62 @@ async fn vt100_pobox_owner_device_add_interactive_approval() {
     assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
     assert_eq!(fx.mock.lock().unwrap().acked_owner_ids, vec![msg_id]);
+}
+
+#[tokio::test]
+async fn vt100_surfaces_shell_opened_door_banner_and_closes_via_slash_close() {
+    use super::commands::execute_slash_command;
+    use super::pobox_door::PoboxDoorController;
+    use super::state::load_tui_snapshot;
+
+    let fx = setup_pobox_tui_fixture("persisted-banner").await;
+    // Simulate `hogman open` run in a separate shell before `hogman vt100` starts.
+    let mut store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let opened = crate::ops::pobox_door::open_pobox_door(&mut store, &kc, "farm", 3_600, 10, true)
+        .await
+        .unwrap();
+
+    let cfg = crate::config::HogmanConfig::default();
+    let ctx = CommandContext {
+        state_dir: &fx.state_dir,
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: &cfg,
+    };
+    let snap =
+        load_tui_snapshot(&fx.state_dir, false, true, &cfg, Some("farm"), false, false).await;
+    assert!(snap.open_doors_by_pen.contains_key("farm"));
+
+    let mut state = TuiState::new(Some("farm".to_owned()), snap);
+    assert!(state.active_door.is_none());
+    let rendered = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
+    assert!(
+        rendered.contains("[DOOR OPEN"),
+        "missing [DOOR OPEN] badge/banner for shell-opened door:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Pen 'farm' open") && rendered.contains("/close to stop"),
+        "missing persisted open-door banner guidance:\n{rendered}"
+    );
+
+    // `/close` closes the shell-opened door cleanly and removes the `[DOOR OPEN]` banner.
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true);
+    let outcome =
+        execute_slash_command(&mut state, &ctx, parse_slash_command("/close").unwrap()).await;
+    apply_outcome(&mut state, &ctx, &mut door, outcome)
+        .await
+        .unwrap();
+    assert!(!state.snapshot.open_doors_by_pen.contains_key("farm"));
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+    assert!(
+        crate::state::load_door_secret(&kc, &opened.door_id)
+            .unwrap()
+            .is_none()
+    );
+    let after = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
+    assert!(
+        !after.contains("[DOOR OPEN"),
+        "expected [DOOR OPEN] gone after /close:\n{after}"
+    );
 }

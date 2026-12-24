@@ -981,9 +981,7 @@ pub(crate) async fn apply_outcome(
                     state.push_log(
                         LogLevel::Ok,
                         format!(
-                            "Opened {} door {} for '{}' (max_drops={}, {}).",
-                            sanitize_single_line(&view.role_label),
-                            sanitize_single_line(&view.window_id_hex),
+                            "Pen '{}' is now open to requests (max {}, {}) — run /close to stop.",
                             sanitize_single_line(&view.pen_slug),
                             view.max_knocks,
                             sanitize_single_line(&view.expires_label),
@@ -994,6 +992,17 @@ pub(crate) async fn apply_outcome(
                         format!("Door key: {}", sanitize_single_line(&view.door_code)),
                     );
                     state.active_door = Some(view);
+                    let next = load_tui_snapshot(
+                        ctx.state_dir,
+                        ctx.using_default_state_dir,
+                        ctx.allow_insecure_http,
+                        ctx.config,
+                        state.active_pen.as_deref(),
+                        true,
+                        true,
+                    )
+                    .await;
+                    state.apply_snapshot(next);
                 }
                 Err(err) => {
                     state.push_log(LogLevel::Error, sanitize_single_line(&err.to_string()));
@@ -1005,7 +1014,10 @@ pub(crate) async fn apply_outcome(
                 .close(state.active_pen.as_deref(), door_id.as_deref())
                 .await?;
             let closed_active = match (&state.active_door, door_id.as_deref()) {
-                (Some(_), None) => true,
+                (Some(active), None) => state
+                    .active_pen
+                    .as_deref()
+                    .is_none_or(|slug| slug == active.pen_slug),
                 (Some(active), Some(id)) => active.window_id_hex.eq_ignore_ascii_case(id.trim()),
                 (None, _) => false,
             };
@@ -1013,7 +1025,23 @@ pub(crate) async fn apply_outcome(
                 state.active_door = None;
                 state.prune_stale_door_knock(None, Instant::now());
             }
+            if let Some(ref slug) = state.active_pen
+                && door_id.is_none()
+            {
+                state.snapshot.open_doors_by_pen.remove(slug);
+            }
             state.push_log(LogLevel::Info, sanitize_single_line(&msg));
+            let next = load_tui_snapshot(
+                ctx.state_dir,
+                ctx.using_default_state_dir,
+                ctx.allow_insecure_http,
+                ctx.config,
+                state.active_pen.as_deref(),
+                true,
+                true,
+            )
+            .await;
+            state.apply_snapshot(next);
         }
         CommandOutcome::ResolveDoorKnock(decision) => {
             let is_approve = matches!(decision, DoorKnockDecision::Approve { .. });

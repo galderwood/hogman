@@ -79,11 +79,13 @@ pub type DoorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorKnockDecision {
     Approve {
+        door_id_hex: String,
         knock_id: String,
         confirm_server: Option<String>,
         confirm_owner_handle: bool,
     },
     Decline {
+        door_id_hex: String,
         knock_id: String,
     },
 }
@@ -172,6 +174,11 @@ pub(crate) enum KeyAction {
         confirm_server: Option<String>,
         confirm_owner_handle: bool,
     },
+    DeclineDoorDrop {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+    },
     CommitAddOwnForward {
         pen_slug: String,
         door_id_hex: String,
@@ -247,6 +254,7 @@ impl KeyAction {
             Self::CommitJoinApproval { .. } => {
                 Some(("Approving join request...".to_owned(), Some("approve")))
             }
+            Self::DeclineDoorDrop { .. } => Some(("Declining join request...".to_owned(), None)),
             Self::CommitAddOwnForward { .. } => Some((
                 "Forwarding device-add to owner...".to_owned(),
                 Some("device-add"),

@@ -304,7 +304,11 @@ pub(super) fn render_single_left_panel(
                             let rem = sanitize_single_line(&d.expires_label);
                             let rem_short = rem.strip_suffix(" left").unwrap_or(&rem);
                             let left = format!("{marker}● DOOR OPEN · {rem_short}");
-                            let right = format!("({}/{})", d.knocks_count, d.max_knocks);
+                            let right = if d.max_knocks == 1 {
+                                format!("({}/1)", d.knocks_count)
+                            } else {
+                                format!("({}/{} buf)", d.knocks_count, d.max_knocks)
+                            };
                             lines.push(format_two_col_row(
                                 &left,
                                 &right,

@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use hogman_dag::pobox::{
     DeviceAddBody, KnockPayload, MailBody, MailScope, OwnerEnvelope, SignedMailPayload,
-    compute_door_sas, open_door_drop, parse_door_key, seal_door_drop, seal_owner_mail,
-    verify_door_payload_bytes,
+    compute_door_drop_id, compute_door_sas, open_door_drop, parse_door_key, seal_door_drop,
+    seal_owner_mail, verify_door_payload_bytes,
 };
 use hogman_dag::{
     AddDeviceOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, sign_device_pop,
@@ -91,6 +91,7 @@ pub(crate) struct MockState {
     pub(crate) doors: std::collections::HashMap<String, (Vec<u8>, Vec<Vec<u8>>)>,
     pub(crate) owner_envelopes: Vec<OwnerEnvelope>,
     pub(crate) acked_owner_ids: Vec<[u8; POBOX_ID_LEN]>,
+    pub(crate) acked_door_drops: Vec<[u8; 32]>,
     pub(crate) fail_send_owner: bool,
     pub(crate) close_calls: Vec<String>,
     pub(crate) door_get_calls: usize,
@@ -130,8 +131,10 @@ pub(crate) async fn spawn_mock_registry(
                             head_hash = hash;
                             owner_epoch = entry.body.owner_epoch;
                             recovery_epoch = entry.body.recovery_epoch;
-                            if let LogOp::Genesis(_) = entry.body.op {
-                                gmk_epoch = 1;
+                            match &entry.body.op {
+                                LogOp::Genesis(_) => gmk_epoch = 1,
+                                LogOp::RotateOwner(op) => gmk_epoch = op.gmk_epoch,
+                                _ => {}
                             }
                             entries_json.push(serde_json::json!({
                                 "seq": seq,
@@ -263,7 +266,16 @@ pub(crate) async fn spawn_mock_registry(
                         let mut guard = st.lock().unwrap();
                         guard.door_get_calls += 1;
                         match guard.doors.get(&door_id) {
-                            Some((cbor, _)) => cbor_resp(StatusCode::OK, cbor.clone()),
+                            Some((cbor, drops)) => {
+                                if DoorOpenPayload::from_canonical_cbor(cbor)
+                                    .ok()
+                                    .is_some_and(|p| drops.len() >= usize::from(p.max_drops))
+                                {
+                                    StatusCode::NOT_FOUND.into_response()
+                                } else {
+                                    cbor_resp(StatusCode::OK, cbor.clone())
+                                }
+                            }
                             None => StatusCode::NOT_FOUND.into_response(),
                         }
                     }
@@ -278,9 +290,16 @@ pub(crate) async fn spawn_mock_registry(
                     let st = Arc::clone(&st);
                     async move {
                         let mut guard = st.lock().unwrap();
-                        if let Some((_, drops)) = guard.doors.get_mut(&door_id) {
-                            drops.push(body.to_vec());
-                            StatusCode::NO_CONTENT.into_response()
+                        if let Some((cbor, drops)) = guard.doors.get_mut(&door_id) {
+                            if DoorOpenPayload::from_canonical_cbor(cbor)
+                                .ok()
+                                .is_some_and(|p| drops.len() >= usize::from(p.max_drops))
+                            {
+                                StatusCode::NOT_FOUND.into_response()
+                            } else {
+                                drops.push(body.to_vec());
+                                StatusCode::NO_CONTENT.into_response()
+                            }
                         } else {
                             StatusCode::NOT_FOUND.into_response()
                         }
@@ -312,6 +331,41 @@ pub(crate) async fn spawn_mock_registry(
             }),
         )
         .route(
+            "/v2/pens/{gid}/pobox/doors/{door_id}/drops/ack",
+            post({
+                let st = Arc::clone(&state);
+                move |Path((_gid, door_id)): Path<(String, String)>, body: Bytes| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let val = decode_canonical_value_int_keys(&body).unwrap();
+                        let mut r = CborMapReader::new(&val).unwrap();
+                        let ids = r.take_required(1).unwrap().as_array().unwrap().clone();
+                        let mut ack_set = std::collections::HashSet::with_capacity(ids.len());
+                        for id_val in ids {
+                            let raw = id_val.as_bytes().unwrap();
+                            let id: [u8; 32] = raw.as_slice().try_into().unwrap();
+                            ack_set.insert(id);
+                        }
+                        let mut guard = st.lock().unwrap();
+                        guard.event_log.push("ack_door_drops");
+                        let Some((_, drops)) = guard.doors.get_mut(&door_id) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let before = drops.len();
+                        drops.retain(|raw| !ack_set.contains(&compute_door_drop_id(raw)));
+                        let deleted = (before - drops.len()) as u64;
+                        guard.acked_door_drops.extend(ack_set);
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, cbor_u64(deleted));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
             "/v2/pens/{gid}/pobox/doors/{door_id}",
             delete({
                 let st = Arc::clone(&state);
@@ -320,6 +374,7 @@ pub(crate) async fn spawn_mock_registry(
                     async move {
                         let mut guard = st.lock().unwrap();
                         guard.close_calls.push(door_id.clone());
+                        guard.event_log.push("close_door");
                         if guard.doors.remove(&door_id).is_some() {
                             StatusCode::NO_CONTENT.into_response()
                         } else {
@@ -424,6 +479,9 @@ struct PenFixture {
     sk_owner: Ed25519SecretKey,
     owner_kp: HybridKemKeyPair,
     sk_member: Ed25519SecretKey,
+    sk_recovery: Ed25519SecretKey,
+    pk_recovery: hogman_dag::Ed25519PublicKey,
+    ek_recovery: HybridKemPublicKey,
     group_id: GroupId,
     gmk: Gmk,
     registry_url: Url,
@@ -505,7 +563,7 @@ async fn setup_pen_fixture() -> PenFixture {
             owner_key_alg: SigAlg::Ed25519,
             pk_recovery: rec_bundle.pk_recovery,
             recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
             enc_dk_recovery: rec_bundle.enc_dk_recovery,
             initial_device_pubkey: sk_owner_dev.public_key(),
             initial_device_key_alg: SigAlg::Ed25519,
@@ -612,6 +670,9 @@ async fn setup_pen_fixture() -> PenFixture {
         sk_owner,
         owner_kp,
         sk_member,
+        sk_recovery: rec_bundle.sk_recovery,
+        pk_recovery: rec_bundle.pk_recovery,
+        ek_recovery: rec_bundle.ek_recovery,
         group_id,
         gmk,
         registry_url,
@@ -704,9 +765,16 @@ fn open_parse_seal_open_round_trip_binds_door_secret() {
 async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     let mut fx = setup_pen_fixture().await;
     let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-    let opened = open_pobox_door(&mut fx.owner_store, &fx.owner_kc, "farm", 600, 10, true)
-        .await
-        .unwrap();
+    let opened = open_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "farm",
+        600,
+        Some(10),
+        true,
+    )
+    .await
+    .unwrap();
 
     let joiner_dir = TestDir::new("joiner-server");
     let mut joiner_store = ClientStore::open(joiner_dir.path().to_path_buf()).unwrap();
@@ -876,6 +944,7 @@ async fn forward_device_add_rejects_wants_host_and_keeps_door_open_on_send_failu
     let sas = compute_door_sas(&door, &door_cbor, &knock).unwrap();
 
     let bad_drop = VerifiedPoboxDrop {
+        drop_id: [0u8; 32],
         door_id,
         door_kind: DoorKind::AddOwnDevice,
         group_id: fx.group_id,
@@ -1423,4 +1492,445 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
         .unwrap();
     assert_eq!(inserted.handle, "charlie");
     assert_eq!(inserted.device_name, "charlie-phone");
+}
+
+#[tokio::test]
+async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+    // Open a JoinPen door with pending buffer cap = 2.
+    let opened = open_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "farm",
+        600,
+        Some(2),
+        true,
+    )
+    .await
+    .unwrap();
+    let door_hex = hex::encode(opened.door_id);
+
+    // Empty ack slice is a clean no-op.
+    assert_eq!(
+        ack_pobox_door_drops(&client, &fx.sk_owner, &fx.group_id, &opened.door_id, &[])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // 1. Fill buffer with 2 knocks (`bob`, `carol`).
+    let j1_dir = TestDir::new("stream-j1");
+    let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
+    let j1_kc = InMemoryKeychain::new();
+    let k1 = submit_pobox_knock(
+        &mut j1_store,
+        &j1_kc,
+        &client,
+        &opened.door_key,
+        "bob",
+        "bob-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let j2_dir = TestDir::new("stream-j2");
+    let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
+    let j2_kc = InMemoryKeychain::new();
+    let k2 = submit_pobox_knock(
+        &mut j2_store,
+        &j2_kc,
+        &client,
+        &opened.door_key,
+        "carol",
+        "carol-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // 2. While pending buffer is full (2/2), a 3rd knock (`dave`) MUST fail with uniform 404.
+    let j3_dir = TestDir::new("stream-j3");
+    let mut j3_store = ClientStore::open(j3_dir.path().to_path_buf()).unwrap();
+    let j3_kc = InMemoryKeychain::new();
+    assert!(
+        submit_pobox_knock(
+            &mut j3_store,
+            &j3_kc,
+            &client,
+            &opened.door_key,
+            "dave",
+            "dave-box",
+            false,
+            true,
+        )
+        .await
+        .is_err(),
+        "3rd knock while 2/2 pending buffer is full must be rejected"
+    );
+
+    // 3. Approve `bob` (`close_door_after = false`) -> commits Layer-0 + directory, then acks
+    //    `bob`'s drop_id to free 1 buffer slot!
+    fx.mock.lock().unwrap().event_log.clear();
+    let batch1 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        .await
+        .unwrap();
+    assert_eq!(batch1.door_kind, DoorKind::JoinPen);
+    assert_eq!(batch1.drops.len(), 2);
+    assert!(batch1.invalid_drop_ids.is_empty());
+    let bob_drop = batch1
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == k1.device_pubkey)
+        .unwrap()
+        .clone();
+    approve_pobox_join_drop(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &bob_drop,
+        true,
+        None,
+        None,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    {
+        let st = fx.mock.lock().unwrap();
+        let append_idx = st
+            .event_log
+            .iter()
+            .position(|e| *e == "append_entry")
+            .unwrap();
+        let dir_idx = st
+            .event_log
+            .iter()
+            .position(|e| *e == "put_directory")
+            .unwrap();
+        let ack_idx = st
+            .event_log
+            .iter()
+            .position(|e| *e == "ack_door_drops")
+            .unwrap();
+        assert!(
+            append_idx < dir_idx && dir_idx < ack_idx,
+            "door drop ack must run strictly AFTER AddDevice + PUT /directory: {:?}",
+            st.event_log
+        );
+        assert_eq!(st.doors.get(&door_hex).unwrap().1.len(), 1);
+    }
+
+    // 4. Now `dave` can knock through the SAME open door (streaming past max_drops = 2)!
+    let k3 = submit_pobox_knock(
+        &mut j3_store,
+        &j3_kc,
+        &client,
+        &opened.door_key,
+        "dave",
+        "dave-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Approve `carol` and `dave`, and verify corrupt raw drops are captured in `invalid_drop_ids`
+    // and deleted via `ack_pobox_door_drops`.
+    let batch2 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        .await
+        .unwrap();
+    assert_eq!(batch2.drops.len(), 2);
+    for pk in [k2.device_pubkey, k3.device_pubkey] {
+        let drop = batch2
+            .drops
+            .iter()
+            .find(|d| d.knock.pk_device == pk)
+            .unwrap();
+        approve_pobox_join_drop(
+            &mut fx.owner_store,
+            &fx.owner_kc,
+            &client,
+            &fx.sk_owner,
+            drop,
+            true,
+            None,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    // All 3 devices enrolled through a `max_drops = 2` door, and door is still open & empty!
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        0
+    );
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 5);
+
+    // Inject corrupt bytes -> captured in `invalid_drop_ids` -> acked cleanly.
+    let junk = b"not-valid-cbor-sealed-box".to_vec();
+    let junk_id = compute_door_drop_id(&junk);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(junk);
+    let batch3 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        .await
+        .unwrap();
+    assert_eq!(batch3.invalid_drop_count, 1);
+    assert_eq!(batch3.invalid_drop_ids, vec![junk_id]);
+    let deleted = ack_pobox_door_drops(
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+        &opened.door_id,
+        &batch3.invalid_drop_ids,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Closing the door and acking afterwards returns Ok(0) cleanly on 404.
+    close_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+        &opened.door_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ack_pobox_door_drops(
+            &client,
+            &fx.sk_owner,
+            &fx.group_id,
+            &opened.door_id,
+            &[junk_id],
+        )
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rotate_owner() {
+    use hogman_dag::{
+        RotateOwnerOp, compute_key_commit, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
+    };
+    use std::collections::BTreeSet;
+
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+    // Enroll a separate non-owner member directory/store with its own derived transport key.
+    let member_dir = TestDir::new("member-p1-3");
+    let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
+    let member_kc = InMemoryKeychain::new();
+    let member_seed = load_or_init_master_seed(&member_kc).unwrap();
+    let sk_bob = derive_pen_transport_key(&member_seed, &fx.group_id);
+    let bob_kem = HybridKemKeyPair::generate().unwrap();
+    let bob_ek = bob_kem.public_key().unwrap();
+    let bob_pop = sign_device_pop(&sk_bob, &fx.group_id, &bob_ek).unwrap();
+    let bob_wrap = wrap_gmk(&fx.gmk, &bob_ek, &fx.group_id, 1, 1, &sk_bob.public_key()).unwrap();
+
+    let mut state = fx
+        .owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    let add_bob = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(bob_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: sk_bob.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: bob_ek,
+            device_pop: bob_pop,
+            is_host: false,
+            device_wrap: bob_wrap,
+        })),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    state.apply_entry(add_bob.clone(), None).unwrap();
+    fx.mock
+        .lock()
+        .unwrap()
+        .entries
+        .push((add_bob.body.seq, add_bob));
+
+    let owner_rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let mut member_rec = owner_rec.clone();
+    member_rec.device_pubkey = sk_bob.public_key();
+    member_rec.record_verified_authority_head(&state);
+    member_store.upsert_pen(member_rec.clone()).unwrap();
+    member_store.save_pen_authority_log(&state).unwrap();
+    store_pen_gmk(&member_kc, fx.group_id, &fx.gmk).unwrap();
+    store_device_hybrid_kem(&member_kc, fx.group_id, &bob_kem).unwrap();
+
+    // 1. Non-owner passing explicit max_drops > 1 MUST fail closed (never silently clamped!).
+    for bad in [2u8, 10, 100] {
+        let err = open_pobox_door_with_client(
+            &mut member_store,
+            &member_kc,
+            &client,
+            &member_rec,
+            600,
+            Some(bad),
+        )
+        .await
+        .expect_err("non-owner max_drops > 1 must fail closed");
+        assert!(
+            err.to_string()
+                .contains("AddOwnDevice doors only support max_drops = 1"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 2. Non-owner passing `None` resolves `AddOwnDevice` with `max_drops == 1` after sync.
+    let opened = open_pobox_door_with_client(
+        &mut member_store,
+        &member_kc,
+        &client,
+        &member_rec,
+        600,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+    assert_eq!(opened.max_drops, 1);
+    close_pobox_door(
+        &mut member_store,
+        &member_kc,
+        &client,
+        &sk_bob,
+        &fx.group_id,
+        &opened.door_id,
+    )
+    .await
+    .unwrap();
+
+    // 3. Remote `RotateOwner` rotates ownership away from `fx.sk_owner` while keeping the old
+    //    owner's device active as a regular member. The stale local owner calling
+    //    `open_pobox_door(..., Some(100))` MUST fail closed instead of opening `AddOwnDevice`
+    //    with `max_drops = 100`!
+    let sk_owner_new = Ed25519SecretKey::generate().unwrap();
+    let owner_kp_new = HybridKemKeyPair::generate().unwrap();
+    let owner_ek_new = owner_kp_new.public_key().unwrap();
+    let owner_ek_hash_new = compute_owner_ek_hash(&owner_ek_new).unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let mut dir2 = owner_rec.directory.clone().unwrap();
+    dir2.owner_ek = Some(owner_ek_new);
+    dir2.pen_slug_binding =
+        Some(sign_pen_slug_binding(&sk_owner_new, fx.group_id, 2, "farm").unwrap());
+    let enc_dir2 = encrypt_directory(&gmk2, &fx.group_id, 2, 2, 2, &fx.pk_recovery, &dir2).unwrap();
+    let rec_wrap2 = wrap_gmk(&gmk2, &fx.ek_recovery, &fx.group_id, 2, 2, &fx.pk_recovery).unwrap();
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: fx.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(rec_wrap2.wrap_alg),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: sk_owner_new.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&fx.group_id, 2, 2, &gmk2),
+            recovery_wrap: rec_wrap2,
+            directory: enc_dir2,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.sk_recovery,
+                &fx.group_id,
+                2,
+                &sk_owner_new.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                state.head_seq(),
+                state.head_hash().0,
+                unix_now_secs() - 10,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(owner_ek_hash_new),
+        })),
+    }
+    .sign(&fx.sk_recovery)
+    .unwrap();
+    state.apply_entry(rotate_entry.clone(), None).unwrap();
+    fx.mock
+        .lock()
+        .unwrap()
+        .entries
+        .push((rotate_entry.body.seq, rotate_entry));
+
+    let err = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &owner_rec,
+        600,
+        Some(100),
+    )
+    .await
+    .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
+    assert!(
+        err.to_string().contains("no longer the pen owner")
+            && err.to_string().contains("max_drops = 1"),
+        "unexpected stale-owner error: {err}"
+    );
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
 }

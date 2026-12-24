@@ -173,8 +173,8 @@ pub enum Commands {
         #[arg(long, alias = "for")]
         ttl: Option<String>,
 
-        /// Maximum number of knock drops accepted before the door closes (`1..=10`).
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+        /// Maximum number of pending unacknowledged knocks buffered at once (`1..=100`, default `100`; `1` auto-closes after one approval).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         max_drops: Option<u8>,
     },
 

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use hogman_dag::HostShareKind;
-use hogman_dag::pobox::{DoorKind, POBOX_MAX_DROPS_LIMIT};
+use hogman_dag::pobox::DoorKind;
 
 use super::super::commands::check_pen_mutable;
 use super::super::osc8::build_validated_share_https_url;
@@ -451,16 +451,11 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     } else {
         DoorKind::AddOwnDevice
     };
-    let max_drops = match door_kind {
-        DoorKind::JoinPen => POBOX_MAX_DROPS_LIMIT,
-        DoorKind::AddOwnDevice => 1,
-    };
     state.open_modal_at(
         ModalState::OpenDoorConfig {
             pen_slug: pen.pen_slug,
             door_kind,
             ttl_preset: DoorTtlPreset::OneHour,
-            max_drops,
             error: None,
         },
         now,

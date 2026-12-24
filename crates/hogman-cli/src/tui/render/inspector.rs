@@ -691,9 +691,9 @@ fn append_door_inspector_lines(
     match row {
         DoorPanelRow::NoDoor => {
             let kind_str = if pen.local_is_owner {
-                "JoinPen (owner, 1..=10 drops)"
+                "JoinPen (owner, streams knocks until closed)"
             } else {
-                "AddOwnDevice (member, 1 drop)"
+                "AddOwnDevice (member, single-use)"
             };
             lines.push(Line::from(Span::styled(
                 format!("PO Box Door · {pen_slug}"),
@@ -728,12 +728,12 @@ fn append_door_inspector_lines(
                 theme.base(),
                 theme,
             ));
-            lines.push(kv_line(
-                "Drops used:",
-                format!("{} / {}", d.knocks_count, d.max_knocks),
-                theme.base(),
-                theme,
-            ));
+            let buf_val = if d.max_knocks == 1 {
+                format!("{} / 1 (single-use)", d.knocks_count)
+            } else {
+                format!("{} / {} pending", d.knocks_count, d.max_knocks)
+            };
+            lines.push(kv_line("Pending buffer:", buf_val, theme.base(), theme));
             lines.push(kv_line(
                 "Origin:",
                 "Live session poller active (2s)",
@@ -746,7 +746,7 @@ fn append_door_inspector_lines(
                 theme.bright(),
             )));
             lines.push(Line::from(Span::styled(
-                "Press [y] to copy the 94-char hgd1. key · [c] to close door now.",
+                "Press [y] to copy the 94-char hgd1. key · [c] to close door & wipe pending.",
                 theme.dim(),
             )));
         }

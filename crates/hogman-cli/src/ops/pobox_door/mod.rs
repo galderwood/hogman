@@ -11,7 +11,10 @@
 //! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`
 //!   on owner-lane `DeviceAddRequest` approvals (never `knock.handle`) and always rejects `wants_host`.
 //! - Persists crash-recovery directory backfill or `AddDevice` + `PUT /directory` strictly
-//!   BEFORE calling `pobox_ack_owner`.
+//!   BEFORE calling `pobox_ack_owner` or `pobox_ack_door_drops`.
+//! - Multi-device `JoinPen` doors stream knocks continuously against a pending unacknowledged
+//!   buffer cap (`100` by default) rather than closing after a lifetime total; only `max_drops == 1`
+//!   doors auto-close after one approval.
 
 mod approve;
 mod knock;
@@ -52,14 +55,18 @@ use super::{
 pub(crate) use approve::backfill_join_drop_directory_if_missing;
 pub use approve::{
     ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PoboxApprovedDevice,
-    VerifiedOwnerDeviceAdd, approve_pobox_join_drop, approve_pobox_owner_requests,
-    forward_device_add_to_owner, list_pobox_owner_requests, process_pobox_owner_request,
+    VerifiedOwnerDeviceAdd, ack_pobox_door_drops, approve_pobox_join_drop,
+    approve_pobox_owner_requests, forward_device_add_to_owner, list_pobox_owner_requests,
+    process_pobox_owner_request,
 };
 pub use knock::{
     DoorDropsBatch, KnockWaitOutcome, SubmittedKnock, VerifiedPoboxDrop,
     fetch_and_verify_door_drops, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
     submit_pobox_knock,
 };
+
+/// Maximum number of door drop IDs acknowledged per `POST .../drops/ack` request.
+pub const POBOX_MAX_ACK_BATCH: usize = 256;
 
 /// Default PO Box public door lifetime (1 hour).
 pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 3_600;
@@ -250,18 +257,25 @@ impl fmt::Debug for OpenedPoboxDoor {
 /// Opens a PO Box public drop-slot door (`JoinPen` for active owner, `AddOwnDevice` for active
 /// member device), persists its ephemeral `DoorHybridKem` state locally, and rolls back the local
 /// secret immediately if uploading the door to `hogman-registry` fails.
+///
+/// When `max_drops` is `None`, resolves the default **after** Layer-0 sync:
+/// `POBOX_DEFAULT_MAX_DROPS` (`100`) for `JoinPen` and `1` for `AddOwnDevice`. When `Some(n)` is
+/// provided, validates `1..=POBOX_MAX_DROPS_LIMIT` upfront and fails closed if the synced door
+/// resolves to `AddOwnDevice` with `n != 1`.
 pub async fn open_pobox_door(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_or_group_id: &str,
     ttl_secs: i64,
-    max_drops: u8,
+    max_drops: Option<u8>,
     allow_insecure_http: bool,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
         bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
     }
-    let max_drops = validate_max_drops(max_drops)?;
+    if let Some(n) = max_drops {
+        validate_max_drops(n)?;
+    }
     let rec = resolve_pen(store, pen_or_group_id)?.clone();
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
@@ -278,12 +292,14 @@ pub async fn open_pobox_door_with_client(
     client: &RegistryClient,
     rec: &PenClientRecord,
     ttl_secs: i64,
-    max_drops: u8,
+    max_drops: Option<u8>,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
         bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
     }
-    let max_drops = validate_max_drops(max_drops)?;
+    if let Some(n) = max_drops {
+        validate_max_drops(n)?;
+    }
 
     // Enforce at most one open door per pen on this device. Sweep expired local doors first and
     // verify whether any still-unexpired local door for this pen is still live on the registry.
@@ -345,6 +361,7 @@ pub async fn open_pobox_door_with_client(
             load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
     }
 
+    let had_local_owner_key = owner_sk_opt.is_some();
     let (door_kind, opener_sk) = match owner_sk_opt {
         Some(sk_o) if sk_o.public_key() == state.pk_owner() => (DoorKind::JoinPen, sk_o),
         _ => {
@@ -358,6 +375,20 @@ pub async fn open_pobox_door_with_client(
                 );
             }
             (DoorKind::AddOwnDevice, sk_transport)
+        }
+    };
+
+    let effective_max_drops = match (door_kind, max_drops) {
+        (DoorKind::JoinPen, Some(n)) => n,
+        (DoorKind::JoinPen, None) => POBOX_DEFAULT_MAX_DROPS,
+        (DoorKind::AddOwnDevice, None | Some(1)) => 1,
+        (DoorKind::AddOwnDevice, Some(n)) => {
+            if had_local_owner_key {
+                bail!(
+                    "this device is no longer the pen owner; AddOwnDevice doors only support max_drops = 1 (got {n}; refresh snapshot and reopen)"
+                );
+            }
+            bail!("AddOwnDevice doors only support max_drops = 1 (got {n})");
         }
     };
 
@@ -410,7 +441,7 @@ pub async fn open_pobox_door_with_client(
         door_ek: door_kp.public_key()?,
         opened_at_unix: now_unix,
         expires_at_unix,
-        max_drops,
+        max_drops: effective_max_drops,
         sig: Ed25519Signature([0u8; 64]),
     };
     payload.sign(&opener_sk)?;
@@ -447,7 +478,7 @@ pub async fn open_pobox_door_with_client(
         door_key,
         qr_text,
         expires_at_unix,
-        max_drops,
+        max_drops: effective_max_drops,
     })
 }
 
@@ -469,7 +500,7 @@ pub async fn close_pobox_door(
     Ok(remote_res?)
 }
 
-/// Convenience helper returning `POBOX_DEFAULT_MAX_DROPS` (`10`) when caller omits `max_drops`.
+/// Convenience helper returning `POBOX_DEFAULT_MAX_DROPS` (`100` pending buffer) when caller omits `max_drops`.
 pub fn default_max_drops() -> u8 {
     POBOX_DEFAULT_MAX_DROPS
 }

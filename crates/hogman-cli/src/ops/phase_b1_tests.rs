@@ -5191,7 +5191,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         &owner_kc,
         "myfarm",
         600,
-        10,
+        Some(10),
         true,
     )
     .await

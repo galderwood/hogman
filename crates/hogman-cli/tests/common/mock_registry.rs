@@ -23,9 +23,11 @@ use axum::routing::{delete, get, post, put};
 use ciborium::Value;
 use futures_util::stream::{self, Stream};
 use hogman_dag::cbor::{
-    CborMapBuilder, cbor_bytes, cbor_i64, cbor_u16, encode_canonical_value_int_keys,
+    CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
+    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
+    expect_fixed_bytes,
 };
-use hogman_dag::pobox::{DoorKind, DoorOpenPayload};
+use hogman_dag::pobox::{DoorKind, DoorOpenPayload, compute_door_drop_id};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature, EntryHash,
     EquivocationOutcome, GroupId, HOST_SHARES_MAX_BYTES, LogOp, RevocationAck,
@@ -160,6 +162,7 @@ struct MockPen {
 struct MockPoboxDoor {
     group_id: GroupId,
     opener_pubkey: Ed25519PublicKey,
+    max_drops: u8,
     payload_cbor: Vec<u8>,
     drops: Vec<Vec<u8>>,
 }
@@ -445,6 +448,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v2/pens/{group_id}/pobox/doors/{door_id}/drops",
             get(handle_pobox_get_door_drops),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/doors/{door_id}/drops/ack",
+            post(handle_pobox_ack_door_drops),
         )
         .route(
             "/v2/pens/{group_id}/pobox/doors/{door_id}",
@@ -2092,7 +2099,12 @@ async fn handle_pobox_open_door(
     };
     let payload = match DoorOpenPayload::from_canonical_cbor(&body) {
         Ok(p) => p,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid door payload: {e}")),
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("invalid door payload: {e}"),
+            );
+        }
     };
     if let Err(e) = payload.verify() {
         return err_resp(StatusCode::BAD_REQUEST, format!("door verify failed: {e}"));
@@ -2123,6 +2135,7 @@ async fn handle_pobox_open_door(
         MockPoboxDoor {
             group_id,
             opener_pubkey: caller,
+            max_drops: payload.max_drops,
             payload_cbor: body.to_vec(),
             drops: Vec::new(),
         },
@@ -2142,8 +2155,10 @@ async fn handle_pobox_get_door(
 ) -> Response {
     let inner = state.inner.lock().unwrap();
     match inner.pobox_doors.get(&door_id) {
-        Some(door) => cbor_resp(StatusCode::OK, door.payload_cbor.clone()),
-        None => err_resp(StatusCode::NOT_FOUND, "door not found"),
+        Some(door) if door.drops.len() < usize::from(door.max_drops) => {
+            cbor_resp(StatusCode::OK, door.payload_cbor.clone())
+        }
+        _ => err_resp(StatusCode::NOT_FOUND, "door not found"),
     }
 }
 
@@ -2154,11 +2169,11 @@ async fn handle_pobox_post_door_drop(
 ) -> Response {
     let mut inner = state.inner.lock().unwrap();
     match inner.pobox_doors.get_mut(&door_id) {
-        Some(door) => {
+        Some(door) if door.drops.len() < usize::from(door.max_drops) => {
             door.drops.push(body.to_vec());
             StatusCode::NO_CONTENT.into_response()
         }
-        None => err_resp(StatusCode::NOT_FOUND, "door not found"),
+        _ => err_resp(StatusCode::NOT_FOUND, "door not found"),
     }
 }
 
@@ -2194,6 +2209,67 @@ async fn handle_pobox_get_door_drops(
     let items: Vec<Value> = door.drops.iter().cloned().map(Value::Bytes).collect();
     let mut map = CborMapBuilder::new();
     map.insert(1, Value::Array(items));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
+}
+
+async fn handle_pobox_ack_door_drops(
+    State(state): State<AppState>,
+    Path((group_id_hex, door_id)): Path<(String, String)>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &body) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let drop_ids = match (|| -> Result<HashSet<[u8; 32]>, String> {
+        let val = decode_canonical_value_int_keys(&body).map_err(|e| e.to_string())?;
+        let mut reader = CborMapReader::new(&val).map_err(|e| e.to_string())?;
+        let items = expect_array(reader.take_required(1).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut set = HashSet::with_capacity(items.len());
+        for item in items {
+            set.insert(expect_fixed_bytes::<32>(item).map_err(|e| e.to_string())?);
+        }
+        reader.finish().map_err(|e| e.to_string())?;
+        Ok(set)
+    })() {
+        Ok(set) => set,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("invalid door drop ack: {e}"),
+            );
+        }
+    };
+
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    let role = CallerRole::inspect(&pen.state, &caller);
+    if !role.can_submit_standard() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let Some(door) = inner.pobox_doors.get_mut(&door_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "door not found");
+    };
+    if door.group_id != group_id || (door.opener_pubkey != caller && !role.is_owner) {
+        return err_resp(StatusCode::FORBIDDEN, "not door opener");
+    }
+    let before = door.drops.len();
+    door.drops
+        .retain(|raw| !drop_ids.contains(&compute_door_drop_id(raw)));
+    let deleted = (before - door.drops.len()) as u64;
+    let mut map = CborMapBuilder::new();
+    map.insert(1, cbor_u64(deleted));
     let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
     cbor_resp(StatusCode::OK, resp)
 }

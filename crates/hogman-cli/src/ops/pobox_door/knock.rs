@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 use hogman_dag::pobox::{
-    DoorKind, DoorOpenPayload, KnockPayload, POBOX_ID_LEN, POBOX_VERSION, compute_door_sas,
-    open_door_drop, parse_door_key, seal_door_drop, verify_door_payload_bytes,
+    DoorKind, DoorOpenPayload, KnockPayload, POBOX_ID_LEN, POBOX_VERSION, compute_door_drop_id,
+    compute_door_sas, open_door_drop, parse_door_key, seal_door_drop, verify_door_payload_bytes,
 };
 use hogman_dag::{
     CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GroupId, HybridKemKeyPair,
@@ -284,6 +284,7 @@ pub async fn poll_knock_pickup_with_door_recheck(
 /// One decrypted and cryptographically verified PO Box door drop awaiting typed SAS match.
 #[derive(Debug, Clone)]
 pub struct VerifiedPoboxDrop {
+    pub drop_id: [u8; 32],
     pub door_id: [u8; POBOX_ID_LEN],
     pub door_kind: DoorKind,
     pub group_id: GroupId,
@@ -296,18 +297,20 @@ pub struct VerifiedPoboxDrop {
     pub fingerprint: String,
 }
 
-/// Decrypted door drops paired with the count of undecryptable/tampered drops skipped safely
-/// and raw/max drop counts for auto-close decisions.
+/// Decrypted door drops paired with invalid/tampered drop IDs skipped safely and pending/cap
+/// counts for buffer display and single-use auto-close decisions.
 #[derive(Debug, Clone)]
 pub struct DoorDropsBatch {
+    pub door_kind: DoorKind,
     pub drops: Vec<VerifiedPoboxDrop>,
     pub invalid_drop_count: usize,
+    pub invalid_drop_ids: Vec<[u8; 32]>,
     pub total_raw_drops: usize,
     pub max_drops: u8,
 }
 
 /// Loads the opener's `StoredDoorSecret`, lists raw sealed drops from the registry, decrypts each
-/// with `open_door_drop` (counting invalid/tampered drops silently), and computes full-transcript
+/// with `open_door_drop` (recording invalid/tampered drop IDs safely), and computes full-transcript
 /// 6-digit SAS codes.
 pub async fn fetch_and_verify_door_drops(
     keychain: &dyn KeychainStore,
@@ -336,21 +339,27 @@ pub async fn fetch_and_verify_door_drops(
     let max_drops = door.max_drops;
     let mut drops = Vec::new();
     let mut invalid_drop_count = 0usize;
+    let mut invalid_drop_ids = Vec::new();
     for raw in raw_drops {
+        let drop_id = compute_door_drop_id(&raw);
         let Ok(sealed) = HybridSealedBox::from_canonical_cbor(&raw) else {
             invalid_drop_count += 1;
+            invalid_drop_ids.push(drop_id);
             continue;
         };
         let Ok(knock) = open_door_drop(&door, &secret.door_secret, &door_kp, &sealed) else {
             invalid_drop_count += 1;
+            invalid_drop_ids.push(drop_id);
             continue;
         };
         let Ok(sas) = compute_door_sas(&door, &secret.door_open_payload_cbor, &knock) else {
             invalid_drop_count += 1;
+            invalid_drop_ids.push(drop_id);
             continue;
         };
         let fingerprint = format_device_fingerprint(&knock.pk_device);
         drops.push(VerifiedPoboxDrop {
+            drop_id,
             door_id: *door_id,
             door_kind: door.door_kind,
             group_id: door.group_id,
@@ -365,8 +374,10 @@ pub async fn fetch_and_verify_door_drops(
     }
 
     Ok(DoorDropsBatch {
+        door_kind: door.door_kind,
         drops,
         invalid_drop_count,
+        invalid_drop_ids,
         total_raw_drops,
         max_drops,
     })

@@ -29,8 +29,37 @@ use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore, delete_door_secret,
 };
 
+use super::POBOX_MAX_ACK_BATCH;
 use super::knock::VerifiedPoboxDrop;
 use super::verify_directory_owner_ek;
+
+/// Acknowledges processed, declined, stale, or invalid door drops by `compute_door_drop_id`
+/// digest in chunks of [`POBOX_MAX_ACK_BATCH`] (`256`), freeing pending buffer slots on an open
+/// door. Returns `Ok(0)` on an empty slice or HTTP `404` (door already closed/expired), and
+/// propagates all other errors.
+pub async fn ack_pobox_door_drops(
+    client: &RegistryClient,
+    sk_opener: &Ed25519SecretKey,
+    group_id: &GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+    drop_ids: &[[u8; 32]],
+) -> anyhow::Result<u64> {
+    if drop_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for chunk in drop_ids.chunks(POBOX_MAX_ACK_BATCH) {
+        match client
+            .pobox_ack_door_drops(sk_opener, group_id, door_id, chunk)
+            .await
+        {
+            Ok(deleted) => total = total.saturating_add(deleted),
+            Err(err) if err.http_status() == Some(404) => return Ok(total),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(total)
+}
 
 // ---------------------------------------------------------------------------
 // Shared Layer-0 AddDevice commit helper
@@ -594,6 +623,18 @@ pub async fn approve_pobox_join_drop(
             .pobox_close_door(sk_owner, &drop.group_id, &drop.door_id)
             .await;
         delete_door_secret(store, keychain, &drop.door_id)?;
+    } else {
+        // Best-effort per-drop ack after Layer-0 + directory commit so the pending buffer slot is
+        // freed immediately; transient errors are ignored because subsequent approve passes will
+        // auto-ack the already-active drop.
+        let _ = ack_pobox_door_drops(
+            client,
+            sk_owner,
+            &drop.group_id,
+            &drop.door_id,
+            &[drop.drop_id],
+        )
+        .await;
     }
 
     Ok(approved)

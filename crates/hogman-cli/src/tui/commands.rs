@@ -34,7 +34,7 @@ use crate::state::{
 
 use super::pobox_door::{
     commit_pobox_add_own_forward, commit_pobox_join_approval, commit_pobox_join_backfill,
-    commit_pobox_owner_device_add, inspect_pen_pending_approvals,
+    commit_pobox_owner_device_add, decline_pobox_door_drop, inspect_pen_pending_approvals,
 };
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{LogLevel, ModalState, PenPendingApprovals};
@@ -1190,10 +1190,7 @@ pub async fn execute_commit_join_approval(
                 ),
             )];
             if door_closed {
-                logs.push((
-                    LogLevel::Info,
-                    "Door auto-closed (max_drops reached).".to_owned(),
-                ));
+                logs.push((LogLevel::Info, "Single-use door auto-closed.".to_owned()));
             }
             ActionReport {
                 logs,
@@ -1211,6 +1208,42 @@ pub async fn execute_commit_join_approval(
                 logs: vec![(LogLevel::Error, msg.clone())],
                 toast: Some((LogLevel::Error, msg)),
                 refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Declines a standalone (e.g. shell-opened) PO Box door knock by acknowledging/deleting it on the
+/// registry and removing it from `[4] Doors & Requests`.
+pub async fn execute_decline_door_drop(
+    ctx: CommandContext,
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+) -> ActionReport {
+    match decline_pobox_door_drop(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &door_id_hex,
+        &knock_id,
+    )
+    .await
+    {
+        Ok(_) => ActionReport {
+            logs: vec![(LogLevel::Warn, "Declined join request.".to_owned())],
+            toast: Some((LogLevel::Warn, "Declined join request.".to_owned())),
+            refresh_snapshot: false,
+            resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+            refresh_approvals_pen: Some(pen_slug),
+            ..ActionReport::default()
+        },
+        Err(err) => {
+            let msg = format_safe_error("Decline door drop failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
                 ..ActionReport::default()
             }
         }

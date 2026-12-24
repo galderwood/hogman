@@ -12,6 +12,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod osc52;
 pub mod osc8;
 pub mod pobox_door;
 pub mod render;
@@ -27,6 +28,10 @@ pub use app::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution}
 pub use commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
     execute_pending_confirmation, execute_slash_command, parse_slash_command,
+};
+pub use osc52::{
+    ClipboardError, ClipboardStrategy, copy_to_clipboard, detect_clipboard_strategy,
+    encode_osc52_sequence, validate_clipboard_payload,
 };
 pub use pobox_door::PoboxDoorController;
 pub use render::render;

@@ -2429,7 +2429,9 @@ async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_err
 #[tokio::test]
 async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadlock() {
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{
+        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    };
     use hogman_dag::derive_pen_transport_key;
 
     hogman_net::ensure_crypto_provider();
@@ -2486,7 +2488,13 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
         watcher.abort();
     }
     assert!(daemon.pen_proxy_addr(&gid).await.is_some());
-    assert!(daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_some());
+    assert!(
+        daemon
+            .inner
+            .endpoint_mgr
+            .get_active(gid.as_bytes())
+            .is_some()
+    );
 
     // 1. Deadlock-freedom check: simulate revocation monitor calling `teardown_pen(&gid, false, false)`
     //    while `reconcile_lock` is ALREADY held (must complete promptly without deadlocking).
@@ -2501,7 +2509,13 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
     }
     daemon.inner.deactivate_endpoint_if_inactive(&gid).await;
     assert!(daemon.pen_proxy_addr(&gid).await.is_none());
-    assert!(daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_none());
+    assert!(
+        daemon
+            .inner
+            .endpoint_mgr
+            .get_active(gid.as_bytes())
+            .is_none()
+    );
 
     // 2. Race `refresh_from_store()` (starting the pen) against quarantine + `teardown_pen`
     //    repeatedly and verify a revoked pen NEVER survives in `active_pens` or `endpoint_mgr`.
@@ -2537,10 +2551,789 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
         "revoked pen MUST NOT remain in active_pens after startup/teardown race"
     );
     assert!(
-        daemon.inner.endpoint_mgr.get_active(gid.as_bytes()).is_none(),
+        daemon
+            .inner
+            .endpoint_mgr
+            .get_active(gid.as_bytes())
+            .is_none(),
         "revoked pen MUST NOT leave an active endpoint in PenEndpointManager"
     );
 
     daemon.shutdown_shared().await;
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::{
+        AddDeviceOp, GameProtocol, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        SelfRevokeDeviceOp, SetDeviceHostOp, sign_acme_root_grant,
+    };
+
+    use crate::ops::{
+        LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec,
+        LocalSharesFile, default_shares_file_path, format_device_fingerprint,
+        format_short_device_fingerprint, save_local_shares_file, unix_now_secs,
+    };
+    use crate::state::{
+        AutoRenewGrantRecord, AutoRenewScope, ClientStore, InboxEntry, InboxKind, KeySyncPolicy,
+        KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord, PendingNotice,
+        append_inbox_entries, store_agent_result, store_sealed_secret,
+    };
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work_dir = std::env::temp_dir().join(format!("hm-snap-stage1a-{}", hex::encode(rnd)));
+    let state_dir = work_dir.join("state");
+    let shared_docs_dir = work_dir.join("shared-docs");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&shared_docs_dir).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = unix_now_secs();
+
+    let sk_owner_laptop = Ed25519SecretKey::generate().unwrap();
+    let kem_owner_laptop = HybridKemKeyPair::generate().unwrap();
+    let ek_owner_laptop = kem_owner_laptop.public_key().unwrap();
+
+    let sk_owner_phone = Ed25519SecretKey::generate().unwrap();
+    let kem_owner_phone = HybridKemKeyPair::generate().unwrap();
+    let ek_owner_phone = kem_owner_phone.public_key().unwrap();
+
+    let sk_bob_nas = Ed25519SecretKey::generate().unwrap();
+    let kem_bob_nas = HybridKemKeyPair::generate().unwrap();
+    let ek_bob_nas = kem_bob_nas.public_key().unwrap();
+
+    let sk_unprofiled_srv = Ed25519SecretKey::generate().unwrap();
+    let kem_unprofiled_srv = HybridKemKeyPair::generate().unwrap();
+    let ek_unprofiled_srv = kem_unprofiled_srv.public_key().unwrap();
+
+    let sk_demoted_srv = Ed25519SecretKey::generate().unwrap();
+    let kem_demoted_srv = HybridKemKeyPair::generate().unwrap();
+    let ek_demoted_srv = kem_demoted_srv.public_key().unwrap();
+
+    let sk_dave_left = Ed25519SecretKey::generate().unwrap();
+    let kem_dave_left = HybridKemKeyPair::generate().unwrap();
+    let ek_dave_left = kem_dave_left.public_key().unwrap();
+
+    let mut dir = DirectorySnapshot {
+        pen_name: "Stage 1A Pen".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        ..Default::default()
+    };
+    dir.members.insert(
+        sk_owner_laptop.public_key(),
+        MemberProfile {
+            handle: "alice".to_owned(),
+            device_name: "laptop".to_owned(),
+        },
+    );
+    // Mixed-case secondary owner device handle should still match normalized owner handle.
+    dir.members.insert(
+        sk_owner_phone.public_key(),
+        MemberProfile {
+            handle: "ALICE".to_owned(),
+            device_name: "phone".to_owned(),
+        },
+    );
+    dir.members.insert(
+        sk_bob_nas.public_key(),
+        MemberProfile {
+            handle: "bob".to_owned(),
+            device_name: "nas-box".to_owned(),
+        },
+    );
+    dir.members.insert(
+        sk_demoted_srv.public_key(),
+        MemberProfile {
+            handle: "charlie".to_owned(),
+            device_name: "old-srv".to_owned(),
+        },
+    );
+    // Intentionally omit `sk_unprofiled_srv` from `dir.members` to verify short key ID fallback.
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: sk_owner_laptop.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: ek_owner_laptop.clone(),
+            initial_device_pop: sign_device_pop(&sk_owner_laptop, &group_id, &ek_owner_laptop)
+                .unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(
+                &gmk,
+                &ek_owner_laptop,
+                &group_id,
+                1,
+                1,
+                &sk_owner_laptop.public_key(),
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir)
+                .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                group_id,
+                now - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let add_device = |st: &mut AuthorityState,
+                      sk: &Ed25519SecretKey,
+                      ek: &hogman_dag::HybridKemPublicKey,
+                      is_host: bool| {
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek.clone(),
+                device_pop: sign_device_pop(sk, &group_id, ek).unwrap(),
+                is_host,
+                device_wrap: wrap_gmk(&gmk, ek, &group_id, 1, 1, &sk.public_key()).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        st.apply_entry(entry, None).unwrap();
+    };
+
+    add_device(&mut state, &sk_owner_phone, &ek_owner_phone, false);
+    add_device(&mut state, &sk_bob_nas, &ek_bob_nas, true);
+    add_device(&mut state, &sk_unprofiled_srv, &ek_unprofiled_srv, true);
+    add_device(&mut state, &sk_demoted_srv, &ek_demoted_srv, true);
+    add_device(&mut state, &sk_dave_left, &ek_dave_left, false);
+
+    // Demote `sk_demoted_srv` via SetDeviceHost(false).
+    let demote_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: sk_demoted_srv.public_key(),
+            is_host: false,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(demote_entry, None).unwrap();
+
+    // Dave self-revokes (increments revoked_device_count and self_revokes_since_gmk_rotation).
+    let self_revoke = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_dave_left.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: sk_dave_left.public_key(),
+        }),
+    }
+    .sign(&sk_dave_left)
+    .unwrap();
+    state.apply_entry(self_revoke, None).unwrap();
+
+    // Issue active CertGrants for local laptop, bob's NAS, and unprofiled server.
+    let laptop_grant_exp = now + 60 * 86_400;
+    let bob_grant_exp = now + 45 * 86_400;
+    let unprofiled_grant_exp = now + 30 * 86_400;
+    let laptop_grant_id = GrantId::from_bytes([0x11; 16]);
+    let bob_grant_id = GrantId::from_bytes([0x22; 16]);
+    let unprofiled_grant_id = GrantId::from_bytes([0x33; 16]);
+
+    for (grant_id, host_pk, exp) in [
+        (
+            laptop_grant_id,
+            sk_owner_laptop.public_key(),
+            laptop_grant_exp,
+        ),
+        (bob_grant_id, sk_bob_nas.public_key(), bob_grant_exp),
+        (
+            unprofiled_grant_id,
+            sk_unprofiled_srv.public_key(),
+            unprofiled_grant_exp,
+        ),
+    ] {
+        let ns1_grant_sig = sign_acme_root_grant(&sk_owner, &group_id, 1, &grant_id, &host_pk, exp);
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix: exp,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(grant_entry, None).unwrap();
+    }
+
+    // Store sk_owner and a staged pending_owner_key in local keychain.
+    keychain
+        .store_secret(
+            &KeychainSlot::owner_key(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    let mut staged_payload = Vec::new();
+    staged_payload.extend_from_slice(&2u64.to_be_bytes());
+    staged_payload.extend_from_slice(b"STAGED-KEY-MATERIAL-NEVER-LEAKED");
+    keychain
+        .store_secret(
+            &KeychainSlot::pending_owner_key(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &staged_payload,
+        )
+        .unwrap();
+
+    // Directory shares: owner claims `remote-app` on `bob_nas` so local shares.json cannot leak onto it.
+    let mut dir_shares = BTreeMap::new();
+    dir_shares.insert(
+        "remote-app--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "remote-app".to_owned(),
+            display_name: "Bob Remote App".to_owned(),
+            host_pubkey: sk_bob_nas.public_key(),
+            grant_id: Some(bob_grant_id),
+        },
+    );
+    dir_shares.insert(
+        "orphan--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "orphan".to_owned(),
+            display_name: "Unprofiled Host Share".to_owned(),
+            host_pubkey: sk_unprofiled_srv.public_key(),
+            grant_id: Some(unprofiled_grant_id),
+        },
+    );
+    dir.shares = dir_shares;
+
+    let mut rec = PenClientRecord::new_active(
+        state.group_id(),
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        sk_owner_laptop.public_key(),
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    rec.is_host = true;
+    rec.cached_host_shares.insert(
+        sk_owner_laptop.public_key(),
+        vec![
+            HostShareEntry {
+                slug: "photos".to_owned(),
+                kind: HostShareKind::Web,
+                display_name: Some("Photos".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "docs".to_owned(),
+                kind: HostShareKind::Folder,
+                display_name: Some("Docs".to_owned()),
+                game_proto: None,
+                default_port: None,
+            },
+            HostShareEntry {
+                slug: "minecraft".to_owned(),
+                kind: HostShareKind::Game,
+                display_name: Some("Minecraft".to_owned()),
+                game_proto: Some(GameProtocol::Tcp),
+                default_port: Some(25565),
+            },
+        ],
+    );
+    rec.record_auto_renew_grant(AutoRenewGrantRecord {
+        grant_id: bob_grant_id,
+        host_pubkey: sk_bob_nas.public_key(),
+        scope: AutoRenewScope::RootPen,
+        ttl_days: 90,
+        last_renewed_at_unix: now - 3600,
+        expires_at_unix: bob_grant_exp,
+    });
+    // Stale auto-renew grant for demoted host must report `auto_renew_enabled == false`.
+    rec.record_auto_renew_grant(AutoRenewGrantRecord {
+        grant_id: GrantId::from_bytes([0x99; 16]),
+        host_pubkey: sk_demoted_srv.public_key(),
+        scope: AutoRenewScope::RootPen,
+        ttl_days: 90,
+        last_renewed_at_unix: now - 3600,
+        expires_at_unix: now + 86_400,
+    });
+    rec.pending_notices = vec![
+        PendingNotice::NewMemberDevice {
+            handle: "alice".to_owned(),
+            device_name: "phone".to_owned(),
+            device_pubkey_hex: sk_owner_phone.public_key().to_hex(),
+            fingerprint: format_device_fingerprint(&sk_owner_phone.public_key()),
+        },
+        PendingNotice::NewMemberDeviceOverflow { count: 3 },
+        PendingNotice::HostingEnabled,
+    ];
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // Save local 0600 shares.json including local shares AND a decoy matching remote slug `remote-app`.
+    let shares_path = default_shares_file_path(store.root_dir(), &group_id);
+    let local_shares_file = LocalSharesFile {
+        version: crate::ops::LOCAL_SHARES_FILE_VERSION,
+        pen_slug: Some("myfarm".to_owned()),
+        shares: vec![
+            LocalShareSpec {
+                slug: "photos".to_owned(),
+                fqdn: Some("photos--myfarm.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:8080/".to_owned()),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                root_dir: None,
+                allow_directory_listing: false,
+                download_only: false,
+                trusted_site: false,
+                game_proto: None,
+                backend_addr: None,
+                identity_headers: LocalIdentityHeaderConfig::default(),
+                set_cookie_guard: LocalSetCookieGuardMode::Strip,
+            },
+            LocalShareSpec {
+                slug: "docs".to_owned(),
+                fqdn: Some("docs--myfarm.pens.example".to_owned()),
+                kind: LocalShareKind::Folder,
+                upstream_url: None,
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                root_dir: Some(shared_docs_dir.clone()),
+                allow_directory_listing: true,
+                download_only: false,
+                trusted_site: false,
+                game_proto: None,
+                backend_addr: None,
+                identity_headers: LocalIdentityHeaderConfig::default(),
+                set_cookie_guard: LocalSetCookieGuardMode::Strip,
+            },
+            LocalShareSpec {
+                slug: "minecraft".to_owned(),
+                fqdn: Some("minecraft--myfarm.pens.example".to_owned()),
+                kind: LocalShareKind::Game,
+                upstream_url: None,
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                root_dir: None,
+                allow_directory_listing: false,
+                download_only: false,
+                trusted_site: false,
+                game_proto: Some("tcp".to_owned()),
+                backend_addr: Some("127.0.0.1:25565".to_owned()),
+                identity_headers: LocalIdentityHeaderConfig::default(),
+                set_cookie_guard: LocalSetCookieGuardMode::Strip,
+            },
+            LocalShareSpec {
+                slug: "remote-app".to_owned(),
+                fqdn: Some("remote-app--myfarm.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:9999/should-never-appear".to_owned()),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                root_dir: None,
+                allow_directory_listing: false,
+                download_only: false,
+                trusted_site: false,
+                game_proto: None,
+                backend_addr: None,
+                identity_headers: LocalIdentityHeaderConfig::default(),
+                set_cookie_guard: LocalSetCookieGuardMode::Strip,
+            },
+        ],
+    };
+    save_local_shares_file(&shares_path, &local_shares_file).unwrap();
+
+    // Populate PO Box inbox, sealed secret, and agent result.
+    let bob_pk_hex = sk_bob_nas.public_key().to_hex();
+    let unknown_pk_hex = "fe".repeat(32);
+    append_inbox_entries(
+        &store,
+        &group_id,
+        &[
+            InboxEntry {
+                kind: InboxKind::DirectText,
+                sender_pubkey_hex: bob_pk_hex.clone(),
+                msg_id_hex: "aa".repeat(16),
+                sent_at_unix: now - 120,
+                received_at_unix: now - 119,
+                shout_seq: None,
+                body_text: "hello direct".to_owned(),
+            },
+            InboxEntry {
+                kind: InboxKind::Shout,
+                sender_pubkey_hex: unknown_pk_hex.clone(),
+                msg_id_hex: "bb".repeat(16),
+                sent_at_unix: now - 60,
+                received_at_unix: now - 59,
+                shout_seq: Some(4),
+                body_text: "hello shout".to_owned(),
+            },
+            InboxEntry {
+                kind: InboxKind::PinnedShout,
+                sender_pubkey_hex: sk_owner_laptop.public_key().to_hex(),
+                msg_id_hex: "cc".repeat(16),
+                sent_at_unix: now - 30,
+                received_at_unix: now - 29,
+                shout_seq: Some(5),
+                body_text: "pinned notice".to_owned(),
+            },
+        ],
+    )
+    .unwrap();
+    let secret_sentinel = b"SEALED-SECRET-CIPHERTEXT-DO-NOT-READ";
+    store_sealed_secret(
+        &store,
+        &group_id,
+        &bob_pk_hex,
+        &[0xdd; 16],
+        secret_sentinel,
+        now + 7 * 86_400,
+    )
+    .unwrap();
+    let agent_sentinel = b"RAW-AGENT-BYTES-DO-NOT-READ";
+    store_agent_result(
+        &store,
+        &group_id,
+        &bob_pk_hex,
+        &[0xee; 16],
+        now - 10,
+        now - 9,
+        agent_sentinel,
+    )
+    .unwrap();
+
+    let mut proxy_ports = HashMap::new();
+    proxy_ports.insert(group_id, 54321);
+
+    let snap = super::snapshots::build_admin_dashboard_snapshot(&mut store, &proxy_ports);
+    assert!(snap.warnings.is_empty(), "warnings: {:?}", snap.warnings);
+    assert_eq!(snap.pens.len(), 1);
+    let pen = &snap.pens[0];
+
+    // Pen-level fields.
+    assert_eq!(pen.group_id_hex, group_id.to_hex());
+    assert!(pen.local_is_owner);
+    assert!(pen.local_is_host);
+    assert_eq!(pen.self_revokes_since_gmk_rotation, 1);
+    assert_eq!(pen.revoked_device_count, 1);
+    assert_eq!(pen.delete_at_unix, None);
+    assert_eq!(pen.proxy_port, Some(54321));
+    assert_eq!(
+        pen.staged_recovery_keys,
+        vec!["pending_owner_key staged for owner_epoch=2 (current=1)".to_owned()]
+    );
+    assert_eq!(pen.pending_notices.len(), 3);
+    assert_eq!(pen.pending_notices[0].kind, "new_member_device");
+    assert_eq!(pen.pending_notices[0].handle.as_deref(), Some("alice"));
+    assert_eq!(pen.pending_notices[0].device_name.as_deref(), Some("phone"));
+    assert_eq!(
+        pen.pending_notices[0].short_fingerprint.as_deref(),
+        Some(format_short_device_fingerprint(&sk_owner_phone.public_key()).as_str())
+    );
+    assert_eq!(pen.pending_notices[1].kind, "new_member_device_overflow");
+    assert_eq!(pen.pending_notices[1].overflow_count, Some(3));
+    assert_eq!(pen.pending_notices[2].kind, "hosting_enabled");
+
+    // Member-level fields.
+    let find_member = |pk: &hogman_dag::Ed25519PublicKey| {
+        let hex = pk.to_hex();
+        pen.members
+            .iter()
+            .find(|m| m.device_pubkey_hex == hex)
+            .expect("member present")
+    };
+    let m_laptop = find_member(&sk_owner_laptop.public_key());
+    assert!(m_laptop.is_this_device);
+    assert!(m_laptop.is_owner_handle);
+    assert!(m_laptop.is_host);
+    assert_eq!(
+        m_laptop.fingerprint,
+        format_device_fingerprint(&sk_owner_laptop.public_key())
+    );
+    assert_eq!(
+        m_laptop.active_cert_grant_expires_at_unix,
+        Some(laptop_grant_exp)
+    );
+    assert!(!m_laptop.auto_renew_enabled);
+    assert_eq!(m_laptop.share_count, 3);
+
+    let m_phone = find_member(&sk_owner_phone.public_key());
+    assert!(!m_phone.is_this_device);
+    assert!(
+        m_phone.is_owner_handle,
+        "secondary device sharing normalized owner handle must have is_owner_handle=true"
+    );
+    assert!(!m_phone.is_host);
+    assert_eq!(m_phone.active_cert_grant_expires_at_unix, None);
+    assert_eq!(m_phone.share_count, 0);
+
+    let m_bob = find_member(&sk_bob_nas.public_key());
+    assert!(!m_bob.is_this_device);
+    assert!(!m_bob.is_owner_handle);
+    assert!(m_bob.is_host);
+    assert_eq!(m_bob.active_cert_grant_expires_at_unix, Some(bob_grant_exp));
+    assert!(m_bob.auto_renew_enabled);
+    assert_eq!(m_bob.share_count, 1);
+
+    let m_demoted = find_member(&sk_demoted_srv.public_key());
+    assert!(!m_demoted.is_host, "demoted server must have is_host=false");
+    assert_eq!(m_demoted.active_cert_grant_expires_at_unix, None);
+    assert!(!m_demoted.auto_renew_enabled);
+    assert_eq!(m_demoted.share_count, 0);
+
+    // Share-level fields.
+    let find_share = |slug: &str| {
+        pen.shares
+            .iter()
+            .find(|s| s.share_slug == slug)
+            .expect("share present")
+    };
+    let s_photos = find_share("photos");
+    assert_eq!(s_photos.kind, HostShareKind::Web);
+    assert_eq!(s_photos.game_proto, None);
+    assert_eq!(s_photos.default_port, None);
+    assert_eq!(s_photos.host_device_name, "laptop");
+    assert!(s_photos.hosted_by_this_device);
+    assert_eq!(
+        s_photos.upstream_target.as_deref(),
+        Some("http://127.0.0.1:8080/")
+    );
+
+    let s_docs = find_share("docs");
+    assert_eq!(s_docs.kind, HostShareKind::Folder);
+    assert!(s_docs.hosted_by_this_device);
+    assert_eq!(
+        s_docs.upstream_target,
+        Some(shared_docs_dir.display().to_string())
+    );
+
+    let s_mc = find_share("minecraft");
+    assert_eq!(s_mc.kind, HostShareKind::Game);
+    assert_eq!(s_mc.game_proto, Some(GameProtocol::Tcp));
+    assert_eq!(s_mc.default_port, Some(25565));
+    assert!(s_mc.hosted_by_this_device);
+    assert_eq!(s_mc.upstream_target.as_deref(), Some("127.0.0.1:25565"));
+    assert_eq!(s_mc.cert_status, None);
+
+    let s_remote = find_share("remote-app");
+    assert_eq!(s_remote.host_pubkey_hex, bob_pk_hex);
+    assert_eq!(s_remote.host_device_name, "nas-box");
+    assert!(!s_remote.hosted_by_this_device);
+    assert_eq!(
+        s_remote.upstream_target, None,
+        "remote share MUST NOT expose local shares.json upstream_target"
+    );
+
+    let s_orphan = find_share("orphan");
+    assert_eq!(
+        s_orphan.host_device_name,
+        sk_unprofiled_srv.public_key().to_hex()[..12]
+    );
+    assert!(!s_orphan.hosted_by_this_device);
+    assert_eq!(s_orphan.upstream_target, None);
+
+    // PO Box inbox + metadata-only sealed secrets & agent results.
+    assert_eq!(pen.inbox_messages.len(), 3);
+    assert_eq!(pen.inbox_messages[0].kind_label, "direct_text");
+    assert_eq!(pen.inbox_messages[0].sender_handle, "bob");
+    assert!(!pen.inbox_messages[0].pinned);
+    assert_eq!(pen.inbox_messages[1].kind_label, "shout");
+    assert_eq!(pen.inbox_messages[1].sender_handle, &unknown_pk_hex[..12]);
+    assert_eq!(pen.inbox_messages[1].shout_seq, Some(4));
+    assert!(!pen.inbox_messages[1].pinned);
+    assert_eq!(pen.inbox_messages[2].kind_label, "pinned_shout");
+    assert_eq!(pen.inbox_messages[2].sender_handle, "alice");
+    assert_eq!(pen.inbox_messages[2].shout_seq, Some(5));
+    assert!(pen.inbox_messages[2].pinned);
+
+    assert_eq!(pen.sealed_secrets.len(), 1);
+    assert_eq!(pen.sealed_secrets[0].msg_id_hex, "dd".repeat(16));
+    assert_eq!(pen.sealed_secrets[0].sender_handle, "bob");
+    assert_eq!(pen.sealed_secrets[0].sender_pubkey_hex, bob_pk_hex);
+    assert_eq!(pen.sealed_secrets[0].sent_at_unix, None);
+    assert_eq!(pen.sealed_secrets[0].expires_at_unix, now + 7 * 86_400);
+    assert_eq!(
+        pen.sealed_secrets[0].size_bytes,
+        Some(secret_sentinel.len() as u64)
+    );
+
+    assert_eq!(pen.agent_results.len(), 1);
+    assert_eq!(pen.agent_results[0].msg_id_hex, "ee".repeat(16));
+    assert_eq!(pen.agent_results[0].sender_handle, "bob");
+    assert_eq!(pen.agent_results[0].sender_pubkey_hex, bob_pk_hex);
+    assert_eq!(pen.agent_results[0].sent_at_unix, now - 10);
+    assert_eq!(pen.agent_results[0].size_bytes, agent_sentinel.len() as u64);
+
+    // Serialize round-trip & secret hygiene check: NO secret/key/raw-blob bytes leaked!
+    let json = serde_json::to_string(&snap).unwrap();
+    for forbidden in [
+        "SEALED-SECRET-CIPHERTEXT-DO-NOT-READ",
+        "RAW-AGENT-BYTES-DO-NOT-READ",
+        "STAGED-KEY-MATERIAL-NEVER-LEAKED",
+        "should-never-appear",
+    ] {
+        assert!(
+            !json.contains(forbidden),
+            "forbidden secret/local material leaked into snapshot JSON: {forbidden}"
+        );
+    }
+    let roundtrip: super::AdminDashboardSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, snap);
+
+    // Removing sk_owner flips local_is_owner=false and zeroes owner-only self_revokes notice.
+    keychain
+        .delete_secret(&KeychainSlot::owner_key(group_id))
+        .unwrap();
+    let non_owner_snap = super::snapshots::build_admin_dashboard_snapshot(&mut store, &proxy_ports);
+    assert!(!non_owner_snap.pens[0].local_is_owner);
+    assert_eq!(non_owner_snap.pens[0].self_revokes_since_gmk_rotation, 0);
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn admin_dashboard_snapshot_surfaces_pending_delete_timestamp_and_clears_active_grants() {
+    use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work_dir = std::env::temp_dir().join(format!("hm-snap-del-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mut store = ClientStore::open(work_dir.clone()).unwrap();
+    let state = sample_genesis_state();
+    let host_pk = *state.active_devices().keys().next().unwrap();
+
+    let mut rec = PenClientRecord::new_active(
+        state.group_id(),
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        host_pk,
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        None,
+    );
+    rec.status = PenLifecycleStatus::PendingDelete {
+        delete_seq: 9,
+        requested_at_unix: 1_700_000_000,
+        delete_at_unix: Some(1_700_259_200),
+    };
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let mut ports = HashMap::new();
+    ports.insert(state.group_id(), 51111);
+    let snap = super::snapshots::build_admin_dashboard_snapshot(&mut store, &ports);
+    assert_eq!(snap.pens.len(), 1);
+    let pen = &snap.pens[0];
+    assert_eq!(pen.status, "pending_delete");
+    assert_eq!(pen.delete_at_unix, Some(1_700_259_200));
+    assert_eq!(pen.proxy_port, None);
+    assert!(pen.shares.is_empty());
+    assert!(
+        pen.members
+            .iter()
+            .all(|m| m.active_cert_grant_expires_at_unix.is_none() && !m.auto_renew_enabled)
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

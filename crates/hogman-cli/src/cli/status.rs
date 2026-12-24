@@ -33,6 +33,8 @@ pub struct StatusReport {
     pub default_pen: Option<String>,
     pub state_dir: String,
     pub daemon_socket_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_socket_error: Option<String>,
     pub pens: Vec<PenStatusView>,
 }
 
@@ -56,6 +58,8 @@ pub struct PenStatusView {
     pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub staged_recovery_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -113,29 +117,47 @@ fn check_local_owner_readonly(
     state_dir: &Path,
     group_id: GroupId,
     active_pk_owner: &Ed25519PublicKey,
-) -> bool {
+) -> Result<bool, String> {
     let slot = KeychainSlot::owner_key(group_id);
     let key_path = state_dir
         .join("keys")
         .join(format!("{}.key", slot.slot_id()));
-    let Ok(Some(bytes)) = read_private_file_bounded_readonly(&key_path, 64) else {
-        return false;
+    let bytes = match read_private_file_bounded_readonly(&key_path, 64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "owner key file '{}' could not be read safely ({})",
+                sanitize_cli_display(&key_path.display().to_string()),
+                sanitize_cli_display(&err.to_string())
+            ));
+        }
     };
     let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
-        return false;
+        return Err(format!(
+            "owner key file '{}' is corrupt or truncated (expected 32 bytes, got {})",
+            sanitize_cli_display(&key_path.display().to_string()),
+            bytes.len()
+        ));
     };
     let sk = Ed25519SecretKey::from_bytes(*arr);
-    sk.public_key() == *active_pk_owner
+    Ok(sk.public_key() == *active_pk_owner)
 }
 
-fn check_daemon_socket_ready(socket_path: &Path) -> bool {
+fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
     #[cfg(unix)]
     {
-        crate::native_host::verify_unix_socket_ownership(socket_path).is_ok()
+        match crate::native_host::verify_unix_socket_ownership(socket_path) {
+            Ok(_) => (true, None),
+            Err(err) => match std::fs::symlink_metadata(socket_path) {
+                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (false, None),
+                _ => (false, Some(sanitize_cli_display(&err.to_string()))),
+            },
+        }
     }
     #[cfg(not(unix))]
     {
-        socket_path.exists()
+        (socket_path.exists(), None)
     }
 }
 
@@ -161,10 +183,20 @@ fn build_pen_status_view(
     store: &ClientStore,
     rec: &PenClientRecord,
 ) -> PenStatusView {
-    let auth_state = store
-        .load_pen_authority_log_readonly(&rec.group_id)
-        .ok()
-        .flatten();
+    let mut warnings = Vec::new();
+    let auth_state = match store.load_pen_authority_log_readonly(&rec.group_id) {
+        Ok(st) => st,
+        Err(err) => {
+            let log_path = store.authority_log_path(&rec.group_id);
+            warnings.push(format!(
+                "authority log '{}' failed to load ({}) — run `hogman doctor` or `hogman sync --pen {}`",
+                sanitize_cli_display(&log_path.display().to_string()),
+                sanitize_cli_display(&err.to_string()),
+                sanitize_render(&rec.pen_slug)
+            ));
+            None
+        }
+    };
 
     let (status, delete_seq, delete_at_unix) = match &rec.status {
         PenLifecycleStatus::Active if rec.head_seq == 0 => {
@@ -192,7 +224,13 @@ fn build_pen_status_view(
     let gmk_epoch = auth_state
         .as_ref()
         .map_or(rec.gmk_epoch, |st| st.gmk_epoch());
-    let is_owner = check_local_owner_readonly(state_dir, rec.group_id, &effective_pk_owner);
+    let is_owner = match check_local_owner_readonly(state_dir, rec.group_id, &effective_pk_owner) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(err);
+            false
+        }
+    };
 
     let mut grouped: BTreeMap<String, Vec<DeviceStatusView>> = BTreeMap::new();
     if let Some(ref st) = auth_state {
@@ -354,6 +392,7 @@ fn build_pen_status_view(
         pending_notices,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
+        warnings,
     }
 }
 
@@ -406,10 +445,12 @@ pub fn build_status_report(
         .map(|rec| build_pen_status_view(state_dir, &store, rec))
         .collect();
 
+    let (daemon_socket_ready, daemon_socket_error) = check_daemon_socket_status(socket_path);
     Ok(StatusReport {
         default_pen,
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),
-        daemon_socket_ready: check_daemon_socket_ready(socket_path),
+        daemon_socket_ready,
+        daemon_socket_error,
         pens,
     })
 }
@@ -424,6 +465,11 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
     let default_label = report.default_pen.as_deref().unwrap_or("(none)");
     let daemon_label = if report.daemon_socket_ready {
         super::style::ok("running", use_color)
+    } else if let Some(ref err) = report.daemon_socket_error {
+        super::style::error(
+            &format!("socket error ({err}) — run `hogman doctor`"),
+            use_color,
+        )
     } else {
         super::style::warn("not running", use_color)
     };
@@ -466,6 +512,14 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                     use_color
                 )
             ));
+        }
+        if !pen.warnings.is_empty() {
+            for warn in &pen.warnings {
+                out.push_str(&format!(
+                    "  {}\n",
+                    super::style::error(&format!("! Warning: {warn}"), use_color)
+                ));
+            }
         }
         if !pen.staged_recovery_keys.is_empty() {
             for note in &pen.staged_recovery_keys {
@@ -1113,5 +1167,78 @@ mod tests {
         );
         let plain = render_status_plain(&report);
         assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn status_surfaces_corrupt_authority_log_and_corrupt_owner_key_warnings() {
+        let work = TempDirGuard::new("corrupt-log-key");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let keys_dir = state_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let gid = GroupId::generate().unwrap();
+        let pk = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            hogman_dag::EntryHash([0x44; 32]),
+            "warnpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x44; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let log_path = store.authority_log_path(&gid);
+        std::fs::write(&log_path, b"not-valid-cbor").unwrap();
+        let owner_key_path =
+            keys_dir.join(format!("{}.key", KeychainSlot::owner_key(gid).slot_id()));
+        std::fs::write(&owner_key_path, [0x11, 0x22, 0x33]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&owner_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let warnings = &report.pens[0].warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("authority log") && w.contains("failed to load")),
+            "expected authority log warning, got: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("owner key file") && w.contains("corrupt or truncated")),
+            "expected owner key warning, got: {warnings:?}"
+        );
+        let plain = render_status_plain(&report);
+        assert!(plain.contains("! Warning:"));
     }
 }

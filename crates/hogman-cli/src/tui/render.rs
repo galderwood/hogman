@@ -125,44 +125,56 @@ fn render_top_bar(
     out: &mut RenderOutput,
 ) {
     let pen_view = state.active_pen_view();
-    let pen_label = pen_view
-        .map(|p| sanitize_single_line(&p.pen_name))
-        .or_else(|| state.active_pen.as_deref().map(sanitize_single_line))
-        .unwrap_or_else(|| "(no pen)".to_owned());
-    let pen_status = pen_view
-        .map(|p| sanitize_single_line(&p.status))
-        .or_else(|| {
-            state
-                .active_pen_status()
-                .map(|s| sanitize_single_line(&s.status))
-        })
-        .unwrap_or_else(|| "none".to_owned());
-
-    let (server_count, share_count) = match pen_view {
-        Some(p) => {
-            let servers = p.members.iter().filter(|m| m.is_host).count();
-            (servers, p.shares.len())
-        }
-        None => (0, 0),
-    };
-    let servers_word = if server_count == 1 {
-        "server"
+    let has_state_error = state.snapshot.state_error.is_some();
+    let mut line1_spans = if pen_view.is_none() && has_state_error {
+        vec![
+            Span::styled("[HÖGMAN VT100]", theme.bar()),
+            Span::styled(" ", theme.base()),
+            Span::styled("STATE ERROR", theme.err()),
+            Span::styled(" ", theme.base()),
+            Span::styled("[error]", theme.err()),
+            Span::styled(" — run /doctor or `hogman doctor`", theme.err()),
+        ]
     } else {
-        "servers"
-    };
-    let shares_word = if share_count == 1 { "share" } else { "shares" };
+        let pen_label = pen_view
+            .map(|p| sanitize_single_line(&p.pen_name))
+            .or_else(|| state.active_pen.as_deref().map(sanitize_single_line))
+            .unwrap_or_else(|| "(no pen)".to_owned());
+        let pen_status = pen_view
+            .map(|p| sanitize_single_line(&p.status))
+            .or_else(|| {
+                state
+                    .active_pen_status()
+                    .map(|s| sanitize_single_line(&s.status))
+            })
+            .unwrap_or_else(|| "none".to_owned());
 
-    let mut line1_spans = vec![
-        Span::styled("[HÖGMAN VT100]", theme.bar()),
-        Span::styled(" ", theme.base()),
-        Span::styled(pen_label, theme.title()),
-        Span::styled(" ", theme.base()),
-        Span::styled(format!("[{pen_status}]"), status_style(&pen_status, theme)),
-        Span::styled(
-            format!(" {server_count} {servers_word} · {share_count} {shares_word}"),
-            theme.dim(),
-        ),
-    ];
+        let (server_count, share_count) = match pen_view {
+            Some(p) => {
+                let servers = p.members.iter().filter(|m| m.is_host).count();
+                (servers, p.shares.len())
+            }
+            None => (0, 0),
+        };
+        let servers_word = if server_count == 1 {
+            "server"
+        } else {
+            "servers"
+        };
+        let shares_word = if share_count == 1 { "share" } else { "shares" };
+
+        vec![
+            Span::styled("[HÖGMAN VT100]", theme.bar()),
+            Span::styled(" ", theme.base()),
+            Span::styled(pen_label, theme.title()),
+            Span::styled(" ", theme.base()),
+            Span::styled(format!("[{pen_status}]"), status_style(&pen_status, theme)),
+            Span::styled(
+                format!(" {server_count} {servers_word} · {share_count} {shares_word}"),
+                theme.dim(),
+            ),
+        ]
+    };
 
     let is_owner = state.is_active_pen_owner();
     let pending_count = state
@@ -218,6 +230,12 @@ fn build_pen_switcher_line<'a>(
     }
     let pens = &state.snapshot.dashboard.pens;
     if pens.is_empty() {
+        if state.snapshot.state_error.is_some() {
+            return Line::from(vec![Span::styled(
+                " Local state unreadable — run /doctor or `hogman doctor`",
+                theme.err(),
+            )]);
+        }
         return Line::from(vec![Span::styled(" Pens: (none)", theme.dim())]);
     }
 
@@ -294,6 +312,7 @@ fn status_style(status: &str, theme: &Theme) -> Style {
         || lower.starts_with("pending_delete")
         || lower.starts_with("frozen")
         || lower.starts_with("quarantined")
+        || lower.starts_with("error")
     {
         theme.err()
     } else if lower.starts_with("pending") {
@@ -316,7 +335,14 @@ fn render_middle(
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(rail_width), Constraint::Min(10)])
             .split(area);
-        render_left_rail(frame, cols[0], state.active_pen_view(), theme, out);
+        render_left_rail(
+            frame,
+            cols[0],
+            state.active_pen_view(),
+            state.snapshot.state_error.is_some(),
+            theme,
+            out,
+        );
         render_main_pane(frame, cols[1], state, theme);
     } else {
         render_main_pane(frame, area, state, theme);
@@ -327,6 +353,7 @@ fn render_left_rail(
     frame: &mut Frame<'_>,
     area: Rect,
     pen: Option<&AdminPenView>,
+    has_state_error: bool,
     theme: &Theme,
     out: &mut RenderOutput,
 ) {
@@ -343,7 +370,7 @@ fn render_left_rail(
     };
 
     render_messages_pane(frame, rows[0], theme);
-    render_running_pane(frame, rows[1], pen, theme, out);
+    render_running_pane(frame, rows[1], pen, has_state_error, theme, out);
 }
 
 fn render_messages_pane(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -375,6 +402,7 @@ fn render_running_pane(
     frame: &mut Frame<'_>,
     area: Rect,
     pen: Option<&AdminPenView>,
+    has_state_error: bool,
     theme: &Theme,
     out: &mut RenderOutput,
 ) {
@@ -429,6 +457,10 @@ fn render_running_pane(
         Some(_) => {
             lines.push(Line::from(Span::styled("No active shares", theme.dim())));
         }
+        None if has_state_error => {
+            lines.push(Line::from(Span::styled("State unavailable", theme.err())));
+            lines.push(Line::from(Span::styled("See error banner", theme.err())));
+        }
         None => {
             lines.push(Line::from(Span::styled("(no pen selected)", theme.dim())));
         }
@@ -463,20 +495,101 @@ fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'static str, S
 }
 
 fn render_main_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &Theme) {
+    let mut remaining = area;
+
+    if let Some(ref err) = state.snapshot.state_error {
+        let banner_height = 4u16.min(remaining.height);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(banner_height), Constraint::Min(0)])
+            .split(remaining);
+        render_state_error_banner(frame, parts[0], err, theme);
+        remaining = parts[1];
+    } else if !state.snapshot.snapshot_warnings.is_empty() {
+        let banner_height = 3u16.min(remaining.height);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(banner_height), Constraint::Min(0)])
+            .split(remaining);
+        render_warnings_banner(frame, parts[0], &state.snapshot.snapshot_warnings, theme);
+        remaining = parts[1];
+    }
+
+    if remaining.height == 0 {
+        return;
+    }
+
     if let Some(ref door) = state.active_door {
         let banner_height: u16 = if door.pending_sas.is_some() { 5 } else { 3 };
-        let capped_banner = banner_height.min(area.height);
+        let capped_banner = banner_height.min(remaining.height);
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(capped_banner), Constraint::Min(0)])
-            .split(area);
+            .split(remaining);
         render_door_banner(frame, parts[0], door, theme);
         if parts[1].height > 0 {
             render_terminal_pane(frame, parts[1], state, theme);
         }
     } else {
-        render_terminal_pane(frame, area, state, theme);
+        render_terminal_pane(frame, remaining, state, theme);
     }
+}
+
+fn render_state_error_banner(frame: &mut Frame<'_>, area: Rect, err: &str, theme: &Theme) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.err())
+        .title(Span::styled(" State Error ", theme.err()))
+        .style(theme.base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let clean_err = sanitize_single_line(err);
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Failed loading local state: {clean_err}"),
+            theme.err(),
+        )),
+        Line::from(Span::styled(
+            "Run /doctor here or `hogman doctor` (`hogman doctor --reset-state` for confirmed backup-and-reset).",
+            theme.warn(),
+        )),
+    ];
+    let para = Paragraph::new(lines)
+        .style(theme.base())
+        .wrap(Wrap { trim: false });
+    frame.render_widget(para, inner);
+}
+
+fn render_warnings_banner(frame: &mut Frame<'_>, area: Rect, warnings: &[String], theme: &Theme) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.warn())
+        .title(Span::styled(" Diagnostics Warning ", theme.warn()))
+        .style(theme.base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let first = warnings
+        .first()
+        .map(|w| sanitize_single_line(w))
+        .unwrap_or_default();
+    let suffix = if warnings.len() > 1 {
+        format!(" (+{} more — run /doctor)", warnings.len() - 1)
+    } else {
+        " — run /doctor".to_owned()
+    };
+    let para = Paragraph::new(Line::from(Span::styled(
+        format!("{first}{suffix}"),
+        theme.warn(),
+    )))
+    .style(theme.base())
+    .wrap(Wrap { trim: false });
+    frame.render_widget(para, inner);
 }
 
 fn render_door_banner(frame: &mut Frame<'_>, area: Rect, door: &ActiveDoorView, theme: &Theme) {

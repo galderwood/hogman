@@ -211,7 +211,7 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http).unwrap_or_default();
+    let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let ttl_secs = parse_pobox_door_ttl(duration)?;
     let drops = max_drops.unwrap_or_else(default_max_drops);
@@ -275,7 +275,7 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http).unwrap_or_default();
+    let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
     let client =
@@ -354,7 +354,7 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http).unwrap_or_default();
+    let config = load_config(state_dir, allow_insecure_http)?;
 
     let door_key: Zeroizing<String> = if stdin {
         io.read_secret_line(false)?
@@ -495,7 +495,7 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http).unwrap_or_default();
+    let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
     let client =
@@ -569,7 +569,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
-    let config = load_config(state_dir, allow_insecure_http).unwrap_or_default();
+    let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(|| {

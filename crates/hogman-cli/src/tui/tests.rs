@@ -53,6 +53,7 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
         default_pen: pens.first().map(|(s, _)| (*s).to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,
+        daemon_socket_error: None,
         pens: pens
             .iter()
             .map(|(slug, is_owner)| PenStatusView {
@@ -69,6 +70,7 @@ fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
+                warnings: Vec::new(),
             })
             .collect(),
     }
@@ -148,6 +150,7 @@ fn sample_populated_state() -> TuiState {
                 auto_renew_audit: Vec::new(),
             }],
             applied_mutations: Vec::new(),
+            warnings: Vec::new(),
         },
         daemon_running: true,
         status: Some(sample_status_report(&[("homepen", true)])),
@@ -412,6 +415,7 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields() {
                 auto_renew_audit: Vec::new(),
             }],
             applied_mutations: Vec::new(),
+            warnings: Vec::new(),
         },
         ..TuiSnapshot::default()
     };
@@ -456,6 +460,7 @@ fn sample_multi_pen_state() -> TuiState {
         dashboard: AdminDashboardSnapshot {
             pens: vec![make_pen("pen-a", "Pen A"), make_pen("pen-b", "Pen B")],
             applied_mutations: Vec::new(),
+            warnings: Vec::new(),
         },
         pending_approvals_by_pen: pending_by_pen,
         status: Some(sample_status_report(&[("pen-a", true), ("pen-b", true)])),
@@ -1511,5 +1516,147 @@ fn top_bar_shows_self_revoke_gmk_warning_for_owner_only() {
     assert!(
         !member_text.contains("GMK unrotated"),
         "unexpected GMK unrotated warning for non-owner:\n{member_text}"
+    );
+}
+
+#[tokio::test]
+async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
+    use super::commands::execute_slash_command;
+    use super::state::load_tui_snapshot;
+
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let state_dir = std::env::temp_dir().join(format!("hm-tui-broken-state-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state_file = state_dir.join("client_state.json");
+    // Simulate broken / incompatible local client_state.json (e.g. corrupt or legacy schema).
+    std::fs::write(&state_file, b"{ not valid json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg = crate::config::HogmanConfig::default();
+    let snap = load_tui_snapshot(&state_dir, false, false, &cfg, None, false, false).await;
+    assert!(
+        snap.state_error
+            .as_deref()
+            .is_some_and(|e| e.contains("corrupt client_state.json")),
+        "expected corrupt client_state.json state_error, got: {:?}",
+        snap.state_error
+    );
+
+    let mut state = TuiState::new(None, snap.clone());
+    state.record_snapshot_diagnostics(None, &[]);
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.level == LogLevel::Error && l.text.contains("corrupt client_state.json")),
+        "startup diagnostics must log the state error: {:?}",
+        state.log_lines
+    );
+
+    // Identical refresh must not spam duplicate error log lines.
+    let before_len = state.log_lines.len();
+    state.apply_snapshot(snap.clone());
+    assert_eq!(
+        state.log_lines.len(),
+        before_len,
+        "identical refresh must not spam duplicate state error lines"
+    );
+
+    // Rendering must show STATE ERROR banner and MUST NOT mislead with `(no pen)` / `Pens: (none)`.
+    let theme = Theme::amber();
+    let term = render_to_terminal(120, 28, &state, &theme);
+    let text = buffer_text(&term);
+    assert!(text.contains("STATE ERROR"), "missing STATE ERROR:\n{text}");
+    assert!(
+        text.contains("State Error"),
+        "missing State Error banner:\n{text}"
+    );
+    assert!(
+        text.contains("corrupt client_state.json"),
+        "missing exact cause in banner:\n{text}"
+    );
+    assert!(
+        text.contains("hogman doctor"),
+        "missing recovery guidance in banner:\n{text}"
+    );
+    assert!(
+        !text.contains("(no pen)"),
+        "must not display misleading `(no pen)` on state load error:\n{text}"
+    );
+    assert!(
+        !text.contains("Pens: (none)"),
+        "must not display misleading `Pens: (none)` on state load error:\n{text}"
+    );
+    assert!(
+        !text.contains("(no pen selected)"),
+        "must not display misleading `(no pen selected)` on state load error:\n{text}"
+    );
+
+    // Small terminal with error banner must not panic.
+    let _ = render_to_terminal(30, 8, &state, &theme);
+
+    // Slash commands (/status, /pen, /share) surface the state error instead of empty state.
+    let ctx = CommandContext {
+        state_dir: &state_dir,
+        using_default_state_dir: false,
+        allow_insecure_http: false,
+        config: &cfg,
+    };
+    state.log_lines.clear();
+    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::Status).await;
+    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::Pen { slug: None }).await;
+    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ShareList).await;
+    assert_eq!(
+        state
+            .log_lines
+            .iter()
+            .filter(|l| l.level == LogLevel::Error && l.text.contains("corrupt client_state.json"))
+            .count(),
+        3,
+        "all three commands must surface the actual state error: {:?}",
+        state.log_lines
+    );
+
+    // Recovery transition logs clean recovery when state loads again.
+    state.apply_snapshot(TuiSnapshot::default());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.level == LogLevel::Ok && l.text.contains("Local state loaded cleanly")),
+        "expected recovery log line: {:?}",
+        state.log_lines
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn warnings_banner_renders_and_sanitizes_ansi_escapes() {
+    let mut state = sample_populated_state();
+    state.snapshot.snapshot_warnings = vec![
+        "pen 'homepen': \x1b[31mfailed loading authority log\x1b[0m".to_owned(),
+        "second warning".to_owned(),
+    ];
+    let term = render_to_terminal(120, 26, &state, &Theme::amber());
+    let text = buffer_text(&term);
+    assert!(
+        !text.contains('\x1b'),
+        "ANSI escapes must never leak into warning banner"
+    );
+    assert!(
+        text.contains("Diagnostics Warning")
+            && text.contains("failed loading authority log")
+            && text.contains("+1 more"),
+        "expected sanitized warning banner, got:\n{text}"
     );
 }

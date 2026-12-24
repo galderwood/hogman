@@ -477,8 +477,19 @@ pub async fn execute_slash_command(
             if let Some(report) = state.snapshot.status.as_ref() {
                 let rendered = render_status_plain(report);
                 state.push_log(LogLevel::Info, rendered);
+            } else if let Some(ref err) = state.snapshot.state_error {
+                state.push_log(
+                    LogLevel::Error,
+                    format!(
+                        "Status unavailable (local state failed to load: {}). Run /doctor or `hogman doctor`.",
+                        sanitize_single_line(err)
+                    ),
+                );
             } else {
-                state.push_log(LogLevel::Warn, "No local status report available.");
+                state.push_log(
+                    LogLevel::Warn,
+                    "Local status report unavailable. Run /doctor to inspect.",
+                );
             }
             CommandOutcome::RefreshSnapshot
         }
@@ -498,7 +509,17 @@ pub async fn execute_slash_command(
                 None => {
                     let slugs = state.pen_slugs();
                     if slugs.is_empty() {
-                        state.push_log(LogLevel::Info, "No pens found in local state.");
+                        if let Some(ref err) = state.snapshot.state_error {
+                            state.push_log(
+                                LogLevel::Error,
+                                format!(
+                                    "Cannot list pens because local state failed to load: {}. Run /doctor or `hogman doctor`.",
+                                    sanitize_single_line(err)
+                                ),
+                            );
+                        } else {
+                            state.push_log(LogLevel::Info, "No pens found in local state.");
+                        }
                     } else {
                         let active = state.active_pen.as_deref().unwrap_or("");
                         let mut lines = vec!["Pens:".to_owned()];
@@ -890,7 +911,17 @@ async fn execute_approve_prepare(
 
 fn execute_share_list(state: &mut TuiState) {
     let Some(pen) = state.active_pen_view() else {
-        state.push_log(LogLevel::Info, "No active pen selected.");
+        if let Some(ref err) = state.snapshot.state_error {
+            state.push_log(
+                LogLevel::Error,
+                format!(
+                    "Cannot list shares because local state failed to load: {}. Run /doctor or `hogman doctor`.",
+                    sanitize_single_line(err)
+                ),
+            );
+        } else {
+            state.push_log(LogLevel::Info, "No active pen selected.");
+        }
         return;
     };
     let pen_slug = sanitize_single_line(&pen.pen_slug);

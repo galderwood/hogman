@@ -44,7 +44,7 @@ pub async fn execute_sync_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: crate::config::load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: crate::config::load_config(state_dir, allow_insecure_http)?,
     };
     run_sync_with_io(&ctx, group_id, pen, registry, save_registry, io).await
 }
@@ -374,9 +374,7 @@ fn resolve_sync_selector(
         (Some(gid_hex), Some(slug)) => {
             let gid = GroupId::from_hex(gid_hex)?;
             let by_gid = store.get_pen(&gid).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unpinned pen {gid_hex}; run `hogman init` or `hogman knock` first"
-                )
+                anyhow::anyhow!("unpinned pen {gid_hex}; run `hogman init` or `hogman knock` first")
             })?;
             if by_gid.pen_slug != slug {
                 bail!(

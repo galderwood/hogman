@@ -421,6 +421,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             relays,
             proxy,
             socket,
+            reset_state,
         } => {
             Box::pin(runtime::run_doctor_cmd(
                 &ctx,
@@ -428,6 +429,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 relays,
                 proxy,
                 socket,
+                reset_state,
             ))
             .await
         }

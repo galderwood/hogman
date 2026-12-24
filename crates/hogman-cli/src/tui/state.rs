@@ -111,7 +111,11 @@ pub struct TuiSnapshot {
     pub status: Option<StatusReport>,
     pub services: ServiceHealthSummary,
     pub pending_approvals_by_pen: BTreeMap<String, usize>,
-    pub pending_approvals_warning: Option<String>,
+    /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
+    /// prominently in the TUI instead of falling back to `(no pen)`.
+    pub state_error: Option<String>,
+    /// Non-fatal subsystem warnings (corrupt authority log, daemon IPC error, service check error).
+    pub snapshot_warnings: Vec<String>,
     pub daemon_running: bool,
     pub last_refresh_unix: i64,
 }
@@ -192,9 +196,12 @@ impl TuiState {
     }
 
     /// Replaces `self.snapshot`, preserving cached pending-approval badge counts for pens not
-    /// polled on this tick, keeping `active_pen` pointing to an existing pen when possible, and
-    /// re-syncing `admin_selected` against `admin_selected_key`.
+    /// polled on this tick, keeping `active_pen` pointing to an existing pen when possible,
+    /// logging any newly surfaced state errors or warnings, and re-syncing `admin_selected`
+    /// against `admin_selected_key`.
     pub fn apply_snapshot(&mut self, mut snapshot: TuiSnapshot) {
+        let prev_state_error = self.snapshot.state_error.clone();
+        let prev_warnings = self.snapshot.snapshot_warnings.clone();
         for (slug, count) in &self.snapshot.pending_approvals_by_pen {
             if snapshot.dashboard.pens.iter().any(|p| p.pen_slug == *slug) {
                 snapshot
@@ -213,6 +220,7 @@ impl TuiState {
             self.admin_selected_key = None;
         }
         self.snapshot = snapshot;
+        self.record_snapshot_diagnostics(prev_state_error.as_deref(), &prev_warnings);
         if let Some(ref key) = self.admin_selected_key {
             let entries = build_admin_overlay_entries(self);
             if let Some(pos) = entries.iter().position(|e| &e.key == key) {
@@ -222,6 +230,43 @@ impl TuiState {
                 // rather than silently filling whichever row shifted into this index.
                 self.admin_selected = 0;
             }
+        }
+    }
+
+    /// Logs newly surfaced snapshot errors/warnings once per transition so failures are always
+    /// visible in the terminal log without spamming identical lines on every refresh tick.
+    pub fn record_snapshot_diagnostics(
+        &mut self,
+        prev_state_error: Option<&str>,
+        prev_warnings: &[String],
+    ) {
+        match (prev_state_error, self.snapshot.state_error.clone()) {
+            (prev, Some(err)) if prev != Some(err.as_str()) => {
+                self.push_log(
+                    LogLevel::Error,
+                    format!(
+                        "State error: {} — run /doctor here or `hogman doctor` in your shell (`hogman doctor --reset-state` for confirmed backup-and-reset).",
+                        sanitize_single_line(&err)
+                    ),
+                );
+            }
+            (Some(_), None) => {
+                self.push_log(LogLevel::Ok, "Local state loaded cleanly.");
+            }
+            _ => {}
+        }
+        let new_warnings: Vec<String> = self
+            .snapshot
+            .snapshot_warnings
+            .iter()
+            .filter(|w| !prev_warnings.iter().any(|p| p == *w))
+            .cloned()
+            .collect();
+        for warning in new_warnings {
+            self.push_log(
+                LogLevel::Warn,
+                format!("Warning: {}", sanitize_single_line(&warning)),
+            );
         }
     }
 
@@ -891,8 +936,9 @@ fn unix_now_secs() -> i64 {
 
 /// Loads a fresh [`TuiSnapshot`] strictly using existing `hogman-cli` helpers.
 ///
-/// Network errors (daemon stopped, registry unreachable) are recorded gracefully rather than
-/// aborting the terminal UI.
+/// Local state, daemon IPC, and service errors are captured explicitly in
+/// [`TuiSnapshot::state_error`] and [`TuiSnapshot::snapshot_warnings`] so the UI never swallows
+/// failures into a misleading `(no pen)` / healthy state.
 pub async fn load_tui_snapshot(
     state_dir: &Path,
     using_default_state_dir: bool,
@@ -903,32 +949,103 @@ pub async fn load_tui_snapshot(
     _include_inactive_pens: bool,
 ) -> TuiSnapshot {
     let sock_path = daemon_socket_path(state_dir, config);
-    let status = build_status_report(state_dir, config, &sock_path, None).ok();
+    let mut snapshot_warnings: Vec<String> = Vec::new();
+    let mut push_warning = |msg: String| {
+        let clean = sanitize_single_line(&msg);
+        if !clean.is_empty() && !snapshot_warnings.contains(&clean) {
+            snapshot_warnings.push(clean);
+        }
+    };
+
+    let (status, status_err) = match build_status_report(state_dir, config, &sock_path, None) {
+        Ok(report) => {
+            if let Some(ref sock_err) = report.daemon_socket_error {
+                push_warning(format!("daemon socket error: {sock_err}"));
+            }
+            for pen in &report.pens {
+                for warn in &pen.warnings {
+                    push_warning(format!("pen '{}': {warn}", pen.pen_slug));
+                }
+            }
+            (Some(report), None)
+        }
+        Err(err) => (None, Some(sanitize_single_line(&err.to_string()))),
+    };
     let daemon_running = status.as_ref().is_some_and(|s| s.daemon_socket_ready);
 
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
         let runner = SystemCommandRunner;
-        ServiceHealthSummary {
-            daemon: service_status(&env, &runner, ServiceKind::Daemon).ok(),
-            hostd: service_status(&env, &runner, ServiceKind::Hostd).ok(),
-        }
+        let daemon = match service_status(&env, &runner, ServiceKind::Daemon) {
+            Ok(st) => Some(st),
+            Err(err) => {
+                push_warning(format!(
+                    "background service check (hogman-daemon) failed: {err}"
+                ));
+                None
+            }
+        };
+        let hostd = match service_status(&env, &runner, ServiceKind::Hostd) {
+            Ok(st) => Some(st),
+            Err(err) => {
+                push_warning(format!(
+                    "background service check (hogman-hostd) failed: {err}"
+                ));
+                None
+            }
+        };
+        ServiceHealthSummary { daemon, hostd }
     } else {
         ServiceHealthSummary::default()
     };
 
     let pending_approvals_by_pen = BTreeMap::new();
-    let mut pending_approvals_warning = None;
+    let mut state_error = None;
 
     let dashboard = match ClientStore::open(state_dir.to_path_buf()) {
         Ok(mut store) => {
             let source = create_daemon_snapshot_source(sock_path);
             let proxy_ports =
-                crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref()).await;
-            build_admin_dashboard_snapshot(&mut store, &proxy_ports)
+                match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
+                    .await
+                {
+                    Ok(ports) => ports,
+                    Err(err) => {
+                        if daemon_running {
+                            push_warning(format!(
+                                "daemon socket is ready but live snapshot IPC failed: {err}"
+                            ));
+                        }
+                        std::collections::HashMap::new()
+                    }
+                };
+            let snap = build_admin_dashboard_snapshot(&mut store, &proxy_ports);
+            for warn in &snap.warnings {
+                // Avoid duplicating an authority-log failure already captured from `status.pens`.
+                let dup_auth_log = status.as_ref().is_some_and(|st| {
+                    warn.contains("failed loading authority log")
+                        && st.pens.iter().any(|p| {
+                            warn.starts_with(&format!("pen '{}':", p.pen_slug))
+                                && p.warnings.iter().any(|w| w.contains("authority log"))
+                        })
+                });
+                if !dup_auth_log {
+                    push_warning(warn.clone());
+                }
+            }
+            if let Some(err) = status_err {
+                push_warning(format!("local status report failed: {err}"));
+            }
+            snap
         }
         Err(err) => {
-            pending_approvals_warning = Some(sanitize_single_line(&err.to_string()));
+            let err_clean = sanitize_single_line(&err.to_string());
+            if let Some(st_err) = status_err
+                && st_err != err_clean
+            {
+                push_warning(format!("local status report failed: {st_err}"));
+            }
+            state_error = Some(err_clean);
             AdminDashboardSnapshot::default()
         }
     };
@@ -938,7 +1055,8 @@ pub async fn load_tui_snapshot(
         status,
         services,
         pending_approvals_by_pen,
-        pending_approvals_warning,
+        state_error,
+        snapshot_warnings,
         daemon_running,
         last_refresh_unix: unix_now_secs(),
     }

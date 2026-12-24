@@ -303,6 +303,7 @@ pub(crate) async fn run_terminal_with_door(
         LogLevel::Info,
         "Welcome to HÖGMAN VT100. Type /help for commands or press Ctrl-A for admin.",
     );
+    state.record_snapshot_diagnostics(None, &[]);
 
     let (tracing_tx, mut tracing_rx) = mpsc::unbounded_channel::<String>();
     let (mut terminal, guard) = TerminalGuard::enter(tracing_tx)?;
@@ -452,8 +453,12 @@ pub(crate) async fn run_terminal_with_door(
                 refresh_task.as_mut().expect("guarded by if").await
             }, if refresh_task.is_some() => {
                 refresh_task = None;
-                if let Ok(next) = res {
-                    state.apply_snapshot(next);
+                match res {
+                    Ok(next) => state.apply_snapshot(next),
+                    Err(err) => state.push_log(
+                        LogLevel::Error,
+                        format_safe_error("Background refresh failed", err),
+                    ),
                 }
             }
             _ = door_poll_ticker.tick() => {

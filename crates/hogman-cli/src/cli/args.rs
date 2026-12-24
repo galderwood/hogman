@@ -414,20 +414,31 @@ pub enum Commands {
     ///
     /// By default, revokes every active Layer-0 device except this local device (when active)
     /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
+    /// Prints a preview plan and requires typing the pen slug to confirm (or `--yes` non-interactively);
+    /// pass `--dry-run` to preview without signing or mutating state.
     Recover {
         /// Pen slug to recover (explicitly required).
         #[arg(long)]
         pen: String,
 
         /// Explicit 64-hex active device pubkey(s) to KEEP during default revoke-all-others
-        /// recovery (repeatable; conflicts with `--keep-all-others`).
+        /// recovery (repeatable).
         #[arg(long = "keep-device", conflicts_with = "keep_all_others")]
         keep_devices: Vec<String>,
+
+        /// Preview the exact devices, grants, shares, and relays affected without signing,
+        /// submitting, or modifying any local or remote state.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Skip the interactive pen-slug confirmation prompt (required for non-interactive runs).
+        #[arg(short = 'y', long, hide = true)]
+        yes: bool,
 
         /// Explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner` (repeatable).
         /// By default all other active devices are revoked; pass `--keep-all-others` to revoke
         /// ONLY the explicitly listed `--revoke` device(s).
-        #[arg(long = "revoke")]
+        #[arg(long = "revoke", hide = true)]
         revoke: Vec<String>,
 
         /// Keep all currently active devices except those explicitly listed via `--revoke`

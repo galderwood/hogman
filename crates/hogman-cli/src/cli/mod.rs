@@ -10,7 +10,7 @@ mod kick;
 pub mod knock;
 mod pen;
 #[cfg(test)]
-pub(crate) use self::pen::format_recovery_audit_summary;
+pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run_recover_with_io};
 pub mod pobox;
 pub(crate) mod runtime;
 mod server;
@@ -394,6 +394,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Recover {
             pen,
             keep_devices,
+            dry_run,
+            yes,
             revoke,
             keep_all_others,
             revoke_all_others: _,
@@ -402,12 +404,16 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => {
             Box::pin(pen::run_recover(
                 &ctx,
-                pen,
-                keep_devices,
-                revoke,
-                keep_all_others,
-                authority_log,
-                offline,
+                pen::RecoverCliOptions {
+                    pen,
+                    keep_devices,
+                    revoke,
+                    keep_all_others,
+                    dry_run,
+                    yes,
+                    authority_log,
+                    offline,
+                },
             ))
             .await
         }

@@ -237,6 +237,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
             "recover",
             "--pen",
             "kempen",
+            "--yes",
         ],
         Some(&format!("{phrase}\n")),
     )

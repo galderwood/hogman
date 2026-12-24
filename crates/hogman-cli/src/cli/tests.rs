@@ -440,6 +440,9 @@ fn clap_parses_all_v2_subcommands() {
             "--revoke",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
+        vec!["hogman", "recover", "--pen", "myfarm", "--dry-run"],
+        vec!["hogman", "recover", "--pen", "myfarm", "--yes"],
+        vec!["hogman", "recover", "--pen", "myfarm", "-y"],
         vec!["hogman", "doctor"],
         vec!["hogman", "native-host"],
         vec![
@@ -2445,6 +2448,52 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .is_ok(),
         "hidden flags must continue to parse cleanly"
     );
+
+    // Verify `recover --help` exposes only `--pen`, `--keep-device`, `--dry-run` (<= 3 visible
+    // flags) while keeping advanced/non-interactive flags hidden yet parseable.
+    let recover_help = root
+        .find_subcommand_mut("recover")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for visible_recover in ["--pen", "--keep-device", "--dry-run"] {
+        assert!(
+            recover_help.contains(visible_recover),
+            "recover --help must show {visible_recover}:\n{recover_help}"
+        );
+    }
+    for hidden_recover in [
+        "--revoke",
+        "--yes",
+        "--keep-all-others",
+        "--authority-log",
+        "--offline",
+    ] {
+        assert!(
+            !recover_help.contains(hidden_recover),
+            "hidden recover flag {hidden_recover} leaked into recover --help:\n{recover_help}"
+        );
+    }
+    match Cli::try_parse_from(["hogman", "recover", "--pen", "myfarm", "--dry-run"])
+        .unwrap()
+        .command
+    {
+        Commands::Recover { dry_run, yes, .. } => {
+            assert!(dry_run);
+            assert!(!yes);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "recover", "--pen", "myfarm", "-y"])
+        .unwrap()
+        .command
+    {
+        Commands::Recover { dry_run, yes, .. } => {
+            assert!(!dry_run);
+            assert!(yes);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
 }
 
 #[tokio::test]

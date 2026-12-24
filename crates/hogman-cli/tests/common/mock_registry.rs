@@ -19,8 +19,13 @@ use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
+use ciborium::Value;
 use futures_util::stream::{self, Stream};
+use hogman_dag::cbor::{
+    CborMapBuilder, cbor_bytes, cbor_i64, cbor_u16, encode_canonical_value_int_keys,
+};
+use hogman_dag::pobox::{DoorKind, DoorOpenPayload};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature, EntryHash,
     EquivocationOutcome, GroupId, HOST_SHARES_MAX_BYTES, LogOp, RevocationAck,
@@ -152,9 +157,17 @@ struct MockPen {
     watch_auth_tx: watch::Sender<u64>,
 }
 
+struct MockPoboxDoor {
+    group_id: GroupId,
+    opener_pubkey: Ed25519PublicKey,
+    payload_cbor: Vec<u8>,
+    drops: Vec<Vec<u8>>,
+}
+
 struct MockStoreInner {
     fleet_relay_urls: Vec<String>,
     pens: HashMap<GroupId, MockPen>,
+    pobox_doors: HashMap<String, MockPoboxDoor>,
     active_subscription_pens: HashSet<GroupId>,
     faults: MockFaults,
 }
@@ -192,6 +205,7 @@ impl MockRegistry {
         let inner = Arc::new(Mutex::new(MockStoreInner {
             fleet_relay_urls,
             pens: HashMap::new(),
+            pobox_doors: HashMap::new(),
             active_subscription_pens: HashSet::new(),
             faults: MockFaults::default(),
         }));
@@ -418,6 +432,23 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v2/pens/{group_id}/revocation-acks",
             get(handle_list_revocation_acks).post(handle_put_revocation_ack),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/doors",
+            post(handle_pobox_open_door),
+        )
+        .route("/v2/pobox/doors/{door_id}", get(handle_pobox_get_door))
+        .route(
+            "/v2/pobox/doors/{door_id}/drops",
+            post(handle_pobox_post_door_drop),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/doors/{door_id}/drops",
+            get(handle_pobox_get_door_drops),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/doors/{door_id}",
+            delete(handle_pobox_close_door),
         )
         .route("/v2/pens/{group_id}/watch", get(handle_watch_sse))
         .with_state(state)
@@ -2041,4 +2072,162 @@ async fn handle_watch_sse(
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+async fn handle_pobox_open_door(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &body) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let payload = match DoorOpenPayload::from_canonical_cbor(&body) {
+        Ok(p) => p,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid door payload: {e}")),
+    };
+    if let Err(e) = payload.verify() {
+        return err_resp(StatusCode::BAD_REQUEST, format!("door verify failed: {e}"));
+    }
+    if payload.group_id != group_id || payload.opener_pubkey != caller {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "door payload group_id or opener_pubkey mismatch",
+        );
+    }
+
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    let role = CallerRole::inspect(&pen.state, &caller);
+    let allowed = match payload.door_kind {
+        DoorKind::JoinPen => role.is_owner,
+        DoorKind::AddOwnDevice => role.can_submit_standard(),
+    };
+    if !allowed {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized to open door");
+    }
+
+    let key = hex::encode(payload.door_id);
+    inner.pobox_doors.insert(
+        key,
+        MockPoboxDoor {
+            group_id,
+            opener_pubkey: caller,
+            payload_cbor: body.to_vec(),
+            drops: Vec::new(),
+        },
+    );
+    let mut map = CborMapBuilder::new();
+    map.insert(1, cbor_bytes(payload.door_id.as_slice()))
+        .insert(2, cbor_i64(payload.opened_at_unix))
+        .insert(3, cbor_i64(payload.expires_at_unix))
+        .insert(4, cbor_u16(u16::from(payload.max_drops)));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::CREATED, resp)
+}
+
+async fn handle_pobox_get_door(
+    State(state): State<AppState>,
+    Path(door_id): Path<String>,
+) -> Response {
+    let inner = state.inner.lock().unwrap();
+    match inner.pobox_doors.get(&door_id) {
+        Some(door) => cbor_resp(StatusCode::OK, door.payload_cbor.clone()),
+        None => err_resp(StatusCode::NOT_FOUND, "door not found"),
+    }
+}
+
+async fn handle_pobox_post_door_drop(
+    State(state): State<AppState>,
+    Path(door_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let mut inner = state.inner.lock().unwrap();
+    match inner.pobox_doors.get_mut(&door_id) {
+        Some(door) => {
+            door.drops.push(body.to_vec());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => err_resp(StatusCode::NOT_FOUND, "door not found"),
+    }
+}
+
+async fn handle_pobox_get_door_drops(
+    State(state): State<AppState>,
+    Path((group_id_hex, door_id)): Path<(String, String)>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &[]) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    let role = CallerRole::inspect(&pen.state, &caller);
+    if !role.can_submit_standard() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let Some(door) = inner.pobox_doors.get(&door_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "door not found");
+    };
+    if door.group_id != group_id || (door.opener_pubkey != caller && !role.is_owner) {
+        return err_resp(StatusCode::FORBIDDEN, "not door opener");
+    }
+    let items: Vec<Value> = door.drops.iter().cloned().map(Value::Bytes).collect();
+    let mut map = CborMapBuilder::new();
+    map.insert(1, Value::Array(items));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
+}
+
+async fn handle_pobox_close_door(
+    State(state): State<AppState>,
+    Path((group_id_hex, door_id)): Path<(String, String)>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &[]) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    let role = CallerRole::inspect(&pen.state, &caller);
+    if !role.can_submit_standard() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let allowed = match inner.pobox_doors.get(&door_id) {
+        Some(door) => door.group_id == group_id && (door.opener_pubkey == caller || role.is_owner),
+        None => return err_resp(StatusCode::NOT_FOUND, "door not found"),
+    };
+    if !allowed {
+        return err_resp(StatusCode::FORBIDDEN, "not door opener");
+    }
+    inner.pobox_doors.remove(&door_id);
+    StatusCode::NO_CONTENT.into_response()
 }

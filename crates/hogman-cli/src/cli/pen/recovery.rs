@@ -11,13 +11,14 @@ use hogman_dag::{Ed25519PublicKey, RecoveryPhrase};
 
 use crate::cli::CliContext;
 use crate::cli::admission::{read_regular_file_bounded, read_stdin_bounded};
+use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::terminal::{
     MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
     sanitize_cli_display,
 };
 use crate::ops::{
-    RecoverRotateOwnerOutcome, RecoveryDeviceSummary, RecoveryRevocationPolicy,
-    recover_rotate_owner,
+    RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner, plan_recover_rotate_owner,
 };
 use crate::state::{ClientStore, LocalFileKeychain};
 
@@ -167,6 +168,161 @@ fn format_recovery_device_line(dev: &RecoveryDeviceSummary) -> String {
     format!("  - {}{}{}", dev.device_pubkey.to_hex(), label, local_tag)
 }
 
+/// CLI options for `hogman recover`.
+#[derive(Debug, Clone)]
+pub struct RecoverCliOptions {
+    pub pen: String,
+    pub keep_devices: Vec<String>,
+    pub revoke: Vec<String>,
+    pub keep_all_others: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub authority_log: Option<PathBuf>,
+    pub offline: bool,
+}
+
+fn append_local_device_revoked_warning(
+    lines: &mut Vec<String>,
+    pen_slug: &str,
+    local_device_already_revoked: bool,
+) {
+    let safe_slug = sanitize_cli_display(pen_slug);
+    if local_device_already_revoked {
+        lines.push(
+            "WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "WARNING: This recovery revokes this local device's transport key permanently in Layer-0."
+                .to_owned(),
+        );
+    }
+    lines.push(
+        "  Local pen status will remain Quarantined on this machine (it cannot connect to shares or host `hogman-hostd`), while this machine holds the rotated owner key."
+            .to_owned(),
+    );
+    lines.push("  Re-enroll a fresh active device under the rotated owner key:".to_owned());
+    lines.push(format!(
+        "    1. On this recovering machine (keep its state directory until ownership moves): `hogman open --pen {safe_slug}`"
+    ));
+    lines.push(
+        "    2. On a fresh device (or fresh `--state-dir` on this machine): `hogman knock <door-key>`"
+            .to_owned(),
+    );
+    lines.push(format!(
+        "    3. Back on this recovering machine: `hogman approve --pen {safe_slug}`"
+    ));
+    lines.push(format!(
+        "    4. (Optional, to move ownership onto the newly enrolled active device): run `hogman recover --pen {safe_slug}` (with `--keep-device <pubkey>` for any other known-good devices) from that newly enrolled device using your 24-word recovery phrase, then retire this quarantined state directory."
+    ));
+}
+
+pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> String {
+    let mut lines = Vec::new();
+    let safe_slug = sanitize_cli_display(&plan.pen_slug);
+    lines.push(format!(
+        "Recovery preview for pen '{safe_slug}' (owner_epoch={} -> {}, seq={}, gmk_epoch={}):",
+        plan.previous_owner_epoch, plan.new_owner_epoch, plan.next_seq, plan.next_gmk_epoch
+    ));
+    if plan.unfreezes_equivocation {
+        lines.push("  - Clears active equivocation freeze.".to_owned());
+    }
+    if plan.cancels_pending_delete {
+        lines.push("  - Cancels pending pen deletion.".to_owned());
+    }
+
+    lines.push(format!(
+        "Active devices to revoke ({}):",
+        plan.revoked_device_summaries.len()
+    ));
+    if plan.revoked_device_summaries.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for dev in &plan.revoked_device_summaries {
+            lines.push(format_recovery_device_line(dev));
+        }
+    }
+
+    lines.push(format!(
+        "Active devices to keep ({}):",
+        plan.kept_device_summaries.len()
+    ));
+    if plan.kept_device_summaries.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for dev in &plan.kept_device_summaries {
+            lines.push(format_recovery_device_line(dev));
+        }
+    }
+
+    lines.push(format!(
+        "All-time already-revoked devices ({}, remain permanently revoked):",
+        plan.already_revoked_devices.len()
+    ));
+    if plan.already_revoked_devices.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for pk in &plan.already_revoked_devices {
+            lines.push(format!("  - {}", pk.to_hex()));
+        }
+    }
+
+    lines.push(format!(
+        "Active ACME CertGrants to revoke: {}",
+        plan.revoked_grants_count
+    ));
+
+    if plan.stripped_directory_shares > 0 {
+        let names = plan
+            .stripped_share_names
+            .iter()
+            .map(|s| sanitize_cli_display(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Directory shares to strip ({}): {} (all shares must be re-shared after recovery).",
+            plan.stripped_directory_shares, names
+        ));
+    } else {
+        lines.push(
+            "Directory shares to strip: 0 (any shares must be re-shared after recovery)."
+                .to_owned(),
+        );
+    }
+
+    if plan.stripped_relay_overrides {
+        let relays = plan
+            .stripped_relay_urls
+            .iter()
+            .map(|u| sanitize_cli_display(u))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("Relay overrides to strip: {relays}"));
+    }
+    if plan.stripped_directory_members > 0 {
+        lines.push(format!(
+            "Non-surviving directory member entries to strip: {}",
+            plan.stripped_directory_members
+        ));
+    }
+
+    if !plan.local_device_survives {
+        append_local_device_revoked_warning(
+            &mut lines,
+            &plan.pen_slug,
+            plan.local_device_already_revoked,
+        );
+    }
+
+    lines.push(
+        "Note: Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
+            .to_owned(),
+    );
+
+    lines.join("\n")
+}
+
 pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -216,8 +372,19 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
         || out.stripped_directory_shares > 0
         || out.stripped_relay_overrides
     {
+        let share_detail = if out.stripped_share_names.is_empty() {
+            String::new()
+        } else {
+            let names = out
+                .stripped_share_names
+                .iter()
+                .map(|s| sanitize_cli_display(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" [{names}]")
+        };
         lines.push(format!(
-            "Directory rebuilt cleanly (stripped {} non-surviving member(s), {} share(s){}).",
+            "Directory rebuilt cleanly (stripped {} non-surviving member(s), {} share(s){share_detail}{}; any shares must be re-shared after recovery).",
             out.stripped_directory_members,
             out.stripped_directory_shares,
             if out.stripped_relay_overrides {
@@ -230,97 +397,181 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
 
     if !out.already_revoked_devices.is_empty() {
         lines.push(format!(
-            "Already-revoked devices ({}, remain permanently revoked):",
+            "All-time already-revoked devices ({}, remain permanently revoked):",
             out.already_revoked_devices.len()
         ));
         for pk in &out.already_revoked_devices {
             lines.push(format!("  - {}", pk.to_hex()));
         }
     }
+
+    if !out.local_device_survives {
+        append_local_device_revoked_warning(
+            &mut lines,
+            &out.pen_slug,
+            out.local_device_already_revoked,
+        );
+    }
+
     lines.push(
-        "Note: Any already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
+        "Note: Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
             .to_owned(),
     );
 
     lines.join("\n")
 }
 
-pub(in crate::cli) async fn run_recover(
-    ctx: &CliContext,
-    pen: String,
-    keep_devices: Vec<String>,
-    revoke: Vec<String>,
-    keep_all_others: bool,
-    authority_log: Option<PathBuf>,
-    offline: bool,
-) -> anyhow::Result<()> {
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let Some(_rec) = store.find_by_slug(&pen) else {
-        bail!("pen '{pen}' not found");
-    };
+fn parse_recovery_policy(opts: &RecoverCliOptions) -> anyhow::Result<RecoveryRevocationPolicy> {
     let mut parsed_keep = BTreeSet::new();
-    for raw_pk in keep_devices {
+    for raw_pk in &opts.keep_devices {
         let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
         pk.validate()?;
         parsed_keep.insert(pk);
     }
     let mut parsed_revoke = BTreeSet::new();
-    for raw_pk in revoke {
+    for raw_pk in &opts.revoke {
         let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
         pk.validate()?;
         parsed_revoke.insert(pk);
     }
-    let policy = if keep_all_others {
-        RecoveryRevocationPolicy::KeepAllOthers {
+    if opts.keep_all_others {
+        Ok(RecoveryRevocationPolicy::KeepAllOthers {
             revoked_devices: parsed_revoke,
-        }
+        })
     } else {
-        RecoveryRevocationPolicy::RevokeAllOthers {
+        Ok(RecoveryRevocationPolicy::RevokeAllOthers {
             keep_devices: parsed_keep,
             extra_revokes: parsed_revoke,
-        }
-    };
+        })
+    }
+}
 
+pub(in crate::cli) async fn run_recover(
+    ctx: &CliContext,
+    opts: RecoverCliOptions,
+) -> anyhow::Result<()> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !opts.dry_run && !interactive && !opts.yes {
+        bail!(
+            "non-interactive recovery requires --yes (or pass --dry-run to preview without signing)"
+        );
+    }
     let phrase = read_recovery_phrase_from_stdin().await?;
+    let mut io = StdApproveIo;
+    run_recover_with_io(ctx, opts, &phrase, interactive, &mut io).await
+}
 
-    let out = recover_rotate_owner(
-        &mut store,
-        &keychain,
-        &pen,
-        &phrase,
+pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
+    ctx: &CliContext,
+    opts: RecoverCliOptions,
+    phrase: &RecoveryPhrase,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    if !opts.dry_run && !interactive && !opts.yes {
+        bail!(
+            "non-interactive recovery requires --yes (or pass --dry-run to preview without signing)"
+        );
+    }
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let Some(_rec) = store.find_by_slug(&opts.pen) else {
+        bail!("pen '{}' not found", opts.pen);
+    };
+    let policy = parse_recovery_policy(&opts)?;
+
+    let plan = plan_recover_rotate_owner(
+        &store,
+        &opts.pen,
+        phrase,
         policy,
-        authority_log.as_deref(),
-        offline,
+        opts.authority_log.as_deref(),
+        opts.offline,
         ctx.allow_insecure_http,
     )
     .await?;
 
+    if opts.dry_run {
+        if ctx.json {
+            let json_out = serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": true,
+                "pen_slug": plan.pen_slug,
+                "group_id": plan.group_id.to_hex(),
+                "owner_epoch": plan.previous_owner_epoch,
+                "next_owner_epoch": plan.new_owner_epoch,
+                "next_seq": plan.next_seq,
+                "next_gmk_epoch": plan.next_gmk_epoch,
+                "cancels_pending_delete": plan.cancels_pending_delete,
+                "unfreezes_equivocation": plan.unfreezes_equivocation,
+                "revoked_devices": plan.revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "revoked_device_summaries": plan.revoked_device_summaries,
+                "kept_devices": plan.kept_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "kept_device_summaries": plan.kept_device_summaries,
+                "already_revoked_devices": plan.already_revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "revoked_grants_count": plan.revoked_grants_count,
+                "stripped_directory_members": plan.stripped_directory_members,
+                "stripped_directory_shares": plan.stripped_directory_shares,
+                "stripped_share_names": plan.stripped_share_names,
+                "stripped_relay_overrides": plan.stripped_relay_overrides,
+                "stripped_relay_urls": plan.stripped_relay_urls,
+                "local_device_already_revoked": plan.local_device_already_revoked,
+                "local_device_survives": plan.local_device_survives,
+            }))?;
+            io.write_output(&format!("{json_out}\n"))?;
+        } else {
+            io.write_output(&format!(
+                "{}\nDry run: no RotateOwner entry was signed, submitted, or persisted.\n",
+                format_recovery_preview_plan(&plan)
+            ))?;
+        }
+        return Ok(());
+    }
+
+    if interactive && !opts.yes {
+        let slug = sanitize_cli_display(&plan.pen_slug);
+        io.write_prompt(&format!("{}\n", format_recovery_preview_plan(&plan)))?;
+        io.write_prompt(&format!(
+            "Type '{slug}' to confirm irreversible forward-only owner recovery for pen '{slug}': "
+        ))?;
+        let Some(raw) = io.read_line()? else {
+            io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+            return Ok(());
+        };
+        if raw.trim() != plan.pen_slug {
+            io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+            return Ok(());
+        }
+    }
+
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let out = execute_recover_rotate_owner(&mut store, &keychain, phrase, plan).await?;
+
     if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "pen_slug": out.pen_slug,
-                "group_id": out.group_id.to_hex(),
-                "owner_epoch": out.previous_owner_epoch,
-                "next_owner_epoch": out.new_owner_epoch,
-                "pk_owner_new": out.pk_owner_new.to_hex(),
-                "owner_ek_hash": out.owner_ek_hash_hex,
-                "entry_seq": out.entry_seq,
-                "gmk_epoch": out.gmk_epoch,
-                "directory_seq": out.directory_seq,
-                "revoked_devices": out.revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
-                "kept_devices": out.kept_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
-                "already_revoked_devices": out.already_revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
-                "revoked_grants_count": out.revoked_grants_count,
-                "stripped_directory_members": out.stripped_directory_members,
-                "stripped_directory_shares": out.stripped_directory_shares,
-                "stripped_relay_overrides": out.stripped_relay_overrides,
-                "registry_synced": out.registry_synced,
-            }))?
-        );
+        let json_out = serde_json::to_string_pretty(&serde_json::json!({
+            "pen_slug": out.pen_slug,
+            "group_id": out.group_id.to_hex(),
+            "owner_epoch": out.previous_owner_epoch,
+            "next_owner_epoch": out.new_owner_epoch,
+            "pk_owner_new": out.pk_owner_new.to_hex(),
+            "owner_ek_hash": out.owner_ek_hash_hex,
+            "entry_seq": out.entry_seq,
+            "gmk_epoch": out.gmk_epoch,
+            "directory_seq": out.directory_seq,
+            "revoked_devices": out.revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+            "kept_devices": out.kept_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+            "already_revoked_devices": out.already_revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+            "revoked_grants_count": out.revoked_grants_count,
+            "stripped_directory_members": out.stripped_directory_members,
+            "stripped_directory_shares": out.stripped_directory_shares,
+            "stripped_share_names": out.stripped_share_names,
+            "stripped_relay_overrides": out.stripped_relay_overrides,
+            "stripped_relay_urls": out.stripped_relay_urls,
+            "local_device_already_revoked": out.local_device_already_revoked,
+            "local_device_survives": out.local_device_survives,
+            "registry_synced": out.registry_synced,
+        }))?;
+        io.write_output(&format!("{json_out}\n"))?;
     } else {
-        println!("{}", format_recovery_audit_summary(&out));
+        io.write_output(&format!("{}\n", format_recovery_audit_summary(&out)))?;
     }
     Ok(())
 }

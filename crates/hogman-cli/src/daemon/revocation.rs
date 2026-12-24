@@ -136,7 +136,17 @@ impl Layer0RevocationVerifier {
         };
 
         // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
-        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
+            let keys_dir = self.state_dir.join("keys");
+            if !keys_dir.is_dir() {
+                return None;
+            }
+            LocalFileKeychain::open(keys_dir)
+                .ok()
+                .and_then(|kc| ops::load_owner_secret_key(&kc, self.group_id).ok())
+        })
+        .await
+        {
             Ok(f) => f,
             Err(err) => {
                 debug!(

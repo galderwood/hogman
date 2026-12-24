@@ -3337,3 +3337,71 @@ fn admin_dashboard_snapshot_surfaces_pending_delete_timestamp_and_clears_active_
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
+    use hogman_dag::derive_pen_transport_key;
+
+    use crate::ops::{load_or_init_master_seed, store_pen_gmk};
+    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+
+    hogman_net::ensure_crypto_provider();
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-nonhost-alpns-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&keychain).unwrap();
+    let state = sample_genesis_state();
+    let gid = state.group_id();
+    let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+    let gmk = Gmk::generate().unwrap();
+    store_pen_gmk(&keychain, gid, &gmk).unwrap();
+
+    let rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        sk_transport.public_key(),
+        state.pk_owner(),
+        state.pk_recovery(),
+        state.owner_epoch(),
+        state.recovery_epoch(),
+        state.gmk_epoch(),
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("http://127.0.0.1:9").unwrap(),
+        Vec::new(),
+        Some(DirectorySnapshot {
+            pen_name: "My Farm".to_owned(),
+            pen_slug: "myfarm".to_owned(),
+            ..Default::default()
+        }),
+    );
+    store.upsert_pen(rec).unwrap();
+
+    let mut cfg = super::DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    let daemon = super::DaemonRuntime::start(cfg)
+        .await
+        .expect("start daemon");
+
+    let endpoint = daemon
+        .inner
+        .endpoint_mgr
+        .get_active(gid.as_bytes())
+        .expect("active pen endpoint");
+    assert!(
+        endpoint.alpns().is_empty(),
+        "G2: non-host daemon pen endpoint must bind with alpns = [] (got {:?})",
+        endpoint.alpns()
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

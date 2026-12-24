@@ -620,12 +620,13 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 .map(canonical_relay_url_str)
                 .collect();
 
-            let is_active_owner = load_owner_secret_key(keychain, group_id)
-                .ok()
-                .or_else(|| prepared.owner_sk_opt.clone())
-                .is_some_and(|sk| sk.public_key() == state.pk_owner());
-            let self_revokes_since_gmk_rotation = if is_active_owner {
-                count_self_revokes_since_last_gmk_rotation(&state)
+            let raw_self_revokes = count_self_revokes_since_last_gmk_rotation(&state);
+            let self_revokes_since_gmk_rotation = if raw_self_revokes > 0
+                && load_owner_secret_key(keychain, group_id)
+                    .ok()
+                    .is_some_and(|sk| sk.public_key() == state.pk_owner())
+            {
+                raw_self_revokes
             } else {
                 0
             };

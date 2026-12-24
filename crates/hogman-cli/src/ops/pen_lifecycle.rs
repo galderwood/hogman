@@ -30,7 +30,9 @@ use crate::state::{
 use super::host_shares::default_shares_file_path;
 use super::local_shares_io::load_local_shares_file_optional;
 use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
-use super::sync::{apply_pen_sync_result, fetch_pen_sync_network, prepare_pen_sync};
+use super::sync::{
+    apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
+};
 use super::sync_reconstruct::{
     fetch_entry_checkpoint_pairs, map_canonical_cbor_upgrade_error,
     reconstruct_verified_state_for_record,
@@ -56,7 +58,9 @@ pub struct PenDeleteSummary {
 
 /// Returned when `hogman-registry` refuses `DeletePen` with `409 Conflict` (`active_subscription`).
 #[derive(Debug, thiserror::Error)]
-#[error("cannot delete pen '{pen_slug}': an active Stripe subscription is still running; re-run with `hogman pen delete {pen_slug} --cancel-subscription` (or cancel the subscription first)")]
+#[error(
+    "cannot delete pen '{pen_slug}': an active Stripe subscription is still running; re-run with `hogman pen delete {pen_slug} --cancel-subscription` (or cancel the subscription first)"
+)]
 pub struct ActiveSubscriptionBlocked {
     pub pen_slug: String,
 }
@@ -564,7 +568,11 @@ pub async fn execute_pen_cancel_delete(
             None,
             allow_insecure_http,
         ) {
-            Ok(prepared) => match fetch_pen_sync_network(&prepared).await {
+            Ok(prepared) => match fetch_pen_sync_network_with_owner_fallback(&prepared, || {
+                load_owner_secret_key(keychain, rec.group_id).ok()
+            })
+            .await
+            {
                 Ok(fetched) => {
                     match apply_pen_sync_result(store, keychain, &prepared, fetched, false, false) {
                         Ok((sync_out, _)) => {

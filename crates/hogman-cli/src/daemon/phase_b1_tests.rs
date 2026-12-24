@@ -1138,3 +1138,101 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
 
     fx.shutdown().await;
 }
+
+/// Regression test (`G5`): `evaluate_candidate_under_lock` MUST NOT call `load_secret` on
+/// `KeychainSlot::owner_key(group_id)` when a grant is outside its renewal window (`NotDue`),
+/// and MUST load it once the grant enters its renewal window.
+#[tokio::test]
+async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
+    use std::sync::Mutex as StdMutex;
+    use zeroize::Zeroizing;
+
+    use crate::state::InMemoryKeychain;
+
+    #[derive(Debug)]
+    struct SpyKeychain {
+        inner: InMemoryKeychain,
+        loaded_slots: StdMutex<Vec<KeychainSlot>>,
+    }
+
+    impl SpyKeychain {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryKeychain::new(),
+                loaded_slots: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn owner_key_loads(&self, group_id: hogman_dag::GroupId) -> usize {
+            let target = KeychainSlot::owner_key(group_id);
+            self.loaded_slots
+                .lock()
+                .expect("spy mutex poisoned")
+                .iter()
+                .filter(|slot| *slot == &target)
+                .count()
+        }
+    }
+
+    impl KeychainStore for SpyKeychain {
+        fn store_secret(
+            &self,
+            slot: &KeychainSlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.inner.store_secret(slot, policy, secret)
+        }
+
+        fn load_secret(&self, slot: &KeychainSlot) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+            self.loaded_slots
+                .lock()
+                .expect("spy mutex poisoned")
+                .push(slot.clone());
+            self.inner.load_secret(slot)
+        }
+
+        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
+            self.inner.delete_secret(slot)
+        }
+    }
+
+    let fx = DaemonFixture::setup().await;
+    let (_host_dir, _host_sk, approve_host) = fx.enroll("host-g5", "nas", "nas-g5", true).await;
+    let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
+
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&fx.group_id).unwrap().clone();
+    let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let cand = rec.auto_renew_grants[0].clone();
+
+    let spy = SpyKeychain::new();
+    spy.store_secret(
+        &KeychainSlot::owner_key(fx.group_id),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        fx.owner_sk.as_bytes(),
+    )
+    .unwrap();
+
+    // Outside renewal window (> 30d left): NotDue with ZERO owner_key loads.
+    let now_early = initial_exp - (AUTO_RENEW_THRESHOLD_SECS + 10_000);
+    let early_dec = evaluate_candidate_under_lock(&rec, &st, &spy, &cand, now_early).unwrap();
+    assert!(matches!(early_dec, CandidateDecision::NotDue));
+    assert_eq!(
+        spy.owner_key_loads(fx.group_id),
+        0,
+        "evaluate_candidate_under_lock must never load sk_owner when grant is NotDue"
+    );
+
+    // Inside renewal window (<= 30d left): loads sk_owner exactly once and returns Ready.
+    let now_due = initial_exp - (AUTO_RENEW_THRESHOLD_SECS - 3_600);
+    let due_dec = evaluate_candidate_under_lock(&rec, &st, &spy, &cand, now_due).unwrap();
+    assert!(matches!(due_dec, CandidateDecision::Ready(_)));
+    assert_eq!(
+        spy.owner_key_loads(fx.group_id),
+        1,
+        "evaluate_candidate_under_lock must load sk_owner once when renewal is due"
+    );
+
+    fx.shutdown().await;
+}

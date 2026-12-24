@@ -167,6 +167,16 @@ pub(super) fn evaluate_candidate_under_lock(
         });
     }
 
+    // Check renewal window BEFORE loading `sk_owner` so periodic daemon ticks never pull
+    // cold owner signing key material into memory while a grant is not yet due (`G5`).
+    let ttl_days = cand.ttl_days.clamp(1, AUTO_RENEW_TTL_DAYS as u64);
+    let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
+    let renew_window_secs = (ttl_secs / 3).max(3_600);
+    let remaining = live_grant.expires_at_unix.saturating_sub(now_unix);
+    if remaining > renew_window_secs {
+        return Ok(CandidateDecision::NotDue);
+    }
+
     let owner_sk_opt = ops::load_owner_secret_key(keychain, rec.group_id)
         .ok()
         .filter(|sk| sk.public_key() == state.pk_owner());
@@ -176,14 +186,6 @@ pub(super) fn evaluate_candidate_under_lock(
         });
     };
     let scope_label = "root".to_owned();
-
-    let ttl_days = cand.ttl_days.clamp(1, AUTO_RENEW_TTL_DAYS as u64);
-    let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
-    let renew_window_secs = (ttl_secs / 3).max(3_600);
-    let remaining = live_grant.expires_at_unix.saturating_sub(now_unix);
-    if remaining > renew_window_secs {
-        return Ok(CandidateDecision::NotDue);
-    }
 
     let new_grant_id = GrantId::generate()?;
     let new_expires_at = now_unix
@@ -373,7 +375,16 @@ pub async fn run_autorenew_pass_for_pen(
             allow_insecure_http,
         )?
     };
-    let fetched = ops::fetch_pen_sync_network(&prepared_sync).await?;
+    let fetched = ops::fetch_pen_sync_network_with_owner_fallback(&prepared_sync, || {
+        let keys_dir = state_dir.join("keys");
+        if !keys_dir.is_dir() {
+            return None;
+        }
+        LocalFileKeychain::open(keys_dir)
+            .ok()
+            .and_then(|kc| ops::load_owner_secret_key(&kc, group_id).ok())
+    })
+    .await?;
     {
         let _guard = store_lock.lock().await;
         let mut store = ClientStore::open(state_dir.to_path_buf())?;

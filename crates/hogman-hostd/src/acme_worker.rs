@@ -496,7 +496,7 @@ pub fn spawn_acme_worker(
 
         loop {
             if self_revoked.is_cancelled() {
-                quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
                 break;
             }
             if cancel.is_cancelled() {
@@ -583,7 +583,12 @@ pub fn spawn_acme_worker(
             if !paused {
                 for (fqdn, scope) in &managed_shares {
                     if self_revoked.is_cancelled() {
-                        quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                        quarantine_clear_certs(
+                            &acl,
+                            &cert_resolver,
+                            &cert_manager,
+                            &mut cert_status,
+                        );
                         return;
                     }
                     if cancel.is_cancelled() {
@@ -661,7 +666,7 @@ pub fn spawn_acme_worker(
             for (fqdn, scope) in &shares_with_active_grant {
                 let fqdn = fqdn.as_str();
                 if self_revoked.is_cancelled() {
-                    quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                    quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
                     return;
                 }
                 if cancel.is_cancelled() {
@@ -684,6 +689,7 @@ pub fn spawn_acme_worker(
                                 Ok(Some(ck)) => {
                                     if self_revoked.is_cancelled() {
                                         quarantine_clear_certs(
+                                            &acl,
                                             &cert_resolver,
                                             &cert_manager,
                                             &mut cert_status,
@@ -762,7 +768,12 @@ pub fn spawn_acme_worker(
                 match cert_manager.ensure_certificate(fqdn).await {
                     Ok(issued) => {
                         if self_revoked.is_cancelled() {
-                            quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                            quarantine_clear_certs(
+                                &acl,
+                                &cert_resolver,
+                                &cert_manager,
+                                &mut cert_status,
+                            );
                             return;
                         }
                         if shares_rx
@@ -888,7 +899,7 @@ pub fn spawn_acme_worker(
             }
 
             if self_revoked.is_cancelled() {
-                quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
                 break;
             }
             if cancel.is_cancelled() {
@@ -906,7 +917,7 @@ pub fn spawn_acme_worker(
             tokio::select! {
                 biased;
                 _ = self_revoked.cancelled() => {
-                    quarantine_clear_certs(&cert_resolver, &cert_manager, &mut cert_status);
+                    quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
                     break;
                 }
                 _ = cancel.cancelled() => break,
@@ -1231,16 +1242,23 @@ impl CertStatusTracker {
 }
 
 fn quarantine_clear_certs(
+    acl: &AclController,
     cert_resolver: &ShareCertResolver,
     cert_manager: &CertManager,
     cert_status: &mut CertStatusTracker,
 ) {
     cert_resolver.clear();
-    let _ = cert_manager.gc_deleted_shares(&HashSet::new());
-    cert_status.clear();
-    warn!(
-        "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
-    );
+    if acl.is_self_revoked() {
+        let _ = cert_manager.gc_deleted_shares(&HashSet::new());
+        cert_status.clear();
+        warn!(
+            "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
+        );
+    } else {
+        warn!(
+            "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certs and stopping ACME worker without wiping cached disk certs"
+        );
+    }
 }
 
 fn clamp_earlier_wakeup(next_wakeup_unix: &mut i64, candidate_unix: i64, now_unix: i64) {

@@ -154,6 +154,7 @@ pub struct ManagedPenEndpoint {
     pen_id: PenId,
     endpoint: Endpoint,
     allowed_relays: Arc<RwLock<BTreeSet<RelayUrl>>>,
+    current_alpns: Arc<RwLock<Vec<Vec<u8>>>>,
     allow_insecure_http: bool,
     relay_quic_port: Option<u16>,
     revoked: Arc<AtomicBool>,
@@ -229,6 +230,7 @@ impl ManagedPenEndpoint {
             PortmapperConfig::Disabled
         };
 
+        let initial_alpns = config.alpns.clone();
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&config.secret_key_bytes))
             .clear_address_lookup()
@@ -246,9 +248,9 @@ impl ManagedPenEndpoint {
         if !config.bind_addrs.is_empty() {
             builder = builder.clear_ip_transports();
             for addr in config.bind_addrs {
-                builder = builder
-                    .bind_addr(addr)
-                    .map_err(|err| NetError::Endpoint(format!("invalid bind addr {addr}: {err}")))?;
+                builder = builder.bind_addr(addr).map_err(|err| {
+                    NetError::Endpoint(format!("invalid bind addr {addr}: {err}"))
+                })?;
             }
         }
 
@@ -276,6 +278,7 @@ impl ManagedPenEndpoint {
             pen_id: config.pen_id,
             endpoint,
             allowed_relays,
+            current_alpns: Arc::new(RwLock::new(initial_alpns)),
             allow_insecure_http: config.allow_insecure_http,
             relay_quic_port: config.relay_quic_port,
             revoked,
@@ -348,6 +351,29 @@ impl ManagedPenEndpoint {
         }
 
         *self.allowed_relays.write().expect("poisoned") = desired;
+        Ok(())
+    }
+
+    /// Returns the current set of ALPN protocols accepted by this endpoint.
+    pub fn alpns(&self) -> Vec<Vec<u8>> {
+        self.current_alpns.read().expect("poisoned").clone()
+    }
+
+    /// Hot-swaps the accepted ALPN protocols on the live `iroh::Endpoint` without rebinding
+    /// sockets or changing `local_peer_id()`.
+    ///
+    /// Passing an empty `Vec` immediately stops accepting new inbound handshakes while keeping
+    /// outbound `connect` / `connect_game` fully operational.
+    pub fn set_alpns(&self, alpns: Vec<Vec<u8>>) -> Result<()> {
+        if self.endpoint.is_closed() {
+            return Err(NetError::Closed);
+        }
+        let mut guard = self.current_alpns.write().expect("poisoned");
+        if self.endpoint.is_closed() {
+            return Err(NetError::Closed);
+        }
+        self.endpoint.set_alpns(alpns.clone());
+        *guard = alpns;
         Ok(())
     }
 
@@ -424,7 +450,9 @@ impl PenTransport for ManagedPenEndpoint {
     }
 
     fn sync_allowed_relays(&self, allowed_relay_urls: Vec<Url>) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { ManagedPenEndpoint::sync_allowed_relays(self, allowed_relay_urls).await })
+        Box::pin(
+            async move { ManagedPenEndpoint::sync_allowed_relays(self, allowed_relay_urls).await },
+        )
     }
 
     fn network_change(&self) -> BoxFuture<'_, ()> {

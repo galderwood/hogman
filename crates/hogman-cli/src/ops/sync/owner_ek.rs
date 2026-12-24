@@ -73,11 +73,96 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         return Ok(());
     }
     let group_id = state.group_id();
-    // Reload `owner_key` from keychain so a freshly promoted `pending_owner_key` (N5) is seen immediately.
-    let sk_owner_loaded = load_owner_secret_key(keychain, group_id)
-        .ok()
-        .or_else(|| prepared.owner_sk_opt.clone());
-    let Some(ref sk_owner) = sk_owner_loaded else {
+
+    if let Some(expected_hash) = state.owner_ek_hash() {
+        let dir_owner_ek_matches = outcome
+            .directory
+            .as_ref()
+            .and_then(|d| d.owner_ek.as_ref())
+            .and_then(|ek| compute_owner_ek_hash(ek).ok())
+            .as_ref()
+            == Some(expected_hash);
+
+        let pending_to_promote = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+            Some((_staged_epoch, pending_kem)) => {
+                let pending_ek = pending_kem.public_key()?;
+                if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
+                    Some((pending_kem, pending_ek))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        // Fast-path G5 short-circuit: when Layer-0 already commits `owner_ek_hash`, the synced
+        // directory matches, and no pending owner KEM awaits promotion, return without loading
+        // `sk_owner` (or `owner_kem_key`).
+        if dir_owner_ek_matches && pending_to_promote.is_none() {
+            return Ok(());
+        }
+
+        let ek_to_publish = if dir_owner_ek_matches {
+            None
+        } else if let Some((_, ref pending_ek)) = pending_to_promote {
+            Some(pending_ek.clone())
+        } else if let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)? {
+            let owner_ek = owner_kem.public_key()?;
+            if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
+                Some(owner_ek)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if pending_to_promote.is_none() && ek_to_publish.is_none() {
+            return Ok(());
+        }
+
+        // Load `sk_owner` strictly when promotion or directory publication is actually required.
+        let Ok(sk_owner) = load_owner_secret_key(keychain, group_id) else {
+            return Ok(());
+        };
+        if sk_owner.public_key() != state.pk_owner() {
+            return Ok(());
+        }
+
+        if let Some((pending_kem, _)) = pending_to_promote {
+            store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
+            delete_pending_owner_kem_keypair(keychain, group_id)?;
+        }
+
+        if let Some(owner_ek) = ek_to_publish {
+            let client = RegistryClient::new_with_proxy(
+                prepared.target_registry.clone(),
+                prepared.allow_insecure_http,
+                prepared.proxy_url.as_ref(),
+            )?;
+            let hydrated =
+                load_or_hydrate_directory(store, keychain, state, Some(&client), &sk_owner).await?;
+            let mut dir = hydrated.snapshot;
+            dir.owner_ek = Some(owner_ek);
+            let pub_out = publish_directory_with_state(
+                store,
+                keychain,
+                state,
+                Some(&client),
+                &sk_owner,
+                dir,
+                hydrated.dir_seq.max(outcome.directory_seq),
+            )
+            .await?;
+            outcome.directory_seq = pub_out.dir_seq;
+            outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+        }
+        return Ok(());
+    }
+
+    // Legacy pre-v0.2.2 pen (`state.owner_ek_hash().is_none()`): load `sk_owner` to check active
+    // ownership and auto-commit `CommitOwnerEk` + publish `DirectorySnapshot.owner_ek`.
+    let Ok(sk_owner) = load_owner_secret_key(keychain, group_id) else {
         return Ok(());
     };
     if sk_owner.public_key() != state.pk_owner() {
@@ -90,201 +175,156 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         prepared.proxy_url.as_ref(),
     )?;
 
-    if state.owner_ek_hash().is_none() {
-        // Reuse any already-staged pending KEM keypair for this epoch, or generate and stage in
-        // pending slot ONLY (deferring if a future-epoch RotateOwner KEM key is already staged).
-        let owner_kem = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
-            Some((staged_epoch, staged)) if staged_epoch == state.owner_epoch() => staged,
-            Some((staged_epoch, _)) if staged_epoch > state.owner_epoch() => {
-                return Ok(());
-            }
-            _ => {
-                let fresh = HybridKemKeyPair::generate()?;
-                store_pending_owner_kem_keypair(keychain, group_id, state.owner_epoch(), &fresh)?;
-                fresh
-            }
-        };
-        let owner_ek = owner_kem.public_key()?;
-        let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
-
-        let commit_entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::CommitOwnerEk(CommitOwnerEkOp { owner_ek_hash }),
+    // Reuse any already-staged pending KEM keypair for this epoch, or generate and stage in
+    // pending slot ONLY (deferring if a future-epoch RotateOwner KEM key is already staged).
+    let owner_kem = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+        Some((staged_epoch, staged)) if staged_epoch == state.owner_epoch() => staged,
+        Some((staged_epoch, _)) if staged_epoch > state.owner_epoch() => {
+            return Ok(());
         }
-        .sign(sk_owner)?;
+        _ => {
+            let fresh = HybridKemKeyPair::generate()?;
+            store_pending_owner_kem_keypair(keychain, group_id, state.owner_epoch(), &fresh)?;
+            fresh
+        }
+    };
+    let owner_ek = owner_kem.public_key()?;
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
 
-        let mut next_state = state.clone();
-        next_state.apply_entry(commit_entry.clone(), None)?;
-        store.persist_pending_op(&commit_entry)?;
-        match client
-            .append_entry(sk_owner, &group_id, &commit_entry, None, &[])
-            .await
-        {
-            Ok(_) => {
-                store.clear_pending_op(&group_id, commit_entry.body.seq)?;
-                // Promote pending -> active ONLY after registry accepted CommitOwnerEk!
-                store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
-                delete_pending_owner_kem_keypair(keychain, group_id)?;
+    let commit_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::CommitOwnerEk(CommitOwnerEkOp { owner_ek_hash }),
+    }
+    .sign(&sk_owner)?;
 
-                *state = next_state;
-                store.mutate_pen_atomic(&group_id, |updated_rec| {
-                    updated_rec.record_verified_authority_head(state);
-                    Ok(())
-                })?;
-                store.save_pen_authority_log(state)?;
+    let mut next_state = state.clone();
+    next_state.apply_entry(commit_entry.clone(), None)?;
+    store.persist_pending_op(&commit_entry)?;
+    match client
+        .append_entry(&sk_owner, &group_id, &commit_entry, None, &[])
+        .await
+    {
+        Ok(_) => {
+            store.clear_pending_op(&group_id, commit_entry.body.seq)?;
+            // Promote pending -> active ONLY after registry accepted CommitOwnerEk!
+            store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+            delete_pending_owner_kem_keypair(keychain, group_id)?;
 
-                let hydrated =
-                    load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner)
+            *state = next_state;
+            store.mutate_pen_atomic(&group_id, |updated_rec| {
+                updated_rec.record_verified_authority_head(state);
+                Ok(())
+            })?;
+            store.save_pen_authority_log(state)?;
+
+            let hydrated =
+                load_or_hydrate_directory(store, keychain, state, Some(&client), &sk_owner).await?;
+            let mut dir = hydrated.snapshot;
+            dir.owner_ek = Some(owner_ek);
+            let pub_out = publish_directory_with_state(
+                store,
+                keychain,
+                state,
+                Some(&client),
+                &sk_owner,
+                dir,
+                hydrated.dir_seq.max(outcome.directory_seq),
+            )
+            .await?;
+
+            outcome.head_seq = state.head_seq();
+            outcome.directory_seq = pub_out.dir_seq;
+            outcome.committed_owner_ek = true;
+            outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+        }
+        Err(append_err) => {
+            let _ = store.clear_pending_op(&group_id, commit_entry.body.seq);
+            if append_err.http_status() == Some(409) {
+                // Concurrent CLI/daemon sync may have already committed CommitOwnerEk:
+                // re-sync authority log and reconcile pending/active owner_kem slots.
+                let (resynced_state, _) =
+                    sync_authority_state_from_registry(store, &client, &sk_owner, &group_id)
                         .await?;
-                let mut dir = hydrated.snapshot;
-                dir.owner_ek = Some(owner_ek);
-                let pub_out = publish_directory_with_state(
-                    store,
-                    keychain,
-                    state,
-                    Some(&client),
-                    sk_owner,
-                    dir,
-                    hydrated.dir_seq.max(outcome.directory_seq),
-                )
-                .await?;
-
+                *state = resynced_state;
                 outcome.head_seq = state.head_seq();
-                outcome.directory_seq = pub_out.dir_seq;
-                outcome.committed_owner_ek = true;
-                outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
-            }
-            Err(append_err) => {
-                let _ = store.clear_pending_op(&group_id, commit_entry.body.seq);
-                if append_err.http_status() == Some(409) {
-                    // Concurrent CLI/daemon sync may have already committed CommitOwnerEk:
-                    // re-sync authority log and reconcile pending/active owner_kem slots.
-                    let (resynced_state, _) =
-                        sync_authority_state_from_registry(store, &client, sk_owner, &group_id)
-                            .await?;
-                    *state = resynced_state;
-                    outcome.head_seq = state.head_seq();
-                    if let Some(committed_hash) = state.owner_ek_hash() {
-                        let matched_ek = if compute_owner_ek_hash(&owner_ek)? == *committed_hash {
-                            store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+                if let Some(committed_hash) = state.owner_ek_hash() {
+                    let matched_ek = if compute_owner_ek_hash(&owner_ek)? == *committed_hash {
+                        store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
+                        delete_pending_owner_kem_keypair(keychain, group_id)?;
+                        Some(owner_ek)
+                    } else if let Some(active_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
+                    {
+                        let active_ek = active_kem.public_key()?;
+                        if compute_owner_ek_hash(&active_ek)? == *committed_hash {
                             delete_pending_owner_kem_keypair(keychain, group_id)?;
-                            Some(owner_ek)
-                        } else if let Some(active_kem) =
-                            load_owner_kem_keypair_opt(keychain, group_id)?
-                        {
-                            let active_ek = active_kem.public_key()?;
-                            if compute_owner_ek_hash(&active_ek)? == *committed_hash {
-                                delete_pending_owner_kem_keypair(keychain, group_id)?;
-                                Some(active_ek)
-                            } else {
-                                None
-                            }
+                            Some(active_ek)
                         } else {
                             None
-                        };
-                        if matched_ek.is_none() {
-                            let _ = delete_pending_owner_kem_keypair(keychain, group_id);
-                            warn!(
-                                group_id = %group_id.to_hex(),
-                                pen = %outcome.pen_slug,
-                                committed_owner_ek_hash = %hex::encode(committed_hash),
-                                "Layer-0 committed owner_ek_hash matches neither local active nor pending owner_kem_key; run `hogman recover` to re-key owner_ek"
+                        }
+                    } else {
+                        None
+                    };
+                    if matched_ek.is_none() {
+                        let _ = delete_pending_owner_kem_keypair(keychain, group_id);
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            pen = %outcome.pen_slug,
+                            committed_owner_ek_hash = %hex::encode(committed_hash),
+                            "Layer-0 committed owner_ek_hash matches neither local active nor pending owner_kem_key; run `hogman recover` to re-key owner_ek"
+                        );
+                        if !crate::tui::is_tui_active() {
+                            eprintln!(
+                                "Warning: pen '{}' already committed a Layer-0 owner_ek_hash that matches neither your active nor pending owner KEM key; run `hogman recover` to re-key owner_ek.",
+                                crate::cli::sanitize_cli_display(&outcome.pen_slug),
                             );
-                            if !crate::tui::is_tui_active() {
-                                eprintln!(
-                                    "Warning: pen '{}' already committed a Layer-0 owner_ek_hash that matches neither your active nor pending owner KEM key; run `hogman recover` to re-key owner_ek.",
-                                    crate::cli::sanitize_cli_display(&outcome.pen_slug),
-                                );
-                            }
                         }
-                        if let Some(ek) = matched_ek
-                            && outcome
-                                .directory
-                                .as_ref()
-                                .and_then(|d| d.owner_ek.as_ref())
-                                .and_then(|d_ek| compute_owner_ek_hash(d_ek).ok())
-                                .as_ref()
-                                != Some(committed_hash)
-                        {
-                            let hydrated = load_or_hydrate_directory(
-                                store,
-                                keychain,
-                                state,
-                                Some(&client),
-                                sk_owner,
-                            )
-                            .await?;
-                            let mut dir = hydrated.snapshot;
-                            dir.owner_ek = Some(ek);
-                            let pub_out = publish_directory_with_state(
-                                store,
-                                keychain,
-                                state,
-                                Some(&client),
-                                sk_owner,
-                                dir,
-                                hydrated.dir_seq.max(outcome.directory_seq),
-                            )
-                            .await?;
-                            outcome.directory_seq = pub_out.dir_seq;
-                            outcome.directory =
-                                store.get_pen(&group_id).and_then(|r| r.directory.clone());
-                        }
-                        return Ok(());
                     }
-                }
-                return Err(append_err.into());
-            }
-        }
-    } else if let Some(expected_hash) = state.owner_ek_hash() {
-        // Recover from a crash between registry accept and local promotion of pending_owner_kem_key.
-        if let Some((_staged_epoch, pending_kem)) =
-            load_pending_owner_kem_keypair_opt(keychain, group_id)?
-        {
-            let pending_ek = pending_kem.public_key()?;
-            if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
-                store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
-                delete_pending_owner_kem_keypair(keychain, group_id)?;
-            }
-        }
-        if outcome
-            .directory
-            .as_ref()
-            .and_then(|d| d.owner_ek.as_ref())
-            .and_then(|ek| compute_owner_ek_hash(ek).ok())
-            .as_ref()
-            != Some(expected_hash)
-            && let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
-        {
-            let owner_ek = owner_kem.public_key()?;
-            if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
-                let hydrated =
-                    load_or_hydrate_directory(store, keychain, state, Some(&client), sk_owner)
+                    if let Some(ek) = matched_ek
+                        && outcome
+                            .directory
+                            .as_ref()
+                            .and_then(|d| d.owner_ek.as_ref())
+                            .and_then(|d_ek| compute_owner_ek_hash(d_ek).ok())
+                            .as_ref()
+                            != Some(committed_hash)
+                    {
+                        let hydrated = load_or_hydrate_directory(
+                            store,
+                            keychain,
+                            state,
+                            Some(&client),
+                            &sk_owner,
+                        )
                         .await?;
-                let mut dir = hydrated.snapshot;
-                dir.owner_ek = Some(owner_ek);
-                let pub_out = publish_directory_with_state(
-                    store,
-                    keychain,
-                    state,
-                    Some(&client),
-                    sk_owner,
-                    dir,
-                    hydrated.dir_seq.max(outcome.directory_seq),
-                )
-                .await?;
-                outcome.directory_seq = pub_out.dir_seq;
-                outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
+                        let mut dir = hydrated.snapshot;
+                        dir.owner_ek = Some(ek);
+                        let pub_out = publish_directory_with_state(
+                            store,
+                            keychain,
+                            state,
+                            Some(&client),
+                            &sk_owner,
+                            dir,
+                            hydrated.dir_seq.max(outcome.directory_seq),
+                        )
+                        .await?;
+                        outcome.directory_seq = pub_out.dir_seq;
+                        outcome.directory =
+                            store.get_pen(&group_id).and_then(|r| r.directory.clone());
+                    }
+                    return Ok(());
+                }
             }
+            return Err(append_err.into());
         }
     }
 

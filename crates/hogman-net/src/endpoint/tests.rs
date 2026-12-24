@@ -508,3 +508,142 @@ async fn cli3_concurrent_activate_and_deactivate_never_leaks_endpoints() {
         assert_eq!(mgr.pen_lock_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn set_alpns_hot_swaps_inbound_acceptance_without_closing_endpoint() {
+    use crate::ALPN_WEB;
+    use crate::transport::{PeerConnection, PenTransport};
+
+    let pen_id = [0x61; 32];
+    let mut host_cfg = PenEndpointConfig::new(pen_id, [0x62; 32], Vec::new());
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.https_probes = false;
+    host_cfg.alpns = Vec::new();
+    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [0x63; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.https_probes = false;
+    client_cfg.alpns = vec![ALPN_WEB.to_vec()];
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+    let mgr = PenEndpointManager::new();
+    let host_ep = mgr.activate_pen(host_cfg).await.expect("bind host");
+    let client_ep = ManagedPenEndpoint::bind(client_cfg)
+        .await
+        .expect("bind client");
+    let orig_peer_id = host_ep.local_peer_id();
+    assert!(host_ep.alpns().is_empty());
+
+    // 1. With alpns = [], inbound ALPN_WEB handshakes fail immediately at TLS/ALPN negotiation
+    //    (RFC 9001 0x0178 no_application_protocol) when processed by accept().
+    let reject_accept_1 = {
+        let ep = Arc::clone(&host_ep);
+        tokio::spawn(async move { ep.accept().await })
+    };
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        client_ep.connect(host_ep.local_addr(), ALPN_WEB),
+    )
+    .await
+    .expect("empty-alpn connect must not hang")
+    .expect_err("inbound ALPN_WEB must be rejected when host alpns is empty");
+    assert!(matches!(err, NetError::Connection(_)));
+    let server_reject_1 = tokio::time::timeout(Duration::from_secs(3), reject_accept_1)
+        .await
+        .expect("reject_accept_1 timeout")
+        .expect("reject_accept_1 join")
+        .expect("accept should yield rejected handshake");
+    assert!(
+        server_reject_1.is_err(),
+        "server side must reject ALPN_WEB when alpns is empty"
+    );
+
+    // 2. Live set_pen_alpns enables inbound ALPN_WEB without rebinding or changing PeerId.
+    mgr.set_pen_alpns(&pen_id, vec![ALPN_WEB.to_vec()])
+        .expect("set_pen_alpns enable");
+    assert_eq!(host_ep.local_peer_id(), orig_peer_id);
+    assert_eq!(host_ep.alpns(), vec![ALPN_WEB.to_vec()]);
+
+    let accept_task = {
+        let ep = Arc::clone(&host_ep);
+        tokio::spawn(async move { ep.accept().await })
+    };
+    let client_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep.connect(host_ep.local_addr(), ALPN_WEB),
+    )
+    .await
+    .expect("connect timeout")
+    .expect("connect should succeed once ALPN_WEB enabled");
+    let server_conn = tokio::time::timeout(Duration::from_secs(5), accept_task)
+        .await
+        .expect("accept timeout")
+        .expect("accept task join")
+        .expect("accept Some")
+        .expect("accept Ok");
+    assert_eq!(server_conn.alpn(), ALPN_WEB);
+    client_conn.close(0, b"done");
+    server_conn.close(0, b"done");
+
+    // 3. Clearing ALPNs back to [] rejects new inbound handshakes while keeping outbound alive!
+    host_ep.set_alpns(Vec::new()).expect("clear alpns");
+    assert!(host_ep.alpns().is_empty());
+    assert!(!host_ep.endpoint().is_closed());
+
+    let reject_accept_2 = {
+        let ep = Arc::clone(&host_ep);
+        tokio::spawn(async move { ep.accept().await })
+    };
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(3),
+        client_ep.connect(host_ep.local_addr(), ALPN_WEB),
+    )
+    .await
+    .expect("post-clear connect must not hang");
+    assert!(
+        rejected.is_err(),
+        "new inbound ALPN_WEB must fail after clearing alpns"
+    );
+    let server_reject_2 = tokio::time::timeout(Duration::from_secs(3), reject_accept_2)
+        .await
+        .expect("reject_accept_2 timeout")
+        .expect("reject_accept_2 join")
+        .expect("accept should yield rejected handshake");
+    assert!(
+        server_reject_2.is_err(),
+        "server side must reject ALPN_WEB after clearing alpns"
+    );
+
+    // Outbound connect from host_ep -> client_ep still works on the exact same endpoint!
+    let client_accept = {
+        let ep = Arc::clone(&client_ep);
+        tokio::spawn(async move { ep.accept().await })
+    };
+    let out_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        host_ep.connect(client_ep.local_addr(), ALPN_WEB),
+    )
+    .await
+    .expect("outbound connect timeout")
+    .expect("outbound connect must keep working after clearing inbound alpns");
+    let _in_conn = tokio::time::timeout(Duration::from_secs(5), client_accept)
+        .await
+        .expect("client accept timeout")
+        .expect("client accept join")
+        .expect("client accept Some")
+        .expect("client accept Ok");
+    out_conn.close(0, b"done");
+
+    // 4. Calling set_alpns on a closed endpoint fails closed with NetError::Closed.
+    mgr.deactivate_pen(&pen_id).await;
+    assert!(matches!(
+        host_ep.set_alpns(vec![ALPN_WEB.to_vec()]),
+        Err(NetError::Closed)
+    ));
+    assert!(matches!(
+        mgr.set_pen_alpns(&pen_id, vec![ALPN_WEB.to_vec()]),
+        Err(NetError::Closed)
+    ));
+    client_ep.shutdown().await;
+}

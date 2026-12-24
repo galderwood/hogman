@@ -42,7 +42,7 @@ use crate::config::{
     GAME_PORT_MIN, GameProtocol, ShareConfig, UpstreamTarget, is_denied_game_port,
 };
 use crate::http_proxy::CancellableIrohBiStream;
-use crate::ssrf::{UpstreamPolicy, validate_upstream_ip};
+use crate::ssrf::{DialGuard, UpstreamPolicy, unmap_ip, validate_upstream_ip};
 use crate::{HostdError, Result};
 
 pub use hogman_net::preamble::{GAME_BIND_MAGIC, GameBindPreamble, GameBindStatus};
@@ -75,6 +75,7 @@ pub struct GameHostServer {
     acl: Arc<AclController>,
     shares: ArcSwap<HashMap<String, Arc<GameShareRoute>>>,
     upstream_policy: UpstreamPolicy,
+    dial_guard: DialGuard,
     max_tcp_streams_per_conn: usize,
 }
 
@@ -83,6 +84,7 @@ impl fmt::Debug for GameHostServer {
         f.debug_struct("GameHostServer")
             .field("shares_count", &self.shares.load().len())
             .field("upstream_policy", &self.upstream_policy)
+            .field("dial_guard", &self.dial_guard)
             .finish()
     }
 }
@@ -90,15 +92,32 @@ impl fmt::Debug for GameHostServer {
 impl GameHostServer {
     /// Creates a new [`GameHostServer`] backed by `acl` and `upstream_policy`.
     pub fn new(acl: Arc<AclController>, upstream_policy: UpstreamPolicy) -> Arc<Self> {
+        Self::new_with_dial_guard(acl, upstream_policy, DialGuard::default())
+    }
+
+    /// Creates a new [`GameHostServer`] wired with a live [`DialGuard`] enforced at
+    /// share registration and immediately before every TCP/UDP game bridge dial.
+    pub fn new_with_dial_guard(
+        acl: Arc<AclController>,
+        upstream_policy: UpstreamPolicy,
+        dial_guard: DialGuard,
+    ) -> Arc<Self> {
         Arc::new(Self {
             acl,
             shares: ArcSwap::from_pointee(HashMap::new()),
             upstream_policy,
+            dial_guard,
             max_tcp_streams_per_conn: DEFAULT_MAX_GAME_TCP_STREAMS,
         })
     }
 
+    /// Returns the live [`DialGuard`] enforced by this game host.
+    pub fn dial_guard(&self) -> &DialGuard {
+        &self.dial_guard
+    }
+
     fn build_route(
+        &self,
         share: &ShareConfig,
         upstream_policy: UpstreamPolicy,
     ) -> Result<Option<(String, Arc<GameShareRoute>)>> {
@@ -117,6 +136,12 @@ impl GameHostServer {
             )));
         }
         let canonical_ip = validate_upstream_ip(target.ip(), &upstream_policy)?;
+        if unmap_ip(canonical_ip).is_loopback() && self.dial_guard.is_forbidden_loopback_port(port)
+        {
+            return Err(HostdError::Ssrf(format!(
+                "game share loopback port {port} is a forbidden local daemon/proxy port"
+            )));
+        }
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let route = Arc::new(GameShareRoute {
             fqdn: fqdn.clone(),
@@ -135,7 +160,7 @@ impl GameHostServer {
     ) -> Result<PreparedGameShareTable> {
         let mut next = HashMap::new();
         for (share, policy) in shares {
-            if let Some((fqdn, route)) = Self::build_route(share, *policy)? {
+            if let Some((fqdn, route)) = self.build_route(share, *policy)? {
                 next.insert(fqdn, route);
             }
         }
@@ -166,7 +191,7 @@ impl GameHostServer {
     ///
     /// Non-game shares are ignored cleanly.
     pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
-        let Some((fqdn, route)) = Self::build_route(share, self.upstream_policy)? else {
+        let Some((fqdn, route)) = self.build_route(share, self.upstream_policy)? else {
             return Ok(());
         };
         self.shares.rcu(|current| {
@@ -279,6 +304,22 @@ impl GameHostServer {
             }
         };
 
+        // Step 5b: Re-check live DialGuard BEFORE acknowledging bind!
+        if unmap_ip(route.target.ip()).is_loopback()
+            && self
+                .dial_guard
+                .is_forbidden_loopback_port(route.target.port())
+        {
+            let _ = ack_send.write_all(&[0x02]).await;
+            let _ = ack_send.finish();
+            direct_abort.abort();
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"upstream blocked by SSRF policy");
+            return Err(HostdError::Ssrf(format!(
+                "game target loopback port {} is a forbidden local daemon/proxy port",
+                route.target.port()
+            )));
+        }
+
         // Acknowledge bind OK (`0x00`).
         ack_send.write_all(&[0x00]).await?;
         let _ = ack_send.finish();
@@ -350,9 +391,25 @@ impl GameHostServer {
         session_cancel: CancellationToken,
         mut direct_loss_rx: tokio::sync::oneshot::Receiver<DirectLossReason>,
     ) -> Result<()> {
-        // Re-verify target IP against route SSRF policy before starting any bridge tasks.
+        // Re-verify target IP against route SSRF policy AND live DialGuard before
+        // starting any bridge tasks.
         let validated_ip = validate_upstream_ip(route.target.ip(), &route.upstream_policy)?;
         let target_addr = SocketAddr::new(validated_ip, route.target.port());
+        if unmap_ip(target_addr.ip()).is_loopback()
+            && self
+                .dial_guard
+                .is_forbidden_loopback_port(target_addr.port())
+        {
+            warn!(
+                target = %target_addr,
+                "refusing ALPN_GAME bridge to forbidden local daemon/proxy loopback port"
+            );
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"upstream blocked by SSRF policy");
+            return Err(HostdError::Ssrf(format!(
+                "game target loopback port {} is a forbidden local daemon/proxy port",
+                target_addr.port()
+            )));
+        }
 
         let bridge_cancel = session_cancel.child_token();
 
@@ -360,8 +417,16 @@ impl GameHostServer {
             let conn_tcp = conn.clone();
             let cancel_tcp = bridge_cancel.clone();
             let max_streams = self.max_tcp_streams_per_conn;
+            let dial_guard_tcp = self.dial_guard.clone();
             Some(tokio::spawn(async move {
-                bridge_tcp_streams(conn_tcp, target_addr, max_streams, cancel_tcp).await;
+                bridge_tcp_streams(
+                    conn_tcp,
+                    target_addr,
+                    max_streams,
+                    dial_guard_tcp,
+                    cancel_tcp,
+                )
+                .await;
             }))
         } else {
             None
@@ -370,8 +435,11 @@ impl GameHostServer {
         let udp_handle = if route.protocol.allows_udp() {
             let conn_udp = conn.clone();
             let cancel_udp = bridge_cancel.clone();
+            let dial_guard_udp = self.dial_guard.clone();
             Some(tokio::spawn(async move {
-                if let Err(err) = bridge_udp_datagrams(conn_udp, target_addr, cancel_udp).await {
+                if let Err(err) =
+                    bridge_udp_datagrams(conn_udp, target_addr, dial_guard_udp, cancel_udp).await
+                {
                     debug!(%err, target = %target_addr, "ALPN_GAME UDP bridge stopped");
                 }
             }))
@@ -383,7 +451,11 @@ impl GameHostServer {
             biased;
             _ = session_cancel.cancelled() => {
                 bridge_cancel.cancel();
-                let (close_code, reason): (u32, &[u8]) = if self.acl.is_self_revoked() {
+                let (close_code, reason): (u32, &[u8]) = if self.acl.is_stopped() {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"host stopped")
+                } else if self.acl.is_unverified_fail_closed() {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"unverified authority state")
+                } else if self.acl.is_self_revoked() {
                     (HOSTD_CLOSE_CODE_REVOKED, b"game session revoked")
                 } else if self.acl.is_frozen().await {
                     (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
@@ -454,6 +526,7 @@ async fn bridge_tcp_streams(
     conn: IrohPeerConnection,
     target_addr: SocketAddr,
     max_streams: usize,
+    dial_guard: DialGuard,
     cancel: CancellationToken,
 ) {
     let sem = Arc::new(Semaphore::new(max_streams.max(1)));
@@ -480,6 +553,7 @@ async fn bridge_tcp_streams(
         };
 
         let stream_cancel = cancel.child_token();
+        let stream_dial_guard = dial_guard.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let mut quic_stream = CancellableIrohBiStream::new(
@@ -488,6 +562,16 @@ async fn bridge_tcp_streams(
                 stream_cancel.clone(),
                 HOSTD_CLOSE_CODE_REVOKED,
             );
+            if unmap_ip(target_addr.ip()).is_loopback()
+                && stream_dial_guard.is_forbidden_loopback_port(target_addr.port())
+            {
+                warn!(
+                    target = %target_addr,
+                    "refusing ALPN_GAME TCP stream to forbidden local daemon/proxy loopback port"
+                );
+                stream_cancel.cancel();
+                return;
+            }
             let dial = tokio::select! {
                 biased;
                 _ = stream_cancel.cancelled() => return,
@@ -516,8 +600,21 @@ async fn bridge_tcp_streams(
 async fn bridge_udp_datagrams(
     conn: IrohPeerConnection,
     target_addr: SocketAddr,
+    dial_guard: DialGuard,
     cancel: CancellationToken,
 ) -> Result<()> {
+    if unmap_ip(target_addr.ip()).is_loopback()
+        && dial_guard.is_forbidden_loopback_port(target_addr.port())
+    {
+        warn!(
+            target = %target_addr,
+            "refusing ALPN_GAME UDP bridge to forbidden local daemon/proxy loopback port"
+        );
+        return Err(HostdError::Ssrf(format!(
+            "game UDP target loopback port {} is a forbidden local daemon/proxy port",
+            target_addr.port()
+        )));
+    }
     let bind_addr = match target_addr.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -550,6 +647,18 @@ async fn bridge_udp_datagrams(
                 };
                 match reassembler.push_now(frame) {
                     Ok(Some(payload)) => {
+                        if unmap_ip(target_addr.ip()).is_loopback()
+                            && dial_guard.is_forbidden_loopback_port(target_addr.port())
+                        {
+                            warn!(
+                                target = %target_addr,
+                                "stopping ALPN_GAME UDP bridge: target port entered forbidden local daemon/proxy set"
+                            );
+                            return Err(HostdError::Ssrf(format!(
+                                "game UDP target loopback port {} is a forbidden local daemon/proxy port",
+                                target_addr.port()
+                            )));
+                        }
                         if let Err(err) = udp.send(&payload).await {
                             debug!(%err, target = %target_addr, "local game UDP send failed");
                         }

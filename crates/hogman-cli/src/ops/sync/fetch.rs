@@ -4,7 +4,7 @@ use anyhow::bail;
 use tracing::{debug, warn};
 use url::Url;
 
-use hogman_dag::{CanonicalCbor, SignedDirectorySnapshot};
+use hogman_dag::{CanonicalCbor, Ed25519SecretKey, SignedDirectorySnapshot};
 
 use crate::ops::sync_reconstruct::{
     decrypt_latest_directory, fetch_and_unwrap_device_gmk, fetch_entry_checkpoint_pairs,
@@ -18,15 +18,28 @@ use super::{FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcom
 
 /// Stage 2 of lock-free sync (`C5`): runs all `hogman-registry` HTTP fetches and cryptographic
 /// verifications without holding `store_lock` or mutating disk state.
-pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Result<FetchedPenSync> {
-    fetch_pen_sync_network_inner(prepared)
+///
+/// `load_owner_sk` is invoked lazily **strictly** inside the HTTP 403 fallback branch so normal
+/// happy-path syncs never load `sk_owner` into process memory (`G5`).
+pub async fn fetch_pen_sync_network_with_owner_fallback<F>(
+    prepared: &PreparedPenSync,
+    load_owner_sk: F,
+) -> anyhow::Result<FetchedPenSync>
+where
+    F: FnOnce() -> Option<Ed25519SecretKey>,
+{
+    fetch_pen_sync_network_inner(prepared, load_owner_sk)
         .await
         .map_err(map_canonical_cbor_upgrade_error)
 }
 
-async fn fetch_pen_sync_network_inner(
+async fn fetch_pen_sync_network_inner<F>(
     prepared: &PreparedPenSync,
-) -> anyhow::Result<FetchedPenSync> {
+    load_owner_sk: F,
+) -> anyhow::Result<FetchedPenSync>
+where
+    F: FnOnce() -> Option<Ed25519SecretKey>,
+{
     let rec = &prepared.rec;
     let client = RegistryClient::new_with_proxy(
         prepared.target_registry.clone(),
@@ -38,21 +51,24 @@ async fn fetch_pen_sync_network_inner(
         .fetch_entries_paginated(&prepared.sk_transport, &rec.group_id, 0)
         .await;
 
-    let (stored_entries, meta, auth_sk) = match fetch_res {
-        Ok((entries, meta)) => (entries, meta, &prepared.sk_transport),
+    let mut fallback_owner_sk: Option<Ed25519SecretKey> = None;
+    let (stored_entries, meta) = match fetch_res {
+        Ok(ok) => ok,
         Err(err) if err.http_status() == Some(403) => {
-            if let Some(ref sk_owner) = prepared.owner_sk_opt
-                && let Ok((entries, meta)) = client
-                    .fetch_entries_paginated(sk_owner, &rec.group_id, 0)
+            if let Some(sk_owner) = load_owner_sk()
+                && let Ok(ok) = client
+                    .fetch_entries_paginated(&sk_owner, &rec.group_id, 0)
                     .await
             {
-                (entries, meta, sk_owner)
+                fallback_owner_sk = Some(sk_owner);
+                ok
             } else {
                 return Ok(FetchedPenSync::RegistryAccessDenied(err));
             }
         }
         Err(err) => return Err(err.into()),
     };
+    let auth_sk = fallback_owner_sk.as_ref().unwrap_or(&prepared.sk_transport);
 
     let pairs =
         fetch_entry_checkpoint_pairs(&client, auth_sk, &rec.group_id, stored_entries).await?;

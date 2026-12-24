@@ -13,6 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 use hogman_dag::{Ed25519SecretKey, GroupId, derive_pen_transport_key};
 use hogman_net::endpoint::PenEndpointConfig;
@@ -36,7 +37,7 @@ struct PenSnapshotFromDisk {
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
     authority_log_error: bool,
-    master_seed: Option<[u8; 32]>,
+    master_seed: Option<Zeroizing<[u8; 32]>>,
 }
 
 pub(super) type LockFreeSyncResult = (
@@ -72,10 +73,12 @@ impl DaemonInner {
                 let master_seed =
                     match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
                         Some(existing) => {
-                            let arr: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
-                                anyhow::anyhow!("corrupt device transport master seed length")
-                            })?;
-                            Some(arr)
+                            if existing.len() != 32 {
+                                anyhow::bail!("corrupt device transport master seed length");
+                            }
+                            let mut seed = Zeroizing::new([0u8; 32]);
+                            seed.copy_from_slice(existing.as_slice());
+                            Some(seed)
                         }
                         None => None,
                     };
@@ -83,31 +86,37 @@ impl DaemonInner {
                 let now_unix = ops::unix_now_secs();
                 for rec in records {
                     let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                    let (authority_routes, resolved_shares, authority_log_error) =
-                        match store.load_pen_authority_log(&rec.group_id) {
-                            Ok(Some(st)) => (
-                                VerifiedAuthorityRoutes::from_authority_state(&st),
-                                ops::resolve_effective_pen_shares(&st, &rec, now_unix),
-                                false,
-                            ),
-                            Ok(None) => (VerifiedAuthorityRoutes::default(), Vec::new(), false),
-                            Err(err) => {
-                                warn!(
-                                    group_id = %rec.group_id.to_hex(),
-                                    pen = %rec.pen_slug,
-                                    %err,
-                                    "failed loading persisted authority log during daemon reconcile; preserving existing live routes"
-                                );
-                                (VerifiedAuthorityRoutes::default(), Vec::new(), true)
-                            }
-                        };
+                    let (authority_routes, resolved_shares, authority_log_error) = match store
+                        .load_pen_authority_log(&rec.group_id)
+                    {
+                        Ok(Some(st)) => (
+                            VerifiedAuthorityRoutes::from_authority_state(&st),
+                            ops::resolve_effective_pen_shares(&st, &rec, now_unix),
+                            false,
+                        ),
+                        Ok(None) => (VerifiedAuthorityRoutes::default(), Vec::new(), false),
+                        Err(err) => {
+                            warn!(
+                                group_id = %rec.group_id.to_hex(),
+                                pen = %rec.pen_slug,
+                                %err,
+                                "failed loading persisted authority log during daemon reconcile; preserving existing live routes"
+                            );
+                            (VerifiedAuthorityRoutes::default(), Vec::new(), true)
+                        }
+                    };
+                    let pen_master_seed = master_seed.as_ref().map(|seed| {
+                        let mut copy = Zeroizing::new([0u8; 32]);
+                        copy.copy_from_slice(seed.as_slice());
+                        copy
+                    });
                     out.push(PenSnapshotFromDisk {
                         rec,
                         has_gmk,
                         authority_routes,
                         resolved_shares,
                         authority_log_error,
-                        master_seed,
+                        master_seed: pen_master_seed,
                     });
                 }
                 out
@@ -165,6 +174,7 @@ impl DaemonInner {
                 continue;
             };
             let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+            drop(master_seed);
             if sk_transport.public_key() != item.rec.device_pubkey {
                 warn!(
                     group_id = %gid.to_hex(),
@@ -305,6 +315,8 @@ impl DaemonInner {
             *sk_transport.as_bytes(),
             rec.allowed_relay_urls.clone(),
         );
+        // Non-host daemon endpoints only dial outbound and do not run an accept loop (G2).
+        ep_cfg.alpns = Vec::new();
         ep_cfg.allow_insecure_http = self.config.allow_insecure_http;
         ep_cfg.allow_relay_disabled =
             self.config.allow_relay_disabled && ep_cfg.allowed_relay_urls.is_empty();
@@ -410,10 +422,8 @@ impl DaemonInner {
             let mut pens = self.active_pens.lock().await;
             raced_teardown = self.current_teardown_gen(&rec.group_id) != start_gen;
             if !self.cancel.is_cancelled() && !raced_teardown {
-                displaced = pens.insert(
-                    rec.group_id,
-                    pending_running.take().expect("just set Some"),
-                );
+                displaced =
+                    pens.insert(rec.group_id, pending_running.take().expect("just set Some"));
             }
         }
         if let Some(aborted) = pending_running {
@@ -540,7 +550,13 @@ impl DaemonInner {
         };
 
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+        let state_dir = self.config.state_dir.clone();
+        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
+            let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
+            ops::load_owner_secret_key(&kc, group_id).ok()
+        })
+        .await
+        {
             Ok(res) => res,
             Err(err) => {
                 let removed_locally = {

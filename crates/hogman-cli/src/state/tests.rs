@@ -3264,3 +3264,44 @@ fn n4_pending_notices_cap_256_overflow_preserved_notified_set_and_bounded_client
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_file_keychain_open_readonly_returns_none_without_creating_dir() {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = std::env::temp_dir().join(format!("hm-kc-ro-{}", hex::encode(rnd)));
+    let nonexistent_keys = base.join("keys");
+    assert!(!base.exists());
+    assert!(!nonexistent_keys.exists());
+
+    let gid = GroupId::generate().unwrap();
+    let slot = KeychainSlot::owner_key(gid);
+
+    let ro = LocalFileKeychain::open_readonly(nonexistent_keys.clone());
+    assert_eq!(
+        ro.load_secret(&slot)
+            .expect("open_readonly load_secret on missing dir must return Ok(None)"),
+        None
+    );
+    assert!(
+        !nonexistent_keys.exists(),
+        "open_readonly must NOT create keys directory on disk"
+    );
+    assert!(
+        !base.exists(),
+        "open_readonly must NOT create parent directory on disk"
+    );
+
+    // Once created via open() + store_secret(), open_readonly() reads the stored secret cleanly.
+    let rw = LocalFileKeychain::open(nonexistent_keys.clone()).unwrap();
+    rw.store_secret(
+        &slot,
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        b"owner-secret-test-bytes",
+    )
+    .unwrap();
+    let loaded = ro.load_secret(&slot).unwrap().expect("stored secret");
+    assert_eq!(loaded.as_slice(), b"owner-secret-test-bytes");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

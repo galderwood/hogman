@@ -552,13 +552,8 @@ impl DaemonInner {
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
         let state_dir = self.config.state_dir.clone();
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let keys_dir = state_dir.join("keys");
-            if !keys_dir.is_dir() {
-                return None;
-            }
-            LocalFileKeychain::open(keys_dir)
-                .ok()
-                .and_then(|kc| ops::load_owner_secret_key(&kc, group_id).ok())
+            let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
+            ops::load_owner_secret_key(&kc, group_id).ok()
         })
         .await
         {

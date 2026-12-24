@@ -738,6 +738,9 @@ impl HostdServer {
     /// Fails closed without mutating any live HTTP/Folder/Game routes if validation or
     /// backend preparation fails for any share.
     pub fn set_shares_from_configs(&self, shares: Vec<ShareConfig>) -> Result<usize> {
+        if self.acl.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
         let target_policy =
             build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard);
         let mut effective = Vec::with_capacity(shares.len());
@@ -824,6 +827,22 @@ impl HostdServer {
             "reloaded hogman-hostd local shares"
         );
         Ok(count)
+    }
+
+    fn clear_share_routes(&self) {
+        let default_policy = TargetValidationPolicy::default();
+        let empty_http = self
+            .http_proxy
+            .prepare_shares_with_policy(&[], &default_policy)
+            .expect("empty HTTP share table always prepares");
+        let empty_game = self
+            .game_host
+            .prepare_shares_with_policy(&[])
+            .expect("empty game share table always prepares");
+        let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
+        let _ = self.http_proxy.commit_prepared_shares(empty_http);
+        self.game_host.commit_prepared_shares(empty_game);
+        self.shares_tx.send_replace(Vec::new());
     }
 
     fn cleanup_pid_file(&self) {
@@ -951,10 +970,17 @@ impl HostdServer {
                 _ = self_revoked.cancelled() => {
                     quarantined = true;
                     self.http_proxy.cert_resolver().clear();
-                    warn!(
-                        embedded = self.embedded,
-                        "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
-                    );
+                    if self.acl.is_self_revoked() {
+                        warn!(
+                            embedded = self.embedded,
+                            "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
+                        );
+                    } else {
+                        warn!(
+                            embedded = self.embedded,
+                            "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
+                        );
+                    }
                     break;
                 }
                 _ = cancel.cancelled() => break,
@@ -1016,27 +1042,50 @@ impl HostdServer {
             let conn_cancel = worker_cancel.child_token();
             inbound_rt.spawn(async move {
                 let _conn_permit = conn_permit;
-                let conn = match incoming.await {
-                    Ok(c) => IrohPeerConnection::new(c),
-                    Err(err) => {
-                        debug!(%err, "incoming QUIC handshake failed");
+                if conn_cancel.is_cancelled() || server.acl.is_stopped() {
+                    incoming.refuse();
+                    return;
+                }
+                let conn = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => {
                         return;
                     }
+                    res = incoming => match res {
+                        Ok(c) => IrohPeerConnection::new(c),
+                        Err(err) => {
+                            debug!(%err, "incoming QUIC handshake failed");
+                            return;
+                        }
+                    },
                 };
                 server.dispatch_connection(conn, conn_cancel).await;
             });
         }
 
-        let was_self_revoked = quarantined || self_revoked.is_cancelled();
-        if was_self_revoked || self.embedded {
+        let was_true_self_revoked = self.acl.is_self_revoked();
+        let was_unverified_fail_closed = self.acl.is_unverified_fail_closed();
+        let was_halted_by_acl = quarantined
+            || self_revoked.is_cancelled()
+            || was_true_self_revoked
+            || was_unverified_fail_closed;
+        if was_halted_by_acl || self.embedded {
             self.http_proxy.cert_resolver().clear();
+        }
+        if self.embedded {
+            // Mark stopped FIRST (SeqCst) and clear in-memory certs + share routes
+            // before cancelling workers so racing connections or self-dial streams
+            // cannot authorize or resolve shares during teardown.
+            self.acl.mark_stopped();
+            self.http_proxy.cert_resolver().clear();
+            self.clear_share_routes();
         }
         worker_cancel.cancel();
         if let Some(h) = watch_handle {
             h.abort();
         }
         if let Some(mut h) = acme_handle {
-            if was_self_revoked {
+            if was_halted_by_acl {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
                     .await
                     .is_err()
@@ -1048,7 +1097,7 @@ impl HostdServer {
                 h.abort();
             }
         }
-        if was_self_revoked {
+        if was_true_self_revoked {
             self.http_proxy.cert_resolver().clear();
             if let Some(storage_dir) = self.config.acme_storage_dir.clone() {
                 clear_acme_disk_certs_on_quarantine(storage_dir).await;
@@ -1057,15 +1106,19 @@ impl HostdServer {
         if self.embedded {
             // Stop accepting new inbound hosting handshakes on the shared endpoint WITHOUT
             // shutting down the endpoint so outbound BlindConnectProxy stays alive.
-            let _ = self.endpoint.set_alpns(Vec::new());
+            self.acl.mark_stopped();
             self.http_proxy.cert_resolver().clear();
-            let close_reason: &[u8] = if was_self_revoked {
+            self.clear_share_routes();
+            let close_reason: &[u8] = if was_true_self_revoked {
                 b"host quarantined"
+            } else if was_unverified_fail_closed {
+                b"unverified authority state"
             } else {
-                b"embedded host stopped"
+                b"embedded hostd stopped"
             };
             self.acl
                 .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
+            let _ = self.endpoint.set_alpns(Vec::new());
         } else {
             self.endpoint.shutdown().await;
             self.cleanup_pid_file();
@@ -1078,6 +1131,10 @@ impl HostdServer {
         conn: IrohPeerConnection,
         cancel: CancellationToken,
     ) {
+        if cancel.is_cancelled() || self.acl.is_stopped() {
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+            return;
+        }
         let alpn = conn.alpn().to_vec();
         match alpn.as_slice() {
             ALPN_WEB => {
@@ -1093,7 +1150,10 @@ impl HostdServer {
                 loop {
                     let accepted = tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => break,
+                        _ = cancel.cancelled() => {
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                            break;
+                        }
                         res = conn.accept_bi() => res,
                     };
                     let (send, recv) = match accepted {
@@ -1112,8 +1172,16 @@ impl HostdServer {
                 }
             }
             ALPN_GAME => {
-                if let Err(err) = self.game_host.handle_connection(conn).await {
-                    debug!(%err, "ALPN_GAME connection finished with error");
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                    }
+                    res = self.game_host.handle_connection(conn.clone()) => {
+                        if let Err(err) = res {
+                            debug!(%err, "ALPN_GAME connection finished with error");
+                        }
+                    }
                 }
             }
             ALPN_REVOCATION_PUSH => {
@@ -1141,17 +1209,33 @@ impl HostdServer {
                     }
                 };
 
-                let accept_res =
-                    tokio::time::timeout(DEFAULT_LOG_PUSH_READ_TIMEOUT, conn.accept_bi()).await;
+                let accept_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                        return;
+                    }
+                    res = tokio::time::timeout(DEFAULT_LOG_PUSH_READ_TIMEOUT, conn.accept_bi()) => res,
+                };
                 if let Ok(Ok((send, recv))) = accept_res {
                     use tokio::io::AsyncWriteExt;
-                    let mut stream =
-                        CancellableIrohBiStream::new(send, recv, cancel, HOSTD_CLOSE_CODE_REVOKED);
-                    let push_res = tokio::time::timeout(
-                        DEFAULT_LOG_PUSH_READ_TIMEOUT,
-                        handle_direct_log_push_stream(&self.acl, &mut stream),
-                    )
-                    .await;
+                    let mut stream = CancellableIrohBiStream::new(
+                        send,
+                        recv,
+                        cancel.clone(),
+                        HOSTD_CLOSE_CODE_REVOKED,
+                    );
+                    let push_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                            return;
+                        }
+                        res = tokio::time::timeout(
+                            DEFAULT_LOG_PUSH_READ_TIMEOUT,
+                            handle_direct_log_push_stream(&self.acl, &mut stream),
+                        ) => res,
+                    };
                     match push_res {
                         Ok(Ok(())) => {
                             let _ = stream.shutdown().await;

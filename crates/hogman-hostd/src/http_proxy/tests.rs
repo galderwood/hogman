@@ -496,3 +496,38 @@ fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn peer_stream_permit_concurrent_acquire_and_drop_never_leaks_semaphore() {
+    use hogman_dag::Ed25519PublicKey;
+
+    hogman_net::ensure_crypto_provider();
+    let acl = make_unit_proxy_acl();
+    let resolver = ShareCertResolver::new();
+    let cfg = HttpProxyConfig {
+        max_streams_per_peer: 4,
+        ..HttpProxyConfig::default()
+    };
+    let proxy = HttpProxyServer::new(acl, resolver, cfg, rustls::RootCertStore::empty()).unwrap();
+    let peer = Ed25519PublicKey([0x5A; 32]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let proxy = std::sync::Arc::clone(&proxy);
+            scope.spawn(move || {
+                for _ in 0..2_000 {
+                    if let Ok(permit) = proxy.acquire_peer_permit(peer) {
+                        std::thread::yield_now();
+                        drop(permit);
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(
+        proxy.tracked_peer_semaphore_count(),
+        0,
+        "concurrent PeerStreamPermit acquire/drop must never leak semaphore entries"
+    );
+}

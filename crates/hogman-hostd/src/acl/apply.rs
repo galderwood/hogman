@@ -49,6 +49,14 @@ impl AclController {
             self_revoked_now,
         ) = {
             let mut runtime = self.state.write().await;
+            if self.is_stopped() {
+                return Err(HostdError::Forbidden("host stopped".to_owned()));
+            }
+            if self.is_unverified_fail_closed() {
+                return Err(HostdError::Forbidden(
+                    "hostd failed closed due to unverified authority state".to_owned(),
+                ));
+            }
             let state = &mut runtime.state;
             let prev_frozen = state.is_frozen();
             let prev_pending_delete = state.is_pending_delete();
@@ -345,14 +353,40 @@ impl AclController {
             self_revoked_now,
         ) = {
             let mut runtime = self.state.write().await;
+            if self.is_self_revoked() {
+                return Err(HostdError::Forbidden(
+                    "hostd is quarantined; cannot replace authority state".to_owned(),
+                ));
+            }
+            if self.is_unverified_fail_closed() {
+                return Err(HostdError::Forbidden(
+                    "hostd failed closed due to unverified authority state; cannot replace authority state"
+                        .to_owned(),
+                ));
+            }
+            if self.is_stopped() {
+                return Err(HostdError::Forbidden(
+                    "host stopped; cannot replace authority state".to_owned(),
+                ));
+            }
+
             let current_owner_epoch = runtime.state.owner_epoch();
             let current_head_seq = runtime.state.head_seq();
-            let current_head_hash = runtime.state.head_hash();
             let current_min_epoch = self.min_owner_epoch().max(current_owner_epoch);
 
+            // Never allow clearing an active-epoch equivocation freeze on the same owner_epoch.
+            if runtime.state.is_frozen()
+                && new_state.owner_epoch() == current_owner_epoch
+                && !new_state.is_frozen()
+            {
+                return Err(HostdError::Dag(DagError::Equivocation {
+                    owner_epoch: current_owner_epoch,
+                    seq: current_head_seq,
+                }));
+            }
+
             if new_state.owner_epoch() < current_owner_epoch
-                || (new_state.owner_epoch() == current_owner_epoch
-                    && new_state.head_seq() < current_head_seq)
+                || new_state.head_seq() < current_head_seq
             {
                 return Err(HostdError::Dag(DagError::RollbackRejected(format!(
                     "authority state rollback rejected: incoming (owner_epoch={}, head_seq={}) < current (owner_epoch={}, head_seq={})",
@@ -362,52 +396,24 @@ impl AclController {
                     current_head_seq
                 ))));
             }
-            if new_state.head_seq() < current_head_seq {
-                return Err(HostdError::Dag(DagError::RollbackRejected(format!(
-                    "authority state head_seq rollback rejected: incoming {} < current {}",
-                    new_state.head_seq(),
-                    current_head_seq
-                ))));
-            }
-            if new_state.owner_epoch() == current_owner_epoch
-                && new_state.head_seq() == current_head_seq
-                && new_state.head_hash() != current_head_hash
-            {
-                return Err(HostdError::Forbidden(format!(
-                    "authority state head_hash conflict at (owner_epoch={}, head_seq={})",
-                    current_owner_epoch, current_head_seq
-                )));
-            }
-            if new_state.min_sig_alg() < runtime.state.min_sig_alg()
-                || new_state.min_wrap_alg() < runtime.state.min_wrap_alg()
-            {
-                return Err(HostdError::Forbidden(
-                    "authority state lowered minimum algorithm floor".to_owned(),
-                ));
-            }
-            if !runtime
-                .state
-                .revoked_pubkeys()
-                .is_subset(new_state.revoked_pubkeys())
-            {
-                return Err(HostdError::Forbidden(
-                    "authority state dropped previously revoked device(s)".to_owned(),
-                ));
-            }
 
-            new_state.verify_genesis_and_epoch_pin(
-                &self.pinned_genesis_hash,
-                &self.pinned_pk_owner,
-                current_min_epoch,
-            )?;
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-            new_state.verify_latest_freshness_attestation_pinned(
-                now_unix,
-                self.max_attestation_owner_epoch().max(current_min_epoch),
-                self.max_attestation_recovery_epoch().max(1),
-            )?;
+            // Enforce full pin continuity against the currently active verified state
+            // (Genesis pin, monotonic owner/attestation epochs, algorithm floors,
+            // revoked_pubkeys, revoked_grants, entry_hash(current_head_seq),
+            // prefix_chain_hash, and compacted-checkpoint fork-then-compact guards).
+            let mut pin =
+                super::pin::AuthorityPinRecord::from_state(&runtime.state, current_min_epoch);
+            pin.pinned_genesis_hash = self.pinned_genesis_hash;
+            pin.pinned_pk_owner = self.pinned_pk_owner;
+            pin.max_attestation_owner_epoch = pin
+                .max_attestation_owner_epoch
+                .max(self.max_attestation_owner_epoch())
+                .max(current_min_epoch);
+            pin.max_attestation_recovery_epoch = pin
+                .max_attestation_recovery_epoch
+                .max(self.max_attestation_recovery_epoch())
+                .max(1);
+            super::pin::verify_state_against_pin(&new_state, &pin)?;
 
             let prev_frozen = runtime.state.is_frozen();
             let prev_pending_delete = runtime.state.is_pending_delete();
@@ -539,16 +545,17 @@ impl AclController {
     }
 
     /// Immediately fails closed when an embedded host observes a newer `AuthorityState`
-    /// it cannot verify: marks the host quarantined, cancels `self_revoked_cancel`, clears
-    /// all cached TLS certificates, terminates every active session and connection, and
-    /// notifies state watchers.
+    /// it cannot verify: sets `unverified_fail_closed` (without setting `self_revoked`,
+    /// preserving cached ACME disk certificates), cancels `self_revoked_cancel`, clears
+    /// all in-memory TLS certificates, terminates every active session and connection,
+    /// and notifies state watchers.
     pub fn fail_closed_unverified_state(&self, reason: &str) {
         warn!(
             group_id = %self.group_id.to_hex(),
             reason,
             "failing closed due to unverified authority state; stopping serving immediately"
         );
-        self.self_revoked.store(true, Ordering::Release);
+        self.unverified_fail_closed.store(true, Ordering::SeqCst);
         self.self_revoked_cancel.cancel();
         self.clear_attached_cert_resolver();
         self.cancel_all_sessions_and_connections(

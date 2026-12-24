@@ -50,7 +50,7 @@ pub const DEFAULT_MAX_H2_CONCURRENT_STREAMS: u32 = 128;
 /// peer entries from [`HttpProxyServer::peer_semaphores`] once all permits return.
 pub(super) struct PeerStreamPermit {
     peer: Ed25519PublicKey,
-    sem: Arc<Semaphore>,
+    sem: Option<Arc<Semaphore>>,
     permit: Option<OwnedSemaphorePermit>,
     map: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
     max_permits: usize,
@@ -58,14 +58,19 @@ pub(super) struct PeerStreamPermit {
 
 impl Drop for PeerStreamPermit {
     fn drop(&mut self) {
-        // Drop the Tokio OwnedSemaphorePermit first (releasing both the permit count
-        // and its internal Arc<Semaphore> reference) before checking refcount.
+        // Drop the Tokio OwnedSemaphorePermit AND our local Arc<Semaphore> BEFORE
+        // acquiring the DashMap shard lock in `remove_if`, eliminating the symmetric
+        // multi-holder TOCTOU leak where concurrent drops both observe strong_count > 2.
         drop(self.permit.take());
-        self.map.remove_if(&self.peer, |_, entry| {
-            Arc::ptr_eq(entry, &self.sem)
-                && entry.available_permits() == self.max_permits
-                && Arc::strong_count(entry) == 2
-        });
+        if let Some(sem) = self.sem.take() {
+            let ptr = Arc::as_ptr(&sem);
+            drop(sem);
+            self.map.remove_if(&self.peer, |_, entry| {
+                Arc::as_ptr(entry) == ptr
+                    && entry.available_permits() == self.max_permits
+                    && Arc::strong_count(entry) == 1
+            });
+        }
     }
 }
 
@@ -418,17 +423,19 @@ impl HttpProxyServer {
         match Arc::clone(&sem).try_acquire_owned() {
             Ok(permit) => Ok(PeerStreamPermit {
                 peer,
-                sem,
+                sem: Some(sem),
                 permit: Some(permit),
                 map: Arc::clone(&self.peer_semaphores),
                 max_permits,
             }),
             Err(_) => {
                 // Clean up if the last active holder dropped right after we cloned `sem`.
+                let ptr = Arc::as_ptr(&sem);
+                drop(sem);
                 self.peer_semaphores.remove_if(&peer, |_, entry| {
-                    Arc::ptr_eq(entry, &sem)
+                    Arc::as_ptr(entry) == ptr
                         && entry.available_permits() == max_permits
-                        && Arc::strong_count(entry) == 2
+                        && Arc::strong_count(entry) == 1
                 });
                 Err(HostdError::Forbidden(
                     "per-peer concurrent stream cap exceeded".to_owned(),
@@ -568,6 +575,10 @@ impl HttpProxyServer {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        if stream_cancel.is_cancelled() {
+            return Err(HostdError::Forbidden("stream cancelled".to_owned()));
+        }
+
         let norm_target = stream_target_fqdn.trim().to_ascii_lowercase();
 
         // Pre-ACL check for Root-Pen / known target scope BEFORE spending TLS CPU if already revoked!
@@ -593,8 +604,10 @@ impl HttpProxyServer {
             }
         };
 
-        // Bridge session_guard's token into stream_cancel so any kick immediately fires
-        // CancellableIrohBiStream::drop -> send.reset() + recv.stop().
+        // Bridge session_guard's token and stream_cancel bidirectionally so:
+        // - any ACL revocation/kick cancels stream_cancel -> fires send.reset() + recv.stop(),
+        // - any caller-side stream_cancel cancels session_token -> immediately wakes TLS accept,
+        //   HTTP/1.1, HTTP/2, upstream forwarding, and upgraded WS tasks.
         // Tied to `shared_bridge_done` so normal HTTP/WS close cancels and exits `bridge_task`
         // immediately (zero leaked tasks).
         let session_token = session_guard.token();
@@ -609,6 +622,9 @@ impl HttpProxyServer {
                 biased;
                 _ = bridge_token.cancelled() => {
                     bridge_cancel.cancel();
+                }
+                _ = bridge_cancel.cancelled() => {
+                    bridge_token.cancel();
                 }
                 _ = bridge_done.cancelled() => {
                     if bridge_token.is_cancelled() {

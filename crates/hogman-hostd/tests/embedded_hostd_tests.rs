@@ -1011,12 +1011,14 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         ));
     }
 
-    // 7. G6 fail_closed_unverified_state: clears certs, sets is_self_revoked, refuses self-dial,
-    //    exits run(), clears endpoint.alpns(), and keeps shared endpoint alive!
+    // 7. G6 fail_closed_unverified_state: clears in-memory certs, sets unverified_fail_closed
+    //    (without setting self_revoked), refuses self-dial, exits run(), clears endpoint.alpns(),
+    //    and keeps shared endpoint alive!
     server
         .acl()
         .fail_closed_unverified_state("test corrupt state");
-    assert!(server.acl().is_self_revoked());
+    assert!(server.acl().is_unverified_fail_closed());
+    assert!(!server.acl().is_self_revoked());
     assert!(server.http_proxy().cert_resolver().is_empty());
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
@@ -1151,4 +1153,353 @@ async fn start_embedded_fails_closed_on_wrong_endpoint_peer_id_without_mutating_
         "failed start_embedded must leave endpoint ALPNs untouched"
     );
     wrong_ep.shutdown().await;
+}
+
+#[derive(Debug, Default)]
+struct RecordingCloser {
+    closed: AtomicUsize,
+}
+
+impl hogman_hostd::acl::ConnectionCloser for RecordingCloser {
+    fn close_connection(&self, _error_code: u32, _reason: &[u8]) {
+        self.closed.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[tokio::test]
+async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_preserves_disk_certs()
+ {
+    let pen = EmbeddedTestPen::new();
+    let web_fqdn = "web--stoptest.pens.example";
+    let game_fqdn = "game--stoptest.pens.example";
+
+    let acme_dir =
+        std::env::temp_dir().join(format!("hogman-embed-stop-acme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&acme_dir);
+    let storage = hogman_acme::AcmeStorage::open(&acme_dir).unwrap();
+    let cert_key = rcgen::generate_simple_self_signed(vec![web_fqdn.to_owned()]).unwrap();
+    let cert_pem = cert_key.cert.pem();
+    let key_pem = cert_key.signing_key.serialize_pem();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    storage
+        .save_cert(&hogman_acme::StoredCertificate {
+            cert_pem,
+            key_pem,
+            meta: hogman_acme::CertMetadata {
+                fqdn: web_fqdn.to_owned(),
+                provider: hogman_acme::AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".to_owned(),
+                account_id: "acct-test".to_owned(),
+                ari_cert_id: None,
+                not_before_unix: now_unix - 3600,
+                not_after_unix: now_unix + 86_400 * 30,
+                issued_at_unix: now_unix - 3600,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        })
+        .unwrap();
+    assert!(
+        storage.load_cert(web_fqdn).unwrap().is_some(),
+        "cached cert must exist on disk before test"
+    );
+
+    let mut ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.host_sk.as_bytes(),
+        Vec::new(),
+    );
+    ep_cfg.allow_relay_disabled = true;
+    ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    ep_cfg.alpns = Vec::new();
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+    let cert_resolver = ShareCertResolver::new();
+    let (certified, _cert_der) = generate_single_san_cert(web_fqdn);
+    cert_resolver.insert_cert(web_fqdn, certified);
+
+    let mut config = pen.hostd_config(Vec::new());
+    config.acme_storage_dir = Some(acme_dir.clone());
+
+    let server = HostdServer::start_embedded(
+        config.clone(),
+        pen.state.clone(),
+        Arc::clone(&cert_resolver),
+        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+    )
+    .await
+    .unwrap();
+
+    // Pick a valid non-D92 unprivileged game port for the game share.
+    let mut game_port = 25565u16;
+    while is_denied_game_port(game_port) {
+        game_port += 1;
+    }
+    let count = server
+        .set_shares_from_configs(vec![
+            ShareConfig {
+                fqdn: web_fqdn.to_owned(),
+                scope: ShareScope::RootPen,
+                target: UpstreamTarget::Http {
+                    url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
+                    upstream_host: None,
+                },
+                identity_headers: IdentityHeaderConfig::default(),
+                set_cookie_guard: SetCookieGuardMode::Strip,
+            },
+            ShareConfig {
+                fqdn: game_fqdn.to_owned(),
+                scope: ShareScope::RootPen,
+                target: UpstreamTarget::Game {
+                    protocol: GameProtocol::Tcp,
+                    target: SocketAddr::from(([127, 0, 0, 1], game_port)),
+                },
+                identity_headers: IdentityHeaderConfig::default(),
+                set_cookie_guard: SetCookieGuardMode::Strip,
+            },
+        ])
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(server.http_proxy().route_count(), 1);
+    assert_eq!(server.game_host().share_count(), 1);
+
+    let cancel = CancellationToken::new();
+    let srv_run = Arc::clone(&server);
+    let cancel_child = cancel.clone();
+    let run_handle = tokio::spawn(async move { srv_run.run(cancel_child).await });
+
+    // Gracefully stop embedded HostdServer via cancel.
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("embedded run() must exit promptly on cancel")
+        .unwrap()
+        .unwrap();
+
+    assert!(server.acl().is_stopped(), "acl must be marked stopped");
+    assert!(
+        !server.acl().is_self_revoked(),
+        "graceful embedded stop must NOT set self_revoked"
+    );
+    assert_eq!(server.game_host().share_count(), 0);
+    assert_eq!(server.http_proxy().route_count(), 0);
+    assert!(server.http_proxy().cert_resolver().is_empty());
+    assert!(endpoint.alpns().is_empty());
+    assert!(!endpoint.endpoint().is_closed());
+
+    // Racing connection auth and self-dial stream MUST be rejected immediately!
+    let closer = Arc::new(RecordingCloser::default());
+    let conn_res = server
+        .acl()
+        .register_and_authorize_connection(
+            pen.peer_pk,
+            Arc::clone(&closer) as Arc<dyn hogman_hostd::acl::ConnectionCloser>,
+        )
+        .await;
+    assert!(matches!(conn_res, Err(HostdError::Forbidden(_))));
+    assert_eq!(closer.closed.load(Ordering::Acquire), 1);
+
+    let (mut client_s, server_s) = tokio::io::duplex(4096);
+    let mut preamble = WebStreamPreamble::new(web_fqdn);
+    preamble.gossip_entries_cbor = Vec::new();
+    preamble.write_to(&mut client_s).await.unwrap();
+    client_s.flush().await.unwrap();
+    let self_dial_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new()),
+    )
+    .await
+    .expect("racing self-dial after stop must reject promptly")
+    .unwrap();
+    assert!(matches!(self_dial_res, Err(HostdError::Forbidden(_))));
+
+    // Disk ACME cert MUST remain intact after graceful embedded stop.
+    assert!(
+        storage.load_cert(web_fqdn).unwrap().is_some(),
+        "graceful embedded stop must preserve cached ACME disk certs"
+    );
+
+    // Also verify fail_closed_unverified_state preserves cached ACME disk certs (LE quota)!
+    let cert_resolver_2 = ShareCertResolver::new();
+    let (certified_2, _) = generate_single_san_cert(web_fqdn);
+    cert_resolver_2.insert_cert(web_fqdn, certified_2);
+    let server2 = HostdServer::start_embedded(
+        config,
+        pen.state.clone(),
+        Arc::clone(&cert_resolver_2),
+        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+    )
+    .await
+    .unwrap();
+    let run_handle2 = {
+        let srv2 = Arc::clone(&server2);
+        tokio::spawn(async move { srv2.run(CancellationToken::new()).await })
+    };
+    server2
+        .acl()
+        .fail_closed_unverified_state("transient unverified snapshot");
+    tokio::time::timeout(Duration::from_secs(5), run_handle2)
+        .await
+        .expect("embedded run() must exit after fail_closed_unverified_state")
+        .unwrap()
+        .unwrap();
+    assert!(server2.acl().is_unverified_fail_closed());
+    assert!(!server2.acl().is_self_revoked());
+    assert!(cert_resolver_2.is_empty());
+    assert!(
+        storage.load_cert(web_fqdn).unwrap().is_some(),
+        "unverified fail-closed must NOT wipe ACME disk certs"
+    );
+
+    endpoint.shutdown().await;
+    let _ = std::fs::remove_dir_all(&acme_dir);
+}
+
+#[tokio::test]
+async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_zero_leaks() {
+    let pen = EmbeddedTestPen::new();
+    let fqdn = "cancel--pena.pens.example";
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (backend_addr, backend_cancel) = spawn_counting_http_backend(Arc::clone(&hits), None).await;
+
+    let cert_resolver = ShareCertResolver::new();
+    let (certified, cert_der) = generate_single_san_cert(fqdn);
+    cert_resolver.insert_cert(fqdn, certified);
+
+    let proxy = HttpProxyServer::new(
+        pen.pinned_acl(),
+        Arc::clone(&cert_resolver),
+        HttpProxyConfig::default(),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(backend_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+
+    // Part A: Stalled mid-TLS handshake (preamble sent, no ClientHello, client duplex kept open).
+    {
+        let (mut client_s, server_s) = tokio::io::duplex(16 * 1024);
+        let stream_cancel = CancellationToken::new();
+        let p = Arc::clone(&proxy);
+        let peer_pk = pen.peer_pk;
+        let srv_cancel = stream_cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            p.handle_duplex_web_stream(peer_pk, server_s, srv_cancel)
+                .await
+        });
+
+        WebStreamPreamble::new(fqdn)
+            .write_to(&mut client_s)
+            .await
+            .unwrap();
+        client_s.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while proxy.active_bridge_tasks() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server must enter TLS handshake and spawn bridge task");
+        assert_eq!(proxy.tracked_peer_semaphore_count(), 1);
+
+        let started = std::time::Instant::now();
+        stream_cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_millis(500), srv_task)
+            .await
+            .expect("cancelling stream_cancel must abort stalled TLS handshake in < 500ms")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(res.is_err());
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while proxy.active_bridge_tasks() != 0 || proxy.tracked_peer_semaphore_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("bridge tasks and peer semaphores must drain back to 0");
+        drop(client_s);
+    }
+
+    // Part B: Idle keep-alive HTTP/1.1 connection (client stays open without closing duplex).
+    {
+        let (mut client_s, server_s) = tokio::io::duplex(64 * 1024);
+        let stream_cancel = CancellationToken::new();
+        let p = Arc::clone(&proxy);
+        let peer_pk = pen.peer_pk;
+        let srv_cancel = stream_cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            p.handle_duplex_web_stream(peer_pk, server_s, srv_cancel)
+                .await
+        });
+
+        WebStreamPreamble::new(fqdn)
+            .write_to(&mut client_s)
+            .await
+            .unwrap();
+        client_s.flush().await.unwrap();
+
+        let tls_stream = client_tls_connector(cert_der)
+            .connect(ServerName::try_from(fqdn.to_owned()).unwrap(), client_s)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .unwrap();
+        let _client_conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .uri("/ping")
+            .header(header::HOST, fqdn)
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+
+        // Keep `sender` and `_client_conn_task` alive (idle HTTP/1.1 keep-alive connection).
+        assert_eq!(proxy.active_bridge_tasks(), 1);
+        assert_eq!(proxy.tracked_peer_semaphore_count(), 1);
+
+        let started = std::time::Instant::now();
+        stream_cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_millis(500), srv_task)
+            .await
+            .expect("cancelling stream_cancel must abort idle HTTP/1.1 connection in < 500ms")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(res.is_ok());
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while proxy.active_bridge_tasks() != 0 || proxy.tracked_peer_semaphore_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("bridge tasks and peer semaphores must drain back to 0");
+        drop(sender);
+    }
+
+    backend_cancel.cancel();
 }

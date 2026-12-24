@@ -376,13 +376,8 @@ pub async fn run_autorenew_pass_for_pen(
         )?
     };
     let fetched = ops::fetch_pen_sync_network_with_owner_fallback(&prepared_sync, || {
-        let keys_dir = state_dir.join("keys");
-        if !keys_dir.is_dir() {
-            return None;
-        }
-        LocalFileKeychain::open(keys_dir)
-            .ok()
-            .and_then(|kc| ops::load_owner_secret_key(&kc, group_id).ok())
+        let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
+        ops::load_owner_secret_key(&kc, group_id).ok()
     })
     .await?;
     {

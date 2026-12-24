@@ -6,7 +6,8 @@
 //! `HostdError`-typed wrappers, async DNS-validated TCP dialing, and ingress HTTP
 //! header sanitization.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -141,12 +142,12 @@ impl DialGuard {
             ));
         }
 
-        let path_candidates = expand_path_candidates(path);
+        let path_candidates = expand_path_candidates(path)?;
         for prefix in self.forbidden_unix_prefixes.iter() {
             if prefix.as_os_str().is_empty() {
                 continue;
             }
-            let prefix_candidates = expand_path_candidates(prefix);
+            let prefix_candidates = expand_path_candidates(prefix)?;
             for cand in &path_candidates {
                 for pfx in &prefix_candidates {
                     if !pfx.as_os_str().is_empty() && cand.starts_with(pfx) {
@@ -233,7 +234,7 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !out.has_root() {
                     out.push(comp.as_os_str());
                 }
             }
@@ -243,9 +244,37 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Expands `path` into lexical and filesystem-canonicalized (including parent and dangling
-/// symlink resolution) candidate forms for prefix containment checks.
-fn expand_path_candidates(raw: &Path) -> Vec<PathBuf> {
+enum OwnedPathComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn owned_path_components(path: &Path) -> Vec<OwnedPathComponent> {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => comps.push(OwnedPathComponent::Prefix(p.as_os_str().into())),
+            Component::RootDir => comps.push(OwnedPathComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => comps.push(OwnedPathComponent::ParentDir),
+            Component::Normal(seg) => comps.push(OwnedPathComponent::Normal(seg.into())),
+        }
+    }
+    comps
+}
+
+/// Expands `raw` into lexical and symlink-resolved candidate paths (handling both real and
+/// dangling symlinks, `..` traversal across existing or nonexistent components, and OS
+/// compat symlinks such as `/tmp -> /private/tmp`).
+///
+/// Fails closed with [`HostdError::Ssrf`] if symlink resolution exceeds
+/// [`MAX_UNIX_PREFIX_SYMLINK_HOPS`], encounters a symlink cycle, or hits unreadable
+/// symlink metadata.
+fn expand_path_candidates(raw: &Path) -> Result<Vec<PathBuf>> {
+    const MAX_COMPONENT_STEPS: usize = 4096;
+
     let abs = if raw.is_absolute() {
         raw.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -263,65 +292,110 @@ fn expand_path_candidates(raw: &Path) -> Vec<PathBuf> {
 
     push_unique(&mut out, lexical_normalize_path(&abs));
 
-    // Iteratively resolve symlinks (including dangling leaf/ancestor symlinks) and
-    // canonicalize the deepest existing ancestor so OS compat symlinks (e.g. /tmp -> /private/tmp)
-    // and user-created symlinks into <state_dir> both canonicalize cleanly.
-    let mut current = abs;
-    for _ in 0..MAX_UNIX_PREFIX_SYMLINK_HOPS {
-        if let Ok(canon) = std::fs::canonicalize(&current) {
-            push_unique(&mut out, canon);
-            break;
+    // Walk path components left-to-right expanding every existing symlink (including
+    // dangling leaf/parent symlinks) and normalizing `..` on every step so both:
+    // - real symlink dir + `..` (kernel semantics), and
+    // - dangling symlink targeting `../nonexistent/../<forbidden>/daemon.sock`
+    // canonicalize cleanly against forbidden prefixes.
+    let mut queue: VecDeque<OwnedPathComponent> = owned_path_components(&abs).into();
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops: usize = 0;
+    let mut steps: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_COMPONENT_STEPS {
+            return Err(HostdError::Ssrf(format!(
+                "Unix socket path '{}' exceeded maximum path resolution steps",
+                raw.display()
+            )));
         }
 
-        // Walk up to find the deepest existing entry (either real path or dangling symlink).
-        let mut ancestor = current.as_path();
-        let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
-        let mut followed_symlink = false;
-        loop {
-            if let Ok(canon_anc) = std::fs::canonicalize(ancestor) {
-                let mut combined = canon_anc;
-                for seg in tail_rev.iter().rev() {
-                    combined.push(seg);
+        match comp {
+            OwnedPathComponent::Prefix(p) => resolved.push(p),
+            OwnedPathComponent::RootDir => resolved.push(Path::new("/")),
+            OwnedPathComponent::ParentDir => {
+                if !resolved.pop() && !resolved.has_root() {
+                    resolved.push("..");
                 }
-                push_unique(&mut out, lexical_normalize_path(&combined));
-                break;
             }
-            if let Ok(lmeta) = std::fs::symlink_metadata(ancestor)
-                && lmeta.file_type().is_symlink()
-                && let Ok(target) = std::fs::read_link(ancestor)
-            {
-                let mut next = if target.is_absolute() {
-                    target
-                } else {
-                    ancestor
-                        .parent()
-                        .unwrap_or_else(|| Path::new("/"))
-                        .join(target)
-                };
-                for seg in tail_rev.iter().rev() {
-                    next.push(seg);
-                }
-                push_unique(&mut out, lexical_normalize_path(&next));
-                current = next;
-                followed_symlink = true;
-                break;
-            }
-            let Some(name) = ancestor.file_name() else {
-                break;
-            };
-            tail_rev.push(name.to_os_string());
-            let Some(parent) = ancestor.parent() else {
-                break;
-            };
-            ancestor = parent;
-        }
+            OwnedPathComponent::Normal(seg) => {
+                resolved.push(&seg);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_UNIX_PREFIX_SYMLINK_HOPS {
+                            return Err(HostdError::Ssrf(format!(
+                                "Unix socket path '{}' exceeded maximum symlink depth ({MAX_UNIX_PREFIX_SYMLINK_HOPS})",
+                                raw.display()
+                            )));
+                        }
+                        let target = std::fs::read_link(&resolved).map_err(|err| {
+                            HostdError::Ssrf(format!(
+                                "failed to read symlink '{}' while validating Unix socket path '{}': {err}",
+                                resolved.display(),
+                                raw.display()
+                            ))
+                        })?;
+                        // Record the intermediate symlink path itself (and the remaining tail)
+                        // so a symlink planted inside a forbidden prefix pointing outside is
+                        // still caught.
+                        let mut via_link = resolved.clone();
+                        for rem in &queue {
+                            match rem {
+                                OwnedPathComponent::Prefix(p) => via_link.push(p),
+                                OwnedPathComponent::RootDir => via_link.push(Path::new("/")),
+                                OwnedPathComponent::ParentDir => via_link.push(".."),
+                                OwnedPathComponent::Normal(s) => via_link.push(s),
+                            }
+                        }
+                        push_unique(&mut out, lexical_normalize_path(&via_link));
 
-        if !followed_symlink {
-            break;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            resolved.pop();
+                        }
+                        for target_comp in owned_path_components(&target).into_iter().rev() {
+                            queue.push_front(target_comp);
+                        }
+
+                        // Record the normalized post-hop candidate as well.
+                        let mut post_hop = resolved.clone();
+                        for rem in &queue {
+                            match rem {
+                                OwnedPathComponent::Prefix(p) => post_hop.push(p),
+                                OwnedPathComponent::RootDir => post_hop.push(Path::new("/")),
+                                OwnedPathComponent::ParentDir => post_hop.push(".."),
+                                OwnedPathComponent::Normal(s) => post_hop.push(s),
+                            }
+                        }
+                        push_unique(&mut out, lexical_normalize_path(&post_hop));
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(err) => {
+                        return Err(HostdError::Ssrf(format!(
+                            "failed to inspect path component '{}' for Unix socket '{}': {err}",
+                            resolved.display(),
+                            raw.display()
+                        )));
+                    }
+                }
+            }
         }
     }
 
-    out
+    let final_norm = lexical_normalize_path(&resolved);
+    push_unique(&mut out, final_norm);
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        push_unique(&mut out, canon);
+    }
+    Ok(out)
 }
 
 /// Scope of an authenticated share request used when injecting identity headers.
@@ -903,6 +977,52 @@ mod tests {
             std::os::unix::fs::symlink(state_dir.join("future-sub"), &dangling_parent).unwrap();
             assert!(matches!(
                 guard.check_unix_socket_path(&dangling_parent.join("daemon.sock")),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Dangling symlink with `..` targeting inside a canonical forbidden prefix is rejected.
+            let canon_state = std::fs::canonicalize(&state_dir).unwrap();
+            let canon_guard = DialGuard::new().with_forbidden_unix_prefixes(vec![canon_state]);
+            let dotdot_link = app_dir.join("dotdot-sneaky.sock");
+            std::os::unix::fs::symlink("../nonexistent/../state/daemon.sock", &dotdot_link)
+                .unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&dotdot_link),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Real symlink into state_dir/sub combined with `../daemon.sock` is also rejected.
+            let state_sub = state_dir.join("sub");
+            std::fs::create_dir_all(&state_sub).unwrap();
+            let real_sub_link = app_dir.join("sub-link");
+            std::os::unix::fs::symlink(&state_sub, &real_sub_link).unwrap();
+            let escape_link = app_dir.join("escape.sock");
+            std::os::unix::fs::symlink("sub-link/../daemon.sock", &escape_link).unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&escape_link),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Dangling symlink chain exceeding MAX_UNIX_PREFIX_SYMLINK_HOPS (16) fails closed.
+            let chain_dir = base.join("chain");
+            std::fs::create_dir_all(&chain_dir).unwrap();
+            for i in 0..=18 {
+                let link_path = chain_dir.join(format!("hop-{i}"));
+                let next_target = chain_dir.join(format!("hop-{}", i + 1));
+                std::os::unix::fs::symlink(&next_target, &link_path).unwrap();
+            }
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&chain_dir.join("hop-0")),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Symlink cycle fails closed with HostdError::Ssrf.
+            let cyc_a = chain_dir.join("cycle-a");
+            let cyc_b = chain_dir.join("cycle-b");
+            std::os::unix::fs::symlink(&cyc_b, &cyc_a).unwrap();
+            std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&cyc_a),
                 Err(HostdError::Ssrf(_))
             ));
         }

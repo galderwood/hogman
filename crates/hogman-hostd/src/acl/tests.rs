@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::persistence::PERSIST_TMP_NONCE;
 use super::*;
+use crate::HostdError;
 use crate::config::RegistryWatchConfig;
 
 #[test]
@@ -4450,7 +4451,11 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
 
     acl.fail_closed_unverified_state("unverified daemon snapshot");
 
-    assert!(acl.is_self_revoked());
+    assert!(acl.is_unverified_fail_closed());
+    assert!(
+        !acl.is_self_revoked(),
+        "fail_closed_unverified_state must not set self_revoked so cached ACME disk certs are preserved"
+    );
     assert!(self_revoked_tok.is_cancelled());
     assert!(cert_resolver.is_empty());
     assert!(host_sess.token().is_cancelled());
@@ -4461,4 +4466,313 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn replace_verified_authority_state_rejects_same_epoch_unfreeze_and_stays_frozen() {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::DagError;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (_group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let base_state = AuthorityState::from_genesis(genesis).unwrap();
+    let peer_a_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_b_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_c_sk = Ed25519SecretKey::generate().unwrap();
+
+    // Two conflicting owner-signed entries at (owner_epoch=1, seq=2).
+    let entry_2a = make_unit_test_add_device(&base_state, &owner_sk, &gmk, &peer_a_sk);
+    let entry_2b = make_unit_test_add_device(&base_state, &owner_sk, &gmk, &peer_b_sk);
+
+    let mut unfrozen_longer = base_state.clone();
+    unfrozen_longer.apply_entry(entry_2a.clone(), None).unwrap();
+    let entry_3a = make_unit_test_add_device(&unfrozen_longer, &owner_sk, &gmk, &peer_c_sk);
+    unfrozen_longer.apply_entry(entry_3a, None).unwrap();
+    assert!(!unfrozen_longer.is_frozen());
+    assert_eq!(unfrozen_longer.owner_epoch(), 1);
+    assert_eq!(unfrozen_longer.head_seq(), 3);
+
+    // Freeze the AclController at (owner_epoch=1, seq=2) by applying 2a then conflicting 2b.
+    let acl = AclController::new(base_state, host_pk, Some(host_sk)).unwrap();
+    acl.apply_log_entry(entry_2a, None).await.unwrap();
+    let eq_err = acl
+        .apply_log_entry(entry_2b, None)
+        .await
+        .expect_err("conflicting same-epoch entry must trigger equivocation freeze");
+    assert!(matches!(
+        eq_err,
+        HostdError::Dag(DagError::Equivocation { .. })
+    ));
+    assert!(acl.is_frozen().await);
+
+    // Replacing with an unfrozen same-epoch state MUST be rejected and keep controller frozen!
+    let replace_err = acl
+        .replace_verified_authority_state(unfrozen_longer, BTreeMap::new())
+        .await
+        .expect_err("frozen AclController must reject same-epoch unfrozen replacement");
+    assert!(
+        matches!(
+            replace_err,
+            HostdError::Dag(DagError::Equivocation {
+                owner_epoch: 1,
+                seq: 2
+            })
+        ),
+        "unexpected error: {replace_err:?}"
+    );
+    assert!(acl.is_frozen().await, "controller must remain frozen");
+    assert_eq!(acl.head_seq().await, 2);
+}
+
+#[tokio::test]
+async fn replace_verified_authority_state_rejects_longer_same_epoch_equivocating_fork() {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::{
+        GrantId, IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, SetDeviceHostOp, SigAlg,
+        UnsignedLogEntry, sign_acme_root_grant,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let other_host_sk = Ed25519SecretKey::generate().unwrap();
+    let other_host_pk = other_host_sk.public_key();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let mut common = AuthorityState::from_genesis(genesis).unwrap();
+    // seq=2: add other_host_pk
+    let add_other = make_unit_test_add_device(&common, &owner_sk, &gmk, &other_host_sk);
+    common.apply_entry(add_other, None).unwrap();
+    // seq=3: promote other_host_pk to host
+    let promote_other = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: common.head_seq() + 1,
+        prev_hash: common.head_hash(),
+        owner_epoch: common.owner_epoch(),
+        recovery_epoch: common.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: other_host_pk,
+            is_host: true,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    common.apply_entry(promote_other, None).unwrap();
+    // seq=4: issue a CertGrant
+    let grant_id = GrantId([0x77; 16]);
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    let issue_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: common.head_seq() + 1,
+        prev_hash: common.head_hash(),
+        owner_epoch: common.owner_epoch(),
+        recovery_epoch: common.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: host_pk,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(&owner_sk, &group_id, 1, &grant_id, &host_pk, exp),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    common.apply_entry(issue_grant, None).unwrap();
+    assert_eq!(common.head_seq(), 4);
+
+    // Case A: Canonical state has seq=5 RevokeGrant; longer fork has seq=5', 6' dropping RevokeGrant!
+    let mut state_revoke_grant = common.clone();
+    let revoke_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 5,
+        prev_hash: state_revoke_grant.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state_revoke_grant.apply_entry(revoke_grant, None).unwrap();
+    assert_eq!(state_revoke_grant.head_seq(), 5);
+
+    let mut longer_fork = common.clone();
+    let fork_dev1 = Ed25519SecretKey::generate().unwrap();
+    let fork_dev2 = Ed25519SecretKey::generate().unwrap();
+    let e5_prime = make_unit_test_add_device(&longer_fork, &owner_sk, &gmk, &fork_dev1);
+    longer_fork.apply_entry(e5_prime, None).unwrap();
+    let e6_prime = make_unit_test_add_device(&longer_fork, &owner_sk, &gmk, &fork_dev2);
+    longer_fork.apply_entry(e6_prime, None).unwrap();
+    assert_eq!(longer_fork.head_seq(), 6);
+
+    let acl_a = AclController::new(state_revoke_grant, host_pk, Some(host_sk.clone())).unwrap();
+    assert!(
+        acl_a
+            .replace_verified_authority_state(longer_fork.clone(), BTreeMap::new())
+            .await
+            .is_err(),
+        "longer same-epoch fork dropping RevokeGrant must be rejected"
+    );
+    assert_eq!(acl_a.head_seq().await, 5);
+
+    // Case B: Canonical state has seq=5 SetDeviceHost(other_host, false) (no revoked_grants or
+    // revoked_pubkeys change!); longer fork seq=5', 6' with different hash at seq=5 MUST STILL
+    // be rejected by entry_hash(5) continuity check!
+    let mut state_demote = common;
+    let demote_other = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 5,
+        prev_hash: state_demote.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: other_host_pk,
+            is_host: false,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state_demote.apply_entry(demote_other, None).unwrap();
+
+    let acl_b = AclController::new(state_demote, host_pk, Some(host_sk)).unwrap();
+    assert!(
+        acl_b
+            .replace_verified_authority_state(longer_fork, BTreeMap::new())
+            .await
+            .is_err(),
+        "longer same-epoch fork diverging from seq=5 SetDeviceHost(false) hash must be rejected"
+    );
+    assert_eq!(acl_b.head_seq().await, 5);
+}
+
+#[tokio::test]
+async fn replace_verified_authority_state_rejects_resurrection_after_fail_closed_stop_or_quarantine()
+ {
+    use std::collections::BTreeMap;
+
+    use hogman_dag::{PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry};
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let state1 = AuthorityState::from_genesis(genesis).unwrap();
+    let mut state2 = state1.clone();
+    let add_peer = make_unit_test_add_device(&state2, &owner_sk, &gmk, &peer_sk);
+    state2.apply_entry(add_peer, None).unwrap();
+
+    // 1. After fail_closed_unverified_state -> replacement MUST fail closed.
+    let acl_unverified =
+        AclController::new(state1.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    acl_unverified.fail_closed_unverified_state("unverified snapshot");
+    assert!(acl_unverified.is_unverified_fail_closed());
+    assert!(!acl_unverified.is_self_revoked());
+    assert!(matches!(
+        acl_unverified
+            .replace_verified_authority_state(state2.clone(), BTreeMap::new())
+            .await,
+        Err(HostdError::Forbidden(_))
+    ));
+    assert_eq!(acl_unverified.head_seq().await, 1);
+
+    // 2. After mark_stopped -> replacement MUST fail closed.
+    let acl_stopped = AclController::new(state1.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    acl_stopped.mark_stopped();
+    assert!(acl_stopped.is_stopped());
+    assert!(!acl_stopped.is_self_revoked());
+    assert!(matches!(
+        acl_stopped
+            .replace_verified_authority_state(state2.clone(), BTreeMap::new())
+            .await,
+        Err(HostdError::Forbidden(_))
+    ));
+    assert_eq!(acl_stopped.head_seq().await, 1);
+
+    // 3. After true self-revocation (SetDeviceHost(false)) -> replacement MUST fail closed.
+    let acl_revoked = AclController::new(state1.clone(), host_pk, Some(host_sk)).unwrap();
+    let demote_self = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state1.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: host_pk,
+            is_host: false,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let mut state_after_demote = state1;
+    state_after_demote
+        .apply_entry(demote_self.clone(), None)
+        .unwrap();
+    acl_revoked
+        .apply_log_entry(demote_self, None)
+        .await
+        .unwrap();
+    assert!(acl_revoked.is_self_revoked());
+
+    let re_promote = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: state_after_demote.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: host_pk,
+            is_host: true,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state_after_demote.apply_entry(re_promote, None).unwrap();
+
+    assert!(matches!(
+        acl_revoked
+            .replace_verified_authority_state(state_after_demote, BTreeMap::new())
+            .await,
+        Err(HostdError::Forbidden(_))
+    ));
+    assert!(acl_revoked.is_self_revoked());
+    assert_eq!(acl_revoked.head_seq().await, 2);
 }

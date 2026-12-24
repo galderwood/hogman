@@ -54,6 +54,8 @@ pub struct AclController {
     pub(super) connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
     next_id: AtomicU64,
     pub(super) self_revoked: AtomicBool,
+    pub(super) unverified_fail_closed: AtomicBool,
+    pub(super) stopped: AtomicBool,
     pub(super) frozen: AtomicBool,
     pub(super) pending_delete: AtomicBool,
     pub(super) self_revoked_cancel: CancellationToken,
@@ -73,6 +75,8 @@ impl fmt::Debug for AclController {
             .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
             .field("authority_log_path", &self.authority_log_path)
             .field("self_revoked", &self.is_self_revoked())
+            .field("unverified_fail_closed", &self.is_unverified_fail_closed())
+            .field("stopped", &self.is_stopped())
             .field("active_session_buckets", &self.sessions.len())
             .field("active_connection_peers", &self.connections.len())
             .finish()
@@ -238,6 +242,8 @@ impl AclController {
             connections: DashMap::new(),
             next_id: AtomicU64::new(1),
             self_revoked: AtomicBool::new(initial_self_revoked),
+            unverified_fail_closed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             frozen: AtomicBool::new(initial_frozen),
             pending_delete: AtomicBool::new(initial_pending_delete),
             self_revoked_cancel,
@@ -256,6 +262,8 @@ impl AclController {
     pub fn attach_cert_resolver(&self, resolver: Arc<ShareCertResolver>) {
         let mut slot = self.cert_resolver.write().expect("poisoned");
         if self.is_self_revoked()
+            || self.is_unverified_fail_closed()
+            || self.is_stopped()
             || self.frozen.load(Ordering::Acquire)
             || self.pending_delete.load(Ordering::Acquire)
         {
@@ -417,7 +425,24 @@ impl AclController {
         self.self_revoked.load(Ordering::Acquire)
     }
 
-    /// Returns a token cancelled immediately if this host itself is revoked.
+    /// Returns `true` if this controller failed closed due to an unverified authority state.
+    pub fn is_unverified_fail_closed(&self) -> bool {
+        self.unverified_fail_closed.load(Ordering::Acquire)
+    }
+
+    /// Marks this controller permanently stopped (e.g. graceful embedded stop) so no
+    /// racing connection or self-dial stream can authorize after shutdown begins,
+    /// without marking the host `self_revoked` (preserving cached ACME disk certs).
+    pub fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if this controller has been marked stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Returns a token cancelled immediately if this host itself is revoked or fails closed.
     pub fn self_revoked_token(&self) -> CancellationToken {
         self.self_revoked_cancel.clone()
     }
@@ -449,7 +474,7 @@ impl AclController {
         scope: &ShareScope,
         now_unix: i64,
     ) -> Option<CertGrant> {
-        if self.is_self_revoked() {
+        if self.is_self_revoked() || self.is_unverified_fail_closed() || self.is_stopped() {
             return None;
         }
         let runtime = self.state.read().await;
@@ -483,6 +508,14 @@ impl AclController {
         peer: &Ed25519PublicKey,
         scope: AclScope,
     ) -> Result<()> {
+        if self.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
+        if self.is_unverified_fail_closed() {
+            return Err(HostdError::Forbidden(
+                "hostd failed closed due to unverified authority state".to_owned(),
+            ));
+        }
         if self.is_self_revoked() || !state.is_host_active(&self.host_pubkey) {
             return Err(HostdError::Forbidden(
                 "hostd is quarantined (not an active server)".to_owned(),
@@ -522,6 +555,9 @@ impl AclController {
         peer: Ed25519PublicKey,
         scope: AclScope,
     ) -> Result<SessionCancellationGuard> {
+        if self.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(RegisteredSession::new());
 
@@ -536,11 +572,16 @@ impl AclController {
             self.check_peer_scope_locked(&runtime.state, &peer, scope)
         };
 
-        // Step 3: Fail closed if ACL denied OR if a concurrent kick already fired!
+        // Step 3: Fail closed if ACL denied OR if a concurrent kick/stop already fired!
         if let Err(err) = auth_result {
             session.cancel_and_abort();
             self.unregister_session(peer, scope, session_id);
             return Err(err);
+        }
+        if self.is_stopped() {
+            session.cancel_and_abort();
+            self.unregister_session(peer, scope, session_id);
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
         }
         if session.token.is_cancelled() {
             self.unregister_session(peer, scope, session_id);
@@ -565,6 +606,10 @@ impl AclController {
         peer: Ed25519PublicKey,
         closer: Arc<dyn ConnectionCloser>,
     ) -> Result<PeerConnectionGuard> {
+        if self.is_stopped() {
+            closer.close_connection(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
         let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
         // Step 1: Register connection handle BEFORE reading AuthorityState!
@@ -576,16 +621,19 @@ impl AclController {
         let (auth_result, close_code, close_reason) = {
             let runtime = self.state.read().await;
             let res = self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen);
-            let (code, reason): (u32, &[u8]) =
-                if self.is_self_revoked() || !runtime.state.is_host_active(&self.host_pubkey) {
-                    (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
-                } else if runtime.state.is_frozen() {
-                    (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
-                } else if runtime.state.is_pending_delete() {
-                    (HOSTD_CLOSE_CODE_PENDING_DELETE, b"pen pending deletion")
-                } else {
-                    (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
-                };
+            let (code, reason): (u32, &[u8]) = if self.is_stopped() {
+                (HOSTD_CLOSE_CODE_REVOKED, b"host stopped")
+            } else if self.is_unverified_fail_closed() {
+                (HOSTD_CLOSE_CODE_REVOKED, b"unverified authority state")
+            } else if self.is_self_revoked() || !runtime.state.is_host_active(&self.host_pubkey) {
+                (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
+            } else if runtime.state.is_frozen() {
+                (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
+            } else if runtime.state.is_pending_delete() {
+                (HOSTD_CLOSE_CODE_PENDING_DELETE, b"pen pending deletion")
+            } else {
+                (HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer")
+            };
             (res, code, reason)
         };
 
@@ -593,6 +641,11 @@ impl AclController {
             self.unregister_connection(peer, conn_id);
             closer.close_connection(close_code, close_reason);
             return Err(err);
+        }
+        if self.is_stopped() {
+            self.unregister_connection(peer, conn_id);
+            closer.close_connection(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
         }
 
         Ok(PeerConnectionGuard {

@@ -451,7 +451,11 @@ impl GameHostServer {
             biased;
             _ = session_cancel.cancelled() => {
                 bridge_cancel.cancel();
-                let (close_code, reason): (u32, &[u8]) = if self.acl.is_self_revoked() {
+                let (close_code, reason): (u32, &[u8]) = if self.acl.is_stopped() {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"host stopped")
+                } else if self.acl.is_unverified_fail_closed() {
+                    (HOSTD_CLOSE_CODE_REVOKED, b"unverified authority state")
+                } else if self.acl.is_self_revoked() {
                     (HOSTD_CLOSE_CODE_REVOKED, b"game session revoked")
                 } else if self.acl.is_frozen().await {
                     (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")

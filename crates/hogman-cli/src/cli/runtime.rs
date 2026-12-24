@@ -21,7 +21,7 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
-use crate::daemon::{DaemonConfig, DaemonRuntime};
+use crate::daemon::{DaemonConfig, DaemonRuntime, RotatingDaemonLog, is_daemon_lock_held};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -354,9 +354,12 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
             "refusing `hogman doctor --reset-state` without an interactive terminal; run interactively to confirm typing RESET"
         );
     }
-    if daemon_service_running || is_daemon_socket_live(socket_path) {
+    if daemon_service_running
+        || is_daemon_socket_live(socket_path)
+        || is_daemon_lock_held(state_dir)
+    {
         bail!(
-            "refusing `hogman doctor --reset-state` while `hogman daemon` is running (active socket at '{}'); stop it first with `hogman service stop` (or stop the running daemon process) and retry",
+            "refusing `hogman doctor --reset-state` while `hogman daemon` is running (active daemon lock or socket at '{}'); stop it first with `hogman service stop` (or stop the running daemon process) and retry",
             sanitize_cli_display(&socket_path.display().to_string())
         );
     }
@@ -623,11 +626,23 @@ pub(super) async fn run_native_host(
     run_native_host_stdio_loop(sock_path).await
 }
 
+struct DaemonLogSinkGuard;
+
+impl Drop for DaemonLogSinkGuard {
+    fn drop(&mut self) {
+        crate::tui::tracing_sink::deactivate_daemon_log_sink();
+    }
+}
+
 pub(super) async fn run_daemon(
     ctx: &CliContext,
     default_sock: PathBuf,
     socket: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let daemon_log = Arc::new(RotatingDaemonLog::open(&ctx.state_dir)?);
+    crate::tui::tracing_sink::activate_daemon_log_sink(daemon_log);
+    let _log_guard = DaemonLogSinkGuard;
+
     let sock_path = socket.unwrap_or(default_sock);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
     cfg.socket_path = Some(sock_path.clone());

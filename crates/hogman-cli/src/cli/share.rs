@@ -16,11 +16,10 @@ use hogman_dag::names::ShareLabel;
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
     InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_auto_init,
-    default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
-    init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
-    parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
-    resolve_pen, unix_now_secs,
+    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_init_config,
+    default_cert_status_path, default_shares_file_path, init_hostd_config, list_effective_shares,
+    list_shares, load_cert_status_file_optional, parse_pen_target, poll_share_cert_status,
+    publish_host_share, remove_host_share, remove_share, resolve_pen, unix_now_secs,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{ClientStore, LocalFileKeychain};
@@ -235,55 +234,12 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     )
     .await?;
 
-    // Uniform hosting gate (`#4665` §3, `#4669`): now that `state.is_host_active` is verified true
-    // for this device, auto-init `<state_dir>/hostd.json` + `hostd.key` if missing and ensure the
-    // local `hogman-hostd` service is installed/started (strictly on user-invoked `hogman share`).
-    if let Some(rec) = store.get_pen(&out.group_id).cloned() {
-        let default_hostd_cfg = ctx.state_dir.join("hostd.json");
-        if rec.hostd_config_path.is_none()
-            && matches!(
-                std::fs::symlink_metadata(&default_hostd_cfg),
-                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-            )
-        {
-            let default_hostd_key = ctx.state_dir.join("hostd.key");
-            let acme_ns1 =
-                default_acme_ns1_for_auto_init(&rec.registry_url, ctx.allow_insecure_http);
-            match init_hostd_config(
-                &mut store,
-                &keychain,
-                InitHostdConfigRequest {
-                    pen: out.group_id.to_hex(),
-                    out_path: default_hostd_cfg.clone(),
-                    key_out_path: default_hostd_key,
-                    acme_ns1,
-                    acme_dir: None,
-                    acme_storage_dir: None,
-                    acme_contact: None,
-                    bind_addrs: Vec::new(),
-                    allow_insecure_http: ctx.allow_insecure_http,
-                    force: false,
-                },
-            ) {
-                Ok(_) => {
-                    if !ctx.json {
-                        eprintln!(
-                            "Initialized local hogman-hostd configuration at {}.",
-                            default_hostd_cfg.display()
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        group_id = %out.group_id.to_hex(),
-                        error = %err,
-                        "could not auto-initialize hostd.json on `hogman share`"
-                    );
-                }
-            }
-        }
-    }
-    super::service::maybe_auto_setup_hostd_on_share(ctx, args.offline);
+    // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): never write plaintext workstation
+    // `hostd.json` / `hostd.key` or install `ServiceKind::Hostd`. Ensure `hogman-daemon` is
+    // installed/started instead; its debounced `pens/*/shares.json` watcher picks up the share.
+    super::service::maybe_auto_setup_daemon_on_share(ctx, args.offline);
+
+    let daemon_running = crate::daemon::is_daemon_lock_held(&ctx.state_dir);
 
     // Game shares NEVER wait for HTTPS certificates (#4441).
     if out.kind == HostShareKind::Game {
@@ -326,23 +282,23 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     // Web / Folder shares: strictly validate `0600` + `O_NOFOLLOW` + owner-UID `cert_status.json`.
     let cert_status_path = default_cert_status_path(&out.shares_file);
-    let cert_status: Option<ShareCertStatus> =
-        if !args.offline && out.hostd_signaled && !args.no_wait {
-            if !ctx.json {
-                println!("Waiting for HTTPS certificate...");
-                let _ = std::io::stdout().flush();
-            }
-            poll_share_cert_status(
-                &cert_status_path,
-                &out.fqdn,
-                effective_cert_wait_timeout(),
-                CERT_WAIT_POLL_INTERVAL,
-            )
-            .await?
-        } else {
-            load_cert_status_file_optional(&cert_status_path)?
-                .and_then(|file| file.shares.get(&out.fqdn).cloned())
-        };
+    let waited = !args.offline && (out.hostd_signaled || daemon_running) && !args.no_wait;
+    let cert_status: Option<ShareCertStatus> = if waited {
+        if !ctx.json {
+            println!("Waiting for HTTPS certificate...");
+            let _ = std::io::stdout().flush();
+        }
+        poll_share_cert_status(
+            &cert_status_path,
+            &out.fqdn,
+            effective_cert_wait_timeout(),
+            CERT_WAIT_POLL_INTERVAL,
+        )
+        .await?
+    } else {
+        load_cert_status_file_optional(&cert_status_path)?
+            .and_then(|file| file.shares.get(&out.fqdn).cloned())
+    };
 
     if ctx.json {
         println!(
@@ -369,7 +325,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     let safe_name = sanitize_cli_display(&out.slug);
     let safe_fqdn = sanitize_cli_display(&out.fqdn);
-    let waited = !args.offline && out.hostd_signaled && !args.no_wait;
     match cert_status {
         Some(ShareCertStatus::Ready { .. }) => {
             let use_color = super::style::stdout_color(ctx.json);
@@ -385,7 +340,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         }) => {
             let wait_mins = compute_retry_wait_minutes(retry_after_unix, unix_now_secs());
             println!(
-                "Share '{safe_name}' saved — waiting for an HTTPS certificate slot ({}; next automatic retry in ~{wait_mins} min). You can close this terminal; hogman-hostd will bring it online automatically. Check status with: hogman share list",
+                "Share '{safe_name}' saved — waiting for an HTTPS certificate slot ({}; next automatic retry in ~{wait_mins} min). You can close this terminal; hogman daemon will bring it online automatically. Check status with: hogman share list",
                 sanitize_cli_display(&scope),
             );
         }
@@ -402,7 +357,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         }
         _ => {
             println!("Share '{safe_name}' saved (https://{safe_fqdn}/).");
-            if let Some(ref note) = out.hostd_signal_note {
+            if !daemon_running && let Some(ref note) = out.hostd_signal_note {
                 println!("Note: {}", sanitize_cli_display(note));
             }
         }

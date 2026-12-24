@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use hogman_dag::ALPN_WEB;
 use hogman_dag::names::ShareLabel;
@@ -104,11 +104,18 @@ pub trait ShareHostResolver: fmt::Debug + Send + Sync + 'static {
 /// outgoing `ALPN_WEB` [`WebStreamPreamble`] headers.
 pub type GossipProvider = Arc<dyn Fn() -> Vec<Vec<u8>> + Send + Sync + 'static>;
 
+/// Callback opening an in-process self-dial `ALPN_WEB` stream on the local embedded host.
+/// Deliberately takes NO `peer_pubkey` argument: the embedded host always binds self-dial
+/// identity strictly to `hostd.endpoint().local_peer_id()`.
+pub type SelfDialOpener =
+    Arc<dyn Fn(tokio::io::DuplexStream) -> Result<(), BlindProxyError> + Send + Sync + 'static>;
+
 /// Production [`PenTunnelDialer`] backed by a per-pen `hogman-net` [`ManagedPenEndpoint`].
 pub struct IrohPenTunnelDialer {
     endpoint: Arc<ManagedPenEndpoint>,
     resolver: Arc<dyn ShareHostResolver>,
     gossip_provider: Option<GossipProvider>,
+    self_dial_opener: Option<SelfDialOpener>,
 }
 
 impl fmt::Debug for IrohPenTunnelDialer {
@@ -116,6 +123,7 @@ impl fmt::Debug for IrohPenTunnelDialer {
         f.debug_struct("IrohPenTunnelDialer")
             .field("pen_id", &self.endpoint.pen_id())
             .field("has_gossip_provider", &self.gossip_provider.is_some())
+            .field("has_self_dial_opener", &self.self_dial_opener.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -127,12 +135,19 @@ impl IrohPenTunnelDialer {
             endpoint,
             resolver,
             gossip_provider: None,
+            self_dial_opener: None,
         }
     }
 
     /// Attaches an optional Layer-0 peer gossip provider for outgoing `ALPN_WEB` streams.
     pub fn with_gossip_provider(mut self, provider: GossipProvider) -> Self {
         self.gossip_provider = Some(provider);
+        self
+    }
+
+    /// Attaches an optional in-process self-dial opener for shares hosted on this device (`G1`).
+    pub fn with_self_dial_opener(mut self, opener: SelfDialOpener) -> Self {
+        self.self_dial_opener = Some(opener);
         self
     }
 }
@@ -145,6 +160,33 @@ impl PenTunnelDialer for IrohPenTunnelDialer {
                     "no active host registered for share '{target}'"
                 ))
             })?;
+            if host_addr.peer_id == self.endpoint.local_peer_id() {
+                let opener = self.self_dial_opener.as_ref().ok_or_else(|| {
+                    BlindProxyError::UpstreamDial(
+                        "self-dial share is not hosted on this device".to_owned(),
+                    )
+                })?;
+                let (mut client_half, server_half) = tokio::io::duplex(64 * 1024);
+                (opener)(server_half)?;
+                let gossip_entries_cbor = self
+                    .gossip_provider
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_default();
+                let preamble = WebStreamPreamble {
+                    target_fqdn: fqdn,
+                    gossip_entries_cbor,
+                };
+                preamble
+                    .write_to(&mut client_half)
+                    .await
+                    .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
+                client_half
+                    .flush()
+                    .await
+                    .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
+                return Ok(Box::new(client_half) as BoxedPenTunnelStream);
+            }
             let conn = self
                 .endpoint
                 .connect(host_addr, ALPN_WEB)

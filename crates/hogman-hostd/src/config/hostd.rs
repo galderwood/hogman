@@ -621,9 +621,16 @@ impl HostdConfig {
     /// Validates all local config invariants, FQDNs, uniqueness, sealed-mode constraints,
     /// HTTPS control-plane enforcement, and SSRF bounds.
     pub fn validate(&self) -> Result<()> {
+        let _ = self.secret_key_bytes()?;
+        self.validate_without_secret_key()
+    }
+
+    /// Validates all local config invariants EXCEPT the host secret key source (used by
+    /// embedded daemon hosting when an in-memory `ZeroizeOnDrop` [`Ed25519SecretKey`] is
+    /// supplied via [`crate::EmbeddedHostdOptions::host_secret_key`]).
+    pub fn validate_without_secret_key(&self) -> Result<()> {
         validate_pen_apex(&self.pen_apex)
             .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
-        let _ = self.secret_key_bytes()?;
 
         let _ = self.pinned_genesis()?;
         if self.min_owner_epoch < 1 {

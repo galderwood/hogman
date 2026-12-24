@@ -1208,5 +1208,127 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         );
     }
 
+    // 6. Held daemon.lock refuses --reset-state even without a live daemon.sock!
+    {
+        let _lock = crate::daemon::DaemonLockGuard::acquire(&state_dir).unwrap();
+        let mut lock_io = MockIo {
+            response: Some("RESET\n".to_owned()),
+            prompts: String::new(),
+            outputs: String::new(),
+        };
+        let lock_err =
+            run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut lock_io)
+                .expect_err("held daemon.lock must refuse --reset-state");
+        assert!(
+            lock_err
+                .to_string()
+                .contains("while `hogman daemon` is running"),
+            "err={lock_err}"
+        );
+        assert!(lock_io.prompts.is_empty());
+    }
+
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy() {
+    use crate::service::{
+        CmdOutput, CommandRunner, ServiceEnv, ServiceInstallRequest, ServiceKind, ServicePlatform,
+        install_service,
+    };
+
+    struct BothRunningRunner;
+    impl CommandRunner for BothRunningRunner {
+        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+            if args.first().map(String::as_str) == Some("print") {
+                return Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "state = running\npid = 4321\n".to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CmdOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp = std::env::temp_dir().join(format!("hm-doc-legacy-hostd-{}", hex::encode(rnd)));
+    let agents_dir = tmp.join("LaunchAgents");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let bin = bin_dir.join("hogman");
+    std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+    };
+    install_service(
+        &svc_env,
+        &BothRunningRunner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path: bin,
+            hostd_config: None,
+        },
+    )
+    .unwrap();
+    std::fs::write(agents_dir.join("network.hogman.hostd.plist"), b"<plist/>").unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        service_env: Some(svc_env),
+        command_runner: Arc::new(BothRunningRunner),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+
+    let bg = report
+        .checks
+        .iter()
+        .find(|c| c.name == "background_service")
+        .expect("background_service check");
+    assert_eq!(bg.status, CheckStatus::Pass);
+
+    let legacy = report
+        .checks
+        .iter()
+        .find(|c| c.name == "legacy_hostd_service")
+        .expect("legacy_hostd_service warning must be emitted");
+    assert_eq!(legacy.status, CheckStatus::Warn);
+    assert!(
+        legacy
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("hogman service uninstall --hostd")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -703,7 +703,8 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
         "#4665 §3 [MUST]: hogman sync MUST NOT auto-initialize hostd.json/hostd.key on remote is_host flip"
     );
 
-    // Now local `hogman share` on `alice-phone` succeeds AND auto-initializes `hostd.json` + `hostd.key`!
+    // Now local `hogman share` on `alice-phone` succeeds, writes per-pen `shares.json`,
+    // and NEVER writes plaintext workstation `hostd.json` or `hostd.key`!
     let share_ok = run_hogman_json(
         &alice2_dir,
         &[
@@ -721,8 +722,16 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
     .await;
     assert_eq!(share_ok["slug"], "docs");
     assert!(
-        alice2_dir.join("hostd.json").exists() && alice2_dir.join("hostd.key").exists(),
-        "local `hogman share` on an enabled host must auto-initialize hostd.json and hostd.key"
+        alice2_dir
+            .join("pens")
+            .join(gid.to_hex())
+            .join("shares.json")
+            .is_file(),
+        "local `hogman share` must write per-pen 0600 shares.json for embedded daemon hosting"
+    );
+    assert!(
+        !alice2_dir.join("hostd.json").exists() && !alice2_dir.join("hostd.key").exists(),
+        "unified daemon hosting must NOT auto-create workstation hostd.json or hostd.key on `hogman share`"
     );
 
     // 7. Verify `hogman server disable alice alice-phone` revokes the CertGrant + clears auto_renew_grants!

@@ -1,9 +1,47 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
+
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
+/// Returns `true` when this invocation must take the sealed `hogman hostd` fast path
+/// at the very top of `main()`, before any workstation tracing/TUI/config/keychain/store/updater
+/// code is initialized (`S1`, `S2`, `S3`).
+///
+/// No environment variable or config file may switch a sealed `hogman hostd` invocation into
+/// workstation mode.
+fn should_dispatch_sealed_hostd(raw_args: &[OsString]) -> bool {
+    let Some(argv0) = raw_args.first() else {
+        return false;
+    };
+    if hogman_cli::native_host::is_native_host_argv0(argv0) {
+        return false;
+    }
+    if raw_args.get(1).is_none_or(|arg| arg != "hostd") {
+        return false;
+    }
+    raw_args.get(2).is_none_or(|arg| arg != "init-config")
+}
+
 fn main() -> anyhow::Result<()> {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if should_dispatch_sealed_hostd(&raw_args) {
+        let mut hostd_args: Vec<OsString> = Vec::with_capacity(raw_args.len());
+        hostd_args.push(OsString::from("hogman hostd"));
+        hostd_args.extend(raw_args.into_iter().skip(2));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .build()?;
+        if let Err(err) = rt.block_on(Box::pin(hogman_hostd::run_cli_from(hostd_args))) {
+            eprintln!("Error: {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)

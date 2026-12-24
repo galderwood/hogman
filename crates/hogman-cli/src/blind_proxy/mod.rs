@@ -52,7 +52,7 @@ use crate::peer_uid::verify_loopback_tcp_peer_uid_async;
 
 pub use tunnel::{
     BoxedPenTunnelStream, DialFuture, GossipProvider, InspectedClientHello, IrohPenTunnelDialer,
-    JoinedBiStream, PenTunnelDialer, PenTunnelStream, ShareHostResolver,
+    JoinedBiStream, PenTunnelDialer, PenTunnelStream, SelfDialOpener, ShareHostResolver,
     inspect_and_pin_client_hello,
 };
 
@@ -264,6 +264,20 @@ impl BlindConnectProxy {
         config: BlindProxyConfig,
         dialer: Arc<dyn PenTunnelDialer>,
     ) -> Result<Self, BlindProxyError> {
+        Self::start_with_on_bound(config, dialer, |_| {}).await
+    }
+
+    /// Starts the blind `CONNECT` proxy on an ephemeral `127.0.0.1:0` loopback port,
+    /// invoking `on_bound(local_addr)` synchronously **before** spawning the accept loop
+    /// so callers can register the bound port in a live SSRF `DialGuard` with zero race window.
+    pub async fn start_with_on_bound<F>(
+        config: BlindProxyConfig,
+        dialer: Arc<dyn PenTunnelDialer>,
+        on_bound: F,
+    ) -> Result<Self, BlindProxyError>
+    where
+        F: FnOnce(SocketAddr),
+    {
         hogman_net::ensure_crypto_provider();
         validate_pen_slug(&config.pen_slug)
             .map_err(|e| BlindProxyError::InvalidConfig(e.to_string()))?;
@@ -272,6 +286,7 @@ impl BlindConnectProxy {
 
         let listener = bind_exclusive_loopback(0)?;
         let local_addr = listener.local_addr()?;
+        on_bound(local_addr);
         let max_conns = config.max_connections.max(1);
         let permits = Arc::new(Semaphore::new(max_conns));
         let cancel = CancellationToken::new();

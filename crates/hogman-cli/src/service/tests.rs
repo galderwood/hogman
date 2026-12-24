@@ -1128,3 +1128,229 @@ fn systemd_status_propagates_timeout_instead_of_reporting_unavailable() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn g9_retire_legacy_user_hostd_and_unified_cutover_starts_daemon_and_prints_removed_paths() {
+    let tmp = make_temp_dir("g9-cutover");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+
+    // 1. macOS LaunchAgent mac-mini cutover: ONLY legacy hostd was running, daemon was not installed.
+    let agents_dir = tmp.join("LaunchAgents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let legacy_plist = agents_dir.join("network.hogman.hostd.plist");
+    std::fs::write(&legacy_plist, b"<plist>legacy-hostd</plist>").unwrap();
+    let unrelated_sys_unit = tmp.join("hogman-v2-ops-hostd.service");
+    std::fs::write(&unrelated_sys_unit, b"[Unit]\nDescription=system-ops\n").unwrap();
+
+    let launchd_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+    };
+    let launchd_runner = MockRunner::with_outputs(vec![
+        // status(Daemon) -> not loaded
+        MockRunner::err(113, "Could not find service"),
+        // status(Hostd) -> running!
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // uninstall(Hostd) -> bootout
+        MockRunner::ok(""),
+        // install(Daemon) -> bootout old + bootstrap new
+        MockRunner::err(3, "Could not find service"),
+        MockRunner::ok(""),
+    ]);
+
+    let outcome = install_unified_daemon_service(&launchd_env, &launchd_runner, hogman_bin.clone())
+        .expect("unified macOS cutover must succeed");
+    assert!(outcome.retirement.hostd_was_installed);
+    assert!(outcome.retirement.hostd_was_running);
+    assert!(!outcome.retirement.daemon_was_running);
+    assert!(outcome.retirement.retired);
+    assert_eq!(
+        outcome.retirement.removed_paths,
+        vec![legacy_plist.display().to_string()],
+        "must report exact removed legacy per-user plist path"
+    );
+    assert!(!legacy_plist.exists(), "legacy hostd plist must be removed");
+    assert!(
+        agents_dir.join("network.hogman.daemon.plist").is_file(),
+        "daemon plist must be installed"
+    );
+    assert!(
+        unrelated_sys_unit.is_file(),
+        "system unit files outside per-user dir must NEVER be touched"
+    );
+    assert!(matches!(
+        outcome.install,
+        ServiceInstallOutcome::Installed {
+            kind: ServiceKind::Daemon,
+            started: true,
+            ..
+        }
+    ));
+
+    // 2. Linux systemd --user cutover: removes unit + wants symlink, never touches system units.
+    let systemd_dir = tmp.join("systemd-user");
+    let wants_dir = systemd_dir.join("default.target.wants");
+    std::fs::create_dir_all(&wants_dir).unwrap();
+    let legacy_unit = systemd_dir.join("hogman-hostd.service");
+    std::fs::write(&legacy_unit, b"[Unit]\nDescription=legacy\n").unwrap();
+    #[cfg(unix)]
+    {
+        let wants_link = wants_dir.join("hogman-hostd.service");
+        std::os::unix::fs::symlink(&legacy_unit, &wants_link).unwrap();
+    }
+    let systemd_env = ServiceEnv {
+        platform: ServicePlatform::Systemd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: Some(tmp.join("run")),
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(systemd_dir.clone()),
+        uid: Some(1000),
+    };
+    let systemd_runner = MockRunner::with_outputs(vec![
+        // status(Daemon): show-environment -> ok (not installed, returns early)
+        MockRunner::ok(""),
+        // status(Hostd): show-environment -> ok, show -> active
+        MockRunner::ok(""),
+        MockRunner::ok("active\nenabled\n8888\n"),
+        // uninstall(Hostd): show-environment -> ok, disable --now -> ok, daemon-reload -> ok
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+    ]);
+    let linux_ret =
+        retire_legacy_user_hostd(&systemd_env, &systemd_runner).expect("linux retirement");
+    assert!(linux_ret.hostd_was_running);
+    assert!(!linux_ret.daemon_was_running);
+    assert!(linux_ret.retired);
+    assert!(!legacy_unit.exists());
+    assert!(
+        linux_ret
+            .removed_paths
+            .iter()
+            .any(|p| p.ends_with("hogman-hostd.service"))
+    );
+    assert!(unrelated_sys_unit.is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn g9_migrate_and_finalize_legacy_hostd_state_is_rollback_safe() {
+    use crate::state::{ClientStore, PenClientRecord};
+    use hogman_dag::{Ed25519SecretKey, EntryHash};
+    use url::Url;
+
+    let tmp = make_temp_dir("g9-state-migrate");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    store
+        .upsert_pen(PenClientRecord::new_active(
+            gid,
+            EntryHash([0x33; 32]),
+            "cutoverpen".to_owned(),
+            "pens.example".to_owned(),
+            pk,
+            pk,
+            pk,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([0x33; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+
+    let hostd_json = state_dir.join("hostd.json");
+    let hostd_key = state_dir.join("hostd.key");
+    let legacy_acme = state_dir.join("acme");
+    std::fs::create_dir_all(legacy_acme.join("certs")).unwrap();
+    std::fs::write(legacy_acme.join("certs").join("cached.pem"), b"cert-data").unwrap();
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({ "group_id": gid.to_hex() }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &hostd_key,
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+    )
+    .unwrap();
+
+    // Phase 1: moves <state_dir>/acme -> pens/<gid>/acme, leaves hostd.key & hostd.json intact!
+    let mig = migrate_legacy_hostd_state(&state_dir).expect("migrate legacy state");
+    assert_eq!(mig.legacy_group_id, Some(gid));
+    assert_eq!(mig.moved_acme_from.as_deref(), Some(legacy_acme.as_path()));
+    let target_acme = state_dir.join("pens").join(gid.to_hex()).join("acme");
+    assert_eq!(mig.moved_acme_to.as_deref(), Some(target_acme.as_path()));
+    assert!(!legacy_acme.exists());
+    assert_eq!(
+        std::fs::read(target_acme.join("certs").join("cached.pem")).unwrap(),
+        b"cert-data"
+    );
+    assert!(hostd_key.is_file(), "Phase 1 must NOT delete hostd.key yet");
+    assert!(
+        hostd_json.is_file(),
+        "Phase 1 must NOT delete hostd.json yet"
+    );
+
+    // Phase 2 rollback safety: while pen is in store but NOT in active_hosted_or_running_pens,
+    // hostd.key and hostd.json MUST remain untouched!
+    let empty_active = HashSet::new();
+    let deferred =
+        finalize_legacy_hostd_cleanup(&state_dir, &empty_active).expect("deferred cleanup");
+    assert!(deferred.is_empty());
+    assert!(hostd_key.is_file());
+    assert!(hostd_json.is_file());
+
+    // Once daemon confirms the pen endpoint is active, hostd.key (zeroized) and hostd.json are removed!
+    let mut active = HashSet::new();
+    active.insert(gid);
+    let removed = finalize_legacy_hostd_cleanup(&state_dir, &active).expect("finalize cleanup");
+    assert_eq!(removed.len(), 2);
+    assert!(!hostd_key.exists());
+    assert!(!hostd_json.exists());
+
+    // Symlink safety: never follow symlinked hostd.key or hostd.json!
+    #[cfg(unix)]
+    {
+        let precious = tmp.join("precious.txt");
+        std::fs::write(&precious, b"do-not-wipe").unwrap();
+        std::fs::write(
+            &hostd_json,
+            serde_json::json!({ "group_id": gid.to_hex() }).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&precious, &hostd_key).unwrap();
+        assert!(
+            finalize_legacy_hostd_cleanup(&state_dir, &active).is_err(),
+            "must fail closed on symlinked hostd.key"
+        );
+        assert_eq!(
+            std::fs::read(&precious).unwrap(),
+            b"do-not-wipe",
+            "symlink target must never be wiped"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -5,17 +5,15 @@
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use hogman_acme::AcmeStorage;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::HostdServer;
-use crate::acl::{find_active_cert_grant_in_state, load_or_bootstrap_authority_state};
-use crate::config::{HostdConfig, UpstreamTarget};
+use crate::acl::load_or_bootstrap_authority_state;
+use crate::config::HostdConfig;
 use crate::http_proxy::ShareCertResolver;
 use crate::sidecar::{
     DEFAULT_BRIDGE_MAX_CONNS, SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode,
@@ -101,10 +99,32 @@ enum Command {
 
 /// Runs the `hogman-hostd` CLI (`serve`, `sidecar`, `bridge`), parsing process arguments.
 pub async fn run_cli() -> anyhow::Result<()> {
+    run_cli_from(std::env::args_os()).await
+}
+
+/// Runs the `hogman-hostd` CLI (`serve`, `sidecar`, `bridge`) from an explicit argument
+/// iterator (used by the unified `hogman` binary's top-of-`main()` sealed `hogman hostd`
+/// dispatch before any client store, keychain, or TUI initialization).
+pub async fn run_cli_from<I, T>(itr: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     init_tracing();
     hogman_net::ensure_crypto_provider();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse_from(itr) {
+        Ok(c) => c,
+        Err(err) => {
+            let code = err.exit_code();
+            if code == 0 {
+                print!("{err}");
+            } else {
+                eprint!("{err}");
+            }
+            std::process::exit(code);
+        }
+    };
     match cli.command {
         Command::Serve {
             config,
@@ -151,15 +171,17 @@ pub async fn run_cli() -> anyhow::Result<()> {
             peer_uid,
             shared_gid,
             max_conns,
-        } => run_bridge_cmd(
-            listen_unix,
-            forward_tcp,
-            check_unix,
-            peer_uid,
-            shared_gid,
-            max_conns,
-        )
-        .await,
+        } => {
+            run_bridge_cmd(
+                listen_unix,
+                forward_tcp,
+                check_unix,
+                peer_uid,
+                shared_gid,
+                max_conns,
+            )
+            .await
+        }
     }
 }
 
@@ -228,68 +250,15 @@ async fn run_hostd(
         );
     }
 
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     let cert_resolver = ShareCertResolver::new();
-    if let Some(acme_dir) = &cfg.acme_storage_dir {
-        let storage = AcmeStorage::open(acme_dir)
-            .with_context(|| format!("failed to open ACME storage {}", acme_dir.display()))?;
-        let startup_policy = cfg.target_validation_policy(std::iter::empty());
-        let initial_shares = cfg
-            .resolve_effective_shares(&startup_policy)
-            .context("failed to load initial local shares")?;
-        for (share, _) in &initial_shares {
-            if matches!(share.target, UpstreamTarget::Game { .. }) {
-                continue;
-            }
-            if authority_state.is_pending_delete() || authority_state.is_frozen() {
-                info!(
-                    fqdn = %share.fqdn,
-                    "skipping cached single-SAN certificate on startup because pen is pending deletion or frozen"
-                );
-                continue;
-            }
-            if cfg.acme.is_some()
-                && find_active_cert_grant_in_state(
-                    &authority_state,
-                    &host_pubkey,
-                    &share.scope,
-                    now_unix,
-                )
-                .is_none()
-            {
-                if storage.load_cert(&share.fqdn)?.is_some() {
-                    warn!(
-                        fqdn = %share.fqdn,
-                        "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
-                    );
-                } else {
-                    info!(
-                        fqdn = %share.fqdn,
-                        "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
-                    );
-                }
-                continue;
-            }
-            if let Some(stored) = storage.load_cert(&share.fqdn)? {
-                let certified_key =
-                    hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
-                cert_resolver.insert_cert(&share.fqdn, certified_key);
-            } else if cfg.acme.is_some() {
-                info!(
-                    fqdn = %share.fqdn,
-                    "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
-                );
-            } else {
-                warn!("no cached single-SAN certificate found in ACME storage for configured share");
-                debug!(
-                    fqdn = %share.fqdn,
-                    "missing cached single-SAN certificate in ACME storage for share"
-                );
-            }
-        }
-    }
+    crate::preload_cached_certs_for_config(
+        &cfg,
+        &authority_state,
+        &host_pubkey,
+        &cert_resolver,
+        None,
+    )
+    .context("failed to preload cached single-SAN certificates from ACME storage")?;
 
     let server = HostdServer::start(cfg, authority_state, cert_resolver).await?;
     let cancel = CancellationToken::new();

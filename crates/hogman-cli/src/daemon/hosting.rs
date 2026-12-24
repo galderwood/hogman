@@ -1,0 +1,932 @@
+//! Embedded per-pen `hogman-hostd` hosting orchestration inside [`super::DaemonRuntime`]:
+//! - Single caller-asserted self-dial entry point (`open_local_self_dial`, `@swinherd` `#5425` Cond. 1)
+//! - In-memory `HostdConfig` with `ZeroizeOnDrop` `Ed25519SecretKey` (zero plaintext `hostd.key`)
+//! - Strict `#4665 §3` opt-in gate (hosting activates only when `is_host_active` AND local
+//!   `pens/<gid>/shares.json` is non-empty) and per-pen `pens/<gid>/acme/` isolation (`G3`)
+//! - Live Layer-0 `AuthorityState` + `PenSlugBinding`/`SignupAdmissionVoucher` sync (`G6`)
+//! - Debounced `pens/*/shares.json` watcher keeping `daemon.sock` 100% read-only (`G8`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use arc_swap::ArcSwap;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use hogman_dag::{
+    AuthorityState, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, GroupId, SignedLogEntry,
+    derive_pen_transport_key,
+};
+use hogman_hostd::config::{
+    AcmeHostdConfig, DEFAULT_ACME_PROPAGATION_DELAY_MS, DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
+    DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig,
+};
+use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::sidecar::CaBundleConfig;
+use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+use hogman_net::endpoint::ManagedPenEndpoint;
+use hogman_net::transport::PenTransport;
+
+use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
+use crate::ops::{self, ResolvedShareRoute};
+use crate::state::{
+    KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord, canonical_share_scope_key,
+};
+
+use super::runtime::DaemonInner;
+
+/// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
+pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Live per-pen slot holding the active embedded [`HostdServer`] for in-process self-dial.
+pub(super) type SelfDialSlot = Arc<ArcSwap<Option<Arc<HostdServer>>>>;
+
+/// Live per-pen slot holding the active embedded host's [`CancellationToken`].
+pub(super) type HostCancelSlot = Arc<ArcSwap<CancellationToken>>;
+
+/// Running embedded [`HostdServer`] lifecycle handle owned by a [`super::runtime::RunningPen`].
+pub(super) struct EmbeddedHostHandle {
+    pub(super) server: Arc<HostdServer>,
+    pub(super) cancel: CancellationToken,
+    pub(super) run_task: JoinHandle<()>,
+}
+
+/// Single caller-asserted self-dial entry point (`@swinherd` `#5425` Condition 1).
+///
+/// Unconditionally binds the self-dial peer identity to `hostd.endpoint().local_peer_id()`.
+/// No `daemon.sock`, TUI, or proxy input may ever select `peer_pubkey`.
+fn open_local_self_dial(
+    hostd: &Arc<HostdServer>,
+    stream: tokio::io::DuplexStream,
+    cancel: CancellationToken,
+) {
+    let local_device_pubkey = Ed25519PublicKey(hostd.endpoint().local_peer_id());
+    drop(hostd.handle_self_dial_web_stream(local_device_pubkey, stream, cancel));
+}
+
+/// Builds the [`SelfDialOpener`] closure wired into a pen's [`crate::blind_proxy::IrohPenTunnelDialer`].
+pub(super) fn make_self_dial_opener(
+    slot: SelfDialSlot,
+    host_cancel_slot: HostCancelSlot,
+) -> SelfDialOpener {
+    Arc::new(move |stream| {
+        let guard = slot.load();
+        let Some(hostd) = guard.as_ref() else {
+            return Err(BlindProxyError::UpstreamDial(
+                "self-dial share is not hosted on this device".to_owned(),
+            ));
+        };
+        if hostd.acl().is_stopped()
+            || hostd.acl().is_self_revoked()
+            || hostd.acl().is_unverified_fail_closed()
+        {
+            return Err(BlindProxyError::UpstreamDial(
+                "self-dial share host is stopped".to_owned(),
+            ));
+        }
+        let cancel = (**host_cancel_slot.load()).child_token();
+        open_local_self_dial(hostd, stream, cancel);
+        Ok(())
+    })
+}
+
+/// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`]
+/// and outbound [`crate::blind_proxy::BlindConnectProxy`] alive (`G2`).
+pub(super) async fn stop_embedded_host(
+    host: EmbeddedHostHandle,
+    self_dial_slot: &SelfDialSlot,
+    endpoint: &Arc<ManagedPenEndpoint>,
+) {
+    self_dial_slot.store(Arc::new(None));
+    host.server.acl().mark_stopped();
+    host.cancel.cancel();
+    let mut run_task = host.run_task;
+    if tokio::time::timeout(Duration::from_secs(2), &mut run_task)
+        .await
+        .is_err()
+    {
+        run_task.abort();
+        let _ = run_task.await;
+    }
+    let _ = endpoint.set_alpns(Vec::new());
+}
+
+/// Returns `Ok(true)` iff `<state_dir>/pens/<gid>/shares.json` exists, passes strict `0600`
+/// `O_NOFOLLOW` validation, and declares at least one local share (`#4665 §3` opt-in gate).
+fn has_local_opt_in_shares(state_dir: &Path, group_id: &GroupId) -> anyhow::Result<bool> {
+    let shares_path = ops::default_shares_file_path(state_dir, group_id);
+    Ok(ops::load_local_shares_file_optional(&shares_path)?.is_some_and(|f| !f.shares.is_empty()))
+}
+
+/// Augments `resolved` with locally hosted shares from `<state_dir>/pens/<gid>/shares.json`
+/// for G1 in-process self-dial when THIS device is an active host holding a valid Layer-0
+/// `CertGrant` (keeping self-dial online across GMK rotation / `hogman kick` and direct
+/// `shares.json` watcher reloads without overriding Owner `DirectorySnapshot` precedence or
+/// anti-hijack `pinned_share_hosts`).
+pub(super) fn merge_local_hosted_shares_for_self_dial(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+    state_dir: &Path,
+    now_unix: i64,
+    resolved: &mut Vec<ResolvedShareRoute>,
+) {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
+        return;
+    }
+    let Some(grant_expires_at_unix) =
+        ops::active_cert_grant_expiry_for_scope(state, &rec.device_pubkey, now_unix)
+    else {
+        return;
+    };
+    let shares_path = ops::default_shares_file_path(state_dir, &rec.group_id);
+    let Ok(Some(local_file)) = ops::load_local_shares_file_optional(&shares_path) else {
+        return;
+    };
+    if local_file.shares.is_empty() {
+        return;
+    }
+
+    let owner_claimed: std::collections::HashSet<String> = rec
+        .directory
+        .as_ref()
+        .map(|d| {
+            d.shares
+                .values()
+                .map(|def| canonical_share_scope_key(&def.share_slug))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for spec in &local_file.shares {
+        let scope_key = canonical_share_scope_key(&spec.slug);
+        if owner_claimed.contains(&scope_key) {
+            continue;
+        }
+        if let Some(&pinned_pk) = rec.pinned_share_hosts.get(&scope_key)
+            && pinned_pk != rec.device_pubkey
+        {
+            continue;
+        }
+        let Ok(label) = hogman_dag::names::ShareLabel::new(&spec.slug, &rec.pen_slug) else {
+            continue;
+        };
+        let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
+            continue;
+        };
+        if resolved
+            .iter()
+            .any(|r| r.scope_key == scope_key || r.fqdn.eq_ignore_ascii_case(&fqdn))
+        {
+            continue;
+        }
+        let (kind, game_proto, default_port) = match spec.kind {
+            ops::LocalShareKind::Web => (hogman_dag::HostShareKind::Web, None, None),
+            ops::LocalShareKind::Folder => (hogman_dag::HostShareKind::Folder, None, None),
+            ops::LocalShareKind::Game => {
+                let proto = spec.game_proto.as_deref().and_then(|s| {
+                    if s.eq_ignore_ascii_case("tcp") {
+                        Some(hogman_dag::GameProtocol::Tcp)
+                    } else if s.eq_ignore_ascii_case("udp") {
+                        Some(hogman_dag::GameProtocol::Udp)
+                    } else {
+                        None
+                    }
+                });
+                let port = spec
+                    .backend_addr
+                    .as_deref()
+                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                    .map(|a| a.port());
+                (hogman_dag::HostShareKind::Game, proto, port)
+            }
+        };
+        resolved.push(ResolvedShareRoute {
+            scope_key,
+            share_slug: spec.slug.clone(),
+            url: format!("https://{fqdn}/"),
+            fqdn,
+            display_name: spec.slug.clone(),
+            kind,
+            game_proto,
+            default_port,
+            host_pubkey: rec.device_pubkey,
+            grant_expires_at_unix,
+            from_owner_directory: false,
+            has_verified_host_metadata: true,
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SharesFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(SharesFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            dev: meta.dev(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(SharesFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+impl DaemonInner {
+    fn build_embedded_hostd_config(&self, rec: &PenClientRecord) -> HostdConfig {
+        let shares_path = ops::default_shares_file_path(&self.config.state_dir, &rec.group_id);
+        let cert_status_path = ops::default_cert_status_path(&shares_path);
+        let acme_storage_dir = self
+            .config
+            .state_dir
+            .join("pens")
+            .join(rec.group_id.to_hex())
+            .join("acme");
+
+        let acme = match &self.config.acme_override {
+            Some(override_cfg) => Some(override_cfg.clone()),
+            None => ops::default_acme_ns1_for_auto_init(
+                &rec.registry_url,
+                self.config.allow_insecure_http,
+            )
+            .map(|ns1_url| AcmeHostdConfig {
+                ns1_url,
+                directory_url: None,
+                fallback_directory_url: None,
+                disable_gts_fallback: false,
+                contact_email: None,
+                custom_root_pem_path: None,
+                renewal_check_interval_secs: DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
+                propagation_delay_ms: DEFAULT_ACME_PROPAGATION_DELAY_MS,
+            }),
+        };
+
+        let acme_uses_http = acme.as_ref().is_some_and(|a| {
+            a.ns1_url.scheme() == "http"
+                || a.directory_url
+                    .as_ref()
+                    .is_some_and(|d| d.scheme() == "http")
+                || a.fallback_directory_url
+                    .as_ref()
+                    .is_some_and(|d| d.scheme() == "http")
+        });
+        let effective_allow_insecure_http = self.config.allow_insecure_http
+            && (rec.registry_url.scheme() == "http"
+                || rec.allowed_relay_urls.iter().any(|u| u.scheme() == "http")
+                || acme_uses_http);
+
+        let pen_slug_binding = rec.pen_slug_binding.clone().or_else(|| {
+            rec.directory
+                .as_ref()
+                .and_then(|d| d.pen_slug_binding.clone())
+        });
+        let admission_voucher = rec.admission_voucher.clone().filter(|v| {
+            v.validate().is_ok()
+                && v.group_id == rec.group_id.to_hex()
+                && v.pen_slug == rec.pen_slug
+        });
+
+        HostdConfig {
+            group_id: rec.group_id,
+            pen_apex: rec.pen_apex.clone(),
+            host_secret_key_hex: String::new(),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(rec.genesis_hash),
+            pinned_pk_owner: Some(rec.genesis_pk_owner),
+            min_owner_epoch: rec.min_owner_epoch.max(rec.owner_epoch).max(1),
+            allowed_relay_urls: rec.allowed_relay_urls.clone(),
+            allow_relay_disabled: self.config.allow_relay_disabled
+                && rec.allowed_relay_urls.is_empty(),
+            allow_insecure_http: effective_allow_insecure_http,
+            bind_addrs: self.config.bind_addrs.clone(),
+            authority_log_path: None,
+            acme_storage_dir: Some(acme_storage_dir),
+            acme,
+            pen_slug_binding,
+            admission_voucher,
+            registry_watch: None,
+            ca_bundle: CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: UpstreamPolicy::default(),
+            shares: Vec::new(),
+            config_path: None,
+            shares_file: Some(shares_path),
+            pid_file: None,
+            cert_status_file: Some(cert_status_path),
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
+            max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 10_000,
+        }
+    }
+
+    async fn load_pen_transport_key(&self, rec: &PenClientRecord) -> Option<Ed25519SecretKey> {
+        let _guard = self.store_lock.lock().await;
+        let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys")).ok()?;
+        let existing = keychain
+            .load_secret(&KeychainSlot::device_transport_master_seed())
+            .ok()??;
+        if existing.len() != 32 {
+            return None;
+        }
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(existing.as_slice());
+        let sk = derive_pen_transport_key(&seed, &rec.group_id);
+        drop(seed);
+        if sk.public_key() != rec.device_pubkey {
+            warn!(
+                group_id = %rec.group_id.to_hex(),
+                "derived sk_transport does not match stored device_pubkey; skipping embedded hosting"
+            );
+            return None;
+        }
+        Some(sk)
+    }
+
+    /// Stops any running embedded [`HostdServer`] for `group_id` while leaving its outbound
+    /// `ManagedPenEndpoint` and `BlindConnectProxy` running (`G2`).
+    pub(super) async fn stop_embedded_host_for_pen(&self, group_id: &GroupId) {
+        let _hosting_guard = self.hosting_lock.lock().await;
+        self.stop_embedded_host_for_pen_locked(group_id).await;
+    }
+
+    async fn stop_embedded_host_for_pen_locked(&self, group_id: &GroupId) {
+        let taken = {
+            let mut pens = self.active_pens.lock().await;
+            let Some(running) = pens.get_mut(group_id) else {
+                return;
+            };
+            running.self_dial_slot.store(Arc::new(None));
+            (
+                running.embedded_host.take(),
+                Arc::clone(&running.self_dial_slot),
+                Arc::clone(&running.endpoint),
+            )
+        };
+        if let (Some(host), slot, endpoint) = taken {
+            stop_embedded_host(host, &slot, &endpoint).await;
+            info!(
+                group_id = %group_id.to_hex(),
+                "stopped embedded HostdServer while keeping outbound pen proxy active"
+            );
+        } else {
+            let (_, _, endpoint) = taken;
+            if !endpoint.alpns().is_empty() {
+                let _ = endpoint.set_alpns(Vec::new());
+            }
+        }
+    }
+
+    /// Reconciles the embedded per-pen [`HostdServer`] lifecycle against verified Layer-0 state,
+    /// local opt-in `shares.json`, and latest admission metadata (`G2`, `G3`, `G6`, `#4665 §3`).
+    pub(super) fn reconcile_embedded_host_for_pen<'a>(
+        self: &'a Arc<Self>,
+        rec: &'a PenClientRecord,
+        authority_state: Option<AuthorityState>,
+        authority_log_error: bool,
+        sk_transport_opt: Option<Ed25519SecretKey>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.reconcile_embedded_host_for_pen_inner(
+            rec,
+            authority_state,
+            authority_log_error,
+            sk_transport_opt,
+        ))
+    }
+
+    async fn reconcile_embedded_host_for_pen_inner(
+        self: &Arc<Self>,
+        rec: &PenClientRecord,
+        authority_state: Option<AuthorityState>,
+        authority_log_error: bool,
+        sk_transport_opt: Option<Ed25519SecretKey>,
+    ) {
+        let _hosting_guard = self.hosting_lock.lock().await;
+        if self.cancel.is_cancelled() {
+            return;
+        }
+
+        let gid = rec.group_id;
+        let snapshot = {
+            let mut pens = self.active_pens.lock().await;
+            let Some(running) = pens.get_mut(&gid) else {
+                return;
+            };
+            let finished_host = if running
+                .embedded_host
+                .as_ref()
+                .is_some_and(|h| h.run_task.is_finished())
+            {
+                running.self_dial_slot.store(Arc::new(None));
+                running.embedded_host.take()
+            } else {
+                None
+            };
+            let existing_server = running
+                .embedded_host
+                .as_ref()
+                .map(|h| Arc::clone(&h.server));
+            (
+                Arc::clone(&running.endpoint),
+                Arc::clone(&running.self_dial_slot),
+                Arc::clone(&running.host_cancel_slot),
+                running.cancel.clone(),
+                existing_server,
+                finished_host,
+                self.current_teardown_gen(&gid),
+            )
+        };
+
+        let (
+            endpoint,
+            self_dial_slot,
+            host_cancel_slot,
+            pen_cancel,
+            existing_server,
+            finished_host,
+            start_gen,
+        ) = snapshot;
+
+        if let Some(stale) = finished_host {
+            stop_embedded_host(stale, &self_dial_slot, &endpoint).await;
+        }
+
+        if authority_log_error {
+            if let Some(hostd) = existing_server {
+                hostd
+                    .acl()
+                    .fail_closed_unverified_state("failed loading persisted authority log");
+                self.stop_embedded_host_for_pen_locked(&gid).await;
+            }
+            return;
+        }
+
+        let shares_res = has_local_opt_in_shares(&self.config.state_dir, &gid);
+        if let Err(ref err) = shares_res {
+            warn!(
+                group_id = %gid.to_hex(),
+                pen = %rec.pen_slug,
+                %err,
+                "failed reading local shares.json during embedded hosting reconcile"
+            );
+        }
+
+        let state_allows_hosting = authority_state.as_ref().is_some_and(|st| {
+            st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
+        });
+        let should_run = match (&existing_server, &shares_res) {
+            (_, Ok(true)) => state_allows_hosting,
+            (_, Ok(false)) => false,
+            (Some(_), Err(_)) => state_allows_hosting,
+            (None, Err(_)) => false,
+        };
+
+        if !should_run {
+            if existing_server.is_some() {
+                self.stop_embedded_host_for_pen_locked(&gid).await;
+            } else {
+                self_dial_slot.store(Arc::new(None));
+                if !endpoint.alpns().is_empty() {
+                    let _ = endpoint.set_alpns(Vec::new());
+                }
+            }
+            return;
+        }
+
+        let Some(state) = authority_state else {
+            return;
+        };
+
+        // Case A: Embedded HostdServer is already running — push live AuthorityState + admission.
+        if let Some(hostd) = existing_server {
+            let (cur_seq, cur_hash) = hostd.acl().head_seq_and_hash().await;
+            let cur_min_epoch = hostd.acl().min_owner_epoch();
+            let same_head = state.head_seq() == cur_seq
+                && state.head_hash() == cur_hash
+                && state.owner_epoch() == cur_min_epoch;
+            let stale_behind_gossip =
+                state.head_seq() < cur_seq && state.owner_epoch() <= cur_min_epoch;
+
+            if !same_head
+                && !stale_behind_gossip
+                && let Err(err) = hostd
+                    .acl()
+                    .replace_verified_authority_state(state, BTreeMap::new())
+                    .await
+            {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "embedded HostdServer rejected updated AuthorityState; failing closed"
+                );
+                hostd.acl().fail_closed_unverified_state(&err.to_string());
+                self.stop_embedded_host_for_pen_locked(&gid).await;
+                return;
+            }
+
+            let candidate_binding = rec.pen_slug_binding.clone().or_else(|| {
+                rec.directory
+                    .as_ref()
+                    .and_then(|d| d.pen_slug_binding.clone())
+            });
+            let candidate_voucher = rec.admission_voucher.clone();
+            let current_admission = hostd.active_pen_admission();
+            if (current_admission.pen_slug_binding != candidate_binding
+                || current_admission.admission_voucher != candidate_voucher)
+                && let Err(err) = hostd
+                    .update_pen_admission(candidate_binding, candidate_voucher)
+                    .await
+            {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "embedded HostdServer rejected pen admission update; keeping previous admission state"
+                );
+            }
+            return;
+        }
+
+        // Case B: Pen is newly eligible for embedded hosting — start HostdServer on shared endpoint.
+        let sk_transport = match sk_transport_opt {
+            Some(sk) => sk,
+            None => match self.load_pen_transport_key(rec).await {
+                Some(sk) => sk,
+                None => return,
+            },
+        };
+
+        let hostd_cfg = self.build_embedded_hostd_config(rec);
+        let cert_resolver = ShareCertResolver::new();
+        if let Err(err) = hogman_hostd::preload_cached_certs_for_config(
+            &hostd_cfg,
+            &state,
+            &rec.device_pubkey,
+            &cert_resolver,
+            Some(&self.dial_guard),
+        ) {
+            warn!(
+                group_id = %gid.to_hex(),
+                pen = %rec.pen_slug,
+                %err,
+                "failed preloading cached single-SAN certs for embedded hosting"
+            );
+            return;
+        }
+
+        let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+        opts.dial_guard = self.dial_guard.clone();
+        opts.inbound_runtime = self.inbound_runtime_handle();
+        opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
+
+        let inner_weak = Arc::downgrade(self);
+        let daemon_rt = tokio::runtime::Handle::current();
+        opts.on_external_authority_entries = Some(Arc::new(move |entries: Vec<SignedLogEntry>| {
+            if let Some(inner) = inner_weak.upgrade() {
+                let paired: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
+                    entries.into_iter().map(|e| (e, None)).collect();
+                daemon_rt.spawn(async move {
+                    if let Err(err) = inner.ingest_verified_layer0_entries(&gid, paired).await {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "failed persisting externally ingested Layer-0 entries into daemon store"
+                        );
+                    }
+                });
+            }
+        }));
+
+        let server = match HostdServer::start_embedded(hostd_cfg, state, cert_resolver, opts).await
+        {
+            Ok(srv) => srv,
+            Err(err) => {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "failed starting embedded HostdServer for pen"
+                );
+                return;
+            }
+        };
+
+        let host_cancel = pen_cancel.child_token();
+        let run_srv = Arc::clone(&server);
+        let run_cancel = host_cancel.clone();
+        let run_rt = self
+            .inbound_runtime_handle()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let run_task = run_rt.spawn(async move {
+            if let Err(err) = run_srv.run(run_cancel).await {
+                warn!(group_id = %gid.to_hex(), %err, "embedded HostdServer run loop exited with error");
+            }
+        });
+
+        let handle = EmbeddedHostHandle {
+            server: Arc::clone(&server),
+            cancel: host_cancel.clone(),
+            run_task,
+        };
+
+        let commit_ok = {
+            let mut pens = self.active_pens.lock().await;
+            if !self.cancel.is_cancelled()
+                && self.current_teardown_gen(&gid) == start_gen
+                && let Some(running) = pens.get_mut(&gid)
+                && Arc::ptr_eq(&running.endpoint, &endpoint)
+                && running.embedded_host.is_none()
+            {
+                host_cancel_slot.store(Arc::new(host_cancel));
+                self_dial_slot.store(Arc::new(Some(server)));
+                running.embedded_host = Some(handle);
+                true
+            } else {
+                // Raced teardown/cancel during startup: stop the freshly started host cleanly.
+                drop(pens);
+                stop_embedded_host(handle, &self_dial_slot, &endpoint).await;
+                false
+            }
+        };
+
+        if commit_ok {
+            info!(
+                pen = %rec.pen_slug,
+                group_id = %gid.to_hex(),
+                "started embedded HostdServer on shared pen endpoint"
+            );
+        }
+    }
+
+    /// Spawns a debounced `pens/*/shares.json` watcher keeping `daemon.sock` 100% read-only (`G8`).
+    pub(super) fn spawn_shares_watcher(self: &Arc<Self>) -> JoinHandle<()> {
+        let inner = Arc::clone(self);
+        let cancel = self.cancel.clone();
+        let poll_interval = self
+            .config
+            .shares_watch_interval
+            .max(Duration::from_millis(25));
+        let debounce_window = (poll_interval / 2).max(Duration::from_millis(20));
+
+        tokio::spawn(async move {
+            let mut last_applied: HashMap<GroupId, Option<SharesFileStamp>> = HashMap::new();
+            let mut pending: HashMap<GroupId, (Option<SharesFileStamp>, Instant)> = HashMap::new();
+
+            // Seed initial stamps for pens that are already active at watcher start.
+            {
+                let pens = inner.active_pens.lock().await;
+                for gid in pens.keys() {
+                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, gid);
+                    last_applied.insert(*gid, stat_shares_file(&shares_path));
+                }
+            }
+
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                let active_snapshot: Vec<(GroupId, Option<Arc<HostdServer>>)> = {
+                    let pens = inner.active_pens.lock().await;
+                    pens.iter()
+                        .map(|(gid, running)| {
+                            (
+                                *gid,
+                                running
+                                    .embedded_host
+                                    .as_ref()
+                                    .filter(|h| !h.run_task.is_finished())
+                                    .map(|h| Arc::clone(&h.server)),
+                            )
+                        })
+                        .collect()
+                };
+
+                let active_ids: std::collections::HashSet<GroupId> =
+                    active_snapshot.iter().map(|(gid, _)| *gid).collect();
+                last_applied.retain(|gid, _| active_ids.contains(gid));
+                pending.retain(|gid, _| active_ids.contains(gid));
+
+                let now = Instant::now();
+                let mut ready_actions: Vec<(GroupId, Option<Arc<HostdServer>>)> = Vec::new();
+
+                for (gid, hostd_opt) in active_snapshot {
+                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, &gid);
+                    let cur_stamp = stat_shares_file(&shares_path);
+
+                    // Initialize unseen active pens (added after watcher start).
+                    last_applied.entry(gid).or_insert_with(|| {
+                        if hostd_opt.is_some() {
+                            cur_stamp.clone()
+                        } else {
+                            None
+                        }
+                    });
+
+                    let applied_stamp = last_applied.get(&gid).and_then(|s| s.clone());
+                    if cur_stamp == applied_stamp {
+                        pending.remove(&gid);
+                        continue;
+                    }
+
+                    match pending.get_mut(&gid) {
+                        Some((prev_pending, since)) => {
+                            if *prev_pending != cur_stamp {
+                                *prev_pending = cur_stamp;
+                                *since = now;
+                            } else if now.duration_since(*since) >= debounce_window {
+                                pending.remove(&gid);
+                                last_applied.insert(gid, cur_stamp);
+                                ready_actions.push((gid, hostd_opt));
+                            }
+                        }
+                        None => {
+                            pending.insert(gid, (cur_stamp, now));
+                        }
+                    }
+                }
+
+                let mut needs_store_refresh = false;
+                for (gid, hostd_opt) in ready_actions {
+                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, &gid);
+                    match ops::load_local_shares_file_optional(&shares_path) {
+                        Ok(Some(local_file)) if !local_file.shares.is_empty() => {
+                            if let Some(hostd) = hostd_opt {
+                                match hostd.reload_shares().await {
+                                    Ok(count) => {
+                                        info!(
+                                            group_id = %gid.to_hex(),
+                                            shares = count,
+                                            "debounced shares.json watcher reloaded embedded HostdServer shares"
+                                        );
+                                        needs_store_refresh = true;
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            group_id = %gid.to_hex(),
+                                            %err,
+                                            "debounced shares.json reload failed validation; keeping existing verified share routes"
+                                        );
+                                    }
+                                }
+                            } else {
+                                debug!(
+                                    group_id = %gid.to_hex(),
+                                    "shares.json appeared for non-hosted pen; scheduling daemon reconcile"
+                                );
+                                needs_store_refresh = true;
+                            }
+                        }
+                        Ok(_) => {
+                            if hostd_opt.is_some() {
+                                info!(
+                                    group_id = %gid.to_hex(),
+                                    "shares.json became empty or was removed; stopping embedded HostdServer"
+                                );
+                                inner.stop_embedded_host_for_pen(&gid).await;
+                                needs_store_refresh = true;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                group_id = %gid.to_hex(),
+                                %err,
+                                "ignoring invalid or unsafe shares.json change (fail-closed)"
+                            );
+                        }
+                    }
+                }
+
+                if needs_store_refresh && !cancel.is_cancelled() {
+                    let _ = inner.refresh_from_store().await;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir).expect("read_dir");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn strip_cfg_test_tail(src: &str) -> &str {
+        if let Some(idx) = src.find("#[cfg(test)]") {
+            &src[..idx]
+        } else {
+            src
+        }
+    }
+
+    #[test]
+    fn swinherd_5425_condition1_single_caller_asserted_self_dial_call_site() {
+        let cli_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&cli_src_dir, &mut files);
+        files.sort();
+
+        let mut call_sites: Vec<(String, usize, String)> = Vec::new();
+        for path in files {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source file");
+            let prod_code = strip_cfg_test_tail(&content);
+            for (idx, line) in prod_code.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("handle_self_dial_web_stream") {
+                    let rel = path
+                        .strip_prefix(&cli_src_dir)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string();
+                    call_sites.push((rel, idx + 1, trimmed.to_owned()));
+                }
+            }
+        }
+
+        assert_eq!(
+            call_sites.len(),
+            1,
+            "handle_self_dial_web_stream must appear at EXACTLY ONE production call site across crates/hogman-cli/src, found: {call_sites:?}"
+        );
+        let (rel_path, line_no, _) = &call_sites[0];
+        assert!(
+            rel_path.ends_with("daemon/hosting.rs") || rel_path.ends_with("daemon\\hosting.rs"),
+            "single self-dial call site must live in daemon/hosting.rs, found {rel_path}:{line_no}"
+        );
+
+        let hosting_src = std::fs::read_to_string(cli_src_dir.join("daemon").join("hosting.rs"))
+            .expect("read hosting.rs");
+        let prod_hosting = strip_cfg_test_tail(&hosting_src);
+        let fn_start = prod_hosting
+            .find("fn open_local_self_dial(")
+            .expect("open_local_self_dial function must exist");
+        let fn_body = &prod_hosting[fn_start..];
+        let fn_end = fn_body.find("\n}").expect("end of open_local_self_dial");
+        let fn_slice = &fn_body[..fn_end];
+        assert!(
+            fn_slice.contains("local_peer_id()"),
+            "open_local_self_dial MUST bind peer_pubkey strictly from endpoint().local_peer_id():\n{fn_slice}"
+        );
+        assert!(
+            fn_slice.contains("handle_self_dial_web_stream(local_device_pubkey, stream, cancel)"),
+            "open_local_self_dial MUST pass local_device_pubkey derived from local_peer_id():\n{fn_slice}"
+        );
+    }
+}

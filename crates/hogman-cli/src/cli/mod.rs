@@ -254,7 +254,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => {
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, no_service);
-            let (submitted, outcome) = Box::pin(knock::run_pobox_knock(
+            let (_submitted, outcome) = Box::pin(knock::run_pobox_knock(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -272,15 +272,12 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             ))
             .await?;
             if outcome != crate::ops::pobox_door::KnockWaitOutcome::DoorClosedOrExpired {
-                let install_hostd = submitted.wants_host
-                    && submitted.door_kind == hogman_dag::pobox::DoorKind::JoinPen;
                 service::maybe_auto_setup_after_enrollment(
                     &ctx,
                     false,
                     no_service,
                     no_browser_setup,
                     true,
-                    install_hostd,
                 );
             }
             Ok(())

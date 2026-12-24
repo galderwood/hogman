@@ -127,62 +127,67 @@ fn check_background_service(
     command_runner: &dyn crate::service::CommandRunner,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let daemon_st = service_status(svc_env, command_runner, ServiceKind::Daemon);
-    let hostd_st = service_status(svc_env, command_runner, ServiceKind::Hostd);
-    match (daemon_st, hostd_st) {
-        (Ok(d), Ok(h)) => {
-            if d.running || h.running {
-                let mut active = Vec::new();
-                if d.running {
-                    active.push(format!("{} ({})", d.label, d.detail));
-                }
-                if h.running {
-                    active.push(format!("{} ({})", h.label, h.detail));
-                }
-                checks.push(DoctorCheck {
-                    name: "background_service".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: format!("per-user service active: {}", active.join("; ")),
-                    remediation: None,
-                });
-            } else if d.installed || h.installed {
-                let mut stopped = Vec::new();
-                if d.installed {
-                    stopped.push(format!("{} ({})", d.label, d.detail));
-                }
-                if h.installed {
-                    stopped.push(format!("{} ({})", h.label, h.detail));
-                }
-                checks.push(DoctorCheck {
-                    name: "background_service".to_string(),
-                    status: CheckStatus::Warn,
-                    detail: format!("service installed but not running: {}", stopped.join("; ")),
-                    remediation: Some(
-                        "Run `hogman service start` (or `hogman service status` for details)."
-                            .to_string(),
-                    ),
-                });
-            } else {
-                checks.push(DoctorCheck {
-                    name: "background_service".to_string(),
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "no per-user background service installed ({})",
-                        d.detail
-                    ),
-                    remediation: Some(
-                        "Run `hogman service install` (or `hogman service install --hostd` on a server)."
-                            .to_string(),
-                    ),
-                });
-            }
+    match service_status(svc_env, command_runner, ServiceKind::Daemon) {
+        Ok(d) if d.running => {
+            checks.push(DoctorCheck {
+                name: "background_service".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!("per-user service active: {} ({})", d.label, d.detail),
+                remediation: None,
+            });
         }
-        (Err(err), _) | (_, Err(err)) => checks.push(DoctorCheck {
-            name: "background_service".to_string(),
+        Ok(d) if d.installed => {
+            checks.push(DoctorCheck {
+                name: "background_service".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "service installed but not running: {} ({})",
+                    d.label, d.detail
+                ),
+                remediation: Some(
+                    "Run `hogman service start` (or `hogman service status` for details)."
+                        .to_string(),
+                ),
+            });
+        }
+        Ok(d) => {
+            checks.push(DoctorCheck {
+                name: "background_service".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("no per-user background service installed ({})", d.detail),
+                remediation: Some(
+                    "Run `hogman service install` to install and start the unified background daemon."
+                        .to_string(),
+                ),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "background_service".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("could not inspect background service status: {err}"),
+                remediation: Some("Run `hogman service status` to inspect manually.".to_string()),
+            });
+        }
+    }
+
+    if let Ok(h) = service_status(svc_env, command_runner, ServiceKind::Hostd)
+        && (h.installed || h.running)
+    {
+        checks.push(DoctorCheck {
+            name: "legacy_hostd_service".to_string(),
             status: CheckStatus::Warn,
-            detail: format!("could not inspect background service status: {err}"),
-            remediation: Some("Run `hogman service status` to inspect manually.".to_string()),
-        }),
+            detail: format!(
+                "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon",
+                h.label,
+                h.unit_path,
+                if h.running { "running" } else { "installed" }
+            ),
+            remediation: Some(
+                "Run `hogman service install` to cut over automatically, or `hogman service uninstall --hostd` to remove the legacy unit."
+                    .to_string(),
+            ),
+        });
     }
 }
 

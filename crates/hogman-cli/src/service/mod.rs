@@ -24,12 +24,14 @@ pub use windows_acl::{
     strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
 };
 
+use std::collections::HashSet;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use hogman_dag::GroupId;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -1121,5 +1123,460 @@ pub fn uninstall_service(
         ServicePlatform::Launchd => launchd::uninstall(env, runner, kind),
         ServicePlatform::Systemd => systemd::uninstall(env, runner, kind),
         ServicePlatform::Windows => windows::uninstall(env, runner, kind),
+    }
+}
+
+/// Summary returned by [`retire_legacy_user_hostd`] during unified-daemon cutover (`G9`, `S6`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyHostdRetirementReport {
+    pub hostd_was_installed: bool,
+    pub hostd_was_running: bool,
+    pub daemon_was_installed: bool,
+    pub daemon_was_running: bool,
+    pub retired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Result of [`install_unified_daemon_service`] combining legacy per-user `ServiceKind::Hostd`
+/// retirement and `ServiceKind::Daemon` installation/start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedDaemonInstallOutcome {
+    pub retirement: LegacyHostdRetirementReport,
+    pub install: ServiceInstallOutcome,
+}
+
+/// Summary returned by [`migrate_legacy_hostd_state`] before `DaemonRuntime` starts pens (`G9`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyHostdMigrationReport {
+    pub legacy_group_id: Option<GroupId>,
+    pub moved_acme_from: Option<PathBuf>,
+    pub moved_acme_to: Option<PathBuf>,
+}
+
+/// Retires ONLY the exact per-user legacy `hogman-hostd` unit (`~/Library/LaunchAgents/network.hogman.hostd.plist`,
+/// `~/.config/systemd/user/hogman-hostd.service`, or Windows `\HogmanHostd`), NEVER touching
+/// system-wide server units (e.g. `/etc/systemd/system/hogman-v2-ops-hostd.service`).
+///
+/// Records `hostd_was_running` and `daemon_was_running` BEFORE stopping/removing so callers
+/// ensure `hogman-daemon` is running whenever either service was previously active (`S6`).
+pub fn retire_legacy_user_hostd(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+) -> anyhow::Result<LegacyHostdRetirementReport> {
+    let daemon_st = service_status(env, runner, ServiceKind::Daemon).ok();
+    let hostd_st = service_status(env, runner, ServiceKind::Hostd).ok();
+
+    let daemon_was_installed = daemon_st.as_ref().is_some_and(|s| s.installed);
+    let daemon_was_running = daemon_st.as_ref().is_some_and(|s| s.running);
+    let hostd_was_installed = hostd_st.as_ref().is_some_and(|s| s.installed);
+    let hostd_was_running = hostd_st.as_ref().is_some_and(|s| s.running);
+    let hostd_was_enabled = hostd_st.as_ref().is_some_and(|s| s.enabled);
+
+    let (unit_path_before, wants_path_before) = match env.platform {
+        ServicePlatform::Launchd => {
+            let p = launchd::plist_path(env, ServiceKind::Hostd)?;
+            let exists = std::fs::symlink_metadata(&p).is_ok();
+            (exists.then_some(p), None)
+        }
+        ServicePlatform::Systemd => {
+            let u = systemd::unit_path(env, ServiceKind::Hostd)?;
+            let w = systemd::wants_symlink_path(env, ServiceKind::Hostd)?;
+            let u_exists = std::fs::symlink_metadata(&u).is_ok();
+            let w_exists = std::fs::symlink_metadata(&w).is_ok();
+            (u_exists.then_some(u), w_exists.then_some(w))
+        }
+        ServicePlatform::Windows => (None, None),
+    };
+
+    let has_legacy_unit = hostd_was_installed
+        || hostd_was_running
+        || hostd_was_enabled
+        || unit_path_before.is_some()
+        || wants_path_before.is_some();
+
+    if !has_legacy_unit {
+        return Ok(LegacyHostdRetirementReport {
+            hostd_was_installed,
+            hostd_was_running,
+            daemon_was_installed,
+            daemon_was_running,
+            retired: false,
+            removed_paths: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    let uninstall = uninstall_service(env, runner, ServiceKind::Hostd)?;
+    let mut removed_paths = Vec::new();
+    match env.platform {
+        ServicePlatform::Launchd => {
+            if let Some(p) = unit_path_before
+                && std::fs::symlink_metadata(&p).is_err()
+            {
+                removed_paths.push(p.display().to_string());
+            } else if uninstall.removed {
+                removed_paths.push(uninstall.unit_path.clone());
+            }
+        }
+        ServicePlatform::Systemd => {
+            if let Some(u) = unit_path_before
+                && std::fs::symlink_metadata(&u).is_err()
+            {
+                removed_paths.push(u.display().to_string());
+            }
+            if let Some(w) = wants_path_before
+                && std::fs::symlink_metadata(&w).is_err()
+            {
+                removed_paths.push(w.display().to_string());
+            }
+        }
+        ServicePlatform::Windows => {
+            if uninstall.removed {
+                removed_paths.push(uninstall.unit_path.clone());
+            }
+        }
+    }
+
+    Ok(LegacyHostdRetirementReport {
+        hostd_was_installed,
+        hostd_was_running,
+        daemon_was_installed,
+        daemon_was_running,
+        retired: uninstall.removed || hostd_was_running || !removed_paths.is_empty(),
+        removed_paths,
+        warnings: uninstall.warnings,
+    })
+}
+
+/// Retires any legacy per-user `ServiceKind::Hostd` FIRST, then installs `ServiceKind::Daemon`,
+/// ensuring `hogman-daemon` is started whenever either `daemon` or retired `hostd` was running.
+pub fn install_unified_daemon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    binary_path: PathBuf,
+) -> anyhow::Result<UnifiedDaemonInstallOutcome> {
+    let retirement = retire_legacy_user_hostd(env, runner)?;
+    let mut install = install_service(
+        env,
+        runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path,
+            hostd_config: None,
+        },
+    )?;
+
+    if let ServiceInstallOutcome::Installed {
+        ref mut started, ..
+    } = install
+        && !*started
+        && (retirement.daemon_was_running || retirement.hostd_was_running)
+    {
+        start_service(env, runner, ServiceKind::Daemon)?;
+        *started = true;
+    }
+
+    Ok(UnifiedDaemonInstallOutcome {
+        retirement,
+        install,
+    })
+}
+
+const MAX_LEGACY_HOSTD_JSON_BYTES: usize = 1024 * 1024;
+const MAX_ZEROIZE_BYTES: u64 = 64 * 1024 * 1024;
+const ZEROIZE_CHUNK_BYTES: usize = 64 * 1024;
+
+fn read_legacy_hostd_group_id(state_dir: &Path) -> anyhow::Result<Option<GroupId>> {
+    let hostd_json = state_dir.join("hostd.json");
+    let Some(raw) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
+        &hostd_json,
+        MAX_LEGACY_HOSTD_JSON_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let doc: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
+        format!(
+            "failed parsing legacy hostd config {}",
+            hostd_json.display()
+        )
+    })?;
+    let Some(gid_hex) = doc.get("group_id").and_then(serde_json::Value::as_str) else {
+        bail!(
+            "legacy hostd config {} missing string group_id",
+            hostd_json.display()
+        );
+    };
+    let gid = GroupId::from_hex(gid_hex).with_context(|| {
+        format!(
+            "legacy hostd config {} contains invalid group_id",
+            hostd_json.display()
+        )
+    })?;
+    Ok(Some(gid))
+}
+
+/// Phase 1 of rollback-safe legacy workstation `hogman-hostd` migration (`G9`, `S6`):
+/// - Safely reads `group_id` from `<state_dir>/hostd.json` (`O_NOFOLLOW`, regular file, same UID,
+///   size-capped) BEFORE moving anything.
+/// - If `<state_dir>/acme` is a real non-symlink directory owned by the current user and
+///   `<state_dir>/pens/<gid>/acme` does not exist yet, moves `<state_dir>/acme` ->
+///   `<state_dir>/pens/<gid>/acme`.
+/// - Deliberately leaves `<state_dir>/hostd.key` and `<state_dir>/hostd.json` untouched until
+///   [`finalize_legacy_hostd_cleanup`] confirms daemon cutover succeeded!
+pub fn migrate_legacy_hostd_state(state_dir: &Path) -> anyhow::Result<LegacyHostdMigrationReport> {
+    let Some(gid) = read_legacy_hostd_group_id(state_dir)? else {
+        return Ok(LegacyHostdMigrationReport::default());
+    };
+
+    let legacy_acme = state_dir.join("acme");
+    let acme_meta = match std::fs::symlink_metadata(&legacy_acme) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(LegacyHostdMigrationReport {
+                legacy_group_id: Some(gid),
+                moved_acme_from: None,
+                moved_acme_to: None,
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if acme_meta.file_type().is_symlink() || !acme_meta.file_type().is_dir() {
+        return Ok(LegacyHostdMigrationReport {
+            legacy_group_id: Some(gid),
+            moved_acme_from: None,
+            moved_acme_to: None,
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if acme_meta.uid() != expected_uid {
+            bail!(
+                "refusing to migrate legacy ACME directory '{}' owned by UID {} (expected UID {expected_uid})",
+                legacy_acme.display(),
+                acme_meta.uid()
+            );
+        }
+    }
+
+    let pens_dir = state_dir.join("pens");
+    let pen_dir = pens_dir.join(gid.to_hex());
+    let target_acme = pen_dir.join("acme");
+
+    match std::fs::symlink_metadata(&target_acme) {
+        Ok(_) => {
+            return Ok(LegacyHostdMigrationReport {
+                legacy_group_id: Some(gid),
+                moved_acme_from: None,
+                moved_acme_to: None,
+            });
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    for dir in [&pens_dir, &pen_dir] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                    bail!(
+                        "refusing legacy ACME migration: '{}' is a symlink or not a directory",
+                        dir.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                crate::state::ensure_private_dir(dir)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    std::fs::rename(&legacy_acme, &target_acme).with_context(|| {
+        format!(
+            "failed moving legacy ACME storage '{}' -> '{}'",
+            legacy_acme.display(),
+            target_acme.display()
+        )
+    })?;
+
+    Ok(LegacyHostdMigrationReport {
+        legacy_group_id: Some(gid),
+        moved_acme_from: Some(legacy_acme),
+        moved_acme_to: Some(target_acme),
+    })
+}
+
+/// Phase 2 of rollback-safe legacy workstation `hogman-hostd` cutover (`G9`, `S6`):
+/// Called AFTER `DaemonRuntime` has started and confirmed active pen endpoints.
+///
+/// Only when `<state_dir>/hostd.json`'s `group_id` is in `active_hosted_or_running_pens`
+/// (or is no longer present in `ClientStore`):
+/// - Zeroizes (overwrites bytes with `0` + `sync_all`) and unlinks `<state_dir>/hostd.key`
+/// - Zeroizes and unlinks `<state_dir>/hostd.json`
+///
+/// Strictly enforces `O_NOFOLLOW` + regular file + same UID on every touched path.
+pub fn finalize_legacy_hostd_cleanup(
+    state_dir: &Path,
+    active_hosted_or_running_pens: &HashSet<GroupId>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let Some(gid) = read_legacy_hostd_group_id(state_dir)? else {
+        return Ok(Vec::new());
+    };
+
+    let safe_to_remove = if active_hosted_or_running_pens.contains(&gid) {
+        true
+    } else {
+        match crate::state::ClientStore::open_readonly(state_dir.to_path_buf()) {
+            Ok(store) => store.get_pen(&gid).is_none(),
+            Err(_) => false,
+        }
+    };
+    if !safe_to_remove {
+        return Ok(Vec::new());
+    }
+
+    let mut removed = Vec::new();
+    let hostd_key = state_dir.join("hostd.key");
+    if zeroize_and_unlink_verified_file(&hostd_key)? {
+        removed.push(hostd_key);
+    }
+    let hostd_json = state_dir.join("hostd.json");
+    if zeroize_and_unlink_verified_file(&hostd_json)? {
+        removed.push(hostd_json);
+    }
+    Ok(removed)
+}
+
+fn zeroize_and_unlink_verified_file(path: &Path) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    bail!(
+                        "refusing to remove symlink or reparse point '{}'",
+                        path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // Handle 0400 owner-owned key files cleanly while still refusing symlinks/foreign UIDs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut ro_opts = std::fs::OpenOptions::new();
+        ro_opts
+            .read(true)
+            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+        let ro_file = match ro_opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                bail!(
+                    "refusing to zeroize/unlink '{}' (O_NOFOLLOW open failed): {err}",
+                    path.display()
+                );
+            }
+        };
+        let ro_meta = ro_file.metadata()?;
+        if !ro_meta.file_type().is_file() {
+            bail!(
+                "refusing to zeroize/unlink non-regular file '{}'",
+                path.display()
+            );
+        }
+        if ro_meta.uid() != expected_uid {
+            bail!(
+                "refusing to zeroize/unlink '{}' owned by UID {} (expected UID {expected_uid})",
+                path.display(),
+                ro_meta.uid()
+            );
+        }
+        let mode = ro_meta.permissions().mode() & 0o777;
+        if (mode & 0o200) == 0 {
+            ro_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            bail!(
+                "refusing to zeroize/unlink '{}' (O_NOFOLLOW write open failed): {err}",
+                path.display()
+            );
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to zeroize/unlink non-regular file '{}'",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "refusing to zeroize/unlink '{}' owned by UID {} (expected UID {expected_uid})",
+                path.display(),
+                meta.uid()
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "refusing to zeroize/unlink reparse point '{}'",
+                path.display()
+            );
+        }
+    }
+
+    let mut remaining = meta.len().min(MAX_ZEROIZE_BYTES);
+    if remaining > 0 {
+        let zeros = vec![0u8; ZEROIZE_CHUNK_BYTES.min(remaining as usize)];
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        file.sync_all()?;
+    }
+    drop(file);
+
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }

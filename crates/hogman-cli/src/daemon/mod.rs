@@ -8,6 +8,8 @@
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
 mod autorenew;
+mod hosting;
+mod lock_log;
 mod pending;
 mod reconcile;
 mod resolver;
@@ -32,6 +34,11 @@ pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
+};
+pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
+pub use lock_log::{
+    DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
+    RotatingDaemonLog, is_daemon_lock_held,
 };
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
@@ -77,6 +84,10 @@ pub struct DaemonConfig {
     pub bind_addrs: Vec<SocketAddr>,
     /// Optional direct host socket hints keyed by `(GroupId, host_pubkey)` (tests / LAN hints).
     pub direct_addrs: HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>,
+    /// Optional explicit ACME DNS-01 configuration override for embedded hosting (tests / custom CA).
+    pub acme_override: Option<hogman_hostd::config::AcmeHostdConfig>,
+    /// Debounced polling interval for `pens/*/shares.json` live share watching (default `200 ms`).
+    pub shares_watch_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -92,6 +103,8 @@ impl DaemonConfig {
             allow_relay_disabled: false,
             bind_addrs: Vec::new(),
             direct_addrs: HashMap::new(),
+            acme_override: None,
+            shares_watch_interval: DEFAULT_SHARES_WATCH_INTERVAL,
         }
     }
 }

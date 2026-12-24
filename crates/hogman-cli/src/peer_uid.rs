@@ -644,6 +644,11 @@ fn map_darwin_lookup_error(proto: &str, err: hogman_darwin_proc::LookupError) ->
         hogman_darwin_proc::LookupError::NotFound => {
             format!("loopback {proto} peer not found among same-UID processes")
         }
+        hogman_darwin_proc::LookupError::SharedPortOptions => {
+            format!(
+                "loopback {proto} peer rejected: matching same-UID socket enables SO_REUSEPORT/SO_REUSEADDR"
+            )
+        }
         hogman_darwin_proc::LookupError::ZeroPids => {
             format!("loopback {proto} peer verification failed: libproc zero PIDs")
         }
@@ -653,6 +658,38 @@ fn map_darwin_lookup_error(proto: &str, err: hogman_darwin_proc::LookupError) ->
         hogman_darwin_proc::LookupError::SyscallFailed(call) => {
             format!("loopback {proto} peer verification failed: libproc syscall error ({call})")
         }
+    }
+}
+
+/// Resolves macOS loopback UDP peer ownership from a `net.inet.udp.pcblist64` buffer,
+/// preserving the full all-UIDs check whenever `pcblist64` returns records (macOS <= 26)
+/// and invoking `libproc_fallback` strictly on [`DarwinPcbParseError::ZeroRecords`]
+/// (macOS 27+ caller filtering).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_darwin_udp_pcblist_with_zero_records_fallback<F>(
+    buf: &[u8],
+    my_uid: u32,
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    libproc_fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match parse_darwin_udp_pcblist64_detailed(buf, server_ip, server_port, peer_ip, peer_port) {
+        Ok(uids) => verify_matching_uids(&uids, my_uid),
+        Err(DarwinPcbParseError::ZeroRecords) => {
+            tracing::debug!(
+                "kernel udp pcblist64 returned zero records; verifying loopback UDP peer via bounded same-UID libproc"
+            );
+            libproc_fallback()
+        }
+        Err(DarwinPcbParseError::NotFound) => {
+            Err("loopback UDP peer not found in kernel UDP PCB table".to_owned())
+        }
+        Err(err) => Err(format!("failed parsing kernel UDP PCB table: {err}")),
     }
 }
 
@@ -762,15 +799,37 @@ pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Resu
 
     #[cfg(target_os = "macos")]
     {
-        hogman_darwin_proc::verify_same_uid_udp_peer(
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-b", "net.inet.udp.pcblist64"])
+            .output()
+            .map_err(|err| {
+                format!("failed executing /usr/sbin/sysctl net.inet.udp.pcblist64: {err}")
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "sysctl net.inet.udp.pcblist64 failed with status {}",
+                out.status
+            ));
+        }
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &out.stdout,
             my_uid,
             server_ip,
             server_port,
             peer_ip,
             peer_port,
-            hogman_darwin_proc::ScanLimits::default(),
+            || {
+                hogman_darwin_proc::verify_same_uid_udp_peer(
+                    my_uid,
+                    server_ip,
+                    server_port,
+                    peer_ip,
+                    peer_port,
+                    hogman_darwin_proc::ScanLimits::default(),
+                )
+                .map_err(|err| map_darwin_lookup_error("UDP", err))
+            },
         )
-        .map_err(|err| map_darwin_lookup_error("UDP", err))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1132,6 +1191,119 @@ mod tests {
         assert_eq!(
             parse_darwin_tcp_pcblist64_detailed(&ambig, lo, 54186, lo, 54185),
             Err(DarwinPcbParseError::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn darwin_udp_pcblist_keeps_all_uid_check_and_only_falls_back_on_zero_records() {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let server_port = 7777;
+        let peer_port = 5353;
+
+        // 1. Non-empty pcblist64 with single same-UID match -> accepts without calling fallback.
+        let own_rec = make_darwin_udp_v4_record(
+            Ipv4Addr::UNSPECIFIED,
+            peer_port,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            501,
+        );
+        let single_buf = build_darwin_tcp_pcblist(std::slice::from_ref(&own_rec));
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &single_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run when pcblist64 returns records"),
+        )
+        .expect("single matching same-UID record in pcblist64 should accept");
+
+        // 2. Non-empty pcblist64 with multi-UID SO_REUSEPORT -> rejects without calling fallback.
+        let other_rec = make_darwin_udp_v4_record(
+            Ipv4Addr::LOCALHOST,
+            peer_port,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            502,
+        );
+        let multi_uid_buf = build_darwin_tcp_pcblist(&[own_rec, other_rec]);
+        let err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &multi_uid_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run on multi-UID pcblist64 mismatch"),
+        )
+        .unwrap_err();
+        assert!(err.contains("502"), "unexpected error: {err}");
+
+        // 3. Non-empty pcblist64 missing the peer -> rejects fail-closed without calling fallback.
+        let unrelated_rec =
+            make_darwin_udp_v4_record(Ipv4Addr::LOCALHOST, 40000, Ipv4Addr::UNSPECIFIED, 0, 501);
+        let not_found_buf = build_darwin_tcp_pcblist(&[unrelated_rec]);
+        let nf_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &not_found_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run when non-empty pcblist64 omits peer"),
+        )
+        .unwrap_err();
+        assert!(nf_err.contains("not found"), "unexpected error: {nf_err}");
+
+        // 4. Truncated/malformed pcblist64 -> rejects fail-closed without calling fallback.
+        let trunc_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &[0u8; 8],
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run on malformed pcblist64"),
+        )
+        .unwrap_err();
+        assert!(
+            trunc_err.contains("failed parsing"),
+            "unexpected error: {trunc_err}"
+        );
+
+        // 5. 48-byte zero-record pcblist64 (macOS 27 caller filtering) -> invokes fallback.
+        let zero_buf = build_darwin_tcp_pcblist(&[]);
+        let mut called = false;
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &zero_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || {
+                called = true;
+                Ok(())
+            },
+        )
+        .expect("ZeroRecords fallback Ok should accept");
+        assert!(called, "libproc fallback must run on ZeroRecords");
+
+        let fb_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &zero_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || Err("SO_REUSEPORT rejected".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            fb_err.contains("SO_REUSEPORT"),
+            "unexpected error: {fb_err}"
         );
     }
 

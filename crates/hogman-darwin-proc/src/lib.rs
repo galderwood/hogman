@@ -58,6 +58,9 @@ pub enum LookupError {
     ZeroPids,
     /// The scan exhausted [`ScanLimits::budget`] before finding a matching socket.
     BudgetExceeded,
+    /// A matching same-UID UDP socket has `SO_REUSEPORT` or `SO_REUSEADDR` enabled,
+    /// which prevents proving single-UID ownership via same-UID `libproc` alone.
+    SharedPortOptions,
     /// No same-UID process held a matching socket.
     NotFound,
 }
@@ -68,6 +71,9 @@ impl fmt::Display for LookupError {
             Self::SyscallFailed(call) => write!(f, "libproc syscall failed: {call}"),
             Self::ZeroPids => f.write_str("libproc returned zero PIDs"),
             Self::BudgetExceeded => f.write_str("libproc scan budget exceeded"),
+            Self::SharedPortOptions => f.write_str(
+                "matching same-UID UDP socket allows port reuse (SO_REUSEPORT/SO_REUSEADDR)",
+            ),
             Self::NotFound => f.write_str("matching same-UID socket not found"),
         }
     }
@@ -269,6 +275,7 @@ mod darwin {
         family: libc::c_int,
         sock_type: libc::c_int,
         protocol: libc::c_int,
+        options: libc::c_short,
         tcp_state: Option<libc::c_int>,
         vflag: u8,
         local_port: u16,
@@ -481,6 +488,7 @@ mod darwin {
             family: psi.soi_family,
             sock_type: psi.soi_type,
             protocol: psi.soi_protocol,
+            options: psi.soi_options,
             tcp_state,
             vflag: in_info.insi_vflag,
             local_port: decode_xnu_port(in_info.insi_lport),
@@ -518,13 +526,26 @@ mod darwin {
         deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ScanAction {
+        /// Socket did not match; continue scanning.
+        Continue,
+        /// Socket matched conclusively; accept immediately.
+        AcceptNow,
+        /// Socket matched cleanly, but keep scanning remaining same-UID sockets to rule out
+        /// any conflicting shared-port socket.
+        RecordMatchAndContinue,
+        /// Matching socket violated a fail-closed safety invariant; reject immediately.
+        RejectNow(LookupError),
+    }
+
     fn scan_same_uid_sockets<F>(
         expected_uid: u32,
         limits: ScanLimits,
         matcher: F,
     ) -> Result<(), LookupError>
     where
-        F: Fn(&InetSocketSnapshot) -> bool,
+        F: Fn(&InetSocketSnapshot) -> ScanAction,
     {
         let start = Instant::now();
         if limits.budget.is_zero() {
@@ -544,6 +565,7 @@ mod darwin {
         let self_pid = std::process::id() as libc::pid_t;
         let mut fd_buf: Vec<libc::proc_fdinfo> = Vec::new();
         let mut inspected_pids = 0usize;
+        let mut saw_safe_match = false;
 
         let mut check_pid = |pid: libc::pid_t| -> Result<bool, LookupError> {
             if deadline_exceeded(deadline) {
@@ -564,10 +586,15 @@ mod darwin {
                 if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                     continue;
                 }
-                if let Some(sock) = read_pid_fd_socket(pid, fd.proc_fd)
-                    && matcher(&sock)
-                {
-                    return Ok(true);
+                if let Some(sock) = read_pid_fd_socket(pid, fd.proc_fd) {
+                    match matcher(&sock) {
+                        ScanAction::Continue => {}
+                        ScanAction::AcceptNow => return Ok(true),
+                        ScanAction::RecordMatchAndContinue => {
+                            saw_safe_match = true;
+                        }
+                        ScanAction::RejectNow(err) => return Err(err),
+                    }
                 }
             }
             Ok(false)
@@ -595,7 +622,11 @@ mod darwin {
             }
         }
 
-        Err(LookupError::NotFound)
+        if saw_safe_match {
+            Ok(())
+        } else {
+            Err(LookupError::NotFound)
+        }
     }
 
     /// Verifies via bounded `libproc` inspection that a process owned by `expected_uid`
@@ -630,21 +661,31 @@ mod darwin {
                 || sock.local_port != peer_port
                 || sock.foreign_port != server_port
             {
-                return false;
+                return ScanAction::Continue;
             }
             let Some((loc_ip, rem_ip)) = extract_inet_addrs(sock, want_v4) else {
-                return false;
+                return ScanAction::Continue;
             };
-            loc_ip == peer_ip && rem_ip == server_ip
+            if loc_ip == peer_ip && rem_ip == server_ip {
+                ScanAction::AcceptNow
+            } else {
+                ScanAction::Continue
+            }
         })
     }
 
     /// Verifies via bounded `libproc` inspection that a process owned by `expected_uid`
     /// currently holds a UDP socket bound to `peer_port` (on `peer_ip` or wildcard) that
-    /// is either unconnected (`foreign == 0`) or connected to `(server_ip, server_port)`.
+    /// is either unconnected (`foreign == 0`) or connected to `(server_ip, server_port)`,
+    /// and that NO matching same-UID socket enables `SO_REUSEPORT` (`0x0200`) or
+    /// `SO_REUSEADDR` (`0x0004`).
+    ///
+    /// Without `SO_REUSEPORT` or `SO_REUSEADDR`, XNU refuses a second unicast bind on the
+    /// same port by another user, so an exclusive same-UID match proves single-UID ownership
+    /// even when `libproc` cannot inspect other users' processes.
     ///
     /// Strictly fails closed on any syscall error, zero PIDs, scan budget exhaustion,
-    /// mismatched UID, or missing socket.
+    /// shared-port socket options, mismatched UID, or missing socket.
     pub fn verify_same_uid_udp_peer(
         expected_uid: u32,
         server_ip: IpAddr,
@@ -653,6 +694,8 @@ mod darwin {
         peer_port: u16,
         limits: ScanLimits,
     ) -> Result<(), LookupError> {
+        const FORBIDDEN_UDP_REUSE_OPTIONS: libc::c_int = libc::SO_REUSEADDR | libc::SO_REUSEPORT;
+
         let server_ip = unmap_ip(server_ip);
         let peer_ip = unmap_ip(peer_ip);
         if server_port == 0
@@ -671,22 +714,29 @@ mod darwin {
                 || (sock.family != libc::AF_INET && sock.family != libc::AF_INET6)
                 || sock.local_port != peer_port
             {
-                return false;
+                return ScanAction::Continue;
             }
             let Some((loc_ip, rem_ip)) = extract_inet_addrs(sock, want_v4) else {
-                return false;
+                return ScanAction::Continue;
             };
             if loc_ip.is_ipv4() != want_v4 {
-                return false;
+                return ScanAction::Continue;
             }
             if loc_ip != peer_ip && !loc_ip.is_unspecified() {
-                return false;
+                return ScanAction::Continue;
             }
-            if sock.foreign_port == 0 {
+            let endpoint_matches = if sock.foreign_port == 0 {
                 rem_ip.is_unspecified() && rem_ip.is_ipv4() == want_v4
             } else {
                 sock.foreign_port == server_port && rem_ip == server_ip
+            };
+            if !endpoint_matches {
+                return ScanAction::Continue;
             }
+            if (libc::c_int::from(sock.options) & FORBIDDEN_UDP_REUSE_OPTIONS) != 0 {
+                return ScanAction::RejectNow(LookupError::SharedPortOptions);
+            }
+            ScanAction::RecordMatchAndContinue
         })
     }
 
@@ -695,10 +745,34 @@ mod darwin {
         use std::io::Write;
         use std::mem::{align_of, offset_of, size_of};
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+        use std::os::fd::AsRawFd;
         use std::process::{Command, Stdio};
+        use std::sync::Mutex;
         use std::time::Duration;
 
         use super::*;
+
+        // Serialize live socket tests so parallel child spawns (`python3`) cannot inherit a
+        // newly opened socket FD during macOS's non-atomic `socket()`/`accept()` -> `FD_CLOEXEC`
+        // window and keep a dropped test socket alive across assertions.
+        static LIVE_SOCKET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        #[allow(unsafe_code)]
+        fn set_udp_socket_option(sock: &UdpSocket, optname: libc::c_int) {
+            let val: libc::c_int = 1;
+            // SAFETY: `sock.as_raw_fd()` is a live owned socket FD and `&val` points to a
+            // valid `c_int` of length `size_of::<libc::c_int>()`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    optname,
+                    (&raw const val).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt({optname}) failed");
+        }
 
         #[test]
         fn abi_layout_matches_macos_sdk_proc_info_h() {
@@ -745,6 +819,7 @@ mod darwin {
             assert_eq!(offset_of!(abi::SocketInfo, soi_type), 152);
             assert_eq!(offset_of!(abi::SocketInfo, soi_protocol), 156);
             assert_eq!(offset_of!(abi::SocketInfo, soi_family), 160);
+            assert_eq!(offset_of!(abi::SocketInfo, soi_options), 164);
             assert_eq!(offset_of!(abi::SocketInfo, soi_rcv), 184);
             assert_eq!(offset_of!(abi::SocketInfo, soi_snd), 208);
             assert_eq!(offset_of!(abi::SocketInfo, soi_kind), 232);
@@ -759,6 +834,9 @@ mod darwin {
 
         #[test]
         fn live_same_process_tcp_ipv4_and_ipv6_verify_and_fail_closed() {
+            let _serial = LIVE_SOCKET_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let my_uid = effective_uid();
 
             // IPv4 loopback pair
@@ -865,6 +943,9 @@ mod darwin {
 
         #[test]
         fn live_cross_process_tcp_loopback_accepts_open_and_rejects_after_exit() {
+            let _serial = LIVE_SOCKET_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let my_uid = effective_uid();
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
             let server = listener.local_addr().unwrap();
@@ -927,6 +1008,9 @@ mod darwin {
 
         #[test]
         fn live_same_process_and_cross_process_udp_loopback_verify_and_fail_closed() {
+            let _serial = LIVE_SOCKET_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let my_uid = effective_uid();
 
             // 1. Same-process unconnected UDP socket.
@@ -1087,6 +1171,82 @@ mod darwin {
                 );
             }
         }
+
+        #[test]
+        fn live_udp_rejects_reuseport_and_reuseaddr_and_accepts_exclusive_wildcard() {
+            let _serial = LIVE_SOCKET_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let my_uid = effective_uid();
+
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp server");
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let mut buf = [0u8; 16];
+
+            // Exclusive wildcard socket (no SO_REUSEPORT / SO_REUSEADDR) -> accepted.
+            let exclusive_wild = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind wild");
+            exclusive_wild
+                .send_to(b"ok", server_addr)
+                .expect("send wild");
+            let (_, wild_peer) = server.recv_from(&mut buf).expect("recv wild");
+            assert_eq!(
+                verify_same_uid_udp_peer(
+                    my_uid,
+                    server_addr.ip(),
+                    server_addr.port(),
+                    wild_peer.ip(),
+                    wild_peer.port(),
+                    ScanLimits::default(),
+                ),
+                Ok(())
+            );
+            drop(exclusive_wild);
+
+            // Wildcard socket with SO_REUSEPORT -> MUST be rejected fail-closed.
+            let reuseport_wild =
+                UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind reuseport wild");
+            set_udp_socket_option(&reuseport_wild, libc::SO_REUSEPORT);
+            reuseport_wild
+                .send_to(b"rp", server_addr)
+                .expect("send reuseport wild");
+            let (_, rp_peer) = server.recv_from(&mut buf).expect("recv reuseport wild");
+            assert_eq!(
+                verify_same_uid_udp_peer(
+                    my_uid,
+                    server_addr.ip(),
+                    server_addr.port(),
+                    rp_peer.ip(),
+                    rp_peer.port(),
+                    ScanLimits::default(),
+                ),
+                Err(LookupError::SharedPortOptions)
+            );
+            drop(reuseport_wild);
+
+            // Wildcard socket with SO_REUSEADDR -> MUST be rejected fail-closed.
+            let reuseaddr_wild =
+                UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind reuseaddr wild");
+            set_udp_socket_option(&reuseaddr_wild, libc::SO_REUSEADDR);
+            reuseaddr_wild
+                .send_to(b"ra", server_addr)
+                .expect("send reuseaddr wild");
+            let (_, ra_peer) = server.recv_from(&mut buf).expect("recv reuseaddr wild");
+            assert_eq!(
+                verify_same_uid_udp_peer(
+                    my_uid,
+                    server_addr.ip(),
+                    server_addr.port(),
+                    ra_peer.ip(),
+                    ra_peer.port(),
+                    ScanLimits::default(),
+                ),
+                Err(LookupError::SharedPortOptions)
+            );
+            drop(reuseaddr_wild);
+        }
     }
 }
 
@@ -1111,6 +1271,11 @@ mod tests {
         );
         assert!(LookupError::ZeroPids.to_string().contains("zero PIDs"));
         assert!(LookupError::BudgetExceeded.to_string().contains("budget"));
+        assert!(
+            LookupError::SharedPortOptions
+                .to_string()
+                .contains("SO_REUSEPORT")
+        );
         assert!(LookupError::NotFound.to_string().contains("not found"));
     }
 }

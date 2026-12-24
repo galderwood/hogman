@@ -3,7 +3,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
@@ -78,6 +78,48 @@ pub const GITHUB_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+/// Structured lifecycle and download progress events emitted during `hogman update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateProgressEvent<'a> {
+    CheckingForUpdates,
+    VerifyingSignatures {
+        version: &'a str,
+    },
+    Downloading {
+        label: &'a str,
+        version: &'a str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    DownloadFinished {
+        label: &'a str,
+        version: &'a str,
+        total_bytes: u64,
+    },
+    Installing {
+        label: &'a str,
+        version: &'a str,
+    },
+}
+
+/// Callback type for receiving live [`UpdateProgressEvent`] notifications.
+pub type UpdateProgressCallback<'a> = &'a mut (dyn FnMut(UpdateProgressEvent<'_>) + Send);
+
+/// Minimum wall-clock interval between consecutive in-flight download progress emissions.
+const DOWNLOAD_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Minimum byte delta between consecutive in-flight download progress emissions.
+const DOWNLOAD_PROGRESS_MIN_BYTES: u64 = 256 * 1024;
+
+fn emit_progress(
+    progress: &mut Option<UpdateProgressCallback<'_>>,
+    event: UpdateProgressEvent<'_>,
+) {
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(event);
+    }
+}
 
 /// Outcome of `hogman update` (`--check-only` or full atomic self-update).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -304,7 +346,9 @@ async fn fetch_and_verify_manifest(
     requested_version: Option<&str>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<(String, VerifiedReleaseManifest)> {
+    emit_progress(progress, UpdateProgressEvent::CheckingForUpdates);
     let (tag, expected_ver) = match requested_version {
         Some(raw) => normalize_requested_version(raw)?,
         None => {
@@ -322,6 +366,13 @@ async fn fetch_and_verify_manifest(
             normalize_requested_version(latest_str)?
         }
     };
+
+    emit_progress(
+        progress,
+        UpdateProgressEvent::VerifyingSignatures {
+            version: &expected_ver,
+        },
+    );
 
     let manifest_url = join_release_url(base_url, &format!("download/{tag}/hogman-SHA256SUMS"))?;
     let ed_sig_url = join_release_url(base_url, &format!("download/{tag}/hogman-SHA256SUMS.sig"))?;
@@ -408,6 +459,31 @@ pub async fn check_for_update_with_proxy(
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
+    check_for_update_with_progress(
+        state_dir,
+        releases_base_url,
+        requested_version,
+        current_version,
+        proxy,
+        keyring,
+        promotion_keyring,
+        None,
+    )
+    .await
+}
+
+/// Same as [`check_for_update_with_proxy`], emitting live [`UpdateProgressEvent`] updates.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_for_update_with_progress(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
     let sibling_hostd_present = std::env::current_exe()
         .ok()
         .is_some_and(|exe| has_sibling_hostd_next_to(&exe));
@@ -420,6 +496,7 @@ pub async fn check_for_update_with_proxy(
         proxy,
         keyring,
         promotion_keyring,
+        progress,
     )
     .await
 }
@@ -469,6 +546,7 @@ pub async fn check_for_update_with_sibling(
         None,
         keyring,
         promotion_keyring,
+        None,
     )
     .await
 }
@@ -483,6 +561,7 @@ async fn check_for_update_with_sibling_and_proxy(
     proxy: Option<&Url>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
+    mut progress: Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<UpdateOutcome> {
     let base_url = match releases_base_url {
         Some(u) => u.clone(),
@@ -495,6 +574,7 @@ async fn check_for_update_with_sibling_and_proxy(
         requested_version,
         keyring,
         promotion_keyring,
+        &mut progress,
     )
     .await?;
 
@@ -660,13 +740,16 @@ fn pin_fresh_install_serial_if_zero(
     Ok(reported_prev_serial)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_verify_and_repair_sibling_hostd(
     client: &reqwest::Client,
     hostd_url: &Url,
     expected_hostd_sha256: &[u8; 32],
     hostd_target: &Path,
     state_dir: &Path,
+    verified_version: &str,
     verified_serial: u64,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<u64> {
     let parent = hostd_target.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -684,9 +767,19 @@ async fn download_verify_and_repair_sibling_hostd(
         parent,
         ".hogman-hostd-update-",
         "hogman-hostd",
+        verified_version,
+        progress,
     )
     .await?;
     let hostd_tmp = staged_hostd.tmp_path.clone();
+
+    emit_progress(
+        progress,
+        UpdateProgressEvent::Installing {
+            label: "hogman-hostd",
+            version: verified_version,
+        },
+    );
 
     let commit_res: anyhow::Result<u64> = (|| {
         crate::state::ensure_private_dir(state_dir)?;
@@ -755,6 +848,33 @@ pub async fn apply_update_with_proxy(
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
 ) -> anyhow::Result<UpdateOutcome> {
+    apply_update_with_progress(
+        state_dir,
+        target_binary_path,
+        releases_base_url,
+        requested_version,
+        current_version,
+        proxy,
+        keyring,
+        promotion_keyring,
+        None,
+    )
+    .await
+}
+
+/// Same as [`apply_update_with_proxy`], emitting live [`UpdateProgressEvent`] updates.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_update_with_progress(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    mut progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
     let verified_target = verify_executable_binary(target_binary_path)?;
     // Clean up any stray rollback backup files left behind by an interrupted prior swap.
     // Guard with `.state.lock` whenever `state_dir` already exists so we never race with an
@@ -779,6 +899,7 @@ pub async fn apply_update_with_proxy(
         requested_version,
         keyring,
         promotion_keyring,
+        &mut progress,
     )
     .await?;
 
@@ -819,7 +940,9 @@ pub async fn apply_update_with_proxy(
                     &expected_hostd_sha,
                     &hostd_target,
                     state_dir,
+                    &verified.version,
                     verified.serial,
+                    &mut progress,
                 )
                 .await?;
                 tracing::info!(
@@ -914,7 +1037,9 @@ pub async fn apply_update_with_proxy(
         &verified_target,
         hostd_plan.as_ref(),
         state_dir,
+        &verified.version,
         verified.serial,
+        &mut progress,
     )
     .await?;
 
@@ -977,6 +1102,7 @@ pub(super) struct StagedBinary {
     pub(super) expected_sha256: [u8; 32],
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_and_stage_binary(
     client: &reqwest::Client,
     asset_url: &Url,
@@ -985,7 +1111,19 @@ async fn download_and_stage_binary(
     parent: &Path,
     tmp_prefix: &str,
     label: &str,
+    version: &str,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<StagedBinary> {
+    emit_progress(
+        progress,
+        UpdateProgressEvent::Downloading {
+            label,
+            version,
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    );
+
     let mut resp = client
         .get(asset_url.clone())
         .send()
@@ -995,7 +1133,8 @@ async fn download_and_stage_binary(
     if !status.is_success() {
         bail!("downloading {label} release binary from {asset_url} returned HTTP {status}");
     }
-    if let Some(cl) = resp.content_length()
+    let total_bytes = resp.content_length();
+    if let Some(cl) = total_bytes
         && cl > MAX_BINARY_BYTES
     {
         bail!(
@@ -1009,7 +1148,7 @@ async fn download_and_stage_binary(
         .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating update temp filename"))?;
     let tmp_path = parent.join(format!("{tmp_prefix}{}.tmp", hex::encode(rand_suffix)));
 
-    let stage_res: anyhow::Result<std::fs::File> = async {
+    let stage_res: anyhow::Result<(std::fs::File, u64)> = async {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -1032,11 +1171,16 @@ async fn download_and_stage_binary(
 
         let mut hasher = DigestContext::new(&SHA256);
         let mut total_written: u64 = 0;
+        let mut last_emit_at = Instant::now();
+        let mut last_emit_bytes: u64 = 0;
         while let Some(chunk) = resp
             .chunk()
             .await
             .with_context(|| format!("error streaming {label} release binary download"))?
         {
+            if chunk.is_empty() {
+                continue;
+            }
             total_written = total_written
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("{label} release binary size overflow"))?;
@@ -1047,6 +1191,23 @@ async fn download_and_stage_binary(
             }
             hasher.update(&chunk);
             file.write_all(&chunk)?;
+            if last_emit_bytes == 0
+                || last_emit_at.elapsed() >= DOWNLOAD_PROGRESS_MIN_INTERVAL
+                || total_written.saturating_sub(last_emit_bytes) >= DOWNLOAD_PROGRESS_MIN_BYTES
+                || total_bytes == Some(total_written)
+            {
+                emit_progress(
+                    progress,
+                    UpdateProgressEvent::Downloading {
+                        label,
+                        version,
+                        downloaded_bytes: total_written,
+                        total_bytes,
+                    },
+                );
+                last_emit_at = Instant::now();
+                last_emit_bytes = total_written;
+            }
         }
         if total_written == 0 {
             bail!("downloaded {label} release binary is empty");
@@ -1061,17 +1222,27 @@ async fn download_and_stage_binary(
         }
 
         file.sync_all()?;
-        Ok(file)
+        Ok((file, total_written))
     }
     .await;
 
     match stage_res {
-        Ok(file) => Ok(StagedBinary {
-            tmp_path,
-            file,
-            target_path: target_path.to_path_buf(),
-            expected_sha256: *expected_sha256,
-        }),
+        Ok((file, total_written)) => {
+            emit_progress(
+                progress,
+                UpdateProgressEvent::DownloadFinished {
+                    label,
+                    version,
+                    total_bytes: total_written,
+                },
+            );
+            Ok(StagedBinary {
+                tmp_path,
+                file,
+                target_path: target_path.to_path_buf(),
+                expected_sha256: *expected_sha256,
+            })
+        }
         Err(err) => {
             let _ = std::fs::remove_file(&tmp_path);
             Err(err)
@@ -1274,6 +1445,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_verify_and_commit_binaries(
     client: &reqwest::Client,
     asset_url: &Url,
@@ -1281,7 +1453,9 @@ async fn download_verify_and_commit_binaries(
     verified_target: &Path,
     sibling_hostd: Option<&SiblingBinaryPlan>,
     state_dir: &Path,
+    verified_version: &str,
     new_serial: u64,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> anyhow::Result<u64> {
     let parent = verified_target.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -1301,6 +1475,8 @@ async fn download_verify_and_commit_binaries(
         parent,
         ".hogman-update-",
         "hogman",
+        verified_version,
+        progress,
     )
     .await?;
 
@@ -1313,6 +1489,8 @@ async fn download_verify_and_commit_binaries(
             parent,
             ".hogman-hostd-update-",
             "hogman-hostd",
+            verified_version,
+            progress,
         )
         .await
         {
@@ -1324,6 +1502,18 @@ async fn download_verify_and_commit_binaries(
         },
         None => None,
     };
+
+    emit_progress(
+        progress,
+        UpdateProgressEvent::Installing {
+            label: if staged_hostd.is_some() {
+                "hogman and hogman-hostd"
+            } else {
+                "hogman"
+            },
+            version: verified_version,
+        },
+    );
 
     #[cfg(unix)]
     {

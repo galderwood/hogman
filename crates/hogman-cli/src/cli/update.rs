@@ -1,5 +1,7 @@
 //! CLI handler for `hogman update [--check-only] [--version <tag>] [--releases-base-url <url>]`.
 
+use std::io::{IsTerminal, Write};
+
 use anyhow::Context;
 use serde::Serialize;
 use url::Url;
@@ -8,8 +10,8 @@ use crate::service::{
     CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, restart_service, service_status,
 };
 use crate::update::{
-    PromotionKeyring, ReleaseKeyring, UpdateOutcome, apply_update_with_proxy,
-    check_for_update_with_proxy,
+    PromotionKeyring, ReleaseKeyring, UpdateOutcome, UpdateProgressEvent,
+    apply_update_with_progress, check_for_update_with_progress,
 };
 
 use super::CliContext;
@@ -52,6 +54,140 @@ fn restart_manual_command(kind: ServiceKind) -> &'static str {
     }
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", (bytes as f64) / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", (bytes as f64) / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders live `hogman update` progress lines to stderr (TTY in-place progress bar/MB counter
+/// or clean single-line status transitions when piped; suppressed completely under `--json`).
+struct UpdateProgressRenderer<W: Write> {
+    writer: W,
+    is_tty: bool,
+    inline_dirty: bool,
+}
+
+impl<W: Write> UpdateProgressRenderer<W> {
+    fn new(writer: W, is_tty: bool) -> Self {
+        Self {
+            writer,
+            is_tty,
+            inline_dirty: false,
+        }
+    }
+
+    fn on_event(&mut self, event: UpdateProgressEvent<'_>) {
+        match event {
+            UpdateProgressEvent::CheckingForUpdates => {
+                self.finish_inline();
+                let _ = writeln!(self.writer, "Checking for updates...");
+                let _ = self.writer.flush();
+            }
+            UpdateProgressEvent::VerifyingSignatures { version } => {
+                self.finish_inline();
+                let _ = writeln!(
+                    self.writer,
+                    "Verifying Ed25519 + ML-DSA-87 signatures for {version}..."
+                );
+                let _ = self.writer.flush();
+            }
+            UpdateProgressEvent::Downloading {
+                label,
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if self.is_tty {
+                    match total_bytes {
+                        Some(total) if total > 0 => {
+                            let pct = downloaded_bytes
+                                .saturating_mul(100)
+                                .checked_div(total)
+                                .unwrap_or(0)
+                                .min(100);
+                            let _ = write!(
+                                self.writer,
+                                "\r\x1b[2KDownloading {label} {version}... {} / {} ({pct}%)",
+                                format_byte_size(downloaded_bytes),
+                                format_byte_size(total)
+                            );
+                        }
+                        _ if downloaded_bytes == 0 => {
+                            let _ =
+                                write!(self.writer, "\r\x1b[2KDownloading {label} {version}...");
+                        }
+                        _ => {
+                            let _ = write!(
+                                self.writer,
+                                "\r\x1b[2KDownloading {label} {version}... {}",
+                                format_byte_size(downloaded_bytes)
+                            );
+                        }
+                    }
+                    let _ = self.writer.flush();
+                    self.inline_dirty = true;
+                } else if downloaded_bytes == 0 {
+                    let _ = writeln!(self.writer, "Downloading {label} {version}...");
+                    let _ = self.writer.flush();
+                }
+            }
+            UpdateProgressEvent::DownloadFinished {
+                label,
+                version,
+                total_bytes,
+            } => {
+                let size = format_byte_size(total_bytes);
+                if self.is_tty {
+                    let _ = writeln!(
+                        self.writer,
+                        "\r\x1b[2KDownloaded {label} {version} ({size}, SHA-256 verified)."
+                    );
+                    self.inline_dirty = false;
+                } else {
+                    let _ = writeln!(
+                        self.writer,
+                        "Downloaded {label} {version} ({size}, SHA-256 verified)."
+                    );
+                }
+                let _ = self.writer.flush();
+            }
+            UpdateProgressEvent::Installing { label, version } => {
+                self.finish_inline();
+                let _ = writeln!(self.writer, "Installing {label} {version}...");
+                let _ = self.writer.flush();
+            }
+        }
+    }
+
+    fn on_restarting_service(&mut self, service_name: &str) {
+        self.finish_inline();
+        let _ = writeln!(self.writer, "Restarting {service_name} service...");
+        let _ = self.writer.flush();
+    }
+
+    fn finish_inline(&mut self) {
+        if self.inline_dirty {
+            let _ = writeln!(self.writer);
+            let _ = self.writer.flush();
+            self.inline_dirty = false;
+        }
+    }
+}
+
+impl<W: Write> Drop for UpdateProgressRenderer<W> {
+    fn drop(&mut self) {
+        self.finish_inline();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn restart_updated_services_with_env<R: CommandRunner>(
     svc_env: &ServiceEnv,
     using_default_state_dir: bool,
@@ -60,6 +196,7 @@ fn restart_updated_services_with_env<R: CommandRunner>(
     daemon_updated: bool,
     hostd_updated: bool,
     runner: &R,
+    mut on_restart: Option<&mut dyn FnMut(&str)>,
 ) -> Vec<ServiceRestartResult> {
     if check_only || !using_default_state_dir || no_service {
         return Vec::new();
@@ -91,6 +228,9 @@ fn restart_updated_services_with_env<R: CommandRunner>(
         };
         if !(status.installed && status.running) {
             continue;
+        }
+        if let Some(cb) = on_restart.as_deref_mut() {
+            cb(service_name);
         }
         match restart_service(svc_env, runner, kind) {
             Ok(msg) => {
@@ -126,44 +266,71 @@ pub(super) async fn run_update(
     let keyring = ReleaseKeyring::production()?;
     let promotion_keyring = PromotionKeyring::production()?;
     let proxy = ctx.config.validated_proxy_url()?;
-    let outcome = if check_only {
-        check_for_update_with_proxy(
-            &ctx.state_dir,
-            releases_base_url.as_ref(),
-            version.as_deref(),
-            crate::CRATE_VERSION,
-            proxy.as_ref(),
-            &keyring,
-            &promotion_keyring,
-        )
-        .await?
-    } else {
-        let current_exe = std::env::current_exe()
-            .context("cannot determine current hogman executable path for self-update")?;
-        apply_update_with_proxy(
-            &ctx.state_dir,
-            &current_exe,
-            releases_base_url.as_ref(),
-            version.as_deref(),
-            crate::CRATE_VERSION,
-            proxy.as_ref(),
-            &keyring,
-            &promotion_keyring,
-        )
-        .await?
+    let emit_progress = !ctx.json;
+    let mut progress_renderer = emit_progress.then(|| {
+        let stderr = std::io::stderr();
+        let is_tty = stderr.is_terminal();
+        UpdateProgressRenderer::new(stderr, is_tty)
+    });
+    let outcome = {
+        let mut on_event = |ev: UpdateProgressEvent<'_>| {
+            if let Some(ref mut renderer) = progress_renderer {
+                renderer.on_event(ev);
+            }
+        };
+        let progress_cb = emit_progress
+            .then_some(&mut on_event as &mut (dyn FnMut(UpdateProgressEvent<'_>) + Send));
+        if check_only {
+            check_for_update_with_progress(
+                &ctx.state_dir,
+                releases_base_url.as_ref(),
+                version.as_deref(),
+                crate::CRATE_VERSION,
+                proxy.as_ref(),
+                &keyring,
+                &promotion_keyring,
+                progress_cb,
+            )
+            .await?
+        } else {
+            let current_exe = std::env::current_exe()
+                .context("cannot determine current hogman executable path for self-update")?;
+            apply_update_with_progress(
+                &ctx.state_dir,
+                &current_exe,
+                releases_base_url.as_ref(),
+                version.as_deref(),
+                crate::CRATE_VERSION,
+                proxy.as_ref(),
+                &keyring,
+                &promotion_keyring,
+                progress_cb,
+            )
+            .await?
+        }
     };
 
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner;
-    let restart_results = restart_updated_services_with_env(
-        &svc_env,
-        ctx.using_default_state_dir,
-        env_var_truthy("HOGMAN_NO_SERVICE"),
-        check_only,
-        outcome.updated,
-        outcome.hostd_updated,
-        &runner,
-    );
+    let restart_results = {
+        let mut on_restart = |service_name: &str| {
+            if let Some(ref mut renderer) = progress_renderer {
+                renderer.on_restarting_service(service_name);
+            }
+        };
+        let restart_cb = emit_progress.then_some(&mut on_restart as &mut dyn FnMut(&str));
+        restart_updated_services_with_env(
+            &svc_env,
+            ctx.using_default_state_dir,
+            env_var_truthy("HOGMAN_NO_SERVICE"),
+            check_only,
+            outcome.updated,
+            outcome.hostd_updated,
+            &runner,
+            restart_cb,
+        )
+    };
+    drop(progress_renderer);
 
     if ctx.json {
         let restarted_services: Vec<&str> = restart_results
@@ -378,7 +545,7 @@ mod tests {
         let runner = FakeRunner::new(true, true, false);
 
         let results =
-            restart_updated_services_with_env(&env, true, false, false, true, false, &runner);
+            restart_updated_services_with_env(&env, true, false, false, true, false, &runner, None);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(results[0].restarted);
@@ -407,7 +574,7 @@ mod tests {
         let runner = FakeRunner::new(false, false, false);
 
         let results =
-            restart_updated_services_with_env(&env, true, false, false, false, true, &runner);
+            restart_updated_services_with_env(&env, true, false, false, false, true, &runner, None);
         assert!(results.is_empty(), "stopped hostd must not be started");
 
         let calls = runner.recorded_calls();
@@ -426,15 +593,15 @@ mod tests {
         let runner = FakeRunner::new(true, true, false);
 
         assert!(
-            restart_updated_services_with_env(&env, true, true, false, true, true, &runner)
+            restart_updated_services_with_env(&env, true, true, false, true, true, &runner, None)
                 .is_empty()
         );
         assert!(
-            restart_updated_services_with_env(&env, false, false, false, true, true, &runner)
+            restart_updated_services_with_env(&env, false, false, false, true, true, &runner, None)
                 .is_empty()
         );
         assert!(
-            restart_updated_services_with_env(&env, true, false, true, true, true, &runner)
+            restart_updated_services_with_env(&env, true, false, true, true, true, &runner, None)
                 .is_empty()
         );
         assert!(
@@ -450,7 +617,7 @@ mod tests {
         let runner = FakeRunner::new(true, true, true);
 
         let results =
-            restart_updated_services_with_env(&env, true, false, false, true, true, &runner);
+            restart_updated_services_with_env(&env, true, false, false, true, true, &runner, None);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(!results[0].restarted);
@@ -466,5 +633,125 @@ mod tests {
                 .is_some_and(|w| w.contains("hogman service restart --hostd")
                     && w.contains("simulated kickstart error"))
         );
+    }
+
+    #[test]
+    fn progress_renderer_formats_tty_inline_updates_and_clean_error_newline() {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut r = UpdateProgressRenderer::new(&mut buf, true);
+            r.on_event(UpdateProgressEvent::CheckingForUpdates);
+            r.on_event(UpdateProgressEvent::VerifyingSignatures { version: "0.2.7" });
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman",
+                version: "0.2.7",
+                downloaded_bytes: 0,
+                total_bytes: Some(2 * 1024 * 1024),
+            });
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman",
+                version: "0.2.7",
+                downloaded_bytes: 1024 * 1024,
+                total_bytes: Some(2 * 1024 * 1024),
+            });
+            r.on_event(UpdateProgressEvent::DownloadFinished {
+                label: "hogman",
+                version: "0.2.7",
+                total_bytes: 2 * 1024 * 1024,
+            });
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman-hostd",
+                version: "0.2.7",
+                downloaded_bytes: 512 * 1024,
+                total_bytes: None,
+            });
+            // Dropping while inline_dirty=true simulates an interrupted download error.
+        }
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("Checking for updates...\n"));
+        assert!(out.contains("Verifying Ed25519 + ML-DSA-87 signatures for 0.2.7...\n"));
+        assert!(out.contains("\r\x1b[2KDownloading hogman 0.2.7... 1.0 MB / 2.0 MB (50%)"));
+        assert!(out.contains("\r\x1b[2KDownloaded hogman 0.2.7 (2.0 MB, SHA-256 verified).\n"));
+        assert!(out.contains("\r\x1b[2KDownloading hogman-hostd 0.2.7... 512 KB\n"));
+        assert!(
+            out.ends_with('\n'),
+            "interrupted TTY line must terminate with newline"
+        );
+    }
+
+    #[test]
+    fn progress_renderer_non_tty_emits_single_lines_without_ansi_or_chunk_spam() {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut r = UpdateProgressRenderer::new(&mut buf, false);
+            r.on_event(UpdateProgressEvent::CheckingForUpdates);
+            r.on_event(UpdateProgressEvent::VerifyingSignatures { version: "0.2.7" });
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman",
+                version: "0.2.7",
+                downloaded_bytes: 0,
+                total_bytes: Some(2 * 1024 * 1024),
+            });
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman",
+                version: "0.2.7",
+                downloaded_bytes: 1024 * 1024,
+                total_bytes: Some(2 * 1024 * 1024),
+            });
+            r.on_event(UpdateProgressEvent::DownloadFinished {
+                label: "hogman",
+                version: "0.2.7",
+                total_bytes: 2 * 1024 * 1024,
+            });
+            r.on_event(UpdateProgressEvent::Installing {
+                label: "hogman and hogman-hostd",
+                version: "0.2.7",
+            });
+            r.on_event(UpdateProgressEvent::Installing {
+                label: "hogman-hostd",
+                version: "0.2.7",
+            });
+            r.on_restarting_service("hogman-daemon");
+        }
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            !out.contains('\r'),
+            "non-TTY output must not contain CR: {out:?}"
+        );
+        assert!(
+            !out.contains('\x1b'),
+            "non-TTY output must not contain ANSI escapes: {out:?}"
+        );
+        assert_eq!(
+            out.matches("Downloading hogman 0.2.7...").count(),
+            1,
+            "non-TTY output must not spam intermediate download chunks: {out:?}"
+        );
+        assert!(out.contains("Downloaded hogman 0.2.7 (2.0 MB, SHA-256 verified).\n"));
+        assert!(out.contains("Installing hogman and hogman-hostd 0.2.7...\n"));
+        assert!(out.contains("Installing hogman-hostd 0.2.7...\n"));
+        assert!(out.contains("Restarting hogman-daemon service...\n"));
+    }
+
+    #[test]
+    fn restart_updated_services_with_progress_reports_running_services_only() {
+        let tmp = TestDir::new("restart-progress");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let runner = FakeRunner::new(true, false, false);
+        let mut restarted_events = Vec::new();
+        let mut cb = |svc: &str| restarted_events.push(svc.to_owned());
+
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            true,
+            &runner,
+            Some(&mut cb),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(restarted_events, vec!["hogman-daemon".to_owned()]);
     }
 }

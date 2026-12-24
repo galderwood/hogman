@@ -113,7 +113,8 @@ fn verify_executable_binary_enforces_4401_permissions_ownership_and_symlinks() {
     assert!(err_777.to_string().contains("writable"), "{err_777}");
 
     // 3. Refuse relative path.
-    let rel_err = verify_executable_binary(Path::new("./hogman")).expect_err("must refuse relative");
+    let rel_err =
+        verify_executable_binary(Path::new("./hogman")).expect_err("must refuse relative");
     assert!(rel_err.to_string().contains("absolute"), "{rel_err}");
 
     // 4. Refuse symlink pointing to a group- or world-writable binary.
@@ -166,7 +167,9 @@ fn verify_executable_binary_enforces_4401_permissions_ownership_and_symlinks() {
     let gw_parent_err = verify_executable_binary(&gw_parent_bin)
         .expect_err("B5: must refuse binary inside group-writable 0775 immediate parent directory");
     assert!(
-        gw_parent_err.to_string().contains("group- or world-writable"),
+        gw_parent_err
+            .to_string()
+            .contains("group- or world-writable"),
         "unexpected error: {gw_parent_err}"
     );
 
@@ -291,8 +294,11 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     assert!(xml_escape_plist_string("test", "bad\0nul").is_err());
     assert!(render_launchd_plist(ServiceKind::Daemon, &["/a\nb".to_owned()]).is_err());
     assert!(
-        render_launchd_plist(ServiceKind::Hostd, &["/usr/local/bin/hogman-hostd".to_owned()])
-            .is_err(),
+        render_launchd_plist(
+            ServiceKind::Hostd,
+            &["/usr/local/bin/hogman-hostd".to_owned()]
+        )
+        .is_err(),
         "Hostd plist without --config MUST fail closed"
     );
 
@@ -394,10 +400,7 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     std::fs::create_dir_all(&state_dir).unwrap();
     let hostd_cfg_path = state_dir.join("hostd.json");
     std::fs::write(&hostd_cfg_path, b"{}").unwrap();
-    let hostd_ready_runner = MockRunner::with_outputs(vec![
-        MockRunner::ok(""),
-        MockRunner::ok(""),
-    ]);
+    let hostd_ready_runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
     let hostd_ready_out = install_service(
         &env,
         &hostd_ready_runner,
@@ -418,7 +421,8 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         }
     ));
     let _ = std::fs::remove_file(&hostd_cfg_path);
-    let hostd_plist = std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
+    let hostd_plist =
+        std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
     let expected_hostd_cfg =
         super::resolve_clean_absolute_path(&state_dir.join("hostd.json")).unwrap();
     let expected_keepalive_xml = format!(
@@ -453,7 +457,9 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         ],
     )
     .unwrap();
-    assert!(escaped_hostd.contains("<key>/opt/a&amp;b&lt;c&gt;/hostd.json</key>\n            <true/>"));
+    assert!(
+        escaped_hostd.contains("<key>/opt/a&amp;b&lt;c&gt;/hostd.json</key>\n            <true/>")
+    );
 
     // Refuse overwriting a symlink at plist target.
     #[cfg(unix)]
@@ -558,7 +564,9 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         other => panic!("expected Skipped, got {other:?}"),
     }
     assert!(
-        !unit_dir.join(systemd_unit_name(ServiceKind::Daemon)).exists(),
+        !unit_dir
+            .join(systemd_unit_name(ServiceKind::Daemon))
+            .exists(),
         "skipped install must not leave unit files behind"
     );
 
@@ -614,8 +622,7 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         },
     )
     .expect("install systemd daemon");
-    let daemon_unit_text =
-        std::fs::read_to_string(unit_dir.join("hogman-daemon.service")).unwrap();
+    let daemon_unit_text = std::fs::read_to_string(unit_dir.join("hogman-daemon.service")).unwrap();
     assert!(daemon_unit_text.contains("--state-dir"));
     assert!(daemon_unit_text.contains("daemon"));
     assert!(!daemon_unit_text.contains("ConditionPathExists="));
@@ -701,12 +708,20 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
         },
     )
     .expect("install windows scheduled task");
-    assert!(matches!(inst, ServiceInstallOutcome::Installed { started: true, .. }));
+    assert!(matches!(
+        inst,
+        ServiceInstallOutcome::Installed { started: true, .. }
+    ));
 
     let calls = runner.recorded_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, "schtasks.exe");
-    assert!(!calls[0].1.iter().any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c"));
+    assert!(
+        !calls[0]
+            .1
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c")
+    );
     assert!(!calls[0].1.iter().any(|a| a.eq_ignore_ascii_case("HIGHEST")));
     assert!(calls[0].1.contains(&"ONLOGON".to_owned()));
     assert!(calls[0].1.contains(&r"\HogmanDaemon".to_owned()));
@@ -795,9 +810,9 @@ fn b6_systemd_uninstall_unlinks_wants_symlink_and_warns_when_systemctl_fails_or_
         ..env_bus_down
     };
     let fail_disable_runner = MockRunner::with_outputs(vec![
-        MockRunner::ok("PATH=/usr/bin"),               // show-environment
-        MockRunner::err(1, "Unit failed to disable"),  // disable --now fails!
-        MockRunner::ok(""),                            // daemon-reload
+        MockRunner::ok("PATH=/usr/bin"),              // show-environment
+        MockRunner::err(1, "Unit failed to disable"), // disable --now fails!
+        MockRunner::ok(""),                           // daemon-reload
     ]);
     let out_fail = uninstall_service(&env_bus_up, &fail_disable_runner, ServiceKind::Hostd)
         .expect("uninstall succeeds while surfacing disable warning");
@@ -827,9 +842,8 @@ fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
     let foreign = "S-1-5-21-1000-2000-3000-1002";
 
     // 1. Safe owner (current user, SYSTEM, Administrators, TrustedInstaller) + read-only Users/Everyone passes!
-    let safe_user = format!(
-        "O:{me}G:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{me})(A;ID;0x1200a9;;;BU)"
-    );
+    let safe_user =
+        format!("O:{me}G:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{me})(A;ID;0x1200a9;;;BU)");
     verify_windows_sddl_security(&safe_user, me, false).expect("safe user-owned binary must pass");
 
     let safe_program_files = format!(
@@ -977,4 +991,140 @@ fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
         ])
         .is_err()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn system_command_runner_enforces_timeout_and_kills_hung_child() {
+    use std::time::{Duration, Instant};
+
+    // Fast command succeeds and captures stdout cleanly.
+    let fast_runner = SystemCommandRunner::with_timeout(Duration::from_secs(5));
+    let ok = fast_runner
+        .run("/bin/echo", &["hello-timeout-check".to_owned()])
+        .expect("/bin/echo must succeed");
+    assert!(ok.success);
+    assert_eq!(ok.exit_code, Some(0));
+    assert_eq!(ok.stdout.trim(), "hello-timeout-check");
+
+    // Hung subprocess (`/bin/sleep 10`) must be killed & reaped promptly at the configured timeout.
+    let short_runner = SystemCommandRunner::with_timeout(Duration::from_millis(150));
+    let started = Instant::now();
+    let err = short_runner
+        .run("/bin/sleep", &["10".to_owned()])
+        .expect_err("/bin/sleep 10 must time out");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::TimedOut,
+        "expected io::ErrorKind::TimedOut, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("timed out"),
+        "timeout error must mention 'timed out': {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SystemCommandRunner must kill and reap hung child promptly (took {elapsed:?})"
+    );
+}
+
+#[test]
+fn drain_pipe_fails_closed_on_overflow_and_bounded_pipe_wait_times_out() {
+    use std::time::{Duration, Instant};
+
+    // Exact limit succeeds without overflow.
+    let exact = vec![b'a'; 64];
+    let ok = drain_pipe_with_limit(io::Cursor::new(exact.clone()), 64);
+    assert!(!ok.overflowed);
+    assert_eq!(ok.total_bytes, 64);
+    assert_eq!(ok.bytes, exact);
+
+    // Exceeding limit by 1 byte drains the entire stream and flags overflow (D-56: never silently
+    // return truncated output).
+    let oversize = vec![b'b'; 129];
+    let over = drain_pipe_with_limit(io::Cursor::new(oversize), 128);
+    assert!(over.overflowed);
+    assert_eq!(over.total_bytes, 129);
+    assert!(over.bytes.is_empty());
+
+    // Bounded pipe wait times out cleanly if a grandchild keeps an output pipe open after child exit.
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<PipeDrainResult>(1);
+    let started = Instant::now();
+    let timeout = Duration::from_millis(80);
+    let err = recv_pipe_bounded(
+        Some(rx),
+        Instant::now() + timeout,
+        "launchctl",
+        "stdout",
+        timeout,
+    )
+    .expect_err("open pipe past deadline must return TimedOut");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(err.to_string().contains("stdout pipe remained open"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn system_command_runner_errors_instead_of_truncating_output_over_1mib() {
+    use std::time::Duration;
+
+    // Emit 17 * 64 KiB = 1,114,112 bytes (> 1 MiB) via POSIX `dd` without spawning a shell.
+    let runner = SystemCommandRunner::with_timeout(Duration::from_secs(10));
+    let err = runner
+        .run(
+            "dd",
+            &[
+                "if=/dev/zero".to_owned(),
+                "bs=65536".to_owned(),
+                "count=17".to_owned(),
+            ],
+        )
+        .expect_err("output > 1 MiB must return D-56 error instead of silently truncating");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::InvalidData,
+        "expected io::ErrorKind::InvalidData on oversized output, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("exceeded") && err.to_string().contains("byte limit"),
+        "error must explain the output byte limit: {err}"
+    );
+}
+
+#[test]
+fn systemd_status_propagates_timeout_instead_of_reporting_unavailable() {
+    let tmp = make_temp_dir("systemd-timeout");
+    let unit_dir = tmp.join("systemd-user");
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    std::fs::write(
+        unit_dir.join(systemd_unit_name(ServiceKind::Daemon)),
+        b"[Unit]\nDescription=test\n",
+    )
+    .unwrap();
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Systemd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: Some(tmp.join("run")),
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(unit_dir),
+        uid: Some(1000),
+    };
+    let timeout_runner = MockRunner::with_outputs(vec![Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "command `/usr/bin/systemctl` timed out after 30s",
+    ))]);
+
+    let err = service_status(&env, &timeout_runner, ServiceKind::Daemon)
+        .expect_err("systemctl timeout must return Err rather than silent Unavailable");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

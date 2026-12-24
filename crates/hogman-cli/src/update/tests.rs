@@ -20,12 +20,12 @@ use url::Url;
 #[cfg(unix)]
 use super::download::create_unix_rollback_link;
 use super::download::{
-    HOSTD_BINARY_NAME, StagedBinary, UpdateProgressEvent, apply_update, apply_update_with_progress,
-    check_for_update, check_for_update_with_progress, check_for_update_with_sibling,
-    cleanup_stale_rollback_backups, cleanup_stale_windows_backups, commit_staged_binaries_with,
-    has_sibling_hostd_next_to, platform_asset_name, platform_hostd_asset_name,
-    refresh_windows_native_host_copy_if_present, validate_redirect_target,
-    validate_releases_base_url, verify_open_staged_file_sha256,
+    DownloadRetryPolicy, HOSTD_BINARY_NAME, StagedBinary, UpdateProgressEvent, apply_update,
+    apply_update_with_policy, apply_update_with_progress, check_for_update,
+    check_for_update_with_progress, check_for_update_with_sibling, cleanup_stale_rollback_backups,
+    cleanup_stale_windows_backups, commit_staged_binaries_with, has_sibling_hostd_next_to,
+    platform_asset_name, platform_hostd_asset_name, refresh_windows_native_host_copy_if_present,
+    validate_redirect_target, validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
@@ -2164,6 +2164,12 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
                 downloaded_bytes,
                 total_bytes,
             } => format!("dl:{label}:{version}:{downloaded_bytes}:{total_bytes:?}"),
+            UpdateProgressEvent::RetryingDownload {
+                label,
+                attempt,
+                max_attempts,
+                ..
+            } => format!("retry:{label}:{attempt}/{max_attempts}"),
             UpdateProgressEvent::DownloadFinished {
                 label,
                 version,
@@ -2267,6 +2273,574 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
             format!("done:hogman-hostd:0.2.7:{}", new_hostd.len()),
             "install:hogman-hostd:0.2.7".to_owned(),
         ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone)]
+enum FaultBehavior {
+    /// Return HTTP 503 for the first `fail_count` requests, then 200 with `body`.
+    Fail503ThenOk { fail_count: usize, body: Vec<u8> },
+    /// Stream half the body and drop the connection for the first `fail_count` requests, then 200.
+    DropMidBodyThenOk { fail_count: usize, body: Vec<u8> },
+    /// Always return the given status code.
+    AlwaysStatus(StatusCode),
+    /// Always redirect (`302 Found`) to the given Location header.
+    AlwaysRedirect(String),
+    /// Trickle 1 byte every `interval` up to `total_bytes`, beating idle read timeouts.
+    Trickle {
+        total_bytes: usize,
+        interval: std::time::Duration,
+    },
+}
+
+struct FaultyReleaseServerState {
+    files: BTreeMap<String, Vec<u8>>,
+    faults: BTreeMap<String, FaultBehavior>,
+    counts: std::sync::Mutex<BTreeMap<String, usize>>,
+}
+
+impl FaultyReleaseServerState {
+    fn count_for(&self, path: &str) -> usize {
+        *self.counts.lock().unwrap().get(path).unwrap_or(&0)
+    }
+}
+
+async fn serve_faulty_release(
+    State(state): State<Arc<FaultyReleaseServerState>>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Response {
+    let attempt_num = {
+        let mut counts = state.counts.lock().unwrap();
+        let entry = counts.entry(path.clone()).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+
+    if let Some(fault) = state.faults.get(&path) {
+        match fault {
+            FaultBehavior::Fail503ThenOk { fail_count, body } => {
+                if attempt_num <= *fail_count {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                return (StatusCode::OK, body.clone()).into_response();
+            }
+            FaultBehavior::DropMidBodyThenOk { fail_count, body } => {
+                if attempt_num <= *fail_count {
+                    let partial_len = (body.len() / 2).max(1);
+                    let partial = body[..partial_len].to_vec();
+                    let stream = futures_util::stream::iter(vec![
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(partial)),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated mid-stream connection drop",
+                        )),
+                    ]);
+                    let mut resp = Response::new(axum::body::Body::from_stream(stream));
+                    resp.headers_mut().insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&body.len().to_string()).unwrap(),
+                    );
+                    return resp;
+                }
+                return (StatusCode::OK, body.clone()).into_response();
+            }
+            FaultBehavior::AlwaysStatus(code) => {
+                return (*code).into_response();
+            }
+            FaultBehavior::AlwaysRedirect(loc) => {
+                let mut resp = StatusCode::FOUND.into_response();
+                resp.headers_mut()
+                    .insert(header::LOCATION, HeaderValue::from_str(loc).unwrap());
+                return resp;
+            }
+            FaultBehavior::Trickle {
+                total_bytes,
+                interval,
+            } => {
+                let total = *total_bytes;
+                let step = *interval;
+                let stream = futures_util::stream::unfold(0usize, move |sent| async move {
+                    if sent >= total {
+                        return None;
+                    }
+                    tokio::time::sleep(step).await;
+                    Some((
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(b"x")),
+                        sent + 1,
+                    ))
+                });
+                let mut resp = Response::new(axum::body::Body::from_stream(stream));
+                resp.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&total.to_string()).unwrap(),
+                );
+                return resp;
+            }
+        }
+    }
+
+    if let Some(body) = state.files.get(&path) {
+        return (StatusCode::OK, body.clone()).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn spawn_faulty_release_server(
+    files: BTreeMap<String, Vec<u8>>,
+    faults: BTreeMap<String, FaultBehavior>,
+) -> (Url, Arc<FaultyReleaseServerState>) {
+    let state = Arc::new(FaultyReleaseServerState {
+        files,
+        faults,
+        counts: std::sync::Mutex::new(BTreeMap::new()),
+    });
+    let app = Router::new()
+        .route("/releases/{*path}", get(serve_faulty_release))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        Url::parse(&format!("http://{addr}/releases")).unwrap(),
+        state,
+    )
+}
+
+fn fast_test_retry_policy(asset_budget: std::time::Duration) -> DownloadRetryPolicy {
+    DownloadRetryPolicy {
+        max_attempts: 3,
+        initial_backoff: std::time::Duration::from_millis(10),
+        metadata_budget: std::time::Duration::from_secs(5),
+        asset_budget,
+    }
+}
+
+#[tokio::test]
+async fn transient_http_503_and_midstream_drop_retry_and_verify_end_to_end() {
+    use std::time::Duration;
+
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+
+    // Release 1 (v0.3.0): manifest returns 503 once, binary returns 503 twice then succeeds on 3rd.
+    let bin_v30 = b"#!/bin/sh\necho hogman-v0.3.0-retried-503\n".to_vec();
+    let manifest_v30 = build_manifest("0.3.0", 800, &[(asset, &bin_v30)]);
+    let mut files = BTreeMap::new();
+    files.insert(
+        "download/v0.3.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v30),
+    );
+    files.insert(
+        "download/v0.3.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v30, RELEASE_SIG_CONTEXT),
+    );
+    insert_signed_promotion(&mut files, &signer, "v0.3.0", 800, &manifest_v30);
+
+    // Release 2 (v0.3.1): binary drops TCP stream mid-body twice, then succeeds on 3rd attempt.
+    let bin_v31 = b"#!/bin/sh\necho hogman-v0.3.1-retried-midstream-drop-payload\n".to_vec();
+    let manifest_v31 = build_manifest("0.3.1", 801, &[(asset, &bin_v31)]);
+    files.insert(
+        "download/v0.3.1/hogman-SHA256SUMS".to_owned(),
+        manifest_v31.clone(),
+    );
+    files.insert(
+        "download/v0.3.1/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest_v31),
+    );
+    files.insert(
+        "download/v0.3.1/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest_v31, RELEASE_SIG_CONTEXT),
+    );
+    insert_signed_promotion(&mut files, &signer, "v0.3.1", 801, &manifest_v31);
+
+    let manifest_v30_path = "download/v0.3.0/hogman-SHA256SUMS".to_owned();
+    let asset_v30_path = format!("download/v0.3.0/{asset}");
+    let asset_v31_path = format!("download/v0.3.1/{asset}");
+
+    let mut faults = BTreeMap::new();
+    faults.insert(
+        manifest_v30_path.clone(),
+        FaultBehavior::Fail503ThenOk {
+            fail_count: 1,
+            body: manifest_v30,
+        },
+    );
+    faults.insert(
+        asset_v30_path.clone(),
+        FaultBehavior::Fail503ThenOk {
+            fail_count: 2,
+            body: bin_v30.clone(),
+        },
+    );
+    faults.insert(
+        asset_v31_path.clone(),
+        FaultBehavior::DropMidBodyThenOk {
+            fail_count: 2,
+            body: bin_v31.clone(),
+        },
+    );
+
+    let (base_url, server_state) = spawn_faulty_release_server(files, faults).await;
+
+    let dir = temp_dir("retry-transient");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    std::fs::write(&target_bin, b"#!/bin/sh\necho old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. 503 retries succeed on attempt 3 for binary and attempt 2 for manifest.
+    let mut retry_events = Vec::new();
+    let mut cb = |ev: UpdateProgressEvent<'_>| {
+        if let UpdateProgressEvent::RetryingDownload {
+            label,
+            attempt,
+            max_attempts,
+            ..
+        } = ev
+        {
+            retry_events.push(format!("{label}:{attempt}/{max_attempts}"));
+        }
+    };
+    let out_v30 = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.3.0"),
+        "0.2.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        fast_test_retry_policy(Duration::from_secs(5)),
+        Some(&mut cb),
+    )
+    .await
+    .expect("transient HTTP 503 failures must recover within 3 attempts");
+    assert!(out_v30.updated);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), bin_v30);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 800);
+    assert_eq!(server_state.count_for(&manifest_v30_path), 2);
+    assert_eq!(server_state.count_for(&asset_v30_path), 3);
+    assert_eq!(
+        retry_events,
+        vec![
+            "hogman-SHA256SUMS:2/3".to_owned(),
+            "hogman:2/3".to_owned(),
+            "hogman:3/3".to_owned(),
+        ]
+    );
+
+    // 2. Mid-stream connection drop retries cleanly from byte 0 into fresh temp files and verifies.
+    let out_v31 = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.3.1"),
+        "0.3.0",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        fast_test_retry_policy(Duration::from_secs(5)),
+        None,
+    )
+    .await
+    .expect("mid-stream connection drops must retry from byte 0 and succeed on attempt 3");
+    assert!(out_v31.updated);
+    assert_eq!(std::fs::read(&target_bin).unwrap(), bin_v31);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 801);
+    assert_eq!(server_state.count_for(&asset_v31_path), 3);
+
+    // Zero leftover temporary files after retried downloads.
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "retried downloads must leave zero .tmp files behind: {leftover_tmps:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
+    use std::time::Duration;
+
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+
+    let mut files = BTreeMap::new();
+    let mut faults = BTreeMap::new();
+
+    // Helper to register a signed release manifest + promotion for a given tag/serial.
+    let mut add_release = |ver: &str, serial: u64, expected_bytes: &[u8]| {
+        let tag = format!("v{ver}");
+        let manifest = build_manifest(ver, serial, &[(asset, expected_bytes)]);
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS"),
+            manifest.clone(),
+        );
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS.sig"),
+            signer.sign_ed25519_v2(&manifest),
+        );
+        files.insert(
+            format!("download/{tag}/hogman-SHA256SUMS.mldsa87.sig"),
+            signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT),
+        );
+        insert_signed_promotion(&mut files, &signer, &tag, serial, &manifest);
+    };
+
+    // v0.4.0: HTTP 404 (must fail immediately on attempt 1, zero retries)
+    add_release("0.4.0", 900, b"payload");
+    let path_404 = format!("download/v0.4.0/{asset}");
+    faults.insert(
+        path_404.clone(),
+        FaultBehavior::AlwaysStatus(StatusCode::NOT_FOUND),
+    );
+
+    // v0.4.1: SSRF redirect to untrusted host (must fail immediately on attempt 1, zero retries)
+    add_release("0.4.1", 901, b"payload");
+    let path_ssrf = format!("download/v0.4.1/{asset}");
+    faults.insert(
+        path_ssrf.clone(),
+        FaultBehavior::AlwaysRedirect("https://evil-redirect.example/malware".to_owned()),
+    );
+
+    // v0.4.2: Persistent HTTP 503 (must retry exactly 3 times then fail with clear error)
+    add_release("0.4.2", 902, b"payload");
+    let path_503 = format!("download/v0.4.2/{asset}");
+    faults.insert(
+        path_503.clone(),
+        FaultBehavior::AlwaysStatus(StatusCode::SERVICE_UNAVAILABLE),
+    );
+
+    // v0.4.3: HTTP 200 with tampered SHA-256 (must fail immediately on attempt 1, zero retries)
+    add_release("0.4.3", 903, b"expected-good-binary");
+    let path_tamper = format!("download/v0.4.3/{asset}");
+    files.insert(path_tamper.clone(), b"tampered-bad-binary".to_vec());
+
+    let (base_url, server_state) = spawn_faulty_release_server(files, faults).await;
+
+    let dir = temp_dir("retry-non-retryable");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    let orig = b"#!/bin/sh\necho orig\n";
+    std::fs::write(&target_bin, orig).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let policy = fast_test_retry_policy(Duration::from_secs(5));
+
+    // 1. 404 -> 1 request only.
+    let err_404 = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.4.0"),
+        "0.3.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        policy,
+        None,
+    )
+    .await
+    .expect_err("404 must fail immediately");
+    assert!(err_404.to_string().contains("404"), "got: {err_404}");
+    assert_eq!(
+        server_state.count_for(&path_404),
+        1,
+        "HTTP 404 must NEVER be retried"
+    );
+
+    // 2. SSRF redirect -> 1 request only.
+    let err_ssrf = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.4.1"),
+        "0.3.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        policy,
+        None,
+    )
+    .await
+    .expect_err("SSRF redirect must fail immediately");
+    assert!(
+        err_ssrf.to_string().contains("untrusted")
+            || err_ssrf.to_string().contains("redirect")
+            || err_ssrf.to_string().contains("downloading"),
+        "got: {err_ssrf}"
+    );
+    assert_eq!(
+        server_state.count_for(&path_ssrf),
+        1,
+        "SSRF redirect rejection must NEVER be retried"
+    );
+
+    // 3. Persistent 503 -> exactly 3 attempts then clear failure.
+    let err_503 = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.4.2"),
+        "0.3.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        policy,
+        None,
+    )
+    .await
+    .expect_err("persistent 503 must fail after exhausting retries");
+    assert!(
+        err_503.to_string().contains("3 attempts") && err_503.to_string().contains("503"),
+        "expected retry exhaustion error mentioning 3 attempts and 503, got: {err_503}"
+    );
+    assert_eq!(
+        server_state.count_for(&path_503),
+        3,
+        "persistent HTTP 503 must attempt exactly max_attempts=3 times"
+    );
+
+    // 4. Tampered SHA-256 -> 1 request only.
+    let err_tamper = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        Some("v0.4.3"),
+        "0.3.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        policy,
+        None,
+    )
+    .await
+    .expect_err("SHA-256 mismatch must fail immediately");
+    assert!(
+        err_tamper.to_string().contains("SHA-256"),
+        "got: {err_tamper}"
+    );
+    assert_eq!(
+        server_state.count_for(&path_tamper),
+        1,
+        "SHA-256 mismatch must NEVER be retried"
+    );
+
+    assert_eq!(std::fs::read(&target_bin).unwrap(), orig);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trickling_download_aborts_when_overall_asset_budget_expires() {
+    use std::time::{Duration, Instant};
+
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+
+    // Server sends 1 byte every 30ms for 2000 bytes (60s total), never triggering the 30s idle
+    // read timeout. The overall per-asset budget (200ms) must abort it promptly.
+    let expected_body = vec![b'x'; 2000];
+    let manifest = build_manifest("0.5.0", 950, &[(asset, &expected_body)]);
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"0.5.0\n".to_vec());
+    files.insert(
+        "download/v0.5.0/hogman-SHA256SUMS".to_owned(),
+        manifest.clone(),
+    );
+    files.insert(
+        "download/v0.5.0/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest),
+    );
+    files.insert(
+        "download/v0.5.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT),
+    );
+    insert_signed_promotion(&mut files, &signer, "v0.5.0", 950, &manifest);
+
+    let mut faults = BTreeMap::new();
+    faults.insert(
+        format!("download/v0.5.0/{asset}"),
+        FaultBehavior::Trickle {
+            total_bytes: expected_body.len(),
+            interval: Duration::from_millis(30),
+        },
+    );
+
+    let (base_url, _server_state) = spawn_faulty_release_server(files, faults).await;
+
+    let dir = temp_dir("trickle-budget");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    let orig = b"#!/bin/sh\necho orig\n";
+    std::fs::write(&target_bin, orig).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let started = Instant::now();
+    let err = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        None,
+        "0.4.9",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        fast_test_retry_policy(Duration::from_millis(200)),
+        None,
+    )
+    .await
+    .expect_err("trickling server must abort when overall per-asset budget expires");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "trickling download must abort promptly at the 200ms overall budget (took {elapsed:?})"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("hogman") && msg.contains("overall download time budget"),
+        "expected error mentioning asset and overall download time budget, got: {msg}"
+    );
+    assert_eq!(std::fs::read(&target_bin).unwrap(), orig);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+
+    // RAII temp file guard must clean up the staged .tmp file even under async timeout cancellation!
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "timed-out download must leave zero .tmp files behind: {leftover_tmps:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

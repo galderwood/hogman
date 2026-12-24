@@ -113,7 +113,7 @@ impl Default for DoctorConfig {
             state_dir: None,
             service_env: None,
             browser_setup_env: None,
-            command_runner: Arc::new(SystemCommandRunner),
+            command_runner: Arc::new(SystemCommandRunner::new()),
             private_relay_probe: Arc::new(SystemPrivateRelayProbe),
             allow_insecure_http: false,
         }

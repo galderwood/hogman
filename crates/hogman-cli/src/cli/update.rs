@@ -1,13 +1,16 @@
 //! CLI handler for `hogman update [--check-only] [--version <tag>] [--releases-base-url <url>]`.
 
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use serde::Serialize;
 use url::Url;
 
 use crate::service::{
-    CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, restart_service, service_status,
+    CommandRunner, DEFAULT_COMMAND_TIMEOUT, ServiceEnv, ServiceKind, SystemCommandRunner,
+    format_timeout_duration, restart_service, service_status,
 };
 use crate::update::{
     PromotionKeyring, ReleaseKeyring, UpdateOutcome, UpdateProgressEvent,
@@ -138,6 +141,20 @@ impl<W: Write> UpdateProgressRenderer<W> {
                     let _ = self.writer.flush();
                 }
             }
+            UpdateProgressEvent::RetryingDownload {
+                label,
+                attempt,
+                max_attempts,
+                retry_in,
+            } => {
+                self.finish_inline();
+                let _ = writeln!(
+                    self.writer,
+                    "Download of {label} interrupted; retrying (attempt {attempt}/{max_attempts}) in {}...",
+                    format_timeout_duration(retry_in)
+                );
+                let _ = self.writer.flush();
+            }
             UpdateProgressEvent::DownloadFinished {
                 label,
                 version,
@@ -187,15 +204,78 @@ impl<W: Write> Drop for UpdateProgressRenderer<W> {
     }
 }
 
+/// Outer thread-watchdog deadline for each service status/restart step in `hogman update`.
+///
+/// Allows 1 second of grace beyond [`DEFAULT_COMMAND_TIMEOUT`] (`30s`) so [`SystemCommandRunner`]
+/// always kills and reaps a timed-out `launchctl`/`systemctl`/`schtasks.exe` subprocess cleanly
+/// before the watchdog returns, while still bounding multi-command service operations and hung
+/// custom [`CommandRunner`] implementations.
+const SERVICE_STEP_WATCHDOG_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_COMMAND_TIMEOUT.as_secs() + 1);
+
+fn run_with_timeout<T, F>(timeout: Duration, operation: &str, f: F) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("hogman-svc-op".to_owned())
+        .spawn(move || {
+            let res = f();
+            let _ = tx.send(res);
+        })
+        .with_context(|| format!("failed spawning worker thread for {operation}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!(
+                "{operation} timed out after {}",
+                format_timeout_duration(timeout)
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("{operation} worker exited unexpectedly");
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn restart_updated_services_with_env<R: CommandRunner>(
+fn restart_updated_services_with_env<R: CommandRunner + 'static>(
     svc_env: &ServiceEnv,
     using_default_state_dir: bool,
     no_service: bool,
     check_only: bool,
     daemon_updated: bool,
     hostd_updated: bool,
-    runner: &R,
+    runner: Arc<R>,
+    on_restart: Option<&mut dyn FnMut(&str)>,
+) -> Vec<ServiceRestartResult> {
+    restart_updated_services_with_env_and_timeout(
+        svc_env,
+        using_default_state_dir,
+        no_service,
+        check_only,
+        daemon_updated,
+        hostd_updated,
+        runner,
+        DEFAULT_COMMAND_TIMEOUT,
+        on_restart,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
+    svc_env: &ServiceEnv,
+    using_default_state_dir: bool,
+    no_service: bool,
+    check_only: bool,
+    daemon_updated: bool,
+    hostd_updated: bool,
+    runner: Arc<R>,
+    timeout: Duration,
     mut on_restart: Option<&mut dyn FnMut(&str)>,
 ) -> Vec<ServiceRestartResult> {
     if check_only || !using_default_state_dir || no_service {
@@ -212,7 +292,16 @@ fn restart_updated_services_with_env<R: CommandRunner>(
         }
         let service_name = kind.service_name();
         let manual_cmd = restart_manual_command(kind);
-        let status = match service_status(svc_env, runner, kind) {
+        let status_res = {
+            let env_clone = svc_env.clone();
+            let runner_clone = Arc::clone(&runner);
+            run_with_timeout(
+                timeout,
+                &format!("inspecting {service_name} service status"),
+                move || service_status(&env_clone, runner_clone.as_ref(), kind),
+            )
+        };
+        let status = match status_res {
             Ok(st) => st,
             Err(err) => {
                 results.push(ServiceRestartResult {
@@ -220,7 +309,7 @@ fn restart_updated_services_with_env<R: CommandRunner>(
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not inspect {service_name} service status after update ({err}); run `{manual_cmd}` manually if it is running."
+                        "could not inspect {service_name} service status after update ({err:#}); run `{manual_cmd}` manually if it is running."
                     )),
                 });
                 continue;
@@ -232,7 +321,16 @@ fn restart_updated_services_with_env<R: CommandRunner>(
         if let Some(cb) = on_restart.as_deref_mut() {
             cb(service_name);
         }
-        match restart_service(svc_env, runner, kind) {
+        let restart_res = {
+            let env_clone = svc_env.clone();
+            let runner_clone = Arc::clone(&runner);
+            run_with_timeout(
+                timeout,
+                &format!("restarting {service_name} service"),
+                move || restart_service(&env_clone, runner_clone.as_ref(), kind),
+            )
+        };
+        match restart_res {
             Ok(msg) => {
                 results.push(ServiceRestartResult {
                     service: service_name.to_owned(),
@@ -247,7 +345,7 @@ fn restart_updated_services_with_env<R: CommandRunner>(
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not restart {service_name} service after update ({err}); run `{manual_cmd}` manually."
+                        "could not confirm restart of {service_name} service after update ({err:#}); the service may be stopped — run `{manual_cmd}` manually."
                     )),
                 });
             }
@@ -311,7 +409,7 @@ pub(super) async fn run_update(
     };
 
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
-    let runner = SystemCommandRunner;
+    let runner = Arc::new(SystemCommandRunner::new());
     let restart_results = {
         let mut on_restart = |service_name: &str| {
             if let Some(ref mut renderer) = progress_renderer {
@@ -319,14 +417,15 @@ pub(super) async fn run_update(
             }
         };
         let restart_cb = emit_progress.then_some(&mut on_restart as &mut dyn FnMut(&str));
-        restart_updated_services_with_env(
+        restart_updated_services_with_env_and_timeout(
             &svc_env,
             ctx.using_default_state_dir,
             env_var_truthy("HOGMAN_NO_SERVICE"),
             check_only,
             outcome.updated,
             outcome.hostd_updated,
-            &runner,
+            runner,
+            SERVICE_STEP_WATCHDOG_TIMEOUT,
             restart_cb,
         )
     };
@@ -542,10 +641,18 @@ mod tests {
     fn restarts_only_running_updated_daemon_and_leaves_hostd_untouched() {
         let tmp = TestDir::new("daemon-only");
         let env = setup_launchd_env(tmp.path(), true, true);
-        let runner = FakeRunner::new(true, true, false);
+        let runner = Arc::new(FakeRunner::new(true, true, false));
 
-        let results =
-            restart_updated_services_with_env(&env, true, false, false, true, false, &runner, None);
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Arc::clone(&runner),
+            None,
+        );
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(results[0].restarted);
@@ -571,10 +678,18 @@ mod tests {
     fn does_not_start_installed_but_stopped_hostd() {
         let tmp = TestDir::new("hostd-stopped");
         let env = setup_launchd_env(tmp.path(), false, true);
-        let runner = FakeRunner::new(false, false, false);
+        let runner = Arc::new(FakeRunner::new(false, false, false));
 
-        let results =
-            restart_updated_services_with_env(&env, true, false, false, false, true, &runner, None);
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            false,
+            true,
+            Arc::clone(&runner),
+            None,
+        );
         assert!(results.is_empty(), "stopped hostd must not be started");
 
         let calls = runner.recorded_calls();
@@ -590,19 +705,46 @@ mod tests {
     fn skips_when_no_service_non_default_state_dir_or_check_only() {
         let tmp = TestDir::new("skip");
         let env = setup_launchd_env(tmp.path(), true, true);
-        let runner = FakeRunner::new(true, true, false);
+        let runner = Arc::new(FakeRunner::new(true, true, false));
 
         assert!(
-            restart_updated_services_with_env(&env, true, true, false, true, true, &runner, None)
-                .is_empty()
+            restart_updated_services_with_env(
+                &env,
+                true,
+                true,
+                false,
+                true,
+                true,
+                Arc::clone(&runner),
+                None,
+            )
+            .is_empty()
         );
         assert!(
-            restart_updated_services_with_env(&env, false, false, false, true, true, &runner, None)
-                .is_empty()
+            restart_updated_services_with_env(
+                &env,
+                false,
+                false,
+                false,
+                true,
+                true,
+                Arc::clone(&runner),
+                None,
+            )
+            .is_empty()
         );
         assert!(
-            restart_updated_services_with_env(&env, true, false, true, true, true, &runner, None)
-                .is_empty()
+            restart_updated_services_with_env(
+                &env,
+                true,
+                false,
+                true,
+                true,
+                true,
+                Arc::clone(&runner),
+                None,
+            )
+            .is_empty()
         );
         assert!(
             runner.recorded_calls().is_empty(),
@@ -614,10 +756,10 @@ mod tests {
     fn restart_failure_produces_non_fatal_warning_with_manual_command() {
         let tmp = TestDir::new("fail");
         let env = setup_launchd_env(tmp.path(), true, true);
-        let runner = FakeRunner::new(true, true, true);
+        let runner = Arc::new(FakeRunner::new(true, true, true));
 
         let results =
-            restart_updated_services_with_env(&env, true, false, false, true, true, &runner, None);
+            restart_updated_services_with_env(&env, true, false, false, true, true, runner, None);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(!results[0].restarted);
@@ -737,7 +879,7 @@ mod tests {
     fn restart_updated_services_with_progress_reports_running_services_only() {
         let tmp = TestDir::new("restart-progress");
         let env = setup_launchd_env(tmp.path(), true, true);
-        let runner = FakeRunner::new(true, false, false);
+        let runner = Arc::new(FakeRunner::new(true, false, false));
         let mut restarted_events = Vec::new();
         let mut cb = |svc: &str| restarted_events.push(svc.to_owned());
 
@@ -748,10 +890,220 @@ mod tests {
             false,
             true,
             true,
-            &runner,
+            runner,
             Some(&mut cb),
         );
         assert_eq!(results.len(), 1);
         assert_eq!(restarted_events, vec!["hogman-daemon".to_owned()]);
+    }
+
+    /// Blocks forever inside `CommandRunner::run` until the test's `Drop` guard releases it,
+    /// verifying that hung service-manager calls never hang `hogman update`.
+    struct HungRunner {
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        block_only_daemon_kickstart: bool,
+    }
+
+    struct HungRunnerRelease(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drop for HungRunnerRelease {
+        fn drop(&mut self) {
+            let mut released = self.0.0.lock().expect("lock");
+            *released = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    impl HungRunner {
+        fn new(block_only_daemon_kickstart: bool) -> (Arc<Self>, HungRunnerRelease) {
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release = HungRunnerRelease(Arc::clone(&gate));
+            (
+                Arc::new(Self {
+                    gate,
+                    block_only_daemon_kickstart,
+                }),
+                release,
+            )
+        }
+
+        fn block_until_released(&self) {
+            let mut released = self.gate.0.lock().expect("lock");
+            while !*released {
+                released = self.gate.1.wait(released).expect("condvar wait");
+            }
+        }
+    }
+
+    impl CommandRunner for HungRunner {
+        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+            let joined = args.join(" ");
+            if self.block_only_daemon_kickstart {
+                if args.first().map(String::as_str) == Some("print") {
+                    return Ok(CmdOutput {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: "state = running\npid = 4242\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.first().map(String::as_str) == Some("kickstart")
+                    && joined.contains("network.hogman.daemon")
+                {
+                    self.block_until_released();
+                }
+                return Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            self.block_until_released();
+            Ok(CmdOutput {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "released after test".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn hung_command_runner_on_status_times_out_within_deadline_and_warns_with_manual_commands() {
+        let tmp = TestDir::new("hung-status");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let (runner, _release) = HungRunner::new(false);
+
+        let started = std::time::Instant::now();
+        let results = restart_updated_services_with_env_and_timeout(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            true,
+            runner,
+            Duration::from_millis(100),
+            None,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung service-manager status check must finish promptly within deadline, took {elapsed:?}"
+        );
+        assert_eq!(results.len(), 2);
+
+        assert_eq!(results[0].service, "hogman-daemon");
+        assert!(!results[0].restarted);
+        let daemon_warn = results[0]
+            .warning
+            .as_deref()
+            .expect("daemon timeout warning");
+        assert!(
+            daemon_warn.contains("timed out") && daemon_warn.contains("hogman service restart"),
+            "unexpected daemon warning: {daemon_warn}"
+        );
+
+        assert_eq!(results[1].service, "hogman-hostd");
+        assert!(!results[1].restarted);
+        let hostd_warn = results[1]
+            .warning
+            .as_deref()
+            .expect("hostd timeout warning");
+        assert!(
+            hostd_warn.contains("timed out")
+                && hostd_warn.contains("hogman service restart --hostd"),
+            "unexpected hostd warning: {hostd_warn}"
+        );
+    }
+
+    #[test]
+    fn hung_command_runner_on_restart_times_out_daemon_and_still_restarts_hostd() {
+        let tmp = TestDir::new("hung-restart");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let (runner, _release) = HungRunner::new(true);
+
+        let started = std::time::Instant::now();
+        let results = restart_updated_services_with_env_and_timeout(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            true,
+            runner,
+            Duration::from_millis(100),
+            None,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung daemon restart must time out promptly and still restart hostd, took {elapsed:?}"
+        );
+        assert_eq!(results.len(), 2);
+
+        assert_eq!(results[0].service, "hogman-daemon");
+        assert!(!results[0].restarted);
+        let daemon_warn = results[0]
+            .warning
+            .as_deref()
+            .expect("daemon restart timeout warning");
+        assert!(
+            daemon_warn.contains("timed out")
+                && daemon_warn.contains("service may be stopped")
+                && daemon_warn.contains("hogman service restart"),
+            "unexpected daemon warning: {daemon_warn}"
+        );
+
+        assert_eq!(results[1].service, "hogman-hostd");
+        assert!(
+            results[1].restarted,
+            "hostd must still be restarted after daemon restart timed out: {:?}",
+            results[1]
+        );
+        assert!(results[1].warning.is_none());
+    }
+
+    #[test]
+    fn progress_renderer_formats_retry_attempt_cleanly_in_tty_and_non_tty() {
+        let mut tty_buf = Vec::new();
+        {
+            let mut r = UpdateProgressRenderer::new(&mut tty_buf, true);
+            r.on_event(UpdateProgressEvent::Downloading {
+                label: "hogman",
+                version: "0.2.7",
+                downloaded_bytes: 512 * 1024,
+                total_bytes: Some(2 * 1024 * 1024),
+            });
+            r.on_event(UpdateProgressEvent::RetryingDownload {
+                label: "hogman",
+                attempt: 2,
+                max_attempts: 3,
+                retry_in: Duration::from_millis(500),
+            });
+        }
+        let tty_out = String::from_utf8(tty_buf).unwrap();
+        assert!(
+            tty_out
+                .contains("\nDownload of hogman interrupted; retrying (attempt 2/3) in 500ms...\n"),
+            "retry line must end in-flight TTY line first: {tty_out:?}"
+        );
+
+        let mut pipe_buf = Vec::new();
+        {
+            let mut r = UpdateProgressRenderer::new(&mut pipe_buf, false);
+            r.on_event(UpdateProgressEvent::RetryingDownload {
+                label: "hogman",
+                attempt: 3,
+                max_attempts: 3,
+                retry_in: Duration::from_secs(1),
+            });
+        }
+        let pipe_out = String::from_utf8(pipe_buf).unwrap();
+        assert_eq!(
+            pipe_out,
+            "Download of hogman interrupted; retrying (attempt 3/3) in 1s...\n"
+        );
     }
 }

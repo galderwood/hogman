@@ -691,7 +691,7 @@ fn wipe_dir_regular_files_and_remove(dir: &Path, budget: &mut usize) -> bool {
 
 fn try_uninstall_service_best_effort(state_dir: &Path, kind: ServiceKind) -> bool {
     let env = ServiceEnv::from_system(state_dir.to_path_buf());
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::new();
     match uninstall_service(&env, &runner, kind) {
         Ok(outcome) => outcome.removed,
         Err(err) => {

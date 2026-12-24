@@ -57,11 +57,11 @@ pub const POBOX_TTL_SECS: i64 = 7 * 86_400;
 /// Maximum allowed clock skew in seconds (±120 s).
 pub const POBOX_CLOCK_SKEW_SECS: i64 = 120;
 
-/// Default maximum drops accepted by an open public door.
-pub const POBOX_DEFAULT_MAX_DROPS: u8 = 10;
+/// Default maximum pending (unacknowledged) drops buffered on an open public door.
+pub const POBOX_DEFAULT_MAX_DROPS: u8 = 100;
 
-/// Hard upper bound on `DoorOpenPayload.max_drops`.
-pub const POBOX_MAX_DROPS_LIMIT: u8 = 10;
+/// Hard upper bound on `DoorOpenPayload.max_drops` (pending buffered drops ≈ 550 KiB).
+pub const POBOX_MAX_DROPS_LIMIT: u8 = 100;
 
 /// Maximum number of relay hint URLs embedded in `DoorOpenPayload`.
 pub const POBOX_MAX_RELAY_URLS: usize = 8;
@@ -72,6 +72,9 @@ pub const POBOX_DOOR_KEY_PREFIX: &str = "hgd1.";
 
 /// BLAKE3 `derive_key` context for pinning `DoorOpenPayload` canonical CBOR inside `hgd1.` door keys.
 pub const POBOX_DOOR_KEY_HASH_CONTEXT: &str = "hogman-pobox-door-key-v1";
+
+/// BLAKE3 `derive_key` context for content-addressed door-drop IDs used by `/drops/ack`.
+pub const POBOX_DOOR_DROP_ID_CONTEXT: &str = "hogman-pobox-door-drop-id-v1";
 
 /// Length of a PO Box `door_id`, `door_secret`, or `msg_id` in bytes (128 bits).
 pub const POBOX_ID_LEN: usize = 16;
@@ -613,6 +616,13 @@ pub fn verify_door_payload_bytes(
     }
     payload.verify()?;
     Ok(payload)
+}
+
+/// Computes the deterministic, domain-separated 32-byte identifier for a raw canonical-CBOR
+/// sealed door drop (`BLAKE3::derive_key("hogman-pobox-door-drop-id-v1", sealed_cbor)`),
+/// shared between `hogman-registry` and `hogman-cli` for `POST .../doors/{door_id}/drops/ack`.
+pub fn compute_door_drop_id(sealed_cbor: &[u8]) -> [u8; 32] {
+    blake3::derive_key(POBOX_DOOR_DROP_ID_CONTEXT, sealed_cbor)
 }
 
 /// One-shot knock payload sealed to `DoorOpenPayload.door_ek`.
